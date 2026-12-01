@@ -12,6 +12,7 @@ freely-stt = { path = "../freely-stt" }
 futures-util.workspace = true
 # Tungstenite logs serialized Authorization headers and raw audio/text frames at Trace.
 log = { version = "0.4", features = ["max_level_info"] }
+reqwest = { workspace = true, features = ["multipart"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde.workspace = true
