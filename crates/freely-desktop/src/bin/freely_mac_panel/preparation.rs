@@ -4,13 +4,16 @@ use super::model::{ModelPreparation, ModelState};
 use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use crate::run::Message;
+use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
-    MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
+    ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingSystemAudio,
 };
 use freely_platform_mac::audio_capture::{
     default_input_device_id, list_audio_applications, list_microphones, AudioApplication,
     MicrophoneDevice,
 };
+use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallError;
 use gpui::{
     div, prelude::*, px, rgb, rgba, Context, Div, ElementId, FontWeight, KeyDownEvent,
@@ -25,10 +28,24 @@ pub(super) struct Preparation {
     inventory: SourceInventory,
     pub submitting: bool,
     pub model: Option<ModelPreparation>,
+    pub local_speech: DesktopLocalSpeechModel,
+    local_speech_status: LocalSpeechStatus,
+    all_whisper_variants: bool,
+}
+
+enum LocalSpeechStatus {
+    Idle,
+    Saving(DesktopLocalSpeechModel),
+    Rejected,
+    Reload,
 }
 
 impl Preparation {
-    pub fn new(mut choices: MeetingPreparation, model: Option<ModelPreparation>) -> Self {
+    pub fn new(
+        mut choices: MeetingPreparation,
+        local_speech: DesktopLocalSpeechModel,
+        model: Option<ModelPreparation>,
+    ) -> Self {
         // A broad source is an explicit choice for the next meeting.
         if matches!(choices.system_audio, MeetingSystemAudio::AllSystemAudio) {
             choices.system_audio = MeetingSystemAudio::Off;
@@ -38,7 +55,60 @@ impl Preparation {
             inventory: SourceInventory::read(),
             submitting: false,
             model,
+            local_speech,
+            local_speech_status: LocalSpeechStatus::Idle,
+            all_whisper_variants: false,
         }
+    }
+
+    pub fn choose_local_speech(&mut self, selection: DesktopLocalSpeechModel) -> bool {
+        if self.submitting || self.local_speech_busy() || selection == self.local_speech {
+            return false;
+        }
+        if let DesktopLocalSpeechModel::Whisper { model_id } = &selection {
+            if !WHISPER_ENGINE_LINKED
+                || !whisper_models().is_ok_and(|variants| {
+                    variants
+                        .iter()
+                        .any(|variant| variant.manifest().id == *model_id)
+                })
+            {
+                return false;
+            }
+        }
+        self.local_speech_status = LocalSpeechStatus::Saving(selection);
+        true
+    }
+
+    pub fn local_speech_saved(
+        &mut self,
+        result: Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>,
+    ) -> bool {
+        let LocalSpeechStatus::Saving(expected) = &self.local_speech_status else {
+            return false;
+        };
+        match result {
+            Ok(model) if model == *expected => {
+                self.local_speech = model;
+                self.local_speech_status = LocalSpeechStatus::Idle;
+                true
+            }
+            Err(ApiAnswerSettingsFailure::Rejected(_)) => {
+                self.local_speech_status = LocalSpeechStatus::Rejected;
+                false
+            }
+            _ => {
+                self.local_speech_status = LocalSpeechStatus::Reload;
+                false
+            }
+        }
+    }
+
+    pub fn local_speech_busy(&self) -> bool {
+        matches!(
+            self.local_speech_status,
+            LocalSpeechStatus::Saving(_) | LocalSpeechStatus::Reload
+        )
     }
 
     pub fn session_started(&mut self) {
@@ -100,6 +170,7 @@ impl Preparation {
 
     fn can_start(&self, cloud_speech: bool) -> bool {
         !self.submitting
+            && !self.local_speech_busy()
             && (cloud_speech
                 || self
                     .model
@@ -222,7 +293,15 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 "Скройте и снова откройте Freely, чтобы подтвердить настройки речи перед встречей.",
             ).to_owned()
         } else {
-            format!("{} · {}", tr("Speech", "Распознавание"), cloud_speech_ui::summary(view.cloud_speech.saved.as_ref(), language))
+            let selected = if let Some(saved) = &view.cloud_speech.saved {
+                cloud_speech_ui::summary(saved, language)
+            } else {
+                match &prep.local_speech {
+                    DesktopLocalSpeechModel::Parakeet => tr("Local Parakeet", "Локальный Parakeet").into(),
+                    DesktopLocalSpeechModel::Whisper { model_id } => model_id.clone(),
+                }
+            };
+            format!("{} · {selected}", tr("Speech", "Распознавание"))
         }))
         .when_some(view.local_answers.as_ref().filter(|_| !view.answer_settings_require_reload()).and_then(|local| local.saved.as_ref()), |body, selected| {
             body.child(div().text_sm().child(format!(
@@ -277,8 +356,11 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
+                .when(view.cloud_speech.saved.is_none(), |body| {
+                    body.child(local_speech_options(prep, cx))
+                })
                 .when_some(prep.model.as_ref().filter(|_| view.cloud_speech.saved.is_none()), |body, model| {
-                    body.child(model_options(model, language, view))
+                    body.child(model_options(model, language, view, prep.local_speech_busy()))
                 })
                 .child(div().flex().gap_3().child(microphone_options(prep, cx)).child(system_options(prep, cx))),
         )
@@ -345,7 +427,151 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
         )
 }
 
-fn model_options(model: &ModelPreparation, language: MeetingLanguage, view: &PanelView) -> Div {
+fn local_speech_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div {
+    let language = prep.choices.interface_language;
+    let tr = |english, russian| text(language, english, russian);
+    let interactive = !prep.submitting && !prep.local_speech_busy();
+    let status = match prep.local_speech_status {
+        LocalSpeechStatus::Idle => None,
+        LocalSpeechStatus::Saving(_) => {
+            Some(tr("Saving the model choice…", "Сохраняем выбор модели…"))
+        }
+        LocalSpeechStatus::Rejected => Some(tr(
+            "Could not save the model choice.",
+            "Не удалось сохранить выбор модели.",
+        )),
+        LocalSpeechStatus::Reload => Some(tr(
+            "Hide and reopen Freely to confirm the saved local model.",
+            "Скройте и снова откройте Freely, чтобы подтвердить локальную модель.",
+        )),
+    };
+    let choose = |id: ElementId, label: SharedString, selection: DesktopLocalSpeechModel| {
+        let button = option(id, label, prep.local_speech == selection);
+        if interactive {
+            let keyboard_choice = selection.clone();
+            button
+                .on_click(cx.listener(move |view, _, _, _| {
+                    let _ = view
+                        .send
+                        .send(Message::ChooseLocalSpeech(selection.clone()));
+                }))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    if activates_model_control(event) {
+                        cx.stop_propagation();
+                        let _ = view
+                            .send
+                            .send(Message::ChooseLocalSpeech(keyboard_choice.clone()));
+                    }
+                }))
+        } else {
+            button.cursor_default().tab_stop(false)
+        }
+    };
+    let choices = column(tr("Local speech engine", "Движок локального распознавания"))
+        .child(choose(
+            "local-speech-parakeet".into(),
+            tr(
+                "Parakeet TDT v3 · Recommended",
+                "Parakeet TDT v3 · Рекомендуется",
+            )
+            .into(),
+            DesktopLocalSpeechModel::Parakeet,
+        ))
+        .when_some(status, |body, status| {
+            body.child(div().text_sm().child(status))
+        });
+    if !WHISPER_ENGINE_LINKED {
+        return choices.when(
+            prep.local_speech == DesktopLocalSpeechModel::Parakeet,
+            |body| {
+                body.child(div().text_sm().child(tr(
+                    "Whisper is unavailable in this build.",
+                    "Whisper недоступен в этой сборке.",
+                )))
+            },
+        );
+    }
+    let Ok(variants) = whisper_models() else {
+        return choices.child(div().text_sm().child(tr(
+            "The bundled Whisper catalog could not be read.",
+            "Не удалось прочитать каталог Whisper.",
+        )));
+    };
+    choices
+        .children(variants.iter().enumerate().filter_map(|(index, variant)| {
+            let manifest = variant.manifest();
+            let selection = DesktopLocalSpeechModel::Whisper {
+                model_id: manifest.id.clone(),
+            };
+            let recommended =
+                variant.is_fast_recommendation() || variant.is_quality_recommendation();
+            if !prep.all_whisper_variants && !recommended && selection != prep.local_speech {
+                return None;
+            }
+            let size = manifest.bytes.div_ceil(1024 * 1024);
+            let unit = tr("MiB", "МиБ");
+            let detail = if variant.is_fast_recommendation() {
+                tr(" · Faster Whisper option", " · Быстрый вариант Whisper")
+            } else if variant.is_quality_recommendation() {
+                tr(" · Quality option", " · Вариант для качества")
+            } else if variant.precision == WhisperPrecision::Original {
+                tr(" · Original weights", " · Исходные веса")
+            } else {
+                ""
+            };
+            Some(choose(
+                ("local-speech-variant", index).into(),
+                format!("{} · {size} {unit}{detail}", manifest.id).into(),
+                selection,
+            ))
+        }))
+        .child(
+            option(
+                "toggle-whisper-variants",
+                if prep.all_whisper_variants {
+                    tr(
+                        "Show recommended variants",
+                        "Показать рекомендуемые варианты",
+                    )
+                } else {
+                    tr("Show all Whisper variants", "Показать все варианты Whisper")
+                },
+                false,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                toggle_whisper_catalog(view, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if activates_model_control(event) {
+                    cx.stop_propagation();
+                    toggle_whisper_catalog(view, cx);
+                }
+            })),
+        )
+}
+
+fn activates_model_control(event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    matches!(key.key.as_str(), "enter" | "space")
+        && !key.modifiers.platform
+        && !key.modifiers.alt
+        && !key.modifiers.control
+        && !key.modifiers.shift
+}
+
+fn toggle_whisper_catalog(view: &mut PanelView, cx: &mut Context<PanelView>) {
+    if let Some(prep) = &mut view.preparation {
+        prep.all_whisper_variants = !prep.all_whisper_variants;
+        cx.notify();
+    }
+}
+
+fn model_options(
+    model: &ModelPreparation,
+    language: MeetingLanguage,
+    view: &PanelView,
+    selecting: bool,
+) -> Div {
     let tr = |english, russian| text(language, english, russian);
     let (status, action) = match &model.state {
         ModelState::Checking => (
@@ -400,10 +626,18 @@ fn model_options(model: &ModelPreparation, language: MeetingLanguage, view: &Pan
                 Message::DownloadModel,
             )),
         ),
+        ModelState::EngineUnavailable => (
+            tr(
+                "The selected engine is unavailable in this build. Choose another local model.",
+                "Выбранный движок недоступен в этой сборке. Выберите другую локальную модель.",
+            )
+            .into(),
+            None,
+        ),
         ModelState::Unavailable => (
             tr(
-                "The speech model manifest is unavailable. Reinstall Freely.",
-                "Манифест модели речи недоступен. Переустановите Freely.",
+                "The saved local speech model is unavailable. Choose another model or reinstall Freely.",
+                "Сохранённая модель распознавания недоступна. Выберите другую модель или переустановите Freely.",
             )
             .into(),
             None,
@@ -422,23 +656,26 @@ fn model_options(model: &ModelPreparation, language: MeetingLanguage, view: &Pan
                 )
         })
         .child(status)
-        .when_some(action, |body, (label, action)| {
-            let send = view.send.clone();
-            body.child(
-                div()
-                    .flex()
-                    .child(
-                        option("local-model-action", label, false).on_click(move |_, _, _| {
-                            let message = if matches!(action, Message::CancelModel) {
-                                Message::CancelModel
-                            } else {
-                                Message::DownloadModel
-                            };
-                            let _ = send.send(message);
-                        }),
-                    ),
-            )
-        })
+        .when_some(
+            action.filter(|(_, action)| !selecting || matches!(action, Message::CancelModel)),
+            |body, (label, action)| {
+                let send = view.send.clone();
+                body.child(
+                    div()
+                        .flex()
+                        .child(option("local-model-action", label, false).on_click(
+                            move |_, _, _| {
+                                let message = if matches!(action, Message::CancelModel) {
+                                    Message::CancelModel
+                                } else {
+                                    Message::DownloadModel
+                                };
+                                let _ = send.send(message);
+                            },
+                        )),
+                )
+            },
+        )
 }
 
 fn model_error(error: &ModelInstallError, language: MeetingLanguage) -> String {

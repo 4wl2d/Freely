@@ -451,16 +451,13 @@ async fn probe(
     Ok((settings, credentials))
 }
 
-pub(crate) fn summary(saved: Option<&CloudSpeechSettings>, language: MeetingLanguage) -> String {
-    match saved {
-        Some(saved) => format!(
-            "{} · {} · {}",
-            saved.provider.label(),
-            region_label(saved.region, language),
-            saved.model
-        ),
-        None => text(language, "Local Parakeet", "Локальная Parakeet").into(),
-    }
+pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) -> String {
+    format!(
+        "{} · {} · {}",
+        saved.provider.label(),
+        region_label(saved.region, language),
+        saved.model
+    )
 }
 
 fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
@@ -531,7 +528,7 @@ pub(super) fn render(
     let tr = |english, russian| text(language, english, russian);
     let options = std::iter::once((
         "speech-local",
-        tr("Local Parakeet", "Локальная Parakeet"),
+        tr("Local speech", "Локальное распознавание"),
         None,
     ))
     .chain(
@@ -571,7 +568,7 @@ pub(super) fn render(
                 if view.provider.is_some() {
                     actions.child(control("speech-verify", tr("Verify and save", "Проверить и сохранить"), true, Action::Verify, cx))
                 } else if view.saved.is_some() {
-                    actions.child(control("speech-use-local", tr("Use local Parakeet", "Перейти на локальную Parakeet"), true, Action::UseLocal, cx))
+                    actions.child(control("speech-use-local", tr("Use local speech", "Перейти на локальное распознавание"), true, Action::UseLocal, cx))
                 } else {
                     actions
                 }

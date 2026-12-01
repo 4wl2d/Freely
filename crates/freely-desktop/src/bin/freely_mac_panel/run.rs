@@ -22,6 +22,7 @@ use freely_mac_host::protocol::{
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
+use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -31,6 +32,7 @@ use objc2::rc::{autoreleasepool, Weak};
 use objc2_app_kit::{NSTextInputClient, NSWindow};
 use objc2_foundation::MainThreadMarker;
 use std::io::{self, BufReader};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -79,10 +81,11 @@ pub enum Message {
     Presentation(PresentationPickerAction),
     SubmitDraft,
     StartPrepared(MeetingPreparation),
+    ChooseLocalSpeech(DesktopLocalSpeechModel),
     DownloadModel,
     CancelModel,
-    ModelProgress(ModelInstallProgress),
-    ModelFinished(ModelState),
+    ModelProgress(Arc<()>, ModelInstallProgress),
+    ModelFinished(Arc<()>, ModelState),
     LocalAnswer(LocalAnswerAction),
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
@@ -105,6 +108,7 @@ struct InitialPanel {
     session: SessionSnapshot,
     session_running: bool,
     preparation: Option<MeetingPreparation>,
+    local_speech: DesktopLocalSpeechModel,
     connections: SavedConnections,
     focus_question: bool,
     passive_probe: Option<PassiveProbe>,
@@ -124,6 +128,7 @@ pub fn run() -> anyhow::Result<()> {
         api_answer,
         chatgpt_answer,
         cloud_speech,
+        local_speech,
     }) = read_message(&mut input)
         .map_err(|_| anyhow::anyhow!("Could not read the first panel command"))?
     else {
@@ -135,6 +140,7 @@ pub fn run() -> anyhow::Result<()> {
         session,
         session_running,
         preparation,
+        local_speech,
         connections: SavedConnections {
             local_answer,
             api_answer,
@@ -192,15 +198,16 @@ async fn serve(
         .preparation
         .as_ref()
         .map(|choices| choices.interface_language);
-    let (mut model, model_view) = if desktop && !initial.session_running {
-        let (model, view) = ModelController::open(send.clone());
-        (model, Some(view))
-    } else {
-        (None, None)
-    };
+    let (mut model, model_view) =
+        if desktop && !initial.session_running && initial.connections.cloud_speech.is_none() {
+            let (model, view) = ModelController::open(&initial.local_speech, send.clone());
+            (model, Some(view))
+        } else {
+            (None, None)
+        };
     let preparation = initial
         .preparation
-        .map(|choices| Preparation::new(choices, model_view));
+        .map(|choices| Preparation::new(choices, initial.local_speech, model_view));
     let (window, panel) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
             let frame = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
@@ -337,14 +344,7 @@ async fn serve(
                 publish_screen_request(revoke)?;
                 if should_recheck_model {
                     panel.question.restore("", [0, 0], 0.0);
-                    let (controller, model_view) = ModelController::open(send.clone());
-                    model = controller;
-                    window.update(cx, |view, _, cx| {
-                        if let Some(prep) = &mut view.preparation {
-                            prep.model = Some(model_view);
-                            cx.notify();
-                        }
-                    })?;
+                    reload_local_model(window, cx, &mut model, &send)?;
                 }
                 if running != session_running {
                     panel.set_editor_visible(!desktop || running);
@@ -404,7 +404,8 @@ async fn serve(
                 })?;
             }
             Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
-                window.update(cx, |view, _, cx| {
+                let changed_route = window.update(cx, |view, _, cx| {
+                    let was_cloud = view.cloud_speech.saved.is_some();
                     let language = view
                         .preparation
                         .as_ref()
@@ -413,7 +414,26 @@ async fn serve(
                         });
                     view.cloud_speech.saved(result, &panel, language);
                     cx.notify();
+                    was_cloud != view.cloud_speech.saved.is_some()
                 })?;
+                if changed_route && !session_running {
+                    reload_local_model(window, cx, &mut model, &send)?;
+                }
+            }
+            Message::Command(PanelCommand::LocalSpeechModelResult(result))
+                if desktop && !session_running =>
+            {
+                let changed = window.update(cx, |view, _, cx| {
+                    let changed = view
+                        .preparation
+                        .as_mut()
+                        .is_some_and(|prep| prep.local_speech_saved(result));
+                    cx.notify();
+                    changed
+                })?;
+                if changed {
+                    reload_local_model(window, cx, &mut model, &send)?;
+                }
             }
             Message::Command(PanelCommand::ChatGptSettings { request_id, event })
                 if desktop && !session_running =>
@@ -540,7 +560,7 @@ async fn serve(
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
-                    if !prep.submitting || prep.choices != choices {
+                    if !prep.submitting || prep.local_speech_busy() || prep.choices != choices {
                         return None;
                     }
                     let labels = prep.source_labels();
@@ -556,12 +576,35 @@ async fn serve(
                 }
             }
             Message::StartPrepared(_) => {}
+            Message::ChooseLocalSpeech(selection) if !session_running => {
+                let accepted = window.update(cx, |view, _, cx| {
+                    if view.cloud_speech.saved.is_some()
+                        || view.cloud_speech.blocks_start()
+                        || view.chatgpt_settings.open
+                    {
+                        return false;
+                    }
+                    let accepted = view
+                        .preparation
+                        .as_mut()
+                        .is_some_and(|prep| prep.choose_local_speech(selection.clone()));
+                    if accepted {
+                        cx.notify();
+                    }
+                    accepted
+                })?;
+                if accepted {
+                    publish(&PanelEvent::SetLocalSpeechModel(selection))?;
+                }
+            }
+            Message::ChooseLocalSpeech(_) => {}
             Message::DownloadModel if !session_running => {
                 if let Some(controller) = &mut model {
                     window.update(cx, |view, _, cx| {
                         if let Some(model) = view
                             .preparation
                             .as_mut()
+                            .filter(|prep| !prep.local_speech_busy())
                             .and_then(|prep| prep.model.as_mut())
                         {
                             if matches!(
@@ -596,7 +639,13 @@ async fn serve(
                     }
                 })?;
             }
-            Message::ModelProgress(progress) => {
+            Message::ModelProgress(identity, progress) => {
+                if !model
+                    .as_ref()
+                    .is_some_and(|controller| controller.owns_event(&identity))
+                {
+                    continue;
+                }
                 window.update(cx, |view, _, cx| {
                     if let Some(model) = view
                         .preparation
@@ -613,10 +662,14 @@ async fn serve(
                     }
                 })?;
             }
-            Message::ModelFinished(state) => {
-                if let Some(model) = &mut model {
-                    model.finished();
-                }
+            Message::ModelFinished(identity, state) => {
+                let Some(controller) = model
+                    .as_mut()
+                    .filter(|controller| controller.owns_event(&identity))
+                else {
+                    continue;
+                };
+                controller.finished();
                 window.update(cx, |view, _, cx| {
                     if let Some(model) = view
                         .preparation
@@ -918,6 +971,31 @@ async fn serve(
             }
         }
     }
+    Ok(())
+}
+
+fn reload_local_model(
+    window: WindowHandle<PanelView>,
+    cx: &mut AsyncApp,
+    model: &mut Option<ModelController>,
+    send: &UnboundedSender<Message>,
+) -> anyhow::Result<()> {
+    // Dropping the old controller cancels its work. Its identity cannot
+    // match any later controller, including after switching back.
+    *model = None;
+    window.update(cx, |view, _, cx| {
+        let local = view.cloud_speech.saved.is_none();
+        if let Some(prep) = &mut view.preparation {
+            prep.model = if local {
+                let (controller, preview) = ModelController::open(&prep.local_speech, send.clone());
+                *model = controller;
+                Some(preview)
+            } else {
+                None
+            };
+            cx.notify();
+        }
+    })?;
     Ok(())
 }
 
