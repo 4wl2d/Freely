@@ -253,8 +253,18 @@ impl Drop for HintHotkey {
 
 impl SetupWindow {
     pub(super) fn open_hint_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preparing_context = self.context_settings.is_some()
+            && self
+                .desktop
+                .as_ref()
+                .is_none_or(|desktop| desktop.meeting.is_none());
         if self.display_ui_hidden()
+            || self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming)
             || self.hint_shortcut_editor.is_some()
+            || preparing_context
             || self.pending_plan_start.is_some()
             || self.answer_setup.is_some()
             || self.chatgpt_settings.is_some()

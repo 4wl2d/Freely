@@ -71,6 +71,7 @@ impl SetupWindow {
             || self.speech_consent.is_some()
             || self.pending_plan_start.is_some()
             || self.context_settings.is_some()
+            || self.hint_shortcut_editor.is_some()
         {
             return;
         }
