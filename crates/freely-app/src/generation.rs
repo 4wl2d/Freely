@@ -932,7 +932,7 @@ impl GenerationCoordinator {
                     if st.diagnostics.uses_visual {
                         st.visual_answers.push(identity);
                     }
-                    st.diagnostics.status = "Waiting for Grok".to_string();
+                    st.diagnostics.status = "Waiting for response".to_string();
                     st.diagnostics.submitted_at = Some(monotonic_uptime_seconds());
                     self.publish_answer(&st);
                     opening = Some(self.provider.stream(request));
