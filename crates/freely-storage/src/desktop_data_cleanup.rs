@@ -1,8 +1,19 @@
 use crate::PreferencesError;
-use std::fs::{self, Metadata};
-use std::io;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
+
+pub const GROK_RUN_PROFILE_HEADER: &str = "---\nname: freely\ndescription: Freely meeting answers\npromptMode: full\nagentsMd: false\ndiscoverSkills: false\n---\n\n";
+
+// The published Parakeet ONNX manifest is the only model asset with an
+// export extension. Only its exact vocabulary bytes belong to the installer.
+const PARAKEET_VOCAB_BYTES: usize = 93_939;
+const PARAKEET_VOCAB_SHA256: [u8; 32] = [
+    0xd5, 0x85, 0x44, 0x67, 0x9e, 0xa4, 0xbc, 0x6a, 0xc5, 0x63, 0xd1, 0xf5, 0x45, 0xeb, 0x7d, 0x47,
+    0x4b, 0xd6, 0xcf, 0xa4, 0x67, 0xf0, 0xa6, 0xe2, 0xc1, 0xdc, 0x1c, 0x7d, 0x37, 0xe3, 0xc3, 0x5d,
+];
 
 const ROOT_FILES: &[&str] = &[
     "settings.json",
@@ -23,22 +34,25 @@ pub fn validate_desktop_cleanup_files(root: &Path) -> Result<(), PreferencesErro
 }
 
 /// Clears Desktop-owned files while the caller holds the platform owner lease.
-/// Lock files stay in place so concurrent processes cannot replace a live lock.
+/// Meeting exports and lock files stay at their original paths.
 pub fn clear_desktop_files(root: &Path) -> Result<(), PreferencesError> {
     for (path, kind) in cleanup_plan(root)? {
-        let Some(parent) = path.parent() else {
-            return Err(PreferencesError::StorageUnavailable);
-        };
-        if !check_root(root)? || (parent != root && !is_existing_directory(parent)?) {
+        if !check_root(root)? || !parents_present(root, &path)? {
             continue;
         }
         let result = match kind {
             EntryKind::File => fs::remove_file(path),
-            EntryKind::Directory => fs::remove_dir_all(path),
+            EntryKind::Directory => fs::remove_dir(path),
         };
         match result {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if kind == EntryKind::Directory
+                    && error.kind() == io::ErrorKind::DirectoryNotEmpty =>
+            {
+                // A child export is kept in place with its original ancestors.
+            }
             Err(_) => return Err(PreferencesError::StorageUnavailable),
         }
     }
@@ -65,6 +79,22 @@ fn check_root(root: &Path) -> Result<bool, PreferencesError> {
         return Err(PreferencesError::StorageUnavailable);
     }
     Ok(is_existing_directory(parent)? && is_existing_directory(root)?)
+}
+
+fn parents_present(root: &Path, path: &Path) -> Result<bool, PreferencesError> {
+    let relative = path
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::parent)
+        .ok_or(PreferencesError::StorageUnavailable)?;
+    let mut directory = root.to_path_buf();
+    for component in relative.components() {
+        directory.push(component.as_os_str());
+        if !is_existing_directory(&directory)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn cleanup_plan(root: &Path) -> Result<CleanupPlan, PreferencesError> {
@@ -106,11 +136,7 @@ fn cleanup_plan(root: &Path) -> Result<CleanupPlan, PreferencesError> {
         add_file(&mut plan, models.join("active-model"))?;
         for name in read_names(&models)? {
             if name.to_str().is_some_and(is_desktop_model_directory) {
-                let path = models.join(name);
-                if is_existing_directory(&path)? {
-                    check_tree(&path)?;
-                    plan.push((path, EntryKind::Directory));
-                }
+                add_tree(&mut plan, models.join(name), TreeKind::Model)?;
             }
         }
     }
@@ -118,11 +144,7 @@ fn cleanup_plan(root: &Path) -> Result<CleanupPlan, PreferencesError> {
     if is_existing_directory(&grok_runs)? {
         for name in read_names(&grok_runs)? {
             if name.to_str().is_some_and(is_canonical_uuid) {
-                let path = grok_runs.join(name);
-                if is_existing_directory(&path)? {
-                    check_tree(&path)?;
-                    plan.push((path, EntryKind::Directory));
-                }
+                add_tree(&mut plan, grok_runs.join(name), TreeKind::GrokRun)?;
             }
         }
     }
@@ -239,8 +261,15 @@ fn entry_kind(metadata: &Metadata) -> Result<EntryKind, PreferencesError> {
     }
 }
 
-fn check_tree(path: &Path) -> Result<(), PreferencesError> {
-    let mut pending = vec![path.to_path_buf()];
+#[derive(Clone, Copy)]
+enum TreeKind {
+    Model,
+    GrokRun,
+}
+
+fn add_tree(plan: &mut CleanupPlan, root: PathBuf, tree: TreeKind) -> Result<(), PreferencesError> {
+    let mut pending = vec![root.clone()];
+    let mut directories = Vec::new();
     while let Some(directory) = pending.pop() {
         if !is_existing_directory(&directory)? {
             continue;
@@ -250,12 +279,63 @@ fn check_tree(path: &Path) -> Result<(), PreferencesError> {
             let Some(info) = metadata(&child)? else {
                 continue;
             };
-            if entry_kind(&info)? == EntryKind::Directory {
-                pending.push(child);
+            match entry_kind(&info)? {
+                EntryKind::Directory => pending.push(child),
+                EntryKind::File => {
+                    if !is_saved_export(&child, &root, tree, &info)? {
+                        plan.push((child, EntryKind::File));
+                    }
+                }
             }
         }
+        directories.push(directory);
     }
+    plan.extend(
+        directories
+            .into_iter()
+            .rev()
+            .map(|path| (path, EntryKind::Directory)),
+    );
     Ok(())
+}
+
+fn is_saved_export(
+    path: &Path,
+    root: &Path,
+    tree: TreeKind,
+    info: &Metadata,
+) -> Result<bool, PreferencesError> {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return Ok(false);
+    };
+    if !extension.eq_ignore_ascii_case("txt") && !extension.eq_ignore_ascii_case("md") {
+        return Ok(false);
+    }
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| PreferencesError::StorageUnavailable)?;
+    match tree {
+        TreeKind::GrokRun if relative == Path::new("freely.md") => {
+            let header = GROK_RUN_PROFILE_HEADER.as_bytes();
+            Ok(read_prefix(path, header.len())? != header)
+        }
+        TreeKind::Model
+            if relative == Path::new("tokens.txt") && info.len() == PARAKEET_VOCAB_BYTES as u64 =>
+        {
+            let bytes = read_prefix(path, PARAKEET_VOCAB_BYTES + 1)?;
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            Ok(digest != PARAKEET_VOCAB_SHA256)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, PreferencesError> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limit as u64).read_to_end(&mut bytes))
+        .map_err(|_| PreferencesError::StorageUnavailable)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -326,6 +406,62 @@ mod tests {
         for path in preserved {
             assert_eq!(fs::read(path).unwrap(), b"synthetic");
         }
+    }
+
+    #[test]
+    fn keeps_nested_meeting_exports_in_place_and_removes_private_grok_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Freely/Desktop");
+        let model = root.join("Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1");
+        let run = root.join("GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6");
+        let other_run = root.join("GrokRuns/c9d319eb-e42b-432e-bad9-ffb747f954ba");
+
+        let exports = [
+            model.join("nested/Transcript.TXT"),
+            model.join("tokens.txt"),
+            run.join("work/summary.MD"),
+            run.join("work/nested/freely.md"),
+            other_run.join("freely.md"),
+        ];
+        for path in &exports {
+            write_fixture(path);
+        }
+        let same_size_token_export = vec![b'x'; PARAKEET_VOCAB_BYTES];
+        fs::write(model.join("tokens.txt"), &same_size_token_export).unwrap();
+
+        let owned = [
+            model.join("model.bin"),
+            model.join("unused/metadata.json"),
+            run.join("home/config.toml"),
+            run.join("prompt.json"),
+            run.join("freely.md"),
+        ];
+        for path in &owned {
+            write_fixture(path);
+        }
+        fs::write(
+            run.join("freely.md"),
+            format!("{GROK_RUN_PROFILE_HEADER}private scratch"),
+        )
+        .unwrap();
+
+        clear_desktop_files(&root).unwrap();
+        clear_desktop_files(&root).unwrap();
+
+        for path in exports {
+            let data = fs::read(&path).unwrap();
+            let expected: &[u8] = if path.ends_with("tokens.txt") {
+                &same_size_token_export
+            } else {
+                b"synthetic"
+            };
+            assert_eq!(data, expected, "{}", path.display());
+        }
+        for path in owned {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(!model.join("unused").exists());
+        assert!(!run.join("home").exists());
     }
 
     #[cfg(unix)]
