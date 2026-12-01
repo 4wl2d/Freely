@@ -14,6 +14,7 @@ use std::thread;
 pub enum Role {
     Panel,
     Session,
+    ChatGptSettings,
 }
 
 impl Role {
@@ -21,6 +22,7 @@ impl Role {
         runtime.join(match self {
             Self::Panel => "panel.lock",
             Self::Session => "session.lock",
+            Self::ChatGptSettings => "chatgpt-settings.lock",
         })
     }
 
@@ -48,6 +50,9 @@ impl<C: Serialize + Send + 'static> Helper<C> {
         };
         let fd = lock.as_raw_fd();
         let mut command = Command::new(path);
+        if role == Role::ChatGptSettings {
+            command.arg("--chatgpt-settings");
+        }
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // The helper keeps the lock even if its host dies. A replacement host
         // can wait for orphaned UI to disappear without guessing from PIDs.

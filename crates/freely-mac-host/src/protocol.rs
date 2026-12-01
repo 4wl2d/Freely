@@ -4,7 +4,8 @@ mod screen_context;
 
 pub use chatgpt_settings::*;
 use freely_storage::{
-    ApiAnswerSettings, AudioPreferences, CloudSpeechSettings, LocalAnswerSettings,
+    ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
+    LocalAnswerSettings,
 };
 pub use presentation::*;
 pub use screen_context::*;
@@ -241,6 +242,8 @@ pub enum PanelCommand {
         api_answer: Option<ApiAnswerSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cloud_speech: Option<CloudSpeechSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
     },
     Hide {
         revision: u64,

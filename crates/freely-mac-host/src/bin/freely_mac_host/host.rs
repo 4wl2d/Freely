@@ -1,8 +1,10 @@
+mod chatgpt_settings;
 mod child;
 mod quartz;
 mod run_loop;
 mod state;
 
+use chatgpt_settings::ChatGptSetup;
 use child::{Helper, Role};
 use freely_mac_host::local::{
     application_directory, read_application_preferences, runtime_directory, DisplayShareStatus,
@@ -11,12 +13,12 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
-    CloudSpeechSettingsUpdate, CloudSpeechStart, LocalAnswerSettingsUpdate, MeetingLanguage,
-    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand,
-    PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure,
-    PresentationReply, PresentationRequest, Route, ScreenContextAction, ScreenContextFailure,
-    ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
-    TranscriptExportError,
+    ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, LocalAnswerSettingsUpdate,
+    MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio,
+    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
+    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
+    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction,
@@ -25,6 +27,7 @@ use freely_storage::{
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
+use std::collections::VecDeque;
 use std::io::{self, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -45,6 +48,7 @@ enum Event {
     Hotkey(HotkeyAction),
     Panel(u32, PanelEvent),
     Session(u32, SessionEvent),
+    ChatGptSettings(u32, ChatGptSettingsEvent),
     Drained(Role, u32),
 }
 
@@ -82,6 +86,8 @@ struct Panel {
     screen_invalidation: Option<ScreenContextReply>,
     presentation_request: Option<u64>,
     presentation_reply: Option<PresentationReply>,
+    last_chatgpt_request: u64,
+    chatgpt_replies: VecDeque<(u64, ChatGptSettingsEvent)>,
 }
 
 struct Session {
@@ -120,6 +126,7 @@ struct Host {
     panel: Option<Panel>,
     panel_exit: Option<PanelExit>,
     panel_snapshot: PanelSnapshot,
+    chatgpt_setup: Option<ChatGptSetup>,
     session: Option<Session>,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
@@ -161,6 +168,7 @@ impl Host {
             panel: None,
             panel_exit: None,
             panel_snapshot: PanelSnapshot::default(),
+            chatgpt_setup: None,
             session: None,
             start_session: false,
             startup_speech: None,
@@ -241,6 +249,7 @@ impl Host {
             }
             Event::Panel(pid, event) => self.panel_event(pid, event),
             Event::Session(pid, event) => self.session_event(pid, event),
+            Event::ChatGptSettings(pid, event) => self.chatgpt_settings_event(pid, event),
             Event::Drained(Role::Panel, pid) => {
                 if let Some(panel) = self
                     .panel
@@ -258,6 +267,9 @@ impl Host {
                 {
                     session.process.drained = true;
                 }
+            }
+            Event::Drained(Role::ChatGptSettings, pid) => {
+                self.chatgpt_settings_drained(pid);
             }
         }
         Ok(())
@@ -343,6 +355,14 @@ impl Host {
     }
 
     fn display_share_pending_reason(&self) -> Option<&'static str> {
+        if self.chatgpt_setup.is_some() {
+            return Some("waiting_for_chatgpt_settings_exit");
+        }
+        match Role::ChatGptSettings.is_running(&self.runtime) {
+            Ok(true) => return Some("waiting_for_previous_chatgpt_settings_exit"),
+            Err(_) => return Some("chatgpt_settings_state_unavailable"),
+            Ok(false) => {}
+        }
         if self.panel.is_some() {
             return Some("waiting_for_panel_exit");
         }
@@ -731,6 +751,13 @@ impl Host {
             PanelEvent::ConfirmApiImageInput(connection) => {
                 self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
             }
+            PanelEvent::ChatGptSettings {
+                request_id,
+                command,
+            } if panel.visible => {
+                self.chatgpt_settings_request(request_id, command);
+            }
+            PanelEvent::CloseChatGptSettings => self.close_chatgpt_settings(),
             PanelEvent::ScreenContext(request) if panel.visible => {
                 let request_id = request.request_id;
                 let route = request.route.clone();
@@ -911,7 +938,14 @@ impl Host {
     fn reconcile(&mut self) -> io::Result<()> {
         self.hotkeys.refresh();
         self.reap()?;
-        if self.start_session && self.session.is_none() {
+        self.reconcile_chatgpt_settings();
+        if self.start_session
+            && self.session.is_none()
+            && self.chatgpt_setup.is_none()
+            && Role::ChatGptSettings
+                .is_running(&self.runtime)
+                .is_ok_and(|running| !running)
+        {
             self.start_session = !self.launch_session();
         }
         if let Some(session) = &mut self.session {
@@ -1169,6 +1203,9 @@ impl Host {
         let cloud_speech = settings
             .as_ref()
             .and_then(|settings| settings.cloud_speech.clone());
+        let chatgpt_answer = settings
+            .as_ref()
+            .and_then(|settings| settings.chatgpt_answer.clone());
         let preparation = settings.map(meeting_preparation);
         let Some(process) = Helper::spawn(
             &self
@@ -1196,6 +1233,8 @@ impl Host {
             screen_invalidation: None,
             presentation_request: None,
             presentation_reply: None,
+            last_chatgpt_request: 0,
+            chatgpt_replies: VecDeque::new(),
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -1208,6 +1247,7 @@ impl Host {
             local_answer,
             api_answer,
             cloud_speech,
+            chatgpt_answer,
         })?;
         self.session_changed = false;
         self.local_answer_result = None;
@@ -1254,6 +1294,7 @@ impl Host {
     }
 
     fn reap(&mut self) -> io::Result<()> {
+        self.reap_chatgpt_settings()?;
         if let Some(panel) = &mut self.panel {
             if let Some(process) = panel.process.try_wait()? {
                 let closing = panel.closing.take();
@@ -1313,7 +1354,11 @@ impl Host {
             || self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.process.drained);
+                .is_some_and(|session| session.process.drained)
+            || self
+                .chatgpt_setup
+                .as_ref()
+                .is_some_and(ChatGptSetup::is_drained);
         let checking_previous_helper = (self.desired_visible && self.panel.is_none())
             || (self.start_session && self.session.is_none())
             || (!self.share_replies.is_empty() && self.panel.is_none() && self.session.is_none());
@@ -1332,6 +1377,10 @@ impl Host {
             draining.then_some(Duration::from_millis(10)),
             checking_previous_helper.then_some(HELPER_RETRY),
             panel_deadline.map(|until| until.saturating_duration_since(now)),
+            self.chatgpt_setup
+                .as_ref()
+                .and_then(ChatGptSetup::close_deadline)
+                .map(|until| until.saturating_duration_since(now)),
             share_deadline.map(|until| until.saturating_duration_since(now)),
             self.hotkeys
                 .next_wake()
@@ -1673,7 +1722,11 @@ pub fn run() -> io::Result<()> {
             host.event(event)?;
         }
         host.reconcile()?;
-        if host.quitting && host.panel.is_none() && host.session.is_none() {
+        if host.quitting
+            && host.panel.is_none()
+            && host.session.is_none()
+            && host.chatgpt_setup.is_none()
+        {
             return Ok(());
         }
         run_loop::wait(host.wait_timeout());
