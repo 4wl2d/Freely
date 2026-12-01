@@ -402,6 +402,7 @@ impl PanelView {
 fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .tab_index(0)
         .h(px(28.0))
         .flex()
         .items_center()
@@ -414,6 +415,7 @@ fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div
             rgba(0xffffff12)
         })
         .hover(|style| style.bg(rgba(0xffffff28)))
+        .focus(|style| style.bg(rgba(0x799fff72)))
         .child(label)
 }
 
@@ -583,24 +585,21 @@ impl Render for PanelView {
             .p_4()
             .gap_3()
             .text_color(rgb(0xf2f4f8))
-            .when(presentation_status.is_some(), |panel| {
-                panel
-                    .tab_group()
-                    .on_key_down(|event: &KeyDownEvent, window, cx| {
-                        let key = &event.keystroke;
-                        if key.key == "tab"
-                            && !key.modifiers.platform
-                            && !key.modifiers.alt
-                            && !key.modifiers.control
-                        {
-                            cx.stop_propagation();
-                            if key.modifiers.shift {
-                                window.focus_prev();
-                            } else {
-                                window.focus_next();
-                            }
-                        }
-                    })
+            .tab_group()
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "tab"
+                    && !key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.control
+                {
+                    cx.stop_propagation();
+                    if key.modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                }
             })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
