@@ -240,9 +240,10 @@ impl Drop for ScopeLock {
 #[cfg(test)]
 mod tests {
     use super::{
-        CredentialStoreError, CredentialStoring, WindowsCredentialStore,
-        AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
+        digest, AwsTranscribeCredentialStore, CredentialStoring, Manifest,
+        AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES, INLINE_LIMIT, MANIFEST_BYTES, MAX_PAGES, RECORD_LIMIT,
     };
+    use uuid::Uuid;
 
     #[test]
     fn manifest_distinguishes_inline_and_paged_credentials_and_rejects_bad_bounds() {
