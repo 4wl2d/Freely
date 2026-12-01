@@ -30,9 +30,10 @@ use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     AnswerRouteSelection, AudioSourceActivity, ExportDocument, HintShortcutAvailability,
-    HintShortcutState, MeetingContextSettings, MeetingLanguage, MeetingQuickAction, PanelSnapshot,
-    PresentationPhase, PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction,
-    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    HintShortcutState, MeetingContextSettings, MeetingLanguage, MeetingQuickAction,
+    PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus, Route,
+    ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
+    TranscriptExportFormat,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
@@ -72,6 +73,13 @@ pub(super) struct SavedConnections {
     pub cloud_speech: Option<CloudSpeechSettings>,
 }
 
+#[derive(Default)]
+pub(super) struct PanelOpacitySettings {
+    pub(super) saved: Option<f64>,
+    pub(super) saving: bool,
+    pub(super) error: Option<PanelOpacityError>,
+}
+
 pub struct PanelView {
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub route: Route,
@@ -86,6 +94,7 @@ pub struct PanelView {
     pub(super) grok_build_settings: GrokBuildSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) hint_shortcut: HintShortcutPanel,
+    pub(super) panel_opacity: PanelOpacitySettings,
     pub(super) meeting_context: MeetingContextPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
@@ -125,6 +134,7 @@ impl PanelView {
             grok_build_settings: GrokBuildSettingsPanel::new(connections.grok_build_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             hint_shortcut: HintShortcutPanel::new(hint_shortcut),
+            panel_opacity: PanelOpacitySettings::default(),
             meeting_context: MeetingContextPanel::new(meeting_context),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
@@ -483,6 +493,25 @@ fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> S
 
 impl Render for PanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = colors();
+        let panel = self.render_panel(cx);
+        if colors.needs_content_surface() {
+            // Two eight-point insets retain the total sixteen-point inset
+            // used by the native inputs above the GPUI content.
+            div()
+                .size_full()
+                .p_2()
+                .rounded(px(12.0))
+                .bg(colors.panel_fill())
+                .child(panel.p_2().min_h_0().bg(rgb(colors.panel)))
+        } else {
+            panel.bg(colors.panel_fill())
+        }
+    }
+}
+
+impl PanelView {
+    fn render_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let language = self
             .preparation
             .as_ref()
@@ -630,6 +659,7 @@ impl Render for PanelView {
                     && !self.session_running
                     && !self.hint_shortcut.open
                     && !self.cloud_speech.open
+                    && !self.meeting_context.is_open()
                     && !self.cloud_speech.awaiting_consent()
                     && !self.plan_settings_open()
                     && !self.custom_answers.open
@@ -639,7 +669,7 @@ impl Render for PanelView {
                     header.child(
                         button(
                             "hint-shortcut-settings",
-                            tr("Hint shortcut", "Клавиша подсказки"),
+                            tr("Appearance and shortcuts", "Вид и клавиши"),
                             false,
                         )
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -689,7 +719,6 @@ impl Render for PanelView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(colors().panel_fill())
             .rounded(px(12.0))
             .p_4()
             .gap_3()
@@ -716,6 +745,7 @@ impl Render for PanelView {
                 return panel.child(hint_shortcut::render(
                     &self.hint_shortcut,
                     state,
+                    &self.panel_opacity,
                     language,
                     cx,
                 ));

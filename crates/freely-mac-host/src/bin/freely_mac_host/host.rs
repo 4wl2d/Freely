@@ -22,10 +22,10 @@ use freely_mac_host::protocol::{
     HintShortcutState, LocalAnswerSettingsUpdate, MeetingContextSave, MeetingContextSaveFailure,
     MeetingContextSettings, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
     MeetingQuickAction, MeetingStart, MeetingStartContext, MeetingStartId, MeetingSystemAudio,
-    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
-    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
-    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError,
+    PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot, PassiveFocusReport,
+    PresentationAction, PresentationFailure, PresentationReply, PresentationRequest, Route,
+    ScreenContextAction, ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent,
+    SessionSnapshot, ShellAction, TranscriptExportError, PANEL_OPACITY_CHOICES,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
@@ -91,6 +91,7 @@ struct Panel {
     startup_until: Instant,
     visible: bool,
     hint_shortcut_sent: Option<HintShortcutState>,
+    panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
     screen_request: Option<u64>,
@@ -723,6 +724,16 @@ impl Host {
             Some(result.map(|shortcuts| self.hotkeys.replace_bindings(&shortcuts)));
     }
 
+    fn set_panel_opacity(&mut self, expected: f64, selected: f64) {
+        let result = self
+            .connection_settings_store()
+            .ok_or(PanelOpacityError::Busy)
+            .and_then(|store| save_panel_opacity(store, expected, selected));
+        if let Some(panel) = self.panel.as_mut() {
+            panel.panel_opacity_result = Some(result);
+        }
+    }
+
     fn set_meeting_context(&mut self, edit: MeetingContextSave) {
         let result = self
             .connection_settings_store()
@@ -874,6 +885,9 @@ impl Host {
             }
             PanelEvent::SetHintShortcut { expected, selected } if panel.visible => {
                 self.set_hint_shortcut(expected, selected)
+            }
+            PanelEvent::SetPanelOpacity { expected, selected } if panel.visible => {
+                self.set_panel_opacity(expected, selected)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1346,6 +1360,15 @@ impl Host {
                         self.hint_shortcut_result = None;
                     }
                 }
+                if let Some(result) = panel.panel_opacity_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::PanelOpacityResult(result))
+                        .unwrap_or(true)
+                    {
+                        panel.panel_opacity_result = None;
+                    }
+                }
                 if let Some(result) = &panel.meeting_context_result {
                     if panel
                         .process
@@ -1464,6 +1487,9 @@ impl Host {
         let meeting_context = settings
             .as_ref()
             .map(|settings| MeetingContextSettings::from_preferences(&settings.preferences));
+        let panel_opacity = settings
+            .as_ref()
+            .map(|settings| settings.preferences.overlay.opacity);
         let preparation = settings.map(meeting_preparation);
         let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
@@ -1486,6 +1512,7 @@ impl Host {
             startup_until: Instant::now() + STARTUP_TIMEOUT,
             visible: false,
             hint_shortcut_sent: hint_shortcut,
+            panel_opacity_result: None,
             closing: None,
             export_failure: None,
             screen_request: None,
@@ -1507,6 +1534,7 @@ impl Host {
             session_running: self.session.is_some(),
             focus_question: false,
             hint_shortcut,
+            panel_opacity,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             local_answer,
@@ -1712,6 +1740,37 @@ fn serve_one(stream: UnixStream, events: &EventSender) -> io::Result<()> {
         .send(Event::Request(request, stream))
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+fn save_panel_opacity(
+    store: &DesktopSettingsStore,
+    expected: f64,
+    selected: f64,
+) -> Result<f64, PanelOpacityError> {
+    if !PANEL_OPACITY_CHOICES.contains(&selected) {
+        return Err(PanelOpacityError::InvalidSelection);
+    }
+    let mut writer = store.open_writer().map_err(|_| PanelOpacityError::Busy)?;
+    let mut settings = store
+        .read_existing()
+        .map_err(|_| PanelOpacityError::SaveFailed)?;
+    let previous = settings.preferences.overlay.opacity;
+    if previous != expected {
+        return Err(PanelOpacityError::ReloadRequired);
+    }
+    if previous == selected {
+        return Ok(previous);
+    }
+    settings.preferences.overlay.opacity = selected;
+    let saved = writer.save(&settings).is_ok();
+    match store
+        .read_existing()
+        .map(|settings| settings.preferences.overlay.opacity)
+    {
+        Ok(opacity) if saved && opacity == selected => Ok(opacity),
+        Ok(opacity) if !saved && opacity == previous => Err(PanelOpacityError::SaveFailed),
+        _ => Err(PanelOpacityError::ReloadRequired),
+    }
 }
 
 fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
@@ -2052,7 +2111,7 @@ pub fn run() -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod answer_settings_tests {
+mod desktop_settings_tests {
     use super::*;
     use freely_mac_host::protocol::AnswerRouteSelection;
     use freely_storage::{
@@ -2219,6 +2278,31 @@ mod answer_settings_tests {
         let settings = store.read_existing().unwrap();
         assert!(settings.custom_answer.is_none());
         assert_eq!(settings.api_answer, Some(api));
+    }
+
+    #[test]
+    fn saving_panel_opacity_compares_the_existing_setting_and_keeps_other_preferences() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        settings.preferences.overlay.opacity = 0.42;
+        settings.preferences.audio.speech_language = "ru".into();
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        assert_eq!(
+            save_panel_opacity(&store, 0.94, 0.85),
+            Err(PanelOpacityError::ReloadRequired)
+        );
+        assert_eq!(
+            save_panel_opacity(&store, 0.42, 0.34),
+            Err(PanelOpacityError::InvalidSelection)
+        );
+        assert_eq!(store.read_existing().unwrap(), settings);
+
+        assert_eq!(save_panel_opacity(&store, 0.42, 0.85), Ok(0.85));
+        settings.preferences.overlay.opacity = 0.85;
+        assert_eq!(store.read_existing().unwrap(), settings);
     }
 
     #[test]

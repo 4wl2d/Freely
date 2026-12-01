@@ -94,6 +94,10 @@ pub enum Message {
         expected: Option<ShortcutChord>,
         selected: Option<ShortcutChord>,
     },
+    SetPanelOpacity {
+        expected: f64,
+        selected: f64,
+    },
     MeetingContext(MeetingContextAction),
     DownloadModel,
     CancelModel,
@@ -129,6 +133,7 @@ struct InitialPanel {
     connections: SavedConnections,
     focus_question: bool,
     hint_shortcut: Option<HintShortcutState>,
+    panel_opacity: Option<f64>,
     passive_probe: Option<PassiveProbe>,
 }
 
@@ -141,6 +146,7 @@ pub fn run() -> anyhow::Result<()> {
         session_running,
         focus_question,
         hint_shortcut,
+        panel_opacity,
         probe_passive,
         preparation,
         local_answer,
@@ -174,6 +180,7 @@ pub fn run() -> anyhow::Result<()> {
         },
         focus_question,
         hint_shortcut,
+        panel_opacity,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
     let (send, messages) = mpsc::unbounded_channel();
@@ -271,7 +278,8 @@ async fn serve(
         let watch_send = send.clone();
         let window_appearance = window.update(cx, |view, window, cx| {
             view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
-            appearance::refresh(&panel.window, mtm);
+            view.panel_opacity.saved = initial.panel_opacity;
+            appearance::refresh(&panel.window, mtm, initial.panel_opacity);
             cx.notify();
             window.observe_window_appearance(move |_, _| {
                 let _ = watch_send.send(Message::RefreshAppearance);
@@ -312,9 +320,25 @@ async fn serve(
         }
         match message {
             Message::RefreshAppearance => {
-                if appearance::refresh(&panel.window, mtm) {
-                    window.update(cx, |_, _, cx| cx.notify())?;
-                }
+                window.update(cx, |view, _, cx| {
+                    if appearance::refresh(&panel.window, mtm, view.panel_opacity.saved) {
+                        cx.notify();
+                    }
+                })?;
+            }
+            Message::SetPanelOpacity { expected, selected } => {
+                publish(&PanelEvent::SetPanelOpacity { expected, selected })?;
+            }
+            Message::Command(PanelCommand::PanelOpacityResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    view.panel_opacity.saving = false;
+                    view.panel_opacity.error = result.err();
+                    if let Ok(opacity) = result {
+                        view.panel_opacity.saved = Some(opacity);
+                        appearance::refresh(&panel.window, mtm, Some(opacity));
+                    }
+                    cx.notify();
+                })?;
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 export_dialog.cancel();

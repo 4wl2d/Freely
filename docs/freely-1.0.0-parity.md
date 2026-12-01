@@ -30,6 +30,8 @@ The intake carried forward 115 changed paths, including the existing `.gitignore
 | Separate Presentation | macOS and Windows have dedicated outputs for an explicitly selected external window. Composition uses the source frames and a separately approved completed answer. Both whole-display locks require output teardown and native visibility checks. | Native source loss, restart behavior and output isolation, with recipient checks in Meet, Zoom and Teams. |
 | Installation | The [native matrix](../.github/workflows/rust.yml) builds GPUI, native packages and installer provenance. The unsigned [Windows MSI jobs on 622e6a1](https://github.com/4wl2d/Freely/actions/runs/46637874646) installed each architecture, drew two frames and loaded packaged ONNX Runtime. The hosted x64 check used Windows Server. | Signed packages on the minimum client OS and clean upgrade. |
 
+On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%. An older setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.

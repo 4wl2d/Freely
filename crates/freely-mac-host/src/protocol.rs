@@ -322,6 +322,8 @@ pub enum PanelCommand {
         focus_question: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hint_shortcut: Option<HintShortcutState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel_opacity: Option<f64>,
         probe_passive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
@@ -360,6 +362,7 @@ pub enum PanelCommand {
     LocalSpeechModelResult(Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>),
     HintShortcutStatus(HintShortcutState),
     HintShortcutResult(Result<(), HintShortcutError>),
+    PanelOpacityResult(Result<f64, PanelOpacityError>),
     MeetingContextResult(Result<MeetingContextSettings, MeetingContextSaveFailure>),
     ChatGptSettings {
         request_id: u64,
@@ -397,6 +400,10 @@ pub enum PanelEvent {
         expected: Option<freely_storage::ShortcutChord>,
         selected: Option<freely_storage::ShortcutChord>,
     },
+    SetPanelOpacity {
+        expected: f64,
+        selected: f64,
+    },
     SaveMeetingContext(MeetingContextSave),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
@@ -418,6 +425,17 @@ pub enum PanelEvent {
     Presentation(PresentationRequest),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
+}
+
+pub const PANEL_OPACITY_CHOICES: [f64; 3] = [0.85, 0.94, 1.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelOpacityError {
+    InvalidSelection,
+    Busy,
+    SaveFailed,
+    ReloadRequired,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +604,7 @@ mod tests {
             Some(PanelCommand::Show {
                 preparation: None,
                 api_answer: None,
+                panel_opacity: None,
                 ..
             })
         ));

@@ -1,17 +1,23 @@
-use super::{preparation, PanelView};
+use super::{preparation, PanelOpacitySettings, PanelView};
 use crate::appearance::colors;
 use crate::Message;
 use freely_mac_host::protocol::{
     HintShortcutAvailability, HintShortcutError, HintShortcutState, MeetingLanguage,
-    HINT_SHORTCUT_CHOICES,
+    PanelOpacityError, HINT_SHORTCUT_CHOICES, PANEL_OPACITY_CHOICES,
 };
 use gpui::{div, prelude::*, rgb, Context, Div};
 
-pub(super) struct HintShortcutPanel {
-    pub(super) state: Option<HintShortcutState>,
-    pub(super) open: bool,
-    pub(super) saving: bool,
-    pub(super) error: Option<HintShortcutError>,
+pub(crate) struct HintShortcutPanel {
+    pub(crate) state: Option<HintShortcutState>,
+    pub(crate) open: bool,
+    pub(crate) saving: bool,
+    pub(crate) error: Option<HintShortcutError>,
+}
+
+impl PanelOpacitySettings {
+    fn can_save(&self) -> bool {
+        !self.saving && self.error != Some(PanelOpacityError::ReloadRequired)
+    }
 }
 
 impl HintShortcutPanel {
@@ -32,6 +38,7 @@ impl HintShortcutPanel {
 pub(super) fn render(
     settings: &HintShortcutPanel,
     state: HintShortcutState,
+    opacity: &PanelOpacitySettings,
     language: MeetingLanguage,
     cx: &Context<PanelView>,
 ) -> Div {
@@ -61,6 +68,14 @@ pub(super) fn render(
         .child(
             div()
                 .text_xl()
+                .child(tr("Appearance and shortcuts", "Вид и клавиши")),
+        )
+        .when_some(opacity.saved, |panel, saved| {
+            panel.child(render_opacity(opacity, saved, language, cx))
+        })
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(tr("Hint shortcut", "Клавиша подсказки")),
         )
         .child(div().text_sm().child(status))
@@ -152,4 +167,89 @@ pub(super) fn render(
                 }),
             ),
         ))
+}
+
+fn render_opacity(
+    settings: &PanelOpacitySettings,
+    saved: f64,
+    language: MeetingLanguage,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |english, russian| preparation::text(language, english, russian);
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!(
+            "{} · {:.0}%",
+            tr("Backdrop opacity", "Непрозрачность фона"),
+            saved * 100.0,
+        )))
+        .child(
+            div().flex().flex_wrap().gap_2().children(
+                PANEL_OPACITY_CHOICES
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, selected)| {
+                        let button = preparation::option(
+                            ("panel-opacity-choice", index),
+                            format!("{:.0}%", selected * 100.0),
+                            saved == selected,
+                        );
+                        if saved == selected || !settings.can_save() {
+                            return button.tab_stop(false).cursor_default();
+                        }
+                        button.on_click(cx.listener(move |view, _, _, cx| {
+                            let opacity = &mut view.panel_opacity;
+                            if view.session_running
+                                || !view.hint_shortcut.open
+                                || opacity.saved != Some(saved)
+                                || !opacity.can_save()
+                            {
+                                return;
+                            }
+                            opacity.saving = view
+                                .send
+                                .send(Message::SetPanelOpacity {
+                                    expected: saved,
+                                    selected,
+                                })
+                                .is_ok();
+                            opacity.error = None;
+                            cx.notify();
+                        }))
+                    }),
+            ),
+        )
+        .when(colors().force_solid && saved < 1.0, |section| {
+            section.child(div().text_sm().child(tr(
+                "macOS accessibility settings currently use a solid backdrop.",
+                "Настройки универсального доступа macOS сейчас делают фон сплошным.",
+            )))
+        })
+        .when(settings.saving, |section| {
+            section.child(div().text_sm().child(tr("Saving…", "Сохраняем…")))
+        })
+        .when_some(settings.error, |section, error| {
+            let message = match error {
+                PanelOpacityError::InvalidSelection | PanelOpacityError::SaveFailed => tr(
+                    "Could not save the backdrop opacity. Try again.",
+                    "Не удалось сохранить непрозрачность фона. Повторите попытку.",
+                ),
+                PanelOpacityError::Busy => tr(
+                    "Settings are busy. Try again from meeting preparation.",
+                    "Настройки заняты. Повторите из подготовки к встрече.",
+                ),
+                PanelOpacityError::ReloadRequired => tr(
+                    "Hide and reopen Freely to reload the saved opacity.",
+                    "Скройте и снова откройте Freely, чтобы перечитать непрозрачность.",
+                ),
+            };
+            section.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(colors().danger))
+                    .child(message),
+            )
+        })
 }

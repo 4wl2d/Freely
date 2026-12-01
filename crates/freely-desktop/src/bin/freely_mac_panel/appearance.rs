@@ -1,5 +1,6 @@
 use crate::run::Message;
 use block2::RcBlock;
+use freely_mac_host::protocol::PANEL_OPACITY_CHOICES;
 use freely_platform_mac::panel::{
     query_accessibility_display_prefs, set_floating_panel_background,
 };
@@ -15,11 +16,14 @@ use std::cell::Cell;
 use std::ptr::NonNull;
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const PREVIEW_OPACITY: f64 = 217.0 / 255.0;
+
+#[derive(Clone, Copy, PartialEq)]
 struct Appearance {
     dark: bool,
     contrast: bool,
-    translucent: bool,
+    force_solid: bool,
+    opacity: f64,
 }
 
 thread_local! {
@@ -39,7 +43,8 @@ pub(super) struct Colors {
     selected: u32,
     hover: u32,
     outline: u32,
-    translucent: bool,
+    pub force_solid: bool,
+    opacity: f64,
 }
 
 impl Appearance {
@@ -74,7 +79,8 @@ impl Appearance {
             selected,
             hover,
             outline,
-            translucent: self.translucent,
+            force_solid: self.force_solid,
+            opacity: self.opacity,
         }
     }
 }
@@ -86,7 +92,8 @@ pub(super) fn colors() -> Colors {
             .unwrap_or(Appearance {
                 dark: true,
                 contrast: false,
-                translucent: true,
+                force_solid: false,
+                opacity: PREVIEW_OPACITY,
             })
             .colors()
     })
@@ -94,8 +101,15 @@ pub(super) fn colors() -> Colors {
 
 impl Colors {
     pub fn panel_fill(self) -> Rgba {
-        let alpha = if self.translucent { 0xd9 } else { 0xff };
-        rgba((self.panel << 8) | alpha)
+        let mut fill = rgb(self.panel);
+        fill.a = self.opacity as f32;
+        fill
+    }
+
+    /// Existing low-opacity values keep their exact backdrop. Give that
+    /// backdrop an opaque inset for text rather than rewriting the setting.
+    pub fn needs_content_surface(self) -> bool {
+        self.opacity < PANEL_OPACITY_CHOICES[0]
     }
 
     pub fn style_control(self, control: Stateful<Div>, selected: bool) -> Stateful<Div> {
@@ -128,17 +142,19 @@ impl Colors {
     }
 }
 
-pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker) -> bool {
+pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker, saved: Option<f64>) -> bool {
     let preferences = query_accessibility_display_prefs();
     // Rank the base tones through AppKit, including the high-contrast Aqua variants.
     let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
     let matched = window
         .effectiveAppearance()
         .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names));
+    let force_solid = preferences.increase_contrast || preferences.reduce_transparency;
     let appearance = Appearance {
         dark: matched.as_deref() == Some(names[1]),
         contrast: preferences.increase_contrast,
-        translucent: !preferences.increase_contrast && !preferences.reduce_transparency,
+        force_solid,
+        opacity: effective_opacity(saved, force_solid),
     };
     let changed = APPEARANCE.with(|current| current.replace(Some(appearance)) != Some(appearance));
     if changed {
@@ -150,9 +166,34 @@ pub(super) fn refresh(window: &NSWindow, mtm: MainThreadMarker) -> bool {
             component(0),
             1.0,
         );
-        set_floating_panel_background(window, appearance.translucent, &background, mtm);
+        set_floating_panel_background(window, appearance.opacity < 1.0, &background, mtm);
     }
     changed
+}
+
+fn effective_opacity(saved: Option<f64>, force_solid: bool) -> f64 {
+    if force_solid {
+        return 1.0;
+    }
+    saved
+        .filter(|opacity| (0.35..=1.0).contains(opacity))
+        .unwrap_or(PREVIEW_OPACITY)
+}
+
+#[test]
+fn system_opacity_override_preserves_the_saved_backdrop() {
+    let saved = Some(0.35);
+    let selected = |force_solid| Appearance {
+        dark: false,
+        contrast: false,
+        force_solid,
+        opacity: effective_opacity(saved, force_solid),
+    };
+    let regular = selected(false).colors();
+    assert_eq!(regular.panel_fill().a, 0.35);
+    assert!(regular.needs_content_surface());
+    assert_eq!(selected(true).colors().panel_fill().a, 1.0);
+    assert_eq!(selected(false).colors().panel_fill().a, 0.35);
 }
 
 pub(super) struct DisplayOptionsWatch {
