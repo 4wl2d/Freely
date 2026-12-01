@@ -323,6 +323,22 @@ pub(super) fn listen(
     }
 }
 
+pub(super) fn show_created_panel(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp) -> Result<()> {
+    let already_handled = view.update(cx, |view, _| {
+        view.display_share.as_ref().is_some_and(|owner| {
+            // A simultaneous native Show can complete first. A subsequent
+            // Hide owns a newer generation and invalidates this launch request.
+            owner.mode() == DisplayShareMode::Inactive || owner.hide_generation != 0
+        })
+    })?;
+    if already_handled {
+        return Ok(());
+    }
+    complete_command(view, cx, Command::Show)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("Could not show the hidden Freely panel ({error:?})"))
+}
+
 fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: Command) -> Reply {
     let mut native = view
         .update(cx, |view, cx| view.apply_privacy_command(command, cx))

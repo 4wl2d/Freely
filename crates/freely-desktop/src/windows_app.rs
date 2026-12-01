@@ -12,6 +12,7 @@ mod grok_build_settings;
 mod hidden_idle;
 mod hotkey;
 mod meeting_context;
+mod panel_process;
 mod presentation;
 mod screen_context;
 mod session;
@@ -36,8 +37,8 @@ use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
-    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareStore,
-    InterfaceLanguage, PreferencesError, SystemAudioScope,
+    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareMode,
+    DisplayShareStore, InterfaceLanguage, PreferencesError, SystemAudioScope,
 };
 use freely_stt::ModelInstallError;
 use gpui::{
@@ -156,7 +157,7 @@ fn launch(smoke_output: Option<PathBuf>) -> Result<()> {
     if smoke_output.is_some() && owner.mode().is_hidden() {
         bail!("Display sharing prevents the visible Windows smoke test");
     }
-    run(smoke_output, &directory, owner)
+    run(smoke_output, &directory, owner, false)
 }
 
 fn headless_privacy_command(
@@ -170,12 +171,14 @@ fn headless_privacy_command(
     match DisplayShareStore::open(&directory) {
         Ok(mut owner) => {
             if matches!(command, PrivacyCommand::Show) {
-                if !owner.show()? {
+                if owner.mode() != DisplayShareMode::AwaitingShow {
                     return display_share_owner::report_reply(Err(
                         display_share_control::ControlFailure::Rejected,
                     ));
                 }
-                return run(None, &directory, owner);
+                // A new panel must be created under the persisted reveal guard.
+                // The normal Show transaction records Inactive after native reveal.
+                return run(None, &directory, owner, true);
             }
             display_share_owner::report_reply(display_share_owner::without_owner(
                 command, &mut owner,
@@ -190,7 +193,12 @@ fn headless_privacy_command(
     }
 }
 
-fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore) -> Result<()> {
+fn run(
+    smoke_output: Option<PathBuf>,
+    directory: &Path,
+    owner: DisplayShareStore,
+    requested_show: bool,
+) -> Result<()> {
     let is_smoke = smoke_output.is_some();
     let visible = !owner.mode().is_hidden();
     freely_platform_win::screen_capture::set_screen_captures_blocked(!visible);
@@ -299,6 +307,27 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
                 window.activate_window();
                 window.refresh();
             });
+        }
+        if requested_show {
+            let view = match handle.update(cx, |_, _, cx| cx.weak_entity()) {
+                Ok(view) => view,
+                Err(error) => {
+                    *launch_outcome.borrow_mut() =
+                        Some(Err(error.context("preparing the hidden Freely panel")));
+                    cx.quit();
+                    return;
+                }
+            };
+            let launch_outcome = Rc::clone(&launch_outcome);
+            cx.spawn(async move |cx| {
+                // Native reveal can synchronously dispatch window messages. Run
+                // it after the current GPUI App borrow has been released.
+                if let Err(error) = display_share_owner::show_created_panel(&view, cx) {
+                    *launch_outcome.borrow_mut() = Some(Err(error));
+                    let _ = cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         }
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {
