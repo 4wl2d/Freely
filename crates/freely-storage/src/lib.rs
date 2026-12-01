@@ -1,9 +1,11 @@
 mod desktop_settings;
+mod local_answer;
 pub mod preferences;
 pub mod shortcuts;
 pub mod store;
 
 pub use desktop_settings::*;
+pub use local_answer::*;
 pub use preferences::*;
 pub use shortcuts::*;
 pub use store::*;

@@ -1,3 +1,4 @@
+use crate::local_answer::{local_answer_origin, valid_local_model_id, LocalAnswerSettings};
 use crate::preferences::{
     AiPreferences, AppPreferences, AudioPreferences, ConnectionMethod, OverlayPreferences,
     PanelPreferences, PreferencesError, UserProfile, CURRENT_SCHEMA_VERSION,
@@ -37,6 +38,8 @@ pub struct DesktopSettings {
     format: String,
     schema_version: u32,
     pub interface_language: InterfaceLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_answer: Option<LocalAnswerSettings>,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
 }
@@ -52,6 +55,7 @@ impl Default for DesktopSettings {
             format: DESKTOP_SETTINGS_FORMAT.to_owned(),
             schema_version: DESKTOP_SETTINGS_SCHEMA_VERSION,
             interface_language: InterfaceLanguage::default(),
+            local_answer: None,
             preferences,
         }
     }
@@ -66,6 +70,14 @@ impl DesktopSettings {
             || speech_language.len() > 64
             || speech_language.chars().any(char::is_control)
         {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        if self.local_answer.as_ref().is_some_and(|connection| {
+            !valid_local_model_id(&connection.model)
+                || connection.endpoint.len() > 1_024
+                || connection.endpoint.chars().any(char::is_control)
+                || local_answer_origin(&connection.endpoint).is_none()
+        }) {
             return Err(PreferencesError::InvalidConfiguration);
         }
         Ok(())

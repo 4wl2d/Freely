@@ -7,6 +7,8 @@ use crate::types::{
     LlmError, LlmEvent, LlmEventStream, LlmIncompleteReason, LlmProviding, LlmRequest,
     SharedRequestBudget, XaiError,
 };
+pub use freely_storage::LocalAnswerProfile;
+use freely_storage::{local_answer_origin, valid_local_model_id};
 use reqwest::{Method, Response, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashSet;
@@ -16,29 +18,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::timeout;
-use url::{Host, Url};
+use url::Url;
 
 const CHAT: &str = "/v1/chat/completions";
 const MAX_METADATA_BYTES: usize = 1_024 * 1_024;
 const MAX_MODELS: usize = 2_000;
 const MAX_TEXT_BYTES: usize = 128 * 1_024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalAnswerProfile {
-    Ollama,
-    LmStudio,
-    LlamaServer,
-}
-
-impl LocalAnswerProfile {
-    pub const fn default_endpoint(self) -> &'static str {
-        match self {
-            Self::Ollama => "http://127.0.0.1:11434",
-            Self::LmStudio => "http://127.0.0.1:1234",
-            Self::LlamaServer => "http://127.0.0.1:9931",
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct LocalAnswerConfiguration {
@@ -134,7 +119,7 @@ impl LocalAnswerConnection {
         endpoint: &str,
         credentials: Option<Arc<dyn CredentialStoring>>,
     ) -> Result<Self, LocalAnswerError> {
-        let origin = local_origin(endpoint)?;
+        let origin = local_answer_origin(endpoint).ok_or(LocalAnswerError::InvalidEndpoint)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -189,7 +174,11 @@ impl LocalAnswerConnection {
             }
         };
         let mut seen = HashSet::with_capacity(ids.len().min(MAX_MODELS));
-        if ids.len() > MAX_MODELS || ids.iter().any(|id| !valid_model_id(id) || !seen.insert(id)) {
+        if ids.len() > MAX_MODELS
+            || ids
+                .iter()
+                .any(|id| !valid_local_model_id(id) || !seen.insert(id))
+        {
             return Err(LocalAnswerError::MalformedResponse);
         }
         Ok(ids)
@@ -386,32 +375,6 @@ async fn generate(
     stream::receive(http, output).await
 }
 
-fn local_origin(endpoint: &str) -> Result<Url, LocalAnswerError> {
-    let mut origin = Url::parse(endpoint).map_err(|_| LocalAnswerError::InvalidEndpoint)?;
-    if origin.scheme() != "http"
-        || !origin.username().is_empty()
-        || origin.password().is_some()
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-        || !matches!(origin.path(), "/" | "/v1" | "/v1/")
-        || endpoint.contains(['@', '\\'])
-    {
-        return Err(LocalAnswerError::InvalidEndpoint);
-    }
-    match origin.host() {
-        Some(Host::Ipv4(ip)) if ip.is_loopback() => {}
-        Some(Host::Ipv6(ip)) if ip.is_loopback() => {}
-        Some(Host::Domain("localhost")) => {
-            origin
-                .set_host(Some("127.0.0.1"))
-                .map_err(|_| LocalAnswerError::InvalidEndpoint)?;
-        }
-        _ => return Err(LocalAnswerError::InvalidEndpoint),
-    }
-    origin.set_path("/");
-    Ok(origin)
-}
-
 fn check_status(response: &Response) -> Result<(), LocalAnswerError> {
     let status = response.status();
     match status {
@@ -433,10 +396,6 @@ fn has_content_type(response: &Response, expected: &str) -> bool {
         .and_then(|header| header.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-fn valid_model_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
 fn cloud_model_name(value: &str) -> bool {
@@ -500,7 +459,7 @@ impl ChatRequest<'_> {
         if request.image.is_some() {
             return Err(LocalAnswerError::UnsupportedImage);
         }
-        if !valid_model_id(&configuration.model)
+        if !valid_local_model_id(&configuration.model)
             || !(1..=32_768).contains(&configuration.normal_output_tokens)
             || !(1..=32_768).contains(&configuration.detailed_output_tokens)
             || configuration.context_limit == 0

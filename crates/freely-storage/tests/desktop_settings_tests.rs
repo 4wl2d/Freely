@@ -1,6 +1,7 @@
 use freely_storage::{
-    AppPreferences, DesktopSettings, DesktopSettingsStore, InterfaceLanguage, PreferencesError,
-    SystemAudioScope, DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
+    AppPreferences, DesktopSettings, DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile,
+    LocalAnswerSettings, PreferencesError, SystemAudioScope, DESKTOP_SETTINGS_FORMAT,
+    DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -161,4 +162,43 @@ fn unreadable_settings_are_preserved_on_save_and_clear() {
         Err(PreferencesError::StorageUnavailable)
     );
     assert_eq!(fs::read(contents).unwrap(), b"keep this");
+}
+
+#[test]
+fn desktop_local_answer_is_optional_and_preserves_the_server_model_id() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = DesktopSettings::default();
+    writer.save(&settings).unwrap();
+    let raw: Value = serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert!(raw.get("localAnswer").is_none());
+    assert_eq!(store.read_existing().unwrap().local_answer, None);
+
+    let connection = LocalAnswerSettings {
+        profile: LocalAnswerProfile::LmStudio,
+        endpoint: "http://localhost:1234/v1/".into(),
+        model: "  Publisher/Model@α  ".into(),
+    };
+    settings.local_answer = Some(connection.clone());
+    writer.save(&settings).unwrap();
+    for endpoint in [
+        "https://example.invalid/v1",
+        "http://name:key@127.0.0.1:1234",
+        "http://127.0.0.1:1234/?key=secret",
+    ] {
+        settings.local_answer.as_mut().unwrap().endpoint = endpoint.into();
+        assert_eq!(
+            writer.save(&settings),
+            Err(PreferencesError::InvalidConfiguration)
+        );
+        assert_eq!(
+            store.read_existing().unwrap().local_answer.as_ref(),
+            Some(&connection)
+        );
+    }
+
+    settings.local_answer = None;
+    writer.save(&settings).unwrap();
+    assert_eq!(store.read_existing().unwrap().local_answer, None);
 }
