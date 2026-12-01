@@ -13,8 +13,8 @@ use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
     MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, Route, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
-    TranscriptExportError,
+    PassiveFocusReport, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage,
@@ -75,6 +75,9 @@ struct Panel {
     visible: bool,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
+    screen_request: Option<u64>,
+    screen_reply: Option<ScreenContextReply>,
+    screen_invalidation: Option<ScreenContextReply>,
 }
 
 struct Session {
@@ -84,6 +87,8 @@ struct Session {
     ui_sent: Option<u64>,
     ui_applied: Option<u64>,
     export_panel_revision: Option<u64>,
+    screen_owner: Option<u64>,
+    screen_revoke_pending: bool,
 }
 
 struct Host {
@@ -657,6 +662,50 @@ impl Host {
             PanelEvent::ConfirmApiImageInput(connection) => {
                 self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
             }
+            PanelEvent::ScreenContext(request) if panel.visible => {
+                let request_id = request.request_id;
+                let route = request.route.clone();
+                let clears_previous = matches!(
+                    &request.action,
+                    ScreenContextAction::Revoke | ScreenContextAction::Preview { .. }
+                );
+                panel.screen_request = Some(request_id);
+                panel.screen_reply = None;
+                let allowed = DESKTOP_RELEASE
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.session_snapshot.screen_context.as_ref() == Some(&route);
+                let forwarded = allowed
+                    && self.session.as_mut().is_some_and(|session| {
+                        if session.end_requested
+                            || session.screen_revoke_pending
+                            || session
+                                .screen_owner
+                                .is_some_and(|owner| owner != panel.revision)
+                        {
+                            return false;
+                        }
+                        let sent = session
+                            .process
+                            .send(SessionCommand::ScreenContext {
+                                panel_revision: panel.revision,
+                                request,
+                            })
+                            .unwrap_or(false);
+                        if sent {
+                            session.screen_owner = Some(panel.revision);
+                        } else if clears_previous && session.screen_owner == Some(panel.revision) {
+                            session.screen_revoke_pending = true;
+                        }
+                        sent
+                    });
+                if !forwarded {
+                    panel.screen_reply = Some(ScreenContextReply {
+                        request_id,
+                        route,
+                        result: Err(ScreenContextFailure::Unavailable),
+                    });
+                }
+            }
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -700,6 +749,30 @@ impl Host {
                     session.ui_applied = Some(revision);
                 }
             }
+            SessionEvent::ScreenContext {
+                panel_revision,
+                reply,
+            } => {
+                if !session.end_requested
+                    && session.screen_owner == Some(panel_revision)
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.session_snapshot.screen_context.as_ref() == Some(&reply.route)
+                {
+                    if let Some(panel) = self.panel.as_mut().filter(|panel| {
+                        panel.revision == panel_revision
+                            && panel.visible
+                            && panel.closing.is_none()
+                            && (reply.request_id == 0
+                                || panel.screen_request == Some(reply.request_id))
+                    }) {
+                        if reply.request_id == 0 {
+                            panel.screen_invalidation = Some(reply);
+                        } else {
+                            panel.screen_reply = Some(reply);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -724,6 +797,25 @@ impl Host {
             if session.end_requested && !session.end_sent {
                 session.end_sent = session.process.send(SessionCommand::End).unwrap_or(true);
             }
+            if let Some(panel_revision) = session.screen_owner {
+                let still_visible = !session.end_requested
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.panel.as_ref().is_some_and(|panel| {
+                        panel.revision == panel_revision && panel.visible && panel.closing.is_none()
+                    });
+                if (!still_visible || session.screen_revoke_pending)
+                    && session
+                        .process
+                        .send(SessionCommand::RevokeScreenContext {
+                            panel_revision,
+                            retire_panel: !still_visible,
+                        })
+                        .unwrap_or(true)
+                {
+                    session.screen_owner = None;
+                    session.screen_revoke_pending = false;
+                }
+            }
         }
 
         if self.desired_visible && self.panel.is_none() {
@@ -741,6 +833,9 @@ impl Host {
         }
         if let Some(panel) = &mut self.panel {
             if let Some(closing) = &mut panel.closing {
+                panel.screen_reply = None;
+                panel.screen_request = None;
+                panel.screen_invalidation = None;
                 if now >= closing.until && !closing.forced {
                     // Only this child's owned handle can be terminated. Reaping still gates Show.
                     closing.forced = true;
@@ -818,6 +913,34 @@ impl Host {
                         panel.export_failure = None;
                     }
                 }
+                let current_route = (self.shell.display_share() == DisplayShare::Inactive
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.end_requested))
+                .then_some(self.session_snapshot.screen_context.as_ref())
+                .flatten();
+                if let Some(reply) = &panel.screen_invalidation {
+                    if current_route != Some(&reply.route)
+                        || panel
+                            .process
+                            .send(PanelCommand::ScreenContext(reply.clone()))
+                            .unwrap_or(true)
+                    {
+                        panel.screen_invalidation = None;
+                    }
+                }
+                if let Some(reply) = &panel.screen_reply {
+                    if current_route != Some(&reply.route)
+                        || panel
+                            .process
+                            .send(PanelCommand::ScreenContext(reply.clone()))
+                            .unwrap_or(true)
+                    {
+                        panel.screen_reply = None;
+                        panel.screen_request = None;
+                    }
+                }
             }
         }
         self.reply_to_display_share();
@@ -869,6 +992,9 @@ impl Host {
             visible: false,
             closing: None,
             export_failure: None,
+            screen_request: None,
+            screen_reply: None,
+            screen_invalidation: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -907,6 +1033,8 @@ impl Host {
                     ui_sent: None,
                     ui_applied: None,
                     export_panel_revision: None,
+                    screen_owner: None,
+                    screen_revoke_pending: false,
                 })
             }
             Ok(None) => return false,

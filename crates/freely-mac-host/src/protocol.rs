@@ -279,6 +279,7 @@ pub enum SessionCommand {
     },
     RevokeScreenContext {
         panel_revision: u64,
+        retire_panel: bool,
     },
     End,
     SaveTranscriptAndEnd(TranscriptExport),

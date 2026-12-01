@@ -41,7 +41,7 @@ pub enum ScreenContextAction {
     Revoke,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ScreenContextReply {
     pub request_id: u64,
     pub route: ScreenContextRoute,
@@ -57,7 +57,7 @@ impl fmt::Debug for ScreenContextReply {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenContextData {
     Sources(Vec<ScreenContextSource>),
@@ -67,14 +67,14 @@ pub enum ScreenContextData {
     Revoked,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ScreenContextSource {
     pub id: String,
     pub label: String,
     pub is_display: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ScreenContextPreview {
     pub preview_id: String,
     pub source_id: String,
@@ -92,4 +92,48 @@ pub enum ScreenContextFailure {
     PreviewTooLarge,
     Stale,
     EmptyQuestion,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{read_message, write_message, SessionEvent};
+
+    #[test]
+    fn preview_fits_the_ipc_budget_and_debug_omits_pixels() {
+        let preview = ScreenContextPreview {
+            preview_id: "preview-fixture".into(),
+            source_id: "window:100:20".into(),
+            width: 520,
+            height: 360,
+            png_base64: "A".repeat(MAX_SCREEN_PREVIEW_PNG_BYTES.div_ceil(3) * 4),
+        };
+        let reply = ScreenContextReply {
+            request_id: 2,
+            route: ScreenContextRoute {
+                session_id: "session-fixture".into(),
+                provider: "OpenAI".into(),
+                model: "exact-model".into(),
+            },
+            result: Ok(ScreenContextData::Preview(preview)),
+        };
+        let event = SessionEvent::ScreenContext {
+            panel_revision: 7,
+            reply,
+        };
+        let mut frame = Vec::new();
+        write_message(&mut frame, &event).unwrap();
+        let parsed = read_message::<SessionEvent>(&mut &frame[..]).unwrap();
+        assert!(matches!(
+            &parsed,
+            Some(SessionEvent::ScreenContext { panel_revision: 7, reply })
+                if matches!(&reply.result, Ok(ScreenContextData::Preview(image))
+                    if image.preview_id == "preview-fixture"
+                    && image.png_base64.len() == MAX_SCREEN_PREVIEW_PNG_BYTES.div_ceil(3) * 4)
+        ));
+        let description = format!("{parsed:?}");
+        assert!(!description.contains("AAAA"));
+        assert!(!description.contains("preview-fixture"));
+        assert!(!description.contains("exact-model"));
+    }
 }
