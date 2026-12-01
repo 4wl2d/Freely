@@ -51,13 +51,18 @@ struct Client {
     worker: JoinHandle<()>,
 }
 
+fn recognizer_at(addr: SocketAddr) -> OpenAiRealtimeRecognizer {
+    let mut recognizer =
+        OpenAiRealtimeRecognizer::new(DEFAULT_MODEL_ID.to_owned(), Some("ru".to_owned()), KEY)
+            .unwrap();
+    recognizer.endpoint_override =
+        Some(Url::parse(&format!("ws://{addr}/v1/realtime?intent=transcription")).unwrap());
+    recognizer
+}
+
 impl Client {
     fn start(addr: SocketAddr, cancelled_before_start: bool) -> Self {
-        let mut recognizer =
-            OpenAiRealtimeRecognizer::new(DEFAULT_MODEL_ID.to_owned(), Some("ru".to_owned()), KEY)
-                .unwrap();
-        recognizer.endpoint_override =
-            Some(Url::parse(&format!("ws://{addr}/v1/realtime?intent=transcription")).unwrap());
+        let recognizer = recognizer_at(addr);
         let audio = Arc::new(AudioIngress::default());
         let origin = monotonic_uptime_seconds() - 0.5;
         let pipeline = Arc::new(SourcePipeline::new_streaming(
@@ -181,6 +186,35 @@ async fn expect_disconnected(socket: &mut ServerSocket) {
         timeout(STOP_DEADLINE, socket.next()).await.unwrap(),
         None | Some(Err(_)) | Some(Ok(Message::Close(_)))
     ));
+}
+
+#[tokio::test]
+async fn connection_probe_configures_transcription_and_closes_without_audio() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recognizer = recognizer_at(listener.local_addr().unwrap());
+    let server = async {
+        let mut socket = accept_session(&listener).await;
+        let effective = read_session_update(&mut socket, "sess_probe").await;
+        acknowledge_session(&mut socket, effective).await;
+        expect_disconnected(&mut socket).await;
+    };
+    let (result, ()) = within(async { tokio::join!(recognizer.verify_connection(), server) }).await;
+    assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
+async fn connection_probe_rejects_an_unexpected_effective_model_without_audio() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recognizer = recognizer_at(listener.local_addr().unwrap());
+    let server = async {
+        let mut socket = accept_session(&listener).await;
+        let mut effective = read_session_update(&mut socket, "sess_probe_mismatch").await;
+        effective["audio"]["input"]["transcription"]["model"] = json!("gpt-transcribe");
+        acknowledge_session(&mut socket, effective).await;
+        expect_disconnected(&mut socket).await;
+    };
+    let (result, ()) = within(async { tokio::join!(recognizer.verify_connection(), server) }).await;
+    assert_eq!(result, Err(CloudSpeechError::Protocol));
 }
 
 async fn send_delta(socket: &mut ServerSocket, item_id: &str, delta: &str) {

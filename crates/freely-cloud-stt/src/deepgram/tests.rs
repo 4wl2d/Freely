@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
@@ -27,6 +27,7 @@ use tokio_tungstenite::{
         http::header,
         Message,
     },
+    WebSocketStream,
 };
 use url::Url;
 
@@ -49,7 +50,7 @@ struct Fixture {
     worker: JoinHandle<()>,
 }
 
-fn start_client(server: SocketAddr) -> Fixture {
+fn fixture_recognizer(server: SocketAddr) -> DeepgramRecognizer {
     let mut recognizer = DeepgramRecognizer::new(
         DeepgramRegion::EuropeanUnion,
         MODEL.to_owned(),
@@ -58,6 +59,11 @@ fn start_client(server: SocketAddr) -> Fixture {
     )
     .unwrap();
     recognizer.endpoint_override = Some(Url::parse(&format!("ws://{server}/v1/listen")).unwrap());
+    recognizer
+}
+
+fn start_client(server: SocketAddr) -> Fixture {
+    let recognizer = fixture_recognizer(server);
     let audio = Arc::new(AudioIngress::default());
     let origin = monotonic_uptime_seconds() - 0.5;
     let pipeline = Arc::new(SourcePipeline::new_streaming(
@@ -86,6 +92,38 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
     timeout(TEST_DEADLINE, future)
         .await
         .expect("local WebSocket fixture stalled")
+}
+
+async fn accept_listen(listener: TcpListener) -> WebSocketStream<TcpStream> {
+    let (tcp, _) = within(listener.accept()).await.unwrap();
+    // The handshake callback's error type is fixed by Tungstenite.
+    #[allow(clippy::result_large_err)]
+    let socket = accept_hdr_async(tcp, |request: &Request, response: Response| {
+        assert_eq!(request.uri().path(), "/v1/listen");
+        assert_eq!(
+            request.headers()[header::AUTHORIZATION],
+            format!("Token {KEY}")
+        );
+        let query = request.uri().query().unwrap();
+        assert!(!query.contains(KEY));
+        let fields: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        for (key, value) in [
+            ("model", MODEL),
+            ("language", LANGUAGE),
+            ("encoding", "linear16"),
+            ("sample_rate", "16000"),
+            ("channels", "1"),
+            ("interim_results", "true"),
+        ] {
+            assert_eq!(
+                fields.get(key).map(|value| value.as_ref()),
+                Some(value),
+                "{key}"
+            );
+        }
+        Ok(response)
+    });
+    within(socket).await.unwrap()
 }
 
 fn results(transcript: &str, finality: bool) -> Message {
@@ -124,40 +162,7 @@ async fn listen_stream_sends_incremental_pcm_maps_results_and_stops_on_revocatio
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let (tcp, _) = within(listener.accept()).await.unwrap();
-        // The handshake callback's error type is fixed by Tungstenite.
-        #[allow(clippy::result_large_err)]
-        let mut ws = within(accept_hdr_async(
-            tcp,
-            |request: &Request, response: Response| {
-                assert_eq!(request.uri().path(), "/v1/listen");
-                assert_eq!(
-                    request.headers()[header::AUTHORIZATION],
-                    format!("Token {KEY}")
-                );
-                let query = request.uri().query().unwrap();
-                assert!(!query.contains(KEY));
-                let fields: BTreeMap<_, _> =
-                    url::form_urlencoded::parse(query.as_bytes()).collect();
-                for (key, value) in [
-                    ("model", MODEL),
-                    ("language", LANGUAGE),
-                    ("encoding", "linear16"),
-                    ("sample_rate", "16000"),
-                    ("channels", "1"),
-                    ("interim_results", "true"),
-                ] {
-                    assert_eq!(
-                        fields.get(key).map(|value| value.as_ref()),
-                        Some(value),
-                        "{key}"
-                    );
-                }
-                Ok(response)
-            },
-        ))
-        .await
-        .unwrap();
+        let mut ws = accept_listen(listener).await;
 
         for sample in [-16384_i16, 8192_i16] {
             let Message::Binary(bytes) = within(ws.next()).await.unwrap().unwrap() else {
@@ -312,6 +317,56 @@ async fn reject_handshake(listener: TcpListener, response: String) {
         socket.write_all(response.as_bytes()).await.unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn connection_probe_upgrades_with_the_chosen_configuration_and_closes_without_payload() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recognizer = fixture_recognizer(listener.local_addr().unwrap());
+    let server = async {
+        let mut socket = accept_listen(listener).await;
+        assert!(matches!(
+            within(socket.next()).await,
+            Some(Ok(Message::Close(_)))
+        ));
+    };
+
+    let (probe, ()) = tokio::join!(within(recognizer.verify_connection()), server);
+    assert_eq!(probe, Ok(()));
+}
+
+#[tokio::test]
+async fn connection_probe_reports_denied_authentication() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recognizer = fixture_recognizer(listener.local_addr().unwrap());
+    let server = reject_handshake(
+        listener,
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    );
+
+    let (probe, ()) = tokio::join!(within(recognizer.verify_connection()), server);
+    assert_eq!(probe, Err(CloudSpeechError::Authentication));
+}
+
+#[tokio::test]
+async fn connection_probe_rejects_redirects_without_reaching_the_target() {
+    let recipient = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recognizer = fixture_recognizer(recipient.local_addr().unwrap());
+    let address = redirect.local_addr().unwrap();
+    let server = reject_handshake(recipient, format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: ws://{address}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    let probe = async {
+        tokio::select! {
+            biased;
+            _ = redirect.accept() => panic!("adapter followed a redirect"),
+            result = recognizer.verify_connection() => result,
+        }
+    };
+
+    let (probe, ()) = tokio::join!(within(probe), server);
+    assert_eq!(probe, Err(CloudSpeechError::RedirectDenied));
 }
 
 #[tokio::test]

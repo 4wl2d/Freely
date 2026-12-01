@@ -1,4 +1,4 @@
-use crate::deepgram::{classify_socket_error, system_tls};
+use crate::deepgram::{classify_socket_error, close_probe, system_tls};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
@@ -104,6 +104,15 @@ impl OpenAiRealtimeRecognizer {
         self.language.as_deref()
     }
 
+    /// Checks admission and the effective transcription settings without sending audio.
+    pub async fn verify_connection(&self) -> Result<(), CloudSpeechError> {
+        let socket = self.connect(None).await.map_err(|error| match error {
+            SttError::CloudSpeech(error) => error,
+            _ => CloudSpeechError::Disconnected,
+        })?;
+        close_probe(socket).await
+    }
+
     fn request(&self) -> Result<Request<()>, CloudSpeechError> {
         let endpoint = ENDPOINT;
         #[cfg(test)]
@@ -144,7 +153,7 @@ impl OpenAiRealtimeRecognizer {
         })
     }
 
-    async fn connect(&self, output: &StreamingSpeechOutput) -> Result<Socket, SttError> {
+    async fn connect(&self, output: Option<&StreamingSpeechOutput>) -> Result<Socket, SttError> {
         ensure_active(output)?;
         let config = WebSocketConfig::default()
             .read_buffer_size(16 * 1_024)
@@ -212,7 +221,7 @@ impl OpenAiRealtimeRecognizer {
             if !origin.is_finite() || origin < 0.0 {
                 return Err(CloudSpeechError::InvalidAudio.into());
             }
-            let socket = self.connect(&output).await?;
+            let socket = self.connect(Some(&output)).await?;
             let mut results = Results::new(source, origin);
             let mut connection = Connection::new(socket, source.source);
             let outcome = connection
@@ -254,8 +263,8 @@ async fn first_audio(input: &mut mpsc::Receiver<StreamingSpeechInput>) -> Option
     None
 }
 
-fn ensure_active(output: &StreamingSpeechOutput) -> Result<(), SttError> {
-    if output.is_cancelled() {
+fn ensure_active(output: Option<&StreamingSpeechOutput>) -> Result<(), SttError> {
+    if output.is_some_and(StreamingSpeechOutput::is_cancelled) {
         return Err(SttError::Cancelled);
     }
     Ok(())
@@ -264,7 +273,7 @@ fn ensure_active(output: &StreamingSpeechOutput) -> Result<(), SttError> {
 async fn write_message(
     socket: &mut Socket,
     message: Message,
-    output: &StreamingSpeechOutput,
+    output: Option<&StreamingSpeechOutput>,
 ) -> Result<(), SttError> {
     ensure_active(output)?;
     time::timeout(WRITE_TIMEOUT, socket.send(message))
@@ -274,7 +283,10 @@ async fn write_message(
     Ok(())
 }
 
-async fn flush_pong(socket: &mut Socket, output: &StreamingSpeechOutput) -> Result<(), SttError> {
+async fn flush_pong(
+    socket: &mut Socket,
+    output: Option<&StreamingSpeechOutput>,
+) -> Result<(), SttError> {
     ensure_active(output)?;
     time::timeout(WRITE_TIMEOUT, socket.flush())
         .await
@@ -286,7 +298,7 @@ async fn flush_pong(socket: &mut Socket, output: &StreamingSpeechOutput) -> Resu
 async fn session_event(
     socket: &mut Socket,
     expected: &str,
-    output: &StreamingSpeechOutput,
+    output: Option<&StreamingSpeechOutput>,
 ) -> Result<Value, SttError> {
     while let Some(message) = socket.next().await {
         match message.map_err(classify_socket_error)? {
@@ -371,7 +383,7 @@ impl Connection {
                             self.commit_times.pop_front();
                         }
                     }
-                    Some(Message::Ping(_)) => flush_pong(&mut self.socket, output).await?,
+                    Some(Message::Ping(_)) => flush_pong(&mut self.socket, Some(output)).await?,
                     Some(Message::Pong(data)) => {
                         if outstanding_ping.as_ref().is_some_and(|id: &[u8; 8]| data.as_ref() == id) {
                             outstanding_ping = None;
@@ -403,7 +415,7 @@ impl Connection {
                     }
                     ping_nonce = ping_nonce.wrapping_add(1);
                     let marker = ping_nonce.to_le_bytes();
-                    write_message(&mut self.socket, Message::Ping(marker.to_vec().into()), output).await?;
+                    write_message(&mut self.socket, Message::Ping(marker.to_vec().into()), Some(output)).await?;
                     outstanding_ping = Some(marker);
                 }
             }
@@ -443,7 +455,7 @@ impl Connection {
             write_message(
                 &mut self.socket,
                 Message::Text(append.to_string().into()),
-                output,
+                Some(output),
             )
             .await?;
             let count = chunk.len() as u64;
@@ -489,7 +501,7 @@ async fn commit_turn(
     if outstanding.len() >= MAX_PENDING_ITEMS {
         return Err(CloudSpeechError::TimedOut.into());
     }
-    write_message(socket, Message::Text(COMMIT.into()), output).await?;
+    write_message(socket, Message::Text(COMMIT.into()), Some(output)).await?;
     clock.turn_start = range.end;
     clock.awaiting_ack.push_back(range);
     outstanding.push_back(time::Instant::now());

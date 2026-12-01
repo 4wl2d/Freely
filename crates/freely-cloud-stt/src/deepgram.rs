@@ -121,6 +121,11 @@ impl DeepgramRecognizer {
         &self.language
     }
 
+    /// Checks admission to the configured WebSocket and closes it without sending audio.
+    pub async fn verify_connection(&self) -> Result<(), CloudSpeechError> {
+        close_probe(self.connect().await?).await
+    }
+
     fn request(&self) -> Result<Request<()>, CloudSpeechError> {
         let mut endpoint =
             Url::parse(self.region.endpoint()).map_err(|_| CloudSpeechError::Configuration)?;
@@ -257,6 +262,13 @@ pub(crate) fn classify_socket_error(error: WebSocketError) -> CloudSpeechError {
         WebSocketError::Tls(_) => CloudSpeechError::Unavailable,
         _ => CloudSpeechError::Disconnected,
     }
+}
+
+pub(crate) async fn close_probe(mut socket: Socket) -> Result<(), CloudSpeechError> {
+    time::timeout(WRITE_TIMEOUT, socket.close(None))
+        .await
+        .map_err(|_| CloudSpeechError::TimedOut)?
+        .map_err(classify_socket_error)
 }
 
 fn encode_pcm(
