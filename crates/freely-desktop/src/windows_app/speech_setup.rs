@@ -2,8 +2,9 @@ use super::text_field::TextField;
 use super::{Desktop, SetupWindow};
 use freely_desktop::cloud_speech::{
     chunked_speech_details, cloud_speech_credential_store, normalize_aws_transcribe_credential,
-    suggested_model, verify_chunked_connection_with_synthetic_audio,
-    verify_connection_with_credential, ChunkedSpeechDetails,
+    suggested_model, verify_azure_fast_credentials_with_key,
+    verify_chunked_connection_with_synthetic_audio, verify_connection_with_credential,
+    ChunkedSpeechDetails,
 };
 use freely_llm::{validate_credential, CredentialStoreError, CredentialStoring};
 use freely_storage::{
@@ -21,7 +22,8 @@ pub(super) struct SpeechSetup {
     pub(super) region: CloudSpeechRegion,
     pub(super) model: Entity<TextField>,
     pub(super) key: Entity<TextField>,
-    pub(super) aws_language: Entity<TextField>,
+    pub(super) speech_locale: Entity<TextField>,
+    pub(super) google_project: Entity<TextField>,
     pub(super) endpoint: Entity<TextField>,
     pub(super) authentication: Option<CompatibleSpeechAuthentication>,
     pub(super) verifying: bool,
@@ -29,9 +31,11 @@ pub(super) struct SpeechSetup {
     pub(super) chunked_review: Option<ChunkedTestReview>,
     job: Option<SpeechJob>,
     observed_endpoint: String,
+    observed_google_project: String,
     _model_changes: Subscription,
     _key_changes: Subscription,
-    _aws_language_changes: Subscription,
+    _speech_locale_changes: Subscription,
+    _google_project_changes: Subscription,
     _endpoint_changes: Subscription,
 }
 
@@ -45,6 +49,12 @@ impl SpeechSetup {
             job.abort.abort();
         }
         self.verifying = false;
+    }
+
+    pub(super) fn checking_azure_key(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.check == SpeechCheck::AzureCredentials)
     }
 
     pub(super) fn saved_aws_scope<'a>(
@@ -68,17 +78,25 @@ impl Drop for SpeechSetup {
 struct SpeechJob {
     token: Arc<()>,
     abort: AbortHandle,
+    check: SpeechCheck,
 }
 
 pub(super) struct ChunkedTestReview {
     pub(super) details: ChunkedSpeechDetails,
+    pub(super) azure_key_needed: bool,
     probe: SpeechProbe,
 }
 
 impl ChunkedTestReview {
     pub(super) fn speech_language(&self) -> &str {
-        &self.probe.speech_language
+        exact_locale(&self.probe.settings).unwrap_or(&self.probe.speech_language)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechCheck {
+    Connection,
+    AzureCredentials,
 }
 
 struct SpeechProbe {
@@ -97,10 +115,12 @@ impl SpeechProbe {
         editor.provider == settings.provider
             && editor.region == settings.region
             && editor.model.read(cx).value() == settings.model
+            && exact_locale(settings)
+                .is_none_or(|code| editor.speech_locale.read(cx).value() == code)
             && settings
-                .aws_language_code
+                .google_project
                 .as_deref()
-                .is_none_or(|code| editor.aws_language.read(cx).value() == code)
+                .is_none_or(|project| editor.google_project.read(cx).value() == project)
             && settings
                 .compatible_endpoint
                 .as_ref()
@@ -115,6 +135,13 @@ impl SpeechProbe {
                 })
             && !editor.key.read(cx).has_secret()
     }
+}
+
+pub(super) fn exact_locale(settings: &CloudSpeechSettings) -> Option<&str> {
+    settings
+        .locale
+        .as_deref()
+        .or(settings.aws_language_code.as_deref())
 }
 
 pub(super) struct SpeechConsent {
@@ -164,10 +191,13 @@ impl SetupWindow {
             .unwrap_or_else(|| suggested_model(provider).to_owned());
         let model = cx.new(|cx| TextField::endpoint(model, cx));
         let key = new_credential_field(provider, cx);
-        let aws_language = saved
-            .and_then(|saved| saved.aws_language_code.clone())
+        let speech_locale = saved.and_then(exact_locale).unwrap_or_default().to_owned();
+        let speech_locale = cx.new(|cx| TextField::endpoint(speech_locale, cx));
+        let observed_google_project = saved
+            .and_then(|saved| saved.google_project.clone())
             .unwrap_or_default();
-        let aws_language = cx.new(|cx| TextField::endpoint(aws_language, cx));
+        let project = observed_google_project.clone();
+        let google_project = cx.new(|cx| TextField::endpoint(project, cx));
         let saved_endpoint = saved.and_then(|saved| saved.compatible_endpoint.as_ref());
         let authentication = saved_endpoint.map(|endpoint| endpoint.authentication);
         let endpoint =
@@ -176,7 +206,21 @@ impl SetupWindow {
         let endpoint = cx.new(|cx| TextField::speech_endpoint(endpoint, cx));
         let model_changes = cx.observe(&model, |_, _, cx| cx.notify());
         let key_changes = cx.observe(&key, |_, _, cx| cx.notify());
-        let aws_language_changes = cx.observe(&aws_language, |_, _, cx| cx.notify());
+        let speech_locale_changes = cx.observe(&speech_locale, |_, _, cx| cx.notify());
+        let google_project_changes = cx.observe(&google_project, |this, field, cx| {
+            if let Some(editor) = this.speech_setup.as_mut().filter(|editor| {
+                editor.google_project.entity_id() == field.entity_id()
+                    && editor.provider == CloudSpeechProvider::GoogleCloudSpeech
+            }) {
+                let project = field.read(cx).value();
+                if editor.observed_google_project != project {
+                    editor.observed_google_project = project.to_owned();
+                    editor.key.update(cx, |key, cx| key.set(String::new(), cx));
+                    editor.cancel_probe();
+                }
+            }
+            cx.notify();
+        });
         let endpoint_changes = cx.observe(&endpoint, |this, field, cx| {
             if let Some(editor) = this.speech_setup.as_mut().filter(|editor| {
                 editor.endpoint.entity_id() == field.entity_id()
@@ -197,7 +241,8 @@ impl SetupWindow {
             region,
             model,
             key,
-            aws_language,
+            speech_locale,
+            google_project,
             endpoint,
             authentication,
             verifying: false,
@@ -205,9 +250,11 @@ impl SetupWindow {
             chunked_review: None,
             job: None,
             observed_endpoint,
+            observed_google_project,
             _model_changes: model_changes,
             _key_changes: key_changes,
-            _aws_language_changes: aws_language_changes,
+            _speech_locale_changes: speech_locale_changes,
+            _google_project_changes: google_project_changes,
             _endpoint_changes: endpoint_changes,
         });
         cx.notify();
@@ -239,7 +286,9 @@ impl SetupWindow {
             .as_ref()
             .and_then(|desktop| desktop.settings.cloud_speech.as_ref())
             .filter(|saved| {
-                (provider == CloudSpeechProvider::AwsTranscribe || provider.is_chunked())
+                (provider == CloudSpeechProvider::AwsTranscribe
+                    || provider.is_chunked()
+                    || CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&provider))
                     && saved.provider == provider
             });
         editor.provider = provider;
@@ -263,13 +312,17 @@ impl SetupWindow {
                 cx,
             )
         });
-        editor.aws_language.update(cx, |field, cx| {
+        editor.speech_locale.update(cx, |field, cx| {
             field.set(
-                saved
-                    .and_then(|saved| saved.aws_language_code.clone())
-                    .unwrap_or_default(),
+                saved.and_then(exact_locale).unwrap_or_default().to_owned(),
                 cx,
             )
+        });
+        editor.observed_google_project = saved
+            .and_then(|saved| saved.google_project.clone())
+            .unwrap_or_default();
+        editor.google_project.update(cx, |field, cx| {
+            field.set(editor.observed_google_project.clone(), cx)
         });
         let endpoint = saved.and_then(|saved| saved.compatible_endpoint.as_ref());
         editor.authentication = endpoint.map(|endpoint| endpoint.authentication);
@@ -299,7 +352,10 @@ impl SetupWindow {
         else {
             return;
         };
-        if editor.region != region && editor.provider == CloudSpeechProvider::AwsTranscribe {
+        if editor.region != region
+            && (editor.provider == CloudSpeechProvider::AwsTranscribe
+                || CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&editor.provider))
+        {
             editor
                 .key
                 .update(cx, |field, cx| field.set(String::new(), cx));
@@ -359,7 +415,7 @@ impl SetupWindow {
             let CloudSpeechRegion::AwsTranscribe(region) = editor.region else {
                 return;
             };
-            let language = editor.aws_language.read(cx).value();
+            let language = editor.speech_locale.read(cx).value();
             if !valid_aws_transcribe_language(language) {
                 editor.error = Some(localize(
                     "Enter an AWS speech language code, such as en-US.",
@@ -369,6 +425,31 @@ impl SetupWindow {
                 return;
             }
             CloudSpeechSettings::new_aws(region, language.into(), model.into())
+        } else if CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&editor.provider) {
+            let locale = editor.speech_locale.read(cx).value().to_owned();
+            match editor.region {
+                CloudSpeechRegion::GoogleCloudSpeech(region) => {
+                    let project = editor.google_project.read(cx).value();
+                    if editor.observed_google_project != project {
+                        editor.observed_google_project = project.to_owned();
+                        editor.key.update(cx, |key, cx| key.set(String::new(), cx));
+                        editor.error = Some(localize(
+                            "The Google project changed. Re-enter its OAuth access token.",
+                            "Проект Google изменился. Заново введите токен доступа OAuth для этого проекта.",
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    CloudSpeechSettings::new_google(region, project.into(), locale, model.into())
+                }
+                CloudSpeechRegion::AzureSpeech(region) => {
+                    CloudSpeechSettings::new_azure_fast(region, locale)
+                }
+                CloudSpeechRegion::YandexSpeechKit(region) => {
+                    CloudSpeechSettings::new_yandex(region, locale, model.into())
+                }
+                _ => return,
+            }
         } else if editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription {
             let Some(authentication) = editor.authentication else {
                 return;
@@ -396,21 +477,29 @@ impl SetupWindow {
         } else {
             CloudSpeechSettings::new(editor.provider, editor.region, model.into())
         };
-        if !settings.valid() {
+        if !settings.valid() || settings.provider != editor.provider {
+            editor.error = Some(localize(
+                "Check the exact model ID, speech locale, region, and project when required.",
+                "Проверьте точный идентификатор модели, код языка, регион и, если требуется, проект.",
+            ));
+            cx.notify();
             return;
         }
         let problem = || {
-            if aws {
-                localize(
+            match settings.provider {
+            CloudSpeechProvider::AwsTranscribe => localize(
                 "Enter an IAM JSON object with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
                 "Введите объект IAM в JSON с полями accessKeyId и secretAccessKey. Для временных данных добавьте sessionToken.",
-            )
-            } else {
-                localize(
-                    "Enter the speech API key.",
-                    "Введите ключ API распознавания.",
-                )
-            }
+            ),
+            CloudSpeechProvider::GoogleCloudSpeech => localize(
+                "Enter the OAuth access token for this Google Cloud project.",
+                "Введите токен доступа OAuth для этого проекта Google Cloud.",
+            ),
+            _ => localize(
+                "Enter the speech API key.",
+                "Введите ключ API распознавания.",
+            ),
+        }
         };
         let key = editor.key.update(cx, |field, cx| field.take_secret(cx));
         let pending = if !takes_credential(&settings) {
@@ -449,13 +538,17 @@ impl SetupWindow {
             match chunked_speech_details(&probe.settings) {
                 Ok(details) => {
                     editor.error = None;
-                    editor.chunked_review = Some(ChunkedTestReview { details, probe });
+                    editor.chunked_review = Some(ChunkedTestReview {
+                        details,
+                        azure_key_needed: probe.settings.provider == CloudSpeechProvider::AzureFast,
+                        probe,
+                    });
                 }
                 Err(error) => editor.error = Some(error.to_string()),
             }
             cx.notify();
         } else {
-            self.start_speech_probe(probe, cx);
+            self.start_speech_probe(probe, SpeechCheck::Connection, cx);
         }
     }
 
@@ -467,21 +560,39 @@ impl SetupWindow {
     }
 
     pub(super) fn confirm_chunked_test(&mut self, cx: &mut Context<Self>) {
+        self.run_reviewed_chunked_test(SpeechCheck::Connection, cx);
+    }
+
+    pub(super) fn check_azure_speech_key(&mut self, cx: &mut Context<Self>) {
+        self.run_reviewed_chunked_test(SpeechCheck::AzureCredentials, cx);
+    }
+
+    fn run_reviewed_chunked_test(&mut self, check: SpeechCheck, cx: &mut Context<Self>) {
         if self.display_ui_hidden() {
             return;
         }
         let Some(probe) = self
             .speech_setup
             .as_mut()
+            .filter(|editor| {
+                editor.chunked_review.as_ref().is_some_and(|review| {
+                    review.azure_key_needed == (check == SpeechCheck::AzureCredentials)
+                })
+            })
             .and_then(|editor| editor.chunked_review.take())
             .map(|review| review.probe)
         else {
             return;
         };
-        self.start_speech_probe(probe, cx);
+        self.start_speech_probe(probe, check, cx);
     }
 
-    fn start_speech_probe(&mut self, probe: SpeechProbe, cx: &mut Context<Self>) {
+    fn start_speech_probe(
+        &mut self,
+        probe: SpeechProbe,
+        check: SpeechCheck,
+        cx: &mut Context<Self>,
+    ) {
         let Some(desktop) = self.desktop.as_ref().filter(|desktop| idle(desktop)) else {
             return;
         };
@@ -494,18 +605,23 @@ impl SetupWindow {
             speech_language,
             previous,
         } = probe;
-        let verified_language = (settings.provider != CloudSpeechProvider::AwsTranscribe)
+        let verified_language = exact_locale(&settings)
+            .is_none()
             .then(|| speech_language.clone());
         if !SpeechProbe::fields_match(&settings, editor, cx) {
             editor.error = Some("The speech connection changed. Verify the current fields.".into());
             cx.notify();
             return;
         }
-        if settings.provider.is_chunked() {
+        if settings.provider.is_chunked()
+            || CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&settings.provider)
+        {
             match desktop.settings_store.read_existing() {
                 Ok(current)
                     if current.cloud_speech == previous
-                        && current.preferences.audio.speech_language == speech_language => {}
+                        && verified_language.as_deref().is_none_or(|language| {
+                            current.preferences.audio.speech_language == language
+                        }) => {}
                 Ok(_) => {
                     editor.error = Some("The saved speech settings changed. Reopen the speech settings before sending a test.".into());
                     cx.notify();
@@ -521,6 +637,7 @@ impl SetupWindow {
         editor.verifying = true;
         editor.error = None;
         let expected = settings.clone();
+        let checked_language = speech_language.clone();
         let job = desktop.runtime.spawn(async move {
             let key = match credential {
                 ProbeCredential::Entered(key) => Some(key),
@@ -534,7 +651,13 @@ impl SetupWindow {
                 ProbeCredential::NoAuth => None,
             };
             let credential = key.as_deref().map(String::as_str);
-            if settings.provider.is_chunked() {
+            if check == SpeechCheck::AzureCredentials {
+                verify_azure_fast_credentials_with_key(
+                    &settings,
+                    credential.ok_or(freely_stt::CloudSpeechError::Authentication)?,
+                )
+                .await?;
+            } else if settings.provider.is_chunked() {
                 verify_chunked_connection_with_synthetic_audio(
                     &settings,
                     &speech_language,
@@ -555,6 +678,7 @@ impl SetupWindow {
         editor.job = Some(SpeechJob {
             token: token.clone(),
             abort: job.abort_handle(),
+            check,
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -593,6 +717,27 @@ impl SetupWindow {
                         return;
                     }
                 };
+                if check == SpeechCheck::AzureCredentials {
+                    let (settings, key) = candidate;
+                    match (chunked_speech_details(&settings), key) {
+                        (Ok(details), Some(key)) => {
+                            editor.chunked_review = Some(ChunkedTestReview {
+                                details,
+                                azure_key_needed: false,
+                                probe: SpeechProbe {
+                                    settings,
+                                    credential: ProbeCredential::Entered(key),
+                                    speech_language: checked_language,
+                                    previous,
+                                },
+                            });
+                        }
+                        (Err(error), _) => editor.error = Some(error.to_string()),
+                        (_, None) => editor.error = Some(freely_stt::CloudSpeechError::Authentication.to_string()),
+                    }
+                    cx.notify();
+                    return;
+                }
                 match publish_speech_selection(
                     &desktop.settings_store,
                     &mut desktop.settings,
@@ -672,6 +817,8 @@ fn new_credential_field(
 fn same_scope(left: &CloudSpeechSettings, right: &CloudSpeechSettings) -> bool {
     left.provider == right.provider
         && left.credential_id == right.credential_id
+        && (!CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&left.provider)
+            || (left.region == right.region && left.google_project == right.google_project))
         && left
             .compatible_endpoint
             .as_ref()
@@ -921,6 +1068,39 @@ mod tests {
         settings.aws_language_code = Some("de-DE".into());
         settings.region = CloudSpeechRegion::AwsTranscribe(AwsTranscribeRegion::EuropeWest1);
         assert!(!consent.matches(&selected));
+    }
+
+    #[test]
+    fn changing_the_google_project_invalidates_consent_and_the_vault_scope() {
+        use freely_storage::GoogleCloudSpeechRegion;
+
+        let settings = CloudSpeechSettings::new_google(
+            GoogleCloudSpeechRegion::Eu,
+            "original-project".into(),
+            "en-US".into(),
+            "long".into(),
+        );
+        let mut selected = DesktopSettings::default();
+        selected.cloud_speech = Some(settings.clone());
+        let consent = SpeechConsent {
+            settings: settings.clone(),
+            audio: selected.preferences.audio.clone(),
+        };
+        assert!(consent.matches(&selected));
+
+        selected.cloud_speech.as_mut().unwrap().locale = Some("fr-FR".into());
+        assert!(!consent.matches(&selected));
+        assert!(same_scope(
+            &settings,
+            selected.cloud_speech.as_ref().unwrap()
+        ));
+
+        selected.cloud_speech.as_mut().unwrap().google_project = Some("another-project".into());
+        assert!(!consent.matches(&selected));
+        assert!(!same_scope(
+            &settings,
+            selected.cloud_speech.as_ref().unwrap()
+        ));
     }
 
     #[test]
