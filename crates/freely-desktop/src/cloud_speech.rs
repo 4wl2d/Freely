@@ -1,5 +1,5 @@
 use freely_app::{CloudSpeechRecipient, CloudSpeechRoute};
-use freely_cloud_stt::{deepgram, openai_realtime::OpenAiRealtimeRecognizer};
+use freely_cloud_stt::{assemblyai, deepgram, elevenlabs, openai_realtime, voxtral};
 use freely_llm::CredentialStoring;
 use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
 use freely_stt::CloudSpeechError;
@@ -7,7 +7,20 @@ use std::sync::Arc;
 
 enum Recognizer {
     Deepgram(deepgram::DeepgramRecognizer),
-    OpenAi(OpenAiRealtimeRecognizer),
+    OpenAi(openai_realtime::OpenAiRealtimeRecognizer),
+    AssemblyAi(assemblyai::AssemblyAiRecognizer),
+    ElevenLabs(elevenlabs::ElevenLabsRecognizer),
+    Voxtral(voxtral::VoxtralRecognizer),
+}
+
+pub fn suggested_model(provider: CloudSpeechProvider) -> &'static str {
+    match provider {
+        CloudSpeechProvider::Deepgram => "nova-3",
+        CloudSpeechProvider::OpenAiRealtime => openai_realtime::DEFAULT_MODEL_ID,
+        CloudSpeechProvider::AssemblyAi => assemblyai::DEFAULT_MODEL_ID,
+        CloudSpeechProvider::ElevenLabs => elevenlabs::DEFAULT_MODEL_ID,
+        CloudSpeechProvider::MistralVoxtral => voxtral::DEFAULT_MODEL_ID,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -56,6 +69,16 @@ pub fn open_route(
         Recognizer::OpenAi(recognizer) => {
             CloudSpeechRoute::new(recipient(recognizer.endpoint()), Arc::new(recognizer))
         }
+        Recognizer::AssemblyAi(recognizer) => CloudSpeechRoute::new(
+            recipient(recognizer.region().endpoint()),
+            Arc::new(recognizer),
+        ),
+        Recognizer::ElevenLabs(recognizer) => {
+            CloudSpeechRoute::new(recipient(recognizer.endpoint()), Arc::new(recognizer))
+        }
+        Recognizer::Voxtral(recognizer) => {
+            CloudSpeechRoute::new(recipient(recognizer.endpoint()), Arc::new(recognizer))
+        }
     })
 }
 
@@ -68,6 +91,9 @@ pub async fn verify_connection(
     match configure(settings, speech_language, credentials)? {
         Recognizer::Deepgram(recognizer) => recognizer.verify_connection().await,
         Recognizer::OpenAi(recognizer) => recognizer.verify_connection().await,
+        Recognizer::AssemblyAi(recognizer) => recognizer.verify_connection().await,
+        Recognizer::ElevenLabs(recognizer) => recognizer.verify_connection().await,
+        Recognizer::Voxtral(recognizer) => recognizer.verify_connection().await,
     }
 }
 
@@ -76,21 +102,24 @@ fn configure(
     speech_language: &str,
     credentials: &dyn CredentialStoring,
 ) -> Result<Recognizer, CloudSpeechError> {
-    if settings.credential_id.is_nil()
-        || (settings.provider == CloudSpeechProvider::OpenAiRealtime
-            && settings.region != CloudSpeechRegion::Global)
-    {
+    if settings.credential_id.is_nil() || !settings.provider.regions().contains(&settings.region) {
         return Err(CloudSpeechError::Configuration);
     }
     let key = credentials
         .load()
         .map_err(|_| CloudSpeechError::Authentication)?
         .ok_or(CloudSpeechError::Authentication)?;
+    let language = speech_language.to_ascii_lowercase();
+    let primary_language = match language.as_str() {
+        "auto" | "multi" => None,
+        _ => language.split('-').next().map(str::to_owned),
+    };
     match settings.provider {
         CloudSpeechProvider::Deepgram => {
             let region = match settings.region {
                 CloudSpeechRegion::Global => deepgram::DeepgramRegion::Global,
                 CloudSpeechRegion::EuropeanUnion => deepgram::DeepgramRegion::EuropeanUnion,
+                _ => return Err(CloudSpeechError::Configuration),
             };
             let language = if speech_language.eq_ignore_ascii_case("auto") {
                 "multi"
@@ -106,15 +135,51 @@ fn configure(
             Ok(Recognizer::Deepgram(recognizer))
         }
         CloudSpeechProvider::OpenAiRealtime => {
-            let language = speech_language.to_ascii_lowercase();
             let language = match language.as_str() {
-                "auto" | "multi" => None,
                 "zh-cn" | "zh-tw" | "zh-hk" => Some(language),
-                _ => Some(language.split('-').next().unwrap_or(&language).to_owned()),
+                _ => primary_language,
             };
-            let recognizer = OpenAiRealtimeRecognizer::new(settings.model.clone(), language, &key)?;
+            let recognizer = openai_realtime::OpenAiRealtimeRecognizer::new(
+                settings.model.clone(),
+                language,
+                &key,
+            )?;
             Ok(Recognizer::OpenAi(recognizer))
         }
+        CloudSpeechProvider::AssemblyAi => {
+            let region = match settings.region {
+                CloudSpeechRegion::Global => assemblyai::AssemblyAiRegion::Global,
+                CloudSpeechRegion::UnitedStates => assemblyai::AssemblyAiRegion::UnitedStates,
+                CloudSpeechRegion::EuropeanUnion => assemblyai::AssemblyAiRegion::EuropeanUnion,
+                _ => return Err(CloudSpeechError::Configuration),
+            };
+            let recognizer = assemblyai::AssemblyAiRecognizer::new(
+                region,
+                settings.model.clone(),
+                primary_language.into_iter().collect(),
+                &key,
+            )?;
+            Ok(Recognizer::AssemblyAi(recognizer))
+        }
+        CloudSpeechProvider::ElevenLabs => {
+            let region = match settings.region {
+                CloudSpeechRegion::Global => elevenlabs::ElevenLabsRegion::Global,
+                CloudSpeechRegion::UnitedStates => elevenlabs::ElevenLabsRegion::UnitedStates,
+                CloudSpeechRegion::EuropeanUnion => elevenlabs::ElevenLabsRegion::EuropeanUnion,
+                CloudSpeechRegion::India => elevenlabs::ElevenLabsRegion::India,
+                CloudSpeechRegion::Singapore => elevenlabs::ElevenLabsRegion::Singapore,
+            };
+            let recognizer = elevenlabs::ElevenLabsRecognizer::new(
+                region,
+                settings.model.clone(),
+                primary_language,
+                &key,
+            )?;
+            Ok(Recognizer::ElevenLabs(recognizer))
+        }
+        CloudSpeechProvider::MistralVoxtral => Ok(Recognizer::Voxtral(
+            voxtral::VoxtralRecognizer::new(settings.model.clone(), primary_language, &key)?,
+        )),
     }
 }
 
@@ -140,5 +205,41 @@ mod tests {
             open_route(&settings, "en-US", &vault),
             Err(CloudSpeechError::Configuration)
         ));
+    }
+
+    #[test]
+    fn newly_supported_speech_routes_admit_only_listed_regions_before_reading_a_key() {
+        let vault = InMemoryCredentialStore::default();
+        for (provider, allowed, rejected) in [
+            (
+                CloudSpeechProvider::AssemblyAi,
+                CloudSpeechRegion::UnitedStates,
+                CloudSpeechRegion::India,
+            ),
+            (
+                CloudSpeechProvider::ElevenLabs,
+                CloudSpeechRegion::Singapore,
+                CloudSpeechRegion::Global,
+            ),
+            (
+                CloudSpeechProvider::MistralVoxtral,
+                CloudSpeechRegion::Global,
+                CloudSpeechRegion::EuropeanUnion,
+            ),
+        ] {
+            let mut settings =
+                CloudSpeechSettings::new(provider, allowed, suggested_model(provider).into());
+            assert!(matches!(
+                open_route(&settings, "ru", &vault),
+                Err(CloudSpeechError::Authentication)
+            ));
+            settings.region = rejected;
+            let error = open_route(&settings, "ru", &vault);
+            if provider.regions().contains(&rejected) {
+                assert!(matches!(error, Err(CloudSpeechError::Authentication)));
+            } else {
+                assert!(matches!(error, Err(CloudSpeechError::Configuration)));
+            }
+        }
     }
 }

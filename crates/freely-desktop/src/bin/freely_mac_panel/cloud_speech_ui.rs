@@ -3,7 +3,7 @@ use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::Message;
-use freely_desktop::cloud_speech::{cloud_speech_keychain, verify_connection};
+use freely_desktop::cloud_speech::{cloud_speech_keychain, suggested_model, verify_connection};
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{CredentialStoring, InMemoryCredentialStore};
 use freely_mac_host::protocol::{
@@ -159,7 +159,10 @@ impl CloudSpeechPanel {
             .saved
             .as_ref()
             .filter(|saved| Some(saved.provider) == self.provider)
-            .map_or("", |saved| saved.model.as_str());
+            .map_or_else(
+                || self.provider.map_or("", suggested_model),
+                |saved| saved.model.as_str(),
+            );
         panel.set_speech_model(model, language);
     }
 
@@ -402,7 +405,7 @@ impl CloudSpeechPanel {
 }
 
 fn allowed(provider: Provider, region: Region) -> bool {
-    provider == Provider::Deepgram || region == Region::Global
+    provider.regions().contains(&region)
 }
 
 fn speech_vault(settings: &CloudSpeechSettings) -> Result<KeychainCredentialStore, Failure> {
@@ -463,7 +466,10 @@ pub(crate) fn summary(saved: Option<&CloudSpeechSettings>, language: MeetingLang
 fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
     match region {
         Region::Global => text(language, "Global", "Глобальный"),
+        Region::UnitedStates => text(language, "United States", "США"),
         Region::EuropeanUnion => text(language, "European Union", "Европейский союз"),
+        Region::India => text(language, "India", "Индия"),
+        Region::Singapore => text(language, "Singapore", "Сингапур"),
     }
 }
 
@@ -523,28 +529,21 @@ pub(super) fn render(
     cx: &Context<PanelView>,
 ) -> Div {
     let tr = |english, russian| text(language, english, russian);
-    let options = [
-        (
-            "speech-local",
-            tr("Local Parakeet", "Локальная Parakeet"),
-            None,
-        ),
-        (
-            "speech-deepgram",
-            Provider::Deepgram.label(),
-            Some(Provider::Deepgram),
-        ),
-        (
-            "speech-openai",
-            Provider::OpenAiRealtime.label(),
-            Some(Provider::OpenAiRealtime),
-        ),
-    ];
+    let options = std::iter::once((
+        "speech-local",
+        tr("Local Parakeet", "Локальная Parakeet"),
+        None,
+    ))
+    .chain(
+        Provider::ALL
+            .into_iter()
+            .map(|provider| (provider.label(), provider.label(), Some(provider))),
+    );
     // The first three rows match the fixed AppKit field frames in NativePanel.
     keyboard_panel()
-        .child(div().flex().flex_none().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
-            options.into_iter().map(|(id, label, provider)| {
-                control(id, label, view.provider == provider, Action::Select(provider), cx)
+        .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
+            options.map(|(id, label, provider)| {
+                control(id, label, view.provider == provider, Action::Select(provider), cx).flex_none()
             }),
         ))
         .when(view.provider.is_some(), |body| {
@@ -554,9 +553,8 @@ pub(super) fn render(
         .child(div().id("speech-settings-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
             .when_some(view.provider, |details, provider| {
                 details.child(div().flex().flex_wrap().items_center().gap_2().child(tr("Region", "Регион")).children(
-                        [("speech-global", Region::Global), ("speech-eu", Region::EuropeanUnion)]
-                            .into_iter().filter(move |(_, region)| allowed(provider, *region)).map(|(id, region)| {
-                                control(id, region_label(region, language), view.region == region, Action::Region(region), cx)
+                        provider.regions().iter().copied().map(|region| {
+                                control(region.label(), region_label(region, language), view.region == region, Action::Region(region), cx)
                             }),
                     ))
                     .child(div().text_sm().child(tr(

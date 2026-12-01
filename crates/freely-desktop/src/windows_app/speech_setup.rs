@@ -1,6 +1,8 @@
 use super::text_field::TextField;
 use super::{Desktop, SetupWindow};
-use freely_desktop::cloud_speech::{cloud_speech_credential_store, verify_connection};
+use freely_desktop::cloud_speech::{
+    cloud_speech_credential_store, suggested_model, verify_connection,
+};
 use freely_llm::{CredentialStoreError, CredentialStoring, InMemoryCredentialStore};
 use freely_storage::{
     AudioPreferences, CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopSettings,
@@ -42,13 +44,6 @@ impl SpeechConsent {
     }
 }
 
-fn default_model(provider: CloudSpeechProvider) -> &'static str {
-    match provider {
-        CloudSpeechProvider::Deepgram => "nova-3",
-        CloudSpeechProvider::OpenAiRealtime => "gpt-live-transcribe",
-    }
-}
-
 fn idle(desktop: &Desktop) -> bool {
     desktop.meeting.is_none() && !desktop.stopping
 }
@@ -69,7 +64,7 @@ impl SetupWindow {
         let region = saved.map_or(CloudSpeechRegion::Global, |saved| saved.region);
         let model = saved
             .map(|saved| saved.model.clone())
-            .unwrap_or_else(|| default_model(provider).to_owned());
+            .unwrap_or_else(|| suggested_model(provider).to_owned());
         let model = cx.new(|cx| TextField::endpoint(model, cx));
         let key = cx.new(TextField::secret);
         let model_changes = cx.observe(&model, |_, _, cx| cx.notify());
@@ -109,7 +104,7 @@ impl SetupWindow {
         editor.region = CloudSpeechRegion::Global;
         editor.error = None;
         editor.model.update(cx, |field, cx| {
-            field.set(default_model(provider).into(), cx)
+            field.set(suggested_model(provider).into(), cx)
         });
         editor
             .key
@@ -125,7 +120,7 @@ impl SetupWindow {
         let Some(editor) = self
             .speech_setup
             .as_mut()
-            .filter(|editor| !editor.verifying && editor.provider == CloudSpeechProvider::Deepgram)
+            .filter(|editor| !editor.verifying && editor.provider.regions().contains(&region))
         else {
             return;
         };

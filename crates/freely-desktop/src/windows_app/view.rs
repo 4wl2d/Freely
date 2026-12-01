@@ -140,7 +140,10 @@ impl Style {
     fn speech_region(self, region: CloudSpeechRegion) -> &'static str {
         match region {
             CloudSpeechRegion::Global => self.t("Global", "Весь мир"),
+            CloudSpeechRegion::UnitedStates => self.t("United States", "США"),
             CloudSpeechRegion::EuropeanUnion => self.t("European Union", "Европейский союз"),
+            CloudSpeechRegion::India => self.t("India", "Индия"),
+            CloudSpeechRegion::Singapore => self.t("Singapore", "Сингапур"),
         }
     }
 
@@ -488,7 +491,7 @@ fn render_speech_setup(
     )))
     .child(
         div().flex().flex_wrap().gap_2().children(
-            [CloudSpeechProvider::Deepgram, CloudSpeechProvider::OpenAiRealtime]
+            CloudSpeechProvider::ALL
                 .into_iter()
                 .enumerate()
                 .map(|(index, provider)| {
@@ -503,11 +506,10 @@ fn render_speech_setup(
         ),
     )
     .child(style.muted(style.t("Service region", "Регион сервиса")))
-    .when(editor.provider == CloudSpeechProvider::Deepgram, |card| {
+    .when(editor.provider.regions().len() > 1, |card| {
         card.child(
             div().flex().flex_wrap().gap_2().children(
-                [CloudSpeechRegion::Global, CloudSpeechRegion::EuropeanUnion]
-                    .into_iter()
+                editor.provider.regions().iter().copied()
                     .enumerate()
                     .map(|(index, region)| {
                         style.control(
@@ -521,7 +523,7 @@ fn render_speech_setup(
             ),
         )
     })
-    .when(editor.provider == CloudSpeechProvider::OpenAiRealtime, |card| {
+    .when(editor.provider.regions().len() == 1, |card| {
         card.child(style.muted(style.speech_region(editor.region)))
     })
     .child(style.muted(style.t("Model ID", "Идентификатор модели")))

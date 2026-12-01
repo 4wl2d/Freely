@@ -6,13 +6,27 @@ use uuid::Uuid;
 pub enum CloudSpeechProvider {
     Deepgram,
     OpenAiRealtime,
+    AssemblyAi,
+    ElevenLabs,
+    MistralVoxtral,
 }
 
 impl CloudSpeechProvider {
+    pub const ALL: [Self; 5] = [
+        Self::Deepgram,
+        Self::OpenAiRealtime,
+        Self::AssemblyAi,
+        Self::ElevenLabs,
+        Self::MistralVoxtral,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Deepgram => "Deepgram",
             Self::OpenAiRealtime => "OpenAI Realtime",
+            Self::AssemblyAi => "AssemblyAI",
+            Self::ElevenLabs => "ElevenLabs Scribe",
+            Self::MistralVoxtral => "Mistral Voxtral",
         }
     }
 
@@ -20,6 +34,19 @@ impl CloudSpeechProvider {
         match self {
             Self::Deepgram => "deepgram",
             Self::OpenAiRealtime => "openai-realtime",
+            Self::AssemblyAi => "assemblyai",
+            Self::ElevenLabs => "elevenlabs",
+            Self::MistralVoxtral => "mistral-voxtral",
+        }
+    }
+
+    pub const fn regions(self) -> &'static [CloudSpeechRegion] {
+        use CloudSpeechRegion::{EuropeanUnion, Global, India, Singapore, UnitedStates};
+        match self {
+            Self::Deepgram => &[Global, EuropeanUnion],
+            Self::AssemblyAi => &[Global, UnitedStates, EuropeanUnion],
+            Self::ElevenLabs => &[Global, UnitedStates, EuropeanUnion, India, Singapore],
+            Self::OpenAiRealtime | Self::MistralVoxtral => &[Global],
         }
     }
 }
@@ -28,14 +55,20 @@ impl CloudSpeechProvider {
 #[serde(rename_all = "camelCase")]
 pub enum CloudSpeechRegion {
     Global,
+    UnitedStates,
     EuropeanUnion,
+    India,
+    Singapore,
 }
 
 impl CloudSpeechRegion {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Global => "Global",
+            Self::UnitedStates => "United States",
             Self::EuropeanUnion => "European Union",
+            Self::India => "India",
+            Self::Singapore => "Singapore",
         }
     }
 }
@@ -66,13 +99,6 @@ impl CloudSpeechSettings {
             && !self.model.trim().is_empty()
             && self.model.len() <= 256
             && !self.model.chars().any(char::is_control)
-            && matches!(
-                (self.provider, self.region),
-                (CloudSpeechProvider::Deepgram, _)
-                    | (
-                        CloudSpeechProvider::OpenAiRealtime,
-                        CloudSpeechRegion::Global
-                    )
-            )
+            && self.provider.regions().contains(&self.region)
     }
 }
