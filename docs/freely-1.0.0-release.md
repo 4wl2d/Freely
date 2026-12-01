@@ -4,7 +4,7 @@ Use the same clean Git tree to build and accept the three installers. Archive th
 
 ## Build signed candidates
 
-- For macOS ARM64, run `script/package_rust_macos.sh --notarize --output-dir dist` from the approved checkout with a Developer ID Application identity and the notarization keychain profile configured. The script signs the helpers and app, submits the disk image, staples it, verifies the mounted app and stable identifiers, and checks Gatekeeper.
+- For macOS ARM64, run `script/package_rust_macos.sh --notarize --output-dir dist` from the approved checkout with Xcode, CMake, a Developer ID Application identity, and the notarization keychain profile configured. The script builds the CPU Whisper engine with Xcode's libclang, signs the helpers and app, submits the disk image, staples it, verifies the mounted app and stable identifiers, and checks Gatekeeper.
 - For native Windows x64 and ARM64, build `freely-desktop` in Release with the pinned Windows SDK and run the [Windows package and signature procedure](freely-1.0-windows-release.md) on each architecture.
 
 | Platform | Installer |

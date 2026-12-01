@@ -90,7 +90,9 @@ verify_output_is_clear
 
 if [[ -z "$bin_dir" ]]; then
   export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
-  cargo build --locked --release --target "$rust_target" --features freely-mac-host/desktop-release \
+  configure_rust_macos_whisper
+  cargo build --locked --release --target "$rust_target" \
+    --features freely-mac-host/desktop-release,freely-desktop/whisper-local \
     -p freely-mac-host -p freely-desktop \
     --bin freely_mac_launcher --bin freely_mac_host --bin freely_mac_panel --bin freely_mac_session
   bin_dir="${CARGO_TARGET_DIR:-target}/$rust_target/release"

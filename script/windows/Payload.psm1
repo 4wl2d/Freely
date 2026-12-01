@@ -48,6 +48,7 @@ function Assert-FreelyPayload {
         'Resources/Licenses/ONNX-Runtime-LICENSE.txt'
         'Resources/Licenses/ONNX-Runtime-ThirdPartyNotices.txt'
         'Resources/Licenses/Parakeet-TDT-v3-NOTICE.txt'
+        'Resources/Licenses/Whisper-LICENSES.txt'
         'Resources/Models/nemo128-onnx.json'
         'Resources/Models/parakeet-v3-sherpa-onnx-int8.json'
     )

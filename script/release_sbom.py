@@ -121,7 +121,7 @@ def main():
     ]
     if extension == "dmg":
         roots.add("freely-mac-host")
-        command.extend(("--features", "freely-mac-host/desktop-release"))
+        command.extend(("--features", "freely-mac-host/desktop-release,freely-desktop/whisper-local"))
     metadata = json.loads(output(*command, directory=root))
     packages, edges, root_packages = cargo_graph(metadata, roots)
     lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))

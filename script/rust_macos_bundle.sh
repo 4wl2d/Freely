@@ -2,6 +2,18 @@
 
 # Sourced by the Rust Preview and release packaging entry points.
 
+configure_rust_macos_whisper() {
+  local clang
+  clang="$(xcrun --find clang)" || return 1
+  LIBCLANG_PATH="$(cd "$(dirname "$clang")/../lib" && pwd)" || return 1
+  if [[ ! -f "$LIBCLANG_PATH/libclang.dylib" ]] || ! command -v cmake >/dev/null; then
+    printf '%s\n' 'Whisper requires the Xcode libclang library and CMake.' >&2
+    return 1
+  fi
+  unset WHISPER_DONT_GENERATE_BINDINGS
+  export LIBCLANG_PATH GGML_NATIVE=OFF
+}
+
 make_rust_macos_bundle() {
   local bundle="$1" executable="$2" display_name="$3" identifier="$4" binary="$5"
   local version="$6" build_number="$7"

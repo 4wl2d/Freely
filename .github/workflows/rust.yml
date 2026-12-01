@@ -67,6 +67,9 @@ jobs:
           rustc --version --verbose | grep -xF "host: $RUST_TARGET"
           printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
           printf '%s\n' 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+          source script/rust_macos_bundle.sh
+          configure_rust_macos_whisper
+          printf 'LIBCLANG_PATH=%s\nGGML_NATIVE=%s\n' "$LIBCLANG_PATH" "$GGML_NATIVE" >> "$GITHUB_ENV"
 
       - name: Verify Windows runner and select SDK
         if: runner.os == 'Windows'
@@ -102,9 +105,19 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run Clippy
+        if: runner.os == 'macOS'
+        run: cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local
+
+      - name: Run Windows Clippy
+        if: runner.os == 'Windows'
         run: cargo clippy --workspace --all-targets --locked
 
       - name: Test complete Rust workspace
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --locked --features freely-desktop/whisper-local
+
+      - name: Test Windows Rust workspace
+        if: runner.os == 'Windows'
         run: cargo test --workspace --locked
 
       - name: Build and package macOS product
@@ -112,7 +125,7 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release -p freely-mac-host -p freely-desktop \
-            --features freely-mac-host/desktop-release \
+            --features freely-mac-host/desktop-release,freely-desktop/whisper-local \
             --bin freely_mac_launcher --bin freely_mac_host --bin freely_mac_panel --bin freely_mac_session
           bash script/package_rust_macos.sh --ci-unsigned --bin-dir target/release --output-dir dist
 

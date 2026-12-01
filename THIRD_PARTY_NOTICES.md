@@ -1,6 +1,6 @@
 # Third-party code and model notices
 
-The application uses system Apple frameworks plus the pinned native dependency below. Model weights are distributed separately. Code licenses do not automatically cover model weights.
+The application uses system frameworks and the pinned native dependencies below. Model weights are distributed separately. Code licenses do not automatically cover model weights.
 
 | Component | Pinned version/revision | License and attribution | Distribution |
 | --- | --- | --- | --- |
@@ -11,6 +11,8 @@ The application uses system Apple frameworks plus the pinned native dependency b
 | fastcluster | version embedded by FluidAudio 0.15.6 | BSD-style license; Daniel Müllner / Google | Upstream C++ wrapper compiled with FluidAudio; license bundled. |
 | VBx-derived clustering implementation | as embedded by FluidAudio 0.15.6 | Upstream bundled license | Not used by the meeting pipeline; notice retained for linked dependency completeness. |
 | NVIDIA Parakeet TDT 0.6B v3, FluidInference Core ML conversion | HF 7dd20fe6b1797d35f5e3307e8b1732d9a178edfe | CC BY 4.0; NVIDIA and FluidInference | 483,105,645 bytes across 21 verified files downloaded into Application Support, excluded from app bundle/Git. |
+| whisper-rs and whisper-rs-sys | 0.16.0 and 0.15.0 | Unlicense | Rust bindings linked into Freely. Full license bundled in `Resources/Licenses/Whisper-LICENSES.txt`. |
+| whisper.cpp and ggml CPU | whisper.cpp 1.8.3 bundled by whisper-rs-sys 0.15.0 | MIT; the ggml authors | Native implementation linked into Freely. Full license bundled in `Resources/Licenses/Whisper-LICENSES.txt`. |
 
 The TDT manifest is [Freely/Resources/model-manifest.json](Freely/Resources/model-manifest.json). Actual encoder metadata reports mixed Float16/6-bit palettization under FluidAudio's `.int8` selector; the model is not uniformly INT8. Source and license: [pinned model card](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/blob/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/README.md), [CC BY 4.0 legal code](https://creativecommons.org/licenses/by/4.0/legalcode).
 
