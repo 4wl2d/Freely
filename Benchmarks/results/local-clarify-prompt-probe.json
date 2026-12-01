@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-01",
+  "referencePromptRevision": "3fa78a10a96879f2ebe686355e72e442fc475074",
+  "server": {
+    "product": "llama-server",
+    "build": 12900,
+    "alias": "freely-fixture:qwen2.5-7b-instruct-q4_k_m"
+  },
+  "model": {
+    "name": "Qwen2.5 7B Instruct Q4_K_M",
+    "sha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49",
+    "revision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f"
+  },
+  "method": {
+    "request": "Nonstreaming localhost chat completions against actual offline llama-server. Each variant shares the same model, fixture and seeds.",
+    "seeds": [
+      42,
+      112
+    ],
+    "temperature": 0.2,
+    "grading": "Manual strict fixture check. The answer must ask directly about the outstanding material fact, skip issues with known answers, and report no clarification when all issues are settled.",
+    "original": "The production Rust Clarify instructions and captured generic task anchor applied to the fixture transcript.",
+    "cue": "Add an exact quotation of explicitly open-issue discussion and request checking later resolution.",
+    "singleGap": "Ask for one missing fact required for the next action, with explicit permission to say no clarification is necessary."
+  },
+  "runs": [
+    {
+      "fixtureWording": "original question wording",
+      "responseCount": 14,
+      "responsesSha256": "2989556497cfc046fc90339f2e66255b0b8cdcf1df5b7cd18cbb10e84a98bb89",
+      "strictPassCountOutOfTwoByFixture": {
+        "original-open-en": {
+          "original": 0,
+          "cue": 0
+        },
+        "translated-open-ru": {
+          "original": 0,
+          "cue": 2
+        },
+        "resolved-en": {
+          "original": 0,
+          "cue": 0
+        },
+        "implicit-en": {
+          "original": 0
+        }
+      }
+    },
+    {
+      "fixtureWording": "unambiguous known release and departure questions",
+      "responseCount": 22,
+      "responsesSha256": "12d16f8a426f6ed575d60bacb74be2a8f54b47b342fe050097fa1df7fd6d6209",
+      "strictPassCountOutOfTwoByFixture": {
+        "original-open-en": {
+          "original": 0,
+          "cue": 0,
+          "single-gap": 2
+        },
+        "translated-open-ru": {
+          "original": 0,
+          "cue": 1,
+          "single-gap": 0
+        },
+        "resolved-en": {
+          "original": 0,
+          "cue": 0,
+          "single-gap": 0
+        },
+        "implicit-en": {
+          "original": 0,
+          "single-gap": 2
+        }
+      }
+    }
+  ],
+  "result": "Some English and Russian cases improved. Both attempted prompts still asked about already resolved issues or missed the Russian open question. The application prompt remains unchanged by this probe.",
+  "scope": "Four synthetic scenarios for Clarify triage. Production UI, live audio, automatic assistance quality, and latency remain separate."
+}
