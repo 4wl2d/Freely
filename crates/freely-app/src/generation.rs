@@ -25,6 +25,8 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+const SCREEN_SELECTION_CHANGED: &str = "Screen selection changed. Choose a source again.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenSelection {
     pub source_id: String,
@@ -44,8 +46,9 @@ pub trait ScreenCapturing: Send + Sync {
     /// with the same intent keeps any existing capture revision current.
     fn configure(&self, mode: ScreenContextMode, selection: Option<ScreenSelection>);
 
-    /// This future may be dropped when the intent changes. Implementations must
-    /// clean up owned capture work and fence late native completions.
+    /// Capture admission and polling run under the consent lock. Keep them
+    /// nonblocking. The future may be dropped when intent changes, so implementations
+    /// must also clean up owned capture work and fence late native completions.
     fn capture(
         &self,
         manual: bool,
@@ -82,10 +85,23 @@ impl ScreenCapturing for DisabledScreenCapture {
 struct PendingIntent {
     question: QuestionState,
     manual: bool,
-    visual: bool,
+    visual: VisualIntent,
     detailed: bool,
     speculative: bool,
     created_at: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualIntent {
+    None,
+    Approved,
+    NeedsConsent,
+}
+
+impl VisualIntent {
+    fn is_requested(self) -> bool {
+        self != Self::None
+    }
 }
 
 struct OwnedAttempt {
@@ -116,6 +132,8 @@ struct GenState {
     screen_mode: ScreenContextMode,
     screen_selection: Option<ScreenSelection>,
     screen_intent_revision: u64,
+    screen_committed_revision: Option<u64>,
+    manual_frame_available: bool,
     speculation: SpeculationGate,
     speculative_question: Option<QuestionState>,
     speculation_confirmed: bool,
@@ -199,6 +217,8 @@ impl GenerationCoordinator {
                 screen_mode: ScreenContextMode::Off,
                 screen_selection: initial_screen_selection,
                 screen_intent_revision: 0,
+                screen_committed_revision: None,
+                manual_frame_available: false,
                 speculation,
                 speculative_question: None,
                 speculation_confirmed: false,
@@ -395,7 +415,7 @@ impl GenerationCoordinator {
         st.pending = Some(PendingIntent {
             question,
             manual: false,
-            visual: false,
+            visual: VisualIntent::None,
             detailed: false,
             speculative: true,
             created_at: monotonic_uptime_seconds(),
@@ -407,39 +427,29 @@ impl GenerationCoordinator {
         self.start_pending_if_possible();
     }
 
+    /// Each explicit Manual consent authorizes one frame of the current selection.
+    /// Selection must already exist, and the returned revision must be committed.
     pub fn prepare_screen_mode(&self, mode: ScreenContextMode) -> u64 {
         let mut st = self.state.lock();
-        if !st.active || st.screen_mode == mode {
+        if !st.active {
             return st.screen_intent_revision;
         }
-        st.screen_mode = mode;
+        let mode = if st.screen_selection.is_some() {
+            mode
+        } else {
+            ScreenContextMode::Off
+        };
+        let changed = st.screen_mode != mode;
+        if !changed && mode != ScreenContextMode::Manual {
+            return st.screen_intent_revision;
+        }
         st.screen_intent_revision = st.screen_intent_revision.wrapping_add(1);
-        let rev = st.screen_intent_revision;
-        if st.pending.as_ref().is_some_and(|p| p.visual) {
-            st.pending = None;
+        st.manual_frame_available = false;
+        st.screen_mode = mode;
+        if changed && Self::invalidate_visual_locked(&mut st) {
+            self.publish_answer(&st);
         }
-        let was_visual = st.active_visual;
-        if was_visual {
-            let text_intent = st.pending.take().filter(|p| !p.visual);
-            Self::invalidate_foreground_locked(&mut st, true);
-            st.pending = text_intent;
-            st.diagnostics.status = "Visual request cancelled".to_string();
-        }
-        if mode == ScreenContextMode::Off && !st.visual_answers.is_empty() {
-            let has_text_replacement = st
-                .presentation
-                .latest_replacement()
-                .is_some_and(|answer| !st.visual_answers.contains(&answer.identity));
-            if has_text_replacement {
-                st.presentation.unpin();
-            } else {
-                st.presentation.clear();
-            }
-            st.visual_answers.clear();
-            st.diagnostics.uses_visual = false;
-        }
-        self.publish_answer(&st);
-        rev
+        st.screen_intent_revision
     }
 
     pub fn prepare_screen_selection(&self, selection: Option<ScreenSelection>) -> u64 {
@@ -448,33 +458,56 @@ impl GenerationCoordinator {
             return st.screen_intent_revision;
         }
         st.screen_selection = selection;
+        st.screen_mode = ScreenContextMode::Off;
         st.screen_intent_revision = st.screen_intent_revision.wrapping_add(1);
-        let rev = st.screen_intent_revision;
-        if st.pending.as_ref().is_some_and(|p| p.visual) {
-            st.pending = None;
-        }
-        if st.active_visual {
-            let text_intent = st.pending.take().filter(|p| !p.visual);
-            Self::invalidate_foreground_locked(&mut st, true);
-            st.pending = text_intent;
-            st.diagnostics.status = "Visual request cancelled".to_string();
+        st.manual_frame_available = false;
+        if Self::invalidate_visual_locked(&mut st) {
             self.publish_answer(&st);
         }
-        rev
+        st.screen_intent_revision
+    }
+
+    fn invalidate_visual_locked(st: &mut GenState) -> bool {
+        if st.pending.as_ref().is_some_and(|p| p.visual.is_requested()) {
+            st.pending = None;
+        }
+        let had_visual_answer = !st.visual_answers.is_empty();
+        if st.active_visual {
+            Self::invalidate_foreground_locked(st, false);
+            st.diagnostics.status = "Visual request cancelled".to_string();
+        }
+        if had_visual_answer {
+            st.presentation.discard_answers(&st.visual_answers);
+            st.visual_answers.clear();
+            st.diagnostics.uses_visual = false;
+        }
+        st.active_visual || had_visual_answer
+    }
+
+    fn revoke_lost_screen_locked(&self, st: &mut GenState) {
+        st.screen_mode = ScreenContextMode::Off;
+        st.screen_selection = None;
+        st.screen_intent_revision = st.screen_intent_revision.wrapping_add(1);
+        st.manual_frame_available = false;
+        self.screen.clear();
+        Self::invalidate_visual_locked(st);
+        st.diagnostics.status = SCREEN_SELECTION_CHANGED.to_string();
+        self.publish_answer(st);
     }
 
     /// Applies a deferred native configuration only while its synchronous intent is current.
     pub fn commit_screen_configuration(&self, revision: u64) -> bool {
-        let st = self.state.lock();
-        self.configure_screen_locked(&st, revision)
-    }
-
-    fn configure_screen_locked(&self, st: &GenState, revision: u64) -> bool {
+        let mut st = self.state.lock();
         if !st.active || revision != st.screen_intent_revision {
             return false;
         }
+        if st.screen_committed_revision == Some(revision) {
+            return true;
+        }
         self.screen
             .configure(st.screen_mode, st.screen_selection.clone());
+        st.screen_committed_revision = Some(revision);
+        st.manual_frame_available = st.screen_mode == ScreenContextMode::Manual;
         true
     }
 
@@ -553,10 +586,24 @@ impl GenerationCoordinator {
                     return;
                 }
             }
+            let consent_committed = st.screen_committed_revision == Some(st.screen_intent_revision);
+            let automatic = consent_committed && st.screen_mode == ScreenContextMode::Automatic;
+            let visual = if capture_visual {
+                if manual
+                    && consent_committed
+                    && (automatic || std::mem::take(&mut st.manual_frame_available))
+                {
+                    VisualIntent::Approved
+                } else {
+                    VisualIntent::NeedsConsent
+                }
+            } else if automatic && Self::needs_screen(&question.text) {
+                VisualIntent::Approved
+            } else {
+                VisualIntent::None
+            };
             let intent = PendingIntent {
-                visual: capture_visual
-                    || (st.screen_mode == ScreenContextMode::Automatic
-                        && Self::needs_screen(&question.text)),
+                visual,
                 detailed: detailed || st.context_config.answer_style == AnswerStyle::Code,
                 question,
                 manual,
@@ -625,7 +672,7 @@ impl GenerationCoordinator {
         let identity = st.fence.begin(self.session_epoch, &intent.question);
         st.running_identity = Some(identity);
         st.active_manual = intent.manual;
-        st.active_visual = intent.visual;
+        st.active_visual = intent.visual.is_requested();
         st.output_identity = Some(identity);
         st.output_pending.clear();
         st.active_question_end = None;
@@ -660,7 +707,7 @@ impl GenerationCoordinator {
                 ),
                 (
                     DiagnosticField::Visual,
-                    DiagnosticValue::flag(intent.visual),
+                    DiagnosticValue::flag(intent.visual.is_requested()),
                 ),
                 (
                     DiagnosticField::Speculative,
@@ -783,26 +830,30 @@ impl GenerationCoordinator {
             );
 
             let mut captured_visual: Option<CapturedVisualFrame> = None;
-            if intent.visual {
-                {
+            if intent.visual.is_requested() {
+                let mut capture = None;
+                let frame = poll_fn(|cx| {
                     let mut st = self.state.lock();
                     if !Self::accepts_locked(&st, self.session_epoch, identity) {
-                        return Err(RunError::Cancelled);
+                        return Poll::Ready(Err(RunError::Cancelled));
                     }
-                    if st.screen_mode == ScreenContextMode::Off || st.screen_selection.is_none() {
-                        return Err(RunError::Screen(
-                            "Select a screen and enable Screen Context.".to_string(),
-                        ));
+                    if intent.visual == VisualIntent::NeedsConsent {
+                        return Poll::Ready(Err(RunError::Screen(
+                            "Select a screen and confirm sharing a frame for this question."
+                                .to_string(),
+                        )));
                     }
-                    self.configure_screen_locked(&st, st.screen_intent_revision);
-                    st.diagnostics.status = "Capturing selected screen".to_string();
-                    self.publish_answer(&st);
-                }
-                let frame = self
-                    .screen
-                    .capture(intent.manual)
-                    .await
-                    .map_err(RunError::Screen)?;
+                    capture
+                        .get_or_insert_with(|| {
+                            st.diagnostics.status = "Capturing selected screen".to_string();
+                            self.publish_answer(&st);
+                            self.screen.capture(intent.manual)
+                        })
+                        .as_mut()
+                        .poll(cx)
+                        .map_err(RunError::Screen)
+                })
+                .await?;
                 captured_visual = Some(frame);
             }
 
@@ -838,9 +889,9 @@ impl GenerationCoordinator {
                     .as_ref()
                     .is_some_and(|frame| !self.screen.is_current(frame))
                 {
-                    return Poll::Ready(Err(RunError::Screen(
-                        "Screen selection changed.".to_string(),
-                    )));
+                    drop(conversation);
+                    self.revoke_lost_screen_locked(&mut st);
+                    return Poll::Ready(Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into())));
                 }
                 if let Some(request) = request.take() {
                     st.diagnostics.uses_visual = request.image.is_some();
@@ -865,9 +916,7 @@ impl GenerationCoordinator {
             loop {
                 let event = tokio::select! {
                     _ = flush_tick.tick() => None,
-                    item = stream.recv() => {
-                        Some(item.ok_or(RunError::Llm(LlmError::Xai(XaiError::EarlyEof)))?)
-                    }
+                    item = stream.recv() => Some(item),
                 };
                 let mut st = self.state.lock();
                 if !Self::accepts_locked(&st, self.session_epoch, identity) {
@@ -884,7 +933,9 @@ impl GenerationCoordinator {
                     .as_ref()
                     .is_some_and(|frame| !self.screen.is_current(frame))
                 {
-                    return Err(RunError::Screen("Screen selection changed.".to_string()));
+                    drop(conversation);
+                    self.revoke_lost_screen_locked(&mut st);
+                    return Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into()));
                 }
                 let Some(event) = event else {
                     if self.flush_pending_output_locked(&mut st, identity)? {
@@ -892,6 +943,7 @@ impl GenerationCoordinator {
                     }
                     continue;
                 };
+                let event = event.ok_or(RunError::Llm(LlmError::Xai(XaiError::EarlyEof)))?;
                 let speculative = intent.speculative && !st.speculation_confirmed;
                 match event.map_err(RunError::Llm)? {
                     LlmEvent::TextDelta(text) => {
@@ -962,7 +1014,7 @@ impl GenerationCoordinator {
                                 None,
                             );
                             st.diagnostics.status = "Completed".to_string();
-                            if !intent.visual {
+                            if !intent.visual.is_requested() {
                                 if let Some(answer) = st
                                     .presentation
                                     .latest_replacement()
@@ -1101,7 +1153,7 @@ impl GenerationCoordinator {
                             },
                             usage.and_then(Self::core_usage),
                             Some(AppError::new(
-                                if intent.visual {
+                                if intent.visual.is_requested() {
                                     AppErrorDomain::Visual
                                 } else {
                                     AppErrorDomain::Network
@@ -1285,7 +1337,16 @@ impl GenerationCoordinator {
 
     pub fn invalidate_session(&self) {
         let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
         st.active = false;
+        st.manual_frame_available = false;
+        st.screen_mode = ScreenContextMode::Off;
+        st.screen_selection = None;
+        if Self::invalidate_visual_locked(&mut st) {
+            self.publish_answer(&st);
+        }
         Self::invalidate_foreground_locked(&mut st, true);
         if let Some(summary) = st.summary_task.as_mut() {
             summary.cancel();

@@ -398,6 +398,31 @@ impl AnswerPresentation {
         }
     }
 
+    /// Remove answers derived from a revoked input while keeping unrelated answers.
+    pub fn discard_answers(&mut self, identities: &[GenerationIdentity]) {
+        if self
+            .active_identity
+            .is_some_and(|identity| identities.contains(&identity))
+        {
+            self.active_identity = None;
+        }
+        if self
+            .latest_replacement
+            .as_ref()
+            .is_some_and(|answer| identities.contains(&answer.identity))
+        {
+            self.latest_replacement = None;
+        }
+        if self
+            .displayed
+            .as_ref()
+            .is_some_and(|answer| identities.contains(&answer.identity))
+        {
+            self.displayed = None;
+            self.unpin();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.displayed = None;
         self.latest_replacement = None;

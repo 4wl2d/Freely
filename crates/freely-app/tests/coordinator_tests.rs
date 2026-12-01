@@ -309,6 +309,11 @@ fn screen(id: &str) -> Option<ScreenSelection> {
     })
 }
 
+fn grant_screen(coordinator: &GenerationCoordinator, mode: ScreenContextMode) {
+    let revision = coordinator.prepare_screen_mode(mode);
+    assert!(coordinator.commit_screen_configuration(revision));
+}
+
 fn generation_fixture(
     provider: Arc<dyn LlmProviding>,
     screen: Arc<dyn ScreenCapturing>,
@@ -871,8 +876,8 @@ async fn changing_screen_selection_fences_capture_before_the_new_native_commit()
     let capture = Gate::new();
     *native.held_capture.lock() = Some(Arc::clone(&capture));
     let (coordinator, _, _) = generation_fixture(provider, native.clone());
-    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
-    let old = coordinator.prepare_screen_selection(screen("old"));
+    coordinator.prepare_screen_selection(screen("old"));
+    let old = coordinator.prepare_screen_mode(ScreenContextMode::Manual);
     assert!(coordinator.commit_screen_configuration(old));
     coordinator.request(
         QuestionState::manual("Describe the selected screen"),
@@ -890,6 +895,8 @@ async fn changing_screen_selection_fences_capture_before_the_new_native_commit()
     assert!(requests.try_recv().is_err());
 
     assert!(coordinator.commit_screen_configuration(current));
+    assert_eq!(native.config.lock().0, ScreenContextMode::Off);
+    grant_screen(&coordinator, ScreenContextMode::Manual);
     coordinator.request(
         QuestionState::manual("Describe the current selection"),
         true,
@@ -899,6 +906,141 @@ async fn changing_screen_selection_fences_capture_before_the_new_native_commit()
     let (request, events) = next_request(&mut requests).await;
     assert!(request.image.is_some());
     assert_eq!(native.config.lock().1, screen("current"));
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn manual_screen_confirmation_is_committed_and_consumed_once() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native.clone());
+    coordinator.prepare_screen_selection(screen("fixture"));
+    let consent = coordinator.prepare_screen_mode(ScreenContextMode::Manual);
+    coordinator.request(QuestionState::manual("Before approval"), true, true, false);
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 0);
+
+    assert!(coordinator.commit_screen_configuration(consent));
+    coordinator.request(
+        QuestionState::manual("Approved question"),
+        true,
+        true,
+        false,
+    );
+    let (first, events) = next_request(&mut requests).await;
+    assert!(first.image.is_some());
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+
+    // Replaying an acknowledged consent revision cannot issue a second grant.
+    assert!(coordinator.commit_screen_configuration(consent));
+    coordinator.request(QuestionState::manual("Second question"), true, true, false);
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 1);
+    assert!(slices
+        .answer
+        .borrow()
+        .presentation
+        .displayed()
+        .is_some_and(|answer| answer.lifecycle == AnswerLifecycle::Failed));
+
+    grant_screen(&coordinator, ScreenContextMode::Manual);
+    coordinator.request(QuestionState::manual("New approval"), true, true, false);
+    let (second, events) = next_request(&mut requests).await;
+    assert!(second.image.is_some());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn changing_the_crop_requires_new_automatic_consent_and_purges_pinned_frames() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native.clone());
+    coordinator.prepare_screen_selection(screen("display"));
+    grant_screen(&coordinator, ScreenContextMode::Automatic);
+    coordinator.request(
+        QuestionState::manual("Explain the screen"),
+        true,
+        false,
+        false,
+    );
+    let (visual, events) = next_request(&mut requests).await;
+    assert!(visual.image.is_some());
+    events
+        .send(Ok(LlmEvent::TextDelta("Private screen detail".into())))
+        .await
+        .unwrap();
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    coordinator.pin();
+
+    let crop = coordinator.prepare_screen_selection(Some(ScreenSelection {
+        source_id: "display".into(),
+        display_crop: Some([0, 0, 100, 100]),
+    }));
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    assert!(!slices.answer.borrow().presentation.is_pinned());
+    assert!(coordinator.commit_screen_configuration(crop));
+    coordinator.request(
+        QuestionState::manual("Describe the screen"),
+        true,
+        false,
+        false,
+    );
+    let (text, events) = next_request(&mut requests).await;
+    assert!(text.image.is_none());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 1);
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn native_screen_loss_removes_streamed_visual_text_and_revokes_automatic_capture() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native.clone());
+    coordinator.prepare_screen_selection(screen("window"));
+    grant_screen(&coordinator, ScreenContextMode::Automatic);
+    coordinator.request(
+        QuestionState::manual("Explain the screen"),
+        true,
+        false,
+        false,
+    );
+    let (visual, events) = next_request(&mut requests).await;
+    assert!(visual.image.is_some());
+    events
+        .send(Ok(LlmEvent::TextDelta("Private material".into())))
+        .await
+        .unwrap();
+    eventually(|| {
+        slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .is_some_and(|answer| answer.text == "Private material")
+    })
+    .await;
+
+    native.clear();
+    drop(events);
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    coordinator.request(
+        QuestionState::manual("Describe the screen"),
+        true,
+        false,
+        false,
+    );
+    let (text, events) = next_request(&mut requests).await;
+    assert!(text.image.is_none());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 1);
     events.send(Ok(LlmEvent::Completed)).await.unwrap();
     coordinator.stop().await;
 }
@@ -984,8 +1126,8 @@ async fn deselection_during_capture_keeps_profile_and_derived_history_out_of_lat
         SessionEpoch::new(1),
         2.0,
     );
-    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
     coordinator.prepare_screen_selection(screen("fixture"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
     coordinator.request(
         QuestionState::manual("Explain the current image"),
         true,
@@ -1026,8 +1168,8 @@ async fn screen_revocation_rejects_late_visual_chunks_and_keeps_queued_text() {
     let cleanup = Gate::new();
     *provider.hold_cleanup.lock() = Some(Arc::clone(&cleanup));
     let (coordinator, slices, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
-    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
     coordinator.prepare_screen_selection(screen("fixture"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
     coordinator.request(
         QuestionState::manual("Explain the slide"),
         true,
@@ -1075,8 +1217,8 @@ async fn revoking_screen_consent_clears_pinned_visual_output_even_after_text_req
     let (provider, mut requests) = ControlledProvider::new();
     let native = Arc::new(MockScreen::default());
     let (coordinator, slices, _) = generation_fixture(provider, native);
-    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
     coordinator.prepare_screen_selection(screen("fixture"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
     coordinator.request(
         QuestionState::manual("Explain the diagram"),
         true,
@@ -1127,6 +1269,49 @@ async fn revoking_screen_consent_clears_pinned_visual_output_even_after_text_req
             .text,
         "Text-only output"
     );
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn revoking_screen_consent_keeps_pinned_text_and_discards_visual_replacement() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let (coordinator, slices, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
+    coordinator.request(QuestionState::manual("Text question"), true, false, false);
+    let (_, text_events) = next_request(&mut requests).await;
+    text_events
+        .send(Ok(LlmEvent::TextDelta("Pinned text".into())))
+        .await
+        .unwrap();
+    text_events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    coordinator.pin();
+
+    coordinator.prepare_screen_selection(screen("fixture"));
+    grant_screen(&coordinator, ScreenContextMode::Manual);
+    coordinator.request(QuestionState::manual("Visual question"), true, true, false);
+    let (request, visual_events) = next_request(&mut requests).await;
+    assert!(request.image.is_some());
+    visual_events
+        .send(Ok(LlmEvent::TextDelta("Private chart".into())))
+        .await
+        .unwrap();
+    visual_events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(slices
+        .answer
+        .borrow()
+        .presentation
+        .latest_replacement()
+        .is_some_and(|answer| answer.text == "Private chart"));
+
+    grant_screen(&coordinator, ScreenContextMode::Off);
+    {
+        let answer = slices.answer.borrow();
+        assert!(answer.presentation.is_pinned());
+        assert_eq!(answer.presentation.displayed().unwrap().text, "Pinned text");
+        assert!(answer.presentation.latest_replacement().is_none());
+        assert!(!answer.diagnostics.uses_visual);
+    }
     coordinator.stop().await;
 }
 
@@ -1345,6 +1530,7 @@ async fn old_deferred_consent_cannot_enable_a_new_session() {
     );
     coordinator.start(microphone_only(), String::new(), String::new(), true, false);
     eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    coordinator.select_screen(screen("retired"));
     let retired = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
     coordinator.stop().await;
 
