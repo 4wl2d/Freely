@@ -1,13 +1,15 @@
 use super::text_field::TextField;
 use super::{Desktop, SetupWindow};
 use freely_desktop::cloud_speech::{
-    cloud_speech_credential_store, normalize_aws_transcribe_credential, suggested_model,
-    verify_connection_with_credential,
+    chunked_speech_details, cloud_speech_credential_store, normalize_aws_transcribe_credential,
+    suggested_model, verify_chunked_connection_with_synthetic_audio,
+    verify_connection_with_credential, ChunkedSpeechDetails,
 };
 use freely_llm::{validate_credential, CredentialStoreError, CredentialStoring};
 use freely_storage::{
     valid_aws_transcribe_language, AudioPreferences, CloudSpeechProvider, CloudSpeechRegion,
-    CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, InterfaceLanguage,
+    CloudSpeechSettings, CompatibleSpeechAuthentication, CompatibleSpeechEndpoint, DesktopSettings,
+    DesktopSettingsStore, InterfaceLanguage,
 };
 use gpui::{AppContext, Context, Entity, Subscription};
 use std::sync::Arc;
@@ -20,15 +22,31 @@ pub(super) struct SpeechSetup {
     pub(super) model: Entity<TextField>,
     pub(super) key: Entity<TextField>,
     pub(super) aws_language: Entity<TextField>,
+    pub(super) endpoint: Entity<TextField>,
+    pub(super) authentication: Option<CompatibleSpeechAuthentication>,
     pub(super) verifying: bool,
     pub(super) error: Option<String>,
-    job: Option<AbortHandle>,
+    pub(super) chunked_review: Option<ChunkedTestReview>,
+    job: Option<SpeechJob>,
+    observed_endpoint: String,
     _model_changes: Subscription,
     _key_changes: Subscription,
     _aws_language_changes: Subscription,
+    _endpoint_changes: Subscription,
 }
 
 impl SpeechSetup {
+    fn editing(&self) -> bool {
+        !self.verifying && self.chunked_review.is_none()
+    }
+
+    fn cancel_probe(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.abort.abort();
+        }
+        self.verifying = false;
+    }
+
     pub(super) fn saved_aws_scope<'a>(
         &self,
         saved: Option<&'a CloudSpeechSettings>,
@@ -43,9 +61,59 @@ impl SpeechSetup {
 
 impl Drop for SpeechSetup {
     fn drop(&mut self) {
-        if let Some(job) = self.job.take() {
-            job.abort();
-        }
+        self.cancel_probe();
+    }
+}
+
+struct SpeechJob {
+    token: Arc<()>,
+    abort: AbortHandle,
+}
+
+pub(super) struct ChunkedTestReview {
+    pub(super) details: ChunkedSpeechDetails,
+    probe: SpeechProbe,
+}
+
+impl ChunkedTestReview {
+    pub(super) fn speech_language(&self) -> &str {
+        &self.probe.speech_language
+    }
+}
+
+struct SpeechProbe {
+    settings: CloudSpeechSettings,
+    credential: ProbeCredential,
+    speech_language: String,
+    previous: Option<CloudSpeechSettings>,
+}
+
+impl SpeechProbe {
+    fn fields_match(
+        settings: &CloudSpeechSettings,
+        editor: &SpeechSetup,
+        cx: &Context<SetupWindow>,
+    ) -> bool {
+        editor.provider == settings.provider
+            && editor.region == settings.region
+            && editor.model.read(cx).value() == settings.model
+            && settings
+                .aws_language_code
+                .as_deref()
+                .is_none_or(|code| editor.aws_language.read(cx).value() == code)
+            && settings
+                .compatible_endpoint
+                .as_ref()
+                .is_none_or(|endpoint| {
+                    editor.authentication == Some(endpoint.authentication)
+                        && CompatibleSpeechEndpoint::new(
+                            editor.endpoint.read(cx).value(),
+                            endpoint.authentication,
+                        )
+                        .as_ref()
+                            == Some(endpoint)
+                })
+            && !editor.key.read(cx).has_secret()
     }
 }
 
@@ -77,9 +145,17 @@ impl SetupWindow {
         {
             return;
         }
-        let Some(desktop) = self.desktop.as_ref().filter(|desktop| idle(desktop)) else {
+        let Some(desktop) = self.desktop.as_mut().filter(|desktop| idle(desktop)) else {
             return;
         };
+        match desktop.settings_store.read_existing() {
+            Ok(settings) => desktop.settings = settings,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        }
         let saved = desktop.settings.cloud_speech.as_ref();
         let provider = saved.map_or(CloudSpeechProvider::Deepgram, |saved| saved.provider);
         let region = saved.map_or(CloudSpeechRegion::Global, |saved| saved.region);
@@ -92,21 +168,47 @@ impl SetupWindow {
             .and_then(|saved| saved.aws_language_code.clone())
             .unwrap_or_default();
         let aws_language = cx.new(|cx| TextField::endpoint(aws_language, cx));
+        let saved_endpoint = saved.and_then(|saved| saved.compatible_endpoint.as_ref());
+        let authentication = saved_endpoint.map(|endpoint| endpoint.authentication);
+        let endpoint =
+            saved_endpoint.map_or_else(String::new, |endpoint| endpoint.url().to_owned());
+        let observed_endpoint = endpoint.clone();
+        let endpoint = cx.new(|cx| TextField::speech_endpoint(endpoint, cx));
         let model_changes = cx.observe(&model, |_, _, cx| cx.notify());
         let key_changes = cx.observe(&key, |_, _, cx| cx.notify());
         let aws_language_changes = cx.observe(&aws_language, |_, _, cx| cx.notify());
+        let endpoint_changes = cx.observe(&endpoint, |this, field, cx| {
+            if let Some(editor) = this.speech_setup.as_mut().filter(|editor| {
+                editor.endpoint.entity_id() == field.entity_id()
+                    && editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription
+            }) {
+                let endpoint = field.read(cx).value();
+                if editor.observed_endpoint != endpoint {
+                    editor.observed_endpoint = endpoint.to_owned();
+                    editor.key.update(cx, |key, cx| key.set(String::new(), cx));
+                    editor.chunked_review = None;
+                    editor.cancel_probe();
+                }
+            }
+            cx.notify();
+        });
         self.speech_setup = Some(SpeechSetup {
             provider,
             region,
             model,
             key,
             aws_language,
+            endpoint,
+            authentication,
             verifying: false,
             error: None,
+            chunked_review: None,
             job: None,
+            observed_endpoint,
             _model_changes: model_changes,
             _key_changes: key_changes,
             _aws_language_changes: aws_language_changes,
+            _endpoint_changes: endpoint_changes,
         });
         cx.notify();
     }
@@ -128,23 +230,33 @@ impl SetupWindow {
         let Some(editor) = self
             .speech_setup
             .as_mut()
-            .filter(|editor| !editor.verifying && editor.provider != provider)
+            .filter(|editor| editor.editing() && editor.provider != provider)
         else {
             return;
         };
-        let saved_aws = self
+        let saved = self
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.settings.cloud_speech.as_ref())
             .filter(|saved| {
-                provider == CloudSpeechProvider::AwsTranscribe && saved.provider == provider
+                (provider == CloudSpeechProvider::AwsTranscribe || provider.is_chunked())
+                    && saved.provider == provider
             });
         editor.provider = provider;
-        editor.region = saved_aws.map_or(CloudSpeechRegion::Global, |saved| saved.region);
+        editor.region = saved.map_or_else(
+            || {
+                if provider == CloudSpeechProvider::OpenAiCompatibleTranscription {
+                    CloudSpeechRegion::CustomEndpoint
+                } else {
+                    CloudSpeechRegion::Global
+                }
+            },
+            |saved| saved.region,
+        );
         editor.error = None;
         editor.model.update(cx, |field, cx| {
             field.set(
-                saved_aws.map_or_else(
+                saved.map_or_else(
                     || suggested_model(provider).into(),
                     |saved| saved.model.clone(),
                 ),
@@ -153,11 +265,18 @@ impl SetupWindow {
         });
         editor.aws_language.update(cx, |field, cx| {
             field.set(
-                saved_aws
+                saved
                     .and_then(|saved| saved.aws_language_code.clone())
                     .unwrap_or_default(),
                 cx,
             )
+        });
+        let endpoint = saved.and_then(|saved| saved.compatible_endpoint.as_ref());
+        editor.authentication = endpoint.map(|endpoint| endpoint.authentication);
+        editor.observed_endpoint =
+            endpoint.map_or_else(String::new, |endpoint| endpoint.url().to_owned());
+        editor.endpoint.update(cx, |field, cx| {
+            field.set(editor.observed_endpoint.clone(), cx)
         });
         editor
             .key
@@ -176,7 +295,7 @@ impl SetupWindow {
         let Some(editor) = self
             .speech_setup
             .as_mut()
-            .filter(|editor| !editor.verifying && editor.provider.regions().contains(&region))
+            .filter(|editor| editor.editing() && editor.provider.regions().contains(&region))
         else {
             return;
         };
@@ -190,6 +309,24 @@ impl SetupWindow {
         cx.notify();
     }
 
+    pub(super) fn choose_speech_authentication(
+        &mut self,
+        authentication: CompatibleSpeechAuthentication,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.speech_setup.as_mut().filter(|editor| {
+            editor.editing()
+                && editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription
+                && editor.authentication != Some(authentication)
+        }) else {
+            return;
+        };
+        editor.authentication = Some(authentication);
+        editor.error = None;
+        editor.key.update(cx, |key, cx| key.set(String::new(), cx));
+        cx.notify();
+    }
+
     pub(super) fn verify_speech_setup(&mut self, cx: &mut Context<Self>) {
         if self.display_ui_hidden() {
             return;
@@ -197,11 +334,7 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_ref().filter(|desktop| idle(desktop)) else {
             return;
         };
-        let Some(editor) = self
-            .speech_setup
-            .as_mut()
-            .filter(|editor| !editor.verifying)
-        else {
+        let Some(editor) = self.speech_setup.as_mut().filter(|editor| editor.editing()) else {
             return;
         };
         let localize = |english: &str, russian: &str| match desktop.settings.interface_language {
@@ -236,9 +369,36 @@ impl SetupWindow {
                 return;
             }
             CloudSpeechSettings::new_aws(region, language.into(), model.into())
+        } else if editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription {
+            let Some(authentication) = editor.authentication else {
+                return;
+            };
+            let endpoint = editor.endpoint.read(cx).value();
+            if editor.observed_endpoint != endpoint {
+                editor.observed_endpoint = endpoint.to_owned();
+                editor.key.update(cx, |key, cx| key.set(String::new(), cx));
+                editor.error = Some(localize(
+                    "The endpoint changed. Re-enter its API key if required.",
+                    "Адрес изменился. Заново введите ключ API, если он нужен.",
+                ));
+                cx.notify();
+                return;
+            }
+            let Some(endpoint) = CompatibleSpeechEndpoint::new(endpoint, authentication) else {
+                editor.error = Some(localize(
+                    "Enter the full HTTPS transcription URL, or an HTTP loopback address, ending in /audio/transcriptions.",
+                    "Введите полный HTTPS-адрес распознавания или HTTP-адрес loopback с окончанием /audio/transcriptions.",
+                ));
+                cx.notify();
+                return;
+            };
+            CloudSpeechSettings::new_openai_compatible(endpoint, model.into())
         } else {
             CloudSpeechSettings::new(editor.provider, editor.region, model.into())
         };
+        if !settings.valid() {
+            return;
+        }
         let problem = || {
             if aws {
                 localize(
@@ -253,7 +413,10 @@ impl SetupWindow {
             }
         };
         let key = editor.key.update(cx, |field, cx| field.take_secret(cx));
-        let pending = if let Some(key) = key.map(Zeroizing::new) {
+        let pending = if !takes_credential(&settings) {
+            drop(key.map(Zeroizing::new));
+            ProbeCredential::NoAuth
+        } else if let Some(key) = key.map(Zeroizing::new) {
             let valid = if aws {
                 normalize_aws_transcribe_credential(&key).map_err(|_| problem())
             } else {
@@ -276,26 +439,123 @@ impl SetupWindow {
             cx.notify();
             return;
         };
+        let probe = SpeechProbe {
+            settings,
+            credential: pending,
+            speech_language: desktop.settings.preferences.audio.speech_language.clone(),
+            previous: desktop.settings.cloud_speech.clone(),
+        };
+        if probe.settings.provider.is_chunked() {
+            match chunked_speech_details(&probe.settings) {
+                Ok(details) => {
+                    editor.error = None;
+                    editor.chunked_review = Some(ChunkedTestReview { details, probe });
+                }
+                Err(error) => editor.error = Some(error.to_string()),
+            }
+            cx.notify();
+        } else {
+            self.start_speech_probe(probe, cx);
+        }
+    }
+
+    pub(super) fn cancel_chunked_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.speech_setup.as_mut() {
+            editor.chunked_review = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_chunked_test(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(probe) = self
+            .speech_setup
+            .as_mut()
+            .and_then(|editor| editor.chunked_review.take())
+            .map(|review| review.probe)
+        else {
+            return;
+        };
+        self.start_speech_probe(probe, cx);
+    }
+
+    fn start_speech_probe(&mut self, probe: SpeechProbe, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| idle(desktop)) else {
+            return;
+        };
+        let Some(editor) = self.speech_setup.as_mut().filter(|editor| editor.editing()) else {
+            return;
+        };
+        let SpeechProbe {
+            settings,
+            credential,
+            speech_language,
+            previous,
+        } = probe;
+        let verified_language = (settings.provider != CloudSpeechProvider::AwsTranscribe)
+            .then(|| speech_language.clone());
+        if !SpeechProbe::fields_match(&settings, editor, cx) {
+            editor.error = Some("The speech connection changed. Verify the current fields.".into());
+            cx.notify();
+            return;
+        }
+        if settings.provider.is_chunked() {
+            match desktop.settings_store.read_existing() {
+                Ok(current)
+                    if current.cloud_speech == previous
+                        && current.preferences.audio.speech_language == speech_language => {}
+                Ok(_) => {
+                    editor.error = Some("The saved speech settings changed. Reopen the speech settings before sending a test.".into());
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    editor.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         editor.verifying = true;
         editor.error = None;
-        let model_field = editor.model.clone();
-        let previous = desktop.settings.cloud_speech.clone();
-        let speech_language = desktop.settings.preferences.audio.speech_language.clone();
-        let verified_language = (!aws).then(|| speech_language.clone());
         let expected = settings.clone();
         let job = desktop.runtime.spawn(async move {
-            let key = match pending {
-                ProbeCredential::Entered(key) => key,
-                ProbeCredential::Saved(saved) => cloud_speech_credential_store(&saved)
-                    .load()
-                    .map_err(|_| freely_stt::CloudSpeechError::Authentication)?
-                    .map(Zeroizing::new)
-                    .ok_or(freely_stt::CloudSpeechError::Authentication)?,
+            let key = match credential {
+                ProbeCredential::Entered(key) => Some(key),
+                ProbeCredential::Saved(saved) => Some(
+                    cloud_speech_credential_store(&saved)
+                        .load()
+                        .map_err(|_| freely_stt::CloudSpeechError::Authentication)?
+                        .map(Zeroizing::new)
+                        .ok_or(freely_stt::CloudSpeechError::Authentication)?,
+                ),
+                ProbeCredential::NoAuth => None,
             };
-            verify_connection_with_credential(&settings, &speech_language, &key).await?;
+            let credential = key.as_deref().map(String::as_str);
+            if settings.provider.is_chunked() {
+                verify_chunked_connection_with_synthetic_audio(
+                    &settings,
+                    &speech_language,
+                    credential,
+                )
+                .await?;
+            } else {
+                verify_connection_with_credential(
+                    &settings,
+                    &speech_language,
+                    credential.ok_or(freely_stt::CloudSpeechError::Authentication)?,
+                )
+                .await?;
+            }
             Ok::<_, freely_stt::CloudSpeechError>((settings, key))
         });
-        editor.job = Some(job.abort_handle());
+        let token = Arc::new(());
+        editor.job = Some(SpeechJob {
+            token: token.clone(),
+            abort: job.abort_handle(),
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -306,20 +566,13 @@ impl SetupWindow {
                 let Some(editor) = this
                     .speech_setup
                     .as_mut()
-                    .filter(|editor| editor.verifying && editor.model == model_field)
+                    .filter(|editor| editor.job.as_ref().is_some_and(|job| Arc::ptr_eq(&job.token, &token)))
                 else {
                     return;
                 };
                 editor.verifying = false;
                 editor.job = None;
-                if editor.provider != expected.provider
-                    || editor.region != expected.region
-                    || editor.model.read(cx).value() != expected.model
-                    || expected.aws_language_code.as_deref().is_some_and(|code| {
-                        editor.aws_language.read(cx).value() != code
-                    })
-                    || editor.key.read(cx).has_secret()
-                {
+                if !SpeechProbe::fields_match(&expected, editor, cx) {
                     editor.error = Some("The speech connection changed. Verify the current fields.".into());
                     cx.notify();
                     return;
@@ -367,11 +620,7 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut().filter(|desktop| idle(desktop)) else {
             return;
         };
-        let Some(editor) = self
-            .speech_setup
-            .as_mut()
-            .filter(|editor| !editor.verifying)
-        else {
+        let Some(editor) = self.speech_setup.as_mut().filter(|editor| editor.editing()) else {
             return;
         };
         let previous = desktop.settings.cloud_speech.clone();
@@ -399,6 +648,14 @@ impl SetupWindow {
 enum ProbeCredential {
     Entered(Zeroizing<String>),
     Saved(CloudSpeechSettings),
+    NoAuth,
+}
+
+fn takes_credential(settings: &CloudSpeechSettings) -> bool {
+    settings
+        .compatible_endpoint
+        .as_ref()
+        .is_none_or(|endpoint| endpoint.authentication == CompatibleSpeechAuthentication::ApiKey)
 }
 
 fn new_credential_field(
@@ -413,7 +670,16 @@ fn new_credential_field(
 }
 
 fn same_scope(left: &CloudSpeechSettings, right: &CloudSpeechSettings) -> bool {
-    left.provider == right.provider && left.credential_id == right.credential_id
+    left.provider == right.provider
+        && left.credential_id == right.credential_id
+        && left
+            .compatible_endpoint
+            .as_ref()
+            .map(CompatibleSpeechEndpoint::url)
+            == right
+                .compatible_endpoint
+                .as_ref()
+                .map(CompatibleSpeechEndpoint::url)
 }
 
 fn publish_speech_selection(
@@ -421,7 +687,7 @@ fn publish_speech_selection(
     current: &mut DesktopSettings,
     previous: Option<&CloudSpeechSettings>,
     verified_language: Option<&str>,
-    candidate: Option<(CloudSpeechSettings, Zeroizing<String>)>,
+    candidate: Option<(CloudSpeechSettings, Option<Zeroizing<String>>)>,
     vault: impl Fn(&CloudSpeechSettings) -> Arc<dyn CredentialStoring>,
 ) -> anyhow::Result<Option<CredentialStoreError>> {
     let mut writer = store.open_writer()?;
@@ -436,21 +702,30 @@ fn publish_speech_selection(
     let previous = next.cloud_speech.take();
     let candidate_vault = if let Some((settings, key)) = candidate {
         anyhow::ensure!(
+            settings.valid() && takes_credential(&settings) == key.is_some(),
+            "Verify the exact speech connection and its authentication before saving."
+        );
+        anyhow::ensure!(
             !previous
                 .as_ref()
                 .is_some_and(|saved| same_scope(saved, &settings)),
             "A replacement speech connection needs a new credential scope."
         );
-        let stored = vault(&settings);
-        if let Err(error) = stored.save(&key) {
-            // The AWS vault rolls back its own staging and preserves a committed record.
-            if settings.provider != CloudSpeechProvider::AwsTranscribe {
-                let _ = stored.delete();
+        let stored = if let Some(key) = key {
+            let stored = vault(&settings);
+            if let Err(error) = stored.save(&key) {
+                // The AWS vault rolls back its own staging and preserves a committed record.
+                if settings.provider != CloudSpeechProvider::AwsTranscribe {
+                    let _ = stored.delete();
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
-        }
+            Some(stored)
+        } else {
+            None
+        };
         next.cloud_speech = Some(settings);
-        Some(stored)
+        stored
     } else {
         None
     };
@@ -477,6 +752,7 @@ fn publish_speech_selection(
         "The speech selection could not be confirmed on disk."
     );
     Ok(previous
+        .filter(takes_credential)
         .filter(|previous| {
             !current
                 .cloud_speech
@@ -519,6 +795,86 @@ mod tests {
             CloudSpeechRegion::EuropeanUnion,
             "nova-3".into(),
         )
+    }
+
+    fn compatible(
+        endpoint: &str,
+        authentication: CompatibleSpeechAuthentication,
+    ) -> CloudSpeechSettings {
+        CloudSpeechSettings::new_openai_compatible(
+            CompatibleSpeechEndpoint::new(endpoint, authentication).unwrap(),
+            "Exact-Model".into(),
+        )
+    }
+
+    #[test]
+    fn chunked_consent_expires_for_a_different_full_endpoint_or_authentication() {
+        let settings = compatible(
+            "https://speech.invalid/Team/audio/transcriptions",
+            CompatibleSpeechAuthentication::ApiKey,
+        );
+        let mut selected = DesktopSettings::default();
+        selected.cloud_speech = Some(settings.clone());
+        let consent = SpeechConsent {
+            settings: settings.clone(),
+            audio: selected.preferences.audio.clone(),
+        };
+        assert!(consent.matches(&selected));
+        let changed = selected.cloud_speech.as_mut().unwrap();
+        changed.compatible_endpoint = Some(
+            CompatibleSpeechEndpoint::new(
+                "https://speech.invalid/OtherTeam/audio/transcriptions",
+                CompatibleSpeechAuthentication::ApiKey,
+            )
+            .unwrap(),
+        );
+        assert!(!same_scope(changed, &settings));
+        assert!(!consent.matches(&selected));
+
+        let mut changed = settings;
+        changed.compatible_endpoint.as_mut().unwrap().authentication =
+            CompatibleSpeechAuthentication::NoAuth;
+        selected.cloud_speech = Some(changed);
+        assert!(!consent.matches(&selected));
+    }
+
+    #[test]
+    fn no_auth_route_saves_and_disconnects_without_accessing_the_vault() {
+        let settings = compatible(
+            "https://speech.invalid/Team/audio/transcriptions",
+            CompatibleSpeechAuthentication::NoAuth,
+        );
+        let directory = TestDirectory::new(&settings);
+        let store = directory.store();
+        let mut current = DesktopSettings::default();
+        let unreachable_vault = |_: &CloudSpeechSettings| -> Arc<dyn CredentialStoring> {
+            panic!("An unauthenticated route must not access the credential vault")
+        };
+        assert!(publish_speech_selection(
+            &store,
+            &mut current,
+            None,
+            None,
+            Some((settings.clone(), None)),
+            unreachable_vault,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            store.read_existing().unwrap().cloud_speech,
+            Some(settings.clone())
+        );
+        assert!(publish_speech_selection(
+            &store,
+            &mut current,
+            Some(&settings),
+            None,
+            None,
+            unreachable_vault,
+        )
+        .unwrap()
+        .is_none());
+        assert!(store.read_existing().unwrap().cloud_speech.is_none());
     }
 
     #[test]
@@ -588,7 +944,7 @@ mod tests {
             &mut current,
             Some(&previous),
             Some("ru"),
-            Some((next.clone(), pending)),
+            Some((next.clone(), Some(pending))),
             |scope| {
                 if scope == &previous {
                     assert_eq!(
@@ -630,7 +986,7 @@ mod tests {
             &mut current,
             Some(&previous),
             Some("en"),
-            Some((deepgram(), pending)),
+            Some((deepgram(), Some(pending))),
             |_| panic!("stale verification must not write a key"),
         )
         .is_err());

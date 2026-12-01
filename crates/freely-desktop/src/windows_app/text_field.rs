@@ -13,6 +13,7 @@ use gpui::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldKind {
     Endpoint,
+    SpeechEndpoint,
     Question,
     Secret,
     AwsIamCredentials,
@@ -26,6 +27,7 @@ impl FieldKind {
     fn fits(self, text: &str, retained: usize) -> bool {
         let limit: usize = match self {
             Self::Endpoint => 1024,
+            Self::SpeechEndpoint => 2048,
             Self::Question => 8 * 1024,
             Self::Secret => MAX_SECRET_BYTES,
             Self::AwsIamCredentials => AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
@@ -115,6 +117,10 @@ impl Drop for TextField {
 impl TextField {
     pub(super) fn endpoint(value: String, cx: &mut Context<Self>) -> Self {
         Self::new(FieldKind::Endpoint, value, cx)
+    }
+
+    pub(super) fn speech_endpoint(value: String, cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::SpeechEndpoint, value, cx)
     }
 
     pub(super) fn question(cx: &mut Context<Self>) -> Self {
@@ -578,6 +584,7 @@ impl Render for TextField {
         div()
             .id(match self.kind {
                 FieldKind::Endpoint => "local-answer-address",
+                FieldKind::SpeechEndpoint => "cloud-speech-endpoint",
                 FieldKind::Question => "meeting-question",
                 FieldKind::Secret => "cloud-answer-key",
                 FieldKind::AwsIamCredentials => "aws-speech-iam-credentials",
@@ -925,6 +932,8 @@ mod tests {
         assert!(FieldKind::Endpoint.fits("http://[::1]:1234/v1/", 0));
         assert!(!FieldKind::Endpoint.fits("http://localhost:\n1234", 0));
         assert!(!FieldKind::Endpoint.fits("12", 1023));
+        assert!(FieldKind::SpeechEndpoint.fits("12", 2046));
+        assert!(!FieldKind::SpeechEndpoint.fits("12", 2047));
         assert!(FieldKind::Question.fits("First line\nSecond line", 0));
         assert!(!FieldKind::Question.fits("No\0controls", 0));
         assert!(!FieldKind::Question.fits("12", 8191));
