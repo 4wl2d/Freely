@@ -11,11 +11,12 @@ mod transcript_export;
 
 use anyhow::{Context, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, ProviderFactory, QuickAction,
-    SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, ProviderFactory,
+    QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionEpoch, SessionPhase};
+use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
@@ -29,8 +30,8 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, MeetingQuickAction, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError, TranscriptLine,
+    read_message, write_message, CloudSpeechStart, MeetingQuickAction, SessionCommand,
+    SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
@@ -256,16 +257,22 @@ struct PreparedSession {
     use_grok_build: bool,
     transcription_only: bool,
     screen_capture: Arc<MacScreenContext>,
+    cloud_speech: Option<CloudSpeechGrant>,
 }
 
 impl PreparedSession {
-    fn open(ui: &SessionUi) -> Result<Self> {
+    fn open(ui: &SessionUi, approved_speech: Option<CloudSpeechStart>) -> Result<Self> {
+        anyhow::ensure!(
+            DESKTOP_RELEASE || approved_speech.is_none(),
+            "Cloud speech requires Freely Desktop"
+        );
         let executable = std::env::current_exe()?;
         let (bundle, installer) = bundled_speech_model(&executable)?;
         let directory = application_directory()?;
         let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
         let mut screen_recipient = None;
+        let mut cloud_speech = None;
         let (preferences, capture, provider, use_grok_build, transcription_only) =
             if let Some(fixture) = (!DESKTOP_RELEASE)
                 .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
@@ -289,6 +296,22 @@ impl PreparedSession {
                     let settings = DesktopSettingsStore::new(&directory)
                         .read_existing()
                         .context("Could not load Freely settings")?;
+                    anyhow::ensure!(
+                        settings.cloud_speech.as_ref()
+                            == approved_speech.as_ref().map(|grant| &grant.connection),
+                        "Confirm audio sharing for the current speech connection"
+                    );
+                    if let Some(grant) = approved_speech {
+                        anyhow::ensure!(
+                            grant.audio == settings.preferences.audio,
+                            "Confirm audio sharing for the current audio sources"
+                        );
+                        let keychain = cloud_speech_keychain(&grant.connection)
+                            .with_interaction(ui.keychain_interaction.clone());
+                        let route =
+                            open_route(&grant.connection, &grant.audio.speech_language, &keychain)?;
+                        cloud_speech = Some(route.confirm(grant.audio));
+                    }
                     let api = settings.api_answer.map(|answer| {
                         if answer.image_input_verified() {
                             screen_recipient = Some(ScreenContextRecipient {
@@ -349,6 +372,7 @@ impl PreparedSession {
             use_grok_build,
             transcription_only,
             screen_capture,
+            cloud_speech,
         })
     }
 }
@@ -506,22 +530,28 @@ impl LlmProviding for UnavailableProvider {
 async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result<()> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
-    match receive.recv().await {
+    let (revision, active, cloud_speech) = match receive.recv().await {
+        Some(Input::Command(SessionCommand::Initialize {
+            revision,
+            display_share_active,
+            cloud_speech,
+        })) => (revision, display_share_active, cloud_speech),
         Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
-            // A new headless session may start after the host has already reported readiness.
-            if active {
-                anyhow::ensure!(
-                    ui.keychain_interaction.set_suppressed(true)?,
-                    "Freely could not apply the initial display-sharing Keychain mode"
-                );
-            }
-            ui.request(revision, active);
+            (revision, active, None)
         }
         Some(Input::Disconnected(result)) => return Ok(result?),
         None => return Ok(()),
-        _ => anyhow::bail!("Freely host omitted the initial display-sharing mode"),
+        _ => anyhow::bail!("Freely host omitted session initialization"),
+    };
+    // A new headless session may start after the host has already reported readiness.
+    if active {
+        anyhow::ensure!(
+            ui.keychain_interaction.set_suppressed(true)?,
+            "Freely could not apply the initial display-sharing Keychain mode"
+        );
     }
-    let prepared = match PreparedSession::open(&ui) {
+    ui.request(revision, active);
+    let prepared = match PreparedSession::open(&ui, cloud_speech) {
         Ok(prepared) => prepared,
         Err(error) => {
             publish(
@@ -543,14 +573,26 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         use_grok_build,
         transcription_only,
         screen_capture,
+        cloud_speech,
     } = prepared;
-    coordinator.start(
-        preferences,
-        String::new(),
-        String::new(),
-        transcription_only,
-        use_grok_build,
-    );
+    if let Some(grant) = cloud_speech {
+        coordinator.start_with_cloud_speech(
+            preferences,
+            String::new(),
+            String::new(),
+            transcription_only,
+            use_grok_build,
+            grant,
+        );
+    } else {
+        coordinator.start(
+            preferences,
+            String::new(),
+            String::new(),
+            transcription_only,
+            use_grok_build,
+        );
+    }
     let mut visuals = SessionVisuals {
         screen: ScreenContextSession::new(screen_capture),
         presentation: PresentationSession::new(&ui.presentation),
@@ -563,6 +605,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     latest.screen_context = visuals
         .screen
         .route(&coordinator, ui.hidden_for_display_share());
+    latest.cloud_speech_active = coordinator.cloud_speech_recipient().is_some();
     let process = if coordinator.is_active() {
         let result = drive(
             &coordinator,
@@ -581,6 +624,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
                 latest.status = "Stopping".into();
                 latest.screen_context = None;
                 latest.presentation = None;
+                latest.cloud_speech_active = false;
                 publish(&mut output, latest)
             }
             Err(error) => Err(error),
@@ -741,6 +785,7 @@ async fn drive(
                         .map(|_| (&*presentation, coordinator.active_epoch())),
                 );
                 current.screen_context = screen.route(coordinator, ui.hidden_for_display_share());
+                current.cloud_speech_active = coordinator.cloud_speech_recipient().is_some();
                 if let Some(event) = screen.tick(coordinator, current.screen_context.as_ref()) {
                     write_message(output, &event)?;
                 }
@@ -758,11 +803,15 @@ async fn drive(
 fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
     match command {
         SessionCommand::End
+        | SessionCommand::Initialize { .. }
         | SessionCommand::SetDisplayShare { .. }
         | SessionCommand::ScreenContext { .. }
         | SessionCommand::RevokeScreenContext { .. }
         | SessionCommand::Presentation { .. }
         | SessionCommand::SaveTranscriptAndEnd(_) => {}
+        SessionCommand::RevokeCloudSpeech => {
+            coordinator.revoke_cloud_speech();
+        }
         SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
         SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
             MeetingQuickAction::Hint => QuickAction::Hint,
@@ -873,6 +922,7 @@ fn snapshot(
         generation_status,
         screen_context: None,
         presentation: presentation_status,
+        cloud_speech_active: false,
     }
 }
 

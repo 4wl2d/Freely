@@ -11,15 +11,16 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
-    LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
-    MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
-    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
+    CloudSpeechSettingsUpdate, CloudSpeechStart, LocalAnswerSettingsUpdate, MeetingLanguage,
+    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand,
+    PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure,
+    PresentationReply, PresentationRequest, Route, ScreenContextAction, ScreenContextFailure,
+    ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    TranscriptExportError,
 };
 use freely_storage::{
-    ApiAnswerSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage,
-    LocalAnswerSettings, PreferencesError, ShortcutBinding, SystemAudioScope,
+    ApiAnswerSettings, CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction,
+    InterfaceLanguage, LocalAnswerSettings, PreferencesError, ShortcutBinding, SystemAudioScope,
 };
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
@@ -34,10 +35,10 @@ use std::time::{Duration, Instant};
 const HIDE_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_RETRY: Duration = Duration::from_millis(50);
-const ANSWER_SETTINGS_UNAVAILABLE: &str =
-    "Return to meeting preparation before changing the answer model.";
-const ANSWER_SETTINGS_UNCONFIRMED: &str =
-    "Hide and reopen Freely to confirm the saved answer connection before starting.";
+const CONNECTION_SETTINGS_UNAVAILABLE: &str =
+    "Return to meeting preparation before changing the connection.";
+const CONNECTION_SETTINGS_UNCONFIRMED: &str =
+    "Hide and reopen Freely to confirm the saved connection before starting.";
 
 enum Event {
     Request(Request, UnixStream),
@@ -93,6 +94,8 @@ struct Session {
     screen_owner: Option<u64>,
     screen_revoke_pending: bool,
     presentation_revoke: Option<(u64, PresentationRequest)>,
+    startup_speech: Option<CloudSpeechStart>,
+    revoke_cloud_speech: bool,
 }
 
 struct Host {
@@ -104,7 +107,8 @@ struct Host {
     desktop_settings: Option<DesktopSettingsStore>,
     local_answer_result: Option<Result<LocalAnswerSettingsUpdate, String>>,
     api_answer_result: Option<Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
-    answer_settings_unconfirmed: bool,
+    cloud_speech_result: Option<Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>>,
+    connection_settings_unconfirmed: bool,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
@@ -118,6 +122,7 @@ struct Host {
     panel_snapshot: PanelSnapshot,
     session: Option<Session>,
     start_session: bool,
+    startup_speech: Option<CloudSpeechStart>,
     session_exit: Option<ProcessExit>,
     session_snapshot: SessionSnapshot,
     session_changed: bool,
@@ -143,7 +148,8 @@ impl Host {
             desktop_settings,
             local_answer_result: None,
             api_answer_result: None,
-            answer_settings_unconfirmed: false,
+            cloud_speech_result: None,
+            connection_settings_unconfirmed: false,
             ui_revision: 0,
             share_replies: Vec::new(),
             revision: 0,
@@ -157,6 +163,7 @@ impl Host {
             panel_snapshot: PanelSnapshot::default(),
             session: None,
             start_session: false,
+            startup_speech: None,
             session_exit: None,
             session_snapshot: idle_snapshot("Idle"),
             session_changed: false,
@@ -504,7 +511,11 @@ impl Host {
         }
     }
 
-    fn start_prepared(&mut self, preparation: MeetingPreparation) {
+    fn start_prepared(
+        &mut self,
+        preparation: MeetingPreparation,
+        confirmed_speech: Option<CloudSpeechSettings>,
+    ) {
         if self.quitting
             || self.start_session
             || self.session.is_some()
@@ -512,47 +523,50 @@ impl Host {
         {
             return;
         }
-        if self.answer_settings_unconfirmed {
-            self.session_snapshot.error = Some(ANSWER_SETTINGS_UNCONFIRMED.into());
+        if self.connection_settings_unconfirmed {
+            self.session_snapshot.error = Some(CONNECTION_SETTINGS_UNCONFIRMED.into());
             self.session_changed = true;
             return;
         }
         let Some(store) = self.desktop_settings.as_ref() else {
             return;
         };
-        if let Err(error) = save_meeting_preparation(store, preparation) {
-            self.session_snapshot.error = Some(error.to_string());
-            self.session_changed = true;
-            return;
-        }
+        self.startup_speech = match save_meeting_preparation(store, preparation, confirmed_speech) {
+            Ok(startup_speech) => startup_speech,
+            Err(error) => {
+                self.session_snapshot.error = Some(error.to_string());
+                self.session_changed = true;
+                return;
+            }
+        };
         self.start_session = true;
     }
 
-    fn answer_settings_store(&self) -> Option<&DesktopSettingsStore> {
+    fn connection_settings_store(&self) -> Option<&DesktopSettingsStore> {
         self.desktop_settings.as_ref().filter(|_| {
             !self.quitting
                 && !self.start_session
                 && self.session.is_none()
-                && !self.answer_settings_unconfirmed
+                && !self.connection_settings_unconfirmed
                 && self.shell.display_share() == DisplayShare::Inactive
         })
     }
 
     fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
-        let result = if let Some(store) = self.answer_settings_store() {
+        let result = if let Some(store) = self.connection_settings_store() {
             save_local_answer(store, connection).map_err(|error| error.to_string())
         } else {
-            Err(ANSWER_SETTINGS_UNAVAILABLE.into())
+            Err(CONNECTION_SETTINGS_UNAVAILABLE.into())
         };
         self.local_answer_result = Some(result);
     }
 
     fn set_api_answer(&mut self, selection: ApiAnswerSelection) {
-        let result = if let Some(store) = self.answer_settings_store() {
+        let result = if let Some(store) = self.connection_settings_store() {
             save_api_answer(store, selection)
         } else {
             Err(ApiAnswerSettingsFailure::Rejected(
-                ANSWER_SETTINGS_UNAVAILABLE.into(),
+                CONNECTION_SETTINGS_UNAVAILABLE.into(),
             ))
         };
         if matches!(
@@ -560,13 +574,31 @@ impl Host {
             Err(ApiAnswerSettingsFailure::PublicationUnknown(_)
                 | ApiAnswerSettingsFailure::SelectionChanged)
         ) {
-            self.answer_settings_unconfirmed = true;
+            self.connection_settings_unconfirmed = true;
         }
         self.api_answer_result = Some(result);
     }
 
+    fn set_cloud_speech(&mut self, connection: Option<CloudSpeechSettings>) {
+        let result = match self.connection_settings_store() {
+            Some(store) => save_cloud_speech(store, connection),
+            None => Err(ApiAnswerSettingsFailure::Rejected(
+                CONNECTION_SETTINGS_UNAVAILABLE.into(),
+            )),
+        };
+        if matches!(
+            &result,
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)
+                | ApiAnswerSettingsFailure::SelectionChanged)
+        ) {
+            self.connection_settings_unconfirmed = true;
+        }
+        self.cloud_speech_result = Some(result);
+    }
+
     fn end(&mut self) {
         self.start_session = false;
+        self.startup_speech = None;
         self.confirm_end = false;
         if let Some(session) = &mut self.session {
             session.end_requested = true;
@@ -655,7 +687,23 @@ impl Host {
                 }
             }
             PanelEvent::Action(action) => self.action(action),
-            PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
+            PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation, None),
+            PanelEvent::StartWithCloudSpeech {
+                preparation,
+                connection,
+            } if panel.visible => self.start_prepared(preparation, Some(connection)),
+            PanelEvent::SetCloudSpeechSettings(connection) if panel.visible => {
+                self.set_cloud_speech(connection)
+            }
+            PanelEvent::RevokeCloudSpeech if panel.visible => {
+                if let Some(session) = self
+                    .session
+                    .as_mut()
+                    .filter(|session| !session.end_requested)
+                {
+                    session.revoke_cloud_speech = true;
+                }
+            }
             PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
             PanelEvent::SetApiAnswerSettings(connection) => {
                 self.set_api_answer(ApiAnswerSelection::Replace(connection))
@@ -850,19 +898,36 @@ impl Host {
             self.start_session = !self.launch_session();
         }
         if let Some(session) = &mut self.session {
-            if session.ui_sent != Some(self.ui_revision)
-                && session
-                    .process
-                    .send(SessionCommand::SetDisplayShare {
+            if session.ui_sent != Some(self.ui_revision) {
+                let active = self.shell.display_share() != DisplayShare::Inactive;
+                let command = if session.ui_sent.is_none() {
+                    SessionCommand::Initialize {
                         revision: self.ui_revision,
-                        active: self.shell.display_share() != DisplayShare::Inactive,
-                    })
-                    .unwrap_or(false)
-            {
-                session.ui_sent = Some(self.ui_revision);
+                        display_share_active: active,
+                        cloud_speech: session.startup_speech.clone(),
+                    }
+                } else {
+                    SessionCommand::SetDisplayShare {
+                        revision: self.ui_revision,
+                        active,
+                    }
+                };
+                if session.process.send(command).unwrap_or(false) {
+                    session.ui_sent = Some(self.ui_revision);
+                    session.startup_speech = None;
+                }
             }
             if session.end_requested && !session.end_sent {
                 session.end_sent = session.process.send(SessionCommand::End).unwrap_or(true);
+            }
+            if session.revoke_cloud_speech
+                && (session.end_requested
+                    || session
+                        .process
+                        .send(SessionCommand::RevokeCloudSpeech)
+                        .unwrap_or(true))
+            {
+                session.revoke_cloud_speech = false;
             }
             if let Some(panel_revision) = session.screen_owner {
                 let still_visible = !session.end_requested
@@ -988,6 +1053,15 @@ impl Host {
                         self.api_answer_result = None;
                     }
                 }
+                if let Some(result) = &self.cloud_speech_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::CloudSpeechSettingsResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        self.cloud_speech_result = None;
+                    }
+                }
                 if let Some(error) = panel.export_failure {
                     if panel
                         .process
@@ -1058,8 +1132,8 @@ impl Host {
             .as_ref()
             .map(|store| match store.read_existing() {
                 Ok(settings) => {
-                    if self.answer_settings_unconfirmed {
-                        self.answer_settings_unconfirmed = false;
+                    if self.connection_settings_unconfirmed {
+                        self.connection_settings_unconfirmed = false;
                         self.session_snapshot.error = None;
                     }
                     settings
@@ -1075,6 +1149,9 @@ impl Host {
         let api_answer = settings
             .as_ref()
             .and_then(|settings| settings.api_answer.clone());
+        let cloud_speech = settings
+            .as_ref()
+            .and_then(|settings| settings.cloud_speech.clone());
         let preparation = settings.map(meeting_preparation);
         let Some(process) = Helper::spawn(
             &self
@@ -1113,10 +1190,12 @@ impl Host {
             preparation,
             local_answer,
             api_answer,
+            cloud_speech,
         })?;
         self.session_changed = false;
         self.local_answer_result = None;
         self.api_answer_result = None;
+        self.cloud_speech_result = None;
         Ok(())
     }
 
@@ -1143,6 +1222,8 @@ impl Host {
                     screen_owner: None,
                     screen_revoke_pending: false,
                     presentation_revoke: None,
+                    startup_speech: self.startup_speech.take(),
+                    revoke_cloud_speech: false,
                 })
             }
             Ok(None) => return false,
@@ -1312,9 +1393,13 @@ fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
 fn save_meeting_preparation(
     store: &DesktopSettingsStore,
     preparation: MeetingPreparation,
-) -> Result<(), PreferencesError> {
+    confirmed_speech: Option<CloudSpeechSettings>,
+) -> Result<Option<CloudSpeechStart>, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
+    if settings.cloud_speech != confirmed_speech {
+        return Err(PreferencesError::CloudSpeechConsentRequired);
+    }
     let audio = &mut settings.preferences.audio;
     audio.microphone_enabled = preparation.microphone != MeetingMicrophone::Off;
     audio.microphone_device_uid = match preparation.microphone {
@@ -1345,7 +1430,56 @@ fn save_meeting_preparation(
         MeetingLanguage::Russian => InterfaceLanguage::Russian,
     };
     settings.preferences.onboarding_completed = true;
-    writer.save(&settings)
+    writer.save(&settings)?;
+    Ok(confirmed_speech.map(|connection| CloudSpeechStart {
+        connection,
+        audio: settings.preferences.audio,
+    }))
+}
+
+fn save_cloud_speech(
+    store: &DesktopSettingsStore,
+    connection: Option<CloudSpeechSettings>,
+) -> Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure> {
+    let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
+    let mut writer = store.open_writer().map_err(rejected)?;
+    let mut settings = store.read_existing().map_err(rejected)?;
+    if settings
+        .cloud_speech
+        .as_ref()
+        .zip(connection.as_ref())
+        .is_some_and(|(saved, next)| saved.credential_id == next.credential_id && saved != next)
+    {
+        return Err(ApiAnswerSettingsFailure::SelectionChanged);
+    }
+    let previous = std::mem::replace(&mut settings.cloud_speech, connection.clone());
+    let durability_warning = match writer.save(&settings) {
+        Ok(()) => false,
+        Err(error) => match store.read_existing() {
+            Ok(current) if current.cloud_speech == connection => true,
+            Ok(current)
+                if !current
+                    .cloud_speech
+                    .as_ref()
+                    .zip(connection.as_ref())
+                    .is_some_and(|(current, pending)| {
+                        current.credential_id == pending.credential_id
+                    }) =>
+            {
+                return Err(rejected(error));
+            }
+            _ => {
+                return Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                    error.to_string(),
+                ))
+            }
+        },
+    };
+    Ok(CloudSpeechSettingsUpdate {
+        retired: previous.filter(|saved| !durability_warning && Some(saved) != connection.as_ref()),
+        saved: connection,
+        durability_warning,
+    })
 }
 
 fn save_local_answer(
@@ -1528,7 +1662,9 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod answer_settings_tests {
     use super::*;
-    use freely_storage::{ApiAnswerProvider, LocalAnswerProfile};
+    use freely_storage::{
+        ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, LocalAnswerProfile,
+    };
     use std::fs;
 
     struct TestDirectory(PathBuf);
@@ -1546,6 +1682,50 @@ mod answer_settings_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
+        let fixture = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&fixture);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let cloud = CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "exact-model".into(),
+        );
+        let stale = CloudSpeechSettings::new(cloud.provider, cloud.region, cloud.model.clone());
+        save_cloud_speech(&store, Some(cloud.clone())).unwrap();
+        let prepare = MeetingPreparation {
+            onboarding_completed: true,
+            interface_language: MeetingLanguage::English,
+            microphone: MeetingMicrophone::Off,
+            system_audio: MeetingSystemAudio::Application {
+                bundle_id: "org.example.Meeting".into(),
+            },
+        };
+        for unconfirmed in [None, Some(stale)] {
+            assert_eq!(
+                save_meeting_preparation(&store, prepare.clone(), unconfirmed),
+                Err(PreferencesError::CloudSpeechConsentRequired)
+            );
+        }
+        let grant = save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.connection, cloud);
+        assert!(!grant.audio.microphone_enabled);
+        assert!(grant.audio.system_audio_enabled);
+        assert_eq!(grant.audio.system_scope, SystemAudioScope::Application);
+        assert_eq!(
+            grant.audio.application_bundle_id.as_deref(),
+            Some("org.example.Meeting")
+        );
+        save_cloud_speech(&store, None).unwrap();
+        assert_eq!(
+            save_meeting_preparation(&store, prepare, None).unwrap(),
+            None
+        );
     }
 
     #[test]

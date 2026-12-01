@@ -651,6 +651,8 @@ pub enum PreferencesError {
         "Settings contain an unsupported value. Review AI, audio and overlay limits before saving."
     )]
     InvalidConfiguration,
+    #[error("Confirm audio sharing for the current speech connection and selected sources.")]
+    CloudSpeechConsentRequired,
     #[error("Use a valid key with Command or Control for each enabled shortcut.")]
     InvalidShortcut,
     #[error(
