@@ -1,12 +1,10 @@
-use freely_mac_host::protocol::ShellAction;
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
 use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSString};
 
 struct MenuActions {
-    items: &'static [(&'static str, ShellAction)],
-    handle: Box<dyn Fn(ShellAction)>,
+    handle: Box<dyn Fn(usize)>,
 }
 
 define_class!(
@@ -18,10 +16,7 @@ define_class!(
     impl FreelyStatusMenuTarget {
         #[unsafe(method(freelyStatusMenuAction:))]
         fn dispatch(&self, item: &NSMenuItem) {
-            let actions = self.ivars();
-            if let Some((_, action)) = actions.items.get(item.tag() as usize) {
-                (actions.handle)(action.clone());
-            }
+            (self.ivars().handle)(item.tag() as usize);
         }
     }
 );
@@ -33,15 +28,18 @@ pub struct StatusItem {
 }
 
 impl StatusItem {
-    pub fn new(
+    pub fn new<A: Clone + 'static>(
         mtm: MainThreadMarker,
         title: &str,
-        items: &'static [(&'static str, ShellAction)],
-        handle: impl Fn(ShellAction) + 'static,
+        items: &'static [(&'static str, A)],
+        handle: impl Fn(A) + 'static,
     ) -> Self {
         let target = FreelyStatusMenuTarget::alloc(mtm).set_ivars(MenuActions {
-            items,
-            handle: Box::new(handle),
+            handle: Box::new(move |index| {
+                if let Some((_, action)) = items.get(index) {
+                    handle(action.clone());
+                }
+            }),
         });
         let target: Retained<FreelyStatusMenuTarget> = unsafe { msg_send![super(target), init] };
         let bar = NSStatusBar::systemStatusBar();

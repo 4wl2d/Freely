@@ -2,6 +2,7 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
+use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot,
     ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
@@ -19,6 +20,12 @@ enum EndConfirmation {
     Saving,
 }
 
+pub(super) enum UpdateNotice {
+    Checking,
+    Finished(UpdateStatus),
+    Failed,
+}
+
 pub struct PanelView {
     pub route: Route,
     pub session: SessionSnapshot,
@@ -27,6 +34,7 @@ pub struct PanelView {
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
+    pub(super) update_notice: Option<UpdateNotice>,
     end_confirmation: Option<EndConfirmation>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
@@ -53,6 +61,7 @@ impl PanelView {
                 .as_ref()
                 .map(|_| LocalAnswers::new(local_answer)),
             api_answers: preparation.as_ref().map(|_| ApiAnswers::new(api_answer)),
+            update_notice: None,
             preparation,
             end_confirmation: None,
             scroll,
@@ -327,7 +336,35 @@ impl Render for PanelView {
         let tr = |english, russian| text(language, english, russian);
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
-        let status = if api_settings.is_some() {
+        let update = self
+            .update_notice
+            .as_ref()
+            .filter(|_| !self.session_running);
+        let status = if let Some(update) = update {
+            match update {
+                UpdateNotice::Checking => {
+                    tr("Checking for updates…", "Проверяем обновления…").into()
+                }
+                UpdateNotice::Finished(UpdateStatus::Current) => tr(
+                    "Freely is up to date",
+                    "Установлена актуальная версия Freely",
+                )
+                .into(),
+                UpdateNotice::Finished(UpdateStatus::Available(tag)) => {
+                    format!("{} {tag}", tr("New version", "Новая версия"))
+                }
+                UpdateNotice::Finished(UpdateStatus::Unpublished) => tr(
+                    "No stable release published",
+                    "Стабильный выпуск ещё не опубликован",
+                )
+                .into(),
+                UpdateNotice::Failed => tr(
+                    "Could not check for updates",
+                    "Не удалось проверить обновления",
+                )
+                .into(),
+            }
+        } else if api_settings.is_some() {
             tr("API answer models", "Модели ответов через API").into()
         } else if answer_settings.is_some() {
             tr("Local answer models", "Локальные модели ответов").into()
@@ -345,7 +382,63 @@ impl Render for PanelView {
             .gap_3()
             .h(px(26.0))
             .child(div().text_lg().child("Freely"))
-            .child(div().flex_1().text_color(rgb(0xb9c5dc)).child(status))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(0xb9c5dc))
+                    .child(status),
+            )
+            .when(
+                matches!(
+                    update,
+                    Some(UpdateNotice::Finished(UpdateStatus::Available(_)))
+                ),
+                |header| {
+                    header.child(
+                        preparation::option(
+                            "open-update-releases",
+                            tr("Open releases", "Открыть релизы"),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if !view.session_running
+                                && matches!(
+                                    view.update_notice,
+                                    Some(UpdateNotice::Finished(UpdateStatus::Available(_)))
+                                )
+                            {
+                                cx.open_url(RELEASES_URL);
+                            }
+                        })),
+                    )
+                },
+            )
+            .when(
+                matches!(
+                    update,
+                    Some(UpdateNotice::Finished(_) | UpdateNotice::Failed)
+                ),
+                |header| {
+                    header.child(
+                        preparation::option(
+                            "dismiss-update-notice",
+                            tr("Dismiss", "Закрыть"),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if matches!(
+                                view.update_notice,
+                                Some(UpdateNotice::Finished(_) | UpdateNotice::Failed)
+                            ) {
+                                view.update_notice = None;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                },
+            )
             .when(self.session_running, |header| {
                 let elapsed = self.session.elapsed_seconds;
                 let timer = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
@@ -354,6 +447,7 @@ impl Render for PanelView {
             .when(
                 self.preparation.is_some()
                     && !self.session_running
+                    && update.is_none()
                     && answer_settings.is_none()
                     && api_settings.is_none(),
                 |header| {

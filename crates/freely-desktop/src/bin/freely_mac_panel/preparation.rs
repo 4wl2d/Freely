@@ -193,16 +193,18 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .gap_2()
                 .child(language_choice(MeetingLanguage::English, "English").on_click(
                     cx.listener(|view, _, _, cx| {
-                        if let Some(prep) = &mut view.preparation {
+                        if let Some(prep) = view.preparation.as_mut().filter(|prep| prep.choices.interface_language != MeetingLanguage::English) {
                             prep.choices.interface_language = MeetingLanguage::English;
+                            let _ = view.send.send(Message::IdleMenuLanguageChanged(MeetingLanguage::English));
                             cx.notify();
                         }
                     }),
                 ))
                 .child(language_choice(MeetingLanguage::Russian, "Русский").on_click(
                     cx.listener(|view, _, _, cx| {
-                        if let Some(prep) = &mut view.preparation {
+                        if let Some(prep) = view.preparation.as_mut().filter(|prep| prep.choices.interface_language != MeetingLanguage::Russian) {
                             prep.choices.interface_language = MeetingLanguage::Russian;
+                            let _ = view.send.send(Message::IdleMenuLanguageChanged(MeetingLanguage::Russian));
                             cx.notify();
                         }
                     }),

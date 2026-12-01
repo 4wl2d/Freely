@@ -4,9 +4,10 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
-use crate::view::PanelView;
+use crate::view::{PanelView, UpdateNotice};
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
+use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
     read_message, write_message, ExportDocument, MeetingLanguage, MeetingPreparation, PanelCommand,
     PanelEvent, PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction,
@@ -26,25 +27,42 @@ use objc2_app_kit::{NSTextInputClient, NSWindow};
 use objc2_foundation::MainThreadMarker;
 use std::io::{self, BufReader};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    oneshot,
+};
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 520.0;
 pub const EDITOR_HEIGHT: f64 = 62.0;
 const UPDATE_COUNT: usize = 100;
 const UPDATE_CADENCE: Duration = Duration::from_millis(40);
-const IDLE_MENU: &[(&str, ShellAction)] = &[
-    ("Focus question", ShellAction::FocusQuestion),
-    ("Start session", ShellAction::Start),
-    ("Hide Freely", ShellAction::Hide),
+#[derive(Clone)]
+enum IdleMenuAction {
+    Shell(ShellAction),
+    CheckUpdates,
+}
+
+const IDLE_MENU: &[(&str, IdleMenuAction)] = &[
+    (
+        "Focus question",
+        IdleMenuAction::Shell(ShellAction::FocusQuestion),
+    ),
+    ("Start session", IdleMenuAction::Shell(ShellAction::Start)),
+    ("Hide Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
-const DESKTOP_IDLE_MENU_EN: &[(&str, ShellAction)] = &[
-    ("Prepare meeting", ShellAction::Show),
-    ("Hide Freely", ShellAction::Hide),
+const DESKTOP_IDLE_MENU_EN: &[(&str, IdleMenuAction)] = &[
+    ("Prepare meeting", IdleMenuAction::Shell(ShellAction::Show)),
+    ("Check for Updates…", IdleMenuAction::CheckUpdates),
+    ("Hide Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
-const DESKTOP_IDLE_MENU_RU: &[(&str, ShellAction)] = &[
-    ("Подготовка к встрече", ShellAction::Show),
-    ("Скрыть Freely", ShellAction::Hide),
+const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
+    (
+        "Подготовка к встрече",
+        IdleMenuAction::Shell(ShellAction::Show),
+    ),
+    ("Проверить обновления…", IdleMenuAction::CheckUpdates),
+    ("Скрыть Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
 
 pub enum Message {
@@ -62,6 +80,9 @@ pub enum Message {
     ApiAnswerFinished(u64, ApiAnswerFinished),
     ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
+    IdleMenuLanguageChanged(MeetingLanguage),
+    CheckUpdates,
+    UpdateChecked(u64, Option<UpdateStatus>),
     ProbeFinished,
     ParentClosed,
 }
@@ -201,6 +222,8 @@ async fn serve(
 
     let mut session_running = initial.session_running;
     let export_dialog = ExportDialog::default();
+    let mut update_revision = 0u64;
+    let mut pending_update = None;
     let mut status_item =
         (!session_running).then(|| idle_status_item(mtm, send.clone(), initial_language));
     let mut probing = initial.passive_probe.is_some();
@@ -218,6 +241,7 @@ async fn serve(
         match message {
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 export_dialog.cancel();
+                drop(pending_update.take());
                 if let Some(model) = &model {
                     model.cancel();
                 }
@@ -266,6 +290,8 @@ async fn serve(
                         export_dialog.cancel();
                     }
                     if running && !session_running {
+                        drop(pending_update.take());
+                        view.update_notice = None;
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
@@ -349,6 +375,35 @@ async fn serve(
                 })?;
             }
             Message::Command(_) => {}
+            Message::IdleMenuLanguageChanged(language) if desktop && !session_running => {
+                drop(status_item.take());
+                status_item = Some(idle_status_item(mtm, send.clone(), Some(language)));
+            }
+            Message::IdleMenuLanguageChanged(_) => {}
+            Message::CheckUpdates if desktop && !session_running && pending_update.is_none() => {
+                update_revision = update_revision.wrapping_add(1);
+                pending_update = start_update_check(update_revision, send.clone()).ok();
+                window.update(cx, |view, _, cx| {
+                    view.update_notice = Some(if pending_update.is_some() {
+                        UpdateNotice::Checking
+                    } else {
+                        UpdateNotice::Failed
+                    });
+                    cx.notify();
+                })?;
+            }
+            Message::CheckUpdates => {}
+            Message::UpdateChecked(revision, status)
+                if !session_running && revision == update_revision && pending_update.is_some() =>
+            {
+                drop(pending_update.take());
+                window.update(cx, |view, _, cx| {
+                    view.update_notice =
+                        Some(status.map_or(UpdateNotice::Failed, UpdateNotice::Finished));
+                    cx.notify();
+                })?;
+            }
+            Message::UpdateChecked(_, _) => {}
             Message::Action(ShellAction::Ask { question }) if session_running => {
                 ask(question)?;
             }
@@ -545,6 +600,7 @@ async fn serve(
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
                 export_dialog.cancel();
+                drop(pending_update.take());
                 window.update(cx, |view, _, _| {
                     if let Some(api) = view.api_answers.as_mut() {
                         api.close(&panel);
@@ -573,8 +629,39 @@ fn idle_status_item(
         None => IDLE_MENU,
     };
     StatusItem::new(mtm, "Freely", menu, move |action| {
-        let _ = send.send(Message::Action(action));
+        let _ = send.send(match action {
+            IdleMenuAction::Shell(action) => Message::Action(action),
+            IdleMenuAction::CheckUpdates => Message::CheckUpdates,
+        });
     })
+}
+
+fn start_update_check(
+    revision: u64,
+    send: UnboundedSender<Message>,
+) -> io::Result<oneshot::Sender<()>> {
+    let (cancel, cancelled) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("freely-update-check".into())
+        .spawn(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => None,
+                        outcome = updates::check() => Some(outcome.ok()),
+                    }
+                }),
+                Err(_) => Some(None),
+            };
+            if let Some(status) = result {
+                let _ = send.send(Message::UpdateChecked(revision, status));
+            }
+        })?;
+    Ok(cancel)
 }
 
 fn publish(event: &PanelEvent) -> io::Result<()> {
