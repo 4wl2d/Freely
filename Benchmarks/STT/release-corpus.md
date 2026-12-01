@@ -18,7 +18,7 @@ Place the annotation ZIP and three WAV files named in [the pinned manifest](rele
 kb run script-benchmarks-stt-run -- release-ami --data-dir /absolute/path/to/ami-inputs --output /absolute/path/to/ami-en-questions.json
 ```
 
-Use the generated timestamps with the named 16 kHz headset mixes. Record clean and noisy evaluation windows separately and identify the native timestamp and paint sources when reporting latency. The fixture verifies the provenance and timing bounds of positive references. Release scoring also requires explicit negative and ambiguous labels, the Russian and mixed-conversation cohorts, and runs on the release candidates.
+Use the generated timestamps with the named 16 kHz headset mixes. Record clean and noisy evaluation windows separately and identify the native timestamp and paint sources when reporting latency. The fixture verifies the provenance and timing bounds of positive references. Release scoring also requires explicit negative and ambiguous labels, the conversational Russian and mixed cohorts, and runs on the release candidates.
 
 ## Corpus coverage
 
@@ -26,10 +26,30 @@ Use the generated timestamps with the named 16 kHz headset mixes. Record clean a
 | --- | --- | --- |
 | EN2001a regression | The [original AMI manifest](corpus-manifest.json) pins one English meeting and the 300-second held-out split. | Keep the original AMI word profile and WER ≤24% gate. |
 | English questions | 133 positive questions from 11 speakers with pinned recording and annotation hashes. | Add negative and ambiguous utterances from the continuous recordings, including short questions and indirect requests. |
-| Russian questions | A human-annotated corpus with suitable distribution terms is still required. | Freeze at least 100 positive questions from at least 10 distinct speakers and label negative and ambiguous utterances. |
-| Mixed conversations | A human-annotated conversational corpus with both languages is still required. | Freeze a separate mixed track with word timings and speaker IDs. Record language coverage within the track. |
+| Russian read questions | 539 distinct Common Voice test clips and question prompts from 437 pseudonymous contributor codes. The reference digest is fixed. | Verify version-matched recording provenance and replay the clips for scripted Russian WER. |
+| Russian conversations | RINCO provides timed question diagnostics. DataHive offers a natural telephone speech pool for annotation. | Freeze at least 100 positive questions from at least 10 distinct speakers and label negative and ambiguous utterances. |
+| Mixed conversations | RUEG supplies examples of English insertions in elicited Russian narratives. CS-YODAS supplies a noncommercial collection of mined mixed-language samples. | Freeze a separate, appropriately licensed conversational track with question labels, word timings, and speaker IDs. Record language coverage within the track. |
 
 Freeze recording and annotation digests, license and attribution, speaker and conversation IDs, and clean or noisy playback conditions before tuning. The single-voice synthetic fixture tests behavior on fixed input. Count distinct speakers using the human-annotated cohorts. Classify automatic assistance from actual start events by matching each event to at most one question in a fixed time window. Report true positives, false positives, false negatives and ambiguous cases separately by language. The release targets are at least 90% precision and 85% recall for English and Russian. Recognition of the last two question words is a transcript metric.
+
+## Rebuild the Russian scripted references
+
+Use the exact Russian test TSV from [the manifest](release-russian-scripted-manifest.json). The manifest pins the bytes of the metadata mirror and the generated reference. The selector uses prompts ending in a question mark, sorts by clip filename, and maps publisher contributor codes to indices local to this cohort. Common Voice distributes its language datasets under CC0. Version 21.0 was released on March 14, 2025. [Mozilla license and access](https://common-voice.github.io/common-voice-docs/en/datasets/) · [Mozilla release history and TSV fields](https://github.com/common-voice/cv-dataset/blob/main/datasets/scripted-speech/README.md#release-summary)
+
+```sh
+kb run script-benchmarks-stt-run -- release-russian-scripted --metadata /absolute/path/to/test.tsv --output /absolute/path/to/ru-scripted-questions.json
+```
+
+The generated references describe community-validated readings of written prompts. The TSV supplies original clip filenames and written text. Audio verification, acoustic conditions and timings require the matching recordings. Keep the metadata and generated reference outside the checkout.
+
+## Conversational and timed source checks
+
+- **RINCO 0.1, CC BY 4.0.** A metadata-only census of all 101 `1-Questions` EAF files found 306 `Text` annotations. Of those, 253 end in a question mark and have increasing, nonnegative millisecond bounds. Each of the 101 EAFs has a same-stem WAV in the archive directory. The studio micro-scenario release identifies utterances and voice categories. The EAFs lack participant IDs, so distinct speakers cannot be counted from the released annotation. The taxonomy marks rhetorical, quoted and examination questions for separate review. [Author archive and license](https://zenodo.org/records/8119302) · [Recording method](https://zenodo.org/records/8119370) · [Question taxonomy](https://zenodo.org/records/8119302/files/rubrikator-2011.pdf)
+- **DataHive Russian Conversations, CC BY 4.0.** The publisher reports 20 unscripted calls and 17 distinct speakers, with a channel per interlocutor. The public sample still needs per-speaker attribution, timed orthographic transcripts, and human assistance labels. [Publisher dataset card](https://huggingface.co/datasets/datahiveai/russian-conversations-sample)
+- **RUEG 1.0, CC0.** The Russian transcription manual shows timed English-origin insertions from bilingual speakers in elicited accident narratives. The study protocol and corpus preserve narrative and language information. A mixed meeting track still requires suitable conversational audio and human question labels. [Author deposit and license](https://zenodo.org/records/11234583) · [Russian transcription manual](https://korpling.german.hu-berlin.de/rueg-docs/latest/transcription/russian/README.html#10-spelling-for-russified-lexicals)
+- **CS-YODAS, CC BY-NC 4.0.** The pinned Russian metadata contains 1,081 records, including 1,001 tagged with exactly Russian and English in either order. The language-selection pipeline provides candidate mixed excerpts. Product use requires compatible rights, stable speaker identification, and human transcript, timing, and question labels. [Pinned source metadata](https://huggingface.co/datasets/byan/cs-yodas/resolve/e51028041b403f63c99ac91a4af040e72d0cad0e/rus.jsonl) · [Dataset card](https://huggingface.co/datasets/byan/cs-yodas) · [Author methodology](https://aclanthology.org/2026.lrec-1.456/)
+
+Annotate conversational negatives from continuous windows with known coverage, such as ordinary statements and questions aimed at a different interlocutor. Review quotations, rhetorical questions, and uncertain intent as ambiguous intervals. A corpus question mark or speech-act category establishes a candidate utterance. Assistance labels require the surrounding interaction.
 
 ## Score new cohorts
 
