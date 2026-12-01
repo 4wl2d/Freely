@@ -1,6 +1,6 @@
 # Freely 1.0.0 migration parity
 
-Status at the Rust intake commit `8afcbcf`. The table records source coverage and the checks still needed on the release candidate.
+The release branch builds on the preserved Rust intake at `8afcbcf`. Source coverage and candidate acceptance are tracked against the same product requirements.
 
 ## Preserved inputs
 
@@ -15,7 +15,19 @@ Status at the Rust intake commit `8afcbcf`. The table records source coverage an
 
 The intake carried forward 115 changed paths, including the existing `.gitignore` change. The integrator verified their SHA-256 hashes against the local snapshot. The hash manifest is kept locally. The fetched `main` added Swift dependency updates and an artifact action update over `fafe771`.
 
-## Behavior and remaining acceptance
+## Integrated Rust paths
+
+| Capability | Current implementation | Candidate evidence still needed |
+| --- | --- | --- |
+| Local meeting | Both desktop targets prepare selected audio sources, verify the Parakeet install and start capture by explicit action. The common coordinator supports the four quick actions and keeps their results separate from the transcript. Windows adds a compact meeting bar. Both platforms can export a retained transcript or current completed summary before ending. | Clean first run, real microphone and application audio, focus, screen reader and IME on the minimum client OS, and native export and cancellation. |
+| API-key answers | OpenAI, Anthropic, Gemini, xAI, DeepSeek, Mistral, Groq and OpenRouter have named, key-scoped connections through the [desktop adapter](../crates/freely-llm/src/desktop_api_answer.rs). Both setup surfaces load exact model IDs and use a short explicit request before saving a selection. | Native vault and model selection on signed packages. Live success and failure cases for each named integration. |
+| Plan accounts | The [ChatGPT adapter](../crates/freely-llm/src/chatgpt_subscription.rs) covers browser authorization, approved account catalogues, streaming, and recoverable refresh and sign-out transitions through a protected store interface. Grok Build support is present in the earlier Rust runtime. | Desktop vaults, account UI, session activation and live plan validation. |
+| Local answers | Ollama, LM Studio and llama-server use a [loopback connection](../crates/freely-llm/src/local_answer.rs) with exact model selection. | Native end-to-end runs across the local profiles and the explicit custom-server flow. |
+| Speech engines | Parakeet is wired to both platforms. The repository contains [Whisper](../crates/freely-stt/src/whisper_cpp.rs) and [Deepgram](../crates/freely-cloud-stt/src/deepgram.rs) adapters. | Native engine selection, consent and the remaining speech integrations. Accuracy and latency on the release corpora. |
+| Screen input | OpenAI settings can verify image support by sending a synthetic PNG to the selected model. The saved proof is tied to the exact credential scope and model. | Native capture permission, exact preview and one-frame delivery, explicit automatic consent, source loss, and both platform paths. |
+| Installation | The [native matrix](../.github/workflows/rust.yml) builds GPUI, native packages and installer provenance. Earlier unsigned [Windows MSI jobs](https://github.com/4wl2d/Freely/actions/runs/46629948013) installed each architecture and drew two frames. | Signed packages on the minimum client OS and clean upgrade. Recipient-side Presentation in Meet, Zoom and Teams remains a separate release gate. |
+
+## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
 
