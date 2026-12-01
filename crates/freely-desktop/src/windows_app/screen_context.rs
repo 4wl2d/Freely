@@ -1,0 +1,613 @@
+use super::session::Meeting;
+use super::text_field::TextField;
+use super::view::Style;
+use super::{LiveMeeting, SetupWindow};
+use freely_core::SessionPhase;
+use freely_desktop::windows_screen_context::{
+    pick_screen_source, ScreenCrop, ScreenPreview, ScreenSize, WindowsScreenSource,
+};
+use gpui::{
+    div, img, prelude::*, px, Context, Div, Entity, Image, ImageFormat, ObjectFit, RenderImage,
+    Window,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::Arc;
+use tokio::runtime::Handle;
+use windows::Win32::Foundation::HWND;
+
+#[derive(Default)]
+pub(super) struct ScreenControls {
+    open: bool,
+    picking: bool,
+    preparing: bool,
+    automatic: bool,
+    review_automatic: bool,
+    revision: u64,
+    source: Option<WindowsScreenSource>,
+    source_label: Option<String>,
+    preview: Option<ReviewedFrame>,
+    region: Option<RegionFields>,
+    notice: Option<Notice>,
+}
+
+struct ReviewedFrame {
+    frame: ScreenPreview,
+    image: Arc<RenderImage>,
+}
+
+struct RegionFields {
+    extent: ScreenSize,
+    fields: [Entity<TextField>; 4],
+}
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Picker,
+    Preview,
+    SourceLost,
+    Stale,
+    Region,
+    Question,
+}
+
+impl ScreenControls {
+    pub(super) fn picking(&self) -> bool {
+        self.picking
+    }
+
+    pub(super) fn automatic(&self) -> bool {
+        self.automatic
+    }
+
+    pub(super) fn blocks_questions(&self) -> bool {
+        self.open || self.picking
+    }
+
+    pub(super) fn retire(&mut self) -> Option<Arc<RenderImage>> {
+        self.revision = self.revision.wrapping_add(1);
+        self.open = false;
+        self.preparing = false;
+        self.automatic = false;
+        self.review_automatic = false;
+        self.source = None;
+        self.source_label = None;
+        self.region = None;
+        self.notice = None;
+        self.preview.take().map(|preview| preview.image)
+    }
+
+    fn forget_preview(&mut self, window: &mut Window) {
+        if let Some(preview) = self.preview.take() {
+            let _ = window.drop_image(preview.image);
+        }
+        self.region = None;
+        self.review_automatic = false;
+    }
+
+    pub(super) fn check_live(
+        &mut self,
+        meeting: &Meeting,
+        phase: SessionPhase,
+        runtime: &Handle,
+        window: &mut Window,
+    ) {
+        if self.source.is_none() {
+            return;
+        }
+        let notice = if !active(phase) || meeting.screen.refresh_source_availability().is_err() {
+            Some(Notice::SourceLost)
+        } else if meeting.screen.expire_preview() {
+            Some(Notice::Stale)
+        } else {
+            None
+        };
+        if let Some(notice) = notice {
+            meeting.revoke_screen(runtime);
+            let was_open = self.open;
+            if let Some(image) = self.retire() {
+                let _ = window.drop_image(image);
+            }
+            self.open = was_open;
+            self.notice = Some(notice);
+        }
+    }
+}
+
+pub(super) fn active(phase: SessionPhase) -> bool {
+    matches!(phase, SessionPhase::Running | SessionPhase::Recovering)
+}
+
+impl SetupWindow {
+    pub(super) fn open_screen_context(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        if let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            if live.meeting.screen.recipient().is_some()
+                && active(live.status.phase)
+                && !live.confirm_end
+                && !live.screen_control.automatic
+            {
+                live.screen_control.open = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn close_screen_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(live) = desktop.meeting.as_mut() else {
+            return;
+        };
+        live.meeting.revoke_screen(&desktop.runtime);
+        if let Some(image) = live.screen_control.retire() {
+            let _ = window.drop_image(image);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn choose_screen_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(hwnd) = screen_picker_owner(window) else {
+            return;
+        };
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(live) = desktop.meeting.as_mut().filter(|live| {
+            !live.confirm_end
+                && active(live.status.phase)
+                && live.meeting.screen.recipient().is_some()
+        }) else {
+            return;
+        };
+        let state = &mut live.screen_control;
+        if state.picking || !state.open {
+            return;
+        }
+        live.meeting.revoke_screen(&desktop.runtime);
+        if let Some(image) = state.retire() {
+            let _ = window.drop_image(image);
+        }
+        state.open = true;
+        state.picking = true;
+        let revision = state.revision;
+        let owner = Arc::downgrade(&live.meeting);
+        let handle = self.window;
+        cx.spawn(async move |this, cx| {
+            // GPUI keeps this future on the owning UI thread for the Windows picker.
+            let result = pick_screen_source(hwnd).await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let current = this
+                        .desktop
+                        .as_mut()
+                        .and_then(|desktop| desktop.meeting.as_mut())
+                        .filter(|live| {
+                            std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting))
+                        });
+                    let Some(live) = current else {
+                        return;
+                    };
+                    live.screen_control.picking = false;
+                    if live.screen_control.revision == revision && live.screen_control.open {
+                        match result {
+                            Ok(Some(source)) => {
+                                live.screen_control.source_label = source
+                                    .display_name()
+                                    .ok()
+                                    .map(|label| label.chars().take(128).collect());
+                                live.screen_control.source = Some(source);
+                                this.prepare_screen_frame(None, window, cx);
+                            }
+                            Ok(None) => {}
+                            Err(_) => live.screen_control.notice = Some(Notice::Picker),
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn prepare_screen_frame(
+        &mut self,
+        crop: Option<ScreenCrop>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(live) = desktop
+            .meeting
+            .as_mut()
+            .filter(|live| !live.confirm_end && active(live.status.phase))
+        else {
+            return;
+        };
+        let state = &mut live.screen_control;
+        let Some(source) = state.source.clone() else {
+            return;
+        };
+        state.forget_preview(window);
+        state.notice = None;
+        if live
+            .meeting
+            .select_screen(source, crop, &desktop.runtime)
+            .is_err()
+        {
+            state.source = None;
+            state.source_label = None;
+            state.notice = Some(Notice::Stale);
+            cx.notify();
+            return;
+        }
+        state.revision = state.revision.wrapping_add(1);
+        let revision = state.revision;
+        state.preparing = true;
+        let owner = Arc::downgrade(&live.meeting);
+        let screen = live.meeting.screen.clone();
+        let preview = desktop.runtime.spawn(async move { screen.preview().await });
+        let handle = self.window;
+        cx.spawn(async move |this, cx| {
+            let result = preview.await;
+            let _ = handle.update(cx, |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    let hidden = this.display_ui_hidden();
+                    let Some(live) = this
+                        .desktop
+                        .as_mut()
+                        .and_then(|desktop| desktop.meeting.as_mut())
+                        .filter(|live| {
+                            std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting))
+                        })
+                        .filter(|live| {
+                            live.screen_control.revision == revision && live.screen_control.open
+                        })
+                    else {
+                        return;
+                    };
+                    let state = &mut live.screen_control;
+                    state.preparing = false;
+                    if !hidden && !live.confirm_end && active(live.status.phase) {
+                        state.preview = result
+                            .ok()
+                            .and_then(Result::ok)
+                            .filter(|frame| live.meeting.screen.is_preview_current(frame.id))
+                            .and_then(|frame| {
+                                let image = Image::from_bytes(ImageFormat::Png, frame.png.to_vec())
+                                    .to_image_data(cx.svg_renderer())
+                                    .ok()?;
+                                Some(ReviewedFrame { frame, image })
+                            });
+                        if state.preview.is_none() {
+                            state.notice = Some(Notice::Preview);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn edit_screen_region(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        else {
+            return;
+        };
+        let state = &mut live.screen_control;
+        let Some(extent) = state
+            .preview
+            .as_ref()
+            .map(|preview| preview.frame.source_size)
+        else {
+            return;
+        };
+        let defaults = [0, 0, extent.width, extent.height];
+        state.region = Some(RegionFields {
+            extent,
+            fields: defaults.map(|value| cx.new(|cx| TextField::endpoint(value.to_string(), cx))),
+        });
+        state.notice = None;
+        cx.notify();
+    }
+
+    fn preview_screen_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        else {
+            return;
+        };
+        let state = &mut live.screen_control;
+        let Some(region) = &state.region else {
+            return;
+        };
+        let [x, y, width, height] = region
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).value().trim().parse::<u32>().ok());
+        let Some(crop) = x
+            .zip(y)
+            .zip(width.zip(height))
+            .and_then(|((x, y), (width, height))| {
+                crop_in_extent(region.extent, x, y, width, height)
+            })
+        else {
+            state.notice = Some(Notice::Region);
+            cx.notify();
+            return;
+        };
+        self.prepare_screen_frame(Some(crop), window, cx);
+    }
+
+    fn back_to_screen_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .map(|live| &mut live.screen_control)
+        {
+            state.region = None;
+            state.review_automatic = false;
+            state.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn review_automatic_screen(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .map(|live| &mut live.screen_control)
+        {
+            if state.preview.is_some() && state.region.is_none() {
+                state.review_automatic = true;
+                state.notice = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn send_screen_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_screen_approval(false, window, cx);
+    }
+
+    fn enable_automatic_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_screen_approval(true, window, cx);
+    }
+
+    fn apply_screen_approval(
+        &mut self,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(live) = desktop
+            .meeting
+            .as_mut()
+            .filter(|live| !live.confirm_end && active(live.status.phase))
+        else {
+            return;
+        };
+        let state = &mut live.screen_control;
+        let Some(preview) = state
+            .preview
+            .as_ref()
+            .filter(|_| state.region.is_none() && state.review_automatic == automatic)
+        else {
+            return;
+        };
+        let question = live
+            .question
+            .as_ref()
+            .and_then(|question| question.input.read(cx).question_to_send());
+        if !automatic && question.is_none() {
+            state.notice = Some(Notice::Question);
+            cx.notify();
+            return;
+        }
+        let result = live.meeting.confirm_screen(
+            &preview.frame,
+            if automatic { None } else { question },
+            &desktop.runtime,
+        );
+        state.forget_preview(window);
+        if result.is_ok() {
+            state.open = false;
+            state.automatic = automatic;
+            state.notice = None;
+            if !automatic {
+                live.last_request = None;
+            }
+        } else {
+            live.meeting.revoke_screen(&desktop.runtime);
+            state.source = None;
+            state.source_label = None;
+            state.notice = Some(Notice::Stale);
+        }
+        cx.notify();
+    }
+}
+
+fn crop_in_extent(
+    extent: ScreenSize,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Option<ScreenCrop> {
+    (width >= 8
+        && height >= 8
+        && x.checked_add(width)? <= extent.width
+        && y.checked_add(height)? <= extent.height)
+        .then_some(ScreenCrop {
+            preview_size: extent,
+            x,
+            y,
+            width,
+            height,
+        })
+}
+
+fn screen_picker_owner(window: &Window) -> Option<HWND> {
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    Some(HWND(handle.hwnd.get() as *mut _))
+}
+
+pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let state = &live.screen_control;
+    let Some(recipient) = live.meeting.screen.recipient() else {
+        return div();
+    };
+    if state.automatic {
+        return div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_some(state.source_label.as_ref(), |status, label| {
+                status.child(style.muted(format!(
+                    "{} · {}",
+                    style.t("Automatic screen context", "Автоматический контекст экрана"),
+                    label
+                )))
+            })
+            .child(style.window_control(
+                cx,
+                "screen-auto-turn-off",
+                style.t(
+                    "Turn automatic screen context off",
+                    "Отключить автоматический контекст экрана",
+                ),
+                true,
+                SetupWindow::close_screen_context,
+            ));
+    }
+    if !state.open {
+        return div().child(style.control(
+            cx,
+            "screen-context-open",
+            style.t("Screen context", "Контекст экрана"),
+            false,
+            SetupWindow::open_screen_context,
+        ));
+    }
+    style.box_()
+        .child(format!("{} · {} · {}",
+            style.t("Image recipient", "Получатель кадра"), recipient.provider_label, recipient.model_id))
+        .when_some(state.source_label.as_ref(), |card, label| card.child(style.muted(format!(
+            "{} · {}", style.t("Selected source", "Выбранный источник"), label))))
+        .when(state.picking, |card| card.child(style.muted(style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
+        .when(state.preparing, |card| card.child(style.muted(style.t("Preparing preview…", "Готовим предпросмотр…"))))
+        .when_some(state.notice, |card, notice| card.child(style.muted(match notice {
+            Notice::Picker => style.t("Could not open the Windows source picker.", "Не удалось открыть выбор источника Windows."),
+            Notice::Preview => style.t("Could not preview the source. Choose it again.", "Не удалось показать кадр. Выберите источник снова."),
+            Notice::SourceLost => style.t("The selected source is unavailable.", "Выбранный источник недоступен."),
+            Notice::Stale => style.t("The preview or consent changed. Choose a new source.", "Кадр или согласие изменились. Выберите источник снова."),
+            Notice::Region => style.t("Enter a region within the source, at least 8 × 8 pixels.", "Введите область внутри источника размером не менее 8 × 8 пикселей."),
+            Notice::Question => style.t("Write a question before sending the image.", "Введите вопрос перед отправкой кадра."),
+        })))
+        .when_some(state.preview.as_ref(), |card, preview| {
+            card.child(img(preview.image.clone()).object_fit(ObjectFit::Contain).w_full().h(px(196.0)))
+                .when_some(preview.frame.selection.display_crop, |card, [x, y, width, height]| {
+                    card.child(style.muted(format!("{} · {width} × {height} · {x}, {y}",
+                        style.t("Region", "Область"))))
+                })
+                .when(state.region.is_none() && !state.review_automatic, |card| {
+                    card.child(style.control(cx, "screen-region-edit", style.t("Choose region", "Выбрать область"),
+                            false, SetupWindow::edit_screen_region))
+                        .child(style.window_control(cx, "screen-send-once",
+                            style.t("Send once with question", "Отправить один кадр с вопросом"),
+                            true, SetupWindow::send_screen_once))
+                        .child(style.control(cx, "screen-auto-review",
+                            style.t("Automatic screen context", "Автоматический контекст экрана"),
+                            false, SetupWindow::review_automatic_screen))
+                })
+        })
+        .when_some(state.region.as_ref(), |card, region| {
+            let labels = [
+                style.t("Left (px)", "Слева (пиксели)"),
+                style.t("Top (px)", "Сверху (пиксели)"),
+                style.t("Width (px)", "Ширина (пиксели)"),
+                style.t("Height (px)", "Высота (пиксели)"),
+            ];
+            card.children(labels.into_iter().zip(region.fields.iter()).map(|(label, field)| {
+                div().flex().items_center().gap_2().child(style.muted(label)).child(field.clone())
+            }))
+                .child(style.window_control(cx, "screen-region-preview", style.t("Preview region", "Предпросмотр области"),
+                    true, SetupWindow::preview_screen_region))
+                .child(style.control(cx, "screen-region-cancel", style.t("Back to preview", "Назад к предпросмотру"),
+                    false, SetupWindow::back_to_screen_preview))
+        })
+        .when(state.review_automatic, |card| {
+            card.child(style.muted(style.t(
+                "The model above may receive a fresh frame of this source for questions about the screen, including automatic answers if enabled.",
+                "Эта модель может получать новый кадр источника для вопросов об экране, в том числе для автоматических ответов, если они включены.",
+            )))
+                .child(style.window_control(cx, "screen-auto-enable",
+                    style.t("Enable automatic screen context", "Включить автоматический контекст экрана"),
+                    true, SetupWindow::enable_automatic_screen))
+                .child(style.control(cx, "screen-auto-cancel", style.t("Back to preview", "Назад к предпросмотру"),
+                    false, SetupWindow::back_to_screen_preview))
+        })
+        .child(div().flex().flex_wrap().gap_2()
+            .when(!state.picking, |controls| {
+                controls.child(style.window_control(cx, "screen-source-choose",
+                    style.t("Choose window or display", "Выбрать окно или дисплей"),
+                    false, SetupWindow::choose_screen_source))
+            })
+            .child(style.window_control(cx, "screen-context-close", style.t("Close and revoke", "Закрыть и отозвать"),
+                false, SetupWindow::close_screen_context)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_uses_the_reviewed_source_extent_and_rejects_overflow() {
+        let extent = ScreenSize {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            crop_in_extent(extent, 1912, 1072, 8, 8)
+                .unwrap()
+                .preview_size,
+            extent
+        );
+        assert!(crop_in_extent(extent, 1912, 1072, 9, 8).is_none());
+        assert!(crop_in_extent(extent, u32::MAX, 0, 16, 16).is_none());
+        assert!(crop_in_extent(extent, 0, 0, 0, 16).is_none());
+    }
+}

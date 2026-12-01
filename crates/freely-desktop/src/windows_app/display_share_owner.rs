@@ -35,7 +35,7 @@ pub(super) struct DisplayShareOwner {
 
 #[derive(Clone, Copy)]
 pub(super) enum PrivacyNotice {
-    SaveInProgress,
+    NativeDialogOpen,
     NativeUnavailable,
     StorageUnavailable,
 }
@@ -83,14 +83,14 @@ impl SetupWindow {
     }
 
     pub(super) fn confirm_display_privacy(&mut self, cx: &mut Context<Self>) {
-        let save_in_progress = self.save_in_progress();
+        let dialog_open = self.native_dialog_open();
         if let Some(owner) = self
             .display_share
             .as_mut()
             .filter(|owner| !owner.mode().is_hidden())
         {
-            if save_in_progress {
-                owner.notice = Some(PrivacyNotice::SaveInProgress);
+            if dialog_open {
+                owner.notice = Some(PrivacyNotice::NativeDialogOpen);
             } else if owner.guard.is_some() {
                 owner.notice = None;
                 owner.confirming = true;
@@ -107,12 +107,12 @@ impl SetupWindow {
     }
 
     pub(super) fn begin_display_privacy(&mut self, cx: &mut Context<Self>) {
-        let save_in_progress = self.save_in_progress();
+        let dialog_open = self.native_dialog_open();
         let Some(owner) = self.display_share.as_mut().filter(|owner| owner.confirming) else {
             return;
         };
-        if save_in_progress {
-            owner.notice = Some(PrivacyNotice::SaveInProgress);
+        if dialog_open {
+            owner.notice = Some(PrivacyNotice::NativeDialogOpen);
             cx.notify();
             return;
         }
@@ -133,16 +133,19 @@ impl SetupWindow {
         guard.set_blocked(true);
         owner.notice = None;
         owner.confirming = false;
-        if let Some(live) = self
-            .desktop
-            .as_mut()
-            .and_then(|desktop| desktop.meeting.as_mut())
-        {
+        let preview = self.desktop.as_mut().and_then(|desktop| {
+            let live = desktop.meeting.as_mut()?;
             live.presentation.retire_for_display_share(cx);
-        }
+            live.meeting.revoke_screen(&desktop.runtime);
+            live.screen_control.retire()
+        });
+        let window = self.window;
         // Native visibility changes can synchronously send window messages.
         // Run them on the foreground after releasing GPUI's current App borrow.
         cx.spawn(async move |view, cx| {
+            if let Some(preview) = preview {
+                let _ = window.update(cx, |_, window, _| window.drop_image(preview));
+            }
             if view
                 .update(cx, |view, _| view.display_ui_hidden())
                 .unwrap_or(false)
@@ -160,11 +163,11 @@ impl SetupWindow {
         cx.notify();
     }
 
-    fn save_in_progress(&self) -> bool {
+    fn native_dialog_open(&self) -> bool {
         self.desktop
             .as_ref()
             .and_then(|desktop| desktop.meeting.as_ref())
-            .is_some_and(|live| live.saving)
+            .is_some_and(|live| live.saving || live.screen_control.picking())
     }
 
     fn apply_privacy_command(
@@ -172,7 +175,7 @@ impl SetupWindow {
         command: Command,
         cx: &mut Context<Self>,
     ) -> Result<NativeStatus, ControlFailure> {
-        let dialog_open = self.save_in_progress();
+        let dialog_open = self.native_dialog_open();
         let owner = self
             .display_share
             .as_mut()

@@ -5,6 +5,7 @@ mod display_share_control;
 mod display_share_owner;
 mod hotkey;
 mod presentation;
+mod screen_context;
 mod session;
 mod smoke;
 mod speech_setup;
@@ -300,6 +301,7 @@ struct LiveMeeting {
     answer: AnswerSlice,
     answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
+    screen_control: screen_context::ScreenControls,
     cloud_speech_active: bool,
     cloud_speech_revoked: bool,
     has_answers: bool,
@@ -487,6 +489,13 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return true;
         };
+        if desktop
+            .meeting
+            .as_ref()
+            .is_some_and(|meeting| meeting.screen_control.picking())
+        {
+            return false;
+        }
         if desktop.stopping || desktop.meeting.is_some() {
             desktop.close_after_stop = Some(Window::window_handle(window));
             self.offer_end(window, cx);
@@ -821,6 +830,7 @@ impl SetupWindow {
             answer: initial_answer,
             answer_text,
             presentation: presentation::Presentation::default(),
+            screen_control: screen_context::ScreenControls::default(),
             has_answers,
             hotkey,
             question,
@@ -876,6 +886,7 @@ impl SetupWindow {
             })
             .detach();
         }
+        let window = self.window;
         cx.spawn(async move |this, cx| loop {
             let changed = tokio::select! {
                 result = status.changed() => result,
@@ -888,23 +899,34 @@ impl SetupWindow {
             let status = status.borrow_and_update().clone();
             let transcript = transcript.borrow_and_update().clone();
             let answer = answer.borrow_and_update().clone();
-            let updated = this.update(cx, |this, cx| {
-                let Some(live) = this.desktop.as_mut().and_then(|d| d.meeting.as_mut()) else {
-                    return false;
-                };
-                if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
-                    return false;
-                }
-                live.status = status;
-                if !presentation::active_phase(live.status.phase) {
-                    live.presentation.close(cx);
-                }
-                live.transcript = transcript;
-                live.update_answer(answer, cx);
-                cx.notify();
-                true
+            let updated = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(desktop) = this.desktop.as_mut() else {
+                        return false;
+                    };
+                    let Some(live) = desktop.meeting.as_mut() else {
+                        return false;
+                    };
+                    if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
+                        return false;
+                    }
+                    live.status = status;
+                    if !presentation::active_phase(live.status.phase) {
+                        live.presentation.close(cx);
+                    }
+                    live.screen_control.check_live(
+                        &live.meeting,
+                        live.status.phase,
+                        &desktop.runtime,
+                        window,
+                    );
+                    live.transcript = transcript;
+                    live.update_answer(answer, cx);
+                    cx.notify();
+                    true
+                })
             });
-            if !updated.unwrap_or(false) {
+            if !matches!(updated, Ok(Ok(true))) {
                 break;
             }
         })
@@ -977,7 +999,7 @@ impl SetupWindow {
         if desktop
             .meeting
             .as_ref()
-            .is_some_and(|meeting| meeting.saving)
+            .is_some_and(|meeting| meeting.saving || meeting.screen_control.picking())
         {
             return;
         }
@@ -985,9 +1007,15 @@ impl SetupWindow {
             return;
         };
         active.presentation.close(cx);
+        active.meeting.revoke_screen(&desktop.runtime);
+        let image = active.screen_control.retire();
+        let window = self.window;
         desktop.stopping = true;
         let stop = desktop.runtime.spawn(active.meeting.stop());
         cx.spawn(async move |this, cx| {
+            if let Some(image) = image {
+                let _ = window.update(cx, |_, window, _| window.drop_image(image));
+            }
             let result = stop
                 .await
                 .map_err(anyhow::Error::from)
@@ -1056,12 +1084,15 @@ impl SetupWindow {
     }
 
     fn request_answer(&mut self, request: AnswerRequest, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if let Some(desktop) = self.desktop.as_mut() {
-            if let Some(active) = desktop
-                .meeting
-                .as_mut()
-                .filter(|meeting| meeting.has_answers && !meeting.confirm_end)
-            {
+            if let Some(active) = desktop.meeting.as_mut().filter(|meeting| {
+                meeting.has_answers
+                    && !meeting.confirm_end
+                    && !meeting.screen_control.blocks_questions()
+            }) {
                 match &request {
                     AnswerRequest::Quick(action) => {
                         active.meeting.quick_action(*action, &desktop.runtime)

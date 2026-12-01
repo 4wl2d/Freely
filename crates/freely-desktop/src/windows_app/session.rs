@@ -1,9 +1,13 @@
 use anyhow::{Context as _, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant,
-    DisabledScreenCapture, QuickAction, SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction,
+    SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
+use freely_core::{ScreenContextMode, SessionPhase};
+use freely_desktop::windows_screen_context::{
+    ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
+};
 use freely_llm::{desktop_api_credential_store, DesktopApiAnswerConnection, SharedRequestBudget};
 use freely_platform_win::OrtModelInstallation;
 use freely_storage::{ApiAnswerSettings, AppPreferences, LocalAnswerSettings};
@@ -48,6 +52,7 @@ pub(super) fn model_bytes(installation: &OrtModelInstallation) -> (u64, u64) {
 
 pub(super) struct Meeting {
     coordinator: Arc<SessionCoordinator>,
+    pub(super) screen: Arc<WindowsScreenContext>,
     local_speech: Option<LocalSpeech>,
 }
 
@@ -98,7 +103,7 @@ impl Meeting {
             })
         };
 
-        let (coordinator, transcription_only) =
+        let (coordinator, screen, transcription_only) =
             Self::make_coordinator(capture, transcriber, answer, api_answer);
         let _runtime = runtime.enter();
         coordinator.start(
@@ -110,6 +115,7 @@ impl Meeting {
         );
         Arc::new(Self {
             coordinator,
+            screen,
             local_speech: Some(LocalSpeech {
                 worker,
                 cancel_startup,
@@ -128,7 +134,7 @@ impl Meeting {
         let transcriber: TranscriberFactory = Arc::new(|_, _, _| {
             Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
         });
-        let (coordinator, transcription_only) =
+        let (coordinator, screen, transcription_only) =
             Self::make_coordinator(capture, transcriber, answer, api_answer);
         let _runtime = runtime.enter();
         coordinator.start_with_cloud_speech(
@@ -141,6 +147,7 @@ impl Meeting {
         );
         Arc::new(Self {
             coordinator,
+            screen,
             local_speech: None,
         })
     }
@@ -150,7 +157,10 @@ impl Meeting {
         transcriber: TranscriberFactory,
         answer: Option<LocalAnswerSettings>,
         api_answer: Option<ApiAnswerSettings>,
-    ) -> (Arc<SessionCoordinator>, bool) {
+    ) -> (Arc<SessionCoordinator>, Arc<WindowsScreenContext>, bool) {
+        let screen = Arc::new(WindowsScreenContext::new(
+            api_answer.as_ref().filter(|_| answer.is_none()),
+        ));
         let api = api_answer.map(|settings| {
             let store = desktop_api_credential_store(&settings);
             (
@@ -163,12 +173,68 @@ impl Meeting {
         let coordinator = SessionCoordinator::new(
             Arc::default(),
             capture,
-            Arc::<DisabledScreenCapture>::default(),
+            screen.clone(),
             Arc::<SharedRequestBudget>::default(),
             transcriber,
             provider,
         );
-        (coordinator, transcription_only)
+        (coordinator, screen, transcription_only)
+    }
+
+    pub(super) fn select_screen(
+        &self,
+        source: WindowsScreenSource,
+        crop: Option<ScreenCrop>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ScreenContextError> {
+        let _runtime = runtime.enter();
+        self.revoke_screen(runtime);
+        let scope = self.screen.select_source(source, crop)?;
+        let intent = self.coordinator.prepare_screen_selection(Some(scope));
+        if !self.coordinator.commit_screen_intent(intent) {
+            self.revoke_screen(runtime);
+            return Err(ScreenContextError::Stale);
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_screen(
+        &self,
+        preview: &ScreenPreview,
+        question: Option<&str>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ScreenContextError> {
+        let _runtime = runtime.enter();
+        if !matches!(
+            self.coordinator.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) {
+            return Err(ScreenContextError::Stale);
+        }
+        let mode = if question.is_some() {
+            self.screen
+                .confirm_one_frame(preview.id, &preview.recipient)?;
+            ScreenContextMode::Manual
+        } else {
+            self.screen
+                .confirm_automatic(preview.id, &preview.recipient)?;
+            ScreenContextMode::Automatic
+        };
+        let intent = self.coordinator.prepare_screen_consent(mode);
+        if !self.coordinator.commit_screen_intent(intent) {
+            self.revoke_screen(runtime);
+            return Err(ScreenContextError::Stale);
+        }
+        if let Some(question) = question {
+            self.coordinator.answer_now(question, true, false);
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke_screen(&self, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator.set_screen_mode(ScreenContextMode::Off);
+        self.coordinator.select_screen(None);
     }
 
     pub(super) fn slices(&self) -> &AppStateSlices {

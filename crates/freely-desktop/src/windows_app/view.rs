@@ -1,6 +1,7 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::presentation::{self, active_phase, completed_answer};
+use super::screen_context;
 use super::speech_setup::{SpeechConsent, SpeechSetup};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
@@ -84,7 +85,7 @@ impl Style {
         self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
     }
 
-    fn window_control(
+    pub(super) fn window_control(
         self,
         cx: &Context<SetupWindow>,
         id: impl Into<ElementId>,
@@ -287,9 +288,9 @@ impl Render for SetupWindow {
 
 fn display_privacy_notice(style: Style, notice: PrivacyNotice) -> &'static str {
     match notice {
-        PrivacyNotice::SaveInProgress => style.t(
-            "Finish saving before hiding Freely.",
-            "Завершите сохранение перед скрытием Freely.",
+        PrivacyNotice::NativeDialogOpen => style.t(
+            "Close the source picker or save dialog before hiding Freely.",
+            "Закройте окно выбора источника или сохранения перед скрытием Freely.",
         ),
         PrivacyNotice::NativeUnavailable => style.t(
             "Windows could not verify that Freely can stay hidden.",
@@ -1184,6 +1185,9 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                 )
                 .child(div().flex_none().child(elapsed_label(status))),
         )
+        .when(live.screen_control.automatic(), |bar| {
+            bar.child(style.muted(style.t("Screen context · Automatic", "Контекст экрана · Авто")))
+        })
         .child(
             div()
                 .flex()
@@ -1300,6 +1304,9 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
         )
         .when(active_phase(status.phase), |panel| {
             panel.child(presentation::render_controls(live, style, cx))
+        })
+        .when(screen_context::active(status.phase), |panel| {
+            panel.child(screen_context::render(live, style, cx))
         })
         .when(live.cloud_speech_revoked, |panel| {
             panel.child(style.muted(style.t(
