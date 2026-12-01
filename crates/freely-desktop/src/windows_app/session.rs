@@ -106,6 +106,13 @@ impl Meeting {
         }
     }
 
+    pub(super) fn resume_failed_microphone(&self, runtime: &Handle) {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.resume_failed_microphone(runtime),
+            MeetingBackend::Isolated(meeting) => meeting.resume_failed_microphone(),
+        }
+    }
+
     pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
         match &self.backend {
             MeetingBackend::Direct(meeting) => Arc::clone(meeting).stop().await,

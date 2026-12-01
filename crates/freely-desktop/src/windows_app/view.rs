@@ -2460,6 +2460,15 @@ fn render_meeting(
                         ))
                     },
                 )
+                .when_some(live.failed_microphone_session(), |actions, session_id| {
+                    actions.child(style.control(
+                        cx,
+                        "resume-microphone",
+                        style.t("Resume microphone", "Возобновить микрофон"),
+                        false,
+                        move |view, _| view.resume_failed_microphone(session_id),
+                    ))
+                })
                 .when(
                     !live.saving
                         && live

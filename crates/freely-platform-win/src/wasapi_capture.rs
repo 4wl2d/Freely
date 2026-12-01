@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+#[cfg(target_os = "windows")]
+mod microphone_endpoint;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct WinAudioDevice {
     pub id: String,
@@ -118,6 +121,7 @@ impl Drop for WasapiCaptureStream {
 
 #[cfg(target_os = "windows")]
 mod native {
+    use super::microphone_endpoint::MicrophoneEndpoint;
     use super::*;
     use crate::wasapi_loopback::{
         native::activate_process_loopback, ProcessLoopbackMode, WasapiLoopbackError,
@@ -132,6 +136,7 @@ mod native {
     use std::path::Path;
     use std::ptr::NonNull;
     use std::sync::mpsc::SyncSender;
+    use std::time::{Duration, Instant};
     use windows::core::{Error, Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Media::Audio::{
@@ -156,6 +161,7 @@ mod native {
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    const MICROPHONE_HEALTH_INTERVAL: Duration = Duration::from_millis(500);
 
     pub(super) type CaptureReady = Option<SyncSender<Result<(), AudioCaptureError>>>;
 
@@ -193,6 +199,7 @@ mod native {
             {
                 return Err(AudioCaptureError::NoDevice);
             }
+            let watch = MicrophoneEndpoint::watch(&enumerator, &device, device_id.is_none())?;
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|error| capture_error("microphone activation", error))?;
@@ -200,7 +207,7 @@ mod native {
             let format = AudioFormat::read(wave_format.0.as_ptr())?;
             initialize_stream(&client, wave_format.0.as_ptr(), 0)?;
             drop(wave_format);
-            capture_packets(&client, format, None, ingress, stop, ready)
+            capture_packets(&client, format, None, Some(&watch), ingress, stop, ready)
         }
     }
 
@@ -242,7 +249,7 @@ mod native {
                 &wave_format,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             )?;
-            capture_packets(&client, format, target.as_ref(), ingress, stop, ready)
+            capture_packets(&client, format, target.as_ref(), None, ingress, stop, ready)
         }
     }
 
@@ -267,6 +274,7 @@ mod native {
         client: &IAudioClient,
         format: AudioFormat,
         target: Option<&OwnedHandle>,
+        microphone: Option<&MicrophoneEndpoint<'_>>,
         ingress: &AudioIngress,
         stop: &AtomicBool,
         ready: &mut CaptureReady,
@@ -289,6 +297,9 @@ mod native {
             .map_err(|error| capture_error("capture service", error))?;
         let mut clock = CaptureClock::new()?;
         check_target(target)?;
+        if let Some(microphone) = microphone {
+            microphone.check()?;
+        }
         if !ingress.is_accepting() {
             return Err(AudioCaptureError::Configuration(
                 "Audio capture was stopped during startup".into(),
@@ -298,18 +309,33 @@ mod native {
             .Start()
             .map_err(|error| capture_error("start", error))?;
         let _started = StartedClient(client);
+        if let Some(microphone) = microphone {
+            microphone.check()?;
+        }
         if let Some(sender) = ready.take() {
             if sender.send(Ok(())).is_err() {
                 return Ok(());
             }
         }
+        let mut last_packet_poll = Instant::now();
         while !stop.load(Ordering::Acquire) && ingress.is_accepting() {
             check_target(target)?;
+            if let Some(microphone) = microphone {
+                microphone.check()?;
+            }
             match WaitForSingleObject(event, 20) {
-                WAIT_TIMEOUT => continue,
-                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT
+                    if microphone.is_none()
+                        || last_packet_poll.elapsed() < MICROPHONE_HEALTH_INTERVAL =>
+                {
+                    continue;
+                }
+                // Invalidated clients can stop signalling the capture event. Check WASAPI
+                // periodically even when a microphone goes quiet.
+                WAIT_TIMEOUT | WAIT_OBJECT_0 => {}
                 _ => return Err(capture_error("event wait", Error::from_thread())),
             }
+            last_packet_poll = Instant::now();
             while !stop.load(Ordering::Acquire)
                 && ingress.is_accepting()
                 && capture
@@ -336,6 +362,9 @@ mod native {
                     .map_err(|error| capture_error("release packet", error))?;
                 copied?;
                 check_target(target)?;
+                if let Some(microphone) = microphone {
+                    microphone.check()?;
+                }
                 if frames > 0 {
                     let timestamp =
                         clock.packet_start(qpc, flags, frames as f64 / format.sample_rate);
@@ -390,7 +419,7 @@ mod native {
         Ok(handle)
     }
 
-    fn capture_error(operation: &str, error: Error) -> AudioCaptureError {
+    pub(super) fn capture_error(operation: &str, error: Error) -> AudioCaptureError {
         if error.code() == E_ACCESSDENIED {
             AudioCaptureError::Denied
         } else {

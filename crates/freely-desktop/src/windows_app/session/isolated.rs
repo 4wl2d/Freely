@@ -49,6 +49,7 @@ enum Command {
         revision: [u8; 32],
     },
     TogglePause,
+    ResumeMicrophone,
     QuickAction {
         #[serde(with = "WireQuickAction")]
         action: QuickAction,
@@ -153,6 +154,10 @@ impl IsolatedMeeting {
 
     pub(super) fn toggle_pause(&self) {
         self.queue(Command::TogglePause);
+    }
+
+    pub(super) fn resume_failed_microphone(&self) {
+        self.queue(Command::ResumeMicrophone);
     }
 
     pub(super) fn quick_action(&self, action: QuickAction) {
@@ -417,6 +422,7 @@ async fn run_meeting(
         loop {
             match read_frame(&mut reader, COMMAND_BYTES).await? {
                 Some(Command::TogglePause) => meeting.pause_or_resume(handle),
+                Some(Command::ResumeMicrophone) => meeting.resume_failed_microphone(handle),
                 Some(Command::QuickAction { action }) if has_answers => {
                     meeting.quick_action(action, handle);
                 }
@@ -598,5 +604,15 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(retry, Some(Command::RetryAnswer { generation: id }) if id == generation));
+
+        send_command(&mut sender, Command::ResumeMicrophone)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame::<Command>(&mut receiver, COMMAND_BYTES)
+                .await
+                .unwrap(),
+            Some(Command::ResumeMicrophone)
+        ));
     }
 }

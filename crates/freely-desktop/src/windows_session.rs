@@ -11,7 +11,7 @@ use freely_app::{
     QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{GenerationId, ScreenContextMode, SessionPhase};
+use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase};
 use freely_llm::{
     desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoring,
     CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider, LlmProviding,
@@ -309,6 +309,12 @@ impl Meeting {
     pub fn pause_or_resume(&self, runtime: &tokio::runtime::Handle) {
         let _runtime = runtime.enter();
         self.coordinator.pause_or_resume();
+    }
+
+    pub fn resume_failed_microphone(&self, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator
+            .resume_failed_source(AudioSource::LocalUser);
     }
 
     pub fn revoke_cloud_speech(&self, runtime: &tokio::runtime::Handle) -> bool {

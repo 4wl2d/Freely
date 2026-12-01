@@ -1287,6 +1287,23 @@ impl SessionCoordinator {
         self.publish_status_locked(&st, None, self.source_error(&st));
     }
 
+    /// Retry only a failed, admitted source, preserving the other source's capture and consent.
+    pub fn resume_failed_source(self: &Arc<Self>, source: AudioSource) {
+        let mut st = self.inner.lock();
+        if !matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) || !matches!(
+            st.lifecycle.sources().get(&source),
+            Some(SourceStatus::Failed(_))
+        ) || !Self::source_enabled(&st, source)
+        {
+            return;
+        }
+        self.request_source_locked(&mut st, source, true);
+        self.publish_status_locked(&st, None, self.source_error(&st));
+    }
+
     pub fn pause_or_resume(self: &Arc<Self>) {
         let mut st = self.inner.lock();
         if matches!(

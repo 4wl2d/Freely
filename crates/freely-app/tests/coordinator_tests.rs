@@ -1990,6 +1990,68 @@ async fn system_pause_closes_the_current_input_and_answer_until_explicit_resume(
 }
 
 #[tokio::test]
+async fn explicit_microphone_retry_preserves_its_uid_and_the_other_source() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        MockProvider::new(vec![LlmEvent::Completed], 0),
+        silent_model(),
+    );
+    let source = AudioSource::LocalUser;
+    let status = &coordinator.slices.session_status;
+    let mut preferences = microphone_only();
+    preferences.audio.microphone_device_uid = Some("selected-microphone".into());
+    preferences.audio.system_audio_enabled = true;
+    preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+    coordinator.start(preferences, String::new(), String::new(), true, false);
+    eventually(|| {
+        AudioSource::ALL
+            .iter()
+            .all(|source| status.borrow().sources.get(source) == Some(&SourceStatus::Running))
+    })
+    .await;
+
+    let microphone = capture.mic_ingress.lock().as_ref().unwrap().clone();
+    let system_audio = capture.sys_ingress.lock().as_ref().unwrap().clone();
+    coordinator.resume_failed_source(source);
+    microphone.fail("microphone disconnected");
+    eventually(|| {
+        matches!(
+            status.borrow().sources.get(&source),
+            Some(SourceStatus::Failed(_))
+        )
+    })
+    .await;
+    assert_eq!(
+        *capture.mic_starts.lock(),
+        [Some("selected-microphone".into())]
+    );
+    assert_eq!(
+        status.borrow().sources.get(&AudioSource::SystemAudio),
+        Some(&SourceStatus::Running)
+    );
+
+    coordinator.resume_failed_source(source);
+    coordinator.resume_failed_source(source);
+    eventually(|| status.borrow().sources.get(&source) == Some(&SourceStatus::Running)).await;
+    assert_eq!(
+        *capture.mic_starts.lock(),
+        [
+            Some("selected-microphone".into()),
+            Some("selected-microphone".into())
+        ],
+    );
+    assert_eq!(capture.sys_starts.lock().len(), 1);
+    assert!(Arc::ptr_eq(
+        &system_audio,
+        capture.sys_ingress.lock().as_ref().unwrap()
+    ));
+    assert!(!microphone.is_accepting());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn active_input_levels_follow_their_own_capture_and_clear_on_pause() {
     let capture = MockCapture::new(false, false);
     let coordinator = session_fixture(

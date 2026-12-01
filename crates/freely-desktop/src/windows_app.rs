@@ -31,7 +31,9 @@ use capture::{NativeCapture, WinAudioApplication};
 use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
 use display_share_owner::{DisplayShareOwner, PanelPrivacy};
 use freely_app::{AnswerRetry, AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
-use freely_core::{AudioSource, GenerationId, SessionPhase, TranscriptFinality, TranscriptSegment};
+use freely_core::{
+    AudioSource, GenerationId, SessionPhase, SourceStatus, TranscriptFinality, TranscriptSegment,
+};
 use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
@@ -64,6 +66,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use text_field::{SubmitQuestion, TextField};
 use tokio::runtime::{Builder, Handle};
+use uuid::Uuid;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -525,6 +528,25 @@ impl LiveMeeting {
 
     fn is_compact(&self) -> bool {
         !self.expanded && !self.confirm_end
+    }
+
+    fn failed_microphone_session(&self) -> Option<Uuid> {
+        if !self.expanded
+            || self.confirm_end
+            || self.saving
+            || self.cloud_speech_revoked
+            || !matches!(
+                self.status.phase,
+                SessionPhase::Running | SessionPhase::Recovering
+            )
+            || !matches!(
+                self.status.sources.get(&AudioSource::LocalUser),
+                Some(SourceStatus::Failed(_))
+            )
+        {
+            return None;
+        }
+        self.status.session_id
     }
 
     fn update_answer(&mut self, answer: AnswerSlice, cx: &mut Context<SetupWindow>) {
@@ -1792,6 +1814,22 @@ impl SetupWindow {
             {
                 active.meeting.pause_or_resume(&desktop.runtime);
             }
+        }
+    }
+
+    fn resume_failed_microphone(&mut self, session_id: Uuid) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        if let Some(active) = desktop
+            .meeting
+            .as_ref()
+            .filter(|active| active.failed_microphone_session() == Some(session_id))
+        {
+            active.meeting.resume_failed_microphone(&desktop.runtime);
         }
     }
 
