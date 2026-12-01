@@ -330,7 +330,7 @@ impl ApiAnswers {
     ) -> Option<PanelEvent> {
         let credentials = match credentials {
             DraftCredential::Saved(mut saved, _) => {
-                saved.model = model;
+                saved.set_model(model);
                 self.status = Status::Saving(None);
                 return Some(PanelEvent::ReuseApiAnswerSettings(saved));
             }

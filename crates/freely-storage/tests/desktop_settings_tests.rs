@@ -42,6 +42,35 @@ fn desktop_api_choice_persists_only_an_exact_model_and_credential_reference() {
 }
 
 #[test]
+fn confirmed_image_input_is_bound_to_the_saved_provider_credential_and_model() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "exact:model".into());
+    assert!(!selected.image_input_verified());
+    assert!(selected.record_image_input_verification());
+
+    let mut settings = DesktopSettings::default();
+    settings.api_answer = Some(selected.clone());
+    writer.save(&settings).unwrap();
+    let saved = store.read_existing().unwrap().api_answer.unwrap();
+    assert!(saved.image_input_verified());
+
+    let mut wrong_key = saved.clone();
+    wrong_key.credential_id = uuid::Uuid::new_v4();
+    assert!(!wrong_key.image_input_verified());
+    let mut wrong_provider = saved.clone();
+    wrong_provider.provider = ApiAnswerProvider::Anthropic;
+    assert!(!wrong_provider.image_input_verified());
+    assert!(!wrong_provider.record_image_input_verification());
+    let mut changed_model = saved;
+    changed_model.set_model("other".into());
+    assert!(!changed_model.image_input_verified());
+    changed_model.set_model("exact:model".into());
+    assert!(!changed_model.image_input_verified());
+}
+
+#[test]
 fn desktop_v1_uses_its_own_path_and_preserves_old_settings() {
     let temp = TempDir::new().unwrap();
     let freely = temp.path().join("Freely");

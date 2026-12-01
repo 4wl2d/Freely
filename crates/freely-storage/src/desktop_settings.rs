@@ -59,6 +59,15 @@ pub struct ApiAnswerSettings {
     pub provider: ApiAnswerProvider,
     pub credential_id: Uuid,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_verification: Option<ApiImageVerification>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApiImageVerification {
+    credential_id: Uuid,
+    model: String,
 }
 
 impl ApiAnswerSettings {
@@ -67,7 +76,35 @@ impl ApiAnswerSettings {
             provider,
             credential_id: Uuid::new_v4(),
             model,
+            image_verification: None,
         }
+    }
+
+    pub fn set_model(&mut self, model: String) {
+        if model != self.model {
+            self.image_verification = None;
+        }
+        self.model = model;
+    }
+
+    /// Records the result of the synthetic image probe on the direct OpenAI route.
+    /// A meeting still has to acquire consent separately for each screen use.
+    pub fn record_image_input_verification(&mut self) -> bool {
+        if self.provider != ApiAnswerProvider::OpenAi {
+            return false;
+        }
+        self.image_verification = Some(ApiImageVerification {
+            credential_id: self.credential_id,
+            model: self.model.clone(),
+        });
+        true
+    }
+
+    pub fn image_input_verified(&self) -> bool {
+        self.provider == ApiAnswerProvider::OpenAi
+            && self.image_verification.as_ref().is_some_and(|record| {
+                record.credential_id == self.credential_id && record.model == self.model
+            })
     }
 }
 

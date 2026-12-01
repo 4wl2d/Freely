@@ -497,7 +497,7 @@ fn publish_answer_selection(
                 *current = next;
                 anyhow::bail!("The saved connection changed. Reload its model catalogue.");
             };
-            selected.model = model;
+            selected.set_model(model);
             None
         }
     };
@@ -667,10 +667,8 @@ mod tests {
         let previous = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "existing".into());
         let test = TestSettings::with_api(&previous);
         let mut current = test.store.read_existing().unwrap();
-        let expected = ApiAnswerSettings {
-            model: "exact/new-model".into(),
-            ..previous.clone()
-        };
+        let mut expected = previous.clone();
+        expected.set_model("exact/new-model".into());
 
         let cleanup = publish_answer_selection(
             &test.store,
@@ -695,11 +693,10 @@ mod tests {
     fn a_model_only_update_rejects_stale_provider_or_credential_id() {
         let committed = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "committed".into());
         let test = TestSettings::with_api(&committed);
+        let mut wrong_provider = committed.clone();
+        wrong_provider.provider = ApiAnswerProvider::Anthropic;
         for stale in [
-            ApiAnswerSettings {
-                provider: ApiAnswerProvider::Anthropic,
-                ..committed.clone()
-            },
+            wrong_provider,
             ApiAnswerSettings::new(committed.provider, "older".into()),
         ] {
             let mut current = test.store.read_existing().unwrap();
