@@ -165,7 +165,7 @@ try {
     $inventoryPath = Join-Path $scratch "$name-components.json"
     $receiptPath = Join-Path $scratch "$name.msi.sha256"
     $inventory | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $inventoryPath
-    "$msiSha  $name.msi" | Set-Content -Encoding ascii $receiptPath
+    [IO.File]::WriteAllText($receiptPath, "$msiSha  $name.msi`n", [Text.Encoding]::ASCII)
     Move-Item -LiteralPath $inventoryPath, $candidate, $receiptPath -Destination $output -Force
 }
 finally {
