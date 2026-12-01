@@ -228,7 +228,7 @@ async fn receive_native<T>(
         .map_err(|_| ScreenCaptureError::SourceUnavailable)?
 }
 
-fn request_shareable_content(
+pub(crate) fn request_shareable_content(
     complete: impl FnOnce(Result<&SCShareableContent, ScreenCaptureError>) + Send + 'static,
 ) -> Result<(), ScreenCaptureError> {
     if !screen_capture_authorized() {
@@ -365,7 +365,7 @@ fn shareable_window_owner(window: &SCWindow) -> Option<Retained<SCRunningApplica
     }
 }
 
-fn belongs_to_freely(owner: &SCRunningApplication) -> bool {
+pub(crate) fn belongs_to_freely(owner: &SCRunningApplication) -> bool {
     unsafe {
         if owner.processID() == std::process::id() as i32 {
             return true;
@@ -379,7 +379,7 @@ fn belongs_to_freely(owner: &SCRunningApplication) -> bool {
     }
 }
 
-fn prepare_capture(
+pub(crate) fn prepare_capture(
     content: &SCShareableContent,
     selection: ScreenCaptureSelection,
 ) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), ScreenCaptureError> {

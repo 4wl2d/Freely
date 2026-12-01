@@ -2071,6 +2071,7 @@ name = "freely-platform-mac"
 version = "1.0.0"
 dependencies = [
  "block2",
+ "dispatch2",
  "freely-audio",
  "freely-core",
  "freely-stt",
