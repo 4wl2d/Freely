@@ -14,6 +14,10 @@ pub use plan::{ChatGptPlanError, ChatGptPlanProvider};
 use crate::oauth::{is_opaque, PkceChallenge};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use freely_storage::{
+    valid_chatgpt_host_id, valid_chatgpt_issued_client_id as valid_client_id,
+    valid_chatgpt_subject as valid_subject,
+};
 use loopback::Loopback;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -93,12 +97,45 @@ pub struct ChatGptIssuedClient {
 }
 
 impl ChatGptIssuedClient {
+    /// Restores a pending registration locator from saved metadata. This checks
+    /// its format. The next sign-in still needs a verified identity.
+    pub fn restore(host_id: Uuid, client_id: impl Into<String>) -> Result<Self, ChatGptAuthError> {
+        let client_id = client_id.into();
+        if !valid_chatgpt_host_id(host_id) || !valid_client_id(&client_id) {
+            return Err(ChatGptAuthError::InvalidConfiguration);
+        }
+        Ok(Self { host_id, client_id })
+    }
+
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    pub fn host_id(&self) -> Uuid {
+        self.host_id
     }
 }
 
 impl ChatGptRegistration {
+    /// Restores an account locator from saved metadata. The subject binds the
+    /// next sign-in to the saved identity. Authorization requires a verified sign-in.
+    pub fn restore(
+        host_id: Uuid,
+        client_id: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Result<Self, ChatGptAuthError> {
+        let issued = ChatGptIssuedClient::restore(host_id, client_id)?;
+        let subject = subject.into();
+        if !valid_subject(&subject) {
+            return Err(ChatGptAuthError::InvalidConfiguration);
+        }
+        Ok(Self {
+            host_id: issued.host_id,
+            client_id: issued.client_id,
+            subject,
+        })
+    }
+
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -341,8 +378,7 @@ impl ChatGptSubscriptionClient {
         saved: Option<&ChatGptRegistration>,
         id_hint: Option<&str>,
     ) -> Result<ChatGptLoginAttempt, ChatGptAuthError> {
-        if host_id.get_version_num() != 4
-            || host_id.get_variant() != uuid::Variant::RFC4122
+        if !valid_chatgpt_host_id(host_id)
             || client_id.is_some_and(|id| !valid_client_id(id))
             || saved.is_some_and(|registration| {
                 registration.host_id != host_id || !valid_subject(&registration.subject)
@@ -719,14 +755,6 @@ fn validate_token_response(
         return Err(ChatGptAuthError::MalformedToken);
     }
     durable::GrantTimes::from_ttl(expires_in)
-}
-
-fn valid_client_id(client: &str) -> bool {
-    client != DYNAMIC_CLIENT && is_opaque(client, 1_024)
-}
-
-fn valid_subject(subject: &str) -> bool {
-    is_opaque(subject, 1_024)
 }
 
 fn valid_display(text: &str, max_bytes: usize) -> bool {

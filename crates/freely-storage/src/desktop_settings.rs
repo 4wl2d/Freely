@@ -1,3 +1,4 @@
+use crate::chatgpt_plan::{ChatGptPlanAnswerSettings, ChatGptPlanMetadata};
 use crate::cloud_speech::CloudSpeechSettings;
 use crate::local_answer::{local_answer_origin, valid_local_model_id, LocalAnswerSettings};
 use crate::preferences::{
@@ -139,6 +140,10 @@ pub struct DesktopSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_answer: Option<ApiAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt: Option<ChatGptPlanMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_speech: Option<CloudSpeechSettings>,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
@@ -157,6 +162,8 @@ impl Default for DesktopSettings {
             interface_language: InterfaceLanguage::default(),
             local_answer: None,
             api_answer: None,
+            chatgpt: None,
+            chatgpt_answer: None,
             cloud_speech: None,
             preferences,
         }
@@ -164,6 +171,36 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
+    /// Explicitly selects an account's ChatGPT plan route after verification.
+    /// A missing or stale registration leaves the previously selected route intact.
+    pub fn select_chatgpt_answer(
+        &mut self,
+        choice: Option<ChatGptPlanAnswerSettings>,
+    ) -> Result<(), PreferencesError> {
+        if let Some(answer) = choice.as_ref() {
+            self.validate_chatgpt_choice(answer)?;
+            self.local_answer = None;
+            self.api_answer = None;
+        }
+        self.chatgpt_answer = choice;
+        Ok(())
+    }
+
+    fn validate_chatgpt_choice(
+        &self,
+        answer: &ChatGptPlanAnswerSettings,
+    ) -> Result<(), PreferencesError> {
+        let registrations = self
+            .chatgpt
+            .as_ref()
+            .ok_or(PreferencesError::InvalidConfiguration)?;
+        registrations.validate()?;
+        if !answer.valid_for(registrations) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), PreferencesError> {
         validate_header(&self.format, self.schema_version)?;
         self.preferences.validate_fields()?;
@@ -182,14 +219,31 @@ impl DesktopSettings {
         }) {
             return Err(PreferencesError::InvalidConfiguration);
         }
+        let selected_routes = [
+            self.local_answer.is_some(),
+            self.api_answer.is_some(),
+            self.chatgpt_answer.is_some(),
+        ];
+        if selected_routes
+            .into_iter()
+            .filter(|selected| *selected)
+            .count()
+            > 1
+        {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
         if self.api_answer.as_ref().is_some_and(|connection| {
-            self.local_answer.is_some()
-                || connection.credential_id.is_nil()
+            connection.credential_id.is_nil()
                 || connection.model.trim().is_empty()
                 || connection.model.len() > 256
                 || connection.model.chars().any(char::is_control)
         }) {
             return Err(PreferencesError::InvalidConfiguration);
+        }
+        if let Some(answer) = self.chatgpt_answer.as_ref() {
+            self.validate_chatgpt_choice(answer)?;
+        } else if let Some(registrations) = self.chatgpt.as_ref() {
+            registrations.validate()?;
         }
         if self
             .cloud_speech

@@ -1,8 +1,8 @@
 use super::{
-    identity::fixtures::signer, now_unix, ChatGptAuthError, ChatGptLoginAttempt, ChatGptModel,
-    ChatGptPlanError, ChatGptPlanSignOut, ChatGptPlanStateError, ChatGptPlanVault,
-    ChatGptPlanVaultError, ChatGptRegistration, ChatGptSignedInAccount, ChatGptStoredPlan,
-    ChatGptSubscriptionClient,
+    identity::fixtures::signer, now_unix, ChatGptAuthError, ChatGptIssuedClient,
+    ChatGptLoginAttempt, ChatGptModel, ChatGptPlanError, ChatGptPlanSignOut, ChatGptPlanStateError,
+    ChatGptPlanVault, ChatGptPlanVaultError, ChatGptRegistration, ChatGptSignedInAccount,
+    ChatGptStoredPlan, ChatGptSubscriptionClient,
 };
 use crate::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -37,6 +37,76 @@ const CODE: &str = "fixture-code+&=Z";
 const SUBJECT: &str = "fixture-account";
 const ACCESS: &str = "fixture-plan-access";
 const REFRESH: &str = "fixture-renewal-token";
+
+#[test]
+fn restores_registration_locators_without_normalizing_opaque_identifiers() {
+    let host = Uuid::parse_str("12345678-1234-4234-8234-123456789abc").unwrap();
+    let client_id = "oaiapp_Fixture+%/=:Z";
+    let subject = "Subject+%/=:Z";
+
+    let pending = ChatGptIssuedClient::restore(host, client_id).unwrap();
+    assert_eq!(pending.host_id(), host);
+    assert_eq!(pending.client_id().as_bytes(), client_id.as_bytes());
+
+    let registration = ChatGptRegistration::restore(host, client_id, subject).unwrap();
+    assert_eq!(registration.host_id(), host);
+    assert_eq!(registration.client_id().as_bytes(), client_id.as_bytes());
+    assert_eq!(registration.subject().as_bytes(), subject.as_bytes());
+
+    let maximum = "a".repeat(1_024);
+    assert!(ChatGptRegistration::restore(host, maximum.as_str(), maximum.as_str()).is_ok());
+}
+
+#[test]
+fn registration_locators_reject_invalid_host_client_and_subject() {
+    let host = Uuid::parse_str("12345678-1234-4234-8234-123456789abc").unwrap();
+    for invalid in [
+        Uuid::nil(),
+        Uuid::parse_str("12345678-1234-1234-8234-123456789abc").unwrap(),
+        Uuid::parse_str("12345678-1234-4234-0234-123456789abc").unwrap(),
+    ] {
+        assert!(matches!(
+            ChatGptIssuedClient::restore(invalid, CLIENT_ID),
+            Err(ChatGptAuthError::InvalidConfiguration)
+        ));
+        assert!(matches!(
+            ChatGptRegistration::restore(invalid, CLIENT_ID, SUBJECT),
+            Err(ChatGptAuthError::InvalidConfiguration)
+        ));
+    }
+
+    let oversized = "a".repeat(1_025);
+    for invalid in [
+        "",
+        " ",
+        "part other",
+        "\n",
+        "\u{7f}",
+        "café",
+        oversized.as_str(),
+    ] {
+        assert!(matches!(
+            ChatGptIssuedClient::restore(host, invalid),
+            Err(ChatGptAuthError::InvalidConfiguration)
+        ));
+        assert!(matches!(
+            ChatGptRegistration::restore(host, invalid, SUBJECT),
+            Err(ChatGptAuthError::InvalidConfiguration)
+        ));
+        assert!(matches!(
+            ChatGptRegistration::restore(host, CLIENT_ID, invalid),
+            Err(ChatGptAuthError::InvalidConfiguration)
+        ));
+    }
+    assert!(matches!(
+        ChatGptIssuedClient::restore(host, "dynamic_agent_client"),
+        Err(ChatGptAuthError::InvalidConfiguration)
+    ));
+    assert!(matches!(
+        ChatGptRegistration::restore(host, "dynamic_agent_client", SUBJECT),
+        Err(ChatGptAuthError::InvalidConfiguration)
+    ));
+}
 
 async fn within(test: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(10), test)
