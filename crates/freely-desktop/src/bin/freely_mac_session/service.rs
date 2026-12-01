@@ -640,7 +640,12 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
             session.session_id,
         )
     };
-    let (answer, generation_status, answer_error) = {
+    let export_id = session_id
+        .filter(|_| {
+            DESKTOP_RELEASE && matches!(status.as_str(), "Running" | "Paused" | "Recovering")
+        })
+        .map(|id| id.to_string());
+    let (answer, generation_status, answer_error, summary_export) = {
         let slice = slices.answer.borrow();
         let displayed = slice.presentation.displayed();
         (
@@ -651,15 +656,18 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
             displayed
                 .and_then(|answer| answer.error.as_ref())
                 .map(|error| limited(&error.user_action, 2048).into()),
+            export_id
+                .as_deref()
+                .and_then(|id| transcript_export::summary_target(&slice, id)),
         )
     };
     let (segments, transcript_export_id) = {
         let transcript = slices.transcript.borrow();
-        let exportable = DESKTOP_RELEASE
-            && matches!(status.as_str(), "Running" | "Paused" | "Recovering")
-            && (!transcript.segments.is_empty() || !transcript.gaps.is_empty());
-        let export_id = session_id.filter(|_| exportable).map(|id| id.to_string());
-        (transcript.segments.clone(), export_id)
+        let exportable = !transcript.segments.is_empty() || !transcript.gaps.is_empty();
+        (
+            transcript.segments.clone(),
+            export_id.filter(|_| exportable),
+        )
     };
     let transcript = segments[segments.len().saturating_sub(24)..]
         .iter()
@@ -682,6 +690,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
         transcript,
         transcript_segments: segments.len(),
         transcript_export_id,
+        summary_export,
         audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
         elapsed_seconds,
         generation_status,

@@ -31,10 +31,32 @@ pub struct SessionSnapshot {
     pub transcript_segments: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_export_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_export: Option<SummaryExport>,
     pub audio_seconds: f64,
     #[serde(default)]
     pub elapsed_seconds: u64,
     pub generation_status: String,
+}
+
+impl SessionSnapshot {
+    pub fn export_session_id(&self, document: &ExportDocument) -> Option<&str> {
+        match document {
+            ExportDocument::Transcript => self.transcript_export_id.as_deref(),
+            ExportDocument::Summary { answer_id } => self
+                .summary_export
+                .as_ref()
+                .filter(|summary| &summary.answer_id == answer_id)
+                .map(|summary| summary.session_id.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryExport {
+    pub session_id: String,
+    pub answer_id: String,
+    pub period_label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,9 +92,21 @@ impl TranscriptExportFormat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptExport {
     pub session_id: String,
+    #[serde(default)]
+    pub document: ExportDocument,
     pub format: TranscriptExportFormat,
     pub language: MeetingLanguage,
     pub destination: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportDocument {
+    #[default]
+    Transcript,
+    Summary {
+        answer_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +315,44 @@ pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Res
 mod tests {
     use super::*;
     use freely_storage::ApiAnswerProvider;
+
+    #[test]
+    fn export_defaults_to_transcript_and_fences_replaced_summaries() {
+        let export: TranscriptExport = serde_json::from_value(serde_json::json!({
+            "session_id": "fixture-session",
+            "format": "text",
+            "language": "english",
+            "destination": "/tmp/meeting.txt"
+        }))
+        .unwrap();
+        assert_eq!(export.document, ExportDocument::Transcript);
+
+        let snapshot = SessionSnapshot {
+            transcript_export_id: Some(export.session_id.clone()),
+            summary_export: Some(SummaryExport {
+                session_id: export.session_id,
+                answer_id: "current-summary".into(),
+                period_label: "00:00–01:15".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot.export_session_id(&ExportDocument::Transcript),
+            Some("fixture-session")
+        );
+        assert_eq!(
+            snapshot.export_session_id(&ExportDocument::Summary {
+                answer_id: "current-summary".into()
+            }),
+            Some("fixture-session")
+        );
+        assert_eq!(
+            snapshot.export_session_id(&ExportDocument::Summary {
+                answer_id: "previous-summary".into()
+            }),
+            None
+        );
+    }
 
     #[test]
     fn preview_show_does_not_enter_desktop_preparation() {

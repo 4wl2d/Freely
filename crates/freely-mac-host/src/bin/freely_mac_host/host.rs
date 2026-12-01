@@ -624,7 +624,7 @@ impl Host {
                 let allowed = DESKTOP_RELEASE
                     && panel.visible
                     && self.shell.display_share() == DisplayShare::Inactive
-                    && self.session_snapshot.transcript_export_id.as_deref()
+                    && self.session_snapshot.export_session_id(&export.document)
                         == Some(export.session_id.as_str());
                 let accepted = allowed
                     && self.session.as_mut().is_some_and(|session| {

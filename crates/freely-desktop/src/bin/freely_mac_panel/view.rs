@@ -3,8 +3,8 @@ use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_mac_host::protocol::{
-    MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot, ShellAction,
-    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot,
+    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use gpui::{
@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 enum EndConfirmation {
     Confirm(Option<TranscriptExportError>),
-    ChoosingDestination,
+    ChoosingDestination(TranscriptExport),
     Saving,
 }
 
@@ -78,15 +78,14 @@ impl PanelView {
         })
     }
 
-    pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) {
+    pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
+        let export_expired = matches!(&self.end_confirmation,
+            Some(EndConfirmation::ChoosingDestination(export))
+                if snapshot.export_session_id(&export.document) != Some(export.session_id.as_str())
+        );
         if !running {
             self.end_confirmation = None;
-        } else if self.session.transcript_export_id != snapshot.transcript_export_id
-            && matches!(
-                self.end_confirmation,
-                Some(EndConfirmation::ChoosingDestination)
-            )
-        {
+        } else if export_expired {
             self.end_confirmation = Some(EndConfirmation::Confirm(Some(
                 TranscriptExportError::Unavailable,
             )));
@@ -106,10 +105,12 @@ impl PanelView {
         }
         self.session = snapshot;
         self.session_running = running;
+        !running || export_expired
     }
 
     pub(super) fn choose_export(
         &mut self,
+        document: ExportDocument,
         format: TranscriptExportFormat,
     ) -> Option<TranscriptExport> {
         if !self.session_running
@@ -118,30 +119,32 @@ impl PanelView {
             return None;
         }
         let language = self.preparation.as_ref()?.choices.interface_language;
-        let session_id = self.session.transcript_export_id.clone()?;
-        self.end_confirmation = Some(EndConfirmation::ChoosingDestination);
-        Some(TranscriptExport {
+        let session_id = self.session.export_session_id(&document)?.to_string();
+        let export = TranscriptExport {
             session_id,
+            document,
             format,
             language,
             destination: String::new(),
-        })
+        };
+        self.end_confirmation = Some(EndConfirmation::ChoosingDestination(export.clone()));
+        Some(export)
     }
 
     pub(super) fn received_destination(
         &mut self,
         result: Result<Option<TranscriptExport>, TranscriptExportError>,
     ) -> Option<TranscriptExport> {
-        if !matches!(
-            self.end_confirmation,
-            Some(EndConfirmation::ChoosingDestination)
-        ) {
+        let Some(EndConfirmation::ChoosingDestination(pending)) = &self.end_confirmation else {
             return None;
-        }
+        };
         match result {
             Ok(Some(export))
                 if self.session_running
-                    && self.session.transcript_export_id.as_deref()
+                    && pending.format == export.format
+                    && pending.document == export.document
+                    && pending.session_id == export.session_id
+                    && self.session.export_session_id(&export.document)
                         == Some(export.session_id.as_str()) =>
             {
                 self.end_confirmation = Some(EndConfirmation::Saving);
@@ -176,6 +179,19 @@ impl PanelView {
         }
     }
 
+    fn export_choice(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        document: ExportDocument,
+        format: TranscriptExportFormat,
+    ) -> Stateful<Div> {
+        let send = self.send.clone();
+        button(id, label, false).on_click(move |_, _, _| {
+            let _ = send.send(Message::ChooseTranscriptExport(document.clone(), format));
+        })
+    }
+
     fn end_options(
         &self,
         state: &EndConfirmation,
@@ -186,66 +202,79 @@ impl PanelView {
         let panel = div().flex_none().flex().flex_col().gap_2();
         let EndConfirmation::Confirm(error) = state else {
             let status = match state {
-                EndConfirmation::ChoosingDestination => tr(
-                    "Choose where to save the transcript…",
+                EndConfirmation::ChoosingDestination(_) => tr(
+                    "Choose where to save the file…",
                     "Выберите место сохранения…",
                 ),
-                _ => tr("Saving transcript…", "Сохранение транскрипта…"),
+                _ => tr("Saving file…", "Сохранение файла…"),
             };
             return panel.child(status);
         };
-        let exportable = self.session.transcript_export_id.is_some();
         let mut actions = div().flex().flex_wrap().gap_2();
-        if exportable {
-            let send = self.send.clone();
-            actions = actions.child(
-                button(
+        if self.session.transcript_export_id.is_some() {
+            actions = actions
+                .child(self.export_choice(
                     "end-save-txt",
-                    tr("Save TXT and end", "Сохранить TXT и завершить"),
-                    false,
-                )
-                .on_click(move |_, _, _| {
-                    let _ = send.send(Message::ChooseTranscriptExport(
-                        TranscriptExportFormat::Text,
-                    ));
-                }),
-            );
-            let send = self.send.clone();
-            actions = actions.child(
-                button(
+                    tr("Transcript TXT", "Транскрипт TXT"),
+                    ExportDocument::Transcript,
+                    TranscriptExportFormat::Text,
+                ))
+                .child(self.export_choice(
                     "end-save-markdown",
-                    tr("Save Markdown and end", "Сохранить Markdown и завершить"),
-                    false,
-                )
-                .on_click(move |_, _, _| {
-                    let _ = send.send(Message::ChooseTranscriptExport(
-                        TranscriptExportFormat::Markdown,
-                    ));
-                }),
-            );
+                    tr("Transcript Markdown", "Транскрипт Markdown"),
+                    ExportDocument::Transcript,
+                    TranscriptExportFormat::Markdown,
+                ));
         }
+        if let Some(summary) = &self.session.summary_export {
+            let document = ExportDocument::Summary {
+                answer_id: summary.answer_id.clone(),
+            };
+            actions = actions
+                .child(self.export_choice(
+                    "end-save-summary-txt",
+                    tr("Summary TXT", "Итоги TXT"),
+                    document.clone(),
+                    TranscriptExportFormat::Text,
+                ))
+                .child(self.export_choice(
+                    "end-save-summary-markdown",
+                    tr("Summary Markdown", "Итоги Markdown"),
+                    document,
+                    TranscriptExportFormat::Markdown,
+                ));
+        }
+        let exportable =
+            self.session.transcript_export_id.is_some() || self.session.summary_export.is_some();
         let message = error.map(|error| match error {
             TranscriptExportError::Unavailable => tr(
-                "The transcript is unavailable. Check the meeting and try again.",
-                "Транскрипт недоступен. Проверьте состояние встречи и повторите попытку.",
+                "The selected document is unavailable. Check the meeting and try again.",
+                "Выбранные данные недоступны. Проверьте состояние встречи и повторите попытку.",
             ),
             TranscriptExportError::Destination => tr(
                 "Choose a file with the selected extension.",
                 "Выберите файл с нужным расширением.",
             ),
             TranscriptExportError::WriteFailed => tr(
-                "The transcript could not be saved. Choose a writable location.",
-                "Не удалось сохранить транскрипт. Выберите папку с правом записи.",
+                "The file could not be saved. Choose a writable location.",
+                "Не удалось сохранить файл. Выберите папку с правом записи.",
             ),
         });
         panel
             .child(if exportable {
                 tr(
-                    "Save the retained transcript before ending?",
-                    "Сохранить доступный транскрипт перед завершением?",
+                    "Save a file before ending?",
+                    "Сохранить файл перед завершением?",
                 )
             } else {
                 tr("End this meeting?", "Завершить встречу?")
+            })
+            .when_some(self.session.summary_export.as_ref(), |panel, summary| {
+                panel.child(div().text_sm().child(format!(
+                    "{} · {}",
+                    tr("Generated summary", "Сгенерированные итоги"),
+                    summary.period_label
+                )))
             })
             .when_some(message, |panel, message| {
                 panel.child(div().text_color(rgb(0xffbead)).child(message))

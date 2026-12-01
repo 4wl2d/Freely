@@ -1,9 +1,11 @@
-use freely_app::{AppStateSlices, TranscriptSlice};
+use freely_app::{AnswerSlice, AppStateSlices, TranscriptSlice};
 use freely_core::{
-    AudioDiscontinuity, AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment,
+    AudioDiscontinuity, AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality,
+    TranscriptSegment,
 };
 use freely_mac_host::protocol::{
-    MeetingLanguage, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    ExportDocument, MeetingLanguage, SummaryExport, TranscriptExport, TranscriptExportError,
+    TranscriptExportFormat,
 };
 use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSString, NSUTF8StringEncoding, NSURL};
@@ -26,19 +28,45 @@ pub fn save(
     if !valid_session {
         return Err(TranscriptExportError::Unavailable);
     }
-    let transcript = slices.transcript.borrow().clone();
-    if transcript.segments.is_empty() && transcript.gaps.is_empty() {
-        return Err(TranscriptExportError::Unavailable);
-    }
     if !valid_destination(&export.destination, export.format) {
         return Err(TranscriptExportError::Destination);
     }
-    let text = format_transcript(&transcript, export.format, export.language);
+    let text = match &export.document {
+        ExportDocument::Transcript => {
+            let transcript = slices.transcript.borrow().clone();
+            if transcript.segments.is_empty() && transcript.gaps.is_empty() {
+                return Err(TranscriptExportError::Unavailable);
+            }
+            format_transcript(&transcript, export.format, export.language)
+        }
+        ExportDocument::Summary { answer_id } => {
+            let answer = slices.answer.borrow();
+            let (period, text, _) = completed_summary(&answer)
+                .filter(|(_, _, id)| id.raw_value().to_string() == *answer_id)
+                .ok_or(TranscriptExportError::Unavailable)?;
+            format_summary(period, text, export.format, export.language)
+        }
+    };
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&export.destination));
         NSString::from_str(&text)
             .writeToURL_atomically_encoding_error(&url, true, NSUTF8StringEncoding)
             .map_err(|_| TranscriptExportError::WriteFailed)
+    })
+}
+
+fn completed_summary(answer: &AnswerSlice) -> Option<(MeetingPeriod, &str, GenerationId)> {
+    let (period, text) = answer.completed_summary()?;
+    let generation = answer.presentation.displayed()?.identity.generation_id;
+    Some((period, text, generation))
+}
+
+pub(super) fn summary_target(answer: &AnswerSlice, session_id: &str) -> Option<SummaryExport> {
+    let (period, _, generation) = completed_summary(answer)?;
+    Some(SummaryExport {
+        session_id: session_id.to_string(),
+        answer_id: generation.raw_value().to_string(),
+        period_label: period.label(),
     })
 }
 
@@ -121,18 +149,7 @@ fn format_transcript(
                     source_label(segment.source)
                 )
                 .unwrap();
-                if format == TranscriptExportFormat::Markdown {
-                    // Indent every Markdown line, including lines with bare CR endings.
-                    for line in segment
-                        .text
-                        .split('\n')
-                        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
-                    {
-                        writeln!(output, "{prefix}{line}").unwrap();
-                    }
-                } else {
-                    writeln!(output, "{}", segment.text).unwrap();
-                }
+                append_literal_text(&mut output, &segment.text, format);
             }
             Entry::Gap(gap) => {
                 let label = text("Audio gap", "Пропуск аудио");
@@ -153,6 +170,43 @@ fn format_transcript(
     output
 }
 
+fn format_summary(
+    period: MeetingPeriod,
+    content: &str,
+    format: TranscriptExportFormat,
+    language: MeetingLanguage,
+) -> String {
+    let (title, period_label) = match language {
+        MeetingLanguage::English => ("Generated meeting summary", "Period"),
+        MeetingLanguage::Russian => ("Сгенерированные итоги встречи", "Период"),
+    };
+    let heading = if format == TranscriptExportFormat::Markdown {
+        "# "
+    } else {
+        ""
+    };
+    let mut output = format!(
+        "{heading}{title}\n\n{period_label} · {}\n\n",
+        period.label()
+    );
+    append_literal_text(&mut output, content, format);
+    output
+}
+
+fn append_literal_text(output: &mut String, content: &str, format: TranscriptExportFormat) {
+    if format == TranscriptExportFormat::Markdown {
+        // Indent every Markdown line, including lines with bare CR endings.
+        for line in content
+            .split('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+        {
+            writeln!(output, "    {line}").unwrap();
+        }
+    } else {
+        writeln!(output, "{content}").unwrap();
+    }
+}
+
 fn time(seconds: f64) -> String {
     let seconds = seconds as u64;
     format!(
@@ -167,6 +221,7 @@ fn time(seconds: f64) -> String {
 mod tests {
     use super::*;
     use freely_core::{DiscontinuityCause, SegmentId, SessionId, SourceEpoch};
+    use std::time::Duration;
 
     fn segment(index: u64, text: String) -> TranscriptSegment {
         TranscriptSegment {
@@ -256,6 +311,7 @@ mod tests {
         });
         let mut export = TranscriptExport {
             session_id: SessionId::new().raw_value().to_string(),
+            document: ExportDocument::Transcript,
             format: TranscriptExportFormat::Text,
             language: MeetingLanguage::Russian,
             destination: destination.to_str().unwrap().into(),
@@ -273,6 +329,16 @@ mod tests {
         );
         assert!(!destination.exists());
         export.format = TranscriptExportFormat::Text;
+        export.document = ExportDocument::Summary {
+            answer_id: GenerationId::new().raw_value().to_string(),
+        };
+        assert!(summary_target(&slices.answer.borrow(), &export.session_id).is_none());
+        assert_eq!(
+            save(&slices, &export),
+            Err(TranscriptExportError::Unavailable)
+        );
+        assert!(!destination.exists());
+        export.document = ExportDocument::Transcript;
         export.destination = directory
             .join("missing/Фрагмент.txt")
             .to_str()
@@ -289,5 +355,28 @@ mod tests {
             .contains("Привет"));
         std::fs::remove_file(destination).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn summary_marks_the_period_and_preserves_literal_utf8() {
+        let period = MeetingPeriod::trailing(Duration::from_secs(90), Duration::from_secs(60));
+        let summary = "Решение принято.\r![remote](https://example.com/fixture)\r\n<iframe>";
+        let plain = format_summary(
+            period,
+            summary,
+            TranscriptExportFormat::Text,
+            MeetingLanguage::English,
+        );
+        assert_eq!(
+            plain,
+            format!("Generated meeting summary\n\nPeriod · 00:30–01:30\n\n{summary}\n")
+        );
+        let markdown = format_summary(
+            period,
+            summary,
+            TranscriptExportFormat::Markdown,
+            MeetingLanguage::Russian,
+        );
+        assert_eq!(markdown, "# Сгенерированные итоги встречи\n\nПериод · 00:30–01:30\n\n    Решение принято.\n    ![remote](https://example.com/fixture)\n    <iframe>\n");
     }
 }

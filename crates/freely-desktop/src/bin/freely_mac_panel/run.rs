@@ -8,9 +8,9 @@ use crate::view::PanelView;
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_mac_host::protocol::{
-    read_message, write_message, MeetingLanguage, MeetingPreparation, PanelCommand, PanelEvent,
-    PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction, TranscriptExport,
-    TranscriptExportError, TranscriptExportFormat,
+    read_message, write_message, ExportDocument, MeetingLanguage, MeetingPreparation, PanelCommand,
+    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -60,7 +60,7 @@ pub enum Message {
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
     ApiAnswerFinished(u64, ApiAnswerFinished),
-    ChooseTranscriptExport(TranscriptExportFormat),
+    ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
     ProbeFinished,
     ParentClosed,
@@ -262,12 +262,9 @@ async fn serve(
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;
                 window.update(cx, |view, _, cx| {
-                    if !running
-                        || view.session.transcript_export_id != snapshot.transcript_export_id
-                    {
+                    if view.update_session(running, snapshot) {
                         export_dialog.cancel();
                     }
-                    view.update_session(running, snapshot);
                     if running && !session_running {
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
@@ -515,9 +512,9 @@ async fn serve(
                     publish(&event)?;
                 }
             }
-            Message::ChooseTranscriptExport(format) => {
+            Message::ChooseTranscriptExport(document, format) => {
                 let export = window.update(cx, |view, _, cx| {
-                    let export = view.choose_export(format);
+                    let export = view.choose_export(document, format);
                     cx.notify();
                     export
                 })?;
