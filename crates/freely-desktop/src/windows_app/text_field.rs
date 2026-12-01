@@ -69,13 +69,33 @@ impl FieldKind {
 
 pub(super) struct SubmitQuestion;
 
+struct MarkedText {
+    range: Range<usize>,
+    replaced: String,
+    selection_before: [usize; 2],
+}
+
+impl MarkedText {
+    fn finish(self, kind: FieldKind, value: &mut String, text: &str) -> [usize; 2] {
+        if !text.is_empty() && kind.fits(text, value.len() - self.range.len()) {
+            let end = self.range.start + text.len();
+            value.replace_range(self.range, text);
+            [end, end]
+        } else {
+            // An empty or rejected IMM result discards the provisional composition.
+            value.replace_range(self.range, &self.replaced);
+            self.selection_before
+        }
+    }
+}
+
 pub(super) struct TextField {
     kind: FieldKind,
     value: String,
     focus: FocusHandle,
     anchor: usize,
     caret: usize,
-    marked: Option<Range<usize>>,
+    marked: Option<MarkedText>,
     layout: Option<FieldLayout>,
     scroll: Pixels,
     dragging: bool,
@@ -215,6 +235,11 @@ impl TextField {
         if !self.kind.fits(text, self.value.len() - range.len()) {
             return false;
         }
+        self.apply_edit(range, text);
+        true
+    }
+
+    fn apply_edit(&mut self, range: Range<usize>, text: &str) {
         if self.kind.is_secret() {
             let mut updated = String::with_capacity(self.value.len() - range.len() + text.len());
             updated.push_str(&self.value[..range.start]);
@@ -229,13 +254,21 @@ impl TextField {
         self.anchor = self.caret;
         self.marked = None;
         self.layout = None;
+    }
+
+    fn finish_composition(&mut self, text: &str) -> bool {
+        let Some(marked) = self.marked.take() else {
+            return false;
+        };
+        [self.anchor, self.caret] = marked.finish(self.kind, &mut self.value, text);
+        self.layout = None;
         true
     }
 
     fn edit_range(&self, range: Option<Range<usize>>) -> Range<usize> {
         range
             .map(|range| utf8_range(&self.value, range))
-            .or_else(|| self.marked.clone())
+            .or_else(|| self.marked.as_ref().map(|marked| marked.range.clone()))
             .unwrap_or_else(|| self.selection())
     }
 
@@ -424,8 +457,8 @@ impl EntityInputHandler for TextField {
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.marked
-            .clone()
-            .map(|range| utf16_range(&self.value, range))
+            .as_ref()
+            .map(|marked| utf16_range(&self.value, marked.range.clone()))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -440,6 +473,16 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if range.is_none() {
+            if self.finish_composition(text) {
+                cx.notify();
+                return;
+            }
+            // With no active preview, IMM's empty cancellation is a no-op.
+            if text.is_empty() {
+                return;
+            }
+        }
         if self.edit(self.edit_range(range), text) {
             cx.notify();
         }
@@ -456,17 +499,37 @@ impl EntityInputHandler for TextField {
         if self.kind.is_secret() {
             return;
         }
-        let range = self.edit_range(range);
-        let start = range.start;
-        if self.edit(range, text) {
-            self.marked = (!text.is_empty()).then_some(start..self.caret);
-            if let Some(selection) = selection {
-                let selection = utf8_range(text, selection);
-                self.anchor = start + selection.start;
-                self.caret = start + selection.end;
+        if text.is_empty() {
+            if self.finish_composition(text) {
+                cx.notify();
             }
-            cx.notify();
+            return;
         }
+        let range = self.edit_range(range);
+        if !self.kind.fits(text, self.value.len() - range.len()) {
+            return;
+        }
+        let start = range.start;
+        let marked = self
+            .marked
+            .take()
+            .filter(|marked| marked.range == range)
+            .unwrap_or_else(|| MarkedText {
+                range: range.clone(),
+                replaced: self.value[range.clone()].to_owned(),
+                selection_before: [self.anchor, self.caret],
+            });
+        self.apply_edit(range, text);
+        self.marked = Some(MarkedText {
+            range: start..self.caret,
+            ..marked
+        });
+        if let Some(selection) = selection {
+            let selection = utf8_range(text, selection);
+            self.anchor = start + selection.start;
+            self.caret = start + selection.end;
+        }
+        cx.notify();
     }
 
     fn bounds_for_range(
@@ -727,6 +790,7 @@ impl Element for FieldText {
         let runs = field.marked.as_ref().map_or_else(
             || vec![run.clone()],
             |marked| {
+                let marked = &marked.range;
                 vec![
                     TextRun {
                         len: marked.start,
@@ -885,6 +949,38 @@ mod tests {
             Some(draft)
         );
         assert_eq!(FieldKind::Endpoint.question_to_send(draft, false), None);
+    }
+
+    #[test]
+    fn rejected_or_empty_ime_result_restores_the_previous_draft_and_selection() {
+        let prefix = "a".repeat(8 * 1024 - 4);
+        let start = prefix.len();
+        let end = start + "か".len();
+        for result in ["漢字", ""] {
+            let mut draft = format!("{prefix}か");
+            let marked = MarkedText {
+                range: start..end,
+                replaced: "旧".into(),
+                selection_before: [end, start],
+            };
+            assert_eq!(
+                marked.finish(FieldKind::Question, &mut draft, result),
+                [end, start]
+            );
+            assert_eq!(draft, format!("{prefix}旧"));
+        }
+
+        let mut draft = format!("{prefix}か");
+        let marked = MarkedText {
+            range: start..end,
+            replaced: "旧".into(),
+            selection_before: [end, start],
+        };
+        assert_eq!(
+            marked.finish(FieldKind::Question, &mut draft, "漢"),
+            [end, end]
+        );
+        assert_eq!(draft, format!("{prefix}漢"));
     }
 
     #[test]
