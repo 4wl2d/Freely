@@ -16,6 +16,7 @@ use freely_app::{
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionEpoch, SessionPhase};
+use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
@@ -23,8 +24,8 @@ use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, CredentialStoreError, DesktopApiAnswerConnection, GrokBuildError,
-    LlmError, LlmEventStream, LlmProviding, LlmRequest, OAuthTokenClient, SelectedLlmProvider,
-    SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
+    LlmError, LlmEventStream, LlmProviding, LlmRequest, MacChatGptPlanVault, OAuthTokenClient,
+    SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
@@ -261,7 +262,7 @@ struct PreparedSession {
 }
 
 impl PreparedSession {
-    fn open(ui: &SessionUi, approved_speech: Option<CloudSpeechStart>) -> Result<Self> {
+    async fn open(ui: &SessionUi, approved_speech: Option<CloudSpeechStart>) -> Result<Self> {
         anyhow::ensure!(
             DESKTOP_RELEASE || approved_speech.is_none(),
             "Cloud speech requires Freely Desktop"
@@ -271,6 +272,7 @@ impl PreparedSession {
         let directory = application_directory()?;
         let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
+        let request_budget = Arc::<SharedRequestBudget>::default();
         let mut screen_recipient = None;
         let mut cloud_speech = None;
         let (preferences, capture, provider, use_grok_build, transcription_only) =
@@ -293,7 +295,8 @@ impl PreparedSession {
             } else {
                 let (preferences, provider, use_grok_build, transcription_only) = if DESKTOP_RELEASE
                 {
-                    let settings = DesktopSettingsStore::new(&directory)
+                    let settings_store = DesktopSettingsStore::new(&directory);
+                    let settings = settings_store
                         .read_existing()
                         .context("Could not load Freely settings")?;
                     anyhow::ensure!(
@@ -327,13 +330,40 @@ impl PreparedSession {
                             answer.model,
                         )
                     });
-                    let transcription_only = settings.local_answer.is_none() && api.is_none();
-                    (
-                        settings.preferences,
-                        desktop_answer_factory(settings.local_answer, api),
-                        false,
-                        transcription_only,
-                    )
+                    let transcription_only = settings.local_answer.is_none()
+                        && api.is_none()
+                        && settings.chatgpt_answer.is_none();
+                    let provider = if let Some(selected) = &settings.chatgpt_answer {
+                        let vault_directory = directory.clone();
+                        let interaction = ui.keychain_interaction.clone();
+                        let vault: ChatGptPlanVaultFactory = Arc::new(move |account_id| {
+                            let vault = MacChatGptPlanVault::open(
+                                &vault_directory,
+                                account_id,
+                                interaction.clone(),
+                            )?;
+                            Ok(Box::new(vault))
+                        });
+                        let actor =
+                            DesktopChatGptPlan::new(DesktopSettingsStore::new(&directory), vault)?;
+                        let plan: Arc<dyn LlmProviding> = Arc::new(
+                            actor
+                                .bind_selected_session(selected, request_budget.clone())
+                                .await?,
+                        );
+                        let current = settings_store.read_existing()?;
+                        anyhow::ensure!(
+                            current.chatgpt_answer == settings.chatgpt_answer
+                                && current.cloud_speech == settings.cloud_speech
+                                && current.preferences.audio == settings.preferences.audio,
+                            "Meeting settings changed. Review the sources and start again."
+                        );
+                        let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
+                        provider
+                    } else {
+                        desktop_answer_factory(settings.local_answer, api)
+                    };
+                    (settings.preferences, provider, false, transcription_only)
                 } else {
                     let preferences = read_application_preferences(&directory)
                         .context("Could not load Freely preferences")?;
@@ -360,7 +390,7 @@ impl PreparedSession {
             Arc::new(AppStateSlices::new()),
             capture,
             screen_capture.clone(),
-            Arc::new(SharedRequestBudget::new(preferences.ai.requests_per_minute)),
+            request_budget,
             speech.factory(),
             provider,
         );
@@ -551,7 +581,26 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         );
     }
     ui.request(revision, active);
-    let prepared = match PreparedSession::open(&ui, cloud_speech) {
+    let opening = PreparedSession::open(&ui, cloud_speech);
+    tokio::pin!(opening);
+    let prepared = loop {
+        tokio::select! {
+            biased;
+            input = receive.recv() => match input {
+                Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
+                Some(Input::Disconnected(result)) => return Ok(result?),
+                Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
+                    ui.request(revision, active);
+                }
+                Some(Input::Tray(action)) if !ui.hidden_for_display_share() => {
+                    write_message(&mut output, &SessionEvent::Action(action))?;
+                }
+                _ => {}
+            },
+            result = &mut opening => break result,
+        }
+    };
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             publish(

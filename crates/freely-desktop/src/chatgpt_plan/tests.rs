@@ -226,7 +226,7 @@ async fn runtime_opens_only_the_selected_plan_vault_and_locally_disconnects_a_fe
     .unwrap();
     let budget = Arc::new(SharedRequestBudget::default());
     assert!(matches!(
-        runtime.resume_selected_provider(budget.clone()).await,
+        runtime.resume_selected_provider(None, budget.clone()).await,
         Err(DesktopChatGptPlanError::SelectionMissing)
     ));
     assert!(runtime.resume(Uuid::new_v4()).is_err());
@@ -245,7 +245,7 @@ async fn runtime_opens_only_the_selected_plan_vault_and_locally_disconnects_a_fe
         Err(DesktopChatGptPlanError::SignInRequired)
     ));
     assert!(matches!(
-        runtime.resume_selected_provider(budget).await,
+        runtime.resume_selected_provider(None, budget).await,
         Err(DesktopChatGptPlanError::SignInRequired)
     ));
     assert!(matches!(

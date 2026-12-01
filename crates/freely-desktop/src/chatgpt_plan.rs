@@ -12,8 +12,8 @@ use freely_llm::{
     ChatGptSubscriptionClient, LlmError, LlmEvent, LlmProviding, LlmRequest, SharedRequestBudget,
 };
 use freely_storage::{
-    ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanMetadata, DesktopSettings,
-    DesktopSettingsStore, PreferencesError,
+    ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
+    ChatGptPlanMetadata, DesktopSettings, DesktopSettingsStore, PreferencesError,
 };
 use settings::PlanSettings;
 use std::sync::Arc;
@@ -306,17 +306,24 @@ impl DesktopChatGptPlan {
     /// lease to the session. The session renews only this account and model.
     pub async fn bind_selected_session(
         mut self,
+        expected: &ChatGptPlanAnswerSettings,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<DesktopChatGptSession, DesktopChatGptPlanError> {
-        let provider = self.resume_selected_provider(budget).await?;
+        let provider = self
+            .resume_selected_provider(Some(expected), budget)
+            .await?;
         Ok(DesktopChatGptSession::new(self, provider))
     }
 
     async fn resume_selected_provider(
         &mut self,
+        expected: Option<&ChatGptPlanAnswerSettings>,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<ChatGptPlanProvider, DesktopChatGptPlanError> {
         let before = self.settings.snapshot()?;
+        if expected.is_some() && before.chatgpt_answer.as_ref() != expected {
+            return Err(DesktopChatGptPlanError::SelectionChanged);
+        }
         let selected = before
             .chatgpt_answer
             .as_ref()
