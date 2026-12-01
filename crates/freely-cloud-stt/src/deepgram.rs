@@ -219,7 +219,7 @@ fn valid_setting(value: &str, max_bytes: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn system_tls() -> Result<Arc<rustls::ClientConfig>, CloudSpeechError> {
+pub(crate) fn system_tls() -> Result<Arc<rustls::ClientConfig>, CloudSpeechError> {
     let mut roots = rustls::RootCertStore::empty();
     let (loaded, _) =
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
@@ -238,7 +238,7 @@ fn system_tls() -> Result<Arc<rustls::ClientConfig>, CloudSpeechError> {
     Ok(Arc::new(tls))
 }
 
-fn classify_socket_error(error: WebSocketError) -> CloudSpeechError {
+pub(crate) fn classify_socket_error(error: WebSocketError) -> CloudSpeechError {
     match error {
         WebSocketError::Http(response) => match response.status().as_u16() {
             300..=399 => CloudSpeechError::RedirectDenied,

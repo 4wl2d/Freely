@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 freely-audio = { path = "../freely-audio" }
 freely-core = { path = "../freely-core" }
 freely-stt = { path = "../freely-stt" }
