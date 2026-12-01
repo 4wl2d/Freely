@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-01",
+  "candidateRevision": "498f2abae874578c2ce4597cf86f6af48090ccc9",
+  "dmgSha256": "f58f25b810f00e7f1d6860cdd2bd99426d22f6dedcede8a284bad6055ed006cf",
+  "workerSha256": "c3f47f9a1df018184d88ec94045673f145a4a234f52fb6551786e4867012ee87",
+  "pcmSha256": "326508febd1f280370340b39551751ec00d3b16a0837f620579a5329b5a9785c",
+  "corpus": {
+    "name": "RUEG 1.0",
+    "license": "CC0-1.0",
+    "doi": "10.5281/zenodo.11234583",
+    "audioMember": "RUEG-1.0_corpora/core/ru/mp3/RUEG/RU/BILINGUAL/USbi74MR_isR.mp3",
+    "audioSha256": "9f7cd74b4bd48c527f2de67d4130ff1e2418f25dbfcf8bc3db7c9bb09bb9079f",
+    "annotationMember": "RUEG-1.0_corpora/core/ru/exb/RUEG/RU/BILINGUAL/USbi74MR_isR.exb",
+    "annotationSha256": "e7ac75ed1a01485ff4e61767df840c6b1535cb970a54c16efa93bf0666073ad3"
+  },
+  "sample": {
+    "offsetSeconds": 47.0,
+    "durationSeconds": 8.1,
+    "humanAlignedCommunicationUnitSeconds": [
+      49.416858723164054,
+      54.67054030978203
+    ],
+    "annotatedEnglishPhrase": "in the back",
+    "normalizedAnnotationRendering": "ин зе бэк",
+    "scope": "One elicited retelling. No conversation WER, question coverage or visible latency measured."
+  },
+  "results": [
+    {
+      "model": "Parakeet TDT v3",
+      "workerExit": 0,
+      "containsCyrillic": true,
+      "containsFullEnglishPhrase": false,
+      "containsFullAnnotatedCyrillicRendering": false,
+      "rawHypothesisSha256": "3e0bc2ff26cdc4ee8ca4effa47241694f47d8e5a8e052607b73af44a8578da64"
+    },
+    {
+      "model": "Whisper base q5_1, automatic language",
+      "workerExit": 0,
+      "containsCyrillic": true,
+      "containsFullEnglishPhrase": false,
+      "containsFullAnnotatedCyrillicRendering": false,
+      "rawHypothesisSha256": "638eb003f801e2d072a7c42a3d4125d4f51750e2a5646740ef14d0d572491d35"
+    }
+  ]
+}
