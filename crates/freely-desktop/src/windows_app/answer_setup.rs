@@ -462,11 +462,13 @@ fn publish_answer_selection(
         AnswerSelection::Disconnected => {
             next.api_answer = None;
             next.local_answer = None;
+            next.chatgpt_answer = None;
             None
         }
         AnswerSelection::Local(settings) => {
             next.api_answer = None;
             next.local_answer = Some(settings);
+            next.chatgpt_answer = None;
             None
         }
         AnswerSelection::Api(settings, pending) => {
@@ -480,6 +482,7 @@ fn publish_answer_selection(
             }
             next.api_answer = Some(settings);
             next.local_answer = None;
+            next.chatgpt_answer = None;
             Some(stored)
         }
         AnswerSelection::SavedApiModel { scope, model } => {

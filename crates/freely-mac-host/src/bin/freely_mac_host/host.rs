@@ -1489,6 +1489,7 @@ fn save_local_answer(
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
     let retired_api_answer = if connection.is_some() {
+        settings.chatgpt_answer = None;
         settings.api_answer.take()
     } else {
         None
@@ -1567,6 +1568,7 @@ fn save_api_answer(
     settings.api_answer = connection.clone();
     if connection.is_some() {
         settings.local_answer = None;
+        settings.chatgpt_answer = None;
     }
     let durability_warning = match writer.save(&settings) {
         Ok(()) => false,
@@ -1597,7 +1599,9 @@ fn save_api_answer(
 }
 
 fn answer_selection_matches(current: &DesktopSettings, intended: &DesktopSettings) -> bool {
-    current.api_answer == intended.api_answer && current.local_answer == intended.local_answer
+    current.api_answer == intended.api_answer
+        && current.local_answer == intended.local_answer
+        && current.chatgpt_answer == intended.chatgpt_answer
 }
 
 fn same_api_scope(current: &ApiAnswerSettings, other: &ApiAnswerSettings) -> bool {
