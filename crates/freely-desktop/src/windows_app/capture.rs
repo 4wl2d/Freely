@@ -40,6 +40,35 @@ type CaptureResult = Result<(), AudioCaptureError>;
 pub(super) struct NativeCapture {
     microphone: Mutex<Option<WasapiCaptureStream>>,
     system: Mutex<Option<WasapiCaptureStream>>,
+    selected_application: Option<String>,
+}
+
+impl NativeCapture {
+    pub(super) fn selected_application_only(
+        application_path: String,
+    ) -> Result<Self, AudioCaptureError> {
+        let selected = selected_executable_name(Path::new(&application_path))?;
+        let current = std::env::current_exe().map_err(|_| AudioCaptureError::NoApplication)?;
+        let own = selected_executable_name(&current)?;
+        if selected.eq_ignore_ascii_case(own) {
+            return Err(AudioCaptureError::NoApplication);
+        }
+        Ok(Self {
+            selected_application: Some(application_path),
+            ..Self::default()
+        })
+    }
+
+    fn validate_system_selection(&self, selection: &SystemAudioSelection) -> CaptureResult {
+        if let Some(expected) = &self.selected_application {
+            // A session child has authority only for the application selected at Start.
+            if !matches!(selection, SystemAudioSelection::Application { bundle_id } if bundle_id == expected)
+            {
+                return Err(AudioCaptureError::NoApplication);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AudioCaptureBackend for NativeCapture {
@@ -62,6 +91,9 @@ impl AudioCaptureBackend for NativeCapture {
         selection: SystemAudioSelection,
         ingress: Arc<AudioIngress>,
     ) -> Pin<Box<dyn Future<Output = CaptureResult> + Send + '_>> {
+        if let Err(error) = self.validate_system_selection(&selection) {
+            return Box::pin(std::future::ready(Err(error)));
+        }
         Box::pin(start_stream(&self.system, move || {
             let own_pid = std::process::id();
             match selection {
@@ -74,16 +106,12 @@ impl AudioCaptureBackend for NativeCapture {
                 SystemAudioSelection::Application { bundle_id } => {
                     // The shared settings field carries the selected Windows executable path.
                     let selected = Path::new(&bundle_id);
-                    let name = selected
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .filter(|_| selected.is_absolute())
-                        .ok_or(AudioCaptureError::NoApplication)?;
+                    let name = selected_executable_name(selected)?;
                     let processes = enumerate_processes().map_err(loopback_error)?;
                     let config = resolve_process_tree_root(&processes, name, own_pid)
                         .map_err(loopback_error)?;
-                    // Keep the selected process alive as an identity across validation and
-                    // the native adapter acquiring its own monitored process handle.
+                    // Keep a handle to the selected process across validation and the
+                    // native adapter acquiring its own monitored process handle.
                     let (_process, image) = process_image(config.target_pid)?;
                     if !image.as_os_str().eq_ignore_ascii_case(selected.as_os_str()) {
                         return Err(AudioCaptureError::NoApplication);
@@ -97,6 +125,13 @@ impl AudioCaptureBackend for NativeCapture {
     fn stop_system(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(stop_stream(&self.system))
     }
+}
+
+fn selected_executable_name(path: &Path) -> Result<&str, AudioCaptureError> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|_| path.is_absolute())
+        .ok_or(AudioCaptureError::NoApplication)
 }
 
 async fn start_stream(
@@ -292,5 +327,51 @@ fn discovery_error(operation: &str, error: Error) -> AudioCaptureError {
             "Windows {operation} failed: 0x{:08x}",
             error.code().0 as u32
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_capture_cannot_widen_or_replace_selected_application() {
+        let application_path = r"C:\Test\video-meeting-fixture.exe";
+        let expected = SystemAudioSelection::Application {
+            bundle_id: application_path.to_owned(),
+        };
+        let capture =
+            NativeCapture::selected_application_only(application_path.to_owned()).unwrap();
+        assert!(capture.validate_system_selection(&expected).is_ok());
+        assert_eq!(
+            capture.validate_system_selection(&SystemAudioSelection::Application {
+                bundle_id: r"C:\Other\video-meeting-fixture.exe".to_owned(),
+            }),
+            Err(AudioCaptureError::NoApplication)
+        );
+        assert_eq!(
+            capture.validate_system_selection(&SystemAudioSelection::AllSystemAudio),
+            Err(AudioCaptureError::NoApplication)
+        );
+        assert!(NativeCapture::default()
+            .validate_system_selection(&SystemAudioSelection::AllSystemAudio)
+            .is_ok());
+    }
+
+    #[test]
+    fn session_capture_rejects_own_image_and_relative_paths() {
+        let own_image = std::env::current_exe()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        assert!(matches!(
+            NativeCapture::selected_application_only(own_image),
+            Err(AudioCaptureError::NoApplication)
+        ));
+        assert!(matches!(
+            NativeCapture::selected_application_only("meeting.exe".to_owned()),
+            Err(AudioCaptureError::NoApplication)
+        ));
     }
 }

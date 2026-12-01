@@ -11,6 +11,7 @@ use crate::store::{
     create_private_dir, read_configuration, replace_private_file, MAXIMUM_CONFIG_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -445,6 +446,21 @@ impl DesktopSettingsStore {
         let Some(data) = read_configuration(&self.file_path)? else {
             return Ok(DesktopSettings::default());
         };
+        Self::parse_document(&data)
+    }
+
+    /// Bind a decoded snapshot to the exact committed bytes from the same read.
+    pub fn read_with_revision(
+        &self,
+    ) -> Result<(DesktopSettings, Option<[u8; 32]>), PreferencesError> {
+        let Some(data) = read_configuration(&self.file_path)? else {
+            return Ok((DesktopSettings::default(), None));
+        };
+        let settings = Self::parse_document(&data)?;
+        Ok((settings, Some(Sha256::digest(&data).into())))
+    }
+
+    fn parse_document(data: &[u8]) -> Result<DesktopSettings, PreferencesError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Header {
@@ -452,10 +468,10 @@ impl DesktopSettingsStore {
             schema_version: u32,
         }
         let header: Header =
-            serde_json::from_slice(&data).map_err(|_| PreferencesError::CorruptConfiguration)?;
+            serde_json::from_slice(data).map_err(|_| PreferencesError::CorruptConfiguration)?;
         validate_header(&header.format, header.schema_version)?;
         let settings: DesktopSettings =
-            serde_json::from_slice(&data).map_err(|_| PreferencesError::CorruptConfiguration)?;
+            serde_json::from_slice(data).map_err(|_| PreferencesError::CorruptConfiguration)?;
         settings.validate()?;
         Ok(settings)
     }

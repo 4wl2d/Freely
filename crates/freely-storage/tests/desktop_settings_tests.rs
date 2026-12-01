@@ -7,10 +7,34 @@ use freely_storage::{
     SystemAudioScope, UserProfile, DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
+
+#[test]
+fn desktop_revision_binds_to_the_committed_bytes_of_the_parsed_snapshot() {
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    let original = DesktopSettings::default();
+    assert_eq!(
+        store.read_with_revision().unwrap(),
+        (original.clone(), None)
+    );
+
+    store.open_writer().unwrap().save(&original).unwrap();
+    let first = fs::read(store.file_path()).unwrap();
+    let (_, revision) = store.read_with_revision().unwrap();
+    assert_eq!(revision, Some(Sha256::digest(&first).into()));
+
+    let mut changed = original;
+    changed.interface_language = InterfaceLanguage::Russian;
+    store.open_writer().unwrap().save(&changed).unwrap();
+    let (loaded, new_revision) = store.read_with_revision().unwrap();
+    assert_eq!(loaded, changed);
+    assert_ne!(revision, new_revision);
+}
 
 #[test]
 fn desktop_v1_meeting_presets_preserve_all_custom_profiles_and_their_selection() {

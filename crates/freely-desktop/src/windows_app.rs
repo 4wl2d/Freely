@@ -89,6 +89,7 @@ pub fn main() -> ExitCode {
         })(),
         Some(flag) if flag == panel_host::HOSTED_SMOKE_FLAG => panel_host::run_host(args),
         Some(flag) if flag == panel_process::HOSTED_SMOKE_CHILD_FLAG => panel_host::run_child(args),
+        Some(flag) if flag == session::isolated::CHILD_FLAG => session::isolated::run_child(args),
         Some(flag) if flag == resident_panel::RESIDENT_FLAG => {
             resident_panel::run_owner(args.next())
         }
@@ -1302,7 +1303,15 @@ impl SetupWindow {
                 return;
             }
         };
-        let selected = match desktop.settings_store.read_existing() {
+        let read_settings = if session::isolated::requested() {
+            desktop.settings_store.read_with_revision()
+        } else {
+            desktop
+                .settings_store
+                .read_existing()
+                .map(|settings| (settings, None))
+        };
+        let (selected, settings_revision) = match read_settings {
             Ok(selected) => selected,
             Err(error) => {
                 desktop.error = Some(error.to_string());
@@ -1446,7 +1455,19 @@ impl SetupWindow {
         {
             preferences.ai.automatic_answers = false;
         }
-        let meeting = if let Some(grant) = grant {
+        let isolated_revision =
+            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings, &context));
+        let meeting = if let Some(revision) = isolated_revision {
+            if !desktop
+                .local_model
+                .is_ready_for(&desktop.settings.local_speech)
+            {
+                desktop.error = Some("Verify the selected local speech model.".into());
+                cx.notify();
+                return;
+            }
+            Meeting::start_isolated(revision, &desktop.runtime)
+        } else if let Some(grant) = grant {
             Meeting::start_cloud(
                 capture,
                 preferences,
@@ -1699,14 +1720,25 @@ impl SetupWindow {
         let image = active.screen_control.retire();
         let window = self.window;
         desktop.stopping = true;
-        let stop = desktop.runtime.spawn(active.meeting.stop());
+        let mut stop = desktop.runtime.spawn(active.meeting.stop());
         cx.spawn(async move |this, cx| {
             if let Some(image) = image {
                 let _ = window.update(cx, |_, window, _| window.drop_image(image));
             }
-            let result = stop
-                .await
-                .map_err(anyhow::Error::from)
+            let result = tokio::select! {
+                biased;
+                completed = &mut stop => completed,
+                () = cx.background_executor().timer(Duration::from_secs(2)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(desktop) = &mut this.desktop {
+                            desktop.error = Some("Waiting for the previous meeting to exit.".into());
+                            cx.notify();
+                        }
+                    });
+                    stop.await
+                }
+            }
+                .map_err(|_| anyhow::Error::from(session::isolated::UnconfirmedRetirement))
                 .and_then(|result| result);
             let close = this.update(cx, |this, cx| {
                 let desktop = this.desktop.as_mut()?;
@@ -1719,10 +1751,16 @@ impl SetupWindow {
                         owner.note_meeting_ended();
                     }
                 }
-                desktop.stopping = false;
+                desktop.stopping = result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<session::isolated::UnconfirmedRetirement>());
                 desktop.error = result.err().map(|error| error.to_string());
                 cx.notify();
-                desktop.close_after_stop.take()
+                if desktop.stopping {
+                    None
+                } else {
+                    desktop.close_after_stop.take()
+                }
             });
             if let Ok(Some(handle)) = close {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());

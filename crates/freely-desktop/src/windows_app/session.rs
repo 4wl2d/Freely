@@ -1,16 +1,180 @@
-pub(super) use freely_desktop::windows_session::{Meeting, MeetingAnswers, ScreenApproval};
+pub(super) mod isolated;
+mod observation;
+mod process;
+mod wire;
+
+pub(super) use freely_desktop::windows_session::{MeetingAnswers, ScreenApproval};
 
 use super::ModelState;
 use anyhow::{Context as _, Result};
+use freely_app::{AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction};
+use freely_core::GenerationId;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
+use freely_desktop::windows_screen_context::{
+    ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
+};
+use freely_desktop::windows_session::{Meeting as NativeMeeting, MeetingContext};
 use freely_platform_win::OrtProcessEngine;
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::WhisperProcessEngine;
-use freely_storage::DesktopLocalSpeechModel;
+use freely_storage::{AppPreferences, DesktopLocalSpeechModel};
 use freely_stt::{ModelInstallError, SpeechEngine};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::runtime::Handle;
+
+pub(super) struct Meeting {
+    backend: MeetingBackend,
+    pub(super) screen: Arc<WindowsScreenContext>,
+}
+
+enum MeetingBackend {
+    Direct(Arc<NativeMeeting>),
+    Isolated(isolated::IsolatedMeeting),
+}
+
+impl Meeting {
+    fn direct(meeting: Arc<NativeMeeting>) -> Arc<Self> {
+        Arc::new(Self {
+            screen: Arc::clone(&meeting.screen),
+            backend: MeetingBackend::Direct(meeting),
+        })
+    }
+
+    fn direct_meeting(&self) -> Option<&NativeMeeting> {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => Some(meeting),
+            MeetingBackend::Isolated(_) => None,
+        }
+    }
+
+    pub(super) fn start(
+        capture: Arc<dyn AudioCaptureBackend>,
+        engine: Arc<dyn SpeechEngine>,
+        preferences: AppPreferences,
+        answers: MeetingAnswers,
+        context: MeetingContext,
+        runtime: &Handle,
+    ) -> Arc<Self> {
+        Self::direct(NativeMeeting::start(
+            capture,
+            engine,
+            preferences,
+            answers,
+            context,
+            runtime,
+        ))
+    }
+
+    pub(super) fn start_cloud(
+        capture: Arc<dyn AudioCaptureBackend>,
+        preferences: AppPreferences,
+        answers: MeetingAnswers,
+        grant: CloudSpeechGrant,
+        context: MeetingContext,
+        runtime: &Handle,
+    ) -> Arc<Self> {
+        Self::direct(NativeMeeting::start_cloud(
+            capture,
+            preferences,
+            answers,
+            grant,
+            context,
+            runtime,
+        ))
+    }
+
+    pub(super) fn start_isolated(revision: [u8; 32], runtime: &Handle) -> Arc<Self> {
+        Arc::new(Self {
+            screen: Arc::new(WindowsScreenContext::new(None)),
+            backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(revision, runtime)),
+        })
+    }
+
+    pub(super) fn slices(&self) -> &AppStateSlices {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.slices(),
+            MeetingBackend::Isolated(meeting) => meeting.slices(),
+        }
+    }
+
+    pub(super) fn pause_or_resume(&self, runtime: &Handle) {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.pause_or_resume(runtime),
+            MeetingBackend::Isolated(meeting) => meeting.toggle_pause(),
+        }
+    }
+
+    pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => Arc::clone(meeting).stop().await,
+            MeetingBackend::Isolated(meeting) => meeting.stop().await,
+        }
+    }
+
+    pub(super) fn revoke_cloud_speech(&self, runtime: &Handle) -> bool {
+        self.direct_meeting()
+            .is_some_and(|meeting| meeting.revoke_cloud_speech(runtime))
+    }
+
+    pub(super) fn select_screen(
+        &self,
+        source: WindowsScreenSource,
+        crop: Option<ScreenCrop>,
+        runtime: &Handle,
+    ) -> Result<(), ScreenContextError> {
+        self.direct_meeting()
+            .ok_or(ScreenContextError::RecipientUnavailable)?
+            .select_screen(source, crop, runtime)
+    }
+
+    pub(super) fn confirm_screen(
+        &self,
+        preview: &ScreenPreview,
+        approval: ScreenApproval<'_>,
+        runtime: &Handle,
+    ) -> Result<(), ScreenContextError> {
+        self.direct_meeting()
+            .ok_or(ScreenContextError::RecipientUnavailable)?
+            .confirm_screen(preview, approval, runtime)
+    }
+
+    pub(super) fn revoke_screen(&self, runtime: &Handle) {
+        if let Some(meeting) = self.direct_meeting() {
+            meeting.revoke_screen(runtime);
+        }
+    }
+
+    pub(super) fn quick_action(&self, action: QuickAction, runtime: &Handle) {
+        if let Some(meeting) = self.direct_meeting() {
+            meeting.quick_action(action, runtime);
+        }
+    }
+
+    pub(super) fn ask_question(&self, question: &str, runtime: &Handle) {
+        if let Some(meeting) = self.direct_meeting() {
+            meeting.ask_question(question, runtime);
+        }
+    }
+
+    pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
+        self.direct_meeting()
+            .is_some_and(|meeting| meeting.can_retry_screen(generation))
+    }
+
+    pub(super) fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) {
+        if let Some(meeting) = self.direct_meeting() {
+            meeting.retry_text_answer(generation, runtime);
+        }
+    }
+
+    pub(super) fn stop_answer(&self, generation: GenerationId, runtime: &Handle) {
+        if let Some(meeting) = self.direct_meeting() {
+            meeting.stop_answer(generation, runtime);
+        }
+    }
+}
 
 pub(super) async fn prepare_models(
     installation: Arc<ResolvedLocalSpeech>,

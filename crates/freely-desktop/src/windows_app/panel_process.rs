@@ -14,16 +14,18 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::SystemInformation::{
-    IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
-    IMAGE_FILE_MACHINE_UNKNOWN,
+    GetSystemWindowsDirectoryW, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, IsWow64Process2, ResumeThread, TerminateProcess,
-    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    STARTUPINFOW,
 };
 
 pub(super) const HOSTED_SMOKE_CHILD_FLAG: &str = "--internal-hosted-smoke-panel";
 pub(super) const RESIDENT_CHILD_FLAG: &str = "--internal-resident-panel";
+pub(super) const SESSION_CHILD_FLAG: &str = "--internal-session-child";
 
 pub(super) struct PanelProcess {
     job: OwnedHandle,
@@ -33,7 +35,7 @@ pub(super) struct PanelProcess {
 
 impl PanelProcess {
     pub(super) fn start(executable: &Path) -> Result<Self> {
-        Self::start_with_arguments(executable, None)
+        Self::start_with_arguments(executable, None, None)
     }
 
     pub(super) fn start_hosted_smoke(
@@ -41,23 +43,44 @@ impl PanelProcess {
         nonce: &str,
         parent_pid: u32,
     ) -> Result<Self> {
-        Self::start_private(executable, HOSTED_SMOKE_CHILD_FLAG, nonce, parent_pid)
+        Self::start_private(executable, HOSTED_SMOKE_CHILD_FLAG, nonce, parent_pid, None)
     }
 
     pub(super) fn start_resident(executable: &Path, nonce: &str, parent_pid: u32) -> Result<Self> {
-        Self::start_private(executable, RESIDENT_CHILD_FLAG, nonce, parent_pid)
+        Self::start_private(executable, RESIDENT_CHILD_FLAG, nonce, parent_pid, None)
     }
 
-    fn start_private(executable: &Path, flag: &str, nonce: &str, parent_pid: u32) -> Result<Self> {
+    pub(super) fn start_session(executable: &Path, nonce: &str) -> Result<Self> {
+        let environment = session_environment()?;
+        Self::start_private(
+            executable,
+            SESSION_CHILD_FLAG,
+            nonce,
+            std::process::id(),
+            Some(&environment),
+        )
+    }
+
+    fn start_private(
+        executable: &Path,
+        flag: &str,
+        nonce: &str,
+        parent_pid: u32,
+        environment: Option<&[u16]>,
+    ) -> Result<Self> {
         ensure!(
             super::display_share_control::valid_nonce(nonce.as_bytes()),
             "invalid private panel channel"
         );
         let arguments = format!("{flag} {nonce} {parent_pid}");
-        Self::start_with_arguments(executable, Some(&arguments))
+        Self::start_with_arguments(executable, Some(&arguments), environment)
     }
 
-    fn start_with_arguments(executable: &Path, arguments: Option<&str>) -> Result<Self> {
+    fn start_with_arguments(
+        executable: &Path,
+        arguments: Option<&str>,
+        environment: Option<&[u16]>,
+    ) -> Result<Self> {
         let job = owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -83,7 +106,12 @@ impl PanelProcess {
             ..Default::default()
         };
         let mut info = PROCESS_INFORMATION::default();
-        // The real application starts suspended and inherits no handles.
+        let mut flags = CREATE_SUSPENDED;
+        if environment.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        // The process starts suspended and inherits no handles. A supplied UTF-16
+        // environment block stays live through the CreateProcessW call.
         unsafe {
             CreateProcessW(
                 PCWSTR(application.as_ptr()),
@@ -91,8 +119,8 @@ impl PanelProcess {
                 None,
                 None,
                 false,
-                CREATE_SUSPENDED,
-                None,
+                flags,
+                environment.map(|block| block.as_ptr().cast()),
                 PCWSTR::null(),
                 &startup,
                 &mut info,
@@ -181,10 +209,16 @@ impl PanelProcess {
         Ok(accounting.ActiveProcesses == 0)
     }
 
+    pub(super) fn terminate_job(&self) -> Result<()> {
+        // The child may have exited while its descendants are still active.
+        unsafe { TerminateJobObject(self.job_handle(), 1) }?;
+        Ok(())
+    }
+
     pub(super) fn stop_failed_bootstrap(&self) -> Result<()> {
         if self.is_alive() {
             // Only this launch's process tree is held by the private Job.
-            unsafe { TerminateJobObject(self.job_handle(), 1) }?;
+            self.terminate_job()?;
         }
         ensure!(
             unsafe { WaitForSingleObject(self.process_handle(), 2_000) } == WAIT_OBJECT_0,
@@ -192,6 +226,21 @@ impl PanelProcess {
         );
         Ok(())
     }
+}
+
+fn session_environment() -> Result<Vec<u16>> {
+    let mut root = vec![0_u16; 32_768];
+    // The installed child needs SystemRoot for Windows activation. Use the OS
+    // directory directly so provider keys or loader overrides aren't inherited.
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut root)) } as usize;
+    ensure!(
+        length > 0 && length < root.len(),
+        "could not resolve the Windows system directory"
+    );
+    let mut block = "SystemRoot=".encode_utf16().collect::<Vec<_>>();
+    block.extend_from_slice(&root[..length]);
+    block.extend([0, 0]);
+    Ok(block)
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -206,4 +255,57 @@ pub(super) fn owned(handle: HANDLE) -> OwnedHandle {
 
 pub(super) fn handle(owned: &OwnedHandle) -> HANDLE {
     HANDLE(owned.as_raw_handle())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "FREELY_TEST_SESSION_JOB_ROLE";
+    const FIXTURE: &str = "windows_app::panel_process::tests::terminates_job_after_leader_exits";
+
+    #[test]
+    fn terminates_job_after_leader_exits() {
+        match std::env::var(ROLE).as_deref() {
+            Ok("leader") => {
+                let _worker = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", FIXTURE])
+                    .env(ROLE, "worker")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                // Exit while the worker still belongs to the retained Job.
+                std::process::exit(0);
+            }
+            Ok("worker") => {
+                std::thread::sleep(Duration::from_secs(20));
+                return;
+            }
+            _ => {}
+        }
+
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let mut environment: Vec<u16> = format!("{ROLE}=leader").encode_utf16().collect();
+        environment.push(0);
+        environment.extend(session_environment().unwrap());
+        let args = format!("--exact {FIXTURE}");
+        let process =
+            PanelProcess::start_with_arguments(&executable, Some(&args), Some(&environment))
+                .unwrap();
+        assert_eq!(process.wait_for_exit(Duration::from_secs(10)).unwrap(), 0);
+        assert!(!process.is_alive());
+        assert!(!process.job_empty().unwrap());
+
+        process.terminate_job().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process.job_empty().unwrap() {
+            assert!(Instant::now() < deadline, "the worker remained in the Job");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(process.wait_for_exit(Duration::ZERO).unwrap(), 0);
+    }
 }

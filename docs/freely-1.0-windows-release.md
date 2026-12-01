@@ -145,9 +145,9 @@ checks.
 ### Resident panel preview
 
 With Freely closed, start the installed executable with `--resident-panel`.
-The resident process holds the profile lease and the regular display-sharing
-commands and recovery shortcuts. The actual meeting and its interface run in
-the authenticated child. When you use **Hide Freely for full-display sharing**
+The resident process holds the profile lease, display-sharing commands and
+recovery shortcuts. The authenticated child runs the panel and owns the
+ordinary meeting runtime. When you use **Hide Freely for full-display sharing**
 with an idle panel, the child exits after native concealment and durable work.
 Use the regular **End Display Sharing** and **Show** commands to reopen it.
 Closing a visible panel ends the resident process after its owned work exits.
@@ -172,6 +172,25 @@ test Job, and display-sharing status reports ready with zero visible windows.
 It then runs the installed Unlock and Show commands, verifies a different panel
 appears under the same owner, and closes it. Both modes save a separate JSON
 report via `install-smoke/run.json`.
+
+### Local meeting service preview
+
+From a Windows QA profile with Freely closed, launch the installed executable
+with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
+works when launched with `--resident-panel`. Prepare the local Parakeet
+model, select a meeting application for system audio, and leave answer
+providers disconnected. Start the meeting with empty temporary notes and
+pinned facts. Only this configuration starts the separate active session
+process. The other meeting routes keep their ordinary execution path.
+
+Check that the secure session process starts only after **Start meeting**,
+that the panel receives microphone and application text, and that **Pause**,
+**Resume** and export work as expected. Use **End** and verify the session
+process and its speech worker exit. If the process fails or exceeds the
+clean End deadline, the panel disables Start until it confirms the old
+session and its Job have emptied. Repeat with the selected application
+closed to verify that its source fails independently. The session does not
+switch to all-system capture when application capture fails.
 
 PR CI uses the unsigned Package.ps1 mode to exercise packaging on hosted
 runners. Keep those outputs in the hosted test artifacts. Publish the files
