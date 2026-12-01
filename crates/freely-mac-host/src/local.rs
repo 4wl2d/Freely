@@ -90,6 +90,14 @@ pub struct PanelExit {
     pub acknowledged: bool,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct HiddenIdleProof {
+    pub end_generation: u64,
+    pub session_pid: u32,
+    pub panel_pid: u32,
+    pub hide_revision: u64,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct HostStatus {
     pub host_pid: u32,
@@ -100,6 +108,8 @@ pub struct HostStatus {
     pub panel_exit: Option<PanelExit>,
     pub session_pid: Option<u32>,
     pub session_exit: Option<ProcessExit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_idle: Option<HiddenIdleProof>,
     pub hotkeys: Vec<HotkeyStatus>,
     #[serde(default)]
     pub hotkey_tap: HotkeyTapStatus,

@@ -734,6 +734,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         screen_capture,
         cloud_speech,
     } = prepared;
+    let hidden_idle_eligible = DESKTOP_RELEASE && speech.is_some() && transcription_only;
     if let Some(grant) = cloud_speech {
         coordinator.start_with_cloud_speech(
             preferences,
@@ -765,6 +766,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         .screen
         .route(&coordinator, ui.hidden_for_display_share());
     latest.cloud_speech_active = coordinator.cloud_speech_recipient().is_some();
+    let mut explicit_end = false;
     let process = if coordinator.is_active() {
         let result = drive(
             &coordinator,
@@ -779,7 +781,8 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         visuals.screen.revoke(&coordinator);
         visuals.presentation.revoke();
         match result {
-            Ok(()) => {
+            Ok(ended_by_user) => {
+                explicit_end = ended_by_user;
                 latest.status = "Stopping".into();
                 latest.screen_context = None;
                 latest.presentation = None;
@@ -809,9 +812,20 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     }
     scene_trace::export_automatic_help(benchmark_session).await;
     let terminal = snapshot(&coordinator.slices, None);
+    let hidden_idle_end = hidden_idle_eligible
+        && explicit_end
+        && terminal.capture_ready
+        && terminal.status == "Stopped"
+        && terminal.error.is_none();
     let write = publish(&mut output, terminal);
     if write.as_ref().is_err_and(is_broken_pipe) {
         ui.audio_authorization.disconnect();
+    }
+    if hidden_idle_end && process.is_ok() && write.is_ok() {
+        pipe_closed(write_message(
+            &mut output,
+            &SessionEvent::HiddenIdleCaptureEnded,
+        ))?;
     }
     pipe_closed(process)?;
     pipe_closed(write)?;
@@ -842,7 +856,7 @@ async fn drive(
     ui: &SessionUi,
     applied: &mut watch::Receiver<Option<DisplayShare>>,
     visuals: &mut SessionVisuals<'_>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let SessionVisuals {
         screen,
         presentation,
@@ -856,8 +870,9 @@ async fn drive(
         tokio::select! {
             biased;
             input = receive.recv() => match input {
-                Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
-                Some(Input::Disconnected(result)) => return result,
+                Some(Input::Command(SessionCommand::End)) => return Ok(true),
+                None => return Ok(false),
+                Some(Input::Disconnected(result)) => return result.map(|()| false),
                 Some(Input::Tray(action)) => {
                     if !ui.hidden_for_display_share() {
                         write_message(output, &SessionEvent::Action(action))?;
@@ -909,7 +924,7 @@ async fn drive(
                     };
                     write_message(output, &SessionEvent::TranscriptExportResult(result))?;
                     if result.is_ok() {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 Some(Input::Command(command)) => handle(coordinator, command),

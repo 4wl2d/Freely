@@ -12,7 +12,7 @@ use chatgpt_settings::ChatGptSetup;
 use child::{Helper, Role};
 use freely_mac_host::local::{
     application_directory, read_application_preferences, runtime_directory, DisplayShareStatus,
-    HostStatus, LocalServer, PanelExit, ProcessExit, Request, DESKTOP_RELEASE,
+    HiddenIdleProof, HostStatus, LocalServer, PanelExit, ProcessExit, Request, DESKTOP_RELEASE,
     DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::protocol::{
@@ -109,6 +109,7 @@ struct Panel {
 
 struct Session {
     process: Helper<SessionCommand>,
+    hidden_idle_end_ack: bool,
     end_requested: bool,
     end_sent: bool,
     ui_sent: Option<u64>,
@@ -155,6 +156,9 @@ struct Host {
     startup_context: Option<(MeetingStartId, MeetingStartContext)>,
     meeting_ready: Option<MeetingStartId>,
     session_exit: Option<ProcessExit>,
+    hidden_idle_end_generation: u64,
+    hidden_idle_end_pid: Option<u32>,
+    hidden_idle_attempt: Option<HiddenIdleProof>,
     session_snapshot: SessionSnapshot,
     session_changed: bool,
     quitting: bool,
@@ -202,6 +206,9 @@ impl Host {
             startup_context: None,
             meeting_ready: None,
             session_exit: None,
+            hidden_idle_end_generation: 0,
+            hidden_idle_end_pid: None,
+            hidden_idle_attempt: None,
             session_snapshot: idle_snapshot("Idle"),
             session_changed: false,
             quitting: false,
@@ -219,6 +226,22 @@ impl Host {
             panel_exit: self.panel_exit.clone(),
             session_pid: self.session.as_ref().map(|session| session.process.pid()),
             session_exit: self.session_exit.clone(),
+            hidden_idle: self.hidden_idle_attempt.filter(|proof| {
+                !self.desired_visible
+                    && !self.quitting
+                    && !self.start_session
+                    && self.panel.is_none()
+                    && self.session.is_none()
+                    && self.revision == proof.hide_revision
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.panel_exit.as_ref().is_some_and(|exit| {
+                        exit.revision == proof.hide_revision
+                            && exit.process.pid == proof.panel_pid
+                            && exit.process.code == Some(0)
+                            && exit.acknowledged
+                            && !exit.forced
+                    })
+            }),
             hotkeys: self.hotkeys.status(),
             hotkey_tap: self.hotkeys.tap_status(),
             display_share: self.display_share_status(),
@@ -451,7 +474,7 @@ impl Host {
             ShellAction::Show => {
                 self.show(true);
             }
-            ShellAction::Hide => self.hide(),
+            ShellAction::Hide => self.hide_explicitly(),
             ShellAction::Toggle => {
                 if self.desired_visible {
                     self.hide();
@@ -526,6 +549,7 @@ impl Host {
             DisplayShare::Inactive => {}
         }
         if !self.desired_visible {
+            self.hidden_idle_attempt = None;
             self.revision += 1;
             self.desired_visible = true;
             self.passive = None;
@@ -538,6 +562,8 @@ impl Host {
         if !self.desired_visible {
             return;
         }
+        self.hidden_idle_end_pid = None;
+        self.hidden_idle_attempt = None;
         self.revision += 1;
         self.desired_visible = false;
         self.focus_question = false;
@@ -553,6 +579,29 @@ impl Host {
                     forced: false,
                 });
             }
+        }
+    }
+
+    fn hide_explicitly(&mut self) {
+        let session_pid = self.hidden_idle_end_pid.take();
+        let ready_to_hide = DESKTOP_RELEASE
+            && self.desired_visible
+            && self.session.is_none()
+            && !self.start_session
+            && self.shell.display_share() == DisplayShare::Inactive;
+        let panel_pid = self
+            .panel
+            .as_ref()
+            .filter(|panel| ready_to_hide && panel.visible && panel.closing.is_none())
+            .map(|panel| panel.process.pid());
+        self.hide();
+        if let Some((session_pid, panel_pid)) = session_pid.zip(panel_pid) {
+            self.hidden_idle_attempt = Some(HiddenIdleProof {
+                end_generation: self.hidden_idle_end_generation,
+                session_pid,
+                panel_pid,
+                hide_revision: self.revision,
+            });
         }
     }
 
@@ -615,6 +664,7 @@ impl Host {
                 }
             };
         self.startup_context = Some((start.request_id, start.context));
+        self.hidden_idle_end_pid = None;
         self.start_session = true;
     }
 
@@ -1031,6 +1081,12 @@ impl Host {
                 }
                 self.session_snapshot = snapshot;
                 self.session_changed = true;
+            }
+            SessionEvent::HiddenIdleCaptureEnded => {
+                session.hidden_idle_end_ack = session.end_requested
+                    && self.session_snapshot.capture_ready
+                    && self.session_snapshot.status == "Stopped"
+                    && self.session_snapshot.error.is_none();
             }
             SessionEvent::Action(action) => self.action(action),
             SessionEvent::TranscriptExportResult(Ok(())) => {
@@ -1574,6 +1630,7 @@ impl Host {
                 );
                 self.session = Some(Session {
                     process,
+                    hidden_idle_end_ack: false,
                     end_requested: false,
                     end_sent: false,
                     ui_sent: None,
@@ -1626,6 +1683,18 @@ impl Host {
         }
         if let Some(session) = &mut self.session {
             if let Some(process) = session.process.try_wait()? {
+                if process.code == Some(0)
+                    && session.hidden_idle_end_ack
+                    && !self.quitting
+                    && self.desired_visible
+                    && self
+                        .panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.visible && panel.closing.is_none())
+                {
+                    self.hidden_idle_end_generation += 1;
+                    self.hidden_idle_end_pid = Some(process.pid);
+                }
                 if process.code != Some(0) {
                     self.session_snapshot.status = "Failed".into();
                     self.session_snapshot

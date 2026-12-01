@@ -495,6 +495,7 @@ pub enum SessionCommand {
 #[serde(rename_all = "snake_case")]
 pub enum SessionEvent {
     Snapshot(SessionSnapshot),
+    HiddenIdleCaptureEnded,
     Action(ShellAction),
     DisplayShareApplied {
         revision: u64,
