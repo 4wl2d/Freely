@@ -21,6 +21,38 @@ function Invoke-Installer {
     }
 }
 
+function Assert-DisplayShareShortcuts {
+    param([string]$Executable)
+
+    $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
+    $shortcuts = [ordered]@{
+        'Freely End Display Sharing' = '--end-display-share'
+        'Freely Show' = '--show'
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($name in $shortcuts.Keys) {
+            $path = Join-Path $programs "$name.lnk"
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "Missing installed Start menu shortcut: $name"
+            }
+            $link = $shell.CreateShortcut($path)
+            try {
+                $target = [Environment]::ExpandEnvironmentVariables($link.TargetPath)
+                if ($target -ne $Executable -or $link.Arguments -cne $shortcuts[$name]) {
+                    throw "Installed Start menu shortcut has the wrong target or argument: $name"
+                }
+            }
+            finally {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)
+            }
+        }
+    }
+    finally {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+    }
+}
+
 if (!$PackageDirectory) {
     $PackageDirectory = Join-Path $PSScriptRoot '../../dist'
 }
@@ -60,6 +92,7 @@ try {
         throw 'Installed files did not match the packaged inventory'
     }
     $app = Join-Path $installedPath 'freely-desktop.exe'
+    Assert-DisplayShareShortcuts -Executable $app
     if ($ExpectedSigningCertificateThumbprint) {
         $exeSignature = Get-FreelyAuthenticodeEvidence @expectedSigner -Path $app
     }
@@ -109,6 +142,7 @@ try {
         osVersion = $os.Version
         architecture = $Architecture
         launchReport = Split-Path -Leaf $report
+        displayShareShortcutsVerified = $true
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }

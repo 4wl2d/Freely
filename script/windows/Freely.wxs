@@ -9,6 +9,12 @@
           <File Id="FreelyExecutable" Source="$(var.PayloadDir)\freely-desktop.exe" KeyPath="yes">
             <Shortcut Id="FreelyStartMenu" Directory="ProgramMenuFolder" Name="Freely"
                       WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+            <Shortcut Id="FreelyEndDisplayShare" Directory="ProgramMenuFolder"
+                      Name="Freely End Display Sharing" WorkingDirectory="INSTALLFOLDER"
+                      Advertise="no" Arguments="--end-display-share" />
+            <Shortcut Id="FreelyShow" Directory="ProgramMenuFolder"
+                      Name="Freely Show" WorkingDirectory="INSTALLFOLDER"
+                      Advertise="no" Arguments="--show" />
           </File>
         </Component>
       </Directory>
