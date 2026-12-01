@@ -115,13 +115,15 @@ def main():
     timestamp = int(output("git", "show", "-s", "--format=%ct", revision, directory=root))
 
     roots = {"freely-desktop"}
+    features = ["freely-desktop/whisper-local"]
     command = [
         "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
         "--filter-platform", args.target,
     ]
     if extension == "dmg":
         roots.add("freely-mac-host")
-        command.extend(("--features", "freely-mac-host/desktop-release,freely-desktop/whisper-local"))
+        features.append("freely-mac-host/desktop-release")
+    command.extend(("--features", ",".join(features)))
     metadata = json.loads(output(*command, directory=root))
     packages, edges, root_packages = cargo_graph(metadata, roots)
     lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))

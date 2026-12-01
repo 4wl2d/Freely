@@ -101,24 +101,19 @@ jobs:
           Write-Host "GPUI shader compiler: $fxc"
           "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
 
+      - name: Configure native Windows Whisper toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./script/windows/Initialize-WhisperBuild.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -ExportToGitHub
+
       - name: Check formatting
         run: cargo fmt --all --check
 
       - name: Run Clippy
-        if: runner.os == 'macOS'
         run: cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local
 
-      - name: Run Windows Clippy
-        if: runner.os == 'Windows'
-        run: cargo clippy --workspace --all-targets --locked
-
       - name: Test complete Rust workspace
-        if: runner.os == 'macOS'
         run: cargo test --workspace --locked --features freely-desktop/whisper-local
-
-      - name: Test Windows Rust workspace
-        if: runner.os == 'Windows'
-        run: cargo test --workspace --locked
 
       - name: Build and package macOS product
         if: runner.os == 'macOS'
@@ -134,14 +129,20 @@ jobs:
         shell: pwsh
         run: |
           $gpuiOutputs = @()
-          cargo build --locked --release -p freely-desktop --bin freely-desktop --message-format=json-render-diagnostics |
+          $whisperOutputs = @()
+          cargo build --locked --release -p freely-desktop --features freely-desktop/whisper-local --bin freely-desktop --message-format=json-render-diagnostics |
             ForEach-Object {
               $event = ConvertFrom-Json -InputObject $_
-              if ($event.reason -eq 'build-script-executed' -and $event.package_id -match '#gpui@') {
-                $gpuiOutputs += $event.out_dir
+              if ($event.reason -eq 'build-script-executed') {
+                if ($event.package_id -match '#gpui@') { $gpuiOutputs += $event.out_dir }
+                if ($event.package_id -match '#whisper-rs-sys@0\.15\.0$') { $whisperOutputs += $event.out_dir }
               }
             }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($whisperOutputs.Count -ne 1) {
+            throw "Expected one native Whisper bindings directory, found $($whisperOutputs.Count)."
+          }
+          ./script/windows/Assert-WhisperBindings.ps1 -OutputDirectory $whisperOutputs[0]
           $shaderBindings = $gpuiOutputs | ForEach-Object {
             Get-Item -LiteralPath (Join-Path $_ 'shaders_bytes.rs') -ErrorAction SilentlyContinue
           } | Where-Object { $_.Length -gt 0 }
