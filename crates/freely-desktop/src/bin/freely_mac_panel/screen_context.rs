@@ -7,8 +7,10 @@ use freely_mac_host::protocol::{
     ScreenContextSource, MAX_SCREEN_PREVIEW_PNG_BYTES,
 };
 use gpui::{
-    div, img, point, prelude::*, px, rgb, App, Context, Div, ElementId, Image, ImageFormat,
-    KeyDownEvent, RenderImage, ScrollHandle, SharedString, Stateful, Window,
+    canvas, div, img, outline, point, prelude::*, px, rgb, size, App, BorderStyle, Bounds, Context,
+    DispatchPhase, Div, ElementId, HitboxBehavior, Image, ImageFormat, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
+    ScrollHandle, SharedString, Stateful, WeakEntity, Window,
 };
 use objc2::AnyThread;
 use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSString};
@@ -20,7 +22,13 @@ pub enum Action {
     Refresh,
     RequestPermission,
     Preview(String),
+    ChooseRegion(String),
+    CancelRegion(String),
+    PreviewRegion { preview: String, crop: [i32; 4] },
     SendOnce(String),
+    ReviewAutomatic(String),
+    CancelAutomaticReview,
+    EnableAutomatic(String),
     Close,
 }
 
@@ -28,6 +36,7 @@ pub enum Action {
 pub(crate) struct ScreenPicker {
     next_request: u64,
     picker: Option<Picker>,
+    automatic: Option<Automatic>,
     pub(super) scroll: ScrollHandle,
 }
 
@@ -36,7 +45,14 @@ struct Picker {
     sources: Vec<ScreenContextSource>,
     pending: Option<Pending>,
     preview: Option<Preview>,
+    region: Option<Region>,
+    review_automatic: bool,
     error: Option<ScreenContextFailure>,
+}
+
+struct Automatic {
+    route: ScreenContextRoute,
+    disabling: Option<u64>,
 }
 
 struct Pending {
@@ -47,14 +63,84 @@ struct Pending {
 enum Expected {
     Sources,
     Permission,
-    Preview(String),
+    Preview {
+        source: String,
+        crop: Option<[i32; 4]>,
+    },
     Sent,
+    Automatic,
 }
 
 struct Preview {
     id: String,
     source: String,
+    crop: Option<[i32; 4]>,
+    width: u32,
+    height: u32,
     image: Arc<RenderImage>,
+}
+
+struct Region {
+    extent: [i32; 2],
+    anchor: [i32; 2],
+    edge: [i32; 2],
+    dragging: bool,
+}
+
+impl Region {
+    fn new([width, height]: [u32; 2]) -> Option<Self> {
+        let extent = [i32::try_from(width).ok()?, i32::try_from(height).ok()?];
+        if extent.iter().any(|&edge| edge < 8) {
+            return None;
+        }
+        let anchor = extent.map(|edge| edge / 4);
+        let edge = std::array::from_fn(|axis| {
+            (anchor[axis] + (extent[axis] / 2).max(8)).min(extent[axis])
+        });
+        let anchor = std::array::from_fn(|axis| anchor[axis].min(edge[axis] - 8));
+        Some(Self {
+            extent,
+            anchor,
+            edge,
+            dragging: false,
+        })
+    }
+
+    fn rect(&self) -> [i32; 4] {
+        [
+            self.anchor[0].min(self.edge[0]),
+            self.anchor[1].min(self.edge[1]),
+            (self.anchor[0] - self.edge[0]).abs(),
+            (self.anchor[1] - self.edge[1]).abs(),
+        ]
+    }
+
+    fn accepted_crop(&self) -> Option<[i32; 4]> {
+        let rect = self.rect();
+        (!self.dragging && rect[2] >= 8 && rect[3] >= 8).then_some(rect)
+    }
+
+    fn move_or_resize(&mut self, delta: [i32; 2], resize: bool) -> bool {
+        let Some([x, y, width, height]) = self.accepted_crop() else {
+            return false;
+        };
+        let mut origin = [x, y];
+        let mut span = [width, height];
+        for axis in 0..2 {
+            if resize {
+                span[axis] = span[axis]
+                    .saturating_add(delta[axis])
+                    .clamp(8, self.extent[axis] - origin[axis]);
+            } else {
+                origin[axis] = origin[axis]
+                    .saturating_add(delta[axis])
+                    .clamp(0, self.extent[axis] - span[axis]);
+            }
+        }
+        self.anchor = origin;
+        self.edge = std::array::from_fn(|axis| origin[axis] + span[axis]);
+        true
+    }
 }
 
 impl Picker {
@@ -66,15 +152,38 @@ impl Picker {
     }
 
     fn clear_preview(&mut self, window: &mut Window) {
+        self.region = None;
+        self.review_automatic = false;
         if let Some(preview) = self.preview.take() {
             let _ = window.drop_image(preview.image);
         }
+    }
+
+    fn sources_available(&self) -> bool {
+        !matches!(
+            self.pending.as_ref().map(|pending| &pending.expected),
+            Some(Expected::Sources | Expected::Permission | Expected::Sent | Expected::Automatic)
+        )
     }
 }
 
 impl ScreenPicker {
     pub(crate) fn is_open(&self) -> bool {
         self.picker.is_some()
+    }
+
+    pub(crate) fn has_automatic(&self) -> bool {
+        self.automatic.is_some()
+    }
+
+    pub(crate) fn is_disabling_automatic(&self) -> bool {
+        self.automatic
+            .as_ref()
+            .is_some_and(|automatic| automatic.disabling.is_some())
+    }
+
+    pub(crate) fn blocks_questions(&self) -> bool {
+        self.is_open() || self.is_disabling_automatic()
     }
 
     pub(crate) fn update_route(
@@ -86,8 +195,14 @@ impl ScreenPicker {
             .picker
             .as_ref()
             .is_some_and(|picker| Some(&picker.route) != route)
+            || self
+                .automatic
+                .as_ref()
+                .is_some_and(|automatic| Some(&automatic.route) != route)
         {
-            return self.close(window);
+            let revoke = self.close(window);
+            self.automatic = None;
+            return revoke;
         }
         None
     }
@@ -98,14 +213,37 @@ impl ScreenPicker {
     }
 
     pub(crate) fn close(&mut self, window: &mut Window) -> Option<ScreenContextRequest> {
-        let mut picker = self.picker.take()?;
-        picker.clear_preview(window);
+        let (route, was_automatic) = if let Some(mut picker) = self.picker.take() {
+            let enabling = matches!(
+                picker.pending.as_ref().map(|pending| &pending.expected),
+                Some(Expected::Automatic)
+            );
+            picker.clear_preview(window);
+            (picker.route, enabling)
+        } else {
+            (self.automatic.take()?.route, true)
+        };
         self.scroll.set_offset(point(px(0.0), px(0.0)));
+        let request_id = self.increment_request();
+        if was_automatic {
+            self.automatic = Some(Automatic {
+                route: route.clone(),
+                disabling: Some(request_id),
+            });
+        }
         Some(ScreenContextRequest {
-            request_id: self.increment_request(),
-            route: picker.route,
+            request_id,
+            route,
             action: ScreenContextAction::Revoke,
         })
+    }
+
+    pub(crate) fn close_picker(&mut self, window: &mut Window) -> Option<ScreenContextRequest> {
+        if self.picker.is_some() {
+            self.close(window)
+        } else {
+            None
+        }
     }
 
     fn request(
@@ -138,12 +276,14 @@ impl ScreenPicker {
             return self.close(window);
         }
         let route = route?;
-        if matches!(action, Action::Open) && self.picker.is_none() {
+        if matches!(action, Action::Open) && self.picker.is_none() && self.automatic.is_none() {
             self.picker = Some(Picker {
                 route: route.clone(),
                 sources: Vec::new(),
                 pending: None,
                 preview: None,
+                region: None,
+                review_automatic: false,
                 error: None,
             });
             return self.request(ScreenContextAction::List, Expected::Sources);
@@ -166,10 +306,7 @@ impl ScreenPicker {
             }
             Action::Preview(source_id)
                 if picker.sources.iter().any(|source| source.id == source_id)
-                    && !matches!(
-                        picker.pending.as_ref().map(|pending| &pending.expected),
-                        Some(Expected::Sources | Expected::Permission | Expected::Sent)
-                    ) =>
+                    && picker.sources_available() =>
             {
                 picker.clear_preview(window);
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
@@ -178,14 +315,66 @@ impl ScreenPicker {
                         source_id: source_id.clone(),
                         display_crop: None,
                     },
-                    Expected::Preview(source_id),
+                    Expected::Preview {
+                        source: source_id,
+                        crop: None,
+                    },
+                )
+            }
+            Action::ChooseRegion(id) if picker.pending.is_none() => {
+                let preview = picker
+                    .preview
+                    .as_ref()
+                    .filter(|preview| preview.id == id && preview.crop.is_none())?;
+                let source = picker
+                    .sources
+                    .iter()
+                    .find(|source| source.id == preview.source && source.is_display)?;
+                let region = Region::new(source.display_size_points?)?;
+                picker.region = Some(region);
+                picker.review_automatic = false;
+                picker.error = None;
+                None
+            }
+            Action::CancelRegion(id)
+                if picker
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.id == id) =>
+            {
+                picker.region = None;
+                None
+            }
+            Action::PreviewRegion { preview, crop }
+                if picker.pending.is_none()
+                    && picker.region.as_ref().and_then(Region::accepted_crop) == Some(crop) =>
+            {
+                let source = picker
+                    .preview
+                    .as_ref()
+                    .filter(|current| current.id == preview && current.crop.is_none())?
+                    .source
+                    .clone();
+                picker.clear_preview(window);
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                self.request(
+                    ScreenContextAction::Preview {
+                        source_id: source.clone(),
+                        display_crop: Some(crop),
+                    },
+                    Expected::Preview {
+                        source,
+                        crop: Some(crop),
+                    },
                 )
             }
             Action::SendOnce(preview_id)
                 if picker
                     .preview
                     .as_ref()
-                    .is_some_and(|preview| preview.id == preview_id) =>
+                    .is_some_and(|preview| preview.id == preview_id)
+                    && picker.region.is_none()
+                    && !picker.review_automatic =>
             {
                 let Some(question) = question.filter(|question| !question.trim().is_empty()) else {
                     picker.error = Some(ScreenContextFailure::EmptyQuestion);
@@ -198,6 +387,37 @@ impl ScreenPicker {
                         question,
                     },
                     Expected::Sent,
+                )
+            }
+            Action::ReviewAutomatic(id)
+                if picker.region.is_none()
+                    && picker.pending.is_none()
+                    && picker
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.id == id) =>
+            {
+                picker.review_automatic = true;
+                picker.error = None;
+                None
+            }
+            Action::CancelAutomaticReview => {
+                picker.review_automatic = false;
+                None
+            }
+            Action::EnableAutomatic(preview_id)
+                if picker.review_automatic
+                    && picker.region.is_none()
+                    && picker.pending.is_none()
+                    && picker
+                        .preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.id == preview_id) =>
+            {
+                picker.clear_preview(window);
+                self.request(
+                    ScreenContextAction::EnableAutomatic { preview_id },
+                    Expected::Automatic,
                 )
             }
             _ => None,
@@ -214,13 +434,31 @@ impl ScreenPicker {
         if Some(&reply.route) != route {
             return None;
         }
-        let picker = self.picker.as_mut()?;
-        if reply.request_id == 0 && picker.route == reply.route {
+        if reply.request_id == 0 {
             let error = match reply.result {
                 Err(error) => error,
                 Ok(ScreenContextData::Revoked) => ScreenContextFailure::Stale,
                 _ => return None,
             };
+            if self
+                .automatic
+                .as_ref()
+                .is_some_and(|automatic| automatic.route == reply.route)
+            {
+                self.automatic = None;
+            }
+            let picker = self
+                .picker
+                .as_mut()
+                .filter(|picker| picker.route == reply.route)?;
+            if matches!(
+                picker.pending.as_ref().map(|pending| &pending.expected),
+                Some(Expected::Automatic)
+            ) {
+                // Host may deliver an invalidation before a buffered enable acknowledgement.
+                // Revoke the route and drop the pending request before that acknowledgement arrives.
+                return self.close(window);
+            }
             picker.clear_preview(window);
             if picker.pending.is_none() {
                 picker.sources.clear();
@@ -228,6 +466,15 @@ impl ScreenPicker {
             }
             return None;
         }
+        if self.automatic.as_ref().is_some_and(|automatic| {
+            automatic.route == reply.route && automatic.disabling == Some(reply.request_id)
+        }) {
+            if matches!(reply.result, Ok(ScreenContextData::Revoked)) {
+                self.automatic = None;
+            }
+            return None;
+        }
+        let picker = self.picker.as_mut()?;
         let expected = picker.take_expected(&reply)?;
         picker.error = None;
         match (expected, reply.result) {
@@ -239,9 +486,9 @@ impl ScreenPicker {
                 picker.sources.clear();
                 return self.request(ScreenContextAction::List, Expected::Sources);
             }
-            (Expected::Preview(source), Ok(ScreenContextData::Preview(preview))) => {
+            (Expected::Preview { source, crop }, Ok(ScreenContextData::Preview(preview))) => {
                 let decoded = if preview.source_id == source {
-                    decode_preview(preview, cx)
+                    decode_preview(preview, crop, cx)
                 } else {
                     Err(ScreenContextFailure::Stale)
                 };
@@ -262,14 +509,35 @@ impl ScreenPicker {
                 self.picker = None;
                 self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
+            (Expected::Automatic, Ok(ScreenContextData::AutomaticEnabled)) => {
+                self.picker = None;
+                self.automatic = Some(Automatic {
+                    route: reply.route,
+                    disabling: None,
+                });
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+            }
             _ => picker.error = Some(ScreenContextFailure::Stale),
         }
         None
+    }
+
+    fn edit_region(&mut self, preview_id: &str, edit: impl FnOnce(&mut Region) -> bool) -> bool {
+        let Some(picker) = self.picker.as_mut().filter(|picker| {
+            picker
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.id == preview_id)
+        }) else {
+            return false;
+        };
+        picker.region.as_mut().is_some_and(edit)
     }
 }
 
 fn decode_preview(
     preview: ScreenContextPreview,
+    crop: Option<[i32; 4]>,
     cx: &App,
 ) -> Result<Preview, ScreenContextFailure> {
     if preview.png_base64.len() > MAX_SCREEN_PREVIEW_PNG_BYTES.div_ceil(3) * 4 {
@@ -292,6 +560,9 @@ fn decode_preview(
     Ok(Preview {
         id: preview.preview_id,
         source: preview.source_id,
+        crop,
+        width: preview.width,
+        height: preview.height,
         image,
     })
 }
@@ -340,6 +611,158 @@ pub(super) fn control(
         }))
 }
 
+fn fitted_image(viewport: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
+    let aspect = width as f32 / height as f32;
+    let width = viewport.size.width.min(viewport.size.height * aspect);
+    let height = width / aspect;
+    Bounds::new(
+        point(
+            viewport.origin.x + (viewport.size.width - width) / 2.0,
+            viewport.origin.y + (viewport.size.height - height) / 2.0,
+        ),
+        size(width, height),
+    )
+}
+
+fn display_point(image: Bounds<Pixels>, cursor: Point<Pixels>, extent: [i32; 2]) -> [i32; 2] {
+    [
+        (((cursor.x - image.origin.x) / image.size.width).clamp(0.0, 1.0) * extent[0] as f32)
+            .round() as i32,
+        (((cursor.y - image.origin.y) / image.size.height).clamp(0.0, 1.0) * extent[1] as f32)
+            .round() as i32,
+    ]
+}
+
+fn update_region(
+    view: &WeakEntity<PanelView>,
+    preview: &str,
+    cx: &mut App,
+    edit: impl FnOnce(&mut Region) -> bool,
+) {
+    let _ = view.update(cx, |view, cx| {
+        if view.screen_picker.edit_region(preview, edit) {
+            cx.notify();
+            cx.stop_propagation();
+        }
+    });
+}
+
+fn region_editor(preview: &Preview, region: &Region, cx: &Context<PanelView>) -> impl IntoElement {
+    let view = cx.entity().downgrade();
+    let preview_id = preview.id.clone();
+    let keyboard_id = preview.id.clone();
+    let [x, y, width, height] = region.rect();
+    let extent = region.extent;
+    let (image_width, image_height) = (preview.width, preview.height);
+
+    div()
+        .id("screen-region-editor")
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(192.0))
+        .tab_index(0)
+        .focus(|style| style.bg(rgb(0x263b61)))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            let key = &event.keystroke;
+            if key.modifiers.platform || key.modifiers.alt || key.modifiers.control {
+                return;
+            }
+            let delta = match key.key.as_str() {
+                "left" => [-1, 0],
+                "right" => [1, 0],
+                "up" => [0, -1],
+                "down" => [0, 1],
+                _ => return,
+            };
+            if view.screen_picker.edit_region(&keyboard_id, |region| {
+                region.move_or_resize(delta, key.modifiers.shift)
+            }) {
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .child(
+            img(Arc::clone(&preview.image))
+                .object_fit(ObjectFit::Contain)
+                .size_full(),
+        )
+        .child(
+            canvas(
+                move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    let image = fitted_image(bounds, image_width, image_height);
+                    if image.size.width <= px(0.0) || image.size.height <= px(0.0) {
+                        return;
+                    }
+                    window.paint_quad(outline(
+                        Bounds::new(
+                            point(
+                                image.origin.x + image.size.width * (x as f32 / extent[0] as f32),
+                                image.origin.y + image.size.height * (y as f32 / extent[1] as f32),
+                            ),
+                            size(
+                                image.size.width * (width as f32 / extent[0] as f32),
+                                image.size.height * (height as f32 / extent[1] as f32),
+                            ),
+                        ),
+                        rgb(0x799fff),
+                        BorderStyle::Solid,
+                    ));
+
+                    let down_view = view.clone();
+                    let down_id = preview_id.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && hitbox.is_hovered(window)
+                            && image.contains(&event.position)
+                        {
+                            let position = display_point(image, event.position, extent);
+                            update_region(&down_view, &down_id, cx, |region| {
+                                region.anchor = position;
+                                region.edge = position;
+                                region.dragging = true;
+                                true
+                            });
+                        }
+                    });
+                    let move_view = view.clone();
+                    let move_id = preview_id.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && event.dragging() {
+                            let position = display_point(image, event.position, extent);
+                            update_region(&move_view, &move_id, cx, |region| {
+                                if !region.dragging {
+                                    return false;
+                                }
+                                region.edge = position;
+                                true
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                            let position = display_point(image, event.position, extent);
+                            update_region(&view, &preview_id, cx, |region| {
+                                if !region.dragging {
+                                    return false;
+                                }
+                                region.edge = position;
+                                region.dragging = false;
+                                true
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+}
+
 pub(super) fn render(
     state: &ScreenPicker,
     language: MeetingLanguage,
@@ -351,10 +774,8 @@ pub(super) fn render(
     };
     let tr = |english, russian| text(language, english, russian);
     let pending = picker.pending.as_ref().map(|pending| &pending.expected);
-    let source_actions = !matches!(
-        pending,
-        Some(Expected::Sources | Expected::Permission | Expected::Sent)
-    );
+    let source_actions =
+        picker.sources_available() && picker.region.is_none() && !picker.review_automatic;
     content
         .child(
             div()
@@ -409,8 +830,9 @@ pub(super) fn render(
             content.child(match pending {
                 Expected::Sources => tr("Looking for sources…", "Ищем источники…"),
                 Expected::Permission => tr("Waiting for screen access…", "Ожидаем разрешение…"),
-                Expected::Preview(_) => tr("Preparing preview…", "Готовим предпросмотр…"),
+                Expected::Preview { .. } => tr("Preparing preview…", "Готовим предпросмотр…"),
                 Expected::Sent => tr("Sending one frame…", "Отправляем один кадр…"),
+                Expected::Automatic => tr("Enabling automatic screen context…", "Включаем автоматический контекст экрана…"),
             })
         })
         .when_some(picker.error, |content, error| {
@@ -435,19 +857,69 @@ pub(super) fn render(
                         ))
                     },
                 )
-                .child(
-                    img(Arc::clone(&preview.image))
-                        .flex_none()
-                        .w_full()
-                        .h(px(192.0)),
-                )
-                .child(control(
-                    cx,
-                    "screen-send-once",
-                    tr("Send once with question", "Отправить один кадр с вопросом"),
-                    true,
-                    Action::SendOnce(preview.id.clone()),
-                ))
+                .when_some(preview.crop, |content, [x, y, width, height]| {
+                    content.child(format!(
+                        "{} · {width} × {height} · {x}, {y}",
+                        tr("Display region", "Область дисплея")
+                    ))
+                })
+                .when_some(picker.region.as_ref(), |content, region| {
+                    content
+                        .child(tr(
+                            "Drag on the preview. Arrow keys move the region. Shift and arrows resize it.",
+                            "Выделите область на кадре. Стрелки перемещают область. Shift и стрелки меняют размер.",
+                        ))
+                        .child(region_editor(preview, region, cx))
+                        .when_some(region.accepted_crop(), |content, crop| {
+                            content.child(control(
+                                cx,
+                                "screen-preview-region",
+                                tr("Preview region", "Предпросмотр области"),
+                                true,
+                                Action::PreviewRegion { preview: preview.id.clone(), crop },
+                            ))
+                        })
+                        .child(control(
+                            cx,
+                            "screen-cancel-region",
+                            tr("Cancel region", "Отменить выбор области"),
+                            false,
+                            Action::CancelRegion(preview.id.clone()),
+                        ))
+                })
+                .when(picker.region.is_none(), |content| {
+                    content.child(img(Arc::clone(&preview.image)).flex_none().w_full().h(px(192.0)))
+                })
+                .when(picker.region.is_none() && !picker.review_automatic, |content| {
+                    let display = picker.sources.iter().any(|source| {
+                        source.id == preview.source && source.display_size_points.is_some()
+                    });
+                    content
+                        .when(display && preview.crop.is_none(), |content| {
+                            content.child(control(cx, "screen-choose-region",
+                                tr("Choose region", "Выбрать область"),
+                                false, Action::ChooseRegion(preview.id.clone())))
+                        })
+                        .child(control(cx, "screen-send-once",
+                            tr("Send once with question", "Отправить один кадр с вопросом"),
+                            true, Action::SendOnce(preview.id.clone())))
+                        .child(control(cx, "screen-review-automatic",
+                            tr("Automatic screen context", "Автоматический контекст экрана"),
+                            false, Action::ReviewAutomatic(preview.id.clone())))
+                })
+                .when(picker.review_automatic, |content| {
+                    content
+                        .child(tr(
+                            "Questions referring to the screen can send a fresh frame of this source to the model above. This also applies when automatic answers are enabled.",
+                            "Для вопросов об экране эта модель может получать новый кадр выбранного источника. Это относится и к автоматическим ответам, если они включены.",
+                        ))
+                        .child(control(cx, "screen-enable-automatic",
+                            tr("Enable automatic screen context", "Включить автоматический контекст экрана"),
+                            true, Action::EnableAutomatic(preview.id.clone())))
+                        .child(control(cx, "screen-cancel-automatic",
+                            tr("Back to preview", "Назад к предпросмотру"),
+                            false, Action::CancelAutomaticReview))
+                })
         })
         .when(source_actions, |content| {
             content
@@ -471,7 +943,7 @@ pub(super) fn render(
                         .preview
                         .as_ref()
                         .is_some_and(|p| p.source == source.id)
-                        || matches!(pending, Some(Expected::Preview(id)) if id == &source.id);
+                        || matches!(pending, Some(Expected::Preview { source: id, .. }) if id == &source.id);
                     control(
                         cx,
                         ("screen-source", index),
@@ -532,6 +1004,8 @@ mod tests {
                 expected: Expected::Sources,
             }),
             preview: None,
+            region: None,
+            review_automatic: false,
             error: None,
         };
         let mut reply = ScreenContextReply {
@@ -565,5 +1039,29 @@ mod tests {
             check_png_header(&header, 2049, 1024),
             Err(ScreenContextFailure::PreviewTooLarge)
         );
+    }
+
+    #[test]
+    fn selection_uses_display_points_inside_the_letterboxed_preview() {
+        let viewport = Bounds::new(point(px(40.0), px(20.0)), size(px(400.0), px(200.0)));
+        let fitted = fitted_image(viewport, 200, 200);
+        assert_eq!(fitted.origin, point(px(140.0), px(20.0)));
+        assert_eq!(
+            display_point(fitted, point(px(240.0), px(120.0)), [1000, 600]),
+            [500, 300]
+        );
+        assert_eq!(
+            display_point(fitted, point(px(135.0), px(240.0)), [1000, 600]),
+            [0, 600]
+        );
+        let mut region = Region::new([1000, 600]).unwrap();
+        region.anchor = [500, 300];
+        region.edge = [200, 100];
+        region.dragging = true;
+        assert!(region.accepted_crop().is_none());
+        region.dragging = false;
+        assert_eq!(region.accepted_crop(), Some([200, 100, 300, 200]));
+        region.move_or_resize([2_000, 0], false);
+        assert_eq!(region.accepted_crop(), Some([700, 100, 300, 200]));
     }
 }

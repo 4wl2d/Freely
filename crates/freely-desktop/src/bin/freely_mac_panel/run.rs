@@ -463,11 +463,16 @@ async fn serve(
             }
             Message::UpdateChecked(_, _) => {}
             Message::Action(ShellAction::Ask { question }) if session_running => {
-                if !window.update(cx, |view, _, _| view.screen_picker.is_open())? {
+                if !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())? {
                     ask(question)?;
                 }
             }
             Message::Action(ShellAction::Ask { .. }) => {}
+            Message::Action(action @ ShellAction::QuickAction { .. }) => {
+                if !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())? {
+                    publish(&PanelEvent::Action(action))?;
+                }
+            }
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
                 let revoke = window.update(cx, |view, window, cx| {
                     view.cloud_speech.close(&panel);
@@ -783,7 +788,7 @@ async fn serve(
                     {
                         view.select_route(Route::Answer);
                         view.reset_scroll();
-                        view.screen_picker.close(window)
+                        view.screen_picker.close_picker(window)
                     } else {
                         None
                     };
@@ -803,7 +808,7 @@ async fn serve(
             }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText()
-                    && !window.update(cx, |view, _, _| view.screen_picker.is_open())?
+                    && !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())?
                 {
                     ask(panel.question.editor.string().to_string())?;
                 }
@@ -897,7 +902,7 @@ fn change_route(
 ) -> anyhow::Result<()> {
     let revoke = window.update(cx, |view, window, cx| {
         view.presentation_picker.close();
-        let revoke = view.screen_picker.close(window);
+        let revoke = view.screen_picker.close_picker(window);
         view.select_route(route);
         cx.notify();
         revoke
@@ -920,7 +925,7 @@ fn focus_question(
 ) -> anyhow::Result<()> {
     let revoke = window.update(cx, |view, window, cx| {
         let revoke = if matches!(view.route, Route::Transcript) {
-            view.screen_picker.close(window)
+            view.screen_picker.close_picker(window)
         } else {
             None
         };

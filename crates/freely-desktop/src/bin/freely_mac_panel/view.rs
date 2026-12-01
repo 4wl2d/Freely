@@ -620,12 +620,34 @@ impl Render for PanelView {
                 .when(
                     !screen_open && self.screen_context_route().is_some(),
                     |controls| {
+                        let (label, action) = if self.screen_picker.is_disabling_automatic() {
+                            (
+                                tr(
+                                    "Retry turning screen context off",
+                                    "Повторить отключение контекста экрана",
+                                ),
+                                screen_context::Action::Close,
+                            )
+                        } else if self.screen_picker.has_automatic() {
+                            (
+                                tr(
+                                    "Turn automatic screen context off",
+                                    "Отключить автоматический контекст экрана",
+                                ),
+                                screen_context::Action::Close,
+                            )
+                        } else {
+                            (
+                                tr("Screen context", "Контекст экрана"),
+                                screen_context::Action::Open,
+                            )
+                        };
                         controls.child(screen_context::control(
                             cx,
                             "screen-context",
-                            tr("Screen context", "Контекст экрана"),
-                            false,
-                            screen_context::Action::Open,
+                            label,
+                            self.screen_picker.has_automatic(),
+                            action,
                         ))
                     },
                 )
@@ -641,7 +663,7 @@ impl Render for PanelView {
                             },
                             ShellAction::TogglePause,
                         ))
-                        .when(!screen_open, |controls| {
+                        .when(!self.screen_picker.blocks_questions(), |controls| {
                             controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
                                 move |_, _, _| {
                                     let _ = send.send(Message::SubmitDraft);
