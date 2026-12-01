@@ -1,6 +1,7 @@
 mod answer_setup;
 mod capture;
 mod chatgpt_settings;
+mod context_settings;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
@@ -615,6 +616,7 @@ struct SetupWindow {
     answer_setup: Option<answer_setup::AnswerSetup>,
     chatgpt_settings: Option<chatgpt_settings::ChatGptSettings>,
     grok_build_settings: Option<grok_build_settings::GrokBuildSettings>,
+    context_settings: Option<context_settings::ContextSettings>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
     local_model_options_open: bool,
@@ -638,6 +640,7 @@ impl SetupWindow {
             answer_setup: None,
             chatgpt_settings: None,
             grok_build_settings: None,
+            context_settings: None,
             speech_setup: None,
             speech_consent: None,
             local_model_options_open: false,
@@ -1050,6 +1053,7 @@ impl SetupWindow {
             || self.chatgpt_settings.is_some()
             || self.grok_build_settings.is_some()
             || self.pending_plan_start.is_some()
+            || self.context_settings.is_some()
         {
             return;
         }
@@ -1437,6 +1441,7 @@ impl SetupWindow {
         let Some(mut active) = desktop.meeting.take() else {
             return;
         };
+        self.context_settings = None;
         active.presentation.close(cx);
         active.meeting.revoke_screen(&desktop.runtime);
         let image = active.screen_control.retire();

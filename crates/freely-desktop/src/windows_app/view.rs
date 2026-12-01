@@ -1,5 +1,6 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::chatgpt_settings;
+use super::context_settings::{self, ContextSettings};
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
 use super::presentation::{self, active_phase, completed_answer};
@@ -360,8 +361,15 @@ fn render_desktop(
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
+    if let Some(settings) = view
+        .context_settings
+        .as_ref()
+        .filter(|_| desktop.meeting.is_none() && !desktop.stopping)
+    {
+        return context_settings::render(settings, style, cx);
+    }
     let content = match desktop.meeting.as_ref() {
-        Some(live) => render_meeting(live, style, cx),
+        Some(live) => render_meeting(live, view.context_settings.as_ref(), style, cx),
         None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
         None if view.pending_plan_start.is_some() => style
             .box_()
@@ -558,6 +566,7 @@ fn render_setup(
                 )),
         )
         .child(render_sources(desktop, style, cx))
+        .child(context_settings::entry(style, cx))
         .child(
             style
                 .box_()
@@ -1868,7 +1877,12 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
         )
 }
 
-fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_meeting(
+    live: &LiveMeeting,
+    context: Option<&ContextSettings>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     if live.confirm_end {
         return render_end_confirmation(live, style, cx);
     }
@@ -1943,6 +1957,10 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
             },
         )
         .child(render_answer(live, style, cx))
+        .when(!live.saving, |panel| match context {
+            Some(settings) => panel.child(context_settings::render(settings, style, cx)),
+            None => panel.child(context_settings::entry(style, cx)),
+        })
         .child(
             div()
                 .flex()
