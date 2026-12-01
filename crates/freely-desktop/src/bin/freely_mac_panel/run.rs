@@ -4,9 +4,10 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
+use crate::view::cloud_speech_ui::{Action as CloudSpeechAction, Finished as CloudSpeechFinished};
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
-use crate::view::{PanelView, UpdateNotice};
+use crate::view::{PanelView, SavedConnections, UpdateNotice};
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
@@ -18,7 +19,6 @@ use freely_mac_host::protocol::{
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
-use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -84,6 +84,8 @@ pub enum Message {
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
     ApiAnswerFinished(u64, ApiAnswerFinished),
+    CloudSpeech(CloudSpeechAction),
+    CloudSpeechFinished(u64, CloudSpeechFinished),
     ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
     IdleMenuLanguageChanged(MeetingLanguage),
@@ -99,8 +101,7 @@ struct InitialPanel {
     session: SessionSnapshot,
     session_running: bool,
     preparation: Option<MeetingPreparation>,
-    local_answer: Option<LocalAnswerSettings>,
-    api_answer: Option<ApiAnswerSettings>,
+    connections: SavedConnections,
     focus_question: bool,
     passive_probe: Option<PassiveProbe>,
 }
@@ -117,6 +118,7 @@ pub fn run() -> anyhow::Result<()> {
         preparation,
         local_answer,
         api_answer,
+        cloud_speech,
     }) = read_message(&mut input)?
     else {
         bail!("panel helper expects Show as its first command");
@@ -127,8 +129,11 @@ pub fn run() -> anyhow::Result<()> {
         session,
         session_running,
         preparation,
-        local_answer,
-        api_answer,
+        connections: SavedConnections {
+            local_answer,
+            api_answer,
+            cloud_speech,
+        },
         focus_question,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
@@ -210,8 +215,7 @@ async fn serve(
                             initial.session,
                             initial.session_running,
                             preparation,
-                            initial.local_answer,
-                            initial.api_answer,
+                            initial.connections,
                             send.clone(),
                         )
                     })
@@ -252,6 +256,7 @@ async fn serve(
                     model.cancel();
                 }
                 let (snapshot, revoke) = window.update(cx, |view, window, _| {
+                    view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     if let Some(local) = view.local_answers.as_mut() {
@@ -304,6 +309,7 @@ async fn serve(
                     if running && !session_running {
                         drop(pending_update.take());
                         view.update_notice = None;
+                        view.cloud_speech.close(&panel);
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
@@ -382,6 +388,18 @@ async fn serve(
                     }
                 })?;
             }
+            Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    view.cloud_speech.saved(result, &panel, language);
+                    cx.notify();
+                })?;
+            }
             Message::Command(PanelCommand::TranscriptExportFailed(error)) => {
                 window.update(cx, |view, _, cx| {
                     view.export_failed(error);
@@ -452,6 +470,7 @@ async fn serve(
             Message::Action(ShellAction::Ask { .. }) => {}
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
                 let revoke = window.update(cx, |view, window, cx| {
+                    view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     cx.notify();
@@ -462,7 +481,22 @@ async fn serve(
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::StartPrepared(choices) if !session_running => {
-                publish(&PanelEvent::StartPrepared(choices))?;
+                let event = window.update(cx, |view, _, cx| {
+                    let prep = view.preparation.as_mut()?;
+                    if !prep.submitting || prep.choices != choices {
+                        return None;
+                    }
+                    let labels = prep.source_labels();
+                    let event = view.cloud_speech.prepare_start(choices, labels);
+                    if event.is_none() && !view.cloud_speech.awaiting_consent() {
+                        prep.submitting = false;
+                    }
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
             }
             Message::StartPrepared(_) => {}
             Message::DownloadModel if !session_running => {
@@ -540,6 +574,15 @@ async fn serve(
             Message::LocalAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
                     if matches!(action, LocalAnswerAction::Open) {
+                        if view.cloud_speech.awaiting_consent()
+                            || view
+                                .preparation
+                                .as_ref()
+                                .is_some_and(|prep| prep.submitting)
+                        {
+                            return None;
+                        }
+                        view.cloud_speech.close(&panel);
                         if let Some(api) = view.api_answers.as_mut() {
                             api.close(&panel);
                         }
@@ -578,6 +621,15 @@ async fn serve(
             Message::ApiAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
                     if matches!(action, ApiAnswerAction::Open) {
+                        if view.cloud_speech.awaiting_consent()
+                            || view
+                                .preparation
+                                .as_ref()
+                                .is_some_and(|prep| prep.submitting)
+                        {
+                            return None;
+                        }
+                        view.cloud_speech.close(&panel);
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
@@ -612,6 +664,67 @@ async fn serve(
                         .api_answers
                         .as_mut()
                         .and_then(|api| api.finished(revision, finished, &panel, language));
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::CloudSpeech(CloudSpeechAction::Revoke) if session_running => {
+                if window.update(cx, |view, _, _| view.session.cloud_speech_active)? {
+                    publish(&PanelEvent::RevokeCloudSpeech)?;
+                }
+            }
+            Message::CloudSpeech(action) if !session_running => {
+                let event = window.update(cx, |view, _, cx| {
+                    let prep = view.preparation.as_mut()?;
+                    let language = prep.choices.interface_language;
+                    let event = match action {
+                        CloudSpeechAction::ConfirmStart => {
+                            let result = view.cloud_speech.confirm_start(&prep.choices);
+                            prep.submitting = result.is_some();
+                            result
+                        }
+                        CloudSpeechAction::CancelStart => {
+                            view.cloud_speech.cancel_start();
+                            prep.submitting = false;
+                            None
+                        }
+                        _ if view.cloud_speech.awaiting_consent() => return None,
+                        CloudSpeechAction::Open if prep.submitting => return None,
+                        _ => {
+                            if matches!(action, CloudSpeechAction::Open) {
+                                if let Some(local) = view.local_answers.as_mut() {
+                                    local.close(&panel);
+                                }
+                                if let Some(api) = view.api_answers.as_mut() {
+                                    api.close(&panel);
+                                }
+                            }
+                            view.cloud_speech
+                                .action(action, &panel, language, send.clone())
+                        }
+                    };
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::CloudSpeech(_) => {}
+            Message::CloudSpeechFinished(revision, finished) => {
+                let event = window.update(cx, |view, _, cx| {
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    let event = view
+                        .cloud_speech
+                        .finished(revision, finished, &panel, language);
                     cx.notify();
                     event
                 })?;
@@ -701,6 +814,7 @@ async fn serve(
                 export_dialog.cancel();
                 drop(pending_update.take());
                 window.update(cx, |view, window, _| {
+                    view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let _ = view.screen_picker.close(window);
                     if let Some(api) = view.api_answers.as_mut() {

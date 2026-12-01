@@ -1,6 +1,7 @@
 use super::api_answers::Action as ApiAnswerAction;
 use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
+use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use crate::run::Message;
 use freely_mac_host::protocol::{
     MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
@@ -54,12 +55,55 @@ impl Preparation {
         self.inventory = SourceInventory::read();
     }
 
-    fn can_start(&self) -> bool {
+    pub(super) fn source_labels(&self) -> [String; 2] {
+        let language = self.choices.interface_language;
+        let off = text(language, "Off", "Выкл.");
+        let microphone = match &self.choices.microphone {
+            MeetingMicrophone::Off => off,
+            MeetingMicrophone::SystemDefault => {
+                text(language, "System default", "Системный по умолчанию")
+            }
+            MeetingMicrophone::Device { uid } => self
+                .inventory
+                .microphones
+                .iter()
+                .find(|microphone| microphone.id == *uid && !microphone.name.is_empty())
+                .map_or(uid.as_str(), |microphone| microphone.name.as_str()),
+        };
+        let system_audio = match &self.choices.system_audio {
+            MeetingSystemAudio::Off => off,
+            MeetingSystemAudio::AllSystemAudio => {
+                text(language, "All system audio", "Весь системный звук")
+            }
+            MeetingSystemAudio::Application { bundle_id } => self
+                .inventory
+                .applications
+                .iter()
+                .find(|app| app.bundle_id == *bundle_id)
+                .map_or_else(
+                    || bundle_id.clone(),
+                    |app| format!("{} ({bundle_id})", app.name),
+                ),
+        };
+        [
+            format!(
+                "{} · {microphone}",
+                text(language, "Microphone", "Микрофон")
+            ),
+            format!(
+                "{} · {system_audio}",
+                text(language, "Meeting audio", "Звук встречи")
+            ),
+        ]
+    }
+
+    fn can_start(&self, cloud_speech: bool) -> bool {
         !self.submitting
-            && self
-                .model
-                .as_ref()
-                .is_some_and(|model| matches!(model.state, ModelState::Ready))
+            && (cloud_speech
+                || self
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| matches!(model.state, ModelState::Ready)))
             && (self.inventory.has_microphone(&self.choices.microphone)
                 || self.inventory.has_system_audio(&self.choices.system_audio))
     }
@@ -171,6 +215,14 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
             "Hide and reopen Freely to confirm the saved answer connection before starting.",
             "Скройте и снова откройте Freely, чтобы подтвердить подключение перед встречей.",
         ))))
+        .child(div().text_sm().child(if view.cloud_speech.needs_reload() {
+            tr(
+                "Hide and reopen Freely to confirm the saved speech settings before starting.",
+                "Скройте и снова откройте Freely, чтобы подтвердить настройки речи перед встречей.",
+            ).to_owned()
+        } else {
+            format!("{} · {}", tr("Speech", "Распознавание"), cloud_speech_ui::summary(view.cloud_speech.saved.as_ref(), language))
+        }))
         .when_some(view.local_answers.as_ref().filter(|_| !view.answer_settings_require_reload()).and_then(|local| local.saved.as_ref()), |body, selected| {
             body.child(div().text_sm().child(format!(
                 "{} · {} · {}",
@@ -219,7 +271,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
-                .when_some(prep.model.as_ref(), |body, model| {
+                .when_some(prep.model.as_ref().filter(|_| view.cloud_speech.saved.is_none()), |body, model| {
                     body.child(model_options(model, language, view))
                 })
                 .child(div().flex().gap_3().child(microphone_options(prep, cx)).child(system_options(prep, cx))),
@@ -243,6 +295,9 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                     }),
                 ))
                 .child(div().flex_1())
+                .when(!prep.submitting, |actions| actions.child(cloud_speech_ui::control(
+                    "open-cloud-speech", tr("Speech settings", "Настройки речи"), false, CloudSpeechAction::Open, cx,
+                )))
                 .child(option(
                     "open-local-answers",
                     tr("Local AI", "Локальный ИИ"),
@@ -257,7 +312,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                         let _ = view.send.send(Message::ApiAnswer(ApiAnswerAction::Open));
                     }),
                 ))
-                .child(if prep.can_start() && !view.answer_settings_require_reload() {
+                .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.start_prepared();
@@ -584,11 +639,11 @@ impl PanelView {
     }
 
     fn start_prepared(&mut self) {
-        if self.answer_settings_require_reload() {
+        if self.answer_settings_require_reload() || self.cloud_speech.blocks_start() {
             return;
         }
         if let Some(prep) = &mut self.preparation {
-            if prep.can_start() {
+            if prep.can_start(self.cloud_speech.saved.is_some()) {
                 prep.submitting = true;
                 self.session.error = None;
                 let _ = self.send.send(Message::StartPrepared(prep.choices.clone()));

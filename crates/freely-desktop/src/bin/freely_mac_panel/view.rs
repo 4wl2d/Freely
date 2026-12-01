@@ -1,3 +1,5 @@
+#[path = "cloud_speech_ui.rs"]
+pub(super) mod cloud_speech_ui;
 #[path = "presentation.rs"]
 pub(super) mod presentation;
 #[path = "screen_context.rs"]
@@ -7,13 +9,14 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
+use cloud_speech_ui::CloudSpeechPanel;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase,
     PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
-use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
+use freely_storage::{ApiAnswerSettings, CloudSpeechSettings, LocalAnswerSettings};
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
     ScrollHandle, Stateful, Window,
@@ -34,6 +37,12 @@ pub(super) enum UpdateNotice {
     Failed,
 }
 
+pub(super) struct SavedConnections {
+    pub local_answer: Option<LocalAnswerSettings>,
+    pub api_answer: Option<ApiAnswerSettings>,
+    pub cloud_speech: Option<CloudSpeechSettings>,
+}
+
 pub struct PanelView {
     pub route: Route,
     pub session: SessionSnapshot,
@@ -42,6 +51,7 @@ pub struct PanelView {
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
+    pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
     pub(super) presentation_picker: PresentationPicker,
@@ -56,8 +66,7 @@ impl PanelView {
         session: SessionSnapshot,
         session_running: bool,
         preparation: Option<Preparation>,
-        local_answer: Option<LocalAnswerSettings>,
-        api_answer: Option<ApiAnswerSettings>,
+        connections: SavedConnections,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -69,8 +78,11 @@ impl PanelView {
             probe_tick: None,
             local_answers: preparation
                 .as_ref()
-                .map(|_| LocalAnswers::new(local_answer)),
-            api_answers: preparation.as_ref().map(|_| ApiAnswers::new(api_answer)),
+                .map(|_| LocalAnswers::new(connections.local_answer)),
+            api_answers: preparation
+                .as_ref()
+                .map(|_| ApiAnswers::new(connections.api_answer)),
+            cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
             presentation_picker: PresentationPicker::default(),
@@ -132,6 +144,9 @@ impl PanelView {
     }
 
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
+        if running {
+            self.cloud_speech.cancel_start();
+        }
         self.presentation_picker
             .update_session(snapshot.presentation.as_ref().filter(|_| running));
         let export_expired = matches!(&self.end_confirmation,
@@ -413,6 +428,8 @@ impl Render for PanelView {
                 )
                 .into(),
             }
+        } else if self.cloud_speech.open {
+            tr("Speech settings", "Настройки речи").into()
         } else if api_settings.is_some() {
             tr("API answer models", "Модели ответов через API").into()
         } else if answer_settings.is_some() {
@@ -507,6 +524,18 @@ impl Render for PanelView {
                     ))
                 },
             )
+            .when(
+                self.session_running && self.session.cloud_speech_active,
+                |header| {
+                    header.child(cloud_speech_ui::control(
+                        "speech-revoke",
+                        tr("Stop sending audio", "Остановить передачу аудио"),
+                        false,
+                        cloud_speech_ui::Action::Revoke,
+                        cx,
+                    ))
+                },
+            )
             .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
 
         let panel = div()
@@ -539,6 +568,16 @@ impl Render for PanelView {
             })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if self.cloud_speech.awaiting_consent() {
+                return panel.child(cloud_speech_ui::render_consent(
+                    &self.cloud_speech,
+                    language,
+                    cx,
+                ));
+            }
+            if self.cloud_speech.open {
+                return panel.child(cloud_speech_ui::render(&self.cloud_speech, language, cx));
+            }
             if let Some(api) = api_settings {
                 return panel.child(api_answers::render(api, language, cx));
             }

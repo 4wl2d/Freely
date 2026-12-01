@@ -27,12 +27,15 @@ use tokio::sync::mpsc::UnboundedSender;
 const MARGIN: f64 = 16.0;
 const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
 const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
+const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
     pub question: QuestionInput,
     local_answer_endpoint: Option<Retained<NSTextField>>,
     api_key: Option<ApiKeyField>,
+    speech_model: Option<Retained<NSTextField>>,
+    speech_key: Option<ApiKeyField>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -72,13 +75,29 @@ impl NativePanel {
             },
         );
         question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
-        let local_answer_endpoint = desktop.then(|| install_endpoint(&content, view, mtm));
+        let local_answer_endpoint =
+            desktop.then(|| install_text_field(&content, view, mtm, ENDPOINT_TOP));
         let api_key = desktop.then(|| {
             ApiKeyField::install(
                 &content,
                 view,
                 mtm,
                 NSPoint::new(MARGIN + ENDPOINT_LABEL_WIDTH as f64, ENDPOINT_TOP),
+                MARGIN,
+                ENDPOINT_FIELD_HEIGHT as f64,
+            )
+        });
+        let speech_model = desktop.then(|| {
+            let field = install_text_field(&content, view, mtm, ENDPOINT_TOP);
+            field.setUsesSingleLineMode(true);
+            field
+        });
+        let speech_key = desktop.then(|| {
+            ApiKeyField::install(
+                &content,
+                view,
+                mtm,
+                NSPoint::new(MARGIN + ENDPOINT_LABEL_WIDTH as f64, SPEECH_KEY_TOP),
                 MARGIN,
                 ENDPOINT_FIELD_HEIGHT as f64,
             )
@@ -91,8 +110,10 @@ impl NativePanel {
             &window,
             view,
             [
-                local_answer_endpoint.as_deref(),
-                api_key.as_ref().map(ApiKeyField::control),
+                (local_answer_endpoint.as_deref(), false),
+                (api_key.as_ref().map(ApiKeyField::control), true),
+                (speech_model.as_deref(), false),
+                (speech_key.as_ref().map(ApiKeyField::control), true),
             ],
             mtm,
             previous_frontmost.clone(),
@@ -105,6 +126,8 @@ impl NativePanel {
             question,
             local_answer_endpoint,
             api_key,
+            speech_model,
+            speech_key,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -199,8 +222,86 @@ impl NativePanel {
             .unwrap_or_default()
     }
 
+    pub fn set_speech_model(&self, model: &str, language: MeetingLanguage) {
+        if let Some(field) = &self.speech_model {
+            field.abortEditing();
+            let label = NSString::from_str(text(language, "Exact model ID", "Точный ID модели"));
+            field.setAccessibilityLabel(Some(&label));
+            field.setPlaceholderString(Some(&label));
+            field.setStringValue(&NSString::from_str(model));
+        }
+    }
+
+    pub fn speech_model(&self) -> String {
+        self.speech_model
+            .as_ref()
+            .map_or_else(String::new, |field| {
+                field.currentEditor().map_or_else(
+                    || field.stringValue().to_string(),
+                    |editor| editor.string().to_string(),
+                )
+            })
+    }
+
+    pub fn focus_speech_model(&self) {
+        if let Some(field) = self
+            .speech_model
+            .as_ref()
+            .filter(|field| !field.isHidden() && field.isEditable())
+        {
+            self.window.makeKeyWindow();
+            self.window.makeFirstResponder(Some(field));
+        }
+    }
+
+    pub fn focus_speech_key(&self) {
+        if let Some(field) = self
+            .speech_key
+            .as_ref()
+            .filter(|field| !field.control().isHidden() && field.control().isEditable())
+        {
+            field.focus();
+        }
+    }
+
+    pub fn set_speech_key_label(&self, label: &str, placeholder: &str) {
+        if let Some(field) = &self.speech_key {
+            field.set_labels(label, placeholder);
+        }
+    }
+
+    pub fn read_and_clear_speech_key(&self) -> String {
+        self.speech_key
+            .as_ref()
+            .map(ApiKeyField::read_and_clear)
+            .unwrap_or_default()
+    }
+
+    pub fn clear_speech_key(&self) {
+        if let Some(field) = &self.speech_key {
+            field.set_visible(false);
+        }
+    }
+
+    pub fn show_speech_fields(&self, visible: bool, editable: bool) {
+        if let Some(field) = &self.speech_model {
+            if !visible || !editable {
+                field.abortEditing();
+            }
+            if !visible {
+                field.setStringValue(ns_string!(""));
+            }
+            field.setEditable(editable);
+            field.setHidden(!visible);
+        }
+        if let Some(field) = &self.speech_key {
+            field.set_visible(visible && editable);
+        }
+    }
+
     pub fn hide(&self) -> anyhow::Result<()> {
         self.show_api_key(false);
+        self.show_speech_fields(false, false);
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
@@ -238,17 +339,18 @@ fn remember_frontmost(previous: &Cell<Option<i32>>) {
     }
 }
 
-fn install_endpoint(
+fn install_text_field(
     content: &NSView,
     gpui_view: &NSView,
     mtm: MainThreadMarker,
+    top: f64,
 ) -> Retained<NSTextField> {
     let endpoint = NSTextField::textFieldWithString(ns_string!(""), mtm);
     let bounds = content.bounds();
     let height = ENDPOINT_FIELD_HEIGHT as f64;
     let x = MARGIN + ENDPOINT_LABEL_WIDTH as f64;
     endpoint.setFrame(NSRect::new(
-        NSPoint::new(x, bounds.size.height - ENDPOINT_TOP - height),
+        NSPoint::new(x, bounds.size.height - top - height),
         NSSize::new((bounds.size.width - x - MARGIN).max(0.0), height),
     ));
     endpoint.setAutoresizingMask(
@@ -266,7 +368,7 @@ fn install_endpoint(
 fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
-    fields: [Option<&NSTextField>; 2],
+    fields: [(Option<&NSTextField>, bool); 4],
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,
@@ -274,7 +376,7 @@ fn install_local_monitor(
 ) -> Option<Retained<AnyObject>> {
     let window = Weak::new(window);
     let gpui_view = Weak::new(gpui_view);
-    let fields = fields.map(|field| field.map(Weak::new));
+    let fields = fields.map(|(field, secure)| (field.map(Weak::new), secure));
     let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
         // AppKit delivers a live NSEvent on the main thread.
         let native = unsafe { event.as_ref() };
@@ -290,8 +392,7 @@ fn install_local_monitor(
             if !editor_visible.get() {
                 let field = fields
                     .iter()
-                    .flatten()
-                    .filter_map(Weak::load)
+                    .filter_map(|(field, _)| field.as_ref().and_then(Weak::load))
                     .find(|field| {
                         if field.isHidden() || !field.isEditable() {
                             return false;
@@ -324,6 +425,19 @@ fn install_local_monitor(
         let composing = editor.as_ref().is_some_and(|editor| editor.hasMarkedText());
         if modifiers == NSEventModifierFlags::Command && !composing {
             if let Some(editor) = editor.as_ref() {
+                if matches!(key, Some(PhysicalKey::C | PhysicalKey::X))
+                    && fields
+                        .iter()
+                        .filter(|(_, secure)| *secure)
+                        .filter_map(|(field, _)| field.as_ref().and_then(Weak::load))
+                        .filter_map(|field| field.currentEditor())
+                        .any(|field_editor| {
+                            Retained::as_ptr(&field_editor).cast::<()>()
+                                == Retained::as_ptr(editor).cast::<()>()
+                        })
+                {
+                    return std::ptr::null_mut();
+                }
                 if edit_shortcut(editor, key) {
                     return std::ptr::null_mut();
                 }
