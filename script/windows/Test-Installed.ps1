@@ -4,7 +4,8 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
     [string]$PackageDirectory,
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
-    [switch]$VerifyHostedPanel
+    [switch]$VerifyHostedPanel,
+    [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck
 )
 
 Set-StrictMode -Version Latest
@@ -142,6 +143,11 @@ try {
                 throw "Installed Freely did not verify native rendering and ONNX Runtime. See $($launch.Report)."
             }
         }
+        if ($ResidentPanelCheck) {
+            . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
+            $residentReport = Join-Path $evidence "freely-$Architecture-resident-panel-$([guid]::NewGuid()).json"
+            Invoke-FreelyResidentSmoke -Executable $app -Directory $evidence -Report $residentReport -Mode $ResidentPanelCheck
+        }
     }
     finally {
         $env:PATH = $originalPath
@@ -161,6 +167,11 @@ try {
     if ($VerifyHostedPanel) {
         $receipt.hostedPanelReport = Split-Path -Leaf $hostedReport
         Write-Host "Installed Freely private host proof: $hostedReport"
+    }
+    if ($ResidentPanelCheck) {
+        $receipt.residentPanelCheck = $ResidentPanelCheck
+        $receipt.residentPanelReport = Split-Path -Leaf $residentReport
+        Write-Host "Installed Freely resident panel proof: $residentReport"
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }

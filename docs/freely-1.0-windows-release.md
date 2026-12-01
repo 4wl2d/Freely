@@ -158,6 +158,21 @@ again to check that the panel exits and Show starts a new one. If a process
 from that panel's Job still runs, the resident host keeps its lease and reports
 unavailable until ownership is clear.
 
+On a disposable Windows profile with an interactive desktop and display sharing
+inactive, run the installed test with `-ResidentPanelCheck Startup`. It opens
+the installed resident preview twice, checks the owned native panel is visible,
+then requests normal window close and verifies both processes exit in each run.
+The option works independently of `-VerifyHostedPanel`.
+
+For idle Hide recovery, use `-ResidentPanelCheck ManualHide` instead. When
+prompted, with the meeting stopped, select **Hide Freely for full-display
+sharing** and confirm **Hide Freely**. The test checks that the original panel
+exited with its retirement code, only the same resident process remains in the
+test Job, and display-sharing status reports ready with zero visible windows.
+It then runs the installed Unlock and Show commands, verifies a different panel
+appears under the same owner, and closes it. Both modes save a separate JSON
+report via `install-smoke/run.json`.
+
 PR CI uses the unsigned Package.ps1 mode to exercise packaging on hosted
 runners. Keep those outputs in the hosted test artifacts. Publish the files
 that passed acceptance only after the release has approval and has been merged.
