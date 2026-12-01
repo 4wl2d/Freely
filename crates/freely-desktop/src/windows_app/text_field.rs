@@ -3,13 +3,16 @@ use super::meeting_context::MAX_CONTEXT_FIELD_BYTES;
 use freely_llm::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES;
 use freely_storage::MeetingContextPreset;
 use std::ops::Range;
+use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
+
+mod tsf;
 
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, ContentMask,
     Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton,
-    Pixels, Point, Rgba, ScrollWheelEvent, Style, TextAlign, TextRun, UTF16Selection,
+    Pixels, Point, Rgba, ScrollWheelEvent, Style, Subscription, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WindowAppearance, WrappedLine,
 };
 
@@ -28,13 +31,14 @@ enum FieldKind {
 
 // Windows Credential Manager accepts at most CRED_MAX_CREDENTIAL_BLOB_SIZE bytes.
 const MAX_SECRET_BYTES: usize = 5 * 512;
+const MAX_QUESTION_BYTES: usize = 8 * 1024;
 
 impl FieldKind {
     fn fits(self, text: &str, retained: usize) -> bool {
         let limit: usize = match self {
             Self::Endpoint => 1024,
             Self::SpeechEndpoint => 2048,
-            Self::Question => 8 * 1024,
+            Self::Question => MAX_QUESTION_BYTES,
             Self::Instructions => MeetingContextPreset::MAX_INSTRUCTIONS_BYTES,
             Self::MeetingNotes | Self::PinnedFacts => MAX_CONTEXT_FIELD_BYTES,
             Self::Secret => MAX_SECRET_BYTES,
@@ -117,10 +121,14 @@ pub(super) struct TextField {
     anchor: usize,
     caret: usize,
     marked: Option<MarkedText>,
-    layout: Option<FieldLayout>,
+    layout: Option<Rc<FieldLayout>>,
     scroll: Pixels,
     dragging: bool,
     reveal_caret: bool,
+    tsf: Option<tsf::Document>,
+    tsf_underline: Option<Range<usize>>,
+    tsf_focus: Option<[Subscription; 3]>,
+    tsf_unavailable: bool,
 }
 
 impl EventEmitter<SubmitQuestion> for TextField {}
@@ -163,7 +171,7 @@ impl TextField {
     }
 
     pub(super) fn committed_value(&self) -> Option<&str> {
-        (!self.kind.is_secret() && self.marked.is_none()).then_some(self.value.as_str())
+        (!self.kind.is_secret() && !self.composing()).then_some(self.value.as_str())
     }
 
     pub(super) fn secret(cx: &mut Context<Self>) -> Self {
@@ -217,6 +225,10 @@ impl TextField {
             scroll: px(0.),
             dragging: false,
             reveal_caret: false,
+            tsf: None,
+            tsf_underline: None,
+            tsf_focus: None,
+            tsf_unavailable: false,
         }
     }
 
@@ -243,12 +255,11 @@ impl TextField {
     }
 
     pub(super) fn question_to_send(&self) -> Option<&str> {
-        self.kind
-            .question_to_send(&self.value, self.marked.is_some())
+        self.kind.question_to_send(&self.value, self.composing())
     }
 
     pub(super) fn composing(&self) -> bool {
-        self.marked.is_some()
+        self.marked.is_some() || self.tsf.as_ref().is_some_and(tsf::Document::blocks_submit)
     }
 
     pub(super) fn set(&mut self, value: String, cx: &mut Context<Self>) {
@@ -269,11 +280,70 @@ impl TextField {
         };
         self.anchor = self.caret;
         self.marked = None;
+        self.tsf_underline = None;
         self.layout = None;
         self.scroll = px(0.);
         self.dragging = false;
         self.reveal_caret = false;
+        self.changed(cx);
+    }
+
+    fn native_snapshot(&self) -> tsf::Snapshot {
+        tsf::Snapshot {
+            text: self.value.clone(),
+            anchor: self.anchor,
+            caret: self.caret,
+            underlined: self.tsf_underline.clone(),
+        }
+    }
+
+    fn changed(&self, cx: &mut Context<Self>) {
+        if let Some(document) = &self.tsf {
+            document.sync_from_view(self.native_snapshot(), None);
+        }
         cx.notify();
+    }
+
+    fn accept_tsf_snapshot(&mut self, snapshot: tsf::Snapshot, cx: &mut Context<Self>) {
+        self.value = snapshot.text;
+        self.anchor = snapshot.anchor;
+        self.caret = snapshot.caret;
+        self.tsf_underline = snapshot.underlined;
+        self.layout = None;
+        cx.notify();
+    }
+
+    fn open_tsf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tsf.as_ref().is_some_and(tsf::Document::live)
+            || self.marked.is_some()
+            || self.tsf_unavailable
+        {
+            return;
+        }
+        self.close_tsf(cx);
+        if self.focus.is_focused(window) && window.is_window_active() {
+            match tsf::Document::open(self.native_snapshot(), window, cx) {
+                Ok(document) => self.tsf = document,
+                Err(error) => {
+                    self.tsf_unavailable = true;
+                    tracing::warn!(
+                        hresult = error.code().0,
+                        "question text services unavailable"
+                    );
+                }
+            }
+        }
+    }
+
+    fn close_tsf(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.tsf.take().and_then(tsf::Document::close) {
+            self.accept_tsf_snapshot(snapshot, cx);
+        }
+    }
+
+    pub(super) fn deactivate_tsf(&mut self, cx: &mut Context<Self>) {
+        self.close_tsf(cx);
+        self.tsf_unavailable = false;
     }
 
     fn selection(&self) -> Range<usize> {
@@ -338,7 +408,7 @@ impl TextField {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         // Let the platform input handler own keys while it is composing text.
-        if self.marked.is_some() || modifiers.alt {
+        if self.composing() || modifiers.alt {
             return;
         }
         if self.kind.is_secret()
@@ -460,7 +530,7 @@ impl TextField {
             }
         }
         cx.stop_propagation();
-        cx.notify();
+        self.changed(cx);
     }
 }
 
@@ -527,6 +597,9 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tsf.as_ref().is_some_and(tsf::Document::blocks_submit) {
+            return;
+        }
         if range.is_none() {
             if self.finish_composition(text) {
                 cx.notify();
@@ -538,7 +611,7 @@ impl EntityInputHandler for TextField {
             }
         }
         if self.edit(self.edit_range(range), text) {
-            cx.notify();
+            self.changed(cx);
         }
     }
 
@@ -595,17 +668,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
         let range = utf8_range(&self.value, range);
-        let start = layout.position(range.start);
-        let end = layout.position(range.end);
-        let (left, right) = if start.y == end.y {
-            (start.x.min(end.x), start.x.max(end.x) + px(1.))
-        } else {
-            (layout.bounds.left(), layout.bounds.right())
-        };
-        Some(Bounds::from_corners(
-            point(left, start.y),
-            point(right, end.y + layout.line_height),
-        ))
+        Some(layout.text_bounds(range))
     }
 
     fn character_index_for_point(
@@ -625,6 +688,27 @@ fn answer_suffix<'a>(current: &str, next: &'a str, same_identity: bool) -> Optio
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == FieldKind::Question {
+            if self.tsf_focus.is_none() {
+                self.tsf_focus = Some([
+                    cx.on_focus(&self.focus, window, Self::open_tsf),
+                    cx.on_focus_out(&self.focus, window, |field, _, _, cx| {
+                        field.deactivate_tsf(cx)
+                    }),
+                    cx.observe_window_activation(window, |field, window, cx| {
+                        if window.is_window_active() {
+                            field.open_tsf(window, cx);
+                        } else {
+                            field.deactivate_tsf(cx);
+                        }
+                    }),
+                ]);
+            }
+            self.open_tsf(window, cx);
+            if let Some(snapshot) = self.tsf.as_ref().and_then(tsf::Document::pending_snapshot) {
+                self.accept_tsf_snapshot(snapshot, cx);
+            }
+        }
         let contrast = Palette::current(cx);
         let border = match (contrast, window.appearance()) {
             (Some(colors), _) => colors.text,
@@ -660,20 +744,24 @@ impl Render for TextField {
                 MouseButton::Left,
                 cx.listener(|field, event: &gpui::MouseDownEvent, window, cx| {
                     field.focus.focus(window);
+                    if field.tsf.as_ref().is_some_and(tsf::Document::blocks_submit) {
+                        field.close_tsf(cx);
+                        return;
+                    }
                     field.caret = field.index_at(event.position);
                     if !event.modifiers.shift {
                         field.anchor = field.caret;
                     }
                     field.dragging = true;
                     field.reveal_caret = field.kind.scrollable();
-                    cx.notify();
+                    field.changed(cx);
                 }),
             )
             .on_mouse_move(cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
                 if field.dragging && event.pressed_button == Some(MouseButton::Left) {
                     field.caret = field.index_at(event.position);
                     field.reveal_caret = field.kind.scrollable();
-                    cx.notify();
+                    field.changed(cx);
                 }
             }))
             .on_mouse_up(
@@ -718,6 +806,17 @@ struct FieldLayout {
 }
 
 impl FieldLayout {
+    fn text_bounds(&self, range: Range<usize>) -> Bounds<Pixels> {
+        let start = self.position(range.start);
+        let end = self.position(range.end);
+        let (left, right) = if start.y == end.y {
+            (start.x.min(end.x), start.x.max(end.x) + px(1.))
+        } else {
+            (self.bounds.left(), self.bounds.right())
+        };
+        Bounds::from_corners(point(left, start.y), point(right, end.y + self.line_height))
+    }
+
     fn max_scroll(&self) -> Pixels {
         (self.content_height - self.bounds.size.height).max(px(0.))
     }
@@ -899,7 +998,10 @@ impl Element for FieldText {
         });
         let runs = field_runs(
             run,
-            field.marked.as_ref().map(|marked| &marked.range),
+            field
+                .tsf_underline
+                .as_ref()
+                .or_else(|| field.marked.as_ref().map(|marked| &marked.range)),
             selected,
         );
         let line_height = window.line_height();
@@ -962,7 +1064,7 @@ impl Element for FieldText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(layout) = prepaint.take() else {
+        let Some(layout) = prepaint.take().map(Rc::new) else {
             return;
         };
         let field = self.0.read(cx);
@@ -1000,9 +1102,21 @@ impl Element for FieldText {
                 ));
             }
         });
+        let visible = window.content_mask().bounds.intersect(&bounds);
+        let scale = window.scale_factor();
         self.0.update(cx, |field, _| {
             field.scroll = bounds.top() - layout.origin.y;
             field.reveal_caret = false;
+            if let Some(document) = &field.tsf {
+                document.sync_from_view(
+                    field.native_snapshot(),
+                    Some(tsf::Geometry {
+                        layout: layout.clone(),
+                        visible,
+                        scale,
+                    }),
+                );
+            }
             field.layout = Some(layout);
         });
     }

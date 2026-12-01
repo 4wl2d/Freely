@@ -43,6 +43,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
+windows-core = "0.62"
 windows = { workspace = true, features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Security_Authorization",
@@ -50,12 +51,15 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_TextServices",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

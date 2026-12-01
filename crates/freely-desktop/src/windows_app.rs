@@ -1646,6 +1646,9 @@ impl SetupWindow {
             .filter(|active| active.expanded && !active.confirm_end && !active.saving)
         {
             active.expanded = false;
+            if let Some(question) = &active.question {
+                question.input.update(cx, TextField::deactivate_tsf);
+            }
             self.remember_expanded_size(window);
             resize_to_compact(window);
             cx.notify();
@@ -1768,7 +1771,7 @@ impl SetupWindow {
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.meeting.as_ref())
-            .filter(|meeting| !meeting.confirm_end)
+            .filter(|meeting| meeting.expanded && !meeting.confirm_end)
             .and_then(|meeting| meeting.question.as_ref())
             .and_then(|question| question.input.read(cx).question_to_send())
             .map(str::to_owned);
