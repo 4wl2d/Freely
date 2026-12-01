@@ -3,6 +3,7 @@ use crate::gemini::GeminiError;
 use crate::local_answer::LocalAnswerError;
 use crate::oauth::OAuthError;
 use crate::openai::OpenAiError;
+use crate::xai::XaiCatalogError;
 use freely_storage::XaiReasoningEffort;
 use parking_lot::Mutex;
 use std::future::Future;
@@ -244,6 +245,8 @@ pub enum LlmError {
     #[error(transparent)]
     Xai(#[from] XaiError),
     #[error(transparent)]
+    XaiCatalog(#[from] XaiCatalogError),
+    #[error(transparent)]
     OpenAi(#[from] OpenAiError),
     #[error(transparent)]
     Anthropic(#[from] AnthropicError),
@@ -270,6 +273,7 @@ impl LlmError {
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
             Self::Gemini(_) => Cf::GeminiRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
+            Self::XaiCatalog(_) => Cf::XaiCatalogFailed,
             Self::Xai(e) => match e {
                 XaiError::Unauthorized { status } => Cf::XaiUnauthorized(*status),
                 XaiError::Server { status } => Cf::XaiServer(*status),

@@ -16,10 +16,11 @@ use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 const PAGE_SIZE: usize = 10;
-const PROVIDERS: [ApiAnswerProvider; 3] = [
+const PROVIDERS: [ApiAnswerProvider; 4] = [
     ApiAnswerProvider::OpenAi,
     ApiAnswerProvider::Anthropic,
     ApiAnswerProvider::Gemini,
+    ApiAnswerProvider::Xai,
 ];
 
 #[derive(Clone, Copy)]

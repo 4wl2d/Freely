@@ -38,6 +38,7 @@ pub enum ApiAnswerProvider {
     OpenAi,
     Anthropic,
     Gemini,
+    Xai,
 }
 
 impl ApiAnswerProvider {
@@ -46,6 +47,7 @@ impl ApiAnswerProvider {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Google Gemini",
+            Self::Xai => "xAI Grok",
         }
     }
 }

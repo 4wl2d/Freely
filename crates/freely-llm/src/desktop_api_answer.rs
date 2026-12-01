@@ -1,7 +1,8 @@
 use crate::{
     AnthropicConfiguration, AnthropicMessagesProvider, CredentialStoring, GeminiConfiguration,
     GeminiProvider, LlmError, LlmEvent, LlmIncompleteReason, LlmProviding, LlmRequest,
-    OpenAiConfiguration, OpenAiResponsesProvider, SharedRequestBudget,
+    OpenAiConfiguration, OpenAiResponsesProvider, SharedRequestBudget, XaiConfiguration,
+    XaiResponsesProvider,
 };
 use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
 use std::sync::Arc;
@@ -41,6 +42,7 @@ fn provider_id(provider: ApiAnswerProvider) -> &'static str {
         ApiAnswerProvider::OpenAi => "openai",
         ApiAnswerProvider::Anthropic => "anthropic",
         ApiAnswerProvider::Gemini => "gemini",
+        ApiAnswerProvider::Xai => "xai",
     }
 }
 
@@ -89,6 +91,13 @@ impl DesktopApiAnswerConnection {
             .into_iter()
             .map(|model| model.id)
             .collect()),
+            ApiAnswerProvider::Xai => Ok(XaiResponsesProvider::new(
+                self.credentials.clone(),
+                XaiConfiguration::default(),
+                budget,
+            )
+            .models()
+            .await?),
         }
     }
 
@@ -172,6 +181,22 @@ impl DesktopApiAnswerConnection {
                     config.detailed_output_tokens = limit;
                 }
                 Arc::new(GeminiProvider::new(
+                    self.credentials.clone(),
+                    config,
+                    budget,
+                ))
+            }
+            ApiAnswerProvider::Xai => {
+                let mut config = XaiConfiguration {
+                    model: model.to_owned(),
+                    max_retries: 0,
+                    ..XaiConfiguration::default()
+                };
+                if let Some(limit) = sample_limit {
+                    config.normal_output_tokens = limit;
+                    config.detailed_output_tokens = limit;
+                }
+                Arc::new(XaiResponsesProvider::new(
                     self.credentials.clone(),
                     config,
                     budget,
