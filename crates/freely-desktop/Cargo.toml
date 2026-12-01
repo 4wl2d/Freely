@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-whisper-local = ["freely-stt/whisper", "freely-platform-win/whisper-local"]
+whisper-local = [
+    "freely-stt/whisper",
+    "freely-platform-mac/whisper-local",
+    "freely-platform-win/whisper-local",
+]
 
 [dependencies]
 freely-core = { path = "../freely-core" }

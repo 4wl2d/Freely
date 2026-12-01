@@ -36,6 +36,30 @@ fn main() -> anyhow::Result<()> {
             anyhow::ensure!(args.next().is_none(), "unexpected Core ML worker arguments");
             Ok(freely_platform_mac::run_coreml_worker(model)?)
         }
+        #[cfg(feature = "whisper-local")]
+        Some(flag) if flag == freely_platform_mac::WHISPER_WORKER_FLAG => {
+            let model = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Whisper worker needs a model directory"))?;
+            let model_id = args
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .ok_or_else(|| anyhow::anyhow!("Whisper worker needs an exact model ID"))?;
+            let language = args
+                .next()
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Invalid Whisper worker language"))
+                })
+                .transpose()?;
+            anyhow::ensure!(args.next().is_none(), "unexpected Whisper worker arguments");
+            Ok(freely_platform_mac::run_whisper_worker(
+                model,
+                &model_id,
+                language.as_deref(),
+            )?)
+        }
         _ => anyhow::bail!("unexpected session service arguments"),
     }
 }

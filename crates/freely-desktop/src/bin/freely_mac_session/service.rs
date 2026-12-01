@@ -512,7 +512,7 @@ impl Speech {
             ResolvedLocalSpeech::Parakeet(installer) => Ok(Self::parakeet(installer, executable)),
             #[cfg(feature = "whisper-local")]
             whisper @ ResolvedLocalSpeech::Whisper { .. } => {
-                let engine = Arc::new(whisper.new_whisper_engine(Some(language))?);
+                let engine = Arc::new(whisper.new_whisper_process(executable, Some(language))?);
                 Ok(Self::new(engine, None))
             }
             #[cfg(not(feature = "whisper-local"))]

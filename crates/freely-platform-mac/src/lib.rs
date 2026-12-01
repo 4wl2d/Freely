@@ -19,6 +19,8 @@ pub mod screen_capture;
 
 #[cfg(target_os = "macos")]
 pub use coreml_process::{run_coreml_worker, CoreMlProcessEngine, CoreMlWorkerIncidents};
+#[cfg(all(target_os = "macos", feature = "whisper-local"))]
+pub use coreml_process::{run_whisper_worker, MacSpeechProcessEngine, WHISPER_WORKER_FLAG};
 #[cfg(target_os = "macos")]
 pub use coreml_tdt::CoreMlTdtEngine;
 #[cfg(target_os = "macos")]

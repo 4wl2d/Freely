@@ -1,8 +1,11 @@
 use crate::CoreMlTdtEngine;
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
+#[cfg(feature = "whisper-local")]
+use freely_stt::whisper_cpp::{normalize_whisper_language, WhisperCppEngine};
+#[cfg(feature = "whisper-local")]
+use freely_stt::whisper_models::{whisper_models, WhisperModel};
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
 use parking_lot::Mutex;
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
 use std::net::Shutdown;
@@ -17,15 +20,77 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const WORKER_FLAG: &str = "--coreml-worker";
-const MAX_PCM_BYTES: usize = MAX_MODEL_SAMPLES * size_of::<f32>();
+#[cfg(feature = "whisper-local")]
+pub const WHISPER_WORKER_FLAG: &str = "--internal-whisper-worker";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const PCM_CHUNK_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
-// Cold Neural Engine compilation can take more than nine seconds for the encoder alone.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
-const DECODE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_millis(32);
+
+struct WorkerLimits {
+    max_samples: usize,
+    load_timeout: Duration,
+    decode_timeout: Duration,
+}
+
+const COREML_LIMITS: WorkerLimits = WorkerLimits {
+    max_samples: MAX_MODEL_SAMPLES,
+    // Cold Neural Engine compilation can take more than nine seconds for the encoder alone.
+    load_timeout: Duration::from_secs(45),
+    decode_timeout: Duration::from_secs(5),
+};
+
+#[cfg(feature = "whisper-local")]
+const WHISPER_LIMITS: WorkerLimits = WorkerLimits {
+    max_samples: 30 * freely_stt::tdt::SAMPLE_RATE,
+    load_timeout: Duration::from_secs(90),
+    decode_timeout: Duration::from_secs(45),
+};
+
+enum WorkerBackend {
+    CoreMl,
+    #[cfg(feature = "whisper-local")]
+    Whisper {
+        model_id: String,
+        language: Option<&'static str>,
+    },
+}
+
+impl WorkerBackend {
+    fn configure(&self, command: &mut Command, model_dir: &Path) {
+        match self {
+            Self::CoreMl => {
+                // Re-enter the fixture through libtest on the same worker socket.
+                #[cfg(test)]
+                if model_dir == Path::new(tests::WORKER_FIXTURE_TEST) {
+                    command
+                        .env(tests::WORKER_FIXTURE_ENV, "1")
+                        .arg("--exact")
+                        .arg(model_dir);
+                    return;
+                }
+                command.arg(WORKER_FLAG).arg(model_dir);
+            }
+            #[cfg(feature = "whisper-local")]
+            Self::Whisper { model_id, language } => {
+                command
+                    .arg(WHISPER_WORKER_FLAG)
+                    .arg(model_dir)
+                    .arg(model_id)
+                    .args(*language);
+            }
+        }
+    }
+
+    fn limits(&self) -> &'static WorkerLimits {
+        match self {
+            Self::CoreMl => &COREML_LIMITS,
+            #[cfg(feature = "whisper-local")]
+            Self::Whisper { .. } => &WHISPER_LIMITS,
+        }
+    }
+}
 
 const READY: u8 = 1;
 const DECODE: u8 = 2;
@@ -48,21 +113,27 @@ struct Header {
 }
 
 fn invalid_protocol() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid Core ML worker message")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid local speech worker message",
+    )
 }
 
 fn check_deadline(deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Core ML worker deadline elapsed",
+            "local speech worker deadline elapsed",
         ));
     }
     Ok(())
 }
 
 fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "Core ML worker interrupted")
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "local speech worker interrupted",
+    )
 }
 
 fn retryable_io(error: &io::Error) -> bool {
@@ -206,6 +277,7 @@ struct WorkerProcess {
     child: Child,
     stream: UnixStream,
     next_id: u64,
+    limits: &'static WorkerLimits,
 }
 
 enum DecodeIpcError {
@@ -241,12 +313,12 @@ impl DecodeIpcError {
 }
 
 impl WorkerProcess {
-    fn spawn(executable: &Path, model_dir: &Path) -> io::Result<Self> {
+    fn spawn(executable: &Path, model_dir: &Path, backend: &WorkerBackend) -> io::Result<Self> {
         let executable = executable.canonicalize()?;
         if executable != std::env::current_exe()?.canonicalize()? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Core ML worker must be the current executable",
+                "local speech worker must be the current executable",
             ));
         }
         let (parent, child) = UnixStream::pair()?;
@@ -254,17 +326,8 @@ impl WorkerProcess {
         parent.set_write_timeout(Some(POLL_INTERVAL))?;
         let mut command = Command::new(executable);
         command.env_clear();
-        let args = [OsStr::new(WORKER_FLAG), model_dir.as_os_str()];
-        // Re-enter the fixture through libtest on the same worker socket.
-        #[cfg(test)]
-        let args = if model_dir == Path::new(tests::WORKER_FIXTURE_TEST) {
-            command.env(tests::WORKER_FIXTURE_ENV, "1");
-            [OsStr::new("--exact"), model_dir.as_os_str()]
-        } else {
-            args
-        };
+        backend.configure(&mut command, model_dir);
         let child = command
-            .args(args)
             .stdin(Stdio::from(OwnedFd::from(child)))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -273,11 +336,12 @@ impl WorkerProcess {
             child,
             stream: parent,
             next_id: 1,
+            limits: backend.limits(),
         })
     }
 
     fn wait_until_ready(&mut self, aborted: impl Fn() -> bool) -> io::Result<()> {
-        let deadline = Instant::now() + LOAD_TIMEOUT;
+        let deadline = Instant::now() + self.limits.load_timeout;
         let ready = receive_frame(&mut self.stream, 0, |_| {
             if aborted() {
                 return Err(interrupted());
@@ -288,7 +352,7 @@ impl WorkerProcess {
             return Ok(());
         }
         if ready.kind == FAILED && ready.id == 0 {
-            return Err(io::Error::other("Core ML worker could not load model"));
+            return Err(io::Error::other("local speech worker could not load model"));
         }
         Err(invalid_protocol())
     }
@@ -311,7 +375,7 @@ impl WorkerProcess {
         )
         .map_err(DecodeIpcError::WriteRequest)?;
 
-        let decode_deadline = Instant::now() + DECODE_TIMEOUT;
+        let decode_deadline = Instant::now() + self.limits.decode_timeout;
         let mut cancel_deadline = None;
         let reply = receive_frame(&mut self.stream, MAX_RESPONSE_BYTES, |stream| {
             if cancelled() && cancel_deadline.is_none() {
@@ -334,7 +398,7 @@ impl WorkerProcess {
             CANCELLED if reply.payload.is_empty() => return Ok(Err(SttError::Cancelled)),
             FAILED if reply.payload.is_empty() => {
                 return Ok(Err(SttError::InferenceFailed(
-                    "Core ML worker inference failed".into(),
+                    "local speech worker inference failed".into(),
                 )))
             }
             _ => Err(invalid_protocol()),
@@ -361,16 +425,18 @@ impl Drop for WorkerProcess {
 
 /// Native inference in one supervised child shared by both sources.
 ///
-/// Core ML can retain process memory after every model is released. Ending
-/// this worker process on session stop releases its address space.
-pub struct CoreMlProcessEngine {
+/// Ending the worker releases the model and its native allocations on session stop.
+pub struct MacSpeechProcessEngine {
     model_dir: PathBuf,
     executable: PathBuf,
+    backend: WorkerBackend,
     worker: Mutex<Option<WorkerProcess>>,
     pid: AtomicU32,
     unloads: AtomicUsize,
     incidents: Mutex<CoreMlWorkerIncidents>,
 }
+
+pub type CoreMlProcessEngine = MacSpeechProcessEngine;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CoreMlWorkerIncidents {
@@ -421,11 +487,38 @@ impl CoreMlWorkerIncidents {
     }
 }
 
-impl CoreMlProcessEngine {
+impl MacSpeechProcessEngine {
     pub fn new(model_dir: impl AsRef<Path>, executable: impl AsRef<Path>) -> Self {
+        Self::with_backend(
+            model_dir.as_ref(),
+            executable.as_ref(),
+            WorkerBackend::CoreMl,
+        )
+    }
+
+    #[cfg(feature = "whisper-local")]
+    pub fn new_whisper(
+        model: &WhisperModel,
+        model_dir: &Path,
+        executable: &Path,
+        language: Option<&str>,
+    ) -> Result<Self, SttError> {
+        validate_whisper_path(model_dir)?;
+        Ok(Self::with_backend(
+            model_dir,
+            executable,
+            WorkerBackend::Whisper {
+                model_id: model.manifest().id.clone(),
+                language: normalize_whisper_language(language)?,
+            },
+        ))
+    }
+
+    fn with_backend(model_dir: &Path, executable: &Path, backend: WorkerBackend) -> Self {
         Self {
-            model_dir: model_dir.as_ref().to_owned(),
-            executable: executable.as_ref().to_owned(),
+            model_dir: model_dir.to_owned(),
+            executable: executable.to_owned(),
+            backend,
             worker: Mutex::new(None),
             pid: AtomicU32::new(0),
             unloads: AtomicUsize::new(0),
@@ -468,8 +561,8 @@ impl CoreMlProcessEngine {
             }
             self.remove_worker(worker);
         }
-        let mut active =
-            WorkerProcess::spawn(&self.executable, &self.model_dir).map_err(|error| {
+        let mut active = WorkerProcess::spawn(&self.executable, &self.model_dir, &self.backend)
+            .map_err(|error| {
                 self.incidents.lock().spawn_failed += 1;
                 SttError::LoadFailed(error.to_string())
             })?;
@@ -495,7 +588,7 @@ impl CoreMlProcessEngine {
     }
 }
 
-impl SpeechEngine for CoreMlProcessEngine {
+impl SpeechEngine for MacSpeechProcessEngine {
     fn ensure_loaded(&self) -> Result<(), SttError> {
         self.ensure_worker(&mut self.worker.lock(), || self.unloading())
     }
@@ -526,7 +619,11 @@ impl SpeechEngine for CoreMlProcessEngine {
     }
 
     fn backend_name(&self) -> &'static str {
-        "coreml-process-tdt-v3"
+        match self.backend {
+            WorkerBackend::CoreMl => "coreml-process-tdt-v3",
+            #[cfg(feature = "whisper-local")]
+            WorkerBackend::Whisper { .. } => "whisper-process-cpu",
+        }
     }
 
     fn transcribe(
@@ -538,11 +635,20 @@ impl SpeechEngine for CoreMlProcessEngine {
         if cancelled() {
             return Err(SttError::Cancelled);
         }
-        if samples.is_empty() || samples.len() > MAX_MODEL_SAMPLES {
+        let max_samples = self.backend.limits().max_samples;
+        if samples.is_empty() || samples.len() > max_samples {
             return Err(SttError::InvalidWindow(format!(
-                "expected 1..={MAX_MODEL_SAMPLES} samples, got {}",
+                "expected 1..={max_samples} samples, got {}",
                 samples.len()
             )));
+        }
+        #[cfg(feature = "whisper-local")]
+        if matches!(self.backend, WorkerBackend::Whisper { .. })
+            && samples.iter().any(|sample| !sample.is_finite())
+        {
+            return Err(SttError::InvalidWindow(
+                "Expected finite 16 kHz audio.".into(),
+            ));
         }
         let mut worker = self.worker.lock();
         self.ensure_worker(&mut worker, &cancelled)?;
@@ -583,10 +689,11 @@ fn read_requests(
     mut stream: UnixStream,
     requests: mpsc::SyncSender<Job>,
     active: &ActiveJob,
+    max_samples: usize,
 ) -> io::Result<()> {
     let mut last_id = 0;
     loop {
-        let header = receive_header(&mut stream, MAX_PCM_BYTES, &mut |_| Ok(()))?;
+        let header = receive_header(&mut stream, max_samples * size_of::<f32>(), &mut |_| Ok(()))?;
         match header.kind {
             DECODE if header.id > last_id && header.length != 0 && header.length % 4 == 0 => {
                 if active.lock().is_some() {
@@ -619,6 +726,7 @@ fn read_requests(
 fn serve(
     mut stream: UnixStream,
     engine: &dyn SpeechEngine,
+    max_samples: usize,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<(), SttError> {
     stream.set_write_timeout(Some(POLL_INTERVAL))?;
@@ -629,9 +737,9 @@ fn serve(
     let read_active = active.clone();
     let read_stopping = stopping.clone();
     let control = thread::Builder::new()
-        .name("coreml-control".into())
+        .name("local-speech-control".into())
         .spawn(move || {
-            let result = read_requests(reader, requests, &read_active);
+            let result = read_requests(reader, requests, &read_active, max_samples);
             if let Some((_, cancelled)) = read_active.lock().as_ref() {
                 cancelled.store(true, Ordering::Release);
             }
@@ -683,7 +791,7 @@ fn serve(
     let _ = stream.shutdown(Shutdown::Both);
     let read_result = control
         .join()
-        .map_err(|_| io::Error::other("Core ML control thread failed"))?;
+        .map_err(|_| io::Error::other("local speech control thread failed"))?;
     result?;
     match read_result {
         Ok(()) => Ok(()),
@@ -695,6 +803,39 @@ fn serve(
 /// Run the private worker entry point before starting the app or its runtime.
 /// The parent connects an anonymous UNIX socket to descriptor zero.
 pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
+    run_owned_worker(&CoreMlTdtEngine::new(model_dir), &COREML_LIMITS)
+}
+
+#[cfg(feature = "whisper-local")]
+pub fn run_whisper_worker(
+    model_dir: impl AsRef<Path>,
+    model_id: &str,
+    language: Option<&str>,
+) -> Result<(), SttError> {
+    let model_dir = model_dir.as_ref();
+    validate_whisper_path(model_dir)?;
+    let model = whisper_models()
+        .map_err(|_| SttError::InvalidManifest("Could not read the Whisper catalog.".into()))?
+        .iter()
+        .find(|model| model.manifest().id == model_id)
+        .ok_or_else(|| SttError::InvalidManifest("Unknown Whisper model ID.".into()))?;
+    let engine = WhisperCppEngine::new(model, model_dir, language)?;
+    run_owned_worker(&engine, &WHISPER_LIMITS)
+}
+
+#[cfg(feature = "whisper-local")]
+fn validate_whisper_path(model_dir: &Path) -> Result<(), SttError> {
+    if !model_dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Whisper worker model path must be absolute",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn run_owned_worker(engine: &dyn SpeechEngine, limits: &WorkerLimits) -> Result<(), SttError> {
     // Own a distinct descriptor. It cannot be inherited by another process.
     let fd = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
     if fd < 0 {
@@ -704,7 +845,7 @@ pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
     if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
         return Err(invalid_protocol().into());
     }
-    serve(stream, &CoreMlTdtEngine::new(model_dir), || {
+    serve(stream, engine, limits.max_samples, || {
         // The owning app has disconnected. Exit even if native model load or
         // prediction is stuck and cannot reach a cooperative cancellation check.
         unsafe { libc::_exit(0) }
@@ -715,6 +856,8 @@ pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    const COREML_PCM_BYTES: usize = MAX_MODEL_SAMPLES * size_of::<f32>();
 
     pub(super) const WORKER_FIXTURE_TEST: &str =
         "coreml_process::tests::worker_exit_during_decode_allows_fresh_audio";
@@ -854,6 +997,71 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "whisper-local")]
+    #[test]
+    fn whisper_worker_keeps_the_exact_multilingual_model_and_language() {
+        let dir = Path::new("/freely-fixture-model");
+        let executable = Path::new("FreelySession");
+        let model = whisper_models()
+            .unwrap()
+            .iter()
+            .find(|model| model.is_fast_recommendation())
+            .unwrap();
+        let engine =
+            MacSpeechProcessEngine::new_whisper(model, dir, executable, Some("ru-RU")).unwrap();
+        let mut command = Command::new(executable);
+        engine.backend.configure(&mut command, dir);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new(WHISPER_WORKER_FLAG),
+                dir.as_os_str(),
+                std::ffi::OsStr::new(&model.manifest().id),
+                std::ffi::OsStr::new("ru"),
+            ]
+        );
+        assert_eq!(engine.worker_pid(), None);
+        assert!(matches!(
+            run_whisper_worker(dir, "whisper-base.en", None),
+            Err(SttError::InvalidManifest(_))
+        ));
+    }
+
+    #[cfg(feature = "whisper-local")]
+    #[test]
+    fn whisper_socket_carries_full_windows_and_rejects_larger_frames() {
+        let (mut parent, child) = pair();
+        let serving = thread::spawn(move || {
+            serve(
+                child,
+                &TestEngine::ExitOnSentinelAudio,
+                WHISPER_LIMITS.max_samples,
+                || {},
+            )
+        });
+        assert_eq!(receive(&mut parent).kind, READY);
+        send_pcm(
+            &mut parent,
+            1,
+            &vec![0.0; 30 * 16_000],
+            Instant::now() + Duration::from_secs(2),
+            &|| false,
+        )
+        .unwrap();
+        let reply = receive(&mut parent);
+        assert_eq!((reply.kind, reply.id), (TRANSCRIPT, 1));
+
+        let oversized_bytes = (30 * 16_000 + 1) * size_of::<f32>();
+        parent
+            .write_all(&make_header(DECODE, 2, oversized_bytes).unwrap())
+            .unwrap();
+        assert!(matches!(
+            serving.join().unwrap(),
+            Err(SttError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
     #[test]
     fn worker_exit_during_decode_allows_fresh_audio() {
         if std::env::var_os(WORKER_FIXTURE_ENV).is_some() {
@@ -861,6 +1069,7 @@ mod tests {
             serve(
                 UnixStream::from(socket),
                 &TestEngine::ExitOnSentinelAudio,
+                COREML_LIMITS.max_samples,
                 || {},
             )
             .unwrap();
@@ -895,8 +1104,14 @@ mod tests {
     fn active_cancellation_preserves_worker_for_next_request() {
         let (mut parent, child) = pair();
         let (entered, started) = mpsc::channel();
-        let serving =
-            thread::spawn(move || serve(child, &TestEngine::AwaitCancellation(entered), || {}));
+        let serving = thread::spawn(move || {
+            serve(
+                child,
+                &TestEngine::AwaitCancellation(entered),
+                COREML_LIMITS.max_samples,
+                || {},
+            )
+        });
         let ready = receive(&mut parent);
         assert_eq!((ready.kind, ready.id), (READY, 0));
 
@@ -921,9 +1136,9 @@ mod tests {
         let (mut parent, mut child) = pair();
         let mut header = [0; HEADER_LEN];
         header[0] = DECODE;
-        header[9..].copy_from_slice(&((MAX_PCM_BYTES as u32) + 1).to_le_bytes());
+        header[9..].copy_from_slice(&((COREML_PCM_BYTES as u32) + 1).to_le_bytes());
         parent.write_all(&header).unwrap();
-        let result = receive_frame(&mut child, MAX_PCM_BYTES, |_| Ok(()));
+        let result = receive_frame(&mut child, COREML_PCM_BYTES, |_| Ok(()));
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
 
@@ -944,7 +1159,7 @@ mod tests {
             )
             .unwrap();
         });
-        let header = receive_header(&mut child, MAX_PCM_BYTES, &mut |_| Ok(())).unwrap();
+        let header = receive_header(&mut child, COREML_PCM_BYTES, &mut |_| Ok(())).unwrap();
         assert_eq!((header.kind, header.id), (DECODE, 7));
         assert_eq!(header.length, size_of_val(expected.as_slice()));
         assert_eq!(receive_pcm(&mut child, header.length).unwrap(), expected);
@@ -957,9 +1172,14 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (disconnect, disconnected) = mpsc::channel();
         let serving = thread::spawn(move || {
-            serve(child, &TestEngine::AwaitCancellation(entered), move || {
-                let _ = disconnect.send(());
-            })
+            serve(
+                child,
+                &TestEngine::AwaitCancellation(entered),
+                COREML_LIMITS.max_samples,
+                move || {
+                    let _ = disconnect.send(());
+                },
+            )
         });
         assert_eq!(receive(&mut parent).kind, READY);
         send(&mut parent, DECODE, 1, &1.0f32.to_le_bytes());

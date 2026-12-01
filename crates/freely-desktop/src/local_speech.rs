@@ -106,13 +106,14 @@ impl ResolvedLocalSpeech {
         Ok(())
     }
 
-    /// Constructs the lazy engine inside an owned speech worker. Loading and
-    /// hash verification remain the engine's responsibility.
-    #[cfg(feature = "whisper-local")]
-    pub fn new_whisper_engine(
+    /// Constructs the parent side of the owned speech worker. The child
+    /// verifies the manifest and loads the weights before capture starts.
+    #[cfg(all(target_os = "macos", feature = "whisper-local"))]
+    pub fn new_whisper_process(
         &self,
+        executable: &Path,
         speech_language: Option<&str>,
-    ) -> Result<freely_stt::whisper_cpp::WhisperCppEngine> {
+    ) -> Result<freely_platform_mac::MacSpeechProcessEngine> {
         let Self::Whisper { model, installer } = self else {
             anyhow::bail!("The selected local speech engine is Parakeet.");
         };
@@ -122,7 +123,13 @@ impl ResolvedLocalSpeech {
             "Install the selected Whisper model {} in Speech settings before starting a local session.",
             model.manifest().id
         );
-        freely_stt::whisper_cpp::WhisperCppEngine::new(model, directory, speech_language).context(
+        freely_platform_mac::MacSpeechProcessEngine::new_whisper(
+            model,
+            &directory,
+            executable,
+            speech_language,
+        )
+        .context(
             "Choose a supported language or automatic detection for Whisper in Speech settings.",
         )
     }
@@ -152,13 +159,16 @@ mod tests {
         assert!(ResolvedLocalSpeech::resolve_whisper("whisper-base-q5_2", &root).is_err());
     }
 
-    #[cfg(feature = "whisper-local")]
+    #[cfg(all(target_os = "macos", feature = "whisper-local"))]
     #[test]
     fn missing_whisper_weights_require_installing_the_selected_variant() {
         let root = tempfile::tempdir().unwrap();
         let id = "whisper-base-q5_1";
         let resolved = ResolvedLocalSpeech::resolve_whisper(id, root.path()).unwrap();
-        let error = resolved.new_whisper_engine(Some("ru")).err().unwrap();
+        let error = resolved
+            .new_whisper_process(&std::env::current_exe().unwrap(), Some("ru"))
+            .err()
+            .unwrap();
         assert!(error
             .to_string()
             .contains(&format!("Install the selected Whisper model {id}")));
