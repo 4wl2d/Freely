@@ -1,6 +1,7 @@
 use super::display_share::{self, RecoveryAction, RecoveryHotkeys, RevealGuard};
 use super::display_share_control::{
-    Command, ControlFailure, ControlRequest, DisplayShareControl, Reason, Reply, Status,
+    Command, ControlFailure, ControlRequest, DisplayShareControl, HiddenIdleStatus, Reason, Reply,
+    Status,
 };
 use super::SetupWindow;
 use anyhow::{bail, Result};
@@ -17,6 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -29,6 +31,9 @@ pub(super) struct DisplayShareOwner {
     guard: Option<RevealGuard>,
     shortcuts: Option<RecoveryHotkeys>,
     hwnd: Option<HWND>,
+    capture_end_tick: Option<u64>,
+    hidden_capture_end_tick: Option<u64>,
+    hide_generation: u64,
     pub(super) confirming: bool,
     pub(super) notice: Option<PrivacyNotice>,
 }
@@ -55,6 +60,9 @@ impl DisplayShareOwner {
             guard,
             shortcuts,
             hwnd,
+            capture_end_tick: None,
+            hidden_capture_end_tick: None,
+            hide_generation: 0,
             confirming: false,
             notice,
         }
@@ -72,6 +80,16 @@ impl DisplayShareOwner {
 
     pub(super) fn has_guard(&self) -> bool {
         self.guard.is_some()
+    }
+
+    pub(super) fn note_meeting_started(&mut self) {
+        self.capture_end_tick = None;
+    }
+
+    pub(super) fn note_meeting_ended(&mut self) {
+        if self.mode() == DisplayShareMode::Inactive {
+            self.capture_end_tick = Some(unsafe { GetTickCount64() });
+        }
     }
 }
 
@@ -108,6 +126,10 @@ impl SetupWindow {
 
     pub(super) fn begin_display_privacy(&mut self, cx: &mut Context<Self>) {
         let dialog_open = self.native_dialog_open();
+        let meeting_stopped = self
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.meeting.is_none() && !desktop.stopping);
         let Some(owner) = self.display_share.as_mut().filter(|owner| owner.confirming) else {
             return;
         };
@@ -132,6 +154,9 @@ impl SetupWindow {
         }
         set_screen_captures_blocked(true);
         guard.set_blocked(true);
+        let end_tick = owner.capture_end_tick.take();
+        owner.hidden_capture_end_tick = if meeting_stopped { end_tick } else { None };
+        owner.hide_generation += 1;
         owner.notice = None;
         owner.confirming = false;
         self.cancel_pending_plan_start(cx);
@@ -192,7 +217,7 @@ impl SetupWindow {
             .ok_or(ControlFailure::Unavailable)?;
         let mut reveal = None;
         match command {
-            Command::Status => {}
+            Command::Status | Command::HiddenIdleStatus => {}
             Command::Unlock => {
                 unlock(owner.control.borrow_mut().store_mut())?;
                 cx.notify();
@@ -213,6 +238,11 @@ impl SetupWindow {
             dialog_open,
             guard_installed: owner.guard.is_some(),
             reveal,
+            hidden_idle: (command == Command::HiddenIdleStatus).then_some(HiddenIdleStatus {
+                owner_pid: std::process::id(),
+                capture_end_tick: owner.hidden_capture_end_tick,
+                hide_generation: owner.hide_generation,
+            }),
         })
     }
 }
@@ -230,6 +260,7 @@ pub(super) fn without_owner(command: Command, owner: &mut DisplayShareStore) -> 
         Command::Unlock => unlock(owner)?,
         Command::Status => {}
         Command::Show => return Err(ControlFailure::Rejected),
+        Command::HiddenIdleStatus => return Err(ControlFailure::Unavailable),
     }
     if owner.mode() == DisplayShareMode::Active {
         // A stored mode alone cannot certify readiness.
@@ -333,7 +364,9 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
     } else if command == Command::Unlock {
         display_share::hide_owned_windows().map_err(|_| ControlFailure::Unavailable)?;
     }
-    native.verify()
+    let mut status = native.verify()?;
+    status.hidden_idle = native.hidden_idle;
+    Ok(status)
 }
 
 struct NativeStatus {
@@ -341,6 +374,7 @@ struct NativeStatus {
     dialog_open: bool,
     guard_installed: bool,
     reveal: Option<HWND>,
+    hidden_idle: Option<HiddenIdleStatus>,
 }
 
 impl NativeStatus {
@@ -382,6 +416,7 @@ fn status(mode: DisplayShareMode, ready: bool, reason: Option<Reason>, count: us
         ready,
         reason,
         visible_windows: u32::try_from(count).unwrap_or(u32::MAX),
+        hidden_idle: None,
     }
 }
 

@@ -67,6 +67,21 @@ The probe timestamps answer text and transcript revisions when their original GP
 
 The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. Record audio and provider timings separately. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
 
+## Windows hidden idle
+
+Use the signed candidate installed on a native Windows 11 client and a disposable QA profile. Complete the local Parakeet download, disable cloud providers for the test, and close Freely before starting the observer. Get the expected `freely-desktop.exe` SHA-256 from the signed candidate component inventory. Use a new absolute report path in an evidence directory you control.
+
+```powershell
+$audit = Start-Process -FilePath $installedFreelyExe `
+    -ArgumentList "--hidden-idle-audit `"$newReportPath`" $expectedExeSha256" `
+    -RedirectStandardOutput "$newReportPath.stdout.log" `
+    -RedirectStandardError "$newReportPath.stderr.log" -NoNewWindow -PassThru
+```
+
+For each of ten cycles, start a meeting with both real sources, speak and play audio until both sources have delivered text, then choose **End** and confirm the end. Wait for meeting preparation to return before using **Hide Freely for full-display sharing**. Keep the panel hidden until the observer records both samples. For the next cycle choose **Freely End Display Sharing**, then **Freely Show**. Follow the progress in the standard-output log. The test exits after ten cycles or a failed observation and closes its contained test instance. Recover the persisted display-sharing lock with the same two Start menu actions before reopening the panel.
+
+The observer runs the ordinary installed app in a Windows Job Object and keeps all owned descendants in that job. It records native concealment after a fresh, successfully ended capture. Each of the twenty observations reports individual working sets and their sum, with the measurement started at +2 or +30 seconds from the first verified hidden acknowledgement and completed within 125 ms of its checkpoint. Each sum must be at most 30 MiB. Archive the JSON report and process exit code with the verified installer hash and Windows machine inventory. A complete gate requires exit code zero and `passed: true` in the report.
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.

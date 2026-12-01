@@ -50,6 +50,7 @@ pub(super) enum Command {
     Status,
     Unlock,
     Show,
+    HiddenIdleStatus,
 }
 
 impl Command {
@@ -60,6 +61,7 @@ impl Command {
             Self::Status => 1,
             Self::Unlock => 2,
             Self::Show => 3,
+            Self::HiddenIdleStatus => 4,
         };
         frame
     }
@@ -69,6 +71,7 @@ impl Command {
             [b'F', b'D', b'S', 1, 1] => Ok(Self::Status),
             [b'F', b'D', b'S', 1, 2] => Ok(Self::Unlock),
             [b'F', b'D', b'S', 1, 3] => Ok(Self::Show),
+            [b'F', b'D', b'S', 1, 4] => Ok(Self::HiddenIdleStatus),
             _ => Err(invalid_frame()),
         }
     }
@@ -92,6 +95,16 @@ pub(super) struct Status {
     pub mode: DisplayShareMode,
     pub reason: Option<Reason>,
     pub visible_windows: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_idle: Option<HiddenIdleStatus>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HiddenIdleStatus {
+    pub owner_pid: u32,
+    pub capture_end_tick: Option<u64>,
+    pub hide_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -552,12 +565,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_are_closed_to_one_version_and_the_three_display_actions() {
-        for command in [Command::Status, Command::Unlock, Command::Show] {
+    fn frames_are_closed_to_one_version_and_known_commands() {
+        for command in [
+            Command::Status,
+            Command::Unlock,
+            Command::Show,
+            Command::HiddenIdleStatus,
+        ] {
             assert_eq!(Command::from_frame(command.frame()).unwrap(), command);
         }
         assert!(Command::from_frame(*b"FDS\x02\x03").is_err());
-        assert!(Command::from_frame(*b"FDS\x01\x04").is_err());
+        assert!(Command::from_frame(*b"FDS\x01\x05").is_err());
     }
 
     #[test]

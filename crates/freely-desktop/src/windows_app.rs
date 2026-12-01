@@ -7,6 +7,7 @@ mod display_share;
 mod display_share_control;
 mod display_share_owner;
 mod grok_build_settings;
+mod hidden_idle;
 mod hotkey;
 mod meeting_context;
 mod presentation;
@@ -79,6 +80,7 @@ pub fn main() -> ExitCode {
             launch(Some(output))
         })(),
         Some(flag) if flag == "--speech-soak" => crate::speech_soak::run(args),
+        Some(flag) if flag == "--hidden-idle-audit" => hidden_idle::run(args),
         Some(flag) if flag == ORT_WORKER_FLAG => (|| {
             let root = PathBuf::from(args.next().context("missing speech model path")?);
             if args.next().is_some() || !root.is_absolute() {
@@ -1364,6 +1366,9 @@ impl SetupWindow {
             confirm_end: false,
             saving: false,
         });
+        if let Some(owner) = &mut self.display_share {
+            owner.note_meeting_started();
+        }
         self.remember_expanded_size(window);
         resize_to_compact(window);
         if let Some(receiver) = receiver {
@@ -1516,8 +1521,14 @@ impl SetupWindow {
                 .and_then(|result| result);
             let close = this.update(cx, |this, cx| {
                 let desktop = this.desktop.as_mut()?;
-                if status.borrow().capture_started {
+                let capture_started = status.borrow().capture_started;
+                if capture_started {
                     this.meeting_context_draft = None;
+                }
+                if capture_started && result.is_ok() && desktop.close_after_stop.is_none() {
+                    if let Some(owner) = &mut this.display_share {
+                        owner.note_meeting_ended();
+                    }
                 }
                 desktop.stopping = false;
                 desktop.error = result.err().map(|error| error.to_string());
