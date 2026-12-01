@@ -127,13 +127,26 @@ impl DesktopGrokBuild {
         expected: &GrokBuildAnswerSettings,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<GrokBuildProvider, DesktopGrokBuildError> {
-        self.read_selected(expected)?;
-        self.require_available(&expected.model).await?;
         let current = self.read_selected(expected)?;
-        Ok(self.provider(
-            configuration(&expected.model, &current.preferences.ai),
-            budget,
-        ))
+        self.bind_selected_provider_with_preferences(expected, &current.preferences.ai, budget)
+            .await
+    }
+
+    /// Bind the provider to the AI configuration frozen by the meeting owner.
+    pub async fn bind_selected_provider_with_preferences(
+        &self,
+        expected: &GrokBuildAnswerSettings,
+        preferences: &AiPreferences,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Result<GrokBuildProvider, DesktopGrokBuildError> {
+        if self.read_selected(expected)?.preferences.ai != *preferences {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
+        self.require_available(&expected.model).await?;
+        if self.read_selected(expected)?.preferences.ai != *preferences {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
+        Ok(self.provider(configuration(&expected.model, preferences), budget))
     }
 
     /// Stop selecting the route in Freely. Other apps keep the CLI's login.
@@ -289,5 +302,46 @@ mod tests {
             "You are logged in with an API key.\nAvailable models:\n * grok-4.7 (You are logged in with grok.com.)",
         );
         assert_eq!(account, Err(GrokBuildError::SignInRequired));
+    }
+
+    #[test]
+    fn model_proof_cannot_overwrite_a_connection_selected_after_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let client = DesktopGrokBuild {
+            store: DesktopSettingsStore::new(root.path()),
+            runtime: GrokBuildRuntime::new(
+                root.path().join("unavailable-client"),
+                root.path().join("auth.json"),
+                root.path().join("runs"),
+            ),
+        };
+        let proof = VerifiedGrokBuildModel {
+            settings_path: client.store.file_path().to_path_buf(),
+            before: DesktopSettings::default(),
+            selection: GrokBuildAnswerSettings {
+                model: "grok-4.7".into(),
+            },
+        };
+        let mut changed = DesktopSettings::default();
+        changed.api_answer = Some(ApiAnswerSettings::new(
+            freely_storage::ApiAnswerProvider::Xai,
+            "grok-4.7".into(),
+        ));
+        client.store.open_writer().unwrap().save(&changed).unwrap();
+        assert!(matches!(
+            client.commit_verified_model(proof),
+            Err(DesktopGrokBuildError::SelectionChanged)
+        ));
+        assert_eq!(client.store.read_existing().unwrap(), changed);
+        assert!(matches!(
+            DesktopGrokBuild::disconnect_saved(
+                &client.store,
+                &GrokBuildAnswerSettings {
+                    model: "grok-4.7".into()
+                }
+            ),
+            Err(DesktopGrokBuildError::SelectionChanged)
+        ));
+        assert_eq!(client.store.read_existing().unwrap(), changed);
     }
 }
