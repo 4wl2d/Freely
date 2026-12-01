@@ -1,0 +1,515 @@
+use freely_audio::*;
+use freely_core::{
+    AudioDiscontinuity, AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent,
+    TranscriptFinality, TranscriptSegment,
+};
+use freely_diag::{DiagnosticName, FREELY_LOG};
+use freely_stt::{SpeechHypothesis, SttError};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+// =========================================================================
+// AudioAdapterTests
+// =========================================================================
+
+#[test]
+fn ingress_bounds_and_measures_every_dropped_newest_frame() {
+    let ingress = AudioIngress::new(2.0);
+    for index in 0..50 {
+        ingress.offer(&vec![0.25f32; 1_600], 16_000.0, (index as f64) / 10.0);
+    }
+    let snapshot = ingress.snapshot();
+    assert!(snapshot.queued_seconds <= 2.00001);
+    assert!((snapshot.queued_seconds + snapshot.dropped_seconds - 5.0).abs() < 0.00001);
+    let frames = ingress.drain();
+    assert_eq!(frames.first().unwrap().timestamp, 0.0);
+    assert!(frames.last().unwrap().timestamp < 2.0);
+    assert_eq!(ingress.snapshot().queued_seconds, 0.0);
+}
+
+#[test]
+fn no_audio_accepted_after_close() {
+    let ingress = AudioIngress::default();
+    ingress.offer(&[0.0, 1.0], 16_000.0, 0.0);
+    ingress.close();
+    ingress.offer(&[0.0, 1.0], 16_000.0, 1.0);
+    assert!(ingress.drain().is_empty());
+}
+
+#[test]
+fn sources_have_independent_bounded_state() {
+    let local = AudioIngress::default();
+    let remote = AudioIngress::default();
+    local.offer(&vec![0.1f32; 16_000], 16_000.0, 1.0);
+    remote.offer(&vec![0.9f32; 16_000], 16_000.0, 1.0);
+    assert_eq!(local.drain()[0].samples[0], 0.1);
+    assert_eq!(remote.drain()[0].samples[0], 0.9);
+}
+
+#[test]
+fn resampler_downsamples_48khz_and_preserves_sine() {
+    let source: Vec<f32> = (0..4_800)
+        .map(|i| ((i as f64) * 2.0 * std::f64::consts::PI * 440.0 / 48_000.0).sin() as f32)
+        .collect();
+    let frame = CapturedAudio {
+        samples: source,
+        sample_rate: 48_000.0,
+        timestamp: 12.0,
+        sequence: 1,
+    };
+    let mut norm = AudioNormalizer::new();
+    let normalized = norm.convert(&frame).unwrap();
+    assert!((normalized.len() as isize - 1_600).abs() <= 16);
+    assert!(normalized.iter().all(|s| s.is_finite()));
+    let peak = normalized.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(peak > 0.9, "expected sine peak > 0.9, got {peak}");
+    assert_eq!(frame.timestamp, 12.0);
+}
+
+#[test]
+fn downsampling_rejects_out_of_band_audio_before_it_aliases_into_speech() {
+    for sample_rate in [44_100.0, 48_000.0] {
+        let mut normalizer = AudioNormalizer::new();
+        let mut output = Vec::new();
+        for index in 0..10 {
+            let samples = (0..480)
+                .map(|offset| {
+                    let time = (index * 480 + offset) as f64 / sample_rate;
+                    (time * std::f64::consts::TAU * 12_000.0).sin() as f32
+                })
+                .collect();
+            let frame = CapturedAudio {
+                samples,
+                sample_rate,
+                timestamp: index as f64 * 480.0 / sample_rate,
+                sequence: index as u64,
+            };
+            output.extend_from_slice(normalizer.convert_into_scratch(&frame).unwrap());
+        }
+        let steady_state = &output[320..];
+        let rms = (steady_state
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+            / steady_state.len() as f32)
+            .sqrt();
+        assert!(
+            rms < 0.05,
+            "{sample_rate} Hz input produced alias RMS {rms}"
+        );
+    }
+}
+
+#[test]
+fn converter_handles_sequential_blocks_and_rate_changes_without_stale_audio() {
+    let mut normalizer = AudioNormalizer::new();
+    let mut count = 0usize;
+    for index in 0..100 {
+        let input = CapturedAudio {
+            samples: vec![0.25f32; 1_024],
+            sample_rate: 48_000.0,
+            timestamp: ((index * 1_024) as f64) / 48_000.0,
+            sequence: index as u64,
+        };
+        count += normalizer.convert(&input).unwrap().len();
+    }
+    assert!(
+        (count as f64 - 102_400.0 / 3.0).abs() < 2.0,
+        "got count={count}"
+    );
+
+    let direct = CapturedAudio {
+        samples: vec![0.9f32; 1_600],
+        sample_rate: 16_000.0,
+        timestamp: 3.0,
+        sequence: 100,
+    };
+    assert_eq!(normalizer.convert(&direct).unwrap(), direct.samples);
+
+    let restarted = CapturedAudio {
+        samples: vec![0.0f32; 4_800],
+        sample_rate: 48_000.0,
+        timestamp: 4.0,
+        sequence: 101,
+    };
+    assert!(normalizer
+        .convert(&restarted)
+        .unwrap()
+        .iter()
+        .all(|&s| s == 0.0));
+}
+
+// =========================================================================
+// NativePCMTests
+// =========================================================================
+
+#[test]
+fn copies_float_stereo_planar_before_native_buffer_is_released() {
+    let mut ch0 = vec![0.2f32; 1_024];
+    let mut ch1 = vec![0.6f32; 1_024];
+    let mut mono = vec![0.0f32; 1_024];
+    mixdown_f32_planar(&[&ch0, &ch1], &mut mono);
+    let ingress = AudioIngress::default();
+    ingress.offer(&mono, 48_000.0, 40.0);
+    ch0.fill(0.0);
+    ch1.fill(0.0);
+    mono.fill(0.0);
+    assert!(ingress.snapshot().failure.is_none());
+    let frame = ingress.drain().remove(0);
+    assert_eq!(frame.samples.len(), 1_024);
+    assert!((frame.samples[0] - 0.4).abs() < 0.0001);
+    assert_eq!(frame.timestamp, 40.0);
+    assert_eq!(frame.sample_rate, 48_000.0);
+}
+
+// =========================================================================
+// AudioIngressConcurrencyTests
+// =========================================================================
+
+#[test]
+fn low_backlog_producer_has_zero_loss_while_consumer_and_diagnostics_run_concurrently() {
+    let ingress = Arc::new(AudioIngress::new(2.0));
+    let complete = Arc::new(AtomicBool::new(false));
+    let count = 20_000usize;
+
+    let ing_p = Arc::clone(&ingress);
+    let comp_p = Arc::clone(&complete);
+    let producer = std::thread::spawn(move || {
+        for index in 0..count {
+            while ing_p.snapshot().queued_seconds >= 0.05 {
+                std::thread::yield_now();
+            }
+            let samples = [index as f32 / count as f32; 160];
+            ing_p.offer(&samples, 16_000.0, (index as f64) / 100.0);
+        }
+        comp_p.store(true, Ordering::Release);
+    });
+
+    let ing_d = Arc::clone(&ingress);
+    let comp_d = Arc::clone(&complete);
+    let diagnostics = std::thread::spawn(move || {
+        let mut samples = 0usize;
+        while !comp_d.load(Ordering::Acquire) {
+            let _ = ing_d.snapshot();
+            samples += 1;
+            if samples % 64 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        samples
+    });
+
+    let mut delivered_samples = 0usize;
+    let mut previous_sequence = 0u64;
+    let mut ordered = true;
+    let mut measured_loss = 0.0f64;
+
+    while !complete.load(Ordering::Acquire) {
+        let batch = ingress.drain_batch();
+        for frame in batch.frames {
+            ordered = ordered && frame.sequence == previous_sequence + 1;
+            previous_sequence = frame.sequence;
+            let expected = (frame.sequence - 1) as f32 / count as f32;
+            assert!(frame.samples.iter().all(|sample| *sample == expected));
+            delivered_samples += frame.samples.len();
+        }
+        measured_loss += batch.losses.iter().map(|l| l.duration).sum::<f64>();
+        std::thread::yield_now();
+    }
+    producer.join().unwrap();
+    let final_batch = ingress.drain_batch();
+    for frame in final_batch.frames {
+        ordered = ordered && frame.sequence == previous_sequence + 1;
+        previous_sequence = frame.sequence;
+        let expected = (frame.sequence - 1) as f32 / count as f32;
+        assert!(frame.samples.iter().all(|sample| *sample == expected));
+        delivered_samples += frame.samples.len();
+    }
+    measured_loss += final_batch.losses.iter().map(|l| l.duration).sum::<f64>();
+    assert!(diagnostics.join().unwrap() > 0);
+    assert_eq!(delivered_samples, count * 160);
+    assert!(ordered);
+    assert_eq!(measured_loss, 0.0);
+    assert_eq!(ingress.snapshot().dropped_seconds, 0.0);
+    assert_eq!(ingress.snapshot().received_frames, count as u64);
+    assert_eq!(ingress.snapshot().queued_seconds, 0.0);
+    assert!(ingress.snapshot().failure.is_none());
+    ingress.close();
+}
+
+#[test]
+fn close_and_drain_can_race_publication_without_leaving_frames() {
+    for _ in 0..100 {
+        let ingress = Arc::new(AudioIngress::new(0.2));
+        let started = Arc::new(AtomicBool::new(false));
+        let ing_p = Arc::clone(&ingress);
+        let st_p = Arc::clone(&started);
+        let producer = std::thread::spawn(move || {
+            let samples = vec![0.3f32; 320];
+            for index in 0..300 {
+                ing_p.offer(&samples, 16_000.0, (index as f64) / 50.0);
+                if index == 0 {
+                    st_p.store(true, Ordering::Release);
+                }
+            }
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let _ = ingress.drain_batch();
+        ingress.close();
+        ingress.close();
+        producer.join().unwrap();
+        assert!(ingress.drain_batch().frames.is_empty());
+        assert_eq!(ingress.snapshot().queued_seconds, 0.0);
+        let received = ingress.snapshot().received_frames;
+        ingress.offer(&[0.3], 16_000.0, 100.0);
+        assert_eq!(ingress.snapshot().received_frames, received);
+    }
+}
+
+// =========================================================================
+// SourcePipelineTests
+// =========================================================================
+
+struct FixtureTranscriber {
+    calls: AtomicUsize,
+}
+
+impl SpeechTranscribing for FixtureTranscriber {
+    fn transcribe(
+        &self,
+        _samples: &[f32],
+        _cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(SpeechHypothesis {
+            text: "What is the current source question".to_string(),
+            confidence: None,
+            token_count: 6,
+            processing_ms: 0.5,
+        })
+    }
+}
+
+#[test]
+fn frozen_source_specific_vad_admits_quiet_remote_speech_without_lowering_local_floor() {
+    let mut remote = SpeechWindow::system_default();
+    let mut local = SpeechWindow::local_default();
+    for index in 0..100 {
+        let silence = vec![0.00005f32; 320];
+        remote.append(&silence, (index as f64) / 50.0);
+        local.append(&silence, (index as f64) / 50.0);
+    }
+    for index in 100..125 {
+        let quiet_speech = vec![0.0015f32; 320];
+        remote.append(&quiet_speech, (index as f64) / 50.0);
+        local.append(&quiet_speech, (index as f64) / 50.0);
+    }
+    assert!(remote.can_decode());
+    assert!(!local.can_decode());
+    assert_eq!(local.rms_floor, 0.004);
+    assert_eq!(remote.rms_floor, 0.001);
+}
+
+#[test]
+fn ingress_loss_intervals_carry_exact_duration_and_are_consumed_once() {
+    let ingress = AudioIngress::new(0.2);
+    for index in 0..5 {
+        ingress.offer(&vec![0.1f32; 1_600], 16_000.0, 40.0 + (index as f64) / 10.0);
+    }
+    let mut batch = AudioIngressBatch::default();
+    ingress.drain_batch_into(&mut batch);
+    let lost_total: f64 = batch.losses.iter().map(|l| l.duration).sum();
+    assert!((lost_total - 0.3).abs() < 0.00001);
+    assert!((batch.losses[0].start_time - 40.2).abs() < 0.00001);
+    assert!((batch.losses[0].end_time - 40.5).abs() < 0.00001);
+    let ts: Vec<f64> = batch.frames.iter().map(|f| f.timestamp).collect();
+    assert_eq!(ts, vec![40.0, 40.1]);
+    ingress.offer(&[0.75; 320], 16_000.0, 40.5);
+    ingress.drain_batch_into(&mut batch);
+    assert_eq!(batch.frames.len(), 1);
+    assert_eq!(batch.frames[0].samples, vec![0.75; 320]);
+    assert_eq!(batch.frames[0].sequence, 6);
+    assert!(batch.losses.is_empty());
+
+    let oversized = AudioIngress::new(0.1);
+    oversized.offer(&vec![0.1f32; 4_000], 16_000.0, 100.0);
+    let lost = oversized.drain_batch();
+    assert!(lost.frames.is_empty());
+    assert_eq!(
+        lost.losses,
+        vec![CapturedAudioLoss {
+            start_time: 100.0,
+            end_time: 100.25,
+            duration: 0.25,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn short_newest_overflow_resets_without_joining_across_missing_audio() {
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::new(0.04));
+    for index in 0..3 {
+        ingress.offer(&vec![0.1f32; 320], 16_000.0, origin + (index as f64) / 50.0);
+    }
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::SystemAudio,
+        SourceEpoch::new(9),
+        Arc::clone(&ingress),
+        Arc::new(FixtureTranscriber {
+            calls: AtomicUsize::new(0),
+        }),
+        origin,
+        None,
+    ));
+    let gaps = Arc::new(Mutex::new(Vec::<AudioDiscontinuity>::new()));
+    let segments = Arc::new(Mutex::new(Vec::<TranscriptSegment>::new()));
+    let g_c = Arc::clone(&gaps);
+    let s_c = Arc::clone(&segments);
+    let p_c = Arc::clone(&pipeline);
+    let worker = tokio::spawn(async move {
+        p_c.run(|ev| match ev {
+            TranscriptEvent::Gap(g) => g_c.lock().push(g),
+            TranscriptEvent::Upsert(s) | TranscriptEvent::Finalize(s) => s_c.lock().push(s),
+            _ => {}
+        })
+        .await;
+    });
+
+    for index in 3..22 {
+        for _ in 0..100 {
+            if ingress.snapshot().queued_seconds == 0.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        ingress.offer(&vec![0.1f32; 320], 16_000.0, origin + (index as f64) / 50.0);
+    }
+    for _ in 0..100 {
+        if !segments.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pipeline.stop();
+    worker.await.unwrap();
+
+    let first = segments.lock()[0].clone();
+    assert!((first.start_time - 0.06).abs() < 0.00001);
+    let recorded_gaps = gaps.lock().clone();
+    assert_eq!(recorded_gaps.len(), 1);
+    assert_eq!(recorded_gaps[0].cause, DiscontinuityCause::Overflow);
+    assert!((recorded_gaps[0].dropped_duration() - 0.02).abs() < 0.00001);
+}
+
+#[tokio::test]
+async fn window_boundary_keeps_tail_of_nondivisible_native_frame() {
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::default());
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::LocalUser,
+        SourceEpoch::new(2),
+        Arc::clone(&ingress),
+        Arc::new(FixtureTranscriber {
+            calls: AtomicUsize::new(0),
+        }),
+        origin,
+        None,
+    ));
+    let gaps = Arc::new(Mutex::new(Vec::<AudioDiscontinuity>::new()));
+    let segments = Arc::new(Mutex::new(Vec::<TranscriptSegment>::new()));
+    let g_c = Arc::clone(&gaps);
+    let s_c = Arc::clone(&segments);
+    let p_c = Arc::clone(&pipeline);
+    let worker = tokio::spawn(async move {
+        p_c.run(|ev| match ev {
+            TranscriptEvent::Gap(g) => g_c.lock().push(g),
+            TranscriptEvent::Upsert(s) | TranscriptEvent::Finalize(s) => s_c.lock().push(s),
+            _ => {}
+        })
+        .await;
+    });
+
+    for index in 0..250usize {
+        ingress.offer(
+            &vec![0.1f32; 1_024],
+            16_000.0,
+            origin + ((index * 1_024) as f64) / 16_000.0,
+        );
+        if index % 10 == 9 {
+            for _ in 0..100 {
+                if ingress.snapshot().queued_seconds == 0.0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+    for _ in 0..200 {
+        if pipeline.snapshot().analysis_seconds >= 16.0 - 0.00001 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    pipeline.stop();
+    worker.await.unwrap();
+
+    let segs = segments.lock().clone();
+    let final_seg = segs
+        .iter()
+        .find(|s| s.finality == TranscriptFinality::Final)
+        .expect("final segment");
+    let continuation = segs
+        .iter()
+        .find(|s| s.sequence == final_seg.sequence + 1)
+        .expect("continuation");
+    assert!((final_seg.end_time - 15.0).abs() < 0.00001);
+    assert!((continuation.start_time - 15.0).abs() < 0.00001);
+    assert!((pipeline.snapshot().analysis_seconds - 16.0).abs() < 0.00001);
+    assert!(gaps.lock().is_empty());
+    assert_eq!(ingress.snapshot().dropped_seconds, 0.0);
+    assert_eq!(pipeline.snapshot().retained_batch_seconds, 0.0);
+}
+
+#[tokio::test]
+async fn stopped_source_keeps_one_summary_with_final_ingress_counters() {
+    let session_id = Uuid::new_v4();
+    let ingress = Arc::new(AudioIngress::new(0.02));
+    for index in 0..4 {
+        ingress.offer(&vec![0.0f32; 320], 16_000.0, (index as f64) / 50.0);
+    }
+    let expected = ingress.snapshot();
+    let pipeline = SourcePipeline::new(
+        AudioSource::SystemAudio,
+        SourceEpoch::new(7),
+        Arc::clone(&ingress),
+        Arc::new(FixtureTranscriber {
+            calls: AtomicUsize::new(0),
+        }),
+        0.0,
+        Some(session_id),
+    );
+    pipeline.stop();
+    pipeline.stop();
+    let summaries: Vec<_> = FREELY_LOG
+        .snapshot()
+        .events
+        .into_iter()
+        .filter(|e| e.name == DiagnosticName::SourceSummary && e.scope.session == Some(session_id))
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].fields["frames"],
+        expected.received_frames.to_string()
+    );
+    assert_eq!(
+        summaries[0].fields["droppedSeconds"],
+        expected.dropped_seconds.to_string()
+    );
+    assert_eq!(summaries[0].scope.source, Some(AudioSource::SystemAudio));
+}

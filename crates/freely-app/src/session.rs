@@ -1,0 +1,1270 @@
+use crate::generation::{GenerationCoordinator, ScreenCapturing, ScreenSelection};
+use crate::slices::{
+    AnswerSlice, AppStateSlices, SessionStatusSlice, SourceMetricsSlice, TranscriptSlice,
+};
+use freely_audio::{
+    monotonic_uptime_seconds, AudioCaptureError, AudioIngress, SourcePipeline, SpeechTranscribing,
+};
+use freely_core::{
+    AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
+    ConversationEngine, ConversationUpdate, DiscontinuityCause, QuestionState, QuestionTrigger,
+    ReconciliationResult, ScreenContextMode, SessionEpoch, SessionLifecycle, SessionPhase,
+    SourceEpoch, SourceStatus, TranscriptEvent, TranscriptFinality,
+};
+use freely_diag::{
+    DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
+};
+use freely_llm::{LlmProviding, SharedRequestBudget};
+use freely_storage::{
+    AiPreferences, AppPreferences, AudioPreferences, SystemAudioScope, UserProfile,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemAudioSelection {
+    Application { bundle_id: String },
+    AllSystemAudio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenIntentToken {
+    session_epoch: SessionEpoch,
+    revision: u64,
+}
+
+pub trait AudioCaptureBackend: Send + Sync {
+    fn start_microphone(
+        &self,
+        device_uid: Option<String>,
+        ingress: Arc<AudioIngress>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AudioCaptureError>> + Send + '_>>;
+    fn stop_microphone(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    fn start_system(
+        &self,
+        selection: SystemAudioSelection,
+        ingress: Arc<AudioIngress>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AudioCaptureError>> + Send + '_>>;
+    fn stop_system(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Acquires a source adapter for `source_epoch` from the model shared by `session_epoch`.
+pub type TranscriberFactory = Arc<
+    dyn Fn(
+            AudioSource,
+            SessionEpoch,
+            SourceEpoch,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Arc<dyn SpeechTranscribing>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub type ProviderFactory = Arc<
+    dyn Fn(&AiPreferences, Arc<SharedRequestBudget>, bool) -> Arc<dyn LlmProviding> + Send + Sync,
+>;
+
+struct CoordinatorInner {
+    lifecycle: SessionLifecycle,
+    preferences: AppPreferences,
+    transcription_only: bool,
+    source_epochs: HashMap<AudioSource, u64>,
+    desired_running: HashMap<AudioSource, bool>,
+    ingresses: HashMap<AudioSource, Arc<AudioIngress>>,
+    pipelines: HashMap<AudioSource, Arc<SourcePipeline>>,
+    workers: HashMap<AudioSource, JoinHandle<()>>,
+    source_operations: HashMap<AudioSource, JoinHandle<()>>,
+    monitor_task: Option<JoinHandle<()>>,
+    shutdown: Option<watch::Receiver<bool>>,
+    generation: Option<Arc<GenerationCoordinator>>,
+    session_origin: f64,
+    selected_screen: Option<ScreenSelection>,
+    paused_at: HashMap<AudioSource, f64>,
+    last_question: Option<QuestionState>,
+}
+
+/// Owns session lifecycle, per-source audio pipelines, and generation coordination.
+/// Publishes to narrow `AppStateSlices` so 100 ms metrics ticks never trigger answer relayouts!
+pub struct SessionCoordinator {
+    pub conversation: Arc<Mutex<ConversationEngine>>,
+    pub slices: Arc<AppStateSlices>,
+    capture: Arc<dyn AudioCaptureBackend>,
+    screen: Arc<dyn ScreenCapturing>,
+    rate_budget: Arc<SharedRequestBudget>,
+    make_transcriber: TranscriberFactory,
+    make_provider: ProviderFactory,
+    transcriber_acquisition: tokio::sync::Mutex<()>,
+    inner: Mutex<CoordinatorInner>,
+}
+
+impl SessionCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        slices: Arc<AppStateSlices>,
+        capture: Arc<dyn AudioCaptureBackend>,
+        screen: Arc<dyn ScreenCapturing>,
+        rate_budget: Arc<SharedRequestBudget>,
+        make_transcriber: TranscriberFactory,
+        make_provider: ProviderFactory,
+    ) -> Arc<Self> {
+        let mut source_epochs = HashMap::new();
+        source_epochs.insert(AudioSource::LocalUser, 0);
+        source_epochs.insert(AudioSource::SystemAudio, 0);
+        Arc::new(Self {
+            conversation: Arc::new(Mutex::new(ConversationEngine::default())),
+            slices,
+            capture,
+            screen,
+            rate_budget,
+            make_transcriber,
+            make_provider,
+            transcriber_acquisition: tokio::sync::Mutex::new(()),
+            inner: Mutex::new(CoordinatorInner {
+                lifecycle: SessionLifecycle::new(),
+                preferences: AppPreferences::default(),
+                transcription_only: false,
+                source_epochs,
+                desired_running: HashMap::new(),
+                ingresses: HashMap::new(),
+                pipelines: HashMap::new(),
+                workers: HashMap::new(),
+                source_operations: HashMap::new(),
+                monitor_task: None,
+                shutdown: None,
+                generation: None,
+                session_origin: 0.0,
+                selected_screen: None,
+                paused_at: HashMap::new(),
+                last_question: None,
+            }),
+        })
+    }
+
+    pub fn phase(&self) -> SessionPhase {
+        self.inner.lock().lifecycle.phase()
+    }
+
+    pub fn active_epoch(&self) -> SessionEpoch {
+        self.inner.lock().lifecycle.epoch()
+    }
+
+    pub fn is_active(&self) -> bool {
+        let p = self.phase();
+        p != SessionPhase::Idle && p != SessionPhase::Stopping
+    }
+
+    pub fn current_source_epoch(&self, source: AudioSource) -> SourceEpoch {
+        SourceEpoch::new(self.inner.lock().source_epochs[&source])
+    }
+
+    pub fn owned_task_count(&self) -> usize {
+        let st = self.inner.lock();
+        st.workers.len()
+            + st.source_operations.len()
+            + usize::from(st.monitor_task.is_some())
+            + usize::from(st.shutdown.as_ref().is_some_and(|done| !*done.borrow()))
+            + st.generation.as_ref().map_or(0, |g| g.owned_task_count())
+    }
+
+    pub fn start(
+        self: &Arc<Self>,
+        preferences: AppPreferences,
+        session_notes: String,
+        pinned_facts: String,
+        transcription_only: bool,
+        use_grok_build: bool,
+    ) {
+        let mut st = self.inner.lock();
+        if st.lifecycle.phase() != SessionPhase::Idle {
+            return;
+        }
+        if !preferences.audio.microphone_enabled && !preferences.audio.system_audio_enabled {
+            self.slices.session_status.send_modify(|status| {
+                status.error =
+                    Some("Select at least one audio source before starting.".to_string());
+            });
+            return;
+        }
+        let Some(epoch) = st.lifecycle.start() else {
+            return;
+        };
+        let session_id = st
+            .lifecycle
+            .session_id()
+            .expect("started session has an ID");
+        st.preferences = preferences;
+        st.transcription_only = transcription_only;
+        st.session_origin = monotonic_uptime_seconds();
+        st.last_question = None;
+        st.paused_at.clear();
+        if st.shutdown.take().is_some() {
+            self.slices.answer.send_replace(AnswerSlice::default());
+        }
+        self.conversation.lock().begin(
+            session_id,
+            epoch,
+            st.preferences.ai.local_speech_triggers_answers,
+        );
+        self.rate_budget
+            .configure(st.preferences.ai.requests_per_minute);
+        let provider = (self.make_provider)(
+            &st.preferences.ai,
+            Arc::clone(&self.rate_budget),
+            use_grok_build,
+        );
+        let generator = GenerationCoordinator::new(
+            Arc::clone(&self.conversation),
+            Arc::clone(&self.screen),
+            provider,
+            Arc::clone(&self.rate_budget),
+            Arc::clone(&self.slices),
+            epoch,
+            session_id,
+            st.session_origin,
+            st.preferences.ai.clone(),
+            st.selected_screen.clone(),
+        );
+        generator.configure_context(
+            st.preferences.selected_profile().cloned(),
+            session_notes,
+            pinned_facts,
+            st.preferences.ai.answer_style,
+            st.preferences.ai.answer_language.clone(),
+        );
+        st.generation = Some(generator);
+        self.slices.settings.send_modify(|settings| {
+            settings.preferences = st.preferences.clone();
+        });
+        freely_diag::record(
+            DiagnosticName::SessionStarted,
+            DiagnosticLevel::Info,
+            DiagnosticScope {
+                session: Some(session_id.raw_value()),
+                request: None,
+                source: None,
+            },
+            &[
+                (
+                    DiagnosticField::Epoch,
+                    DiagnosticValue::int(epoch.raw_value()),
+                ),
+                (
+                    DiagnosticField::TranscriptionOnly,
+                    DiagnosticValue::flag(transcription_only),
+                ),
+            ],
+            None,
+        );
+        for source in AudioSource::ALL {
+            if Self::source_enabled(&st, source) {
+                self.request_source_locked(&mut st, source, true);
+            } else {
+                st.lifecycle
+                    .set_source(source, SourceStatus::Stopped, epoch);
+            }
+        }
+        self.start_monitoring_locked(&mut st, epoch);
+        self.publish_status_locked(&st, Some("Preparing audio sources".to_string()), None);
+    }
+
+    /// An operation owns the old capture until both native and inference work quiesce.
+    /// Later requests update its desired epoch and let the same owner finish cleanup.
+    fn request_source_locked(
+        self: &Arc<Self>,
+        st: &mut CoordinatorInner,
+        source: AudioSource,
+        running: bool,
+    ) {
+        let epoch = st.lifecycle.epoch();
+        st.desired_running.insert(source, running);
+        self.advance_source_locked(st, source, epoch);
+        if !running {
+            st.paused_at
+                .entry(source)
+                .or_insert((monotonic_uptime_seconds() - st.session_origin).max(0.0));
+        }
+        st.lifecycle.set_source(
+            source,
+            if running {
+                SourceStatus::Preparing
+            } else {
+                SourceStatus::Paused
+            },
+            epoch,
+        );
+        self.launch_source_operation_locked(st, source);
+    }
+
+    fn advance_source_locked(
+        &self,
+        st: &mut CoordinatorInner,
+        source: AudioSource,
+        epoch: SessionEpoch,
+    ) {
+        let raw = st
+            .source_epochs
+            .get_mut(&source)
+            .expect("all sources have an epoch");
+        *raw = raw.wrapping_add(1);
+        self.conversation
+            .lock()
+            .set_source_epoch(SourceEpoch::new(*raw), source, epoch);
+        if let Some(ingress) = st.ingresses.get(&source) {
+            ingress.close();
+        }
+        if let Some(pipeline) = st.pipelines.get(&source) {
+            pipeline.cancel_token().store(true, Ordering::Release);
+        }
+    }
+
+    fn launch_source_operation_locked(
+        self: &Arc<Self>,
+        st: &mut CoordinatorInner,
+        source: AudioSource,
+    ) {
+        let epoch = st.lifecycle.epoch();
+        let me = Arc::clone(self);
+        st.source_operations.entry(source).or_insert_with(|| {
+            tokio::spawn(async move {
+                me.reconcile_source(source, epoch).await;
+            })
+        });
+    }
+
+    async fn reconcile_source(self: &Arc<Self>, source: AudioSource, epoch: SessionEpoch) {
+        loop {
+            let (source_epoch, running) = {
+                let st = self.inner.lock();
+                if st.lifecycle.epoch() != epoch {
+                    return;
+                }
+                (
+                    SourceEpoch::new(st.source_epochs[&source]),
+                    st.desired_running.get(&source) == Some(&true),
+                )
+            };
+            self.release_source(source).await;
+            if running {
+                let transcriber = {
+                    // Both capture sources acquire adapters from one session-owned model.
+                    let _acquisition = self.transcriber_acquisition.lock().await;
+                    if self.accepts_source(epoch, source, source_epoch) {
+                        Some((self.make_transcriber)(source, epoch, source_epoch).await)
+                    } else {
+                        None
+                    }
+                };
+                match transcriber {
+                    Some(Ok(transcriber)) => {
+                        self.start_source(source, transcriber, epoch, source_epoch)
+                            .await
+                    }
+                    Some(Err(error)) => {
+                        let mut st = self.inner.lock();
+                        if Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                            self.set_source_failure_locked(&mut st, source, error, epoch);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let mut st = self.inner.lock();
+            if st.lifecycle.epoch() != epoch {
+                return;
+            }
+            if st.source_epochs[&source] != source_epoch.raw_value() {
+                continue;
+            }
+            st.source_operations.remove(&source);
+            self.refresh_phase_locked(&mut st, epoch);
+            self.publish_status_locked(&st, self.preparation_stage(&st), self.source_error(&st));
+            return;
+        }
+    }
+
+    async fn start_source(
+        self: &Arc<Self>,
+        source: AudioSource,
+        transcriber: Arc<dyn SpeechTranscribing>,
+        epoch: SessionEpoch,
+        source_epoch: SourceEpoch,
+    ) {
+        let (ingress, mic_uid, system_selection, session_id, origin) = {
+            let mut st = self.inner.lock();
+            if !Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                transcriber.stop();
+                return;
+            }
+            let ingress = Arc::new(AudioIngress::default());
+            st.ingresses.insert(source, Arc::clone(&ingress));
+            let selection = match st.preferences.audio.system_scope {
+                SystemAudioScope::AllSystemAudio => Ok(SystemAudioSelection::AllSystemAudio),
+                SystemAudioScope::Application => st
+                    .preferences
+                    .audio
+                    .application_bundle_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .map(|bundle_id| SystemAudioSelection::Application { bundle_id })
+                    .ok_or(AudioCaptureError::NoApplication),
+            };
+            (
+                ingress,
+                st.preferences.audio.microphone_device_uid.clone(),
+                selection,
+                st.lifecycle
+                    .session_id()
+                    .expect("active session has an ID")
+                    .raw_value(),
+                st.session_origin,
+            )
+        };
+        let result = match source {
+            AudioSource::LocalUser => {
+                self.capture
+                    .start_microphone(mic_uid, Arc::clone(&ingress))
+                    .await
+            }
+            AudioSource::SystemAudio => match system_selection {
+                Ok(selection) => {
+                    self.capture
+                        .start_system(selection, Arc::clone(&ingress))
+                        .await
+                }
+                Err(error) => Err(error),
+            },
+        };
+
+        {
+            let mut st = self.inner.lock();
+            if result.is_ok() && Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                let pipeline = Arc::new(SourcePipeline::new(
+                    source,
+                    source_epoch,
+                    ingress,
+                    transcriber,
+                    origin,
+                    Some(session_id),
+                ));
+                st.pipelines.insert(source, Arc::clone(&pipeline));
+                st.lifecycle
+                    .set_source(source, SourceStatus::Running, epoch);
+                if let Some(paused_at) = st.paused_at.remove(&source) {
+                    self.receive_event_locked(
+                        &mut st,
+                        TranscriptEvent::Gap(AudioDiscontinuity {
+                            source,
+                            stream_epoch: source_epoch,
+                            start_time: paused_at,
+                            end_time: (monotonic_uptime_seconds() - origin).max(paused_at),
+                            cause: DiscontinuityCause::Paused,
+                            lost_duration: None,
+                        }),
+                        source,
+                        epoch,
+                        source_epoch,
+                    );
+                }
+                let me = Arc::clone(self);
+                let worker = tokio::spawn(async move {
+                    pipeline
+                        .run(|event| me.receive_event(event, source, epoch, source_epoch))
+                        .await;
+                    if let Some(failure) = pipeline.snapshot().failure {
+                        let mut st = me.inner.lock();
+                        if Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                            st.desired_running.insert(source, false);
+                            me.advance_source_locked(&mut st, source, epoch);
+                            me.set_source_failure_locked(&mut st, source, failure, epoch);
+                            me.refresh_phase_locked(&mut st, epoch);
+                            me.publish_status_locked(
+                                &st,
+                                me.preparation_stage(&st),
+                                me.source_error(&st),
+                            );
+                            me.launch_source_operation_locked(&mut st, source);
+                        }
+                    }
+                });
+                st.workers.insert(source, worker);
+                return;
+            }
+        }
+
+        // A start may acknowledge after pause/stop. Its owner closes it before any
+        // newer request starts on this backend.
+        ingress.close();
+        self.stop_native(source).await;
+        transcriber.stop();
+        let mut st = self.inner.lock();
+        st.ingresses.remove(&source);
+        if let Err(error) = result {
+            if Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                self.set_source_failure_locked(&mut st, source, error.to_string(), epoch);
+            }
+        }
+    }
+
+    async fn release_source(&self, source: AudioSource) {
+        let (ingress, worker, pipeline) = {
+            let mut st = self.inner.lock();
+            (
+                st.ingresses.remove(&source),
+                st.workers.remove(&source),
+                st.pipelines.remove(&source),
+            )
+        };
+        if let Some(ingress) = ingress {
+            ingress.close();
+            self.stop_native(source).await;
+        }
+        if let Some(worker) = worker {
+            let _ = worker.await;
+        }
+        if let Some(pipeline) = pipeline {
+            // The pipeline's blocking inference must return before resetting its adapter.
+            pipeline.stop();
+        }
+    }
+
+    async fn stop_native(&self, source: AudioSource) {
+        match source {
+            AudioSource::LocalUser => self.capture.stop_microphone().await,
+            AudioSource::SystemAudio => self.capture.stop_system().await,
+        }
+    }
+
+    pub fn receive_event(
+        &self,
+        event: TranscriptEvent,
+        source: AudioSource,
+        epoch: SessionEpoch,
+        source_epoch: SourceEpoch,
+    ) {
+        let mut st = self.inner.lock();
+        self.receive_event_locked(&mut st, event, source, epoch, source_epoch);
+    }
+
+    fn receive_event_locked(
+        &self,
+        st: &mut CoordinatorInner,
+        event: TranscriptEvent,
+        source: AudioSource,
+        epoch: SessionEpoch,
+        source_epoch: SourceEpoch,
+    ) {
+        if !Self::accepts_source_locked(st, epoch, source, source_epoch)
+            || st.lifecycle.sources().get(&source) != Some(&SourceStatus::Running)
+        {
+            return;
+        }
+        let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+        let session_id = st.lifecycle.session_id().map(|id| id.raw_value());
+
+        let (ev_src, ev_ep) = match &event {
+            TranscriptEvent::Upsert(s)
+            | TranscriptEvent::Insert(s)
+            | TranscriptEvent::Update(s)
+            | TranscriptEvent::Finalize(s)
+            | TranscriptEvent::Revise(s) => (s.source, s.stream_epoch),
+            TranscriptEvent::Retract {
+                source,
+                stream_epoch,
+                ..
+            } => (*source, *stream_epoch),
+            TranscriptEvent::Gap(g) => (g.source, g.stream_epoch),
+        };
+        if ev_src != source || ev_ep != source_epoch {
+            return;
+        }
+
+        let is_final_seg = match &event {
+            TranscriptEvent::Upsert(s)
+            | TranscriptEvent::Insert(s)
+            | TranscriptEvent::Update(s)
+            | TranscriptEvent::Finalize(s)
+            | TranscriptEvent::Revise(s)
+                if s.finality == TranscriptFinality::Final =>
+            {
+                Some((s.id.raw_value(), s.revision))
+            }
+            _ => None,
+        };
+        let gap_info = match &event {
+            TranscriptEvent::Gap(g) => Some((
+                g.cause,
+                g.dropped_duration(),
+                (g.end_time - g.start_time).max(0.0),
+            )),
+            _ => None,
+        };
+
+        let update = self.conversation.lock().apply(event, epoch, now);
+        if update.result == ReconciliationResult::Accepted {
+            if let Some((seg_id, rev)) = is_final_seg {
+                freely_diag::record(
+                    DiagnosticName::TranscriptFinal,
+                    DiagnosticLevel::Debug,
+                    DiagnosticScope {
+                        session: session_id,
+                        request: None,
+                        source: Some(source),
+                    },
+                    &[
+                        (DiagnosticField::SegmentId, DiagnosticValue::id(seg_id)),
+                        (DiagnosticField::Revision, DiagnosticValue::int(rev)),
+                        (
+                            DiagnosticField::Epoch,
+                            DiagnosticValue::int(source_epoch.raw_value()),
+                        ),
+                    ],
+                    None,
+                );
+            }
+            if let Some((cause, dropped, dur)) = gap_info {
+                freely_diag::record(
+                    DiagnosticName::AudioGap,
+                    DiagnosticLevel::Warning,
+                    DiagnosticScope {
+                        session: session_id,
+                        request: None,
+                        source: Some(source),
+                    },
+                    &[
+                        (DiagnosticField::Reason, DiagnosticValue::gap_cause(cause)),
+                        (
+                            DiagnosticField::DroppedSeconds,
+                            DiagnosticValue::number(dropped),
+                        ),
+                    ],
+                    Some(dur),
+                );
+            }
+        }
+
+        if update.result == ReconciliationResult::Accepted
+            || update.invalidated_context_id.is_some()
+        {
+            self.apply_conversation_update_locked(st, update, now);
+        }
+    }
+
+    fn apply_conversation_update_locked(
+        &self,
+        st: &mut CoordinatorInner,
+        update: ConversationUpdate,
+        now: f64,
+    ) {
+        if st
+            .last_question
+            .as_ref()
+            .is_some_and(|question| update.invalidated_question_ids.contains(&question.id))
+        {
+            st.last_question = None;
+        }
+        if let Some(question) = &update.new_question {
+            st.last_question = Some(question.clone());
+        }
+
+        if let Some(generator) = &st.generation {
+            if let Some(context_id) = update.invalidated_context_id {
+                generator.context_invalidated(context_id);
+            }
+            for id in &update.invalidated_question_ids {
+                generator.question_invalidated(*id);
+            }
+            if !st.transcription_only {
+                generator.observe_transcript(&update, now);
+                if let Some(question) = &update.new_question {
+                    if st.preferences.ai.automatic_answers {
+                        generator.request(question.clone(), false, false, false);
+                    }
+                }
+            }
+        }
+
+        self.slices.transcript.send_if_modified(|slice| {
+            if slice.segments == update.segments
+                && slice.turns == update.turns
+                && slice.context_limited == update.context_limited
+                && slice.gaps == update.gaps
+                && slice.last_question == st.last_question
+            {
+                return false;
+            }
+            slice.segments = update.segments;
+            slice.turns = update.turns;
+            slice.context_limited = update.context_limited;
+            slice.gaps = update.gaps;
+            slice.last_question = st.last_question.clone();
+            true
+        });
+    }
+
+    fn start_monitoring_locked(self: &Arc<Self>, st: &mut CoordinatorInner, epoch: SessionEpoch) {
+        let me = Arc::clone(self);
+        st.monitor_task = Some(tokio::spawn(async move {
+            let mut last_summary_check = 0.0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut st = me.inner.lock();
+                if st.lifecycle.epoch() != epoch {
+                    break;
+                }
+                let metrics = st
+                    .pipelines
+                    .iter()
+                    .filter(|(source, _)| {
+                        st.lifecycle.sources().get(source) == Some(&SourceStatus::Running)
+                    })
+                    .map(|(&source, pipeline)| (source, pipeline.snapshot()))
+                    .collect::<HashMap<_, _>>();
+                if !metrics.is_empty() || !me.slices.source_metrics.borrow().metrics.is_empty() {
+                    me.slices
+                        .source_metrics
+                        .send_replace(SourceMetricsSlice { metrics });
+                }
+
+                if !matches!(
+                    st.lifecycle.phase(),
+                    SessionPhase::Running | SessionPhase::Recovering
+                ) {
+                    continue;
+                }
+                let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+                let update = me.conversation.lock().tick(now, Some(epoch));
+                me.apply_conversation_update_locked(&mut st, update, now);
+                if now - last_summary_check < 1.0 {
+                    continue;
+                }
+                last_summary_check = now;
+                if let Some(generator) = st.generation.as_ref().filter(|_| !st.transcription_only) {
+                    generator.compact_if_needed(now);
+                }
+                let summary_coverage = me
+                    .conversation
+                    .lock()
+                    .rolling_summary()
+                    .map(|summary| {
+                        let mut coverage = summary
+                            .covered_sequence_range
+                            .as_ref()
+                            .map(|range| format!("Sequences {}–{}", range.start(), range.end()))
+                            .unwrap_or_else(|| "Incomplete".to_string());
+                        if summary.is_extractive_fallback {
+                            coverage.push_str(" · extractive fallback");
+                        }
+                        coverage
+                    })
+                    .unwrap_or_else(|| "None".to_string());
+                me.slices.transcript.send_if_modified(|slice| {
+                    if slice.summary_coverage == summary_coverage {
+                        return false;
+                    }
+                    slice.summary_coverage = summary_coverage;
+                    true
+                });
+            }
+        }));
+    }
+
+    pub fn answer_now(&self, text: &str, capture_visual: bool, detailed: bool) {
+        let st = self.inner.lock();
+        if !matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) {
+            self.slices.session_status.send_modify(|s| {
+                s.error = Some(
+                    "Wait for session preparation, or start/resume a session before asking for an answer."
+                        .to_string(),
+                );
+            });
+            return;
+        }
+        let trimmed = text.trim();
+        let question = if !trimmed.is_empty() {
+            QuestionState::manual(trimmed)
+        } else if let Some(last) = &st.last_question {
+            last.clone()
+        } else {
+            let turns = self.slices.transcript.borrow().turns.clone();
+            let tail_start = turns.len().saturating_sub(3);
+            let latest = &turns[tail_start..];
+            if latest.is_empty() && !capture_visual {
+                self.slices.session_status.send_modify(|s| {
+                    s.error = Some("Type a question or wait for conversation context.".to_string());
+                });
+                return;
+            }
+            QuestionState {
+                id: freely_core::QuestionId::new(),
+                revision: 1,
+                supporting_turn_ids: latest.iter().map(|t| t.id).collect(),
+                text: if capture_visual {
+                    "Explain the selected screen and answer the current conversation question."
+                        .to_string()
+                } else {
+                    "What is the most useful response to the current conversation?".to_string()
+                },
+                trigger_reason: QuestionTrigger::Manual,
+                related_prior_question: None,
+                antecedent: None,
+                source: None,
+            }
+        };
+        if let Some(g) = &st.generation {
+            g.request(question, true, capture_visual, detailed);
+        }
+    }
+
+    pub fn update_context(
+        &self,
+        profile: Option<UserProfile>,
+        notes: String,
+        pinned_facts: String,
+        style: AnswerStyle,
+        language: String,
+    ) {
+        if let Some(g) = self.inner.lock().generation.clone() {
+            g.configure_context(profile, notes, pinned_facts, style, language);
+        }
+    }
+
+    pub fn update_source_settings(&self, audio: &AudioPreferences) {
+        let mut st = self.inner.lock();
+        let previous = st.preferences.audio.clone();
+        let mic_status = st.lifecycle.sources().get(&AudioSource::LocalUser).cloned();
+        if !matches!(
+            mic_status,
+            Some(SourceStatus::Running | SourceStatus::Preparing)
+        ) {
+            st.preferences.audio.microphone_device_uid = audio.microphone_device_uid.clone();
+            st.preferences.audio.microphone_enabled = audio.microphone_enabled;
+        }
+        let sys_status = st
+            .lifecycle
+            .sources()
+            .get(&AudioSource::SystemAudio)
+            .cloned();
+        if !matches!(
+            sys_status,
+            Some(SourceStatus::Running | SourceStatus::Preparing)
+        ) {
+            st.preferences.audio.system_scope = audio.system_scope;
+            st.preferences.audio.application_bundle_id = audio.application_bundle_id.clone();
+            st.preferences.audio.system_audio_enabled = audio.system_audio_enabled;
+        }
+        if previous != st.preferences.audio {
+            self.slices.settings.send_modify(|settings| {
+                settings.preferences.audio = st.preferences.audio.clone();
+            });
+        }
+    }
+
+    pub fn prepare_screen_consent(&self, mode: ScreenContextMode) -> ScreenIntentToken {
+        let st = self.inner.lock();
+        ScreenIntentToken {
+            session_epoch: st.lifecycle.epoch(),
+            revision: st
+                .generation
+                .as_ref()
+                .map_or(0, |generator| generator.prepare_screen_mode(mode)),
+        }
+    }
+
+    pub fn prepare_screen_selection(
+        &self,
+        selection: Option<ScreenSelection>,
+    ) -> ScreenIntentToken {
+        let mut st = self.inner.lock();
+        st.selected_screen = selection.clone();
+        ScreenIntentToken {
+            session_epoch: st.lifecycle.epoch(),
+            revision: st
+                .generation
+                .as_ref()
+                .map_or(0, |generator| generator.prepare_screen_selection(selection)),
+        }
+    }
+
+    pub fn commit_screen_intent(&self, token: ScreenIntentToken) -> bool {
+        let st = self.inner.lock();
+        st.lifecycle.epoch() == token.session_epoch
+            && st
+                .generation
+                .as_ref()
+                .is_some_and(|generator| generator.commit_screen_configuration(token.revision))
+    }
+
+    pub fn set_screen_mode(&self, mode: ScreenContextMode) -> u64 {
+        let token = self.prepare_screen_consent(mode);
+        self.commit_screen_intent(token);
+        token.revision
+    }
+
+    pub fn select_screen(&self, selection: Option<ScreenSelection>) -> u64 {
+        let token = self.prepare_screen_selection(selection);
+        self.commit_screen_intent(token);
+        token.revision
+    }
+
+    pub fn pin_answer(&self, pinned: bool) {
+        if let Some(g) = self.inner.lock().generation.clone() {
+            if pinned {
+                g.pin();
+            } else {
+                g.unpin();
+            }
+        }
+    }
+
+    pub fn clear_answer(&self) {
+        if let Some(g) = self.inner.lock().generation.clone() {
+            g.clear();
+        }
+    }
+
+    pub fn toggle_source(self: &Arc<Self>, source: AudioSource) {
+        let mut st = self.inner.lock();
+        let phase = st.lifecycle.phase();
+        if !matches!(
+            phase,
+            SessionPhase::Running | SessionPhase::Recovering | SessionPhase::Paused
+        ) {
+            return;
+        }
+        let running = match st.lifecycle.sources().get(&source) {
+            Some(SourceStatus::Running | SourceStatus::Preparing) => false,
+            _ => {
+                if !Self::source_enabled(&st, source) {
+                    return;
+                }
+                st.lifecycle.resume();
+                true
+            }
+        };
+        self.request_source_locked(&mut st, source, running);
+        if st.desired_running.values().all(|running| !running) {
+            st.lifecycle.pause();
+            if let Some(generator) = &st.generation {
+                generator.cancel_foreground();
+            }
+        }
+        self.publish_status_locked(&st, None, self.source_error(&st));
+    }
+
+    pub fn pause_or_resume(self: &Arc<Self>) {
+        let mut st = self.inner.lock();
+        if matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Idle | SessionPhase::Stopping
+        ) {
+            return;
+        }
+        if st.lifecycle.phase() == SessionPhase::Paused {
+            if AudioSource::ALL
+                .iter()
+                .any(|&source| Self::source_enabled(&st, source))
+            {
+                st.lifecycle.resume();
+                for source in AudioSource::ALL {
+                    if Self::source_enabled(&st, source) {
+                        self.request_source_locked(&mut st, source, true);
+                    }
+                }
+            }
+        } else {
+            self.pause_all_locked(&mut st);
+        }
+        self.publish_status_locked(&st, None, self.source_error(&st));
+    }
+
+    fn pause_all_locked(self: &Arc<Self>, st: &mut CoordinatorInner) {
+        if st.lifecycle.phase() == SessionPhase::Preparing {
+            let epoch = st.lifecycle.epoch();
+            st.lifecycle.ready(epoch);
+        }
+        if !st.lifecycle.pause() {
+            return;
+        }
+        if let Some(generator) = &st.generation {
+            generator.cancel_foreground();
+        }
+        for source in AudioSource::ALL {
+            if !matches!(
+                st.lifecycle.sources().get(&source),
+                None | Some(SourceStatus::Stopped)
+            ) {
+                self.request_source_locked(st, source, false);
+            }
+        }
+    }
+
+    pub async fn pause_for_system_event(self: &Arc<Self>) {
+        let mut status = self.slices.subscribe_session_status();
+        let epoch = {
+            let mut st = self.inner.lock();
+            self.pause_all_locked(&mut st);
+            if st.lifecycle.phase() != SessionPhase::Paused {
+                return;
+            }
+            self.publish_status_locked(
+                &st,
+                None,
+                Some(
+                    "Capture paused for sleep or screen lock. Resume explicitly when ready."
+                        .to_string(),
+                ),
+            );
+            st.lifecycle.epoch()
+        };
+        loop {
+            let awaiting_pause = {
+                let st = self.inner.lock();
+                st.lifecycle.epoch() == epoch
+                    && st.lifecycle.phase() == SessionPhase::Paused
+                    && !st.source_operations.is_empty()
+            };
+            if !awaiting_pause || status.changed().await.is_err() {
+                break;
+            }
+        }
+        let st = self.inner.lock();
+        if st.lifecycle.epoch() == epoch && st.lifecycle.phase() == SessionPhase::Paused {
+            self.publish_status_locked(
+                &st,
+                None,
+                Some(
+                    "Capture paused for sleep or screen lock. Resume explicitly when ready."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    pub async fn stop(self: &Arc<Self>) {
+        let mut done = {
+            let mut st = self.inner.lock();
+            if let Some(done) = st.shutdown.as_ref() {
+                done.clone()
+            } else {
+                let session_id = st.lifecycle.session_id().map(|id| id.raw_value());
+                let Some(epoch) = st.lifecycle.stop() else {
+                    return;
+                };
+                let stop_start = monotonic_uptime_seconds();
+                freely_diag::record(
+                    DiagnosticName::SessionStopping,
+                    DiagnosticLevel::Info,
+                    DiagnosticScope {
+                        session: session_id,
+                        request: None,
+                        source: None,
+                    },
+                    &[],
+                    None,
+                );
+                if let Some(generator) = &st.generation {
+                    generator.invalidate_session();
+                }
+                for source in AudioSource::ALL {
+                    self.advance_source_locked(&mut st, source, epoch);
+                }
+                st.desired_running.clear();
+                let microphone = st.source_operations.remove(&AudioSource::LocalUser);
+                let system = st.source_operations.remove(&AudioSource::SystemAudio);
+                let monitor = st.monitor_task.take();
+                if let Some(monitor) = &monitor {
+                    monitor.abort();
+                }
+                let generator = st.generation.take();
+                self.publish_status_locked(&st, None, None);
+                let (complete, done) = watch::channel(false);
+                st.shutdown = Some(done.clone());
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    let release = |source, operation: Option<JoinHandle<()>>| {
+                        let me = Arc::clone(&me);
+                        async move {
+                            if let Some(operation) = operation {
+                                let _ = operation.await;
+                            }
+                            me.release_source(source).await;
+                        }
+                    };
+                    let generation = async {
+                        if let Some(generator) = generator {
+                            generator.stop().await;
+                        } else {
+                            me.screen.clear();
+                        }
+                    };
+                    tokio::join!(
+                        release(AudioSource::LocalUser, microphone),
+                        release(AudioSource::SystemAudio, system),
+                        generation,
+                    );
+                    if let Some(monitor) = monitor {
+                        let _ = monitor.await;
+                    }
+                    let mut st = me.inner.lock();
+                    me.conversation.lock().stop(epoch);
+                    st.lifecycle.did_stop(epoch);
+                    st.paused_at.clear();
+                    st.last_question = None;
+                    let teardown = (monotonic_uptime_seconds() - stop_start).max(0.0);
+                    me.slices.session_status.send_replace(SessionStatusSlice {
+                        teardown_seconds: Some(teardown),
+                        ..Default::default()
+                    });
+                    me.slices
+                        .source_metrics
+                        .send_replace(SourceMetricsSlice::default());
+                    me.slices
+                        .transcript
+                        .send_replace(TranscriptSlice::default());
+                    freely_diag::record(
+                        DiagnosticName::SessionStopped,
+                        DiagnosticLevel::Info,
+                        DiagnosticScope {
+                            session: session_id,
+                            request: None,
+                            source: None,
+                        },
+                        &[],
+                        Some(teardown),
+                    );
+                    complete.send_replace(true);
+                });
+                done
+            }
+        };
+        let _ = done.wait_for(|done| *done).await;
+    }
+
+    fn source_enabled(st: &CoordinatorInner, source: AudioSource) -> bool {
+        match source {
+            AudioSource::LocalUser => st.preferences.audio.microphone_enabled,
+            AudioSource::SystemAudio => st.preferences.audio.system_audio_enabled,
+        }
+    }
+
+    fn accepts_source(
+        &self,
+        epoch: SessionEpoch,
+        source: AudioSource,
+        source_epoch: SourceEpoch,
+    ) -> bool {
+        Self::accepts_source_locked(&self.inner.lock(), epoch, source, source_epoch)
+    }
+
+    fn accepts_source_locked(
+        st: &CoordinatorInner,
+        epoch: SessionEpoch,
+        source: AudioSource,
+        source_epoch: SourceEpoch,
+    ) -> bool {
+        st.lifecycle.accepts(epoch)
+            && st.desired_running.get(&source) == Some(&true)
+            && st.source_epochs[&source] == source_epoch.raw_value()
+    }
+
+    fn set_source_failure_locked(
+        &self,
+        st: &mut CoordinatorInner,
+        source: AudioSource,
+        message: String,
+        epoch: SessionEpoch,
+    ) {
+        let error = AppError::new(
+            AppErrorDomain::Audio,
+            AppErrorCategory::Unavailable,
+            message.clone(),
+            "source_unavailable",
+        );
+        st.lifecycle
+            .set_source(source, SourceStatus::Failed(error), epoch);
+        self.slices
+            .push_error(format!("{}: {message}", source.label()));
+    }
+
+    fn refresh_phase_locked(&self, st: &mut CoordinatorInner, epoch: SessionEpoch) {
+        let any_running = st
+            .lifecycle
+            .sources()
+            .values()
+            .any(|status| *status == SourceStatus::Running);
+        if st.lifecycle.phase() == SessionPhase::Preparing && st.source_operations.is_empty() {
+            st.lifecycle.ready(epoch);
+            let count = st
+                .lifecycle
+                .sources()
+                .values()
+                .filter(|status| **status == SourceStatus::Running)
+                .count();
+            freely_diag::record(
+                DiagnosticName::SessionReady,
+                DiagnosticLevel::Info,
+                DiagnosticScope {
+                    session: st.lifecycle.session_id().map(|id| id.raw_value()),
+                    request: None,
+                    source: None,
+                },
+                &[(DiagnosticField::Count, DiagnosticValue::int(count))],
+                Some((monotonic_uptime_seconds() - st.session_origin).max(0.0)),
+            );
+        }
+        if any_running && st.lifecycle.phase() == SessionPhase::Recovering {
+            st.lifecycle.ready(epoch);
+        } else if !any_running && st.source_operations.is_empty() {
+            st.lifecycle.recovering(epoch);
+        }
+    }
+
+    fn source_error(&self, st: &CoordinatorInner) -> Option<String> {
+        AudioSource::ALL
+            .iter()
+            .find_map(|&source| match st.lifecycle.sources().get(&source) {
+                Some(SourceStatus::Failed(error)) => {
+                    Some(format!("{}: {}", source.label(), error.user_action))
+                }
+                _ => None,
+            })
+    }
+
+    fn preparation_stage(&self, st: &CoordinatorInner) -> Option<String> {
+        (st.lifecycle.phase() == SessionPhase::Preparing)
+            .then(|| "Preparing audio sources".to_string())
+    }
+
+    fn publish_status_locked(
+        &self,
+        st: &CoordinatorInner,
+        prep: Option<String>,
+        error: Option<String>,
+    ) {
+        let elapsed = if st.lifecycle.phase() == SessionPhase::Idle {
+            0.0
+        } else {
+            (monotonic_uptime_seconds() - st.session_origin).max(0.0)
+        };
+        self.slices.session_status.send_replace(SessionStatusSlice {
+            session_id: st.lifecycle.session_id().map(|id| id.raw_value()),
+            phase: st.lifecycle.phase(),
+            preparation_stage: prep,
+            sources: st.lifecycle.sources().clone(),
+            error,
+            elapsed_seconds: elapsed,
+            teardown_seconds: None,
+        });
+    }
+}

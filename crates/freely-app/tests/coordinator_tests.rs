@@ -1,0 +1,1515 @@
+use freely_app::*;
+use freely_audio::{AudioCaptureError, AudioIngress, SpeechTranscribing};
+use freely_core::{
+    AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, QuestionState,
+    ScreenContextMode, SegmentId, SessionEpoch, SessionId, SessionPhase, SourceEpoch, SourceStatus,
+    TranscriptEvent, TranscriptFinality, TranscriptSegment,
+};
+use freely_llm::{
+    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
+    XaiError,
+};
+use freely_storage::{AiPreferences, AppPreferences, SystemAudioScope, UserProfile};
+use freely_stt::{SpeechHypothesis, SttError};
+use parking_lot::Mutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Semaphore};
+
+struct MockProvider {
+    requests: Mutex<Vec<LlmRequest>>,
+    chunks: Vec<LlmEvent>,
+    delay_ms: u64,
+    cancel_calls: AtomicUsize,
+}
+
+impl MockProvider {
+    fn new(chunks: Vec<LlmEvent>, delay_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Vec::new()),
+            chunks,
+            delay_ms,
+            cancel_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl LlmProviding for MockProvider {
+    fn stream(
+        &self,
+        request: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        self.requests.lock().push(request);
+        let chunks = self.chunks.clone();
+        let delay_ms = self.delay_ms;
+        Box::pin(async move {
+            let (tx, rx) = mpsc::channel(256);
+            tokio::spawn(async move {
+                for ev in chunks {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    if tx.send(Ok(ev)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(rx)
+        })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.cancel_calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {})
+    }
+}
+
+struct MockCapture {
+    mic_fail: bool,
+    sys_fail: AtomicBool,
+    mic_ingress: Mutex<Option<Arc<AudioIngress>>>,
+    sys_ingress: Mutex<Option<Arc<AudioIngress>>>,
+    mic_starts: Mutex<Vec<Option<String>>>,
+    sys_starts: Mutex<Vec<SystemAudioSelection>>,
+    hold_mic_start: Mutex<Option<Arc<Gate>>>,
+    hold_mic_stop: Mutex<Option<Arc<Gate>>>,
+}
+
+impl MockCapture {
+    fn new(mic_fail: bool, sys_fail: bool) -> Arc<Self> {
+        Arc::new(Self {
+            mic_fail,
+            sys_fail: AtomicBool::new(sys_fail),
+            mic_ingress: Mutex::new(None),
+            sys_ingress: Mutex::new(None),
+            mic_starts: Mutex::new(Vec::new()),
+            sys_starts: Mutex::new(Vec::new()),
+            hold_mic_start: Mutex::new(None),
+            hold_mic_stop: Mutex::new(None),
+        })
+    }
+}
+
+impl AudioCaptureBackend for MockCapture {
+    fn start_microphone(
+        &self,
+        device_uid: Option<String>,
+        ingress: Arc<AudioIngress>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AudioCaptureError>> + Send + '_>> {
+        self.mic_starts.lock().push(device_uid);
+        let gate = self.hold_mic_start.lock().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+            *self.mic_ingress.lock() = Some(ingress);
+            if self.mic_fail {
+                Err(AudioCaptureError::NoDevice)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn stop_microphone(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let gate = self.hold_mic_stop.lock().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+            if let Some(ingress) = self.mic_ingress.lock().take() {
+                ingress.close();
+            }
+        })
+    }
+
+    fn start_system(
+        &self,
+        selection: SystemAudioSelection,
+        ingress: Arc<AudioIngress>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AudioCaptureError>> + Send + '_>> {
+        let fail = self.sys_fail.load(Ordering::Acquire);
+        self.sys_starts.lock().push(selection);
+        *self.sys_ingress.lock() = Some(ingress);
+        Box::pin(async move {
+            if fail {
+                Err(AudioCaptureError::NoApplication)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn stop_system(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        if let Some(i) = self.sys_ingress.lock().take() {
+            i.close();
+        }
+        Box::pin(async {})
+    }
+}
+
+struct SilentTranscriber;
+impl SpeechTranscribing for SilentTranscriber {
+    fn transcribe(
+        &self,
+        _samples: &[f32],
+        _cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        Ok(SpeechHypothesis {
+            text: String::new(),
+            confidence: None,
+            token_count: 0,
+            processing_ms: 0.1,
+        })
+    }
+}
+
+struct Gate {
+    entered: Semaphore,
+    released: Semaphore,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Semaphore::new(0),
+            released: Semaphore::new(0),
+        })
+    }
+
+    async fn hold(&self) {
+        self.entered.add_permits(1);
+        self.released.acquire().await.unwrap().forget();
+    }
+
+    async fn wait_until_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.entered.acquire())
+            .await
+            .expect("operation never reached its gate")
+            .unwrap()
+            .forget();
+    }
+
+    fn open(&self) {
+        self.released.add_permits(1);
+    }
+}
+
+async fn eventually(check: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("expected state transition did not arrive");
+}
+
+type RecordedRequest = (LlmRequest, mpsc::Sender<Result<LlmEvent, LlmError>>);
+
+struct ControlledProvider {
+    requests: mpsc::UnboundedSender<RecordedRequest>,
+    hold_cleanup: Mutex<Option<Arc<Gate>>>,
+}
+
+impl ControlledProvider {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<RecordedRequest>) {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                requests,
+                hold_cleanup: Mutex::new(None),
+            }),
+            receiver,
+        )
+    }
+}
+
+impl LlmProviding for ControlledProvider {
+    fn stream(
+        &self,
+        request: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        Box::pin(async move {
+            let (events, receiver) = mpsc::channel(16);
+            self.requests.send((request, events)).unwrap();
+            Ok(receiver)
+        })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let gate = self.hold_cleanup.lock().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+        })
+    }
+}
+
+async fn next_request(receiver: &mut mpsc::UnboundedReceiver<RecordedRequest>) -> RecordedRequest {
+    tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+        .await
+        .expect("request did not reach the transport")
+        .unwrap()
+}
+
+#[derive(Default)]
+struct MockScreen {
+    config: Mutex<(ScreenContextMode, Option<ScreenSelection>, u64)>,
+    held_capture: Mutex<Option<Arc<Gate>>>,
+    captures: AtomicUsize,
+}
+
+impl ScreenCapturing for MockScreen {
+    fn configure(&self, mode: ScreenContextMode, selection: Option<ScreenSelection>) {
+        let mut config = self.config.lock();
+        if config.0 != mode || config.1 != selection {
+            *config = (mode, selection, config.2 + 1);
+        }
+    }
+
+    fn capture(
+        &self,
+        _manual: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>> {
+        Box::pin(async {
+            self.captures.fetch_add(1, Ordering::Relaxed);
+            let revision = self.config.lock().2;
+            let gate = self.held_capture.lock().take();
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+            Ok(CapturedVisualFrame {
+                png: vec![137, 80, 78, 71, 13, 10, 26, 10],
+                width: 1,
+                height: 1,
+                selection_revision: revision,
+            })
+        })
+    }
+
+    fn is_current(&self, captured: &CapturedVisualFrame) -> bool {
+        let config = self.config.lock();
+        config.0 != ScreenContextMode::Off && captured.selection_revision == config.2
+    }
+
+    fn clear(&self) {
+        self.configure(ScreenContextMode::Off, None);
+    }
+}
+
+fn screen(id: &str) -> Option<ScreenSelection> {
+    Some(ScreenSelection {
+        source_id: id.to_owned(),
+        display_crop: None,
+    })
+}
+
+fn generation_fixture(
+    provider: Arc<dyn LlmProviding>,
+    screen: Arc<dyn ScreenCapturing>,
+) -> (
+    Arc<GenerationCoordinator>,
+    Arc<AppStateSlices>,
+    Arc<Mutex<ConversationEngine>>,
+) {
+    let slices = Arc::new(AppStateSlices::new());
+    let conversation = Arc::new(Mutex::new(ConversationEngine::default()));
+    let epoch = SessionEpoch::new(1);
+    let session_id = SessionId::new();
+    conversation.lock().begin(session_id, epoch, false);
+    let coordinator = GenerationCoordinator::new(
+        Arc::clone(&conversation),
+        screen,
+        provider,
+        Arc::new(SharedRequestBudget::default()),
+        Arc::clone(&slices),
+        epoch,
+        session_id,
+        0.0,
+        AiPreferences::default(),
+        None,
+    );
+    (coordinator, slices, conversation)
+}
+
+fn session_fixture(
+    capture: Arc<MockCapture>,
+    screen: Arc<dyn ScreenCapturing>,
+    provider: Arc<dyn LlmProviding>,
+    factory: TranscriberFactory,
+) -> Arc<SessionCoordinator> {
+    SessionCoordinator::new(
+        Arc::new(AppStateSlices::new()),
+        capture,
+        screen,
+        Arc::new(SharedRequestBudget::default()),
+        factory,
+        Arc::new(move |_, _, _| Arc::clone(&provider)),
+    )
+}
+
+fn silent_model() -> TranscriberFactory {
+    Arc::new(|_, _, _| {
+        Box::pin(async { Ok(Arc::new(SilentTranscriber) as Arc<dyn SpeechTranscribing>) })
+    })
+}
+
+fn microphone_only() -> AppPreferences {
+    let mut preferences = AppPreferences::default();
+    preferences.audio.microphone_enabled = true;
+    preferences.audio.system_audio_enabled = false;
+    preferences
+}
+
+fn final_segment(
+    source: AudioSource,
+    stream_epoch: SourceEpoch,
+    sequence: u64,
+    text: &str,
+) -> TranscriptSegment {
+    TranscriptSegment {
+        id: SegmentId::new(),
+        source,
+        stream_epoch,
+        sequence,
+        start_time: sequence as f64,
+        end_time: sequence as f64 + 0.1,
+        text: text.to_owned(),
+        confidence: None,
+        finality: TranscriptFinality::Final,
+        revision: 1,
+    }
+}
+
+#[tokio::test]
+async fn generation_coordinator_streams_and_respects_context_privacy_and_invalidation() {
+    let slices = Arc::new(AppStateSlices::new());
+    let conv = Arc::new(Mutex::new(ConversationEngine::default()));
+    let epoch = SessionEpoch::new(1);
+    let session_id = SessionId::new();
+    conv.lock().begin(session_id, epoch, false);
+
+    let seg = TranscriptSegment {
+        id: SegmentId::new(),
+        source: AudioSource::SystemAudio,
+        stream_epoch: SourceEpoch::default(),
+        sequence: 1,
+        start_time: 1.0,
+        end_time: 2.0,
+        text: "Should we retry failed requests?".into(),
+        confidence: None,
+        finality: TranscriptFinality::Final,
+        revision: 1,
+    };
+    let update = conv
+        .lock()
+        .apply(TranscriptEvent::Upsert(seg.clone()), epoch, 3.0);
+    let q = update.new_question.expect("question");
+
+    let provider = MockProvider::new(
+        vec![
+            LlmEvent::TextDelta("Retry with ".into()),
+            LlmEvent::TextDelta("exponential backoff.".into()),
+            LlmEvent::Completed,
+        ],
+        5,
+    );
+
+    let coord = GenerationCoordinator::new(
+        Arc::clone(&conv),
+        Arc::new(DisabledScreenCapture::default()),
+        provider.clone(),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::clone(&slices),
+        epoch,
+        session_id,
+        0.0,
+        AiPreferences::default(),
+        None,
+    );
+
+    let mut selected = UserProfile::new("Selected");
+    selected.role = "Systems engineer".into();
+    coord.configure_context(
+        Some(selected),
+        "Focus on durability".into(),
+        "No global locks".into(),
+        AnswerStyle::Concise,
+        "English".into(),
+    );
+
+    coord.request(q, true, false, false);
+
+    for _ in 0..100 {
+        let ans = slices.answer.borrow().clone();
+        if ans
+            .presentation
+            .displayed()
+            .is_some_and(|d| d.lifecycle == AnswerLifecycle::Completed)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let final_answer = slices.answer.borrow().clone();
+    assert_eq!(
+        final_answer.presentation.displayed().unwrap().text,
+        "Retry with exponential backoff."
+    );
+    let sent = provider.requests.lock()[0].clone();
+    assert!(sent.selected_context.contains("Systems engineer"));
+    assert!(sent.selected_context.contains("Focus on durability"));
+    assert!(!sent.selected_context.contains("UNSELECTED_PROFILE_SECRET"));
+
+    // Context change must purge previous answer so deselected profile never lingers!
+    coord.configure_context(
+        None,
+        String::new(),
+        String::new(),
+        AnswerStyle::Concise,
+        "English".into(),
+    );
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+
+    coord.stop().await;
+    assert_eq!(coord.owned_task_count(), 0);
+}
+
+#[tokio::test]
+async fn selected_context_correction_invalidates_active_generation() {
+    let slices = Arc::new(AppStateSlices::new());
+    let conv = Arc::new(Mutex::new(ConversationEngine::default()));
+    let epoch = SessionEpoch::new(1);
+    let session_id = SessionId::new();
+    conv.lock().begin(session_id, epoch, false);
+
+    let seg = TranscriptSegment {
+        id: SegmentId::new(),
+        source: AudioSource::SystemAudio,
+        stream_epoch: SourceEpoch::default(),
+        sequence: 1,
+        start_time: 1.0,
+        end_time: 2.0,
+        text: "We should delete failed items.".into(),
+        confidence: None,
+        finality: TranscriptFinality::Final,
+        revision: 1,
+    };
+    conv.lock()
+        .apply(TranscriptEvent::Upsert(seg.clone()), epoch, 3.0);
+
+    let provider = MockProvider::new(
+        vec![
+            LlmEvent::TextDelta("Deleting items ".into()),
+            LlmEvent::TextDelta("is safe.".into()),
+            LlmEvent::Completed,
+        ],
+        60,
+    );
+
+    let coord = GenerationCoordinator::new(
+        Arc::clone(&conv),
+        Arc::new(DisabledScreenCapture::default()),
+        provider.clone(),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::clone(&slices),
+        epoch,
+        session_id,
+        0.0,
+        AiPreferences::default(),
+        None,
+    );
+
+    coord.request(
+        QuestionState::manual("What did we decide?"),
+        true,
+        false,
+        false,
+    );
+    eventually(|| !provider.requests.lock().is_empty()).await;
+
+    // Material correction to the finalized segment invalidates the active context!
+    let mut revised = seg;
+    revised.revision = 2;
+    revised.text = "We should NOT delete failed items.".into();
+    let upd = conv
+        .lock()
+        .apply(TranscriptEvent::Revise(revised), epoch, 4.0);
+    let invalidated_cid = upd
+        .invalidated_context_id
+        .expect("must invalidate active context");
+    coord.context_invalidated(invalidated_cid);
+
+    let ans = slices.answer.borrow().clone();
+    assert!(ans.diagnostics.status.contains("corrected"));
+    coord.stop().await;
+}
+
+#[tokio::test]
+async fn speculation_buffers_until_confirmed_and_reuses_output() {
+    let slices = Arc::new(AppStateSlices::new());
+    let conv = Arc::new(Mutex::new(ConversationEngine::default()));
+    let epoch = SessionEpoch::new(1);
+    let session_id = SessionId::new();
+    conv.lock().begin(session_id, epoch, false);
+
+    let provider = MockProvider::new(
+        vec![
+            LlmEvent::TextDelta("Use an idempotency key.".into()),
+            LlmEvent::Completed,
+        ],
+        5,
+    );
+
+    let ai = AiPreferences {
+        experimental_speculation: true,
+        ..AiPreferences::default()
+    };
+
+    let coord = GenerationCoordinator::new(
+        Arc::clone(&conv),
+        Arc::new(DisabledScreenCapture::default()),
+        provider.clone(),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::clone(&slices),
+        epoch,
+        session_id,
+        0.0,
+        ai,
+        None,
+    );
+
+    let seg_id = SegmentId::new();
+    let partial = TranscriptSegment {
+        id: seg_id,
+        source: AudioSource::SystemAudio,
+        stream_epoch: SourceEpoch::default(),
+        sequence: 1,
+        start_time: 1.0,
+        end_time: 2.0,
+        text: "How would you make webhook delivery completely idempotent".into(),
+        confidence: None,
+        finality: TranscriptFinality::Partial,
+        revision: 1,
+    };
+    let u1 = conv
+        .lock()
+        .apply(TranscriptEvent::Upsert(partial.clone()), epoch, 2.0);
+    coord.observe_transcript(&u1, 2.0);
+    let u2 = conv.lock().tick(2.4, Some(epoch));
+    coord.observe_transcript(&u2, 2.4);
+
+    eventually(|| coord.owned_task_count() == 0).await;
+    // Before final confirmation, speculative text MUST NOT be visible in displayed answer!
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    assert_eq!(coord.speculation_diagnostics().requests, 1);
+
+    // Now finalize the same material text -> speculation confirms and displays immediately without a 2nd LLM call!
+    let mut final_seg = partial;
+    final_seg.revision = 2;
+    final_seg.finality = TranscriptFinality::Final;
+    let u3 = conv
+        .lock()
+        .apply(TranscriptEvent::Finalize(final_seg), epoch, 3.0);
+    let q = u3.new_question.expect("final question");
+    coord.request(q, false, false, false);
+
+    assert_eq!(coord.speculation_diagnostics().reused, 1);
+    assert_eq!(provider.requests.lock().len(), 1);
+    assert_eq!(
+        slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .unwrap()
+            .text,
+        "Use an idempotency key."
+    );
+    coord.stop().await;
+}
+
+#[tokio::test]
+async fn session_coordinator_independent_source_failure_and_narrow_slice_isolation() {
+    let slices = Arc::new(AppStateSlices::new());
+    let mut answer_rx = slices.subscribe_answer();
+    let mut metrics_rx = slices.subscribe_source_metrics();
+    let _ = answer_rx.borrow_and_update();
+    let _ = metrics_rx.borrow_and_update();
+
+    let capture = MockCapture::new(false, true); // Mic succeeds, System fails!
+    let coordinator = SessionCoordinator::new(
+        Arc::clone(&slices),
+        capture,
+        Arc::new(DisabledScreenCapture::default()),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::new(|_, _, _| {
+            Box::pin(async { Ok(Arc::new(SilentTranscriber) as Arc<dyn SpeechTranscribing>) })
+        }),
+        Arc::new(|_, _, _| MockProvider::new(vec![LlmEvent::Completed], 0)),
+    );
+
+    let mut prefs = AppPreferences::default();
+    prefs.audio.system_scope = SystemAudioScope::AllSystemAudio;
+    coordinator.start(prefs, String::new(), String::new(), true, false);
+
+    for _ in 0..100 {
+        if coordinator.phase() == SessionPhase::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(coordinator.phase(), SessionPhase::Running);
+
+    // Wait for a 100ms metrics monitor tick -> SourceMetricsSlice MUST change,
+    // while AnswerSlice MUST NOT be notified!
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        metrics_rx.has_changed().unwrap(),
+        "metrics slice should receive monitor tick"
+    );
+    assert!(
+        !answer_rx.has_changed().unwrap(),
+        "metrics ticks must NEVER invalidate AnswerSlice!"
+    );
+
+    coordinator.stop().await;
+    assert_eq!(coordinator.phase(), SessionPhase::Idle);
+    assert_eq!(coordinator.owned_task_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supersession_keeps_latest_manual_intent_and_waits_for_provider_cleanup() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(Arc::clone(&cleanup));
+    let (coordinator, slices, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
+    coordinator.request(QuestionState::manual("First request"), true, false, false);
+    let (_, first_events) = next_request(&mut requests).await;
+    coordinator.request(QuestionState::manual("Middle request"), true, false, false);
+    cleanup.wait_until_entered().await;
+
+    coordinator.request(
+        QuestionState::manual("Latest manual request"),
+        true,
+        false,
+        true,
+    );
+    coordinator.request(
+        QuestionState::manual("Automatic queue update"),
+        false,
+        false,
+        false,
+    );
+    assert!(requests.try_recv().is_err());
+    assert!(first_events
+        .send(Ok(LlmEvent::TextDelta("retired output".into())))
+        .await
+        .is_err());
+    assert_eq!(coordinator.owned_task_count(), 1);
+    cleanup.open();
+
+    let (latest, events) = next_request(&mut requests).await;
+    assert!(latest.selected_context.contains("Latest manual request"));
+    assert!(latest.detailed);
+    events
+        .send(Ok(LlmEvent::TextDelta("Current answer".into())))
+        .await
+        .unwrap();
+    let usage = LlmUsage {
+        input_tokens: Some(12),
+        ..LlmUsage::default()
+    };
+    events.send(Ok(LlmEvent::Usage(usage))).await.unwrap();
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    let slice = slices.answer.borrow().clone();
+    let answer = slice.presentation.displayed().unwrap();
+    assert_eq!(answer.text, "Current answer");
+    assert_eq!(answer.usage, None);
+    assert_eq!(slice.diagnostics.usage, Some(usage));
+    assert!(requests.try_recv().is_err());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn manual_stream_finishes_before_latest_automatic_question() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let (coordinator, _, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
+    coordinator.request(QuestionState::manual("Manual question"), true, false, false);
+    let (_, manual) = next_request(&mut requests).await;
+    coordinator.request(
+        QuestionState::manual("Older automatic question"),
+        false,
+        false,
+        false,
+    );
+    coordinator.request(
+        QuestionState::manual("Latest automatic question"),
+        false,
+        false,
+        false,
+    );
+    assert!(coordinator.has_pending_intent());
+    assert!(!manual.is_closed());
+    assert!(requests.try_recv().is_err());
+    manual.send(Ok(LlmEvent::Completed)).await.unwrap();
+    let (request, automatic) = next_request(&mut requests).await;
+    assert!(request
+        .selected_context
+        .contains("Latest automatic question"));
+    automatic.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn changed_speculative_prefix_is_discarded_without_retrying_same_turn() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let slices = Arc::new(AppStateSlices::new());
+    let conversation = Arc::new(Mutex::new(ConversationEngine::default()));
+    let epoch = SessionEpoch::new(1);
+    let session = SessionId::new();
+    conversation.lock().begin(session, epoch, false);
+    let options = AiPreferences {
+        experimental_speculation: true,
+        ..AiPreferences::default()
+    };
+    let coordinator = GenerationCoordinator::new(
+        Arc::clone(&conversation),
+        Arc::new(MockScreen::default()),
+        provider,
+        Arc::new(SharedRequestBudget::default()),
+        Arc::clone(&slices),
+        epoch,
+        session,
+        0.0,
+        options,
+        None,
+    );
+    let mut partial = final_segment(
+        AudioSource::SystemAudio,
+        SourceEpoch::default(),
+        1,
+        "How should we preserve durable request ordering",
+    );
+    partial.finality = TranscriptFinality::Partial;
+    let update = conversation
+        .lock()
+        .apply(TranscriptEvent::Upsert(partial.clone()), epoch, 1.1);
+    coordinator.observe_transcript(&update, 1.1);
+    coordinator.observe_transcript(&update, 1.5);
+    let (_, speculative) = next_request(&mut requests).await;
+    speculative
+        .send(Ok(LlmEvent::TextDelta("Unconfirmed output".into())))
+        .await
+        .unwrap();
+
+    partial.revision = 2;
+    partial.text = "How should we avoid preserving request ordering".into();
+    let changed = conversation
+        .lock()
+        .apply(TranscriptEvent::Upsert(partial), epoch, 1.6);
+    coordinator.observe_transcript(&changed, 1.6);
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    coordinator.observe_transcript(&changed, 1.7);
+    coordinator.observe_transcript(&changed, 2.1);
+    assert!(requests.try_recv().is_err());
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    assert_eq!(coordinator.speculation_diagnostics().discarded, 1);
+    coordinator.stop().await;
+    coordinator.observe_transcript(&changed, 2.2);
+    assert_eq!(coordinator.owned_task_count(), 0);
+}
+
+#[tokio::test]
+async fn foreground_cancels_background_summary_and_waits_for_same_provider_owner() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(Arc::clone(&cleanup));
+    let (coordinator, _, conversation) =
+        generation_fixture(provider, Arc::new(MockScreen::default()));
+    seed_summary(&conversation);
+    coordinator.compact_if_needed(310.0);
+    let (summary, summary_events) = next_request(&mut requests).await;
+    assert!(summary.trusted_instructions.starts_with("Summarize"));
+
+    coordinator.request(
+        QuestionState::manual("Explain our queue"),
+        true,
+        false,
+        false,
+    );
+    cleanup.wait_until_entered().await;
+    assert!(requests.try_recv().is_err());
+    assert!(summary_events.is_closed());
+    cleanup.open();
+
+    let (foreground, foreground_events) = next_request(&mut requests).await;
+    assert!(foreground.selected_context.contains("Explain our queue"));
+    foreground_events
+        .send(Ok(LlmEvent::Completed))
+        .await
+        .unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    for now in 311..=350 {
+        coordinator.compact_if_needed(f64::from(now));
+    }
+    assert!(requests.try_recv().is_err());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn changing_screen_selection_fences_capture_before_the_new_native_commit() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let capture = Gate::new();
+    *native.held_capture.lock() = Some(Arc::clone(&capture));
+    let (coordinator, _, _) = generation_fixture(provider, native.clone());
+    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
+    let old = coordinator.prepare_screen_selection(screen("old"));
+    assert!(coordinator.commit_screen_configuration(old));
+    coordinator.request(
+        QuestionState::manual("Describe the selected screen"),
+        true,
+        true,
+        false,
+    );
+    capture.wait_until_entered().await;
+
+    let current = coordinator.prepare_screen_selection(screen("current"));
+    assert!(!coordinator.commit_screen_configuration(old));
+    assert_eq!(native.config.lock().1, screen("old"));
+    capture.open();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(requests.try_recv().is_err());
+
+    assert!(coordinator.commit_screen_configuration(current));
+    coordinator.request(
+        QuestionState::manual("Describe the current selection"),
+        true,
+        true,
+        false,
+    );
+    let (request, events) = next_request(&mut requests).await;
+    assert!(request.image.is_some());
+    assert_eq!(native.config.lock().1, screen("current"));
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+fn seed_summary(conversation: &Mutex<ConversationEngine>) {
+    let mut conversation = conversation.lock();
+    for sequence in 1..=4 {
+        let segment = final_segment(
+            AudioSource::SystemAudio,
+            SourceEpoch::default(),
+            sequence,
+            "The durable queue preserves order.",
+        );
+        conversation.apply(TranscriptEvent::Upsert(segment), SessionEpoch::new(1), 10.0);
+    }
+}
+
+#[tokio::test]
+async fn clear_releases_provider_and_offline_summary_falls_back_without_retrying() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let (coordinator, slices, conversation) =
+        generation_fixture(provider, Arc::new(MockScreen::default()));
+    seed_summary(&conversation);
+    coordinator.request(
+        QuestionState::manual("Ask about the queue"),
+        true,
+        false,
+        false,
+    );
+    let (_, events) = next_request(&mut requests).await;
+    coordinator.clear();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    assert!(events.is_closed());
+
+    coordinator.compact_if_needed(310.0);
+    let (summary, events) = next_request(&mut requests).await;
+    assert!(summary.trusted_instructions.starts_with("Summarize"));
+    events
+        .send(Err(LlmError::Xai(XaiError::Offline)))
+        .await
+        .unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(conversation
+        .lock()
+        .rolling_summary()
+        .is_some_and(|summary| summary.is_extractive_fallback));
+    for now in 311..=350 {
+        coordinator.compact_if_needed(f64::from(now));
+    }
+    assert!(requests.try_recv().is_err());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn deselection_during_capture_keeps_profile_and_derived_history_out_of_later_requests() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let capture = Gate::new();
+    *native.held_capture.lock() = Some(Arc::clone(&capture));
+    let (coordinator, _, conversation) = generation_fixture(provider, native);
+    let mut selected = UserProfile::new("Synthetic profile");
+    selected.role = "PRIVATE-PROFILE-CANARY".into();
+    coordinator.configure_context(
+        Some(selected),
+        String::new(),
+        String::new(),
+        AnswerStyle::Concise,
+        "English".into(),
+    );
+    conversation.lock().record_suggestion(
+        QuestionState::manual("What did my profile say?"),
+        "DERIVED-PROFILE-CANARY",
+        SessionEpoch::new(1),
+    );
+    conversation.lock().apply(
+        TranscriptEvent::Upsert(final_segment(
+            AudioSource::SystemAudio,
+            SourceEpoch::default(),
+            1,
+            "The test queue contains twenty items.",
+        )),
+        SessionEpoch::new(1),
+        2.0,
+    );
+    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
+    coordinator.prepare_screen_selection(screen("fixture"));
+    coordinator.request(
+        QuestionState::manual("Explain the current image"),
+        true,
+        true,
+        false,
+    );
+    capture.wait_until_entered().await;
+
+    coordinator.configure_context(
+        None,
+        String::new(),
+        String::new(),
+        AnswerStyle::Concise,
+        "English".into(),
+    );
+    capture.open();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(requests.try_recv().is_err());
+    coordinator.request(
+        QuestionState::manual("Continue without my profile"),
+        true,
+        false,
+        false,
+    );
+    let (request, events) = next_request(&mut requests).await;
+    assert!(!request.selected_context.contains("PROFILE-CANARY"));
+    assert!(request
+        .selected_context
+        .contains("The test queue contains twenty items."));
+    assert!(request.image.is_none());
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn screen_revocation_rejects_late_visual_chunks_and_keeps_queued_text() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(Arc::clone(&cleanup));
+    let (coordinator, slices, _) = generation_fixture(provider, Arc::new(MockScreen::default()));
+    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
+    coordinator.prepare_screen_selection(screen("fixture"));
+    coordinator.request(
+        QuestionState::manual("Explain the slide"),
+        true,
+        true,
+        false,
+    );
+    let (_, events) = next_request(&mut requests).await;
+    events
+        .send(Ok(LlmEvent::TextDelta("Private slide detail".into())))
+        .await
+        .unwrap();
+    eventually(|| {
+        slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .is_some_and(|answer| answer.text == "Private slide detail")
+    })
+    .await;
+
+    coordinator.request(
+        QuestionState::manual("Text-only queued question"),
+        true,
+        false,
+        false,
+    );
+    cleanup.wait_until_entered().await;
+    coordinator.prepare_screen_mode(ScreenContextMode::Off);
+    assert!(slices.answer.borrow().presentation.displayed().is_none());
+    assert!(events
+        .send(Ok(LlmEvent::TextDelta("Late visual content".into())))
+        .await
+        .is_err());
+    cleanup.open();
+    let (next, events) = next_request(&mut requests).await;
+    assert!(next.selected_context.contains("Text-only queued question"));
+    assert!(next.image.is_none());
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn revoking_screen_consent_clears_pinned_visual_output_even_after_text_request() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native);
+    coordinator.prepare_screen_mode(ScreenContextMode::Manual);
+    coordinator.prepare_screen_selection(screen("fixture"));
+    coordinator.request(
+        QuestionState::manual("Explain the diagram"),
+        true,
+        true,
+        false,
+    );
+    let (_, visual_events) = next_request(&mut requests).await;
+    visual_events
+        .send(Ok(LlmEvent::TextDelta("Private diagram detail".into())))
+        .await
+        .unwrap();
+    visual_events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    coordinator.pin();
+
+    coordinator.request(
+        QuestionState::manual("Text-only follow-up"),
+        true,
+        false,
+        false,
+    );
+    let (text, text_events) = next_request(&mut requests).await;
+    assert!(text.image.is_none());
+    coordinator.prepare_screen_mode(ScreenContextMode::Off);
+    assert_ne!(
+        slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .unwrap()
+            .text,
+        "Private diagram detail"
+    );
+    text_events
+        .send(Ok(LlmEvent::TextDelta("Text-only output".into())))
+        .await
+        .unwrap();
+    text_events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert_eq!(
+        slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .unwrap()
+            .text,
+        "Text-only output"
+    );
+    coordinator.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_session_stop_awaits_late_native_start_and_clears_all_slices() {
+    let capture = MockCapture::new(false, false);
+    let start = Gate::new();
+    *capture.hold_mic_start.lock() = Some(Arc::clone(&start));
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        silent_model(),
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    start.wait_until_entered().await;
+
+    let first = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.stop().await })
+    };
+    eventually(|| coordinator.phase() == SessionPhase::Stopping).await;
+    let second = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.stop().await })
+    };
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    assert!(!first.is_finished());
+    start.open();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        first.await.unwrap();
+        second.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(coordinator.phase(), SessionPhase::Idle);
+    assert_eq!(coordinator.owned_task_count(), 0);
+    assert!(capture.mic_ingress.lock().is_none());
+    assert!(coordinator.slices.transcript.borrow().segments.is_empty());
+    assert!(coordinator
+        .slices
+        .source_metrics
+        .borrow()
+        .metrics
+        .is_empty());
+}
+
+#[tokio::test]
+async fn latest_source_intent_waits_for_old_capture_then_uses_updated_device() {
+    let capture = MockCapture::new(false, false);
+    let stop = Gate::new();
+    *capture.hold_mic_stop.lock() = Some(Arc::clone(&stop));
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        silent_model(),
+    );
+    let source = AudioSource::LocalUser;
+    let mut preferences = microphone_only();
+    preferences.audio.microphone_device_uid = Some("fixture-A".into());
+    coordinator.start(
+        preferences.clone(),
+        String::new(),
+        String::new(),
+        true,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let old_epoch = coordinator.current_source_epoch(source);
+    let mut next = preferences.audio;
+    next.microphone_device_uid = Some("fixture-B".into());
+    coordinator.update_source_settings(&next);
+    assert_eq!(
+        coordinator
+            .slices
+            .settings
+            .borrow()
+            .preferences
+            .audio
+            .microphone_device_uid
+            .as_deref(),
+        Some("fixture-A")
+    );
+
+    coordinator.toggle_source(source);
+    stop.wait_until_entered().await;
+    let obsolete = final_segment(source, old_epoch, 2, "Stale capture must never appear");
+    coordinator.receive_event(
+        TranscriptEvent::Upsert(obsolete),
+        source,
+        coordinator.active_epoch(),
+        old_epoch,
+    );
+    assert!(coordinator.slices.transcript.borrow().segments.is_empty());
+    coordinator.update_source_settings(&next);
+    coordinator.pause_or_resume();
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    stop.open();
+    eventually(|| {
+        coordinator
+            .slices
+            .session_status
+            .borrow()
+            .sources
+            .get(&source)
+            == Some(&SourceStatus::Running)
+    })
+    .await;
+    assert_eq!(
+        &*capture.mic_starts.lock(),
+        &[Some("fixture-A".into()), Some("fixture-B".into())]
+    );
+    assert_ne!(coordinator.current_source_epoch(source), old_epoch);
+    assert!(capture.mic_ingress.lock().is_some());
+    assert_eq!(coordinator.slices.transcript.borrow().gaps.len(), 1);
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn stop_during_source_transition_drops_queued_resume() {
+    let capture = MockCapture::new(false, false);
+    let release = Gate::new();
+    *capture.hold_mic_stop.lock() = Some(Arc::clone(&release));
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        silent_model(),
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+
+    coordinator.toggle_source(AudioSource::LocalUser);
+    release.wait_until_entered().await;
+    coordinator.pause_or_resume();
+    let stopping = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.stop().await })
+    };
+    eventually(|| coordinator.phase() == SessionPhase::Stopping).await;
+    release.open();
+    tokio::time::timeout(Duration::from_secs(3), stopping)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    assert_eq!(coordinator.phase(), SessionPhase::Idle);
+    assert_eq!(coordinator.owned_task_count(), 0);
+}
+
+#[tokio::test]
+async fn missing_application_scope_never_widens_and_recovers_only_after_explicit_change() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        silent_model(),
+    );
+    let mut preferences = microphone_only();
+    preferences.audio.system_audio_enabled = true;
+    preferences.audio.system_scope = SystemAudioScope::Application;
+    preferences.audio.application_bundle_id = None;
+    coordinator.start(
+        preferences.clone(),
+        String::new(),
+        String::new(),
+        true,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    assert!(matches!(
+        coordinator
+            .slices
+            .session_status
+            .borrow()
+            .sources
+            .get(&AudioSource::SystemAudio),
+        Some(SourceStatus::Failed(_))
+    ));
+    assert!(capture.sys_starts.lock().is_empty());
+    let epoch = coordinator.active_epoch();
+    preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+    coordinator.update_source_settings(&preferences.audio);
+    coordinator.toggle_source(AudioSource::SystemAudio);
+    eventually(|| {
+        coordinator
+            .slices
+            .session_status
+            .borrow()
+            .sources
+            .get(&AudioSource::SystemAudio)
+            == Some(&SourceStatus::Running)
+    })
+    .await;
+    assert_eq!(
+        &*capture.sys_starts.lock(),
+        &[SystemAudioSelection::AllSystemAudio]
+    );
+    assert_eq!(coordinator.active_epoch(), epoch);
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn old_deferred_consent_cannot_enable_a_new_session() {
+    let native = Arc::new(MockScreen::default());
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        native.clone(),
+        provider,
+        silent_model(),
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let retired = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    coordinator.stop().await;
+
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    coordinator.pause_or_resume();
+    coordinator.pause_or_resume();
+    eventually(|| {
+        coordinator
+            .slices
+            .session_status
+            .borrow()
+            .sources
+            .get(&AudioSource::LocalUser)
+            == Some(&SourceStatus::Running)
+    })
+    .await;
+    coordinator.select_screen(screen("fixture"));
+    assert!(!coordinator.commit_screen_intent(retired));
+    assert_eq!(native.config.lock().0, ScreenContextMode::Off);
+    coordinator.answer_now("Describe my screen", true, false);
+    eventually(|| {
+        coordinator
+            .slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .is_some_and(|answer| answer.lifecycle == AnswerLifecycle::Failed)
+    })
+    .await;
+    assert_eq!(native.captures.load(Ordering::Relaxed), 0);
+    assert!(requests.try_recv().is_err());
+
+    coordinator.answer_now("Show a detailed plan", false, true);
+    let (request, events) = next_request(&mut requests).await;
+    assert!(request.detailed);
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+type ModelAcquisition =
+    Pin<Box<dyn Future<Output = Result<Arc<dyn SpeechTranscribing>, String>> + Send>>;
+
+struct ControlledTranscriber {
+    stops: AtomicUsize,
+    entered: Semaphore,
+    inference_active: AtomicBool,
+    cleanup_overlapped: AtomicBool,
+}
+
+impl ControlledTranscriber {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stops: AtomicUsize::new(0),
+            entered: Semaphore::new(0),
+            inference_active: AtomicBool::new(false),
+            cleanup_overlapped: AtomicBool::new(false),
+        })
+    }
+}
+
+impl SpeechTranscribing for ControlledTranscriber {
+    fn transcribe(
+        &self,
+        _samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.inference_active.store(true, Ordering::Release);
+        self.entered.add_permits(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !cancel.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "inference cancellation was never requested"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        self.inference_active.store(false, Ordering::Release);
+        Err(SttError::Cancelled)
+    }
+
+    fn stop(&self) {
+        if self.inference_active.load(Ordering::Acquire) {
+            self.cleanup_overlapped.store(true, Ordering::Release);
+        }
+        self.stops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn stop_waits_for_late_model_acquisition_without_starting_a_source() {
+    let capture = MockCapture::new(false, false);
+    let preparation = Gate::new();
+    let transcriber = ControlledTranscriber::new();
+    let factory = {
+        let preparation = Arc::clone(&preparation);
+        let transcriber = Arc::clone(&transcriber);
+        Arc::new(move |_, _, _| -> ModelAcquisition {
+            let preparation = Arc::clone(&preparation);
+            let transcriber = Arc::clone(&transcriber);
+            Box::pin(async move {
+                preparation.hold().await;
+                Ok(transcriber as Arc<dyn SpeechTranscribing>)
+            })
+        })
+    };
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        factory,
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    preparation.wait_until_entered().await;
+    let stopping = {
+        let coordinator = Arc::clone(&coordinator);
+        tokio::spawn(async move { coordinator.stop().await })
+    };
+    eventually(|| coordinator.phase() == SessionPhase::Stopping).await;
+    assert!(!stopping.is_finished());
+    preparation.open();
+    tokio::time::timeout(Duration::from_secs(3), stopping)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(capture.mic_starts.lock().is_empty());
+    assert_eq!(transcriber.stops.load(Ordering::Relaxed), 1);
+    assert_eq!(coordinator.owned_task_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_cancels_and_joins_blocking_inference_before_cleanup() {
+    let capture = MockCapture::new(false, false);
+    let transcriber = ControlledTranscriber::new();
+    let factory = {
+        let transcriber = Arc::clone(&transcriber);
+        Arc::new(move |_, _, _| -> ModelAcquisition {
+            let transcriber = Arc::clone(&transcriber);
+            Box::pin(async move { Ok(transcriber as Arc<dyn SpeechTranscribing>) })
+        })
+    };
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        factory,
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let ingress = capture.mic_ingress.lock().as_ref().unwrap().clone();
+    ingress.offer(
+        &[0.2; 8000],
+        16000.0,
+        freely_audio::monotonic_uptime_seconds(),
+    );
+    tokio::time::timeout(Duration::from_secs(3), transcriber.entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    tokio::time::timeout(Duration::from_secs(3), coordinator.stop())
+        .await
+        .unwrap();
+    assert!(!transcriber.inference_active.load(Ordering::Acquire));
+    assert!(!transcriber.cleanup_overlapped.load(Ordering::Acquire));
+    assert_eq!(transcriber.stops.load(Ordering::Relaxed), 1);
+    assert_eq!(coordinator.owned_task_count(), 0);
+}

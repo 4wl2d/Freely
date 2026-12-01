@@ -1,0 +1,19 @@
+#[cfg(target_os = "macos")]
+pub mod audio_capture;
+#[cfg(target_os = "macos")]
+pub mod audio_tap;
+#[cfg(target_os = "macos")]
+pub mod coreml_process;
+#[cfg(target_os = "macos")]
+pub mod coreml_tdt;
+#[cfg(target_os = "macos")]
+pub mod memory;
+#[cfg(target_os = "macos")]
+pub mod panel;
+
+#[cfg(target_os = "macos")]
+pub use coreml_process::{run_coreml_worker, CoreMlProcessEngine};
+#[cfg(target_os = "macos")]
+pub use coreml_tdt::CoreMlTdtEngine;
+#[cfg(target_os = "macos")]
+pub use memory::{current_process_memory, ProcessMemorySnapshot};

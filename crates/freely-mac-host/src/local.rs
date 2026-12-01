@@ -1,0 +1,203 @@
+use crate::protocol::{read_message, write_message, PassiveFocusReport, Route, ShellAction};
+use freely_storage::HotkeyAction;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufReader};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Action(ShellAction),
+    Status,
+    EnableHotkeys,
+    DisableHotkeys,
+    BeginDisplayShare,
+    EndDisplayShare,
+    ProbePassive,
+    Quit,
+}
+
+pub const DISPLAY_SHARE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HotkeyStatus {
+    pub action: HotkeyAction,
+    pub key_code: u32,
+    pub modifiers: u8,
+    pub status: i32,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct HotkeyTapStatus {
+    pub requested: bool,
+    pub attached: bool,
+    pub enabled: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct DisplayShareStatus {
+    pub active: bool,
+    pub ready: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProcessExit {
+    pub pid: u32,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PanelExit {
+    #[serde(flatten)]
+    pub process: ProcessExit,
+    pub revision: u64,
+    pub forced: bool,
+    pub acknowledged: bool,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub host_pid: u32,
+    pub revision: u64,
+    pub desired_visible: bool,
+    pub visible: bool,
+    pub panel_pid: Option<u32>,
+    pub panel_exit: Option<PanelExit>,
+    pub session_pid: Option<u32>,
+    pub session_exit: Option<ProcessExit>,
+    pub hotkeys: Vec<HotkeyStatus>,
+    #[serde(default)]
+    pub hotkey_tap: HotkeyTapStatus,
+    #[serde(default)]
+    pub display_share: DisplayShareStatus,
+    pub draft_utf16_len: usize,
+    pub selection: [usize; 2],
+    pub route: Route,
+    pub scroll: f32,
+    pub draft_scroll: f64,
+    pub session_status: String,
+    pub session_error: Option<String>,
+    pub transcript_segments: usize,
+    pub audio_seconds: f64,
+    pub generation_status: String,
+    pub passive: Option<PassiveFocusReport>,
+    pub error: Option<String>,
+}
+
+pub fn runtime_directory() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    // Keep the socket address below sockaddr_un's path limit even with a long home directory.
+    let path = PathBuf::from(format!("/tmp/freely-rust-preview-{uid}"));
+    make_private_directory(&path)?;
+    Ok(path)
+}
+
+pub fn make_private_directory(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Freely Preview directory must be private to the current user",
+        ));
+    }
+    Ok(())
+}
+
+pub fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(lock));
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Ok(None);
+    }
+    Err(error)
+}
+
+pub struct LocalServer {
+    listener: UnixListener,
+    socket: PathBuf,
+    _lock: File,
+}
+
+impl LocalServer {
+    pub fn bind(directory: &Path) -> io::Result<Option<Self>> {
+        let Some(lock) = try_lock_file(&directory.join("host.lock"))? else {
+            return Ok(None);
+        };
+        let socket = directory.join("host.sock");
+        match fs::remove_file(&socket) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let listener = UnixListener::bind(&socket)?;
+        Ok(Some(Self {
+            listener,
+            socket,
+            _lock: lock,
+        }))
+    }
+
+    pub fn listener(&self) -> io::Result<UnixListener> {
+        self.listener.try_clone()
+    }
+}
+
+impl Drop for LocalServer {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+pub fn send_request(directory: &Path, request: &Request) -> io::Result<Option<HostStatus>> {
+    let mut stream = match UnixStream::connect(directory.join("host.sock")) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    let timeout = Duration::from_secs(3);
+    let read_timeout = if matches!(request, Request::BeginDisplayShare) {
+        DISPLAY_SHARE_TIMEOUT + timeout
+    } else {
+        timeout
+    };
+    stream.set_read_timeout(Some(read_timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write_message(&mut stream, request)?;
+    let response = read_message(&mut BufReader::new(stream))?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Freely host closed the socket",
+        )
+    })?;
+    Ok(Some(response))
+}

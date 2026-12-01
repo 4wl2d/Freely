@@ -1,0 +1,955 @@
+use crate::credentials::CredentialStoring;
+use crate::jobs::{RequestJobs, RequestOutput};
+use crate::request::ResponsesRequest;
+use crate::subscription::OAuthTokenClient;
+use crate::types::{
+    GrokBuildError, LlmError, LlmEvent, LlmEventStream, LlmIncompleteReason, LlmProviding,
+    LlmRequest, LlmUsage, SharedRequestBudget, XaiConfiguration, XaiError,
+};
+use crate::xai::XaiResponsesProvider;
+use base64::Engine as _;
+use freely_diag::{
+    DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
+};
+use freely_storage::PreferencesStore;
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+#[cfg(target_os = "windows")]
+#[path = "grok_windows.rs"]
+mod platform;
+
+pub const PROFILE_HEADER: &str = "---\nname: freely\ndescription: Freely meeting answers\npromptMode: full\nagentsMd: false\ndiscoverSkills: false\n---\n\n";
+
+pub const DISABLED_TOOLS: &str = "bash,run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,kill_command_or_subagent,todo_write,get_command_or_subagent_output,spawn_subagent,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,use_tool,workflow,enter_plan_mode,exit_plan_mode,ask_user_question,image_gen,image_edit,image_to_video,reference_to_video,write,Agent";
+
+/// Only public answer deltas are forwarded. Tools/MCPs must be empty in `system/init`.
+#[derive(Debug, Default)]
+pub struct GrokBuildStreamParser {
+    initialized: bool,
+    finished: bool,
+    output_bytes: usize,
+    result_events: Vec<LlmEvent>,
+}
+
+impl GrokBuildStreamParser {
+    pub fn consume(&mut self, data: &[u8]) -> Result<Vec<LlmEvent>, GrokBuildError> {
+        if data.len() > 1_024 * 1_024 {
+            return Err(GrokBuildError::InvalidResponse);
+        }
+        #[derive(Deserialize)]
+        struct Server {}
+        #[derive(Deserialize)]
+        struct Block {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct Delta {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            text: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Event {
+            #[serde(rename = "type")]
+            kind: String,
+            delta: Option<Delta>,
+            content_block: Option<Block>,
+        }
+        #[derive(Deserialize)]
+        struct Usage {
+            input_tokens: Option<usize>,
+            output_tokens: Option<usize>,
+            cache_read_input_tokens: Option<usize>,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            #[serde(rename = "type")]
+            kind: String,
+            subtype: Option<String>,
+            tools: Option<Vec<String>>,
+            mcp_servers: Option<Vec<Server>>,
+            event: Option<Event>,
+            is_error: Option<bool>,
+            result: Option<String>,
+            stop_reason: Option<String>,
+            usage: Option<Usage>,
+        }
+
+        let msg: Message =
+            serde_json::from_slice(data).map_err(|_| GrokBuildError::InvalidResponse)?;
+        match msg.kind.as_str() {
+            "system" if msg.subtype.as_deref() == Some("init") => {
+                let tools_empty = msg.tools.as_ref().is_some_and(Vec::is_empty);
+                let mcps_empty = msg.mcp_servers.as_ref().is_some_and(Vec::is_empty);
+                if self.initialized || !tools_empty || !mcps_empty {
+                    return Err(GrokBuildError::IncompatibleRuntime);
+                }
+                self.initialized = true;
+                return Ok(vec![LlmEvent::ProviderPrivacy {
+                    zero_data_retention: None,
+                }]);
+            }
+            "stream_event" => {
+                if !self.initialized || self.finished {
+                    return Err(GrokBuildError::InvalidResponse);
+                }
+                if let Some(ref ev) = msg.event {
+                    if let Some(ref block) = ev.content_block {
+                        if block.kind == "tool_use" || block.kind == "server_tool_use" {
+                            return Err(GrokBuildError::IncompatibleRuntime);
+                        }
+                    }
+                    if ev.kind == "content_block_delta" {
+                        if let Some(ref delta) = ev.delta {
+                            if delta.kind.as_deref() == Some("text_delta") {
+                                if let Some(ref text) = delta.text {
+                                    self.output_bytes += text.len();
+                                    if self.output_bytes > 128 * 1_024 {
+                                        return Err(GrokBuildError::OutputTooLarge);
+                                    }
+                                    return Ok(vec![LlmEvent::TextDelta(text.clone())]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if !self.initialized || self.finished {
+                    return Err(GrokBuildError::InvalidResponse);
+                }
+                if msg.is_error != Some(false) {
+                    return Err(GrokBuildError::RequestFailed);
+                }
+                self.finished = true;
+                let mut events = Vec::new();
+                if self.output_bytes == 0 {
+                    if let Some(ref text) = msg.result {
+                        if !text.is_empty() {
+                            if text.len() > 128 * 1_024 {
+                                return Err(GrokBuildError::OutputTooLarge);
+                            }
+                            self.output_bytes = text.len();
+                            events.push(LlmEvent::TextDelta(text.clone()));
+                        }
+                    }
+                }
+                if self.output_bytes == 0 {
+                    return Err(GrokBuildError::InvalidResponse);
+                }
+                if let Some(u) = msg.usage {
+                    self.result_events.push(LlmEvent::Usage(LlmUsage {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        total_tokens: None,
+                        cached_input_tokens: u.cache_read_input_tokens,
+                        reasoning_tokens: None,
+                    }));
+                }
+                match msg.stop_reason.as_deref() {
+                    Some("end_turn") => self.result_events.push(LlmEvent::Completed),
+                    Some("max_tokens" | "max_turn_requests") => self
+                        .result_events
+                        .push(LlmEvent::Incomplete(LlmIncompleteReason::OutputLimit)),
+                    Some("refusal") => self
+                        .result_events
+                        .push(LlmEvent::Incomplete(LlmIncompleteReason::ContentFilter)),
+                    _ => return Err(GrokBuildError::InvalidResponse),
+                }
+                return Ok(events);
+            }
+            _ => {}
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn finish(&self) -> Result<Vec<LlmEvent>, GrokBuildError> {
+        if !self.initialized || !self.finished || self.output_bytes == 0 {
+            return Err(GrokBuildError::InvalidResponse);
+        }
+        Ok(self.result_events.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrokBuildAccount {
+    pub models: Vec<String>,
+}
+
+impl GrokBuildAccount {
+    pub fn parse(output: &str) -> Result<Self, GrokBuildError> {
+        if !output.contains("You are logged in with grok.com.") {
+            return Err(GrokBuildError::SignInRequired);
+        }
+        let models: Vec<String> = output
+            .lines()
+            .filter_map(|line| {
+                let v = line.trim();
+                let rest = v.strip_prefix("* ").or_else(|| v.strip_prefix("- "))?;
+                rest.split_whitespace().next().map(str::to_string)
+            })
+            .collect();
+        if models.is_empty() {
+            return Err(GrokBuildError::InvalidResponse);
+        }
+        Ok(Self { models })
+    }
+}
+
+/// Isolated Grok Build CLI runtime with **session-scoped `grok models` cache**
+/// (eliminating the ~572 ms cold preflight spawn on every turn, invalidating on model/auth error).
+#[derive(Clone)]
+pub struct GrokBuildRuntime {
+    pub executable: PathBuf,
+    pub auth_file: PathBuf,
+    pub temporary_root: PathBuf,
+    cached_account: Arc<Mutex<Option<CachedAccount>>>,
+    account_lookup: Arc<AsyncMutex<()>>,
+}
+
+struct CachedAccount {
+    session: Option<String>,
+    account: GrokBuildAccount,
+}
+
+impl GrokBuildRuntime {
+    pub fn new(executable: PathBuf, auth_file: PathBuf, temporary_root: PathBuf) -> Self {
+        Self {
+            executable,
+            auth_file,
+            temporary_root,
+            cached_account: Arc::new(Mutex::new(None)),
+            account_lookup: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    pub fn installed() -> Result<Self, GrokBuildError> {
+        let home = dirs::home_dir().ok_or(GrokBuildError::NotInstalled)?;
+        #[cfg(target_os = "windows")]
+        let candidates = [
+            home.join(".local/bin/grok.exe"),
+            home.join(".grok/bin/grok.exe"),
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let candidates = [
+            home.join(".local/bin/grok"),
+            home.join(".grok/bin/grok"),
+            PathBuf::from("/opt/homebrew/bin/grok"),
+            PathBuf::from("/usr/local/bin/grok"),
+        ];
+
+        let exec = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or(GrokBuildError::NotInstalled)?;
+        let resolved = fs::canonicalize(&exec).unwrap_or(exec);
+        Ok(Self::new(
+            resolved,
+            home.join(".grok/auth.json"),
+            PreferencesStore::default_directory().join("GrokRuns"),
+        ))
+    }
+
+    pub fn invalidate_model_cache(&self) {
+        *self.cached_account.lock() = None;
+    }
+
+    pub fn sanitized_environment(
+        home: &Path,
+        auth_file: &Path,
+        inherited: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        for key in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "USERPROFILE",
+            "SystemRoot",
+        ] {
+            if let Some(val) = inherited.get(key) {
+                result.insert(key.to_string(), val.clone());
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        result.insert(
+            "PATH".to_string(),
+            "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+        );
+        result.insert("GROK_HOME".to_string(), home.display().to_string());
+        result.insert(
+            "GROK_AUTH_PATH".to_string(),
+            auth_file.display().to_string(),
+        );
+        result.insert("GROK_MEMORY".to_string(), "0".to_string());
+        result.insert("GROK_DISABLE_AUTOUPDATER".to_string(), "1".to_string());
+        result.insert("GROK_STORAGE_MODE".to_string(), "local".to_string());
+        result.insert("GROK_TELEMETRY_ENABLED".to_string(), "off".to_string());
+        result.insert("GROK_EXTERNAL_OTEL".to_string(), "0".to_string());
+        result.insert("GROK_MANAGED_MCPS_ENABLED".to_string(), "0".to_string());
+        for vendor in ["CURSOR", "CLAUDE", "CODEX"] {
+            for surface in ["SKILLS", "RULES", "AGENTS", "MCPS", "HOOKS", "SESSIONS"] {
+                result.insert(format!("GROK_{vendor}_{surface}_ENABLED"), "0".to_string());
+            }
+        }
+        result
+    }
+
+    pub async fn account(&self, force_refresh: bool) -> Result<GrokBuildAccount, GrokBuildError> {
+        self.account_for(
+            None,
+            force_refresh,
+            Instant::now() + Duration::from_secs(20),
+            None,
+        )
+        .await
+        .map_err(process_error)
+    }
+
+    async fn account_for(
+        &self,
+        session: Option<&str>,
+        force_refresh: bool,
+        deadline: Instant,
+        output: Option<&RequestOutput>,
+    ) -> Result<GrokBuildAccount, LlmError> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(20));
+        let _lookup = tokio::select! {
+            biased;
+            _ = wait_for_cancellation(output) => return Err(LlmError::Cancelled),
+            result = tokio::time::timeout_at(deadline.into(), self.account_lookup.lock()) => {
+                result.map_err(|_| GrokBuildError::TimedOut)?
+            }
+        };
+        if !force_refresh {
+            if let Some(cached) = self.cached_account.lock().as_ref() {
+                if cached.session.as_deref() == session {
+                    return Ok(cached.account.clone());
+                }
+            }
+        }
+        self.invalidate_model_cache();
+        let mut collected = Vec::<u8>::new();
+        let code = self
+            .run_with_cancellation(&["models".to_string()], deadline, output, |line| {
+                if collected.len() + line.len() >= 64 * 1_024 {
+                    return Err(GrokBuildError::InvalidResponse.into());
+                }
+                collected.extend_from_slice(line);
+                collected.push(b'\n');
+                Ok(())
+            })
+            .await?;
+        if code != 0 {
+            return Err(GrokBuildError::SignInRequired.into());
+        }
+        let text = std::str::from_utf8(&collected).map_err(|_| GrokBuildError::InvalidResponse)?;
+        let acc = GrokBuildAccount::parse(text)?;
+        *self.cached_account.lock() = Some(CachedAccount {
+            session: session.map(str::to_string),
+            account: acc.clone(),
+        });
+        Ok(acc)
+    }
+
+    /// Start the official client's subscription sign-in when the user selects Connect Grok.
+    pub async fn sign_in(&self) -> Result<GrokBuildAccount, GrokBuildError> {
+        let code = self
+            .run_process(
+                &["login".into(), "--oauth".into()],
+                Duration::from_secs(600),
+                |_| Ok(()),
+            )
+            .await?;
+        self.invalidate_model_cache();
+        if code != 0 {
+            return Err(GrokBuildError::SignInFailed);
+        }
+        self.account(true).await
+    }
+
+    pub async fn generate<F>(
+        &self,
+        request: &LlmRequest,
+        config: &XaiConfiguration,
+        receive: F,
+    ) -> Result<(), LlmError>
+    where
+        F: FnMut(LlmEvent) -> Result<(), LlmError> + Send,
+    {
+        self.generate_with_cancellation(request, config, None, receive)
+            .await
+    }
+
+    async fn generate_with_cancellation<F>(
+        &self,
+        request: &LlmRequest,
+        config: &XaiConfiguration,
+        output: Option<&RequestOutput>,
+        mut receive: F,
+    ) -> Result<(), LlmError>
+    where
+        F: FnMut(LlmEvent) -> Result<(), LlmError> + Send,
+    {
+        let scope = DiagnosticScope {
+            session: request.diagnostic_session_id,
+            request: Some(request.diagnostic_request_id),
+            source: None,
+        };
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(if request.detailed {
+                config.detailed_deadline
+            } else {
+                config.normal_deadline
+            })
+            .ok_or(XaiError::InvalidConfiguration)?;
+        freely_diag::record(
+            DiagnosticName::RequestStarted,
+            DiagnosticLevel::Info,
+            scope.clone(),
+            &[(DiagnosticField::State, DiagnosticValue::state("grok_build"))],
+            None,
+        );
+
+        let res: Result<(), LlmError> = async {
+            ResponsesRequest::validate(request, config)?;
+            let session = Some(request.session_cache_key.as_str());
+            let mut account = self.account_for(session, false, deadline, output).await?;
+            if !account.models.contains(&config.model) {
+                // Re-check once uncached in case model list changed since session start.
+                account = self.account_for(session, true, deadline, output).await?;
+                if !account.models.contains(&config.model) {
+                    return Err(LlmError::GrokBuild(GrokBuildError::ModelUnavailable));
+                }
+            }
+
+            let run_dir = self.create_temp_workspace()?;
+            let home = run_dir.0.join("home");
+            let work = run_dir.0.join("work");
+            let profile = run_dir.0.join("freely.md");
+            write_private_file(
+                &profile,
+                format!("{PROFILE_HEADER}{}", request.trusted_instructions).as_bytes(),
+            )?;
+
+            let mut blocks = vec![serde_json::json!({
+                "type": "text",
+                "text": request.selected_context,
+            })];
+            if let Some(ref img) = request.image {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                blocks.push(serde_json::json!({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": img.format.mime_type(),
+                }));
+            }
+            let prompt_path = run_dir.0.join("prompt.json");
+            let prompt_bytes =
+                serde_json::to_vec(&blocks).map_err(|_| GrokBuildError::InvalidResponse)?;
+            write_private_file(&prompt_path, &prompt_bytes)?;
+
+            let args = vec![
+                "--agent".to_string(),
+                profile.display().to_string(),
+                "--verbatim".to_string(),
+                "--disallowed-tools".to_string(),
+                DISABLED_TOOLS.to_string(),
+                "--deny".to_string(),
+                "*".to_string(),
+                "--no-subagents".to_string(),
+                "--disable-web-search".to_string(),
+                "--max-turns".to_string(),
+                "1".to_string(),
+                "--output-format".to_string(),
+                "streaming-messages-json".to_string(),
+                "--include-partial-messages".to_string(),
+                "--model".to_string(),
+                config.model.clone(),
+                "--reasoning-effort".to_string(),
+                config.reasoning_effort.raw_value().to_string(),
+                "--prompt-file".to_string(),
+                prompt_path.display().to_string(),
+            ];
+
+            let mut parser = GrokBuildStreamParser::default();
+            let code = self
+                .run_in_workspace(&home, &work, &args, deadline, output, |line| {
+                    let events = parser.consume(line)?;
+                    for ev in events {
+                        receive(ev)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            if code != 0 {
+                return Err(LlmError::GrokBuild(GrokBuildError::RequestFailed));
+            }
+            for ev in parser.finish()? {
+                receive(ev)?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if matches!(
+            &res,
+            Err(LlmError::GrokBuild(
+                GrokBuildError::ModelUnavailable
+                    | GrokBuildError::RequestFailed
+                    | GrokBuildError::SignInRequired
+            ))
+        ) {
+            self.invalidate_model_cache();
+        }
+
+        match &res {
+            Ok(()) => freely_diag::record(
+                DiagnosticName::RequestFinished,
+                DiagnosticLevel::Info,
+                scope,
+                &[(DiagnosticField::State, DiagnosticValue::state("grok_build"))],
+                Some(started.elapsed().as_secs_f64()),
+            ),
+            Err(err) => freely_diag::record(
+                if matches!(err, LlmError::Cancelled) {
+                    DiagnosticName::RequestCancelled
+                } else {
+                    DiagnosticName::RequestFailed
+                },
+                if matches!(err, LlmError::Cancelled) {
+                    DiagnosticLevel::Info
+                } else {
+                    DiagnosticLevel::Error
+                },
+                scope,
+                &[
+                    (DiagnosticField::State, DiagnosticValue::state("grok_build")),
+                    (
+                        DiagnosticField::Failure,
+                        DiagnosticValue::failure(err.classified_failure()),
+                    ),
+                ],
+                Some(started.elapsed().as_secs_f64()),
+            ),
+        }
+        res
+    }
+
+    pub async fn run_process<F>(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        mut on_line: F,
+    ) -> Result<i32, GrokBuildError>
+    where
+        F: FnMut(&[u8]) -> Result<(), GrokBuildError>,
+    {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(GrokBuildError::TimedOut)?;
+        self.run_with_cancellation(args, deadline, None, |line| {
+            on_line(line).map_err(Into::into)
+        })
+        .await
+        .map_err(process_error)
+    }
+
+    async fn run_with_cancellation<F>(
+        &self,
+        args: &[String],
+        deadline: Instant,
+        output: Option<&RequestOutput>,
+        on_line: F,
+    ) -> Result<i32, LlmError>
+    where
+        F: FnMut(&[u8]) -> Result<(), LlmError>,
+    {
+        let dir = self.create_temp_workspace()?;
+        let home = dir.0.join("home");
+        let work = dir.0.join("work");
+        self.run_in_workspace(&home, &work, args, deadline, output, on_line)
+            .await
+    }
+
+    fn create_temp_workspace(&self) -> Result<TempDirGuard, GrokBuildError> {
+        let mut root_builder = fs::DirBuilder::new();
+        root_builder.recursive(true);
+        #[cfg(unix)]
+        root_builder.mode(0o700);
+        root_builder
+            .create(&self.temporary_root)
+            .map_err(|_| GrokBuildError::RequestFailed)?;
+        if !fs::symlink_metadata(&self.temporary_root)
+            .is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            return Err(GrokBuildError::RequestFailed);
+        }
+        let root = self
+            .temporary_root
+            .canonicalize()
+            .map_err(|_| GrokBuildError::RequestFailed)?;
+        let dir = root.join(Uuid::new_v4().to_string());
+        #[cfg(target_os = "windows")]
+        platform::create_private_dir(&dir)?;
+        #[cfg(not(target_os = "windows"))]
+        create_subdirectory(&dir)?;
+
+        let dir = TempDirGuard(dir);
+        let home = dir.0.join("home");
+        let work = dir.0.join("work");
+        create_subdirectory(&home)?;
+        create_subdirectory(&work)?;
+        write_private_file(
+            &home.join("config.toml"),
+            b"[cli]\nauto_update = false\n[grok_com_config]\ndisable_api_key_auth = true\n",
+        )?;
+        Ok(dir)
+    }
+
+    async fn run_in_workspace<F>(
+        &self,
+        home: &Path,
+        work: &Path,
+        args: &[String],
+        deadline: Instant,
+        output: Option<&RequestOutput>,
+        on_line: F,
+    ) -> Result<i32, LlmError>
+    where
+        F: FnMut(&[u8]) -> Result<(), LlmError>,
+    {
+        if let Some(output) = output {
+            output.check_cancelled()?;
+        }
+        if Instant::now() >= deadline {
+            return Err(GrokBuildError::TimedOut.into());
+        }
+        let inherited = std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+        let env = Self::sanitized_environment(home, &self.auth_file, &inherited);
+        let mut command = Command::new(&self.executable);
+        command
+            .args(args)
+            .current_dir(work)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(target_os = "windows")]
+        platform::prepare_command(&mut command);
+
+        let mut child = command.spawn().map_err(|_| GrokBuildError::NotInstalled)?;
+        #[cfg(unix)]
+        let mut process_group = UnixProcessGroup(child.id().map(|pid| pid as libc::pid_t));
+        #[cfg(target_os = "windows")]
+        let job = match platform::attach_and_start(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill().await;
+                return Err(error.into());
+            }
+        };
+        let stdout = child.stdout.take().ok_or(GrokBuildError::InvalidResponse)?;
+
+        let run = async {
+            read_bounded_output(BufReader::new(stdout), on_line).await?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| GrokBuildError::InvalidResponse)?;
+            Ok(status.code().unwrap_or(1))
+        };
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_cancellation(output) => Err(LlmError::Cancelled),
+            result = tokio::time::timeout_at(deadline.into(), run) => {
+                result.unwrap_or_else(|_| Err(GrokBuildError::TimedOut.into()))
+            }
+        };
+
+        #[cfg(unix)]
+        if result.is_err() {
+            process_group.terminate(&mut child).await;
+        } else {
+            // The leader has already been reaped. Do not address its PID again.
+            process_group.0 = None;
+        }
+        #[cfg(target_os = "windows")]
+        drop(job);
+        #[cfg(not(unix))]
+        if result.is_err() {
+            let _ = child.kill().await;
+        }
+        result
+    }
+}
+
+fn process_error(error: LlmError) -> GrokBuildError {
+    match error {
+        LlmError::GrokBuild(error) => error,
+        _ => GrokBuildError::RequestFailed,
+    }
+}
+
+async fn wait_for_cancellation(output: Option<&RequestOutput>) {
+    match output {
+        Some(output) => output.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn read_bounded_output(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut on_line: impl FnMut(&[u8]) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
+    const MAX_LINE: usize = 1_024 * 1_024;
+    const MAX_OUTPUT: usize = 4 * MAX_LINE;
+    let mut line = Vec::new();
+    let mut total = 0;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|_| GrokBuildError::InvalidResponse)?;
+        if available.is_empty() {
+            if !line.is_empty() {
+                on_line(&line)?;
+            }
+            return Ok(());
+        }
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let bytes = end.unwrap_or(available.len());
+        let consumed = bytes + usize::from(end.is_some());
+        total += consumed;
+        if total > MAX_OUTPUT || line.len() + bytes > MAX_LINE {
+            return Err(GrokBuildError::OutputTooLarge.into());
+        }
+        line.extend_from_slice(&available[..bytes]);
+        reader.consume(consumed);
+        if end.is_some() {
+            while line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if !line.is_empty() {
+                on_line(&line)?;
+                line.clear();
+            }
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct UnixProcessGroup(Option<libc::pid_t>);
+
+#[cfg(unix)]
+impl UnixProcessGroup {
+    fn signal(&self, signal: libc::c_int) {
+        if let Some(id) = self.0 {
+            // Spawn assigned this child a fresh process group before it executed.
+            unsafe { libc::kill(-id, signal) };
+        }
+    }
+
+    async fn terminate(&mut self, child: &mut tokio::process::Child) {
+        let Some(pid) = self.0 else {
+            let _ = child.kill().await;
+            return;
+        };
+        self.signal(libc::SIGTERM);
+        // Observe the leader's exit without reaping it. Its process-group ID stays
+        // reserved until any remaining group members have been killed.
+        let mut exit = tokio::task::spawn_blocking(move || observe_unix_exit(pid));
+        let grace = tokio::time::timeout(Duration::from_secs(2), &mut exit).await;
+        self.signal(libc::SIGKILL);
+        if grace.is_err() {
+            let _ = exit.await;
+        }
+        self.0 = None;
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(unix)]
+fn observe_unix_exit(pid: libc::pid_t) {
+    let mut status = std::mem::MaybeUninit::uninit();
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                status.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixProcessGroup {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+    }
+}
+
+fn create_subdirectory(path: &Path) -> Result<(), GrokBuildError> {
+    #[cfg(unix)]
+    let result = fs::DirBuilder::new().mode(0o700).create(path);
+    #[cfg(not(unix))]
+    let result = fs::create_dir(path);
+    result.map_err(|_| GrokBuildError::RequestFailed)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), GrokBuildError> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|_| GrokBuildError::RequestFailed)
+}
+
+pub struct GrokBuildProvider {
+    pub runtime: GrokBuildRuntime,
+    pub configuration: XaiConfiguration,
+    budget: Arc<SharedRequestBudget>,
+    jobs: RequestJobs,
+}
+
+impl GrokBuildProvider {
+    pub fn new(
+        runtime: GrokBuildRuntime,
+        configuration: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Self {
+        Self {
+            runtime,
+            configuration,
+            budget,
+            jobs: RequestJobs::default(),
+        }
+    }
+}
+
+impl LlmProviding for GrokBuildProvider {
+    fn stream(
+        &self,
+        request: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        Box::pin(async move {
+            let epoch = self.jobs.admission_epoch()?;
+            let runtime = self.runtime.clone();
+            let config = self.configuration.clone();
+            let budget = Arc::clone(&self.budget);
+            self.jobs.spawn(epoch, move |output| async move {
+                output.check_cancelled()?;
+                budget.acquire()?;
+                runtime
+                    .generate_with_cancellation(&request, &config, Some(&output), |event| {
+                        output.emit(event)
+                    })
+                    .await
+            })
+        })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.jobs.cancel_all())
+    }
+}
+
+/// Captures one explicit connection choice for its lifetime. NEVER silently falls back
+/// from Grok subscription to API key!
+pub struct SelectedLlmProvider {
+    inner: Arc<dyn LlmProviding>,
+}
+
+impl SelectedLlmProvider {
+    pub fn build(
+        credentials: Arc<dyn CredentialStoring>,
+        use_grok_build: bool,
+        configuration: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Result<Self, LlmError> {
+        let inner: Arc<dyn LlmProviding> = if use_grok_build {
+            let runtime = GrokBuildRuntime::installed()?;
+            Arc::new(GrokBuildProvider::new(runtime, configuration, budget))
+        } else {
+            Arc::new(XaiResponsesProvider::new(
+                credentials,
+                configuration,
+                budget,
+            ))
+        };
+        Ok(Self { inner })
+    }
+
+    pub fn build_subscription(
+        subscription: Arc<OAuthTokenClient>,
+        configuration: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(XaiResponsesProvider::with_subscription(
+                subscription,
+                configuration,
+                budget,
+            )),
+        }
+    }
+}
+
+impl LlmProviding for SelectedLlmProvider {
+    fn stream(
+        &self,
+        request: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        self.inner.stream(request)
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        self.inner.cancel_all()
+    }
+}

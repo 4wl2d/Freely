@@ -1,0 +1,25 @@
+#[cfg(target_os = "macos")]
+#[path = "freely_mac_session/service.rs"]
+mod service;
+
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next() {
+        None => service::run(),
+        Some(flag) if flag == "--coreml-worker" => {
+            let model = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Core ML worker needs a model directory"))?;
+            anyhow::ensure!(args.next().is_none(), "unexpected Core ML worker arguments");
+            Ok(freely_platform_mac::run_coreml_worker(model)?)
+        }
+        _ => anyhow::bail!("unexpected session service arguments"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("Freely's macOS session service requires macOS.");
+    std::process::exit(1);
+}

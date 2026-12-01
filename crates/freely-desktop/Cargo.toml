@@ -1,0 +1,32 @@
+[package]
+name = "freely-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+freely-core = { path = "../freely-core" }
+freely-audio = { path = "../freely-audio" }
+freely-stt = { path = "../freely-stt" }
+freely-platform-mac = { path = "../freely-platform-mac" }
+freely-platform-win = { path = "../freely-platform-win" }
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+gpui.workspace = true
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+freely-app = { path = "../freely-app" }
+freely-storage = { path = "../freely-storage" }
+freely-llm = { path = "../freely-llm" }
+freely-mac-host = { path = "../freely-mac-host" }
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-av-foundation.workspace = true
+libc = "0.2"

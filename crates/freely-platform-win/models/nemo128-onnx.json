@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "nemo128-onnx",
+  "name": "NeMo 128-bin audio preprocessor, Ilya Stupakov ONNX-ASR export",
+  "repository": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+  "revision": "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+  "adapter": "ort",
+  "adapterVersion": "2.0.0-rc.15",
+  "license": "MIT",
+  "licenseURL": "https://github.com/istupakov/onnx-asr/blob/main/LICENSE",
+  "bytes": 139764,
+  "files": [
+    {
+      "path": "nemo128.onnx",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/nemo128.onnx",
+      "size": 139764,
+      "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+    }
+  ]
+}

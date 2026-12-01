@@ -1,0 +1,804 @@
+mod child;
+mod quartz;
+mod run_loop;
+mod state;
+
+use child::{Helper, Role};
+use freely_mac_host::local::{
+    runtime_directory, DisplayShareStatus, HostStatus, LocalServer, PanelExit, ProcessExit,
+    Request, DISPLAY_SHARE_TIMEOUT,
+};
+use freely_mac_host::protocol::{
+    read_message, write_message, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+};
+use freely_storage::{HotkeyAction, PreferencesStore, ShortcutBinding};
+use quartz::Hotkeys;
+use run_loop::RunLoopWake;
+use state::{DisplayShare, ShellState};
+use std::io::{self, BufReader};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HIDE_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const HELPER_RETRY: Duration = Duration::from_millis(50);
+
+enum Event {
+    Request(Request, UnixStream),
+    Hotkey(HotkeyAction),
+    Panel(u32, PanelEvent),
+    Session(u32, SessionEvent),
+    Drained(Role, u32),
+}
+
+#[derive(Clone)]
+struct EventSender {
+    events: Sender<Event>,
+    wake: RunLoopWake,
+}
+
+impl EventSender {
+    fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
+        self.events.send(event)?;
+        self.wake.signal();
+        Ok(())
+    }
+}
+
+struct ClosingPanel {
+    revision: u64,
+    until: Instant,
+    sent: bool,
+    acknowledged: bool,
+    forced: bool,
+}
+
+struct Panel {
+    process: Helper<PanelCommand>,
+    revision: u64,
+    startup_until: Instant,
+    visible: bool,
+    closing: Option<ClosingPanel>,
+}
+
+struct Session {
+    process: Helper<SessionCommand>,
+    end_requested: bool,
+    end_sent: bool,
+    ui_sent: Option<u64>,
+    ui_applied: Option<u64>,
+}
+
+struct Host {
+    helpers: PathBuf,
+    runtime: PathBuf,
+    events: EventSender,
+    hotkeys: Hotkeys,
+    shell: ShellState,
+    ui_revision: u64,
+    share_replies: Vec<(Instant, UnixStream)>,
+    revision: u64,
+    desired_visible: bool,
+    focus_question: bool,
+    probe_passive: bool,
+    passive: Option<PassiveFocusReport>,
+    panel: Option<Panel>,
+    panel_exit: Option<PanelExit>,
+    panel_snapshot: PanelSnapshot,
+    session: Option<Session>,
+    start_session: bool,
+    session_exit: Option<ProcessExit>,
+    session_snapshot: SessionSnapshot,
+    session_changed: bool,
+    quitting: bool,
+    error: Option<String>,
+}
+
+impl Host {
+    fn new(
+        helpers: PathBuf,
+        runtime: PathBuf,
+        events: EventSender,
+        hotkeys: Hotkeys,
+        shell: ShellState,
+    ) -> Self {
+        Self {
+            helpers,
+            runtime,
+            events,
+            hotkeys,
+            shell,
+            ui_revision: 0,
+            share_replies: Vec::new(),
+            revision: 0,
+            desired_visible: false,
+            focus_question: false,
+            probe_passive: false,
+            passive: None,
+            panel: None,
+            panel_exit: None,
+            panel_snapshot: PanelSnapshot::default(),
+            session: None,
+            start_session: false,
+            session_exit: None,
+            session_snapshot: idle_snapshot("Idle"),
+            session_changed: false,
+            quitting: false,
+            error: None,
+        }
+    }
+
+    fn status(&self) -> HostStatus {
+        HostStatus {
+            host_pid: std::process::id(),
+            revision: self.revision,
+            desired_visible: self.desired_visible,
+            visible: self.panel.as_ref().is_some_and(|panel| panel.visible),
+            panel_pid: self.panel.as_ref().map(|panel| panel.process.pid()),
+            panel_exit: self.panel_exit.clone(),
+            session_pid: self.session.as_ref().map(|session| session.process.pid()),
+            session_exit: self.session_exit.clone(),
+            hotkeys: self.hotkeys.status(),
+            hotkey_tap: self.hotkeys.tap_status(),
+            display_share: self.display_share_status(),
+            draft_utf16_len: self.panel_snapshot.draft.encode_utf16().count(),
+            selection: self.panel_snapshot.selection,
+            route: self.panel_snapshot.route,
+            scroll: self.panel_snapshot.scroll,
+            draft_scroll: self.panel_snapshot.draft_scroll,
+            session_status: self.session_snapshot.status.clone(),
+            session_error: self.session_snapshot.error.clone(),
+            transcript_segments: self.session_snapshot.transcript_segments,
+            audio_seconds: self.session_snapshot.audio_seconds,
+            generation_status: self.session_snapshot.generation_status.clone(),
+            passive: self.passive.clone(),
+            error: self.error.clone(),
+        }
+    }
+
+    fn event(&mut self, event: Event) -> io::Result<()> {
+        match event {
+            Event::Request(request, mut reply) => {
+                let begin = matches!(request, Request::BeginDisplayShare);
+                self.reap()?;
+                self.request(request);
+                self.reconcile()?;
+                let status = self.status();
+                if begin && status.display_share.active && !status.display_share.ready {
+                    self.share_replies
+                        .push((Instant::now() + DISPLAY_SHARE_TIMEOUT, reply));
+                } else {
+                    let _ = write_message(&mut reply, &status);
+                }
+            }
+            Event::Hotkey(action) => {
+                let action = if action == HotkeyAction::AnswerNow {
+                    Some(ShellAction::Ask {
+                        question: String::new(),
+                    })
+                } else {
+                    quartz::shell_action(action)
+                };
+                if let Some(action) = action {
+                    self.action(action);
+                }
+            }
+            Event::Panel(pid, event) => self.panel_event(pid, event),
+            Event::Session(pid, event) => self.session_event(pid, event),
+            Event::Drained(Role::Panel, pid) => {
+                if let Some(panel) = self
+                    .panel
+                    .as_mut()
+                    .filter(|panel| panel.process.pid() == pid)
+                {
+                    panel.process.drained = true;
+                }
+            }
+            Event::Drained(Role::Session, pid) => {
+                if let Some(session) = self
+                    .session
+                    .as_mut()
+                    .filter(|session| session.process.pid() == pid)
+                {
+                    session.process.drained = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, request: Request) {
+        if self.quitting {
+            return;
+        }
+        match request {
+            Request::Status => {}
+            Request::EnableHotkeys => self.set_hotkeys(true),
+            Request::DisableHotkeys => self.set_hotkeys(false),
+            Request::BeginDisplayShare => self.begin_display_share(),
+            Request::EndDisplayShare => self.end_display_share(),
+            Request::Action(action) => self.action(action),
+            Request::ProbePassive => {
+                if self.show(false) {
+                    self.passive = None;
+                    self.probe_passive = true;
+                }
+            }
+            Request::Quit => {
+                self.quitting = true;
+                self.hide();
+                self.end();
+            }
+        }
+    }
+
+    fn set_hotkeys(&mut self, enabled: bool) {
+        if enabled && self.shell.display_share() == DisplayShare::Active {
+            self.error = Some("End display sharing before requesting hotkey access".into());
+            return;
+        }
+        if let Err(error) = self.shell.set_hotkeys_enabled(enabled) {
+            self.error = Some(format!("Freely hotkey preference: {error}"));
+            return;
+        }
+        self.error = None;
+        if enabled {
+            self.hotkeys.enable();
+        } else {
+            self.hotkeys.disable();
+        }
+    }
+
+    fn begin_display_share(&mut self) {
+        if self.shell.display_share() == DisplayShare::Active {
+            return;
+        }
+        if let Err(error) = self.shell.set_display_share(DisplayShare::Active) {
+            self.error = Some(format!("Freely display-share lock: {error}"));
+            return;
+        }
+        self.ui_revision += 1;
+        self.error = None;
+        self.hide();
+    }
+
+    fn end_display_share(&mut self) {
+        if self.shell.display_share() == DisplayShare::Active {
+            self.error = self
+                .shell
+                .set_display_share(DisplayShare::AwaitingShow)
+                .err()
+                .map(|error| format!("Freely display-share unlock: {error}"));
+        }
+    }
+
+    fn display_share_status(&self) -> DisplayShareStatus {
+        let active = self.shell.display_share() == DisplayShare::Active;
+        let reason = match self.shell.display_share() {
+            DisplayShare::Inactive => None,
+            DisplayShare::AwaitingShow => Some("awaiting_show"),
+            DisplayShare::Active => self.display_share_pending_reason(),
+        };
+        DisplayShareStatus {
+            active,
+            ready: active && reason.is_none(),
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    fn display_share_pending_reason(&self) -> Option<&'static str> {
+        if self.panel.is_some() {
+            return Some("waiting_for_panel_exit");
+        }
+        match Role::Panel.is_running(&self.runtime) {
+            Ok(true) => return Some("waiting_for_previous_panel_exit"),
+            Err(_) => return Some("panel_state_unavailable"),
+            Ok(false) => {}
+        }
+        match &self.session {
+            Some(session) if session.ui_applied == Some(self.ui_revision) => None,
+            Some(_) => Some("waiting_for_service_ui"),
+            None => match Role::Session.is_running(&self.runtime) {
+                Ok(true) => Some("waiting_for_previous_service_exit"),
+                Ok(false) => None,
+                Err(_) => Some("service_state_unavailable"),
+            },
+        }
+    }
+
+    fn reply_to_display_share(&mut self) {
+        if self.share_replies.is_empty() {
+            return;
+        }
+        let status = self.status();
+        let now = Instant::now();
+        self.share_replies.retain_mut(|(deadline, reply)| {
+            if self.quitting
+                || !status.display_share.active
+                || status.display_share.ready
+                || now >= *deadline
+            {
+                let _ = write_message(reply, &status);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn action(&mut self, action: ShellAction) {
+        if self.quitting {
+            return;
+        }
+        match action {
+            ShellAction::Show => {
+                self.show(true);
+            }
+            ShellAction::Hide => self.hide(),
+            ShellAction::Toggle => {
+                if self.desired_visible {
+                    self.hide();
+                } else {
+                    self.show(false);
+                }
+            }
+            ShellAction::FocusQuestion => {
+                if self.show(false) {
+                    self.focus_question = true;
+                }
+            }
+            ShellAction::Start => self.start(),
+            ShellAction::End => self.end(),
+            ShellAction::ToggleSession => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.end_requested)
+                {
+                    self.end();
+                } else {
+                    self.start();
+                }
+            }
+            ShellAction::Ask { question } => self.session_command(SessionCommand::Ask { question }),
+            ShellAction::ToggleMicrophone => self.session_command(SessionCommand::ToggleMicrophone),
+            ShellAction::ToggleSystemAudio => {
+                self.session_command(SessionCommand::ToggleSystemAudio)
+            }
+            ShellAction::ClearAnswer => self.session_command(SessionCommand::ClearAnswer),
+            ShellAction::TogglePin => self.session_command(SessionCommand::TogglePin),
+        }
+    }
+
+    fn show(&mut self, explicit: bool) -> bool {
+        match self.shell.display_share() {
+            DisplayShare::Active => return false,
+            DisplayShare::AwaitingShow => {
+                if !explicit {
+                    return false;
+                }
+                if let Err(error) = self.shell.set_display_share(DisplayShare::Inactive) {
+                    self.error = Some(format!("Freely post-share Show: {error}"));
+                    return false;
+                }
+                self.ui_revision += 1;
+            }
+            DisplayShare::Inactive => {}
+        }
+        if !self.desired_visible {
+            self.revision += 1;
+            self.desired_visible = true;
+            self.passive = None;
+            self.error = None;
+        }
+        true
+    }
+
+    fn hide(&mut self) {
+        if !self.desired_visible {
+            return;
+        }
+        self.revision += 1;
+        self.desired_visible = false;
+        self.focus_question = false;
+        self.probe_passive = false;
+        if let Some(panel) = &mut self.panel {
+            if panel.closing.is_none() {
+                panel.closing = Some(ClosingPanel {
+                    revision: self.revision,
+                    until: Instant::now() + HIDE_TIMEOUT,
+                    sent: false,
+                    acknowledged: false,
+                    forced: false,
+                });
+            }
+        }
+    }
+
+    fn start(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.end_requested)
+        {
+            self.start_session = true;
+        }
+    }
+
+    fn end(&mut self) {
+        self.start_session = false;
+        if let Some(session) = &mut self.session {
+            session.end_requested = true;
+        }
+    }
+
+    fn session_command(&mut self, command: SessionCommand) {
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| !session.end_requested)
+        {
+            match session.process.send(command) {
+                Ok(true) => {}
+                Ok(false) => self.error = Some("Freely session is busy".into()),
+                Err(error) => self.error = Some(format!("Freely session IPC: {error}")),
+            }
+        }
+    }
+
+    fn panel_event(&mut self, pid: u32, event: PanelEvent) {
+        let Some(panel) = self
+            .panel
+            .as_mut()
+            .filter(|panel| panel.process.pid() == pid)
+        else {
+            return;
+        };
+        if let Some(closing) = &mut panel.closing {
+            if let PanelEvent::Hidden { revision, snapshot } = event {
+                if revision == closing.revision && !closing.acknowledged && !closing.forced {
+                    closing.acknowledged = true;
+                    panel.visible = false;
+                    self.panel_snapshot = snapshot;
+                }
+            }
+            return;
+        }
+        match event {
+            PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::Action(action) => self.action(action),
+            PanelEvent::PassiveResult(report) => self.passive = Some(report),
+            _ => {}
+        }
+    }
+
+    fn session_event(&mut self, pid: u32, event: SessionEvent) {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.process.pid() == pid)
+        else {
+            return;
+        };
+        match event {
+            SessionEvent::Snapshot(snapshot) => {
+                self.session_snapshot = snapshot;
+                self.session_changed = true;
+            }
+            SessionEvent::Action(action) => self.action(action),
+            SessionEvent::DisplayShareApplied { revision, active } => {
+                if revision == self.ui_revision
+                    && active == (self.shell.display_share() != DisplayShare::Inactive)
+                {
+                    session.ui_applied = Some(revision);
+                }
+            }
+        }
+    }
+
+    fn reconcile(&mut self) -> io::Result<()> {
+        self.hotkeys.refresh();
+        self.reap()?;
+        if self.start_session && self.session.is_none() {
+            self.start_session = !self.launch_session();
+        }
+        if let Some(session) = &mut self.session {
+            if session.ui_sent != Some(self.ui_revision)
+                && session
+                    .process
+                    .send(SessionCommand::SetDisplayShare {
+                        revision: self.ui_revision,
+                        active: self.shell.display_share() != DisplayShare::Inactive,
+                    })
+                    .unwrap_or(false)
+            {
+                session.ui_sent = Some(self.ui_revision);
+            }
+            if session.end_requested && !session.end_sent {
+                session.end_sent = session.process.send(SessionCommand::End).unwrap_or(true);
+            }
+        }
+
+        if self.desired_visible && self.panel.is_none() {
+            if let Err(error) = self.launch_panel() {
+                self.error = Some(format!("Freely panel launch: {error}"));
+                self.hide();
+            }
+        }
+        let now = Instant::now();
+        if self.panel.as_ref().is_some_and(|panel| {
+            panel.closing.is_none() && !panel.visible && now >= panel.startup_until
+        }) {
+            self.error = Some("Freely panel did not become visible".into());
+            self.hide();
+        }
+        if let Some(panel) = &mut self.panel {
+            if let Some(closing) = &mut panel.closing {
+                if now >= closing.until && !closing.forced {
+                    // Only this child's owned handle can be terminated. Reaping still gates Show.
+                    closing.forced = true;
+                    if let Err(error) = panel.process.kill() {
+                        eprintln!("Freely panel termination: {error}");
+                    }
+                } else if !closing.sent {
+                    closing.sent = panel
+                        .process
+                        .send(PanelCommand::Hide {
+                            revision: closing.revision,
+                        })
+                        .unwrap_or(true);
+                }
+            } else {
+                if self.focus_question
+                    && panel.visible
+                    && panel
+                        .process
+                        .send(PanelCommand::FocusQuestion)
+                        .unwrap_or(true)
+                {
+                    self.focus_question = false;
+                }
+                if self.probe_passive
+                    && panel
+                        .process
+                        .send(PanelCommand::ProbePassive)
+                        .unwrap_or(true)
+                {
+                    self.probe_passive = false;
+                }
+                if self.session_changed
+                    && panel
+                        .process
+                        .send(PanelCommand::Session {
+                            running: self.session.is_some(),
+                            snapshot: self.session_snapshot.clone(),
+                        })
+                        .unwrap_or(true)
+                {
+                    self.session_changed = false;
+                }
+            }
+        }
+        self.reply_to_display_share();
+        Ok(())
+    }
+
+    fn launch_panel(&mut self) -> io::Result<()> {
+        let Some(process) = Helper::spawn(
+            &self
+                .helpers
+                .join("FreelyPanel.app/Contents/MacOS/FreelyPanel"),
+            &self.runtime,
+            Role::Panel,
+            &self.events,
+            Event::Panel,
+        )?
+        else {
+            return Ok(());
+        };
+        let revision = self.revision;
+        // Record ownership before sending the first message so even startup failures are reaped.
+        let panel = self.panel.insert(Panel {
+            process,
+            revision,
+            startup_until: Instant::now() + STARTUP_TIMEOUT,
+            visible: false,
+            closing: None,
+        });
+        panel.process.send(PanelCommand::Show {
+            revision,
+            snapshot: self.panel_snapshot.clone(),
+            session: self.session_snapshot.clone(),
+            session_running: self.session.is_some(),
+            focus_question: false,
+            probe_passive: std::mem::take(&mut self.probe_passive),
+        })?;
+        self.session_changed = false;
+        Ok(())
+    }
+
+    fn launch_session(&mut self) -> bool {
+        match Helper::spawn(
+            &self
+                .helpers
+                .join("FreelySession.app/Contents/MacOS/FreelySession"),
+            &self.runtime,
+            Role::Session,
+            &self.events,
+            Event::Session,
+        ) {
+            Ok(Some(process)) => {
+                self.session_exit = None;
+                self.session_snapshot = idle_snapshot("Preparing");
+                self.session = Some(Session {
+                    process,
+                    end_requested: false,
+                    end_sent: false,
+                    ui_sent: None,
+                    ui_applied: None,
+                })
+            }
+            Ok(None) => return false,
+            Err(error) => {
+                self.session_snapshot.status = "Failed".into();
+                self.session_snapshot.error = Some(format!("Freely session launch: {error}"));
+            }
+        }
+        self.session_changed = true;
+        true
+    }
+
+    fn reap(&mut self) -> io::Result<()> {
+        if let Some(panel) = &mut self.panel {
+            if let Some(process) = panel.process.try_wait()? {
+                let closing = panel.closing.take();
+                if closing.is_none() {
+                    self.desired_visible = false;
+                    self.focus_question = false;
+                    self.probe_passive = false;
+                    self.error = Some("Freely panel exited unexpectedly".into());
+                }
+                self.panel_exit = Some(PanelExit {
+                    process,
+                    revision: closing
+                        .as_ref()
+                        .map_or(panel.revision, |closing| closing.revision),
+                    forced: closing.as_ref().is_some_and(|closing| closing.forced),
+                    acknowledged: closing.is_some_and(|closing| closing.acknowledged),
+                });
+                self.panel = None;
+            }
+        }
+        if let Some(session) = &mut self.session {
+            if let Some(process) = session.process.try_wait()? {
+                if process.code != Some(0) {
+                    self.session_snapshot.status = "Failed".into();
+                    self.session_snapshot
+                        .error
+                        .get_or_insert_with(|| "Freely session exited unexpectedly".into());
+                }
+                self.session_exit = Some(process);
+                self.session = None;
+                self.session_changed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_timeout(&self) -> Option<Duration> {
+        let draining = self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.process.drained)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.process.drained);
+        let checking_previous_helper = (self.desired_visible && self.panel.is_none())
+            || (self.start_session && self.session.is_none())
+            || (!self.share_replies.is_empty() && self.panel.is_none() && self.session.is_none());
+        let panel_deadline = self.panel.as_ref().and_then(|panel| match &panel.closing {
+            Some(closing) if !closing.forced => Some(closing.until),
+            None if !panel.visible => Some(panel.startup_until),
+            _ => None,
+        });
+        let share_deadline = self
+            .share_replies
+            .iter()
+            .map(|(deadline, _)| *deadline)
+            .min();
+        let now = Instant::now();
+        [
+            draining.then_some(Duration::from_millis(10)),
+            checking_previous_helper.then_some(HELPER_RETRY),
+            panel_deadline.map(|until| until.saturating_duration_since(now)),
+            share_deadline.map(|until| until.saturating_duration_since(now)),
+            self.hotkeys
+                .next_wake()
+                .map(|until| until.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
+fn idle_snapshot(status: &str) -> SessionSnapshot {
+    SessionSnapshot {
+        status: status.into(),
+        ..SessionSnapshot::default()
+    }
+}
+
+fn serve(listener: UnixListener, events: EventSender) {
+    for stream in listener.incoming() {
+        if let Err(error) = stream.and_then(|stream| serve_one(stream, &events)) {
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
+            ) {
+                eprintln!("Freely launcher IPC: {error}");
+            }
+        }
+    }
+}
+
+fn serve_one(stream: UnixStream, events: &EventSender) -> io::Result<()> {
+    // The enclosing directory and listener are private to this uid.
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let Some(request) = read_message(&mut BufReader::new(&stream))? else {
+        return Ok(());
+    };
+    events
+        .send(Event::Request(request, stream))
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+pub fn run() -> io::Result<()> {
+    let runtime = runtime_directory()?;
+    let Some(server) = LocalServer::bind(&runtime)? else {
+        return Ok(());
+    };
+    let executable = std::env::current_exe()?;
+    let helpers = executable
+        .ancestors()
+        .nth(4)
+        .filter(|path| path.file_name().is_some_and(|name| name == "Helpers"))
+        .ok_or_else(|| io::Error::other("missing Helpers directory"))?
+        .to_owned();
+    let directory = PreferencesStore::default_directory();
+    let shell = ShellState::load(directory.join("Rust Preview"))?;
+    let store = PreferencesStore::new(directory);
+    let shortcuts = match store.read_existing() {
+        Ok(preferences) => preferences.shortcuts,
+        Err(error) => {
+            eprintln!("Freely shortcuts use defaults: {error}");
+            ShortcutBinding::defaults()
+        }
+    };
+    let (sender, events) = mpsc::channel();
+    let sender = EventSender {
+        events: sender,
+        wake: RunLoopWake::install()?,
+    };
+    let listener = server.listener()?;
+    let hotkeys = Hotkeys::new(&shortcuts, shell.hotkeys_enabled(), sender.clone());
+    let mut host = Host::new(helpers, runtime, sender.clone(), hotkeys, shell);
+    thread::spawn(move || serve(listener, sender));
+    loop {
+        for event in events.try_iter() {
+            host.event(event)?;
+        }
+        host.reconcile()?;
+        if host.quitting && host.panel.is_none() && host.session.is_none() {
+            return Ok(());
+        }
+        run_loop::wait(host.wait_timeout());
+    }
+}

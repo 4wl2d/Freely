@@ -1,0 +1,17 @@
+[package]
+name = "freely-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+freely-core = { path = "../freely-core" }
+freely-storage = { path = "../freely-storage" }
+freely-diag = { path = "../freely-diag" }
+freely-audio = { path = "../freely-audio" }
+freely-stt = { path = "../freely-stt" }
+freely-llm = { path = "../freely-llm" }
+parking_lot.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true

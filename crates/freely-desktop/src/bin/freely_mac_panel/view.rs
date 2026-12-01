@@ -1,0 +1,210 @@
+use super::{Message, EDITOR_HEIGHT};
+use freely_mac_host::protocol::{PanelSnapshot, Route, SessionSnapshot, ShellAction};
+use gpui::{
+    div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
+    Stateful, Window,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub struct PanelView {
+    pub route: Route,
+    pub session: SessionSnapshot,
+    pub session_running: bool,
+    pub probe_tick: Option<usize>,
+    scroll: ScrollHandle,
+    send: UnboundedSender<Message>,
+}
+
+impl PanelView {
+    pub fn new(
+        snapshot: &PanelSnapshot,
+        session: SessionSnapshot,
+        session_running: bool,
+        send: UnboundedSender<Message>,
+    ) -> Self {
+        let scroll = ScrollHandle::new();
+        scroll.set_offset(point(px(0.0), px(snapshot.scroll.min(0.0))));
+        Self {
+            route: snapshot.route,
+            session,
+            session_running,
+            probe_tick: None,
+            scroll,
+            send,
+        }
+    }
+
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll.offset().y.into()
+    }
+
+    pub fn select_route(&mut self, route: Route) {
+        if std::mem::discriminant(&self.route) != std::mem::discriminant(&route) {
+            self.route = route;
+            self.scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+    }
+
+    fn action(&self, id: &'static str, label: &'static str, action: ShellAction) -> Stateful<Div> {
+        let send = self.send.clone();
+        button(id, label, false).on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+            let _ = send.send(Message::Action(action.clone()));
+        })
+    }
+}
+
+fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .px_3()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .bg(if selected {
+            rgba(0x799fff42)
+        } else {
+            rgba(0xffffff12)
+        })
+        .hover(|style| style.bg(rgba(0xffffff28)))
+        .child(label)
+}
+
+impl Render for PanelView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = if let Some(update) = self.probe_tick {
+            format!("Passive update {update}/100")
+        } else if self.session.status.is_empty() {
+            "Idle".to_string()
+        } else {
+            self.session.status.clone()
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(26.0))
+            .child(div().text_lg().child("Freely"))
+            .child(div().flex_1().text_color(rgb(0xb9c5dc)).child(status))
+            .child(self.action("hide", "Hide", ShellAction::Hide));
+
+        let controls = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .child(if self.session_running {
+                self.action("end", "End", ShellAction::End)
+            } else {
+                self.action("start", "Start", ShellAction::Start)
+            })
+            .child(self.action(
+                "focus-question",
+                "Focus question",
+                ShellAction::FocusQuestion,
+            ))
+            .when(self.session_running, |controls| {
+                let send = self.send.clone();
+                controls.child(button("ask", "Ask", false).on_click(move |_, _, _| {
+                    let _ = send.send(Message::SubmitDraft);
+                }))
+            });
+
+        let tabs = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .child(
+                button("answer-tab", "Answer", matches!(self.route, Route::Answer)).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        view.select_route(Route::Answer);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                button(
+                    "transcript-tab",
+                    "Transcript",
+                    matches!(self.route, Route::Transcript),
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.select_route(Route::Transcript);
+                    cx.notify();
+                })),
+            );
+
+        let body = div()
+            .id("session-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_2()
+            .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        let body = match self.route {
+            Route::Answer => body
+                .when(
+                    !self.session.generation_status.is_empty()
+                        && self.session.generation_status != "Idle",
+                    |body| {
+                        body.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(0xb9c5dc))
+                                .child(self.session.generation_status.clone()),
+                        )
+                    },
+                )
+                .child(if self.session.answer.is_empty() {
+                    "Answers appear here.".to_string()
+                } else {
+                    self.session.answer.clone()
+                }),
+            Route::Transcript => {
+                if self.session.transcript.is_empty() {
+                    body.child("Transcript appears as people speak.")
+                } else {
+                    body.children(self.session.transcript.iter().map(|line| {
+                        div()
+                            .flex_none()
+                            .child(div().text_color(rgb(0xb9c5dc)).child(line.source.clone()))
+                            .child(line.text.clone())
+                    }))
+                }
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgba(0x1c1d20d9))
+            .rounded(px(12.0))
+            .p_4()
+            .gap_3()
+            .text_color(rgb(0xf2f4f8))
+            .child(header)
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(EDITOR_HEIGHT as f32))
+                    .rounded(px(8.0))
+                    .bg(rgba(0xffffff0d)),
+            )
+            .child(controls)
+            .child(tabs)
+            .when_some(self.session.error.as_deref(), |panel, error| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(0xffbead))
+                        .child(error.to_string()),
+                )
+            })
+            .child(body)
+    }
+}

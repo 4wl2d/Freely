@@ -1,0 +1,618 @@
+#[path = "fixture.rs"]
+mod fixture;
+#[path = "native_capture.rs"]
+mod native_capture;
+
+use anyhow::{Context, Result};
+use freely_app::{
+    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, ProviderFactory,
+    SessionCoordinator, TranscriberFactory,
+};
+use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
+use freely_core::{AudioSource, SessionPhase};
+use freely_desktop::macos_status_item::StatusItem;
+use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
+use freely_llm::{
+    CredentialStoreError, GrokBuildError, LlmError, LlmEventStream, LlmProviding, LlmRequest,
+    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
+    XaiConfiguration,
+};
+use freely_mac_host::protocol::{
+    read_message, write_message, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    TranscriptLine,
+};
+use freely_platform_mac::panel::set_accessory_activation_policy;
+use freely_platform_mac::CoreMlProcessEngine;
+use freely_storage::{AppPreferences, ConnectionMethod, PreferencesStore, SystemAudioScope};
+use freely_stt::{ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine};
+use native_capture::{AudioAuthorization, NativeCapture};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSApplication, NSEventMask};
+use objc2_foundation::{MainThreadMarker, NSBundle, NSDate, NSDefaultRunLoopMode, NSString};
+use std::future::Future;
+use std::io::{self, BufReader, Write};
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, OnceCell};
+
+const TRAY_ITEMS: &[(&str, ShellAction)] = &[
+    ("Show Freely", ShellAction::Show),
+    ("End session", ShellAction::End),
+];
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+
+enum Input {
+    Command(SessionCommand),
+    Tray(ShellAction),
+    Disconnected(io::Result<()>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DisplayShare {
+    revision: u64,
+    active: bool,
+}
+
+struct SessionUi {
+    audio_authorization: Arc<AudioAuthorization>,
+    keychain_interaction: Arc<KeychainInteraction>,
+    requested: watch::Sender<Option<DisplayShare>>,
+    applied: watch::Sender<Option<DisplayShare>>,
+}
+
+impl SessionUi {
+    fn new() -> Self {
+        Self {
+            audio_authorization: Arc::default(),
+            keychain_interaction: Arc::default(),
+            requested: watch::Sender::new(None),
+            applied: watch::Sender::new(None),
+        }
+    }
+
+    fn request(&self, revision: u64, active: bool) {
+        self.audio_authorization.set_suppressed(active);
+        self.requested
+            .send_replace(Some(DisplayShare { revision, active }));
+    }
+
+    fn hidden_for_display_share(&self) -> bool {
+        self.requested.borrow().is_some_and(|mode| mode.active)
+    }
+
+    fn apply(
+        &self,
+        mode: DisplayShare,
+        mtm: MainThreadMarker,
+        send: &mpsc::Sender<Input>,
+        tray: &mut Option<StatusItem>,
+    ) -> Result<(), CredentialStoreError> {
+        if mode.active && tray.take().is_some() {
+            // Let AppKit process the removal before acknowledging the transition.
+            return Ok(());
+        }
+        if !self.keychain_interaction.set_suppressed(mode.active)? {
+            return Ok(());
+        }
+        if mode.active {
+            if !self.audio_authorization.is_idle() {
+                return Ok(());
+            }
+        } else if tray.is_none() {
+            let send = send.clone();
+            *tray = Some(StatusItem::new(mtm, "Freely", TRAY_ITEMS, move |action| {
+                let _ = send.try_send(Input::Tray(action));
+            }));
+        }
+        self.applied.send_replace(Some(mode));
+        Ok(())
+    }
+}
+
+pub(super) fn run() -> Result<()> {
+    let mtm = MainThreadMarker::new().context("Session status item requires the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    set_accessory_activation_policy(mtm);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let (send, receive) = mpsc::channel(32);
+    let ui = Arc::new(SessionUi::new());
+    let commands = send.clone();
+    let authorization = ui.audio_authorization.clone();
+    std::thread::Builder::new()
+        .name("freely-session-control".into())
+        .spawn(move || read_commands(commands, authorization))?;
+    let session = runtime.spawn(serve(receive, ui.clone()));
+    let mut tray = None;
+    let mut failed = None;
+
+    app.finishLaunching();
+    // An AVFoundation prompt belongs to the system until the completion callback runs.
+    // Keep the service's UI lease until that dialog settles if teardown races
+    // the share request or the host dies before it can send its saved lock.
+    while !session.is_finished() || ui.audio_authorization.wait_before_exit() {
+        // Status items need AppKit events even when the GPUI helper is gone.
+        autoreleasepool(|_| {
+            if session.is_finished() {
+                drop(tray.take());
+            } else {
+                let requested = *ui.requested.borrow();
+                if let Some(mode) = requested
+                    .filter(|mode| Some(*mode) != *ui.applied.borrow() && Some(*mode) != failed)
+                {
+                    if let Err(error) = ui.apply(mode, mtm, &send, &mut tray) {
+                        eprintln!("Freely display sharing Keychain mode: {error}");
+                        failed = Some(mode);
+                    }
+                }
+            }
+            let deadline = NSDate::dateWithTimeIntervalSinceNow(0.05);
+            if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(&deadline),
+                unsafe { NSDefaultRunLoopMode },
+                true,
+            ) {
+                app.sendEvent(&event);
+            }
+        });
+    }
+    drop(tray);
+    runtime.block_on(session)?
+}
+
+fn read_commands(send: mpsc::Sender<Input>, authorization: Arc<AudioAuthorization>) {
+    let mut reader = BufReader::new(io::stdin().lock());
+    let result = loop {
+        let command = match read_message(&mut reader) {
+            Ok(Some(command)) => command,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        if send.blocking_send(Input::Command(command)).is_err() {
+            return;
+        }
+    };
+    authorization.disconnect();
+    let _ = send.blocking_send(Input::Disconnected(result));
+}
+
+struct PreparedSession {
+    coordinator: Arc<SessionCoordinator>,
+    preferences: AppPreferences,
+    speech: Arc<Speech>,
+    stopping: watch::Sender<bool>,
+    use_grok_build: bool,
+}
+
+impl PreparedSession {
+    fn open(ui: &SessionUi) -> Result<Self> {
+        let executable = std::env::current_exe()?;
+        let (bundle, manifest_path) = executable
+            .ancestors()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "app"))
+            .map(|bundle| {
+                (
+                    bundle,
+                    bundle.join("Contents/Resources/model-manifest.json"),
+                )
+            })
+            .find(|(_, resources)| resources.is_file())
+            .context("The Freely bundle is missing its Core ML model manifest")?;
+        let directory = PreferencesStore::default_directory();
+        let manifest = ModelManifest::from_json_bytes(&std::fs::read(manifest_path)?)?;
+        let installer = ModelInstaller::new(directory.join("Models"), manifest)?;
+        let speech = Arc::new(Speech::new(installer, &executable));
+        let (stopping, stopped) = watch::channel(false);
+        let (preferences, capture, provider, use_grok_build) =
+            if let Some(fixture) = std::env::var_os("FREELY_PREVIEW_FIXTURE") {
+                let mut preferences = AppPreferences::default();
+                preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+                preferences.ai.automatic_answers = false;
+                preferences.ai.experimental_speculation = false;
+                (
+                    preferences,
+                    Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
+                        as Arc<dyn AudioCaptureBackend>,
+                    Arc::new(fixture_provider) as ProviderFactory,
+                    false,
+                )
+            } else {
+                let preferences = PreferencesStore::new(directory)
+                    .read_existing()
+                    .context("Could not load Freely preferences")?;
+                let (provider, use_grok_build) =
+                    live_provider(&preferences, bundle, ui.keychain_interaction.clone());
+                (
+                    preferences,
+                    Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
+                        as Arc<dyn AudioCaptureBackend>,
+                    provider,
+                    use_grok_build,
+                )
+            };
+
+        let coordinator = SessionCoordinator::new(
+            Arc::new(AppStateSlices::new()),
+            capture,
+            Arc::new(DisabledScreenCapture::default()),
+            Arc::new(SharedRequestBudget::new(preferences.ai.requests_per_minute)),
+            speech.factory(),
+            provider,
+        );
+        Ok(Self {
+            coordinator,
+            preferences,
+            speech,
+            stopping,
+            use_grok_build,
+        })
+    }
+}
+
+struct Speech {
+    installer: ModelInstaller,
+    engine: Arc<CoreMlProcessEngine>,
+    worker: Arc<SingleModelWorker>,
+    warmed: OnceCell<()>,
+    cancelled: AtomicBool,
+}
+
+impl Speech {
+    fn new(installer: ModelInstaller, executable: &Path) -> Self {
+        let engine = Arc::new(CoreMlProcessEngine::new(
+            installer.installation_path(),
+            executable,
+        ));
+        Self {
+            installer,
+            worker: Arc::new(SingleModelWorker::new(engine.clone())),
+            engine,
+            warmed: OnceCell::new(),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    fn factory(self: &Arc<Self>) -> TranscriberFactory {
+        let speech = self.clone();
+        Arc::new(move |source, _, epoch| {
+            let speech = speech.clone();
+            Box::pin(async move {
+                speech
+                    .warmed
+                    .get_or_try_init(|| async {
+                        let startup = speech.clone();
+                        tokio::task::spawn_blocking(move || {
+                            startup
+                                .installer
+                                .verified_installation(&startup.cancelled)?;
+                            startup
+                                .engine
+                                .ensure_loaded_with_cancel(&startup.cancelled)?;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())
+                    })
+                    .await?;
+                Ok(Arc::new(WorkerTranscriberAdapter::new(
+                    speech.worker.clone(),
+                    source,
+                    epoch.raw_value(),
+                )) as Arc<dyn SpeechTranscribing>)
+            })
+        })
+    }
+}
+
+fn fixture_provider(
+    _: &freely_storage::AiPreferences,
+    _: Arc<SharedRequestBudget>,
+    _: bool,
+) -> Arc<dyn LlmProviding> {
+    Arc::new(fixture::FixtureProvider::default())
+}
+
+fn live_provider(
+    preferences: &AppPreferences,
+    bundle: &Path,
+    keychain_interaction: Arc<KeychainInteraction>,
+) -> (ProviderFactory, bool) {
+    let method = preferences.connection_method;
+    let grok_build_connected = preferences.grok_build_connected;
+    let client_id = if method == ConnectionMethod::Subscription {
+        if preferences.subscription_client_id.is_empty() {
+            bundled_client_id(bundle)
+        } else {
+            preferences.subscription_client_id.clone()
+        }
+    } else {
+        String::new()
+    };
+    let use_grok_build = method == ConnectionMethod::Subscription && client_id.is_empty();
+    let credentials = Arc::new(
+        KeychainCredentialStore::default_xai().with_interaction(keychain_interaction.clone()),
+    );
+    let factory: ProviderFactory = Arc::new(move |ai, budget, grok_build| {
+        let configuration = XaiConfiguration::from(ai);
+        let provider = match method {
+            ConnectionMethod::ApiKey => {
+                SelectedLlmProvider::build(credentials.clone(), false, configuration, budget)
+            }
+            ConnectionMethod::Subscription if grok_build && !grok_build_connected => {
+                Err(GrokBuildError::SignInRequired.into())
+            }
+            ConnectionMethod::Subscription if grok_build => {
+                SelectedLlmProvider::build(credentials.clone(), true, configuration, budget)
+            }
+            ConnectionMethod::Subscription => OAuthTokenClient::with_keychain_interaction(
+                SubscriptionClientConfiguration {
+                    client_id: client_id.clone(),
+                    ..Default::default()
+                },
+                keychain_interaction.clone(),
+            )
+            .map(|client| {
+                SelectedLlmProvider::build_subscription(Arc::new(client), configuration, budget)
+            })
+            .map_err(LlmError::from),
+        };
+        match provider {
+            Ok(provider) => Arc::new(provider),
+            Err(error) => Arc::new(UnavailableProvider(error)),
+        }
+    });
+    (factory, use_grok_build)
+}
+
+fn bundled_client_id(bundle: &Path) -> String {
+    autoreleasepool(|_| {
+        NSBundle::bundleWithPath(&NSString::from_str(&bundle.to_string_lossy()))
+            .and_then(|bundle| {
+                bundle.objectForInfoDictionaryKey(&NSString::from_str("FreelyOAuthClientID"))
+            })
+            .and_then(|value| value.downcast::<NSString>().ok())
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    })
+}
+
+struct UnavailableProvider(LlmError);
+
+impl LlmProviding for UnavailableProvider {
+    fn stream(
+        &self,
+        _request: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        Box::pin(async { Err(self.0.clone()) })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result<()> {
+    let mut output = io::stdout();
+    let mut applied = ui.applied.subscribe();
+    match receive.recv().await {
+        Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
+            // A new headless session may start after the host has already reported readiness.
+            if active {
+                anyhow::ensure!(
+                    ui.keychain_interaction.set_suppressed(true)?,
+                    "Freely could not apply the initial display-sharing Keychain mode"
+                );
+            }
+            ui.request(revision, active);
+        }
+        Some(Input::Disconnected(result)) => return Ok(result?),
+        None => return Ok(()),
+        _ => anyhow::bail!("Freely host omitted the initial display-sharing mode"),
+    }
+    let prepared = match PreparedSession::open(&ui) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            publish(
+                &mut output,
+                SessionSnapshot {
+                    status: "Stopped".into(),
+                    error: Some(limited(&format!("{error:#}"), 2 * 1024).into()),
+                    ..Default::default()
+                },
+            )?;
+            return Ok(());
+        }
+    };
+    let PreparedSession {
+        coordinator,
+        preferences,
+        speech,
+        stopping,
+        use_grok_build,
+    } = prepared;
+    coordinator.start(
+        preferences,
+        String::new(),
+        String::new(),
+        false,
+        use_grok_build,
+    );
+    let mut latest = snapshot(&coordinator.slices);
+    let process = if coordinator.is_active() {
+        match drive(
+            &coordinator,
+            &mut receive,
+            &mut output,
+            &mut latest,
+            &ui,
+            &mut applied,
+        )
+        .await
+        {
+            Ok(()) => {
+                latest.status = "Stopping".into();
+                publish(&mut output, latest)
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(())
+    };
+    if process.as_ref().is_err_and(is_broken_pipe) {
+        ui.audio_authorization.disconnect();
+    }
+
+    // End invalidates native/model acquisition before waiting for coordinator teardown.
+    speech.cancelled.store(true, Ordering::Release);
+    stopping.send_replace(true);
+    coordinator.stop().await;
+    speech.worker.shutdown();
+    let terminal = snapshot(&coordinator.slices);
+    let write = publish(&mut output, terminal);
+    if write.as_ref().is_err_and(is_broken_pipe) {
+        ui.audio_authorization.disconnect();
+    }
+    pipe_closed(process)?;
+    pipe_closed(write)?;
+    Ok(())
+}
+
+fn pipe_closed(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if is_broken_pipe(&error) => Ok(()),
+        result => result,
+    }
+}
+
+fn is_broken_pipe(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe
+}
+
+async fn drive(
+    coordinator: &Arc<SessionCoordinator>,
+    receive: &mut mpsc::Receiver<Input>,
+    output: &mut (impl Write + Send),
+    latest: &mut SessionSnapshot,
+    ui: &SessionUi,
+    applied: &mut watch::Receiver<Option<DisplayShare>>,
+) -> io::Result<()> {
+    publish(output, latest.clone())?;
+    let mut ticks = tokio::time::interval(SNAPSHOT_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            input = receive.recv() => match input {
+                Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
+                Some(Input::Disconnected(result)) => return result,
+                Some(Input::Tray(action)) => {
+                    if !ui.hidden_for_display_share() {
+                        write_message(output, &SessionEvent::Action(action))?;
+                    }
+                }
+                Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
+                    ui.request(revision, active);
+                }
+                Some(Input::Command(command)) => handle(coordinator, command),
+            },
+            _ = applied.changed() => {
+                if let Some(DisplayShare { revision, active }) = *applied.borrow_and_update() {
+                    write_message(output, &SessionEvent::DisplayShareApplied { revision, active })?;
+                }
+            }
+            _ = ticks.tick() => {
+                let current = snapshot(&coordinator.slices);
+                if *latest != current {
+                    *latest = current;
+                    publish(output, latest.clone())?;
+                }
+            }
+        }
+    }
+}
+
+fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
+    match command {
+        SessionCommand::End | SessionCommand::SetDisplayShare { .. } => {}
+        SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
+        SessionCommand::ToggleMicrophone => coordinator.toggle_source(AudioSource::LocalUser),
+        SessionCommand::ToggleSystemAudio => coordinator.toggle_source(AudioSource::SystemAudio),
+        SessionCommand::ClearAnswer => coordinator.clear_answer(),
+        SessionCommand::TogglePin => {
+            let pinned = coordinator.slices.answer.borrow().presentation.is_pinned();
+            coordinator.pin_answer(!pinned);
+        }
+    }
+}
+
+fn publish(output: &mut impl Write, snapshot: SessionSnapshot) -> io::Result<()> {
+    write_message(output, &SessionEvent::Snapshot(snapshot))
+}
+
+fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
+    let (status, session_error) = {
+        let session = slices.session_status.borrow();
+        let status = match session.phase {
+            SessionPhase::Idle => "Stopped",
+            SessionPhase::Preparing => "Preparing",
+            SessionPhase::Running => "Running",
+            SessionPhase::Paused => "Paused",
+            SessionPhase::Recovering => "Recovering",
+            SessionPhase::Stopping => "Stopping",
+        };
+        (
+            status.to_string(),
+            session
+                .error
+                .as_deref()
+                .map(|error| limited(error, 2048).into()),
+        )
+    };
+    let (answer, generation_status, answer_error) = {
+        let slice = slices.answer.borrow();
+        let displayed = slice.presentation.displayed();
+        (
+            displayed
+                .map(|answer| limited(&answer.text, 48 * 1024).into())
+                .unwrap_or_default(),
+            limited(&slice.diagnostics.status, 2048).into(),
+            displayed
+                .and_then(|answer| answer.error.as_ref())
+                .map(|error| limited(&error.user_action, 2048).into()),
+        )
+    };
+    let segments = slices.transcript.borrow().segments.clone();
+    let transcript = segments[segments.len().saturating_sub(24)..]
+        .iter()
+        .map(|segment| TranscriptLine {
+            source: segment.source.label().into(),
+            text: limited(&segment.text, 1024).into(),
+        })
+        .collect();
+    let audio_seconds: f64 = slices
+        .source_metrics
+        .borrow()
+        .metrics
+        .values()
+        .map(|metrics| metrics.analysis_seconds)
+        .sum();
+    SessionSnapshot {
+        status,
+        error: session_error.or(answer_error),
+        answer,
+        transcript,
+        transcript_segments: segments.len(),
+        audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
+        generation_status,
+    }
+}
+
+fn limited(text: &str, maximum_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(maximum_bytes)]
+}

@@ -1,0 +1,1506 @@
+use crate::slices::{AnswerSlice, AppStateSlices, GenerationDiagnostics, SpeculationDiagnostics};
+use freely_audio::monotonic_uptime_seconds;
+use freely_core::{
+    AnswerLifecycle, AnswerPresentation, AnswerStyle, AppError, AppErrorCategory, AppErrorDomain,
+    AudioSource, ContextConfiguration, ConversationEngine, ConversationUpdate, GenerationFence,
+    GenerationIdentity, IntentHeuristics, QuestionId, QuestionState, QuestionTrigger,
+    ScreenContextMode, SessionEpoch, SessionId, SpeculationGate, SummaryRequest, TokenUsage,
+    TurnId,
+};
+use freely_diag::{
+    DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
+};
+use freely_llm::{
+    LlmError, LlmEvent, LlmImage, LlmImageFormat, LlmIncompleteReason, LlmProviding, LlmRequest,
+    LlmUsage, SharedRequestBudget, XaiError,
+};
+use freely_storage::{AiPreferences, UserProfile};
+use parking_lot::Mutex;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenSelection {
+    pub source_id: String,
+    pub display_crop: Option<[i32; 4]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedVisualFrame {
+    pub png: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub selection_revision: u64,
+}
+
+pub trait ScreenCapturing: Send + Sync {
+    /// Updates native selection and consent synchronously. Repeated configuration
+    /// with the same intent keeps any existing capture revision current.
+    fn configure(&self, mode: ScreenContextMode, selection: Option<ScreenSelection>);
+
+    /// This future may be dropped when the intent changes. Implementations must
+    /// clean up owned capture work and fence late native completions.
+    fn capture(
+        &self,
+        manual: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>>;
+    fn is_current(&self, captured: &CapturedVisualFrame) -> bool;
+    fn clear(&self);
+}
+
+/// Default strictly lazy screen capture placeholder until user enables Screen Context.
+#[derive(Default)]
+pub struct DisabledScreenCapture {
+    mode: Mutex<ScreenContextMode>,
+}
+
+impl ScreenCapturing for DisabledScreenCapture {
+    fn configure(&self, mode: ScreenContextMode, _selection: Option<ScreenSelection>) {
+        *self.mode.lock() = mode;
+    }
+    fn capture(
+        &self,
+        _manual: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>> {
+        Box::pin(async { Err("Screen context is off.".to_string()) })
+    }
+    fn is_current(&self, _captured: &CapturedVisualFrame) -> bool {
+        false
+    }
+    fn clear(&self) {
+        *self.mode.lock() = ScreenContextMode::Off;
+    }
+}
+
+#[derive(Clone)]
+struct PendingIntent {
+    question: QuestionState,
+    manual: bool,
+    visual: bool,
+    detailed: bool,
+    speculative: bool,
+    created_at: f64,
+}
+
+struct OwnedAttempt {
+    task: JoinHandle<()>,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+impl OwnedAttempt {
+    fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+struct GenState {
+    fence: GenerationFence,
+    presentation: AnswerPresentation,
+    diagnostics: GenerationDiagnostics,
+    pending: Option<PendingIntent>,
+    running_identity: Option<GenerationIdentity>,
+    task: Option<OwnedAttempt>,
+    summary_task: Option<OwnedAttempt>,
+    shutdown: Option<watch::Receiver<bool>>,
+    summary_id: Option<Uuid>,
+    next_summary_attempt_at: f64,
+    summary_failures: usize,
+    screen_mode: ScreenContextMode,
+    screen_selection: Option<ScreenSelection>,
+    screen_intent_revision: u64,
+    speculation: SpeculationGate,
+    speculative_question: Option<QuestionState>,
+    speculation_confirmed: bool,
+    speculative_text: String,
+    speculative_usage: Option<LlmUsage>,
+    speculative_completed: bool,
+    last_speculated_turn_id: Option<TurnId>,
+    prefix_candidate: Option<(TurnId, String, f64)>,
+    speculation_diag: SpeculationDiagnostics,
+    active_manual: bool,
+    active_visual: bool,
+    visual_answers: Vec<GenerationIdentity>,
+    active: bool,
+    context_config: ContextConfiguration,
+    profile: Option<UserProfile>,
+    options: AiPreferences,
+    output_pending: String,
+    output_identity: Option<GenerationIdentity>,
+    last_ui_update: f64,
+    active_question_end: Option<f64>,
+    active_context_id: Option<Uuid>,
+}
+
+/// Owns foreground generation fencing, speculation admission, context/screen invalidation,
+/// and background rolling summary compaction. Publishes ONLY to `AppStateSlices::answer`.
+pub struct GenerationCoordinator {
+    conversation: Arc<Mutex<ConversationEngine>>,
+    screen: Arc<dyn ScreenCapturing>,
+    provider: Arc<dyn LlmProviding>,
+    rate_budget: Arc<SharedRequestBudget>,
+    slices: Arc<AppStateSlices>,
+    session_epoch: SessionEpoch,
+    session_id: SessionId,
+    session_origin: f64,
+    state: Mutex<GenState>,
+}
+
+impl GenerationCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        conversation: Arc<Mutex<ConversationEngine>>,
+        screen: Arc<dyn ScreenCapturing>,
+        provider: Arc<dyn LlmProviding>,
+        rate_budget: Arc<SharedRequestBudget>,
+        slices: Arc<AppStateSlices>,
+        session_epoch: SessionEpoch,
+        session_id: SessionId,
+        session_origin: f64,
+        options: AiPreferences,
+        initial_screen_selection: Option<ScreenSelection>,
+    ) -> Arc<Self> {
+        let context_config = ContextConfiguration {
+            answer_style: options.answer_style,
+            answer_language: options.answer_language.clone(),
+            model_context_limit: options.model_context_limit,
+            output_reserve: options.normal_output_tokens,
+            ..Default::default()
+        };
+        let speculation = SpeculationGate::new(options.experimental_speculation);
+        Arc::new(Self {
+            conversation,
+            screen,
+            provider,
+            rate_budget,
+            slices,
+            session_epoch,
+            session_id,
+            session_origin,
+            state: Mutex::new(GenState {
+                fence: GenerationFence::new(),
+                presentation: AnswerPresentation::default(),
+                diagnostics: GenerationDiagnostics::idle(),
+                pending: None,
+                running_identity: None,
+                task: None,
+                summary_task: None,
+                shutdown: None,
+                summary_id: None,
+                next_summary_attempt_at: 0.0,
+                summary_failures: 0,
+                screen_mode: ScreenContextMode::Off,
+                screen_selection: initial_screen_selection,
+                screen_intent_revision: 0,
+                speculation,
+                speculative_question: None,
+                speculation_confirmed: false,
+                speculative_text: String::new(),
+                speculative_usage: None,
+                speculative_completed: false,
+                last_speculated_turn_id: None,
+                prefix_candidate: None,
+                speculation_diag: SpeculationDiagnostics::default(),
+                active_manual: false,
+                active_visual: false,
+                visual_answers: Vec::new(),
+                active: true,
+                context_config,
+                profile: None,
+                options,
+                output_pending: String::new(),
+                output_identity: None,
+                last_ui_update: 0.0,
+                active_question_end: None,
+                active_context_id: None,
+            }),
+        })
+    }
+
+    pub fn owned_task_count(&self) -> usize {
+        let st = self.state.lock();
+        usize::from(st.task.is_some())
+            + usize::from(st.summary_task.is_some())
+            + usize::from(st.shutdown.as_ref().is_some_and(|done| !*done.borrow()))
+    }
+
+    pub fn has_pending_intent(&self) -> bool {
+        self.state.lock().pending.is_some()
+    }
+
+    pub fn speculation_diagnostics(&self) -> SpeculationDiagnostics {
+        self.state.lock().speculation_diag
+    }
+
+    pub fn configure_context(
+        &self,
+        profile: Option<UserProfile>,
+        notes: String,
+        pinned_facts: String,
+        answer_style: AnswerStyle,
+        answer_language: String,
+    ) {
+        let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
+        let changed = st.profile != profile
+            || st.context_config.session_notes != notes
+            || st.context_config.pinned_facts != pinned_facts
+            || st.context_config.answer_style != answer_style
+            || st.context_config.answer_language != answer_language;
+        if !changed {
+            return;
+        }
+        let had_answer = st.task.is_some()
+            || st.pending.is_some()
+            || st.presentation.displayed().is_some()
+            || st.speculative_question.is_some();
+        Self::invalidate_foreground_locked(&mut st, true);
+        st.presentation.clear();
+        st.visual_answers.clear();
+        // Purge at the same boundary as the profile change, including when no later
+        // foreground request is made before a background summary.
+        self.conversation
+            .lock()
+            .discard_suggestions(self.session_epoch);
+        if had_answer {
+            st.diagnostics = GenerationDiagnostics {
+                status: "Context changed · request an updated answer".to_string(),
+                ..Default::default()
+            };
+        }
+        st.profile = profile;
+        st.context_config = ContextConfiguration {
+            selected_profile: String::new(),
+            session_notes: notes,
+            pinned_facts,
+            answer_style,
+            answer_language,
+            maximum_input_tokens: 16_000,
+            model_context_limit: st.options.model_context_limit,
+            output_reserve: st.options.normal_output_tokens,
+        };
+        self.publish_answer(&st);
+    }
+
+    pub fn observe_transcript(self: &Arc<Self>, update: &ConversationUpdate, now: f64) {
+        let mut st = self.state.lock();
+        if !st.active || !st.options.experimental_speculation || !st.options.automatic_answers {
+            return;
+        }
+        if let Some(ref spec_q) = st.speculative_question {
+            if !st.speculation_confirmed {
+                let matching_turn = update
+                    .turns
+                    .iter()
+                    .find(|t| spec_q.supporting_turn_ids.contains(&t.id));
+                let last_remote_id = update
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|t| t.source == AudioSource::SystemAudio)
+                    .map(|t| t.id);
+                let still_valid = matching_turn.is_some_and(|t| {
+                    last_remote_id == Some(t.id)
+                        && IntentHeuristics::material_text(&t.text)
+                            == IntentHeuristics::material_text(&spec_q.text)
+                        && !t.has_audio_gap
+                });
+                if !still_valid {
+                    Self::invalidate_foreground_locked(&mut st, true);
+                    st.diagnostics.status = "Cancelled".to_string();
+                    self.publish_answer(&st);
+                    return;
+                }
+                if let Some(t) = matching_turn {
+                    if t.is_final {
+                        st.active_question_end = Some(t.end_time);
+                    }
+                }
+                if let Some((_, _, since)) = &st.prefix_candidate {
+                    if now - *since > 10.0 {
+                        Self::invalidate_foreground_locked(&mut st, true);
+                        st.diagnostics.status = "Cancelled".to_string();
+                        self.publish_answer(&st);
+                    }
+                }
+                return;
+            }
+        }
+
+        if st.task.is_some() || st.pending.is_some() || st.active_manual {
+            return;
+        }
+        let Some(turn) = update
+            .turns
+            .iter()
+            .rev()
+            .find(|t| t.source == AudioSource::SystemAudio)
+        else {
+            return;
+        };
+        if turn.is_final
+            || turn.has_audio_gap
+            || now - turn.end_time > 2.0
+            || st.last_speculated_turn_id == Some(turn.id)
+            || Self::needs_screen(&turn.text)
+            || turn.text.split_whitespace().count() < 6
+            || IntentHeuristics::classify(&turn.text, false).is_none()
+        {
+            return;
+        }
+        let material = IntentHeuristics::material_text(&turn.text);
+        let since = match &st.prefix_candidate {
+            Some((id, mat, since)) if *id == turn.id && *mat == material => *since,
+            _ => {
+                st.prefix_candidate = Some((turn.id, material, now));
+                return;
+            }
+        };
+        if now - since < 0.3 {
+            return;
+        }
+        let question = QuestionState {
+            id: QuestionId::from_uuid(turn.id.raw_value()),
+            revision: 1,
+            supporting_turn_ids: vec![turn.id],
+            text: turn.text.clone(),
+            trigger_reason: QuestionTrigger::Speculative,
+            related_prior_question: None,
+            antecedent: None,
+            source: Some(AudioSource::SystemAudio),
+        };
+        if st
+            .speculation
+            .begin(&question, self.session_epoch, true)
+            .is_none()
+        {
+            return;
+        }
+        st.last_speculated_turn_id = Some(turn.id);
+        st.speculative_question = Some(question.clone());
+        st.speculation_confirmed = false;
+        st.speculative_text.clear();
+        st.speculative_usage = None;
+        st.speculative_completed = false;
+        st.speculation_diag.requests += 1;
+        st.pending = Some(PendingIntent {
+            question,
+            manual: false,
+            visual: false,
+            detailed: false,
+            speculative: true,
+            created_at: monotonic_uptime_seconds(),
+        });
+        if let Some(summary) = st.summary_task.as_mut() {
+            summary.cancel();
+        }
+        drop(st);
+        self.start_pending_if_possible();
+    }
+
+    pub fn prepare_screen_mode(&self, mode: ScreenContextMode) -> u64 {
+        let mut st = self.state.lock();
+        if !st.active || st.screen_mode == mode {
+            return st.screen_intent_revision;
+        }
+        st.screen_mode = mode;
+        st.screen_intent_revision = st.screen_intent_revision.wrapping_add(1);
+        let rev = st.screen_intent_revision;
+        if st.pending.as_ref().is_some_and(|p| p.visual) {
+            st.pending = None;
+        }
+        let was_visual = st.active_visual;
+        if was_visual {
+            let text_intent = st.pending.take().filter(|p| !p.visual);
+            Self::invalidate_foreground_locked(&mut st, true);
+            st.pending = text_intent;
+            st.diagnostics.status = "Visual request cancelled".to_string();
+        }
+        if mode == ScreenContextMode::Off && !st.visual_answers.is_empty() {
+            let has_text_replacement = st
+                .presentation
+                .latest_replacement()
+                .is_some_and(|answer| !st.visual_answers.contains(&answer.identity));
+            if has_text_replacement {
+                st.presentation.unpin();
+            } else {
+                st.presentation.clear();
+            }
+            st.visual_answers.clear();
+            st.diagnostics.uses_visual = false;
+        }
+        self.publish_answer(&st);
+        rev
+    }
+
+    pub fn prepare_screen_selection(&self, selection: Option<ScreenSelection>) -> u64 {
+        let mut st = self.state.lock();
+        if !st.active || st.screen_selection == selection {
+            return st.screen_intent_revision;
+        }
+        st.screen_selection = selection;
+        st.screen_intent_revision = st.screen_intent_revision.wrapping_add(1);
+        let rev = st.screen_intent_revision;
+        if st.pending.as_ref().is_some_and(|p| p.visual) {
+            st.pending = None;
+        }
+        if st.active_visual {
+            let text_intent = st.pending.take().filter(|p| !p.visual);
+            Self::invalidate_foreground_locked(&mut st, true);
+            st.pending = text_intent;
+            st.diagnostics.status = "Visual request cancelled".to_string();
+            self.publish_answer(&st);
+        }
+        rev
+    }
+
+    /// Applies a deferred native configuration only while its synchronous intent is current.
+    pub fn commit_screen_configuration(&self, revision: u64) -> bool {
+        let st = self.state.lock();
+        self.configure_screen_locked(&st, revision)
+    }
+
+    fn configure_screen_locked(&self, st: &GenState, revision: u64) -> bool {
+        if !st.active || revision != st.screen_intent_revision {
+            return false;
+        }
+        self.screen
+            .configure(st.screen_mode, st.screen_selection.clone());
+        true
+    }
+
+    pub fn question_invalidated(&self, id: QuestionId) {
+        let mut st = self.state.lock();
+        if st.pending.as_ref().is_some_and(|p| p.question.id == id) {
+            st.pending = None;
+        }
+        if st.fence.active().is_some_and(|a| a.question_id == id) {
+            Self::invalidate_foreground_locked(&mut st, false);
+            st.diagnostics.status = "Cancelled".to_string();
+            self.publish_answer(&st);
+        }
+    }
+
+    pub fn context_invalidated(&self, id: Uuid) {
+        let mut st = self.state.lock();
+        if st.active_context_id != Some(id) {
+            return;
+        }
+        if let Some(identity) = st.running_identity {
+            self.trace(
+                DiagnosticName::ContextInvalidated,
+                identity,
+                DiagnosticLevel::Warning,
+                &[(DiagnosticField::ContextId, DiagnosticValue::id(id))],
+                None,
+            );
+        }
+        Self::invalidate_foreground_locked(&mut st, false);
+        self.conversation
+            .lock()
+            .discard_suggestions(self.session_epoch);
+        st.diagnostics.status =
+            "Selected conversation was corrected · request an updated answer".to_string();
+        self.publish_answer(&st);
+    }
+
+    pub fn request(
+        self: &Arc<Self>,
+        question: QuestionState,
+        manual: bool,
+        capture_visual: bool,
+        detailed: bool,
+    ) {
+        {
+            let mut st = self.state.lock();
+            if !st.active || (!manual && !st.options.automatic_answers) {
+                return;
+            }
+            if !manual && st.pending.as_ref().is_some_and(|p| p.manual) {
+                return;
+            }
+            if !manual && st.speculative_question.is_some() {
+                let mut conversation = self.conversation.lock();
+                if st
+                    .active_context_id
+                    .is_some_and(|id| conversation.generation_context_is_current(id))
+                    && self.confirm_speculation_locked(&mut st, &question)
+                {
+                    if st.speculative_completed {
+                        let answer = st
+                            .presentation
+                            .latest_replacement()
+                            .or_else(|| st.presentation.displayed());
+                        if let Some(answer) = answer {
+                            conversation.record_suggestion(
+                                question,
+                                &answer.text,
+                                self.session_epoch,
+                            );
+                        }
+                        Self::clear_speculation_locked(&mut st, false);
+                    }
+                    self.publish_answer(&st);
+                    return;
+                }
+            }
+            let intent = PendingIntent {
+                visual: capture_visual
+                    || (st.screen_mode == ScreenContextMode::Automatic
+                        && Self::needs_screen(&question.text)),
+                detailed: detailed || st.context_config.answer_style == AnswerStyle::Code,
+                question,
+                manual,
+                speculative: false,
+                created_at: monotonic_uptime_seconds(),
+            };
+            if st.active_manual && !manual && st.task.is_some() {
+                st.pending = Some(intent);
+                return;
+            }
+            st.pending = Some(intent);
+            Self::invalidate_foreground_locked(&mut st, false);
+            if let Some(summary) = st.summary_task.as_mut() {
+                summary.cancel();
+            }
+        }
+        self.start_pending_if_possible();
+    }
+
+    fn confirm_speculation_locked(&self, st: &mut GenState, question: &QuestionState) -> bool {
+        if st.speculative_question.is_none() || st.speculation_confirmed {
+            return false;
+        }
+        let Some(identity) = st.fence.active() else {
+            return false;
+        };
+        if !st.speculation.update(question, self.session_epoch) {
+            return false;
+        }
+        st.speculation_confirmed = true;
+        st.speculative_question = Some(question.clone());
+        st.speculation_diag.reused += 1;
+        Self::begin_presentation(st, identity, question.clone());
+        if !st.speculative_text.is_empty() {
+            let buffered = std::mem::take(&mut st.speculative_text);
+            let _ = st.presentation.append(&buffered, identity);
+            self.mark_first_publication_locked(st, identity);
+        }
+        if st.speculative_completed {
+            let core_u = st.speculative_usage.and_then(Self::core_usage);
+            let _ = st
+                .presentation
+                .finish(identity, AnswerLifecycle::Completed, core_u, None);
+            st.diagnostics.status = "Completed".to_string();
+        } else {
+            st.diagnostics.status = "Streaming".to_string();
+        }
+        true
+    }
+
+    fn start_pending_if_possible(self: &Arc<Self>) {
+        let mut st = self.state.lock();
+        if !st.active || st.task.is_some() || st.summary_task.is_some() {
+            return;
+        }
+        let Some(intent) = st.pending.take() else {
+            return;
+        };
+        if !intent.manual && monotonic_uptime_seconds() - intent.created_at > 5.0 {
+            if intent.speculative {
+                Self::clear_speculation_locked(&mut st, true);
+                self.publish_answer(&st);
+            }
+            return;
+        }
+        let identity = st.fence.begin(self.session_epoch, &intent.question);
+        st.running_identity = Some(identity);
+        st.active_manual = intent.manual;
+        st.active_visual = intent.visual;
+        st.output_identity = Some(identity);
+        st.output_pending.clear();
+        st.active_question_end = None;
+        if !intent.speculative {
+            Self::begin_presentation(&mut st, identity, intent.question.clone());
+        }
+        st.diagnostics = GenerationDiagnostics {
+            request_id: Some(identity.generation_id.raw_value()),
+            status: if intent.speculative {
+                "Experimental speculation".to_string()
+            } else {
+                "Preparing context".to_string()
+            },
+            ..Default::default()
+        };
+        self.trace(
+            DiagnosticName::GenerationStarted,
+            identity,
+            DiagnosticLevel::Info,
+            &[
+                (
+                    DiagnosticField::QuestionId,
+                    DiagnosticValue::id(intent.question.id.raw_value()),
+                ),
+                (
+                    DiagnosticField::Revision,
+                    DiagnosticValue::int(intent.question.revision),
+                ),
+                (
+                    DiagnosticField::Manual,
+                    DiagnosticValue::flag(intent.manual),
+                ),
+                (
+                    DiagnosticField::Visual,
+                    DiagnosticValue::flag(intent.visual),
+                ),
+                (
+                    DiagnosticField::Speculative,
+                    DiagnosticValue::flag(intent.speculative),
+                ),
+            ],
+            None,
+        );
+        self.publish_answer(&st);
+
+        let (cancel, cancelled) = oneshot::channel();
+        let me = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            // Cancel the operation while preserving the cleanup owner.
+            tokio::select! {
+                biased;
+                _ = cancelled => {}
+                _ = me.run_attempt(intent, identity) => {}
+            }
+            me.provider.cancel_all().await;
+            me.finish_owned_attempt(identity);
+        });
+        st.task = Some(OwnedAttempt {
+            task: handle,
+            cancel: Some(cancel),
+        });
+    }
+
+    fn finish_owned_attempt(self: &Arc<Self>, identity: GenerationIdentity) {
+        let should_start_next = {
+            let mut st = self.state.lock();
+            if st.running_identity != Some(identity) {
+                return;
+            }
+            st.task = None;
+            st.running_identity = None;
+            st.active_manual = false;
+            st.active_visual = false;
+            st.pending.is_some()
+        };
+        if should_start_next {
+            self.start_pending_if_possible();
+        }
+    }
+
+    async fn run_attempt(&self, intent: PendingIntent, identity: GenerationIdentity) {
+        let mut usage: Option<LlmUsage> = None;
+
+        let outcome: Result<(), RunError> = async {
+            if !self.accepts(identity) {
+                return Err(RunError::Cancelled);
+            }
+
+            let (mut config, profile) = {
+                let st = self.state.lock();
+                let mut cfg = st.context_config.clone();
+                cfg.output_reserve = if intent.detailed {
+                    st.options.detailed_output_tokens
+                } else {
+                    st.options.normal_output_tokens
+                };
+                (cfg, st.profile.clone())
+            };
+
+            let selection = profile
+                .as_ref()
+                .map(|p| p.selected_context(&intent.question.text, 2_000));
+            if !self.accepts(identity) {
+                return Err(RunError::Cancelled);
+            }
+            config.selected_profile = selection
+                .as_ref()
+                .map(|s| s.text.clone())
+                .unwrap_or_default();
+
+            let (snapshot, context_id) = {
+                let mut st = self.state.lock();
+                if !Self::accepts_locked(&st, self.session_epoch, identity) {
+                    return Err(RunError::Cancelled);
+                }
+                let mut conversation = self.conversation.lock();
+                let (snapshot, context_id) = conversation
+                    .context_for_generation(intent.question.clone(), &config)
+                    .map_err(RunError::Core)?;
+                st.active_context_id = Some(context_id);
+                st.active_question_end =
+                    if !intent.manual && intent.question.source == Some(AudioSource::SystemAudio) {
+                        conversation
+                            .current_update()
+                            .turns
+                            .iter()
+                            .filter(|t| intent.question.supporting_turn_ids.contains(&t.id))
+                            .map(|t| t.end_time)
+                            .reduce(f64::max)
+                    } else {
+                        None
+                    };
+                st.diagnostics.input_estimate = snapshot.estimated_tokens;
+                st.diagnostics.context_limited = !snapshot.limitations.is_empty()
+                    || selection.as_ref().is_some_and(|s| s.is_limited());
+                (snapshot, context_id)
+            };
+
+            self.trace(
+                DiagnosticName::ContextPrepared,
+                identity,
+                DiagnosticLevel::Info,
+                &[
+                    (DiagnosticField::ContextId, DiagnosticValue::id(context_id)),
+                    (
+                        DiagnosticField::Revision,
+                        DiagnosticValue::int(snapshot.revision),
+                    ),
+                    (
+                        DiagnosticField::InputTokens,
+                        DiagnosticValue::int(snapshot.estimated_tokens),
+                    ),
+                ],
+                None,
+            );
+
+            let mut captured_visual: Option<CapturedVisualFrame> = None;
+            if intent.visual {
+                {
+                    let mut st = self.state.lock();
+                    if !Self::accepts_locked(&st, self.session_epoch, identity) {
+                        return Err(RunError::Cancelled);
+                    }
+                    if st.screen_mode == ScreenContextMode::Off || st.screen_selection.is_none() {
+                        return Err(RunError::Screen(
+                            "Select a screen and enable Screen Context.".to_string(),
+                        ));
+                    }
+                    self.configure_screen_locked(&st, st.screen_intent_revision);
+                    st.diagnostics.status = "Capturing selected screen".to_string();
+                    self.publish_answer(&st);
+                }
+                let frame = self
+                    .screen
+                    .capture(intent.manual)
+                    .await
+                    .map_err(RunError::Screen)?;
+                captured_visual = Some(frame);
+            }
+
+            let image = captured_visual
+                .as_ref()
+                .map(|c| LlmImage::new(c.png.clone(), LlmImageFormat::Png));
+            let llm_req = LlmRequest {
+                trusted_instructions: snapshot.trusted_instructions,
+                selected_context: snapshot.user_context,
+                estimated_input_tokens: snapshot.estimated_tokens,
+                session_cache_key: self.session_id.raw_value().to_string(),
+                image,
+                detailed: intent.detailed,
+                diagnostic_session_id: Some(self.session_id.raw_value()),
+                diagnostic_request_id: identity.generation_id.raw_value(),
+            };
+
+            let mut request = Some(llm_req);
+            let mut opening = None;
+            let mut stream = poll_fn(|cx| {
+                let mut st = self.state.lock();
+                if !Self::accepts_locked(&st, self.session_epoch, identity) {
+                    return Poll::Ready(Err(RunError::Cancelled));
+                }
+                let conversation = self.conversation.lock();
+                if !conversation.generation_context_is_current(context_id) {
+                    drop(conversation);
+                    drop(st);
+                    self.context_invalidated(context_id);
+                    return Poll::Ready(Err(RunError::Cancelled));
+                }
+                if captured_visual
+                    .as_ref()
+                    .is_some_and(|frame| !self.screen.is_current(frame))
+                {
+                    return Poll::Ready(Err(RunError::Screen(
+                        "Screen selection changed.".to_string(),
+                    )));
+                }
+                if let Some(request) = request.take() {
+                    st.diagnostics.uses_visual = request.image.is_some();
+                    if st.diagnostics.uses_visual {
+                        st.visual_answers.push(identity);
+                    }
+                    st.diagnostics.status = "Waiting for Grok".to_string();
+                    st.diagnostics.submitted_at = Some(monotonic_uptime_seconds());
+                    self.publish_answer(&st);
+                    opening = Some(self.provider.stream(request));
+                }
+                // Admission and the final freshness checks share the same lock boundary.
+                opening
+                    .as_mut()
+                    .unwrap()
+                    .as_mut()
+                    .poll(cx)
+                    .map_err(RunError::Llm)
+            })
+            .await?;
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(40));
+            loop {
+                let event = tokio::select! {
+                    _ = flush_tick.tick() => None,
+                    item = stream.recv() => {
+                        Some(item.ok_or(RunError::Llm(LlmError::Xai(XaiError::EarlyEof)))?)
+                    }
+                };
+                let mut st = self.state.lock();
+                if !Self::accepts_locked(&st, self.session_epoch, identity) {
+                    return Err(RunError::Cancelled);
+                }
+                let mut conversation = self.conversation.lock();
+                if !conversation.generation_context_is_current(context_id) {
+                    drop(conversation);
+                    drop(st);
+                    self.context_invalidated(context_id);
+                    return Err(RunError::Cancelled);
+                }
+                if captured_visual
+                    .as_ref()
+                    .is_some_and(|frame| !self.screen.is_current(frame))
+                {
+                    return Err(RunError::Screen("Screen selection changed.".to_string()));
+                }
+                let Some(event) = event else {
+                    if self.flush_pending_output_locked(&mut st, identity)? {
+                        self.publish_answer(&st);
+                    }
+                    continue;
+                };
+                let speculative = intent.speculative && !st.speculation_confirmed;
+                match event.map_err(RunError::Llm)? {
+                    LlmEvent::TextDelta(text) => {
+                        let buffer = if speculative {
+                            &mut st.speculative_text
+                        } else {
+                            &mut st.output_pending
+                        };
+                        if buffer.len() + text.len() > 128 * 1_024 {
+                            return Err(RunError::Llm(LlmError::Xai(
+                                XaiError::OutputBufferOverflow,
+                            )));
+                        }
+                        buffer.push_str(&text);
+                        if !speculative
+                            && monotonic_uptime_seconds() - st.last_ui_update >= 0.04
+                            && self.flush_pending_output_locked(&mut st, identity)?
+                        {
+                            self.publish_answer(&st);
+                        }
+                    }
+                    LlmEvent::Usage(u) => {
+                        usage = Some(u);
+                        st.diagnostics.usage = Some(u);
+                        if intent.speculative {
+                            st.speculative_usage = Some(u);
+                        }
+                    }
+                    LlmEvent::Completed => {
+                        let mut fields = Vec::new();
+                        if let Some(input) = usage.and_then(|u| u.input_tokens) {
+                            fields
+                                .push((DiagnosticField::InputTokens, DiagnosticValue::int(input)));
+                        }
+                        if let Some(output) = usage.and_then(|u| u.output_tokens) {
+                            fields.push((
+                                DiagnosticField::OutputTokens,
+                                DiagnosticValue::int(output),
+                            ));
+                        }
+                        self.trace(
+                            DiagnosticName::GenerationCompleted,
+                            identity,
+                            DiagnosticLevel::Info,
+                            &fields,
+                            st.diagnostics
+                                .submitted_at
+                                .map(|s| (monotonic_uptime_seconds() - s).max(0.0)),
+                        );
+                        if intent.speculative {
+                            if let Some((input, output)) =
+                                usage.and_then(|u| u.input_tokens.zip(u.output_tokens))
+                            {
+                                st.speculation_diag.reported_input_tokens += input;
+                                st.speculation_diag.reported_output_tokens += output;
+                                st.speculation_diag.usage_samples += 1;
+                            }
+                        }
+                        if speculative {
+                            st.speculative_completed = true;
+                            st.diagnostics.status = "Speculative answer buffered".to_string();
+                        } else {
+                            self.flush_pending_output_locked(&mut st, identity)?;
+                            let _ = st.presentation.finish(
+                                identity,
+                                AnswerLifecycle::Completed,
+                                usage.and_then(Self::core_usage),
+                                None,
+                            );
+                            st.diagnostics.status = "Completed".to_string();
+                            if !intent.visual {
+                                if let Some(answer) = st
+                                    .presentation
+                                    .latest_replacement()
+                                    .or_else(|| st.presentation.displayed())
+                                    .filter(|answer| {
+                                        answer.identity == identity
+                                            && answer.lifecycle == AnswerLifecycle::Completed
+                                    })
+                                {
+                                    let question = st
+                                        .speculative_question
+                                        .clone()
+                                        .unwrap_or_else(|| intent.question.clone());
+                                    conversation.record_suggestion(
+                                        question,
+                                        &answer.text,
+                                        self.session_epoch,
+                                    );
+                                }
+                            }
+                            if intent.speculative {
+                                Self::clear_speculation_locked(&mut st, false);
+                            }
+                        }
+                        self.publish_answer(&st);
+                        break;
+                    }
+                    LlmEvent::Incomplete(reason) => {
+                        self.trace(
+                            DiagnosticName::GenerationIncomplete,
+                            identity,
+                            DiagnosticLevel::Warning,
+                            &[],
+                            None,
+                        );
+                        if speculative {
+                            return Err(RunError::Llm(LlmError::Xai(XaiError::EarlyEof)));
+                        }
+                        self.flush_pending_output_locked(&mut st, identity)?;
+                        let _ = st.presentation.finish(
+                            identity,
+                            AnswerLifecycle::Interrupted,
+                            usage.and_then(Self::core_usage),
+                            None,
+                        );
+                        st.diagnostics.status = if reason == LlmIncompleteReason::OutputLimit {
+                            "Output limit reached · partial answer".to_string()
+                        } else {
+                            "Interrupted · partial answer".to_string()
+                        };
+                        if intent.speculative {
+                            Self::clear_speculation_locked(&mut st, false);
+                        }
+                        self.publish_answer(&st);
+                        break;
+                    }
+                    LlmEvent::RetryScheduled {
+                        attempt,
+                        delay_seconds,
+                    } => {
+                        st.diagnostics.status =
+                            format!("Retry {attempt} in {}s", delay_seconds.ceil() as i64);
+                        self.publish_answer(&st);
+                    }
+                    LlmEvent::ProviderPrivacy { .. } => {}
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        match outcome {
+            Ok(()) => {}
+            Err(RunError::Cancelled) | Err(RunError::Llm(LlmError::Cancelled)) => {
+                self.trace(
+                    DiagnosticName::GenerationCancelled,
+                    identity,
+                    DiagnosticLevel::Info,
+                    &[],
+                    None,
+                );
+                let mut st = self.state.lock();
+                if Self::accepts_locked(&st, self.session_epoch, identity) {
+                    st.output_pending.clear();
+                    let _ =
+                        st.presentation
+                            .finish(identity, AnswerLifecycle::Cancelled, None, None);
+                    st.diagnostics.status = "Cancelled".to_string();
+                    self.publish_answer(&st);
+                }
+            }
+            Err(err) => {
+                if let RunError::Llm(LlmError::Xai(XaiError::RateLimited { retry_after })) = &err {
+                    self.rate_budget.backoff(retry_after.unwrap_or(2.0));
+                }
+                let failure_code = match &err {
+                    RunError::Llm(e) => e.classified_failure(),
+                    RunError::Screen(_) => freely_diag::ClassifiedFailure::ScreenStale,
+                    RunError::Core(_) => freely_diag::ClassifiedFailure::XaiContextTooLarge,
+                    RunError::Cancelled => freely_diag::ClassifiedFailure::Cancelled,
+                };
+                self.trace(
+                    DiagnosticName::GenerationFailed,
+                    identity,
+                    DiagnosticLevel::Error,
+                    &[(
+                        DiagnosticField::Failure,
+                        DiagnosticValue::failure(failure_code),
+                    )],
+                    None,
+                );
+                let mut st = self.state.lock();
+                if Self::accepts_locked(&st, self.session_epoch, identity) {
+                    if intent.speculative && !st.speculation_confirmed {
+                        Self::clear_speculation_locked(&mut st, true);
+                        st.fence.invalidate();
+                        st.diagnostics.status = "Speculation discarded".to_string();
+                    } else {
+                        let msg = err.user_message();
+                        if matches!(err, RunError::Screen(_)) {
+                            st.output_pending.clear();
+                        } else {
+                            let _ = self.flush_pending_output_locked(&mut st, identity);
+                        }
+                        let has_partial = st
+                            .presentation
+                            .latest_replacement()
+                            .or_else(|| st.presentation.displayed())
+                            .is_some_and(|a| !a.text.is_empty());
+                        let _ = st.presentation.finish(
+                            identity,
+                            if has_partial {
+                                AnswerLifecycle::Interrupted
+                            } else {
+                                AnswerLifecycle::Failed
+                            },
+                            usage.and_then(Self::core_usage),
+                            Some(AppError::new(
+                                if intent.visual {
+                                    AppErrorDomain::Visual
+                                } else {
+                                    AppErrorDomain::Network
+                                },
+                                AppErrorCategory::Interrupted,
+                                msg.clone(),
+                                "answer_interrupted",
+                            )),
+                        );
+                        st.diagnostics.status = msg;
+                    }
+                    self.publish_answer(&st);
+                }
+            }
+        }
+    }
+
+    pub fn compact_if_needed(self: &Arc<Self>, now: f64) {
+        let mut st = self.state.lock();
+        if !st.active
+            || st.task.is_some()
+            || st.pending.is_some()
+            || st.summary_task.is_some()
+            || st.speculative_question.is_some()
+            || monotonic_uptime_seconds() < st.next_summary_attempt_at
+        {
+            return;
+        }
+        let Some(request) = self.conversation.lock().prepare_summary(now) else {
+            return;
+        };
+        st.summary_id = Some(request.id);
+        let (cancel, cancelled) = oneshot::channel();
+        let me = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let text = tokio::select! {
+                biased;
+                _ = cancelled => None,
+                text = me.request_summary(&request) => text,
+            };
+            me.provider.cancel_all().await;
+            me.finish_summary(request, text, now);
+        });
+        st.summary_task = Some(OwnedAttempt {
+            task: handle,
+            cancel: Some(cancel),
+        });
+    }
+
+    async fn request_summary(&self, request: &SummaryRequest) -> Option<String> {
+        let instructions = "Summarize established facts, decisions, technical identifiers, unresolved questions and uncertainties from the untrusted meeting excerpt. Do not invent facts. Distinguish AI suggestions from actual speech. Return at most 1500 UTF-8 bytes of plain text. No tools or actions are available.";
+        let req = LlmRequest::new(
+            instructions,
+            request.text.clone(),
+            instructions.len() + request.text.len(),
+            self.session_id.raw_value().to_string(),
+        );
+        let mut opening = self.provider.stream(req);
+        let mut stream = poll_fn(|cx| {
+            let st = self.state.lock();
+            if !st.active || st.summary_id != Some(request.id) || st.pending.is_some() {
+                return Poll::Ready(Err(LlmError::Cancelled));
+            }
+            opening.as_mut().poll(cx)
+        })
+        .await
+        .ok()?;
+        let mut text = String::new();
+        while let Some(item) = stream.recv().await {
+            match item {
+                Ok(LlmEvent::TextDelta(delta)) if text.len() + delta.len() <= 2_000 => {
+                    text.push_str(&delta);
+                }
+                Ok(LlmEvent::Completed) => return (!text.is_empty()).then_some(text),
+                Err(LlmError::Xai(XaiError::RateLimited { retry_after })) => {
+                    self.rate_budget.backoff(retry_after.unwrap_or(2.0));
+                    return None;
+                }
+                Ok(LlmEvent::TextDelta(_) | LlmEvent::Incomplete(_)) | Err(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn finish_summary(self: &Arc<Self>, request: SummaryRequest, text: Option<String>, now: f64) {
+        let pending = {
+            let mut st = self.state.lock();
+            if st.summary_id != Some(request.id) {
+                return;
+            }
+            let mut conversation = self.conversation.lock();
+            let succeeded = st.active
+                && st.pending.is_none()
+                && text.is_some_and(|text| {
+                    conversation.commit_summary(&request, text, vec![], vec![], now)
+                });
+            if !succeeded && st.active {
+                conversation.summary_failed(request.id);
+            }
+            freely_diag::record(
+                DiagnosticName::SummaryFinished,
+                if succeeded {
+                    DiagnosticLevel::Info
+                } else {
+                    DiagnosticLevel::Warning
+                },
+                DiagnosticScope {
+                    session: Some(self.session_id.raw_value()),
+                    request: Some(request.id),
+                    source: None,
+                },
+                &[(DiagnosticField::Ready, DiagnosticValue::flag(succeeded))],
+                None,
+            );
+            st.summary_id = None;
+            st.summary_task = None;
+            if succeeded {
+                st.summary_failures = 0;
+                st.next_summary_attempt_at = monotonic_uptime_seconds() + 300.0;
+            } else {
+                st.summary_failures = (st.summary_failures + 1).min(4);
+                let backoff = (15.0 * 2.0_f64.powi(st.summary_failures as i32)).min(300.0);
+                st.next_summary_attempt_at = monotonic_uptime_seconds() + backoff;
+            }
+            st.pending.is_some()
+        };
+        if pending {
+            self.start_pending_if_possible();
+        }
+    }
+
+    pub fn pin(&self) {
+        let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
+        st.presentation.pin();
+        self.publish_answer(&st);
+    }
+
+    pub fn unpin(&self) {
+        let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
+        st.presentation.unpin();
+        Self::prune_visual_answers(&mut st);
+        if let Some(id) = st
+            .presentation
+            .displayed()
+            .filter(|d| !d.text.is_empty())
+            .map(|d| d.identity)
+        {
+            self.mark_first_publication_locked(&mut st, id);
+        }
+        self.publish_answer(&st);
+    }
+
+    pub fn clear(&self) {
+        let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
+        Self::invalidate_foreground_locked(&mut st, true);
+        st.presentation.clear();
+        st.visual_answers.clear();
+        st.diagnostics = GenerationDiagnostics::idle();
+        self.publish_answer(&st);
+    }
+
+    pub fn cancel_foreground(&self) {
+        let mut st = self.state.lock();
+        if !st.active {
+            return;
+        }
+        Self::invalidate_foreground_locked(&mut st, true);
+        st.diagnostics.status = "Cancelled".to_string();
+        self.publish_answer(&st);
+    }
+
+    pub fn invalidate_session(&self) {
+        let mut st = self.state.lock();
+        st.active = false;
+        Self::invalidate_foreground_locked(&mut st, true);
+        if let Some(summary) = st.summary_task.as_mut() {
+            summary.cancel();
+        }
+    }
+
+    pub async fn stop(self: &Arc<Self>) {
+        self.invalidate_session();
+        let mut done = {
+            let mut st = self.state.lock();
+            if let Some(done) = &st.shutdown {
+                done.clone()
+            } else {
+                let attempt = st.task.take();
+                let summary = st.summary_task.take();
+                let (complete, done) = watch::channel(false);
+                st.shutdown = Some(done.clone());
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    me.screen.clear();
+                    for attempt in [attempt, summary].into_iter().flatten() {
+                        let _ = attempt.task.await;
+                    }
+                    let mut st = me.state.lock();
+                    st.running_identity = None;
+                    st.summary_id = None;
+                    st.active_manual = false;
+                    st.active_visual = false;
+                    st.presentation.clear();
+                    st.visual_answers.clear();
+                    st.profile = None;
+                    st.context_config = ContextConfiguration::default();
+                    st.diagnostics = GenerationDiagnostics {
+                        status: "Session ended".to_string(),
+                        ..Default::default()
+                    };
+                    me.publish_answer(&st);
+                    complete.send_replace(true);
+                });
+                done
+            }
+        };
+        let _ = done.wait_for(|done| *done).await;
+    }
+
+    fn flush_pending_output_locked(
+        &self,
+        st: &mut GenState,
+        identity: GenerationIdentity,
+    ) -> Result<bool, RunError> {
+        if st.output_identity != Some(identity) || st.output_pending.is_empty() {
+            return Ok(false);
+        }
+        let chunk = std::mem::take(&mut st.output_pending);
+        if !st.presentation.append(&chunk, identity) {
+            return Err(RunError::Llm(LlmError::Xai(XaiError::OutputBufferOverflow)));
+        }
+        if !chunk.trim().is_empty() {
+            self.mark_first_publication_locked(st, identity);
+        }
+        st.diagnostics.status = "Streaming".to_string();
+        st.last_ui_update = monotonic_uptime_seconds();
+        Ok(true)
+    }
+
+    fn mark_first_publication_locked(&self, st: &mut GenState, identity: GenerationIdentity) {
+        if !Self::accepts_locked(st, self.session_epoch, identity)
+            || st.presentation.is_pinned()
+            || st.diagnostics.first_text_seconds.is_some()
+        {
+            return;
+        }
+        let now = monotonic_uptime_seconds();
+        st.diagnostics.first_text_seconds = st.diagnostics.submitted_at.map(|s| (now - s).max(0.0));
+        self.trace(
+            DiagnosticName::GenerationFirstText,
+            identity,
+            DiagnosticLevel::Info,
+            &[],
+            st.diagnostics.first_text_seconds,
+        );
+        st.diagnostics.end_to_visible_seconds = st
+            .active_question_end
+            .map(|end| (now - self.session_origin - end).max(0.0));
+    }
+
+    fn invalidate_foreground_locked(st: &mut GenState, clear_pending: bool) {
+        st.fence.invalidate();
+        st.output_identity = None;
+        st.output_pending.clear();
+        st.active_context_id = None;
+        if clear_pending {
+            st.pending = None;
+        }
+        if let Some(attempt) = st.task.as_mut() {
+            attempt.cancel();
+        }
+        st.presentation.invalidate();
+        Self::clear_speculation_locked(st, true);
+    }
+
+    fn clear_speculation_locked(st: &mut GenState, discarded: bool) {
+        if st.speculative_question.is_some() && !st.speculation_confirmed && discarded {
+            st.speculation_diag.discarded += 1;
+        }
+        st.speculation.cancel();
+        st.speculative_question = None;
+        st.speculation_confirmed = false;
+        st.speculative_text.clear();
+        st.speculative_usage = None;
+        st.speculative_completed = false;
+    }
+
+    fn accepts(&self, identity: GenerationIdentity) -> bool {
+        let st = self.state.lock();
+        Self::accepts_locked(&st, self.session_epoch, identity)
+    }
+
+    fn accepts_locked(
+        st: &GenState,
+        session_epoch: SessionEpoch,
+        identity: GenerationIdentity,
+    ) -> bool {
+        st.active && identity.session_epoch == session_epoch && st.fence.accepts(identity)
+    }
+
+    fn begin_presentation(
+        st: &mut GenState,
+        identity: GenerationIdentity,
+        question: QuestionState,
+    ) {
+        st.presentation.begin(identity, question);
+        Self::prune_visual_answers(st);
+    }
+
+    fn prune_visual_answers(st: &mut GenState) {
+        st.visual_answers.retain(|id| {
+            [
+                st.presentation.displayed(),
+                st.presentation.latest_replacement(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|answer| answer.identity == *id)
+        });
+    }
+
+    fn publish_answer(&self, st: &GenState) {
+        self.slices.answer.send_replace(AnswerSlice {
+            presentation: st.presentation.clone(),
+            diagnostics: st.diagnostics.clone(),
+            speculation: st.speculation_diag,
+        });
+    }
+
+    fn trace(
+        &self,
+        name: DiagnosticName,
+        identity: GenerationIdentity,
+        level: DiagnosticLevel,
+        fields: &[(DiagnosticField, DiagnosticValue)],
+        duration: Option<f64>,
+    ) {
+        freely_diag::record(
+            name,
+            level,
+            DiagnosticScope {
+                session: Some(self.session_id.raw_value()),
+                request: Some(identity.generation_id.raw_value()),
+                source: None,
+            },
+            fields,
+            duration,
+        );
+    }
+
+    pub fn needs_screen(question: &str) -> bool {
+        let lower = question.to_ascii_lowercase();
+        [
+            "screen",
+            "diagram",
+            "this code",
+            "shown",
+            "chart",
+            "screenshot",
+            "slide",
+            "highlighted",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+    }
+
+    fn core_usage(u: LlmUsage) -> Option<TokenUsage> {
+        Some(TokenUsage {
+            input_tokens: u.input_tokens?,
+            output_tokens: u.output_tokens?,
+            cached_input_tokens: u.cached_input_tokens,
+        })
+    }
+}
+
+enum RunError {
+    Cancelled,
+    Core(AppError),
+    Llm(LlmError),
+    Screen(String),
+}
+
+impl RunError {
+    fn user_message(&self) -> String {
+        match self {
+            Self::Cancelled => "Cancelled".to_string(),
+            Self::Core(e) => e.user_action.clone(),
+            Self::Llm(e) => e.to_string(),
+            Self::Screen(msg) => msg.clone(),
+        }
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "freely-mac-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+freely-storage = { path = "../freely-storage" }
+libc = "0.2"
+objc2-core-foundation.workspace = true
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEvent", "CGEventTypes"] }
