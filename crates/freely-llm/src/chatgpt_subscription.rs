@@ -460,10 +460,11 @@ impl ChatGptSubscriptionClient {
         account: &ChatGptSignedInAccount,
     ) -> Result<Vec<ChatGptModel>, ChatGptAuthError> {
         let approval = account.approval()?;
+        let bearer = approval.catalog_bearer()?;
         let response = receive(
             self.client
                 .get(self.endpoints.catalog.clone())
-                .bearer_auth(approval.catalog_bearer()?),
+                .bearer_auth(&bearer),
             MAX_CATALOG_BYTES,
             ChatGptAuthError::MalformedCatalog,
         )
@@ -482,6 +483,8 @@ impl ChatGptSubscriptionClient {
             !valid_display(&model.slug, 256)
                 || !valid_display(&model.display_name, 1_024)
                 || !is_opaque(&model.visibility, 64)
+                || model.slug.contains(bearer.as_str())
+                || model.display_name.contains(bearer.as_str())
                 || !seen.insert(model.slug.as_bytes())
         }) {
             return Err(ChatGptAuthError::MalformedCatalog);

@@ -798,3 +798,53 @@ async fn plan_inference_requires_fresh_catalog_for_a_new_grant_of_the_same_accou
     })
     .await;
 }
+
+#[tokio::test]
+async fn plan_catalog_rejects_a_reflected_bearer_before_publishing_any_models() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let server = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            for (slug, display_name) in [
+                (format!("model-{ACCESS}-suffix"), "Visible label".to_owned()),
+                (PLAN_SLUG.to_owned(), format!("Visible label ({ACCESS})")),
+            ] {
+                let request = HttpRequest::accept(&listener, "GET /v1/models").await;
+                assert_eq!(request.headers["authorization"], format!("Bearer {ACCESS}"));
+                request
+                    .json(json!({
+                        "models": [
+                            {"slug": "safe-model", "display_name": "Safe model", "visibility": "list"},
+                            {"slug": slug, "display_name": display_name, "visibility": "list"},
+                        ]
+                    }))
+                    .await;
+            }
+            serve_plan_catalog(&listener).await;
+        };
+        let workflow = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            account.approve_plan_use().unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    client.models(&account).await,
+                    Err(ChatGptAuthError::MalformedCatalog),
+                );
+                assert!(matches!(
+                    client.answer_provider(&account, "safe-model", Arc::default()),
+                    Err(ChatGptPlanError::ModelUnavailable),
+                ));
+            }
+            let models = client.models(&account).await.unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].slug, PLAN_SLUG);
+        };
+        tokio::join!(server, workflow);
+    })
+    .await;
+}
