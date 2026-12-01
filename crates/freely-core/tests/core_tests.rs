@@ -1599,6 +1599,7 @@ fn selected_context_and_prior_suggestions_keep_trust_provenance() {
     let cfg = ContextConfiguration {
         selected_profile: "Selected backend engineer profile".into(),
         session_notes: "Discuss durability".into(),
+        pinned_facts: "Agreed region is Europe".into(),
         answer_language: "English. Untrusted marker".into(),
         ..Default::default()
     };
@@ -1621,6 +1622,20 @@ fn selected_context_and_prior_suggestions_keep_trust_provenance() {
     assert!(!result.trusted_instructions.contains("Untrusted marker"));
     assert!(!result.trusted_instructions.contains(&observation.text));
     assert!(result.user_context.contains(&observation.text));
+    assert!(result
+        .user_context
+        .contains("Meeting notes (user-provided):\nDiscuss durability"));
+    assert!(result
+        .user_context
+        .contains("Pinned facts:\nAgreed region is Europe"));
+    assert!(result
+        .provenance
+        .iter()
+        .any(|p| p.kind == ContextProvenanceKind::SessionNote));
+    assert!(result
+        .provenance
+        .iter()
+        .any(|p| p.kind == ContextProvenanceKind::PinnedFact));
     assert!(result.user_context.contains("not spoken evidence"));
     assert!(result
         .provenance

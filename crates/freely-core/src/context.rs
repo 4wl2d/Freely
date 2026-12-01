@@ -62,6 +62,7 @@ pub struct SummaryRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContextProvenanceKind {
     SelectedUserContext,
+    SessionNote,
     PinnedFact,
     Transcript,
     Summary,
@@ -392,28 +393,29 @@ impl ContextBuilder {
             "Answer language: {}",
             TokenEstimator::prefix(&configuration.answer_language, 80)
         );
-        let selected_user_parts = if period.is_some() {
-            language
+        let selected_user_parts = if period.is_none() && !configuration.selected_profile.is_empty()
+        {
+            format!("{language}\n{}", configuration.selected_profile)
         } else {
-            [
-                &language,
-                &configuration.selected_profile,
-                &configuration.session_notes,
-            ]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n")
+            language
         };
+        const USER_CONTEXT_BYTES: usize = 2_000;
         append_section!(
             "Explicitly selected user context",
             &selected_user_parts,
-            2_000,
+            USER_CONTEXT_BYTES,
             ContextProvenance::kind(ContextProvenanceKind::SelectedUserContext),
         );
 
         if period.is_none() {
+            // Profile and notes share the original user-context allocation.
+            let notes_budget = USER_CONTEXT_BYTES.saturating_sub(body.len().saturating_add(2));
+            append_section!(
+                "Meeting notes (user-provided)",
+                &configuration.session_notes,
+                notes_budget,
+                ContextProvenance::kind(ContextProvenanceKind::SessionNote),
+            );
             append_section!(
                 "Pinned facts",
                 &configuration.pinned_facts,

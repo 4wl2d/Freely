@@ -12,7 +12,9 @@ use freely_llm::{
     LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
     XaiError,
 };
-use freely_storage::{AiPreferences, AppPreferences, SystemAudioScope, UserProfile};
+use freely_storage::{
+    AiPreferences, AppPreferences, MeetingContextPreset, SystemAudioScope, UserProfile,
+};
 use freely_stt::{SpeechHypothesis, SttError};
 use parking_lot::Mutex;
 use std::future::Future;
@@ -413,6 +415,80 @@ fn final_segment(
         finality: TranscriptFinality::Final,
         revision: 1,
     }
+}
+
+#[tokio::test]
+async fn active_meeting_keeps_its_preset_and_discards_notes_before_the_next_start() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(DisabledScreenCapture::default()),
+        provider,
+        silent_model(),
+    );
+    let mut settings = microphone_only();
+    let preset = MeetingContextPreset::WorkMeeting;
+    settings
+        .save_meeting_preset(preset, "Initial meeting instructions.".into())
+        .unwrap();
+    settings
+        .save_meeting_preset(
+            MeetingContextPreset::Interview,
+            "Other preset instructions.".into(),
+        )
+        .unwrap();
+    settings.select_meeting_preset(preset).unwrap();
+    coordinator.start(
+        settings.clone(),
+        "Notes for the first meeting.".into(),
+        "Facts for the first meeting.".into(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    settings
+        .save_meeting_preset(preset, "Updated meeting instructions.".into())
+        .unwrap();
+    settings.ai.answer_language = "Russian".into();
+
+    coordinator.answer_now("What is the next step?", false, false);
+    let (initial, active_stream) = next_request(&mut requests).await;
+    assert!(initial
+        .selected_context
+        .contains("Initial meeting instructions."));
+    assert!(initial
+        .selected_context
+        .contains("Answer language: English"));
+    assert!(initial
+        .selected_context
+        .contains("Notes for the first meeting."));
+    assert!(initial
+        .selected_context
+        .contains("Facts for the first meeting."));
+    assert!(!initial
+        .selected_context
+        .contains("Updated meeting instructions."));
+    assert!(!initial
+        .selected_context
+        .contains("Other preset instructions."));
+    coordinator.stop().await;
+    assert!(active_stream.is_closed());
+
+    coordinator.start(settings, String::new(), String::new(), false, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    coordinator.answer_now("What is the next step?", false, false);
+    let (next, active_stream) = next_request(&mut requests).await;
+    assert!(next
+        .selected_context
+        .contains("Updated meeting instructions."));
+    assert!(next.selected_context.contains("Answer language: Russian"));
+    assert!(!next
+        .selected_context
+        .contains("Initial meeting instructions."));
+    assert!(!next.selected_context.contains("Other preset instructions."));
+    assert!(!next.selected_context.contains("for the first meeting."));
+    coordinator.stop().await;
+    assert!(active_stream.is_closed());
 }
 
 #[tokio::test]
