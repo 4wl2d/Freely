@@ -3,8 +3,8 @@ use freely_llm::{
     LlmProviding, LlmRequest, SharedRequestBudget, XaiConfiguration,
 };
 use freely_storage::{
-    AiPreferences, DesktopSettings, DesktopSettingsStore, GrokBuildAnswerSettings,
-    PreferencesError, XaiReasoningEffort,
+    AiPreferences, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    GrokBuildAnswerSettings, PreferencesError, XaiReasoningEffort,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +23,8 @@ pub enum DesktopGrokBuildError {
     SelectionChanged,
     #[error("Grok Build did not finish the fixed sample with the expected text.")]
     VerificationFailed,
+    #[error("Reload answer settings to confirm the saved Grok Build selection.")]
+    ReloadRequired,
 }
 
 /// Uses the account signed in through the locally installed Grok Build CLI.
@@ -31,6 +33,18 @@ pub enum DesktopGrokBuildError {
 pub struct DesktopGrokBuild {
     store: DesktopSettingsStore,
     runtime: GrokBuildRuntime,
+}
+
+/// A successful synthetic test. A UI may drop the proof if its request expired.
+pub struct VerifiedGrokBuildModel {
+    settings_path: PathBuf,
+    before: DesktopSettings,
+    selection: GrokBuildAnswerSettings,
+}
+
+pub struct DesktopGrokBuildCommit {
+    pub settings: DesktopSettings,
+    pub retired_api: Option<ApiAnswerSettings>,
 }
 
 impl DesktopGrokBuild {
@@ -57,6 +71,16 @@ impl DesktopGrokBuild {
     /// Perform a short synthetic text request, as the user explicitly selected,
     /// and persist the exact model after a writer-locked route recheck.
     pub async fn verify_and_select_model(&self, model: &str) -> Result<(), DesktopGrokBuildError> {
+        let proof = self.verify_model(model).await?;
+        self.commit_verified_model(proof)?;
+        Ok(())
+    }
+
+    /// Run the fixed usage-bearing sample without changing Desktop settings.
+    pub async fn verify_model(
+        &self,
+        model: &str,
+    ) -> Result<VerifiedGrokBuildModel, DesktopGrokBuildError> {
         let before = self.store.read_existing()?;
         self.require_available(model).await?;
 
@@ -66,16 +90,35 @@ impl DesktopGrokBuild {
         let provider = self.provider(config, Arc::default());
         verify_sample(&provider).await?;
 
-        let mut writer = self.store.open_writer()?;
-        let mut current = self.store.read_existing()?;
-        if !same_routes(&before, &current) {
+        Ok(VerifiedGrokBuildModel {
+            settings_path: self.store.file_path().to_path_buf(),
+            before,
+            selection: GrokBuildAnswerSettings {
+                model: model.to_owned(),
+            },
+        })
+    }
+
+    /// Persist a verified selection after a writer-locked route recheck.
+    pub fn commit_verified_model(
+        &self,
+        proof: VerifiedGrokBuildModel,
+    ) -> Result<DesktopGrokBuildCommit, DesktopGrokBuildError> {
+        if proof.settings_path != self.store.file_path() {
             return Err(DesktopGrokBuildError::SelectionChanged);
         }
-        current.select_grok_build_answer(Some(GrokBuildAnswerSettings {
-            model: model.to_owned(),
-        }))?;
+        let mut writer = self.store.open_writer()?;
+        let mut current = self.store.read_existing()?;
+        if !same_routes(&proof.before, &current) {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
+        let retired_api = current.api_answer.clone();
+        current.select_grok_build_answer(Some(proof.selection))?;
         writer.save(&current)?;
-        Ok(())
+        Ok(DesktopGrokBuildCommit {
+            settings: readback(&self.store, &current)?,
+            retired_api,
+        })
     }
 
     /// Resolve a meeting's explicitly selected route. The CLI must confirm that
@@ -99,11 +142,23 @@ impl DesktopGrokBuild {
         &self,
         expected: &GrokBuildAnswerSettings,
     ) -> Result<(), DesktopGrokBuildError> {
-        let mut writer = self.store.open_writer()?;
-        let mut current = self.read_selected(expected)?;
+        Self::disconnect_saved(&self.store, expected)?;
+        Ok(())
+    }
+
+    /// Remove Freely's saved selection even if the CLI was removed or signed out.
+    pub fn disconnect_saved(
+        store: &DesktopSettingsStore,
+        expected: &GrokBuildAnswerSettings,
+    ) -> Result<DesktopSettings, DesktopGrokBuildError> {
+        let mut writer = store.open_writer()?;
+        let mut current = store.read_existing()?;
+        if current.grok_build_answer.as_ref() != Some(expected) {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
         current.select_grok_build_answer(None)?;
         writer.save(&current)?;
-        Ok(())
+        readback(store, &current)
     }
 
     async fn require_available(&self, exact_model: &str) -> Result<(), DesktopGrokBuildError> {
@@ -137,6 +192,19 @@ impl DesktopGrokBuild {
     ) -> GrokBuildProvider {
         GrokBuildProvider::new(self.runtime.clone(), config, budget)
     }
+}
+
+fn readback(
+    store: &DesktopSettingsStore,
+    expected: &DesktopSettings,
+) -> Result<DesktopSettings, DesktopGrokBuildError> {
+    let current = store
+        .read_existing()
+        .map_err(|_| DesktopGrokBuildError::ReloadRequired)?;
+    if !same_routes(expected, &current) {
+        return Err(DesktopGrokBuildError::ReloadRequired);
+    }
+    Ok(current)
 }
 
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(25);
