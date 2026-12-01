@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod chatgpt_subscription;
 pub mod credentials;
 pub mod grok_build;
@@ -16,6 +17,7 @@ mod subscription;
 pub mod types;
 pub mod xai;
 
+pub use anthropic::*;
 pub use chatgpt_subscription::*;
 pub use credentials::*;
 pub use grok_build::*;
