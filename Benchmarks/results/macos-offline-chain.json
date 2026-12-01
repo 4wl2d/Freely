@@ -74,5 +74,33 @@
       "clarify": "Repeated three observed questions.",
       "summary": "Retained open questions and promoted tentative proposals to decisions."
     }
+  },
+  "endDuringCoreMlLoad": {
+    "sourceRevision": "4015bf9d5f47853201b4e09d992272ccde5fd6d0",
+    "workerExecutableSha256": "8634844f7e0fc60eb1a6ad73d9ece708ac49762c36b329e479fc6d71678f35e7",
+    "scope": "A headless coordinator fixture waits for a real Core ML child while preparing, issues End before native readiness, and verifies cancellation and reaping before separate worker shutdown.",
+    "readyWorkersBeforeEnd": 0,
+    "audioStarts": 0,
+    "providerRequests": 0,
+    "trials": [
+      {
+        "trial": 1,
+        "endIncludingWorkerMilliseconds": 4.280417,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "cef7302fcf3ef4a803fccdff00636300a49d315b98aa5e5aa4bdaa7325275799"
+      },
+      {
+        "trial": 2,
+        "endIncludingWorkerMilliseconds": 4.857917,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "8eb6e5d853a803ab8469a113f47b7432839f311482253f2082e667a76c720dd4"
+      },
+      {
+        "trial": 3,
+        "endIncludingWorkerMilliseconds": 4.597875,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "1e57a047a44f94055215928679a40955b9981bafa4bcb209a7268b69e76f680c"
+      }
+    ]
   }
 }
