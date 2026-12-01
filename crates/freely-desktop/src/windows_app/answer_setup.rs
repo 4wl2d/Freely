@@ -1,12 +1,13 @@
 use super::text_field::TextField;
 use super::{Desktop, SetupWindow};
+use freely_desktop::custom_answer::VerifiedCustomAnswer;
 use freely_llm::{
     desktop_api_credential_store, CredentialStoreError, CredentialStoring,
     DesktopApiAnswerConnection, InMemoryCredentialStore, LlmError, LocalAnswerConfiguration,
     LocalAnswerConnection, OpenAiResponsesProvider,
 };
 use freely_storage::{
-    ApiAnswerProvider, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, DesktopSettings, DesktopSettingsStore,
     LocalAnswerProfile, LocalAnswerSettings,
 };
 use gpui::{App, AppContext, Context, Entity, Subscription};
@@ -14,6 +15,9 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
+
+mod custom;
+pub(super) use custom::retire_displaced_credentials;
 
 pub(super) const PROFILES: [(LocalAnswerProfile, &str); 3] = [
     (LocalAnswerProfile::Ollama, "Ollama"),
@@ -26,6 +30,23 @@ pub(super) const PAGE_SIZE: usize = 12;
 pub(super) enum AnswerSource {
     Local(LocalAnswerProfile),
     Api(ApiAnswerProvider),
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CustomAuthChoice {
+    ApiKey,
+    NoAuth,
+}
+
+impl CustomAuthChoice {
+    fn from_saved(auth: &CustomAnswerAuth) -> Self {
+        if auth.credential_id().is_some() {
+            Self::ApiKey
+        } else {
+            Self::NoAuth
+        }
+    }
 }
 
 pub(super) struct AnswerSetup {
@@ -35,8 +56,11 @@ pub(super) struct AnswerSetup {
     pub(super) models: Option<Vec<String>>,
     pub(super) page: usize,
     pub(super) error: Option<String>,
-    pub(super) cleanup_error: Option<CredentialStoreError>,
+    pub(super) cleanup_error: bool,
     pub(super) probing: Option<Probe>,
+    pub(super) custom_auth: Option<CustomAuthChoice>,
+    pub(super) custom_model: Option<String>,
+    custom_scope: Option<custom::CustomProbeScope>,
     api_credentials: Option<ApiCredentials>,
     observed_address: String,
     revision: u64,
@@ -55,6 +79,7 @@ pub(super) enum Probe {
 enum ResultValue {
     Models(Vec<String>),
     Verified(AnswerSelection),
+    CustomVerified(Box<VerifiedCustomAnswer>),
 }
 
 enum ProbeConnection {
@@ -131,22 +156,25 @@ impl AnswerSetup {
         self.models = None;
         self.page = 0;
         self.error = None;
-        self.cleanup_error = None;
+        self.cleanup_error = false;
         self.api_credentials = None;
+        self.custom_scope = None;
+        self.custom_model = None;
     }
 
-    fn start_probe(
+    fn start_probe<E: std::fmt::Display + Send + 'static>(
         &mut self,
         runtime: &Handle,
         mode: Probe,
         expected_address: Option<String>,
-        request: impl Future<Output = Result<ResultValue, LlmError>> + Send + 'static,
+        expected_routes: Option<DesktopSettings>,
+        request: impl Future<Output = Result<ResultValue, E>> + Send + 'static,
         cx: &mut Context<SetupWindow>,
     ) {
         let input = self.address.entity_id();
         self.probing = Some(mode);
         self.error = None;
-        self.cleanup_error = None;
+        self.cleanup_error = false;
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         let job = runtime.spawn(request);
@@ -157,6 +185,10 @@ impl AnswerSetup {
                 .map_err(|_| "The connection test stopped unexpectedly.".to_owned())
                 .and_then(|result| result.map_err(|error| error.to_string()));
             let _ = this.update(cx, |this, cx| {
+                if this.display_ui_hidden() {
+                    this.close_answers(cx);
+                    return;
+                }
                 let Some(editor) = this.answer_setup.as_mut().filter(|editor| {
                     editor.address.entity_id() == input
                         && editor.revision == revision
@@ -166,13 +198,32 @@ impl AnswerSetup {
                 }) else {
                     return;
                 };
+                if editor.source == AnswerSource::Custom && editor.key.read(cx).has_secret() {
+                    editor.clear();
+                    cx.notify();
+                    return;
+                }
                 editor.job = None;
                 editor.probing = None;
                 match result {
                     Ok(ResultValue::Models(models)) => editor.models = Some(models),
                     Ok(ResultValue::Verified(selection)) => {
                         if let Some(desktop) = this.desktop.as_mut() {
-                            apply_answer_selection(desktop, editor, selection);
+                            apply_answer_selection(
+                                desktop,
+                                editor,
+                                selection,
+                                expected_routes.as_ref(),
+                            );
+                        }
+                    }
+                    Ok(ResultValue::CustomVerified(proof)) => {
+                        if let Some(desktop) = this
+                            .desktop
+                            .as_mut()
+                            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
+                        {
+                            custom::apply_custom_answer(desktop, editor, *proof);
                         }
                     }
                     Err(error) => editor.error = Some(error),
@@ -195,7 +246,8 @@ impl Drop for AnswerSetup {
 
 impl SetupWindow {
     pub(super) fn open_answers(&mut self, cx: &mut Context<Self>) {
-        if self.chatgpt_settings.is_some()
+        if self.display_ui_hidden()
+            || self.chatgpt_settings.is_some()
             || self.grok_build_settings.is_some()
             || self.pending_plan_start.is_some()
         {
@@ -203,7 +255,7 @@ impl SetupWindow {
         }
         let Some(desktop) = self
             .desktop
-            .as_ref()
+            .as_mut()
             .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
         else {
             return;
@@ -211,19 +263,37 @@ impl SetupWindow {
         if self.answer_setup.is_some() {
             return;
         }
+        match desktop.settings_store.read_existing() {
+            Ok(settings) => desktop.settings = settings,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        }
         let saved = desktop.settings.local_answer.as_ref();
         let profile = saved.map_or(LocalAnswerProfile::Ollama, |settings| settings.profile);
-        let source = desktop
-            .settings
-            .api_answer
-            .as_ref()
-            .map_or(AnswerSource::Local(profile), |settings| {
-                AnswerSource::Api(settings.provider)
-            });
-        let address = saved.map_or_else(
-            || profile.default_endpoint().to_owned(),
-            |settings| settings.endpoint.clone(),
-        );
+        let custom = desktop.settings.custom_answer.as_ref();
+        let source = if custom.is_some() {
+            AnswerSource::Custom
+        } else {
+            desktop
+                .settings
+                .api_answer
+                .as_ref()
+                .map_or(AnswerSource::Local(profile), |settings| {
+                    AnswerSource::Api(settings.provider)
+                })
+        };
+        let address = if let Some(saved) = custom {
+            saved.endpoint.base_url.clone()
+        } else {
+            saved.map_or_else(
+                || profile.default_endpoint().to_owned(),
+                |settings| settings.endpoint.clone(),
+            )
+        };
+        let custom_auth = custom.map(|saved| CustomAuthChoice::from_saved(&saved.endpoint.auth));
         let address_input = cx.new(|cx| TextField::endpoint(address.clone(), cx));
         let key = cx.new(TextField::secret);
         let watch_address = cx.observe(&address_input, |this, input, cx| {
@@ -235,8 +305,13 @@ impl SetupWindow {
                 let address = input.read(cx).value();
                 if address != editor.observed_address {
                     editor.observed_address = address.to_owned();
-                    if matches!(editor.source, AnswerSource::Local(_)) {
+                    if matches!(editor.source, AnswerSource::Local(_) | AnswerSource::Custom) {
                         editor.clear();
+                        if editor.source == AnswerSource::Custom {
+                            editor
+                                .key
+                                .update(cx, |input, cx| input.set(String::new(), cx));
+                        }
                         cx.notify();
                     }
                 }
@@ -249,7 +324,9 @@ impl SetupWindow {
                 .filter(|editor| editor.key.entity_id() == key.entity_id())
             {
                 if key.read(cx).has_secret()
-                    && (editor.has_pending_key() || matches!(editor.probing, Some(Probe::Image)))
+                    && (editor.has_pending_key()
+                        || editor.custom_scope.is_some()
+                        || matches!(editor.probing, Some(Probe::Image)))
                 {
                     editor.clear();
                 }
@@ -263,8 +340,11 @@ impl SetupWindow {
             models: None,
             page: 0,
             error: None,
-            cleanup_error: None,
+            cleanup_error: false,
             probing: None,
+            custom_auth,
+            custom_model: None,
+            custom_scope: None,
             api_credentials: None,
             revision: 0,
             job: None,
@@ -306,6 +386,20 @@ impl SetupWindow {
             editor
                 .address
                 .update(cx, |input, cx| input.set(address, cx));
+        } else if source == AnswerSource::Custom {
+            let saved = self
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.settings.custom_answer.as_ref());
+            let base_url = saved
+                .map(|settings| settings.endpoint.base_url.clone())
+                .unwrap_or_default();
+            editor.custom_auth =
+                saved.map(|settings| CustomAuthChoice::from_saved(&settings.endpoint.auth));
+            editor.observed_address = base_url.clone();
+            editor
+                .address
+                .update(cx, |input, cx| input.set(base_url, cx));
         }
         cx.notify();
     }
@@ -321,11 +415,27 @@ impl SetupWindow {
     }
 
     pub(super) fn load_answer_models(&mut self, cx: &mut Context<Self>) {
-        self.probe_answer(None, cx);
+        if self
+            .answer_setup
+            .as_ref()
+            .is_some_and(|editor| editor.source == AnswerSource::Custom)
+        {
+            self.load_custom_answer_models(cx);
+        } else {
+            self.probe_answer(None, cx);
+        }
     }
 
     pub(super) fn verify_answer_model(&mut self, model: &str, cx: &mut Context<Self>) {
-        self.probe_answer(Some(model.to_owned()), cx);
+        if self
+            .answer_setup
+            .as_ref()
+            .is_some_and(|editor| editor.source == AnswerSource::Custom)
+        {
+            self.review_custom_answer_model(model, cx);
+        } else {
+            self.probe_answer(Some(model.to_owned()), cx);
+        }
     }
 
     pub(super) fn verify_saved_answer_image(&mut self, cx: &mut Context<Self>) {
@@ -374,16 +484,20 @@ impl SetupWindow {
             &desktop.runtime,
             Probe::Image,
             None,
+            Some(committed),
             async move {
                 let store = desktop_api_credential_store(&saved);
                 OpenAiResponsesProvider::verify_image_input(store, &saved.model).await?;
-                Ok(ResultValue::Verified(AnswerSelection::VerifiedImage(saved)))
+                Ok::<_, LlmError>(ResultValue::Verified(AnswerSelection::VerifiedImage(saved)))
             },
             cx,
         );
     }
 
     pub(super) fn disconnect_answers(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         let Some(editor) = self
             .answer_setup
             .as_mut()
@@ -394,7 +508,17 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        apply_answer_selection(desktop, editor, AnswerSelection::Disconnected);
+        if let Some(saved) = desktop.settings.custom_answer.clone() {
+            custom::disconnect_custom_answer(desktop, editor, &saved);
+        } else {
+            let expected = desktop.settings.clone();
+            apply_answer_selection(
+                desktop,
+                editor,
+                AnswerSelection::Disconnected,
+                Some(&expected),
+            );
+        }
         editor
             .key
             .update(cx, |input, cx| input.set(String::new(), cx));
@@ -417,6 +541,9 @@ impl SetupWindow {
     }
 
     fn probe_answer(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         let Some(editor) = self
             .answer_setup
             .as_mut()
@@ -460,6 +587,7 @@ impl SetupWindow {
                 editor.api_credentials = Some(credentials.clone());
                 (ProbeConnection::Api(provider, credentials), None)
             }
+            AnswerSource::Custom => return,
         };
         let mode = if model.is_some() {
             Probe::Model
@@ -472,6 +600,7 @@ impl SetupWindow {
             &desktop.runtime,
             mode,
             expected_address,
+            Some(desktop.settings.clone()),
             probe(connection, model),
             cx,
         );
@@ -526,17 +655,19 @@ fn apply_answer_selection(
     desktop: &mut Desktop,
     editor: &mut AnswerSetup,
     selection: AnswerSelection,
+    expected_routes: Option<&DesktopSettings>,
 ) {
     let applied = publish_answer_selection(
         &desktop.settings_store,
         &mut desktop.settings,
         selection,
+        expected_routes,
         desktop_api_credential_store,
     );
     match applied {
         Ok(cleanup_error) => {
             editor.clear();
-            editor.cleanup_error = cleanup_error;
+            editor.cleanup_error = cleanup_error.is_some();
         }
         Err(error) => editor.error = Some(error.to_string()),
     }
@@ -546,13 +677,23 @@ fn publish_answer_selection(
     store: &DesktopSettingsStore,
     current: &mut DesktopSettings,
     selection: AnswerSelection,
+    expected_routes: Option<&DesktopSettings>,
     vault: impl Fn(&ApiAnswerSettings) -> Arc<dyn CredentialStoring>,
 ) -> anyhow::Result<Option<CredentialStoreError>> {
     let mut writer = store.open_writer()?;
     let mut next = store.read_existing()?;
+    if expected_routes.is_some_and(|expected| !next.same_answer_routes(expected)) {
+        *current = next;
+        anyhow::bail!("The saved answer connection changed. Verify the current route.");
+    }
     let previous_api = next.api_answer.clone();
+    let previous_custom = next.custom_answer.clone();
     let candidate_vault = match selection {
         AnswerSelection::Disconnected => {
+            anyhow::ensure!(
+                next.custom_answer.is_none(),
+                "Review the selected custom connection before disconnecting."
+            );
             if next.grok_build_answer.is_some() {
                 *current = next;
                 anyhow::bail!("Open Grok Build settings to disconnect the selected account.");
@@ -563,6 +704,7 @@ fn publish_answer_selection(
             None
         }
         AnswerSelection::Local(settings) => {
+            next.select_custom_answer(None)?;
             next.api_answer = None;
             next.local_answer = Some(settings);
             next.chatgpt_answer = None;
@@ -570,6 +712,7 @@ fn publish_answer_selection(
             None
         }
         AnswerSelection::Api(settings, pending) => {
+            next.select_custom_answer(None)?;
             let stored = vault(&settings);
             let key = pending
                 .load()?
@@ -608,24 +751,28 @@ fn publish_answer_selection(
         }
     };
 
-    if let Err(error) = writer.save(&next) {
-        // Only delete a candidate when a readback under the writer lock proves the
-        // committed settings do not reference it.
-        if let Ok(committed) = store.read_existing() {
-            if let Some(candidate) = candidate_vault {
-                let still_referenced = next
-                    .api_answer
-                    .as_ref()
-                    .zip(committed.api_answer.as_ref())
-                    .is_some_and(|(candidate, selected)| same_api_scope(candidate, selected));
-                if !still_referenced {
-                    let _ = candidate.delete();
-                }
+    let published = writer.save(&next);
+    let committed = store.read_existing()?;
+    let matches = committed.same_answer_routes(&next);
+    // Only delete a candidate when locked readback proves no route references it.
+    if !matches {
+        if let Some(candidate) = candidate_vault {
+            let still_referenced = next
+                .api_answer
+                .as_ref()
+                .zip(committed.api_answer.as_ref())
+                .is_some_and(|(candidate, selected)| same_api_scope(candidate, selected));
+            if !still_referenced {
+                let _ = candidate.delete();
             }
-            *current = committed;
         }
-        return Err(error.into());
     }
+    *current = committed;
+    published?;
+    anyhow::ensure!(
+        matches,
+        "The saved answer connection could not be confirmed."
+    );
 
     let cleanup_error = previous_api
         .filter(|previous| {
@@ -635,8 +782,10 @@ fn publish_answer_selection(
                 .is_some_and(|selected| same_api_scope(selected, previous))
         })
         .and_then(|previous| vault(&previous).delete().err());
-    *current = next;
-    Ok(cleanup_error)
+    let custom_cleanup = previous_custom
+        .as_ref()
+        .and_then(|previous| custom::retire_unreferenced_custom(current, previous).err());
+    Ok(cleanup_error.or(custom_cleanup))
 }
 
 fn same_api_scope(left: &ApiAnswerSettings, right: &ApiAnswerSettings) -> bool {
@@ -713,6 +862,7 @@ mod tests {
             &test.store,
             &mut current,
             AnswerSelection::Api(candidate.clone(), pending()),
+            None,
             |settings| vault.scope(settings),
         )
         .is_err());
@@ -730,6 +880,38 @@ mod tests {
     }
 
     #[test]
+    fn a_named_api_result_cannot_replace_a_new_custom_route() {
+        use freely_storage::{CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings};
+
+        let previous = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "older".into());
+        let test = TestSettings::with_api(&previous);
+        let expected = test.store.read_existing().unwrap();
+        let mut current = expected.clone();
+        let mut changed = expected.clone();
+        let endpoint =
+            CustomAnswerEndpoint::new("https://speech.invalid/Team/v1/", CustomAnswerAuth::None)
+                .unwrap();
+        changed
+            .select_custom_answer(Some(
+                CustomAnswerSettings::new(endpoint, "Exact-Model".into()).unwrap(),
+            ))
+            .unwrap();
+        test.store.open_writer().unwrap().save(&changed).unwrap();
+
+        let candidate = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "stale".into());
+        assert!(publish_answer_selection(
+            &test.store,
+            &mut current,
+            AnswerSelection::Api(candidate, pending()),
+            Some(&expected),
+            |_| panic!("obsolete probe must not access any vault"),
+        )
+        .is_err());
+        assert_eq!(current, changed);
+        assert_eq!(test.store.read_existing().unwrap(), changed);
+    }
+
+    #[test]
     fn replacement_and_disconnect_retire_old_vault_scopes_after_publication() {
         let previous = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "existing".into());
         let candidate = ApiAnswerSettings::new(ApiAnswerProvider::Gemini, "models/selected".into());
@@ -742,6 +924,7 @@ mod tests {
             &test.store,
             &mut current,
             AnswerSelection::Api(candidate.clone(), pending()),
+            None,
             |settings| vault.scope(settings),
         )
         .unwrap();
@@ -764,6 +947,7 @@ mod tests {
             &test.store,
             &mut current,
             AnswerSelection::Disconnected,
+            None,
             |settings| vault.scope(settings),
         )
         .unwrap();
@@ -787,6 +971,7 @@ mod tests {
                 scope: previous,
                 model: expected.model.clone(),
             },
+            None,
             |_| panic!("a model-only update must leave the vault alone"),
         )
         .unwrap();
@@ -819,6 +1004,7 @@ mod tests {
                     scope: stale,
                     model: "unexpected".into()
                 },
+                None,
                 |_| panic!("an obsolete update must leave the vault alone"),
             )
             .is_err());
@@ -846,6 +1032,7 @@ mod tests {
                 &test.store,
                 &mut current,
                 AnswerSelection::VerifiedImage(stale),
+                None,
                 |_| panic!("image verification must leave the vault alone"),
             )
             .is_err());
@@ -860,6 +1047,7 @@ mod tests {
             &test.store,
             &mut current,
             AnswerSelection::VerifiedImage(saved.clone()),
+            None,
             |_| panic!("image verification must leave the vault alone"),
         )
         .unwrap();

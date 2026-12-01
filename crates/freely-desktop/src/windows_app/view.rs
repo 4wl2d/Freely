@@ -1,4 +1,6 @@
-use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
+use super::answer_setup::{
+    AnswerSetup, AnswerSource, CustomAuthChoice, Probe, PAGE_SIZE, PROFILES,
+};
 use super::chatgpt_settings;
 use super::context_settings::{self, ContextSettings};
 use super::contrast::Palette;
@@ -1244,6 +1246,15 @@ fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
     if let Some(saved) = &desktop.settings.grok_build_answer {
         return Some(format!("Grok Build · {}", saved.model));
     }
+    if let Some(saved) = &desktop.settings.custom_answer {
+        return Some(format!(
+            "{} · {} · {} · {}",
+            style.t("Custom server", "Свой сервер"),
+            saved.endpoint.base_url,
+            saved.model,
+            style.t("Server billing", "Условия оплаты сервера"),
+        ));
+    }
     if let Some(saved) = &desktop.settings.api_answer {
         return Some(format!(
             "{} · {} · {}",
@@ -1266,6 +1277,9 @@ fn render_answer_setup(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let answering_in_russian = desktop.settings.preferences.ai.answer_language == "Russian";
+    let custom = editor.source == AnswerSource::Custom;
+    let custom_base = custom.then(|| editor.canonical_custom_base(cx)).flatten();
+    let saved_custom_key = custom && editor.can_reuse_custom_key(&desktop.settings, cx);
     let saved_key = desktop
         .settings
         .api_answer
@@ -1312,16 +1326,76 @@ fn render_answer_setup(
                     false, SetupWindow::change_answer_key,
                 ))
             }),
+        AnswerSource::Custom => div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style.muted(style.t(
+                "OpenAI-compatible API base address, including its prefix such as /v1. Use HTTPS, or HTTP for a server on this PC.",
+                "Базовый адрес API, совместимого с OpenAI, с префиксом, например /v1. Используйте HTTPS или HTTP для сервера на этом компьютере.",
+            )))
+            .child(editor.address.clone())
+            .when_some(custom_base.as_deref(), |setup, base| {
+                setup.child(style.muted(format!("{} · {base}", style.t("API destination", "Адрес подключения"))))
+            })
+            .child(div().flex().flex_wrap().gap_2()
+                .children([CustomAuthChoice::ApiKey, CustomAuthChoice::NoAuth].into_iter().enumerate().map(|(index, choice)| {
+                    let label = match choice {
+                        CustomAuthChoice::ApiKey => style.t("API key", "Ключ API"),
+                        CustomAuthChoice::NoAuth => style.t("No authentication", "Без аутентификации"),
+                    };
+                    style.control(cx, ("custom-answer-auth", index), label, editor.custom_auth == Some(choice),
+                        move |view, cx| view.choose_custom_answer_auth(choice, cx))
+                })))
+            .when(editor.custom_auth == Some(CustomAuthChoice::ApiKey), |setup| {
+                setup
+                    .child(style.muted(style.t(
+                        "The server receives this key when Freely reads its catalog, checks a model, or requests answers.",
+                        "Сервер получает этот ключ при загрузке каталога, проверке модели и запросах ответов.",
+                    )))
+                    .when(editor.has_staged_custom_key(), |setup| {
+                        setup.child(style.control(
+                            cx, "change-custom-answer-key", style.t("Enter a different API key", "Ввести другой ключ API"),
+                            false, SetupWindow::change_answer_key,
+                        ))
+                    })
+                    .when(!editor.has_staged_custom_key(), |setup| {
+                        setup.when(saved_custom_key, |setup| setup.child(style.muted(style.t(
+                            "Leave empty to reuse the saved key for this exact API address.",
+                            "Оставьте поле пустым, чтобы использовать сохранённый ключ для этого адреса API.",
+                        ))))
+                        .child(editor.key.clone())
+                    })
+            }),
     };
-    let can_load = matches!(editor.source, AnswerSource::Local(_))
-        || editor.has_pending_key()
-        || saved_key
-        || editor.key.read(cx).has_secret();
+    let can_load = if custom {
+        custom_base.is_some()
+            && match editor.custom_auth {
+                Some(CustomAuthChoice::ApiKey) => {
+                    editor.has_staged_custom_key()
+                        || saved_custom_key
+                        || editor.key.read(cx).has_secret()
+                }
+                Some(CustomAuthChoice::NoAuth) => true,
+                None => false,
+            }
+    } else {
+        matches!(editor.source, AnswerSource::Local(_))
+            || editor.has_pending_key()
+            || saved_key
+            || editor.key.read(cx).has_secret()
+    };
     let mut body = style.box_()
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Answer model", "Модель ответов")))
         .child(style.control(cx, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_answers))
         .when_some(selected_answer(desktop, style), |body, configured| {
             body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured)))
+                .when(desktop.settings.custom_answer.is_some(), |body| {
+                    body.child(style.muted(style.t(
+                        "Text streaming verified for the saved model.",
+                        "Потоковый текст проверен для сохранённой модели.",
+                    )))
+                })
                 .when(editor.probing.is_none() && desktop.settings.grok_build_answer.is_none(), |body| {
                     body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
                 })
@@ -1374,6 +1448,10 @@ fn render_answer_setup(
                 view.choose_answer_source(source, cx);
             })
         })))
+        .child(style.control(
+            cx, "answer-custom-server", style.t("Custom OpenAI-compatible server", "Свой сервер, совместимый с OpenAI"),
+            custom, |view, cx| view.choose_answer_source(AnswerSource::Custom, cx),
+        ))
         .child(style.muted(style.t("Cloud providers · API key", "Облачные провайдеры · ключ API")))
         .child(div().flex().flex_wrap().gap_2().children(ApiAnswerProvider::ALL.into_iter().enumerate().map(|(index, provider)| {
             let source = AnswerSource::Api(provider);
@@ -1401,7 +1479,7 @@ fn render_answer_setup(
                 })
         )
         .when_some(editor.error.as_ref(), |body, error| body.child(style.muted(error.clone())))
-        .when(editor.cleanup_error.is_some(), |body| body.child(style.muted(style.t(
+        .when(editor.cleanup_error, |body| body.child(style.muted(style.t(
             "Connection updated. Windows could not remove the previous key from Credential Manager.",
             "Подключение обновлено. Windows не удалось удалить предыдущий ключ из диспетчера учётных данных.",
         ))));
@@ -1418,6 +1496,29 @@ fn render_answer_setup(
             ),
         }));
     }
+    if let Some((model, recipient)) = editor
+        .custom_model
+        .as_ref()
+        .zip(editor.custom_test_destination())
+    {
+        return body.child(
+            style.box_()
+                .child(style.muted(format!("{} · {model}", style.t("Model", "Модель"))))
+                .child(style.muted(format!("{} · {recipient}", style.t("Test destination", "Адрес тестового запроса"))))
+                .child(style.muted(style.t(
+                    "The test sends a synthetic text prompt and may incur charges set by this server. Future answers you request send your question and relevant meeting text to this server.",
+                    "Тест отправляет искусственный текстовый запрос. Сервер может начислить плату. Когда вы запрашиваете ответ, Freely отправляет этому серверу ваш вопрос и относящийся к нему текст встречи.",
+                )))
+                .child(style.control(
+                    cx, "cancel-custom-answer-test", style.t("Back to models", "К списку моделей"),
+                    false, SetupWindow::cancel_custom_answer_test,
+                ))
+                .child(style.control(
+                    cx, "confirm-custom-answer-test", style.t("Send text test and use model", "Отправить текстовый тест и подключить модель"),
+                    true, SetupWindow::confirm_custom_answer_test,
+                )),
+        );
+    }
     if let Some(models) = &editor.models {
         if models.is_empty() {
             return body.child(style.muted(style.t(
@@ -1426,7 +1527,12 @@ fn render_answer_setup(
             )));
         }
         let api = matches!(editor.source, AnswerSource::Api(_));
-        body = if api {
+        body = if custom {
+            body.child(style.muted(style.t(
+                "Choose an exact model to review the text test.",
+                "Выберите точную модель, чтобы проверить параметры текстового теста.",
+            )))
+        } else if api {
             body.child(style.muted(style.t(
                 "Select a model to send a short test. The provider may charge for this request.",
                 "Выберите модель для короткого теста. Провайдер может взимать плату за этот запрос.",

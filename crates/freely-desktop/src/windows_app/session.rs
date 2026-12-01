@@ -13,14 +13,16 @@ use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
 };
 use freely_llm::{
-    desktop_api_credential_store, DesktopApiAnswerConnection, GrokBuildProvider,
+    desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoring,
+    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider, LlmProviding,
     SharedRequestBudget,
 };
 use freely_platform_win::OrtProcessEngine;
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::WhisperProcessEngine;
 use freely_storage::{
-    ApiAnswerSettings, AppPreferences, DesktopLocalSpeechModel, LocalAnswerSettings,
+    ApiAnswerSettings, AppPreferences, CustomAnswerSettings, DesktopLocalSpeechModel,
+    LocalAnswerSettings,
 };
 use freely_stt::{ModelInstallError, SingleModelWorker, SpeechEngine};
 use std::path::Path;
@@ -154,13 +156,35 @@ pub(super) enum MeetingAnswers {
         provider: Arc<GrokBuildProvider>,
         budget: Arc<SharedRequestBudget>,
     },
+    Custom {
+        provider: Arc<dyn LlmProviding>,
+        budget: Arc<SharedRequestBudget>,
+    },
 }
 
 impl MeetingAnswers {
+    pub(super) fn custom(settings: &CustomAnswerSettings) -> Result<Self> {
+        let credential = desktop_custom_answer_credential_store(&settings.endpoint);
+        let connection = if settings.endpoint.auth.credential_id().is_some() {
+            let key = credential
+                .as_ref()
+                .context("The custom answer key is missing.")?
+                .load()?
+                .map(zeroize::Zeroizing::new)
+                .context("The custom answer key is missing.")?;
+            CustomAnswerConnection::with_api_key(&settings.endpoint, &key)?
+        } else {
+            CustomAnswerConnection::new(&settings.endpoint, None)?
+        };
+        let budget = Arc::default();
+        let provider = connection.answer_provider(settings, Arc::clone(&budget))?;
+        Ok(Self::Custom { provider, budget })
+    }
+
     pub(super) fn has_answers(&self) -> bool {
         match self {
             Self::Desktop { local, api } => local.is_some() || api.is_some(),
-            Self::ChatGpt { .. } | Self::GrokBuild { .. } => true,
+            Self::ChatGpt { .. } | Self::GrokBuild { .. } | Self::Custom { .. } => true,
         }
     }
 }
@@ -285,6 +309,10 @@ impl Meeting {
                 (provider, WindowsScreenContext::new(None), budget)
             }
             MeetingAnswers::GrokBuild { provider, budget } => {
+                let factory: ProviderFactory = Arc::new(move |_, _, _| provider.clone());
+                (factory, WindowsScreenContext::new(None), budget)
+            }
+            MeetingAnswers::Custom { provider, budget } => {
                 let factory: ProviderFactory = Arc::new(move |_, _, _| provider.clone());
                 (factory, WindowsScreenContext::new(None), budget)
             }

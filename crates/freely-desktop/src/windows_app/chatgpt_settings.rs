@@ -1,3 +1,4 @@
+use super::answer_setup::retire_displaced_credentials;
 use super::view::Style;
 use super::SetupWindow;
 use freely_desktop::chatgpt_plan::{
@@ -72,7 +73,7 @@ enum Effect {
     Approved(DesktopChatGptAccount),
     Withdrawn,
     Models(DesktopChatGptAccount, Vec<ChatGptModel>),
-    Selected,
+    Selected { cleanup_failed: bool },
     Disconnected(ChatGptPlanSignOut),
     PendingDiscarded,
 }
@@ -92,7 +93,7 @@ enum Notice {
     SignedIn,
     PlanApproved,
     PlanWithdrawn,
-    Selected,
+    Selected { cleanup_failed: bool },
     RemoteSignOut,
     LocalSignOut,
     PendingDiscarded,
@@ -204,7 +205,7 @@ impl ChatGptSettings {
                 self.page = 0;
                 None
             }
-            Effect::Selected => Some(Notice::Selected),
+            Effect::Selected { cleanup_failed } => Some(Notice::Selected { cleanup_failed }),
             Effect::Disconnected(result) => {
                 self.account = None;
                 self.models.clear();
@@ -404,11 +405,13 @@ async fn execute(
         return Ok(Effect::Inspected);
     }
     let store = DesktopSettingsStore::new(&directory);
+    let vault_directory = directory.clone();
     let mut plan = DesktopChatGptPlan::new(
         store,
         Arc::new(move |account| {
             Ok(Box::new(WindowsChatGptPlanVault::open(
-                &directory, account,
+                &vault_directory,
+                account,
             )?))
         }),
     )?;
@@ -441,8 +444,13 @@ async fn execute(
             Effect::Models(plan.account_profile(account)?, models)
         }
         Command::Select(account, slug) => {
-            plan.verify_and_select_model(account, &slug).await?;
-            Effect::Selected
+            let retired = plan
+                .verify_and_select_model_with_retirement(account, &slug)
+                .await?;
+            let cleanup_failed =
+                retire_displaced_credentials(&DesktopSettingsStore::new(&directory), None, retired)
+                    .is_err();
+            Effect::Selected { cleanup_failed }
         }
         Command::Disconnect(account) => Effect::Disconnected(plan.disconnect(account).await?),
         Command::DiscardPending => {
@@ -764,7 +772,11 @@ impl Notice {
                 "Plan approval withdrawn.",
                 "Согласие на использование плана отозвано.",
             ),
-            Self::Selected => style.t(
+            Self::Selected { cleanup_failed: true } => style.t(
+                "ChatGPT plan is selected. Windows could not remove the previous custom server key.",
+                "Выбрана подписка ChatGPT. Windows не удалось удалить прежний ключ своего сервера.",
+            ),
+            Self::Selected { cleanup_failed: false } => style.t(
                 "Verified ChatGPT plan model saved for the next meeting.",
                 "Проверенная модель плана ChatGPT сохранена для следующей встречи.",
             ),

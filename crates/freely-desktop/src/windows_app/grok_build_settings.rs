@@ -1,8 +1,8 @@
+use super::answer_setup::retire_displaced_credentials;
 use super::view::Style;
 use super::{Desktop, SetupWindow};
 use freely_desktop::grok_build::{DesktopGrokBuild, DesktopGrokBuildError, VerifiedGrokBuildModel};
-use freely_llm::{desktop_api_credential_store, GrokBuildError, LlmError};
-use freely_storage::{ApiAnswerSettings, DesktopSettingsStore};
+use freely_llm::{GrokBuildError, LlmError};
 use gpui::{div, prelude::*, Context, Div, FontWeight};
 use std::sync::Arc;
 use tokio::task::AbortHandle;
@@ -218,11 +218,12 @@ impl SetupWindow {
                             Ok(committed) => {
                                 desktop.settings = committed.settings;
                                 editor.candidate = None;
-                                if let Some(retired) = committed.retired_api {
-                                    editor.credential_cleanup_failed =
-                                        retire_api_credential(&desktop.settings_store, &retired)
-                                            .is_err();
-                                }
+                                editor.credential_cleanup_failed = retire_displaced_credentials(
+                                    &desktop.settings_store,
+                                    committed.retired_api,
+                                    committed.retired_custom,
+                                )
+                                .is_err();
                             }
                             Err(error) => {
                                 editor.error = Some(Failure::Desktop(error));
@@ -276,20 +277,6 @@ impl SetupWindow {
         }
         cx.notify();
     }
-}
-
-fn retire_api_credential(
-    store: &DesktopSettingsStore,
-    retired: &ApiAnswerSettings,
-) -> anyhow::Result<()> {
-    let _writer = store.open_writer()?;
-    let current = store.read_existing()?;
-    if current.api_answer.as_ref().is_none_or(|selected| {
-        selected.provider != retired.provider || selected.credential_id != retired.credential_id
-    }) {
-        desktop_api_credential_store(retired).delete()?;
-    }
-    Ok(())
 }
 
 pub(super) fn render(

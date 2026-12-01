@@ -1126,6 +1126,7 @@ impl SetupWindow {
             .map_or(&desktop.settings, |prepared| &prepared.expected);
         let unchanged_plan = same_chatgpt_selection(expected, &selected);
         let unchanged_grok = same_grok_build_selection(expected, &selected);
+        let unchanged_custom = expected.custom_answer == selected.custom_answer;
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -1149,6 +1150,12 @@ impl SetupWindow {
         if !unchanged_grok {
             desktop.error =
                 Some("The Grok Build selection changed. Review it and start again.".into());
+            cx.notify();
+            return;
+        }
+        if !unchanged_custom {
+            desktop.error =
+                Some("The custom answer connection changed. Review it and start again.".into());
             cx.notify();
             return;
         }
@@ -1201,6 +1208,19 @@ impl SetupWindow {
                 self.begin_plan_start(&runtime, directory, expected, consent, context, cx);
                 return;
             }
+            None if desktop.settings.custom_answer.is_some() => {
+                let Some(settings) = desktop.settings.custom_answer.as_ref() else {
+                    return;
+                };
+                match MeetingAnswers::custom(settings) {
+                    Ok(answers) => answers,
+                    Err(error) => {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             None => MeetingAnswers::Desktop {
                 local: desktop.settings.local_answer.clone(),
                 api: desktop.settings.api_answer.clone(),
@@ -1233,7 +1253,8 @@ impl SetupWindow {
         let cloud_speech_active = grant.is_some();
         let capture = Arc::new(NativeCapture::default());
         let mut preferences = desktop.settings.preferences.clone();
-        if desktop.settings.grok_build_answer.is_some() {
+        if desktop.settings.grok_build_answer.is_some() || desktop.settings.custom_answer.is_some()
+        {
             preferences.ai.automatic_answers = false;
         }
         let meeting = if let Some(grant) = grant {
