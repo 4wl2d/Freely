@@ -21,8 +21,26 @@ pub trait CredentialStoring: Send + Sync {
 /// A stable vault name component for an exact, case-sensitive recipient scope.
 pub fn credential_scope_digest(scope: &str) -> String {
     use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
 
-    format!("{:x}", Sha256::digest(scope.as_bytes()))
+    let digest = Sha256::digest(scope.as_bytes());
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
+}
+
+#[test]
+fn recipient_scope_digest_is_lowercase_sha256() {
+    assert_eq!(
+        credential_scope_digest("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_ne!(
+        credential_scope_digest("ABC"),
+        credential_scope_digest("abc")
+    );
 }
 
 pub fn validate_credential(credential: &str) -> Result<&str, CredentialStoreError> {
