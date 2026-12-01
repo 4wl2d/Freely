@@ -120,7 +120,8 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
             ..Default::default()
         };
         let handle = match cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| SetupWindow::new(desktop, window.window_handle(), cx));
+            let handle = Window::window_handle(window);
+            let view = cx.new(|cx| SetupWindow::new(desktop, handle, cx));
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 weak.update(cx, |view, cx| view.may_close(window, cx))
@@ -354,7 +355,7 @@ impl SetupWindow {
             return true;
         };
         if desktop.stopping || desktop.meeting.is_some() {
-            desktop.close_after_stop = Some(window.window_handle());
+            desktop.close_after_stop = Some(Window::window_handle(window));
             self.offer_end(window, cx);
             return false;
         }
