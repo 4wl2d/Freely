@@ -381,15 +381,16 @@ fn render_desktop(
                 false,
                 SetupWindow::cancel_pending_plan_start,
             )),
-        None if view.chatgpt_settings.is_some() => chatgpt_settings::render(
-            view.chatgpt_settings.as_ref().expect("checked settings"),
-            style,
-            cx,
-        ),
-        None => match (&view.speech_consent, &view.speech_setup, &view.answer_setup) {
-            (Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
-            (_, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
-            (_, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
+        None => match (
+            &view.chatgpt_settings,
+            &view.speech_consent,
+            &view.speech_setup,
+            &view.answer_setup,
+        ) {
+            (Some(settings), _, _, _) => chatgpt_settings::render(settings, style, cx),
+            (_, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
+            (_, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
+            (_, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
             _ => render_setup(desktop, style, cx),
         },
     };
