@@ -50,6 +50,40 @@ pub(crate) struct ResponsesHttp {
     jobs: RequestJobs,
 }
 
+/// Admission policy for publications to the event queue, including terminal failures.
+pub(crate) trait ResponsesOutputGate: Clone + Send + Sync + 'static {
+    fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError>;
+    fn report_failure(&self, output: &RequestOutput, error: LlmError);
+}
+
+#[derive(Clone, Copy)]
+struct DirectOutput;
+
+impl ResponsesOutputGate for DirectOutput {
+    fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError> {
+        output.emit(event)
+    }
+
+    fn report_failure(&self, output: &RequestOutput, error: LlmError) {
+        output.report_failure(error);
+    }
+}
+
+struct ResponsesOutput<'a, Gate> {
+    output: &'a RequestOutput,
+    gate: Gate,
+}
+
+impl<Gate: ResponsesOutputGate> ResponsesOutput<'_, Gate> {
+    fn check_cancelled(&self) -> Result<(), LlmError> {
+        self.output.check_cancelled()
+    }
+
+    fn emit(&self, event: LlmEvent) -> Result<(), LlmError> {
+        self.gate.emit(self.output, event)
+    }
+}
+
 #[derive(Clone)]
 struct ResponsesHttpExecution {
     client: reqwest::Client,
@@ -106,7 +140,14 @@ impl ResponsesHttp {
         body: Vec<u8>,
         authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
     ) -> Result<LlmEventStream, LlmError> {
-        self.stream_until(epoch, request, body, authenticate, std::future::pending())
+        self.stream_until(
+            epoch,
+            request,
+            body,
+            authenticate,
+            std::future::pending(),
+            DirectOutput,
+        )
     }
 
     pub(crate) fn stream_until(
@@ -116,6 +157,7 @@ impl ResponsesHttp {
         body: Vec<u8>,
         authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
         authorization_ended: impl Future<Output = ()> + Send + 'static,
+        gate: impl ResponsesOutputGate,
     ) -> Result<LlmEventStream, LlmError> {
         let execution = self.execution.clone();
         let detailed = request.detailed;
@@ -130,22 +172,28 @@ impl ResponsesHttp {
             source: None,
         };
         let protocol = execution.protocol;
+        let failure_gate = gate.clone();
         self.jobs
-            .spawn(epoch, move |output| async move {
-                let started = Instant::now();
-                let result = tokio::select! {
-                    biased;
-                    _ = output.cancelled() => Err(LlmError::Cancelled),
-                    _ = authorization_ended => Err(LlmError::Cancelled),
-                    result = async {
-                        let bearer = authenticate.await?;
-                        execution.perform(body, &bearer, detailed, max_retries, &scope, &output).await
-                    } => result,
-                }
-                .map_err(|error| protocol.scope_error(error));
-                execution.record_result(&scope, &result, started.elapsed());
-                result
-            })
+            .spawn_with_failure(
+                epoch,
+                move |output| async move {
+                    let started = Instant::now();
+                    let result = tokio::select! {
+                        biased;
+                        _ = output.cancelled() => Err(LlmError::Cancelled),
+                        _ = authorization_ended => Err(LlmError::Cancelled),
+                        result = async {
+                            let bearer = authenticate.await?;
+                            let output = ResponsesOutput { output: &output, gate };
+                            execution.perform(body, &bearer, detailed, max_retries, &scope, &output).await
+                        } => result,
+                    }
+                    .map_err(|error| protocol.scope_error(error));
+                    execution.record_result(&scope, &result, started.elapsed());
+                    result
+                },
+                move |output, error| failure_gate.report_failure(output, error),
+            )
             .map_err(|error| protocol.scope_error(error))
     }
 
@@ -279,7 +327,7 @@ impl ResponsesHttpExecution {
         detailed: bool,
         max_retries: usize,
         scope: &DiagnosticScope,
-        output: &RequestOutput,
+        output: &ResponsesOutput<'_, impl ResponsesOutputGate>,
     ) -> Result<(), LlmError> {
         let config = &self.configuration;
         let limit = if detailed {
@@ -375,7 +423,7 @@ impl ResponsesHttpExecution {
     async fn attempt(
         &self,
         request: reqwest::RequestBuilder,
-        output: &RequestOutput,
+        output: &ResponsesOutput<'_, impl ResponsesOutputGate>,
         deadline: Instant,
         progress: &mut StreamProgress,
         scope: &DiagnosticScope,

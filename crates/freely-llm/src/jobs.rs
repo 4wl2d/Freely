@@ -48,6 +48,20 @@ impl RequestJobs {
         F: FnOnce(RequestOutput) -> Run + Send + 'static,
         Run: Future<Output = Result<(), LlmError>> + Send,
     {
+        self.spawn_with_failure(epoch, run, RequestOutput::report_failure)
+    }
+
+    pub(crate) fn spawn_with_failure<F, Run, Report>(
+        &self,
+        epoch: u64,
+        run: F,
+        report: Report,
+    ) -> Result<LlmEventStream, LlmError>
+    where
+        F: FnOnce(RequestOutput) -> Run + Send + 'static,
+        Run: Future<Output = Result<(), LlmError>> + Send,
+        Report: FnOnce(&RequestOutput, LlmError) + Send + 'static,
+    {
         let mut state = self.0.lock();
         if state.epoch != epoch {
             return Err(LlmError::Cancelled);
@@ -66,8 +80,7 @@ impl RequestJobs {
             let _registration = registration;
             let result = run(output.clone()).await;
             if let Err(error) = result {
-                // One slot is reserved for a terminal error, including overflow.
-                let _ = output.tx.try_send(Err(error));
+                report(&output, error);
             }
         });
         // The same lock guards admission and removal, including jobs which return immediately.
@@ -126,6 +139,11 @@ pub(crate) struct RequestOutput {
 }
 
 impl RequestOutput {
+    pub(crate) fn report_failure(&self, error: LlmError) {
+        // One slot is reserved for a terminal error, including overflow.
+        let _ = self.tx.try_send(Err(error));
+    }
+
     pub(crate) fn check_cancelled(&self) -> Result<(), LlmError> {
         if *self.cancellation.borrow() || self.tx.is_closed() {
             return Err(LlmError::Cancelled);

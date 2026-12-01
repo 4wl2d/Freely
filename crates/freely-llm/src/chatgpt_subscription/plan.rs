@@ -1,7 +1,12 @@
 use super::{ChatGptAuthError, ChatGptModel};
+use crate::jobs::RequestOutput;
 use crate::request::InputMessage;
-use crate::responses_http::{ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol};
-use crate::{LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError};
+use crate::responses_http::{
+    ResponsesHttp, ResponsesHttpConfiguration, ResponsesOutputGate, ResponsesProtocol,
+};
+use crate::{
+    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -137,6 +142,31 @@ impl PlanApproval {
     }
 }
 
+impl ResponsesOutputGate for Arc<PlanApproval> {
+    fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError> {
+        // Queue publication shares the lock with withdrawal so a ready HTTP chunk
+        // cannot publish new events after the grant is removed.
+        let grant = self.grant.lock();
+        if grant.is_none() {
+            return Err(LlmError::Cancelled);
+        }
+        let result = output.emit(event);
+        drop(grant);
+        result
+    }
+
+    fn report_failure(&self, output: &RequestOutput, error: LlmError) {
+        let grant = self.grant.lock();
+        let error = if grant.is_some() {
+            error
+        } else {
+            LlmError::Cancelled
+        };
+        output.report_failure(error);
+        drop(grant);
+    }
+}
+
 /// One exact model selected from an approved ChatGPT account's catalog.
 pub struct ChatGptPlanProvider {
     approval: Arc<PlanApproval>,
@@ -197,12 +227,61 @@ impl LlmProviding for ChatGptPlanProvider {
                     Ok(bearer)
                 },
                 self.approval.clone().wait_for_withdrawal(),
+                self.approval.clone(),
             )
         })
     }
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.transport.cancel_all())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::RequestJobs;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn withdrawal_fences_prepared_events_and_errors_before_enqueue() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for prepared in [
+                Ok(LlmEvent::TextDelta("decoded before withdrawal".into())),
+                Ok(LlmEvent::Completed),
+                Err(ChatGptPlanError::Network.into()),
+            ] {
+                let approval = Arc::new(PlanApproval::new(
+                    "fixture-token".into(),
+                    Instant::now() + Duration::from_secs(60),
+                ));
+                let gate = approval.clone();
+                let failure_gate = approval.clone();
+                let jobs = RequestJobs::default();
+                let (ready, prepared_to_publish) = oneshot::channel();
+                let (resume, may_publish) = oneshot::channel();
+                let mut stream = jobs
+                    .spawn_with_failure(
+                        jobs.admission_epoch().unwrap(),
+                        move |output| async move {
+                            ready.send(()).unwrap();
+                            may_publish.await.unwrap();
+                            gate.emit(&output, prepared?)
+                        },
+                        move |output, error| failure_gate.report_failure(output, error),
+                    )
+                    .unwrap();
+
+                prepared_to_publish.await.unwrap();
+                approval.withdraw();
+                resume.send(()).unwrap();
+
+                assert_eq!(stream.recv().await, Some(Err(LlmError::Cancelled)));
+                assert_eq!(stream.recv().await, None);
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
