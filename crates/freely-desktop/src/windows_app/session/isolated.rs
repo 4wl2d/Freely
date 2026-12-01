@@ -1,3 +1,4 @@
+use super::build_speech_engine;
 use super::observation::{
     mark_disconnected, AnswerObservation, Observation, StatusObservation, TranscriptObservation,
 };
@@ -7,8 +8,8 @@ use crate::windows_app::capture::NativeCapture;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{GenerationId, SessionPhase};
+use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
-use freely_platform_win::OrtProcessEngine;
 use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, SystemAudioScope,
@@ -91,7 +92,7 @@ fn application_scope(settings: &DesktopSettings) -> Option<&str> {
         && settings.custom_answer.is_none()
         && settings.chatgpt_answer.is_none()
         && settings.grok_build_answer.is_none()
-        && settings.local_speech == DesktopLocalSpeechModel::Parakeet
+        && (WHISPER_ENGINE_LINKED || settings.local_speech == DesktopLocalSpeechModel::Parakeet)
         && audio.system_audio_enabled
         && audio.system_scope == SystemAudioScope::Application)
         .then_some(audio.application_bundle_id.as_deref())
@@ -377,10 +378,15 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         let capture = Arc::new(NativeCapture::selected_application_only(
             application.to_owned(),
         )?);
-        let engine = Arc::new(OrtProcessEngine::new(
-            directory.join("Models"),
-            std::env::current_exe()?,
-        ));
+        let models_root = directory.join("Models");
+        let installation =
+            ResolvedLocalSpeech::resolve_windows(&settings.local_speech, &models_root)?;
+        let engine = build_speech_engine(
+            &installation,
+            &models_root,
+            &std::env::current_exe()?,
+            &settings.preferences.audio.speech_language,
+        )?;
         let handle = Handle::current();
         let has_answers = settings.local_answer.is_some();
         let meeting = Meeting::start(
@@ -505,7 +511,7 @@ mod tests {
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
 
     #[test]
-    fn the_child_only_accepts_local_parakeet_and_selected_application_audio() {
+    fn the_child_requires_a_linked_local_speech_engine_and_selected_application_audio() {
         let mut settings = DesktopSettings::default();
         assert!(application_scope(&settings).is_none());
 
@@ -520,7 +526,10 @@ mod tests {
         settings.local_speech = DesktopLocalSpeechModel::Whisper {
             model_id: "whisper-base-q5_1".into(),
         };
-        assert!(application_scope(&settings).is_none());
+        assert_eq!(
+            application_scope(&settings).is_some(),
+            WHISPER_ENGINE_LINKED
+        );
     }
 
     #[test]

@@ -216,12 +216,13 @@ report via `install-smoke/run.json`.
 
 From a Windows QA profile with Freely closed, launch the installed executable
 with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
-works when launched with `--resident-panel`. Prepare the local Parakeet
-model and select a meeting application for system audio. Leave answers
-disconnected or verify an exact model on an Ollama, LM Studio or llama-server
-loopback connection. Start the meeting with empty temporary notes and pinned
-facts. These configurations use the separate session process. The other meeting
-routes keep their ordinary execution path.
+works when launched with `--resident-panel`. Prepare Parakeet or an exact
+bundled multilingual Whisper model, choose the speech language, and select a
+meeting application for system audio. Leave answers disconnected or verify an
+exact model on an Ollama, LM Studio or llama-server loopback connection. Start
+the meeting with empty temporary notes and pinned facts. These configurations
+use the separate session process. The other meeting routes keep their ordinary
+execution path.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -231,6 +232,10 @@ clean End deadline, the panel disables Start until it confirms the old
 session and its Job have emptied. Repeat with the selected application
 closed to verify that its source fails independently. The session does not
 switch to all-system capture when application capture fails.
+
+Run the capture and End checks with Parakeet and with the exact Whisper
+selection. Include End during Whisper model loading. Record the Whisper model,
+speech language and the packaged worker process used for the run.
 
 With a verified loopback model, exercise all four quick actions, a typed
 multiline question, Stop, Retry and saving a completed summary. Check that the
