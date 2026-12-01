@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 freely-core = { path = "../freely-core" }
 freely-diag = { path = "../freely-diag" }
 freely-storage = { path = "../freely-storage" }

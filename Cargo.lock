@@ -2003,6 +2003,7 @@ dependencies = [
 name = "freely-llm"
 version = "0.3.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",

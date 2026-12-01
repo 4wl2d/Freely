@@ -1,3 +1,4 @@
+pub mod chatgpt_subscription;
 pub mod credentials;
 pub mod grok_build;
 mod jobs;
@@ -15,6 +16,7 @@ mod subscription;
 pub mod types;
 pub mod xai;
 
+pub use chatgpt_subscription::*;
 pub use credentials::*;
 pub use grok_build::*;
 pub use local_answer::*;
