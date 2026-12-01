@@ -249,7 +249,7 @@ mod tests {
             for prepared in [
                 Ok(LlmEvent::TextDelta("decoded before withdrawal".into())),
                 Ok(LlmEvent::Completed),
-                Err(ChatGptPlanError::Network.into()),
+                Err(LlmError::ChatGptPlan(ChatGptPlanError::Network)),
             ] {
                 let approval = Arc::new(PlanApproval::new(
                     "fixture-token".into(),
