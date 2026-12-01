@@ -10,6 +10,7 @@ use std::os::windows::io::OwnedHandle;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use tokio::time::{sleep, timeout};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 
@@ -24,6 +25,10 @@ pub(super) struct SessionProcess {
 }
 
 impl SessionProcess {
+    pub(super) fn process_handle(&self) -> HANDLE {
+        self.process.process_handle()
+    }
+
     pub(super) async fn authenticate(&self, pipe: &mut NamedPipeServer) -> Result<()> {
         accept_child(pipe, &self.process)
             .await

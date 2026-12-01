@@ -3,6 +3,7 @@ use crate::input_meter::{AudioInputLevel, InputMeter};
 use crate::slices::{
     AnswerSlice, AppStateSlices, SessionStatusSlice, SourceMetricsSlice, TranscriptSlice,
 };
+use freely_audio::ingress::AudioAdmission;
 use freely_audio::{
     monotonic_uptime_seconds, AudioCaptureError, AudioIngress, SourcePipeline, SpeechTranscribing,
     StreamingSpeechTranscribing,
@@ -95,6 +96,7 @@ pub struct CloudSpeechRecipient {
 pub struct CloudSpeechRoute {
     recipient: CloudSpeechRecipient,
     recognizer: Arc<dyn StreamingSpeechTranscribing>,
+    audio_admission: Option<AudioAdmission>,
 }
 
 impl CloudSpeechRoute {
@@ -105,11 +107,22 @@ impl CloudSpeechRoute {
         Self {
             recipient,
             recognizer,
+            audio_admission: None,
         }
     }
 
     pub fn recipient(&self) -> &CloudSpeechRecipient {
         &self.recipient
+    }
+
+    /// Attach a nonblocking, irreversible consent check owned by the session.
+    pub fn require_audio_admission(mut self, check: AudioAdmission) -> Self {
+        self.audio_admission = Some(check);
+        self
+    }
+
+    fn admits_audio(&self) -> bool {
+        self.audio_admission.as_ref().is_none_or(|check| check())
     }
 
     /// Call only after the user confirms this recipient and the exact audio selection.
@@ -128,6 +141,16 @@ enum SessionSpeech {
     Local,
     Cloud(CloudSpeechRoute),
     Revoked,
+}
+
+impl SessionSpeech {
+    fn admits_audio(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Cloud(route) => route.admits_audio(),
+            Self::Revoked => false,
+        }
+    }
 }
 
 enum SourceRecognizer {
@@ -326,7 +349,7 @@ impl SessionCoordinator {
         }
         if grant
             .as_ref()
-            .is_some_and(|grant| grant.audio != preferences.audio)
+            .is_some_and(|grant| grant.audio != preferences.audio || !grant.route.admits_audio())
         {
             self.slices.session_status.send_modify(|status| {
                 status.error =
@@ -598,7 +621,15 @@ impl SessionCoordinator {
                 recognizer.retire();
                 return;
             }
-            let ingress = Arc::new(AudioIngress::default());
+            let ingress = Arc::new(match &st.speech {
+                SessionSpeech::Cloud(route) => route
+                    .audio_admission
+                    .as_ref()
+                    .map_or_else(AudioIngress::default, |admission| {
+                        AudioIngress::with_admission(Arc::clone(admission))
+                    }),
+                SessionSpeech::Local | SessionSpeech::Revoked => AudioIngress::default(),
+            });
             st.ingresses.insert(source, Arc::clone(&ingress));
             let selection = match st.preferences.audio.system_scope {
                 SystemAudioScope::AllSystemAudio => Ok(SystemAudioSelection::AllSystemAudio),
@@ -1528,7 +1559,7 @@ impl SessionCoordinator {
     }
 
     fn source_enabled(st: &CoordinatorInner, source: AudioSource) -> bool {
-        if matches!(st.speech, SessionSpeech::Revoked) {
+        if !st.speech.admits_audio() {
             return false;
         }
         match source {
@@ -1553,6 +1584,7 @@ impl SessionCoordinator {
         source_epoch: SourceEpoch,
     ) -> bool {
         st.lifecycle.accepts(epoch)
+            && st.speech.admits_audio()
             && st.desired_running.get(&source) == Some(&true)
             && st.source_epochs[&source] == source_epoch.raw_value()
     }

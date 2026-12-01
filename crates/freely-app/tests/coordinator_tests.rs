@@ -1305,6 +1305,87 @@ async fn cloud_speech_revocation_acknowledges_both_sources_after_they_stop() {
     assert!(!status.borrow().cloud_speech_revoked);
 }
 
+#[tokio::test]
+async fn cloud_speech_audio_admission_blocks_start_and_resume_after_signal() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = SessionCoordinator::new(
+        Arc::new(AppStateSlices::new()),
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::new(|_, _, _| panic!("cloud speech must not fall back to a local model")),
+        Arc::new(|_, _, _| MockProvider::new(vec![LlmEvent::Completed], 0)),
+    );
+    let recognizer = Arc::new(StreamingFixture {
+        opened: Semaphore::new(0),
+        closed: Semaphore::new(0),
+    });
+    let mut prefs = AppPreferences::default();
+    prefs.audio.application_bundle_id = Some("fixture-meeting".into());
+    let recipient = CloudSpeechRecipient {
+        provider: "Synthetic speech fixture".into(),
+        region: "Test".into(),
+        endpoint: "wss://example.invalid/listen".into(),
+        model_id: "fixture-model".into(),
+    };
+    let start = |revoked: Arc<AtomicBool>| {
+        let grant = CloudSpeechRoute::new(recipient.clone(), recognizer.clone())
+            .require_audio_admission(Arc::new(move || !revoked.load(Ordering::Acquire)))
+            .confirm(prefs.audio.clone());
+        coordinator.start_with_cloud_speech(
+            prefs.clone(),
+            String::new(),
+            String::new(),
+            true,
+            false,
+            grant,
+        )
+    };
+
+    assert!(!start(Arc::new(AtomicBool::new(true))));
+    assert_eq!(coordinator.phase(), SessionPhase::Idle);
+    assert!(capture.mic_starts.lock().is_empty());
+    assert!(capture.sys_starts.lock().is_empty());
+    assert_eq!(recognizer.opened.available_permits(), 0);
+
+    let revoked = Arc::new(AtomicBool::new(false));
+    assert!(start(revoked.clone()));
+    let timeout = Duration::from_secs(3);
+    tokio::time::timeout(timeout, recognizer.opened.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    coordinator.pause_or_resume_if(false);
+    tokio::time::timeout(timeout, recognizer.closed.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut status = coordinator.slices.subscribe_session_status();
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|status| {
+            status.phase == SessionPhase::Paused
+                && capture.mic_ingress.lock().is_none()
+                && capture.sys_ingress.lock().is_none()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    revoked.store(true, Ordering::Release);
+    coordinator.pause_or_resume_if(true);
+    assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    assert_eq!(coordinator.cloud_speech_recipient(), Some(recipient));
+    assert!(!status.borrow().cloud_speech_revoked);
+    coordinator.stop().await;
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    assert_eq!(capture.sys_starts.lock().len(), 1);
+    assert_eq!(recognizer.opened.available_permits(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supersession_keeps_latest_manual_intent_and_waits_for_provider_cleanup() {
     let (provider, mut requests) = ControlledProvider::new();

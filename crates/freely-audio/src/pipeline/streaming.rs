@@ -81,7 +81,14 @@ impl StreamingSpeechIo {
 impl StreamingSpeechOutput {
     /// Check before each provider write, including after a previously pending I/O operation.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || !self.ingress.is_accepting()
+        source_is_cancelled(&self.cancelled, &self.ingress)
+    }
+
+    /// An owned cancellation check for a transport body polled outside its provider task.
+    pub fn cancellation_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let cancelled = Arc::clone(&self.cancelled);
+        let ingress = Arc::clone(&self.ingress);
+        move || source_is_cancelled(&cancelled, &ingress)
     }
 
     /// Segment IDs are stable and sequences increase with source time, including across reconnects.
@@ -158,6 +165,10 @@ impl StreamingSpeechOutput {
     fn accepts(&self, source: AudioSource, stream_epoch: SourceEpoch) -> bool {
         self.source.source == source && self.source.stream_epoch == stream_epoch
     }
+}
+
+fn source_is_cancelled(cancelled: &AtomicBool, ingress: &AudioIngress) -> bool {
+    cancelled.load(Ordering::Acquire) || !ingress.is_accepting()
 }
 
 struct StreamingSpeechQueues {
@@ -258,7 +269,7 @@ impl CaptureBoundary {
 
 impl SourcePipeline {
     pub(super) fn streaming_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || !self.ingress.is_accepting()
+        source_is_cancelled(&self.cancelled, &self.ingress)
     }
 
     pub(super) async fn run_streaming(

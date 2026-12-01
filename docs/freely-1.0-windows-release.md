@@ -274,7 +274,9 @@ Use a contract fixture or an authorized operator account for cloud validation.
 Check Start without approval, a changed selection, and cancellation while
 the child is still preparing. For an approved meeting, verify **Stop cloud
 audio** closes the sources and provider before the stopped status appears.
-Check that Resume and microphone retry do not reopen the revoked route.
+Queue Begin or Resume before stopping cloud audio or ending the meeting and
+verify the separate revocation signal blocks earlier queued commands. Check that
+microphone retry does not reopen the revoked route.
 
 ### Sleep and wake
 

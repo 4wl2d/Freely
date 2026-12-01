@@ -8,7 +8,7 @@ use freely_audio::{
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{stream, Stream};
 use results::Results;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -239,7 +239,12 @@ impl YandexSpeechKitRecognizer {
         let sent_samples = Arc::new(AtomicU64::new(0));
         let sender = send_audio(send, first_pcm, normalizer, input, output);
         let receiver = async {
-            let requests = stream_requests(self.session_options(), receive, sent_samples.clone());
+            let requests = stream_requests(
+                self.session_options(),
+                receive,
+                sent_samples.clone(),
+                output.cancellation_check(),
+            );
             let (mut response, _cancel) = self.call(requests).await?;
             loop {
                 let message = time::timeout(RESPONSE_TIMEOUT, response.message())
@@ -332,16 +337,28 @@ fn stream_requests(
     options: StreamingRequest,
     receive: mpsc::Receiver<Vec<u8>>,
     sent_samples: Arc<AtomicU64>,
-) -> impl Stream<Item = StreamingRequest> {
-    let audio = stream::unfold(
-        (receive, sent_samples),
-        |(mut receive, sent_samples)| async move {
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> impl Stream<Item = StreamingRequest> + Send + 'static {
+    stream::unfold(
+        (Some(options), receive, sent_samples, cancelled),
+        |(options, mut receive, sent_samples, cancelled)| async move {
+            if cancelled() {
+                return None;
+            }
+            if let Some(options) = options {
+                return Some((options, (None, receive, sent_samples, cancelled)));
+            }
             let pcm = receive.recv().await?;
+            if cancelled() {
+                return None;
+            }
             sent_samples.fetch_add((pcm.len() / 2) as u64, Ordering::Release);
-            Some((StreamingRequest::audio(pcm), (receive, sent_samples)))
+            Some((
+                StreamingRequest::audio(pcm),
+                (None, receive, sent_samples, cancelled),
+            ))
         },
-    );
-    stream::iter([options]).chain(audio)
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -471,7 +488,9 @@ async fn flush_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use prost::Message;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn pins_exact_model_and_region_with_sensitive_service_account_authorization() {
@@ -530,7 +549,7 @@ mod tests {
         let (send, receive) = mpsc::channel(2);
         send.try_send(vec![1, 2, 3, 4]).unwrap();
         send.try_send(vec![5, 6]).unwrap();
-        let requests = stream_requests(settings, receive, sent_samples.clone());
+        let requests = stream_requests(settings, receive, sent_samples.clone(), || false);
         tokio::pin!(requests);
         assert_eq!(
             requests.next().await.unwrap().encode_to_vec(),
@@ -549,5 +568,27 @@ mod tests {
         );
         assert!(requests.next().await.is_none());
         assert_eq!(sent_samples.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
+    async fn revoked_request_body_does_not_yield_buffered_pcm_or_count_it() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&cancelled);
+        let sent_samples = Arc::new(AtomicU64::new(0));
+        let (send, receive) = mpsc::channel(2);
+        send.try_send(vec![1, 2]).unwrap();
+        let requests = stream_requests(
+            StreamingRequest::configure("general", "auto"),
+            receive,
+            sent_samples.clone(),
+            move || gate.load(Ordering::Acquire),
+        );
+        tokio::pin!(requests);
+        assert!(requests.next().await.is_some());
+
+        cancelled.store(true, Ordering::Release);
+        assert!(requests.next().await.is_none());
+        assert_eq!(sent_samples.load(Ordering::Acquire), 0);
+        assert!(send.is_closed());
     }
 }

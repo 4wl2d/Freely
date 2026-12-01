@@ -324,10 +324,7 @@ impl GoogleSpeechRecognizer {
             ))
             .map_err(|_| CloudSpeechError::Disconnected)?;
         let progress = RpcProgress::default();
-        let stream = futures_util::stream::unfold(request_stream, |mut requests| async {
-            let request = requests.recv().await?;
-            Some((request, requests))
-        });
+        let stream = stream_requests(request_stream, output.cancellation_check());
         let mut request = Request::new(stream);
         self.authorize(&mut request)?;
         let cancellation = request.cancellation_handle();
@@ -357,6 +354,25 @@ impl GoogleSpeechRecognizer {
             }
         }
     }
+}
+
+fn stream_requests(
+    requests: mpsc::Receiver<StreamingRequest>,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> impl Stream<Item = StreamingRequest> + Send + 'static {
+    futures_util::stream::unfold(
+        (requests, cancelled),
+        |(mut requests, cancelled)| async move {
+            if cancelled() {
+                return None;
+            }
+            let request = requests.recv().await?;
+            if cancelled() {
+                return None;
+            }
+            Some((request, (requests, cancelled)))
+        },
+    )
 }
 
 impl StreamingSpeechTranscribing for GoogleSpeechRecognizer {
@@ -653,6 +669,27 @@ fn redact_status(status: Status) -> CloudSpeechError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+    use std::future::Future;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[tokio::test]
+    async fn revoked_request_body_drops_pcm_arriving_during_a_pending_read() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&cancelled);
+        let (send, receive) = mpsc::channel(2);
+        let requests = stream_requests(receive, move || gate.load(Ordering::Acquire));
+        tokio::pin!(requests);
+        let next = requests.next();
+        tokio::pin!(next);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+
+        cancelled.store(true, Ordering::Release);
+        send.try_send(StreamingRequest::audio(vec![1, 2])).unwrap();
+        assert!(next.await.is_none());
+        assert!(send.is_closed());
+    }
 
     fn recognizer() -> GoogleSpeechRecognizer {
         GoogleSpeechRecognizer::new(

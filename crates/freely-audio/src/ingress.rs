@@ -1,6 +1,7 @@
 use parking_lot::Mutex;
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 pub const MAX_RING_FRAMES: usize = 256;
@@ -178,6 +179,9 @@ struct FrameMeta {
     duration_ns: u64,
 }
 
+/// A nonblocking, allocation-free check for whether a source may admit audio.
+pub type AudioAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Wait-free preallocated SPSC ring buffer per audio source.
 ///
 /// - **Zero heap allocation** on the producer audio callback (`offer`).
@@ -202,6 +206,7 @@ pub struct AudioIngress {
     failure: Mutex<Option<String>>,
     /// Serializes consumer/closer reads so `close()` from a control thread cannot race `drain_batch()`.
     consumer_guard: Mutex<()>,
+    admission: Option<AudioAdmission>,
     pub maximum_duration: f64,
     maximum_ns: u64,
 }
@@ -242,18 +247,37 @@ impl AudioIngress {
             losses: AudioLossMailbox::new(),
             failure: Mutex::new(None),
             consumer_guard: Mutex::new(()),
+            admission: None,
             maximum_duration: duration,
             maximum_ns,
         }
     }
 
+    /// Once this source observes a denied admission, its PCM stays unavailable.
+    pub fn with_admission(admission: AudioAdmission) -> Self {
+        Self {
+            admission: Some(admission),
+            ..Self::default()
+        }
+    }
+
     pub fn is_accepting(&self) -> bool {
-        self.producer_state.load(Ordering::Acquire) & CLOSED == 0
+        if self.producer_state.load(Ordering::Acquire) & CLOSED != 0 {
+            return false;
+        }
+        if self.admission.as_ref().is_some_and(|admit| !admit()) {
+            // The admission check only latches closure. The owner drains and
+            // retires the source through close(), outside the capture callback.
+            self.producer_state.fetch_or(CLOSED, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Zero-allocation realtime producer entrypoint.
     pub fn offer(&self, samples: &[f32], sample_rate: f64, timestamp: f64) {
-        if !(8_000.0..=384_000.0).contains(&sample_rate)
+        if (self.admission.is_some() && !self.is_accepting())
+            || !(8_000.0..=384_000.0).contains(&sample_rate)
             || !timestamp.is_finite()
             || samples.is_empty()
         {
@@ -535,5 +559,42 @@ pub fn mixdown_i32_interleaved(interleaved: &[i32], channels: usize, out: &mut [
             acc += interleaved[i * channels + c] as f32;
         }
         out[i] = acc * scale;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn revoked_admission_rejects_new_pcm_before_it_enters_the_ring() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let admission = Arc::clone(&allowed);
+        let ingress =
+            AudioIngress::with_admission(Arc::new(move || admission.load(Ordering::Acquire)));
+        ingress.offer(&[0.5], 16_000.0, 1.0);
+        assert_eq!(ingress.snapshot().received_frames, 1);
+
+        allowed.store(false, Ordering::Release);
+        ingress.offer(&[0.75], 16_000.0, 1.01);
+        assert_eq!(ingress.snapshot().received_frames, 1);
+        assert!(!ingress.is_accepting());
+    }
+
+    #[test]
+    fn revoked_admission_withholds_queued_pcm_and_cannot_reopen() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let admission = Arc::clone(&allowed);
+        let ingress =
+            AudioIngress::with_admission(Arc::new(move || admission.load(Ordering::Acquire)));
+        ingress.offer(&[0.5], 16_000.0, 1.0);
+        assert!(ingress.snapshot().queued_seconds > 0.0);
+
+        allowed.store(false, Ordering::Release);
+        assert!(ingress.drain_batch().frames.is_empty());
+        allowed.store(true, Ordering::Release);
+        assert!(!ingress.is_accepting());
+        assert!(ingress.drain_batch().frames.is_empty());
     }
 }

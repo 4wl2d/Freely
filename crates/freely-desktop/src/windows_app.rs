@@ -1605,7 +1605,7 @@ impl SetupWindow {
             // The child acquires the same writer for its exact settings and
             // scoped credential read. Release it before scheduling spawn.
             drop(settings_lock.take());
-            Ok(Meeting::start_isolated(revision, speech, &desktop.runtime))
+            Meeting::start_isolated(revision, speech, &desktop.runtime)
         } else if let Some(grant) = grant {
             Meeting::start_cloud(
                 capture,

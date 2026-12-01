@@ -2,6 +2,7 @@ pub(super) mod cloud_consent;
 pub(super) mod isolated;
 mod observation;
 mod process;
+mod revocation;
 mod wire;
 
 pub(super) use freely_desktop::windows_session::{MeetingAnswers, ScreenApproval};
@@ -90,13 +91,13 @@ impl Meeting {
         revision: [u8; 32],
         speech: cloud_consent::SpeechStart,
         runtime: &Handle,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(None)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
                 revision, speech, runtime,
-            )),
-        })
+            )?),
+        }))
     }
 
     pub(super) fn slices(&self) -> &AppStateSlices {

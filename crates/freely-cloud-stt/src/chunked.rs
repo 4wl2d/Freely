@@ -7,14 +7,16 @@ use freely_audio::{
 };
 use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::{CloudSpeechError, SttError};
+use futures_util::{stream, Stream};
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION},
     multipart::{Form, Part},
-    Client, Response,
+    Body, Client, Response,
 };
 use serde::Deserialize;
 use std::{
     future::{poll_fn, Future},
+    io,
     task::Poll,
     time::Duration,
 };
@@ -37,6 +39,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const UPLOAD_CHUNK_BYTES: usize = 16 * 1024;
 const TIMESTAMP_ROUNDING_SECS: f64 = 0.050;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,18 +204,26 @@ impl ChunkedSpeechRecognizer {
     /// operation. Call only after approval of the recipient and potential charge.
     pub async fn verify_with_synthetic_audio(&self) -> Result<(), CloudSpeechError> {
         let wave = utterance::synthetic_probe_wave();
-        self.submit(wave, 0.5).await.map(|_| ())
+        self.submit(wave, 0.5, None).await.map(|_| ())
     }
 
     async fn submit(
         &self,
         audio: Vec<u8>,
         duration: f64,
+        output: Option<&StreamingSpeechOutput>,
     ) -> Result<Option<(String, f64, f64)>, CloudSpeechError> {
-        let file = Part::bytes(audio)
-            .file_name("utterance.wav")
-            .mime_str("audio/wav")
-            .map_err(|_| CloudSpeechError::Configuration)?;
+        let file = match output {
+            Some(output) => {
+                let len = audio.len() as u64;
+                let body = Body::wrap_stream(wav_chunks(audio, output.cancellation_check()));
+                Part::stream_with_length(body, len)
+            }
+            None => Part::bytes(audio),
+        }
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .map_err(|_| CloudSpeechError::Configuration)?;
         let form = match self.profile {
             ChunkedSpeechProfile::AzureFast => azure::multipart(
                 file,
@@ -296,7 +307,7 @@ impl ChunkedSpeechRecognizer {
         let mut sequence = 0u64;
         while let Some(chunk) = ready.recv().await {
             let start_time = chunk.start_seconds;
-            let request = self.submit(chunk.wave, chunk.duration_seconds);
+            let request = self.submit(chunk.wave, chunk.duration_seconds, Some(output));
             tokio::pin!(request);
             let result = poll_fn(|cx| {
                 if output.is_cancelled() {
@@ -341,6 +352,72 @@ impl StreamingSpeechTranscribing for ChunkedSpeechRecognizer {
             )?;
             Ok(())
         })
+    }
+}
+
+fn wav_chunks(
+    audio: Vec<u8>,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static {
+    let mut offset = 0;
+    // Reqwest may poll the multipart body independently of the source task.
+    stream::iter(std::iter::from_fn(move || {
+        if offset == audio.len() {
+            return None;
+        }
+        let end = (offset + UPLOAD_CHUNK_BYTES).min(audio.len());
+        let bytes = (!cancelled()).then(|| audio[offset..end].to_vec());
+        if let Some(bytes) = bytes.filter(|_| !cancelled()) {
+            offset = end;
+            return Some(Ok(bytes));
+        }
+        offset = audio.len();
+        Some(Err(io::ErrorKind::Interrupted.into()))
+    }))
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[tokio::test]
+    async fn wav_upload_aborts_before_yielding_the_next_chunk_after_revocation() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&stopped);
+        let upload = wav_chunks(vec![7; UPLOAD_CHUNK_BYTES + 1], move || {
+            gate.load(Ordering::Acquire)
+        });
+        tokio::pin!(upload);
+        assert_eq!(
+            upload.next().await.unwrap().unwrap(),
+            vec![7; UPLOAD_CHUNK_BYTES]
+        );
+
+        stopped.store(true, Ordering::Release);
+        let error = upload.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(upload.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_admitted_wav_upload_yields_exactly_the_declared_bytes() {
+        let mut audio = vec![7; UPLOAD_CHUNK_BYTES];
+        audio.extend_from_slice(&[8, 9]);
+        let chunks = wav_chunks(audio.clone(), || false);
+        let received: Vec<_> = chunks.collect().await;
+        assert_eq!(
+            received
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap()
+                .concat(),
+            audio
+        );
     }
 }
 

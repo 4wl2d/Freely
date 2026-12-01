@@ -178,13 +178,16 @@ impl Meeting {
         let (coordinator, screen, transcription_only) =
             Self::make_coordinator(capture, transcriber, answers);
         let _runtime = runtime.enter();
-        coordinator.start_with_cloud_speech(
-            preferences,
-            context.notes,
-            context.pinned_facts,
-            transcription_only,
-            false,
-            grant,
+        anyhow::ensure!(
+            coordinator.start_with_cloud_speech(
+                preferences,
+                context.notes,
+                context.pinned_facts,
+                transcription_only,
+                false,
+                grant,
+            ),
+            "Cloud audio approval is no longer active."
         );
         let observer = power::Observer::start(power_epoch, Arc::clone(&coordinator), runtime);
         Ok(Arc::new(Self {
