@@ -181,12 +181,52 @@ jobs:
 
       - name: Start macOS app from mounted package
         if: runner.os == 'macOS'
+        id: macos-launch
         shell: bash
+        env:
+          FREELY_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           mount="$(mktemp -d "$RUNNER_TEMP/freely-mounted.XXXXXX")"
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" dist/Freely-1.0.0-macos-arm64.dmg
           app="$mount/Freely.app"
           launcher="$app/Contents/MacOS/Freely"
+          profile="$HOME/Library/Application Support/Freely/Desktop/settings.json"
+          fresh_profile=false
+          if [[ ! -e "$profile" && ! -L "$profile" ]]; then
+            fresh_profile=true
+          fi
+          capture_first_run() {
+            local current="$1" panel_pid host_pid revision evidence png after
+            if [[ "$FREELY_CI_RUNNER_ENVIRONMENT" != github-hosted ]]; then
+              echo "First-run window evidence requires a GitHub-hosted runner."
+              return 1
+            fi
+            if [[ "$fresh_profile" != true || -e "$profile" || -L "$profile" ]]; then
+              echo "The Freely Desktop profile is not fresh."
+              return 1
+            fi
+            if ! jq -e '.session_pid == null and .display_share.active == false' <<<"$current" >/dev/null; then
+              echo "Freely is not showing idle first-run preparation."
+              return 1
+            fi
+            panel_pid="$(jq -er '.panel_pid | select(. > 0)' <<<"$current")" || return 1
+            host_pid="$(jq -er '.host_pid | select(. > 0)' <<<"$current")" || return 1
+            revision="$(jq -er '.revision | numbers' <<<"$current")" || return 1
+            evidence="$(mktemp -d "$RUNNER_TEMP/freely-first-run.XXXXXX")" || return 1
+            png="$evidence/Freely-first-run.png"
+            /usr/bin/swift script/capture_macos_ci_window.swift "$panel_pid" \
+              "$app/Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel" "$png" || return 1
+            after="$("$launcher" --status)" || return 1
+            if [[ -e "$profile" || -L "$profile" ]] ||
+              ! jq -e --argjson panel "$panel_pid" --argjson host "$host_pid" --argjson rev "$revision" \
+                '.visible == true and .panel_pid == $panel and .host_pid == $host and .revision == $rev
+                 and .session_pid == null and .display_share.active == false' <<<"$after" >/dev/null; then
+              echo "Freely's active panel or first-run profile changed during capture."
+              return 1
+            fi
+            [[ -s "$png" ]] || return 1
+            printf 'first_run_png=%s\n' "$png" >> "$GITHUB_OUTPUT"
+          }
           cleanup() {
             "$launcher" --quit || true
             for ((attempt=0; attempt < 5; attempt++)); do
@@ -200,7 +240,9 @@ jobs:
           codesign --verify --deep --strict "$app"
           open -n "$app"
           for ((attempt=0; attempt < 20; attempt++)); do
-            if "$launcher" --status | jq -e '.visible == true and .panel_pid > 0'; then
+            if status="$("$launcher" --status)" && jq -e '.visible == true and .panel_pid > 0' <<<"$status"; then
+              capture_first_run "$status" ||
+                echo "::notice::Optional macOS first-run window image was not collected."
               trap - EXIT
               cleanup
               exit 0
@@ -209,6 +251,15 @@ jobs:
           done
           echo "Freely never reported a visible panel" >&2
           exit 1
+
+      - name: Store macOS first-run window evidence
+        if: runner.os == 'macOS' && steps.macos-launch.outputs.first_run_png != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-first-run-${{ matrix.runner }}
+          path: ${{ steps.macos-launch.outputs.first_run_png }}
+          if-no-files-found: ignore
 
       - name: Smoke test installed app and native runtime
         if: runner.os == 'Windows'
