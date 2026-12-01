@@ -302,8 +302,8 @@ pub(super) fn render(
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Grok Build"))
         .child(style.control(cx, "grok-build-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_grok_build_settings))
         .child(style.muted(style.t(
-            "Freely uses the account signed in to the official Grok Build client on this PC. The client keeps your sign-in. Changing that account in Grok Build affects future requests.",
-            "Freely использует аккаунт официального клиента Grok Build на этом компьютере. Входом управляет клиент. Смена аккаунта в Grok Build влияет на последующие запросы.",
+            "The official Grok Build client manages a separate sign-in for Freely.",
+            "Официальный клиент Grok Build управляет отдельным входом для Freely.",
         )))
         .when_some(desktop.settings.grok_build_answer.as_ref(), |card, saved| {
             card.child(style.muted(format!("{} · {}", style.t("Selected model", "Выбранная модель"), saved.model)))

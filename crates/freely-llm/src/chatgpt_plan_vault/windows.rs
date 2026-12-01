@@ -185,7 +185,7 @@ fn open_record(
     Ok(Some(file))
 }
 
-pub(super) fn prepare_private_directory(directory: &Path) -> Result<File, ChatGptPlanVaultError> {
+pub(crate) fn prepare_private_directory(directory: &Path) -> Result<File, ChatGptPlanVaultError> {
     let parent = directory.parent().ok_or(ChatGptPlanVaultError)?;
     check_local_ancestors(parent, false)?;
     let path = wide_path(directory)?;
@@ -198,6 +198,22 @@ pub(super) fn prepare_private_directory(directory: &Path) -> Result<File, ChatGp
         }
     }
 
+    open_private_directory(directory, &descriptor)
+}
+
+pub(crate) fn verify_private_directory(directory: &Path) -> Result<File, ChatGptPlanVaultError> {
+    let parent = directory.parent().ok_or(ChatGptPlanVaultError)?;
+    check_local_ancestors(parent, false)?;
+    open_private_directory(
+        directory,
+        &PrivateDescriptor::new(&current_user_sid()?, "OICI")?,
+    )
+}
+
+fn open_private_directory(
+    directory: &Path,
+    descriptor: &PrivateDescriptor,
+) -> Result<File, ChatGptPlanVaultError> {
     let handle = OpenOptions::new()
         .read(true)
         .access_mode(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)

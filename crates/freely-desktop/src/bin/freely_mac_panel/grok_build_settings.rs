@@ -240,8 +240,8 @@ pub(super) fn render(
         .child(div().id("grok-build-settings-content")
             .flex().flex_col().flex_1().min_h_0().gap_3().overflow_y_scroll()
             .child(tr(
-                "Grok Build uses the account signed in to the official client on this Mac.",
-                "Grok Build использует аккаунт, открытый в официальном клиенте на этом Mac.",
+                "The official Grok Build client manages a separate sign-in for Freely.",
+                "Официальный клиент Grok Build управляет отдельным входом для Freely.",
             ))
             .when_some(settings.selected(), |body, selected| {
                 body.child(format!("{} · {}", tr("Enabled model", "Подключённая модель"), selected.model))

@@ -7,6 +7,8 @@ mod windows;
 pub use macos::MacChatGptPlanVault;
 #[cfg(target_os = "windows")]
 pub use windows::WindowsChatGptPlanVault;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{prepare_private_directory, verify_private_directory};
 
 use crate::{ChatGptPlanVaultError, ChatGptStoredPlan};
 use std::fs::{self, File, Metadata, OpenOptions};

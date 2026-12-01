@@ -28,7 +28,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 #[cfg(target_os = "windows")]
 #[path = "grok_windows.rs"]
@@ -223,6 +223,7 @@ pub struct GrokBuildRuntime {
     pub executable: PathBuf,
     pub auth_file: PathBuf,
     pub temporary_root: PathBuf,
+    desktop_account: bool,
     cached_account: Arc<Mutex<Option<CachedAccount>>>,
     account_lookup: Arc<AsyncMutex<()>>,
 }
@@ -238,6 +239,7 @@ impl GrokBuildRuntime {
             executable,
             auth_file,
             temporary_root,
+            desktop_account: false,
             cached_account: Arc::new(Mutex::new(None)),
             account_lookup: Arc::new(AsyncMutex::new(())),
         }
@@ -249,7 +251,7 @@ impl GrokBuildRuntime {
 
     /// Locate the default launcher placed by the official native installer.
     /// Desktop setup never searches inherited PATH or launches an installer.
-    pub fn desktop_installation(temporary_root: PathBuf) -> Result<Self, GrokBuildError> {
+    pub fn desktop_installation(directory: PathBuf) -> Result<Self, GrokBuildError> {
         let home = dirs::home_dir().ok_or(GrokBuildError::NotInstalled)?;
         let config = home.join(".grok");
         let filename = if cfg!(target_os = "windows") {
@@ -262,11 +264,17 @@ impl GrokBuildRuntime {
             return Err(GrokBuildError::NotInstalled);
         }
         let executable = fs::canonicalize(executable).map_err(|_| GrokBuildError::NotInstalled)?;
-        Ok(Self::new(
+        Ok(Self::with_desktop_account(executable, &directory))
+    }
+
+    fn with_desktop_account(executable: PathBuf, directory: &Path) -> Self {
+        let mut runtime = Self::new(
             executable,
-            config.join("auth.json"),
-            temporary_root,
-        ))
+            directory.join("GrokBuildAccount").join("auth.json"),
+            directory.join("GrokRuns"),
+        );
+        runtime.desktop_account = true;
+        runtime
     }
 
     pub fn installed_in(temporary_root: PathBuf) -> Result<Self, GrokBuildError> {
@@ -362,6 +370,7 @@ impl GrokBuildRuntime {
         deadline: Instant,
         output: Option<&RequestOutput>,
     ) -> Result<GrokBuildAccount, LlmError> {
+        self.check_desktop_account(true)?;
         let deadline = deadline.min(Instant::now() + Duration::from_secs(20));
         let _lookup = tokio::select! {
             biased;
@@ -408,7 +417,56 @@ impl GrokBuildRuntime {
 
     /// The current native CLI documents browser OAuth as the default for login.
     pub async fn desktop_sign_in(&self) -> Result<GrokBuildAccount, GrokBuildError> {
+        self.prepare_desktop_account()?;
         self.sign_in_with(&["login".into()]).await
+    }
+
+    fn prepare_desktop_account(&self) -> Result<(), GrokBuildError> {
+        if !self.desktop_account {
+            return Ok(());
+        }
+        let directory = self
+            .auth_file
+            .parent()
+            .ok_or(GrokBuildError::RequestFailed)?;
+        if matches!(fs::symlink_metadata(directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            #[cfg(target_os = "windows")]
+            crate::chatgpt_plan_vault::prepare_private_directory(directory)
+                .map_err(|_| GrokBuildError::RequestFailed)?;
+            #[cfg(not(target_os = "windows"))]
+            if create_subdirectory(directory).is_err() && fs::symlink_metadata(directory).is_err() {
+                return Err(GrokBuildError::RequestFailed);
+            }
+        }
+        self.check_desktop_account(false)
+    }
+
+    fn check_desktop_account(&self, signed_in: bool) -> Result<(), GrokBuildError> {
+        if !self.desktop_account {
+            return Ok(());
+        }
+        // The CLI owns the auth file. Freely only checks the location and
+        // permissions, then selects it through GROK_AUTH_PATH. Every child
+        // still gets a temporary GROK_HOME for config and session data.
+        let directory = self
+            .auth_file
+            .parent()
+            .ok_or(GrokBuildError::RequestFailed)?;
+        let metadata =
+            desktop_account_metadata(directory)?.ok_or(GrokBuildError::SignInRequired)?;
+        if !metadata.is_dir() {
+            return Err(GrokBuildError::RequestFailed);
+        }
+        #[cfg(target_os = "windows")]
+        crate::chatgpt_plan_vault::verify_private_directory(directory)
+            .map_err(|_| GrokBuildError::RequestFailed)?;
+        match desktop_account_metadata(&self.auth_file)? {
+            Some(file) if file.is_file() => Ok(()),
+            None if signed_in => Err(GrokBuildError::SignInRequired),
+            None => Ok(()),
+            Some(_) => Err(GrokBuildError::RequestFailed),
+        }
     }
 
     async fn sign_in_with(&self, args: &[String]) -> Result<GrokBuildAccount, GrokBuildError> {
@@ -528,6 +586,7 @@ impl GrokBuildRuntime {
             ];
 
             let mut parser = GrokBuildStreamParser::default();
+            self.check_desktop_account(true)?;
             let code = self
                 .run_in_workspace(&home, &work, &args, deadline, output, |line| {
                     let events = parser.consume(line)?;
@@ -873,6 +932,34 @@ fn create_subdirectory(path: &Path) -> Result<(), GrokBuildError> {
     result.map_err(|_| GrokBuildError::RequestFailed)
 }
 
+fn desktop_account_metadata(path: &Path) -> Result<Option<fs::Metadata>, GrokBuildError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if private_desktop_account_entry(&metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(GrokBuildError::RequestFailed),
+    }
+}
+
+fn private_desktop_account_entry(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), GrokBuildError> {
     use std::io::Write as _;
     let mut options = fs::OpenOptions::new();
@@ -999,5 +1086,80 @@ impl LlmProviding for SelectedLlmProvider {
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.inner.cancel_all()
+    }
+}
+
+#[cfg(all(test, any(unix, target_os = "windows")))]
+mod desktop_account_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_requires_its_own_cli_credentials_in_ephemeral_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let default_home = root.path().join(".grok");
+        fs::create_dir(&default_home).unwrap();
+        let default_auth = default_home.join("auth.json");
+        write_private_file(&default_auth, b"default-profile-marker").unwrap();
+
+        let data = root.path().join("Desktop");
+        fs::create_dir(&data).unwrap();
+        let runtime = GrokBuildRuntime::with_desktop_account(root.path().join("grok"), &data);
+        assert!(matches!(
+            runtime.check_desktop_account(true),
+            Err(GrokBuildError::SignInRequired)
+        ));
+        runtime.prepare_desktop_account().unwrap();
+        assert!(matches!(
+            runtime.check_desktop_account(true),
+            Err(GrokBuildError::SignInRequired)
+        ));
+        write_private_file(&runtime.auth_file, b"desktop-profile-marker").unwrap();
+        runtime.check_desktop_account(true).unwrap();
+
+        let inherited = [
+            (
+                "GROK_AUTH_PATH".to_string(),
+                default_auth.display().to_string(),
+            ),
+            ("GROK_HOME".to_string(), default_home.display().to_string()),
+            ("XAI_API_KEY".to_string(), "test-key".to_string()),
+        ]
+        .into();
+        let run = runtime.create_temp_workspace().unwrap();
+        let run_home = run.0.join("home");
+        let env =
+            GrokBuildRuntime::sanitized_environment(&run_home, &runtime.auth_file, &inherited);
+        assert_eq!(
+            env.get("GROK_AUTH_PATH"),
+            Some(&runtime.auth_file.display().to_string())
+        );
+        assert_eq!(env.get("GROK_HOME"), Some(&run_home.display().to_string()));
+        assert!(!env.contains_key("XAI_API_KEY"));
+        assert!(!run_home.join("auth.json").exists());
+        drop(run);
+        assert_eq!(fs::read(default_auth).unwrap(), b"default-profile-marker");
+        assert_eq!(
+            fs::read(&runtime.auth_file).unwrap(),
+            b"desktop-profile-marker"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_rejects_a_credential_link_to_the_default_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = GrokBuildRuntime::with_desktop_account(root.path().join("grok"), root.path());
+        runtime.prepare_desktop_account().unwrap();
+        let default_auth = root.path().join("default-auth.json");
+        write_private_file(&default_auth, b"default-profile-marker").unwrap();
+        std::os::unix::fs::symlink(default_auth, &runtime.auth_file).unwrap();
+        assert!(matches!(
+            runtime.check_desktop_account(true),
+            Err(GrokBuildError::RequestFailed)
+        ));
+        assert!(matches!(
+            runtime.prepare_desktop_account(),
+            Err(GrokBuildError::RequestFailed)
+        ));
     }
 }

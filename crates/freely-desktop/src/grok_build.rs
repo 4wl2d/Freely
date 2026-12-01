@@ -27,7 +27,7 @@ pub enum DesktopGrokBuildError {
     ReloadRequired,
 }
 
-/// Uses the account signed in through the locally installed Grok Build CLI.
+/// Uses a separate Freely account profile managed by the installed Grok Build CLI.
 /// A failure never changes the model, account, or billing route. Provider
 /// usage and any account-enabled additional charges apply to the sample.
 pub struct DesktopGrokBuild {
@@ -50,7 +50,7 @@ pub struct DesktopGrokBuildCommit {
 impl DesktopGrokBuild {
     /// Find the default native install. This reads the installation path only.
     pub fn installed(directory: PathBuf) -> Result<Self, DesktopGrokBuildError> {
-        let runtime = GrokBuildRuntime::desktop_installation(directory.join("GrokRuns"))?;
+        let runtime = GrokBuildRuntime::desktop_installation(directory.clone())?;
         Ok(Self {
             store: DesktopSettingsStore::new(directory),
             runtime,
@@ -149,7 +149,7 @@ impl DesktopGrokBuild {
         Ok(self.provider(configuration(&expected.model, preferences), budget))
     }
 
-    /// Stop selecting the route in Freely. Other apps keep the CLI's login.
+    /// Stop selecting this account profile as the Freely answer route.
     pub fn disconnect(
         &self,
         expected: &GrokBuildAnswerSettings,
