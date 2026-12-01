@@ -1,10 +1,14 @@
 #[cfg(target_os = "windows")]
 mod job;
 mod protocol;
+#[cfg(all(target_os = "windows", feature = "whisper-local"))]
+mod whisper;
+
+#[cfg(all(target_os = "windows", feature = "whisper-local"))]
+pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG};
 
 #[cfg(target_os = "windows")]
 use crate::OrtInt8TdtEngine;
-#[cfg(target_os = "windows")]
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
 #[cfg(target_os = "windows")]
@@ -29,6 +33,10 @@ pub const ORT_WORKER_FLAG: &str = "--internal-ort-worker";
 #[cfg(target_os = "windows")]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(any(all(target_os = "windows", feature = "whisper-local"), test))]
+const WHISPER_MAX_MODEL_SAMPLES: usize = 30 * freely_stt::tdt::SAMPLE_RATE;
+#[cfg(all(target_os = "windows", feature = "whisper-local"))]
+const WHISPER_DECODE_TIMEOUT: Duration = Duration::from_secs(45);
 const CANCEL_GRACE: Duration = Duration::from_millis(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -49,7 +57,7 @@ impl PipeBridge {
         let (reader, replies) = mpsc::sync_channel(1);
         let failures = reader.clone();
         let write = thread::Builder::new()
-            .name("freely-ort-pipe-out".into())
+            .name("freely-speech-pipe-out".into())
             .spawn(move || {
                 for message in writer {
                     if let Err(error) = write_request(&mut input, message) {
@@ -59,7 +67,7 @@ impl PipeBridge {
                 }
             })?;
         let read = thread::Builder::new()
-            .name("freely-ort-pipe-in".into())
+            .name("freely-speech-pipe-in".into())
             .spawn(move || loop {
                 let reply = read_reply(&mut output);
                 let failed = reply.is_err();
@@ -88,7 +96,7 @@ impl PipeBridge {
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "ONNX worker deadline elapsed",
+                    "speech worker deadline elapsed",
                 ));
             }
             match self.replies.recv_timeout(remaining.min(POLL_INTERVAL)) {
@@ -143,7 +151,7 @@ fn wait_ready(
     match response.kind {
         READY => Ok(()),
         FAILED => Err(io::Error::other(
-            "ONNX worker could not load the verified local model",
+            "speech worker could not load the verified local model",
         )),
         _ => Err(invalid_protocol()),
     }
@@ -153,6 +161,7 @@ fn decode(
     bridge: &PipeBridge,
     id: u64,
     samples: &[f32],
+    timeout: Duration,
     cancelled: impl Fn() -> bool,
     stopping: impl Fn() -> bool,
 ) -> io::Result<Result<SpeechHypothesis, SttError>> {
@@ -163,7 +172,7 @@ fn decode(
         id,
         samples: samples.to_vec(),
     })?;
-    let decode_deadline = Instant::now() + DECODE_TIMEOUT;
+    let decode_deadline = Instant::now() + timeout;
     let mut cancel_deadline = None;
     let response = bridge.receive(|| {
         if stopping() {
@@ -186,7 +195,7 @@ fn decode(
         }
         CANCELLED if response.payload.is_empty() => Err(SttError::Cancelled),
         FAILED if response.payload.is_empty() => Err(SttError::InferenceFailed(
-            "ONNX worker inference failed".into(),
+            "speech worker inference failed".into(),
         )),
         _ => return Err(invalid_protocol()),
     };
@@ -198,16 +207,58 @@ fn decode(
 }
 
 #[cfg(target_os = "windows")]
+enum WorkerBackend {
+    Ort,
+    #[cfg(feature = "whisper-local")]
+    Whisper {
+        model_id: String,
+        language: Option<String>,
+    },
+}
+
+#[cfg(target_os = "windows")]
+impl WorkerBackend {
+    fn spawn(&self, executable: &Path, model_root: &Path) -> io::Result<JobChild> {
+        match self {
+            Self::Ort => JobChild::spawn(executable, model_root, ORT_WORKER_FLAG, &[]),
+            #[cfg(feature = "whisper-local")]
+            Self::Whisper { model_id, language } => {
+                let mut arguments = vec![model_id.as_str()];
+                arguments.extend(language.as_deref());
+                JobChild::spawn(executable, model_root, WHISPER_WORKER_FLAG, &arguments)
+            }
+        }
+    }
+
+    fn max_samples(&self) -> usize {
+        match self {
+            Self::Ort => MAX_MODEL_SAMPLES,
+            #[cfg(feature = "whisper-local")]
+            Self::Whisper { .. } => WHISPER_MAX_MODEL_SAMPLES,
+        }
+    }
+
+    fn decode_timeout(&self) -> Duration {
+        match self {
+            Self::Ort => DECODE_TIMEOUT,
+            #[cfg(feature = "whisper-local")]
+            Self::Whisper { .. } => WHISPER_DECODE_TIMEOUT,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct WorkerProcess {
     child: JobChild,
     bridge: Option<PipeBridge>,
     next_id: u64,
+    decode_timeout: Duration,
 }
 
 #[cfg(target_os = "windows")]
 impl WorkerProcess {
-    fn spawn(executable: &Path, model_root: &Path) -> io::Result<Self> {
-        let mut child = JobChild::spawn(executable, model_root, ORT_WORKER_FLAG)?;
+    fn spawn(executable: &Path, model_root: &Path, backend: &WorkerBackend) -> io::Result<Self> {
+        let mut child = backend.spawn(executable, model_root)?;
         let input = child.child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let output = child.child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let bridge = PipeBridge::start(output, input)?;
@@ -215,6 +266,7 @@ impl WorkerProcess {
             child,
             bridge: Some(bridge),
             next_id: 1,
+            decode_timeout: backend.decode_timeout(),
         })
     }
 
@@ -238,7 +290,14 @@ impl WorkerProcess {
     ) -> io::Result<Result<SpeechHypothesis, SttError>> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or_else(invalid_protocol)?;
-        decode(self.bridge(), id, samples, cancelled, stopping)
+        decode(
+            self.bridge(),
+            id,
+            samples,
+            self.decode_timeout,
+            cancelled,
+            stopping,
+        )
     }
 }
 
@@ -248,36 +307,36 @@ impl Drop for WorkerProcess {
         if let Some(mut bridge) = self.bridge.take() {
             bridge.disconnect();
             if self.child.stop() && !bridge.join() {
-                tracing::warn!("ONNX worker pipes did not close after process termination");
+                tracing::warn!("speech worker pipes did not close after process termination");
             }
         }
     }
 }
 
-/// One supervised ONNX Runtime process per speech engine, shared across audio sources.
 #[cfg(target_os = "windows")]
-pub struct OrtProcessEngine {
+struct ProcessEngine {
     model_root: PathBuf,
     executable: PathBuf,
+    backend: WorkerBackend,
     worker: Mutex<Option<WorkerProcess>>,
     pid: AtomicU32,
     unloads: AtomicUsize,
 }
 
 #[cfg(target_os = "windows")]
-impl OrtProcessEngine {
-    pub fn new(model_root: impl AsRef<Path>, executable: impl AsRef<Path>) -> Self {
+impl ProcessEngine {
+    fn new(model_root: &Path, executable: &Path, backend: WorkerBackend) -> Self {
         Self {
-            model_root: model_root.as_ref().to_path_buf(),
-            executable: executable.as_ref().to_path_buf(),
+            model_root: model_root.to_path_buf(),
+            executable: executable.to_path_buf(),
+            backend,
             worker: Mutex::new(None),
             pid: AtomicU32::new(0),
             unloads: AtomicUsize::new(0),
         }
     }
 
-    /// The worker being loaded or serving inference, without locking the engine.
-    pub fn worker_pid(&self) -> Option<u32> {
+    fn worker_pid(&self) -> Option<u32> {
         let pid = self.pid.load(Ordering::Acquire);
         (pid != 0).then_some(pid)
     }
@@ -303,7 +362,7 @@ impl OrtProcessEngine {
             return Ok(());
         }
         self.remove_worker(worker);
-        let active = WorkerProcess::spawn(&self.executable, &self.model_root)
+        let active = WorkerProcess::spawn(&self.executable, &self.model_root, &self.backend)
             .map_err(|error| SttError::LoadFailed(error.to_string()))?;
         self.pid.store(active.child.child.id(), Ordering::Release);
         let loaded = active.wait_until_ready(&aborted);
@@ -325,7 +384,7 @@ impl OrtProcessEngine {
 }
 
 #[cfg(target_os = "windows")]
-impl SpeechEngine for OrtProcessEngine {
+impl ProcessEngine {
     fn ensure_loaded(&self) -> Result<(), SttError> {
         self.ensure_worker(&mut self.worker.lock(), || self.unloading())
     }
@@ -352,10 +411,6 @@ impl SpeechEngine for OrtProcessEngine {
         false
     }
 
-    fn backend_name(&self) -> &'static str {
-        "onnx-process-int8-tdt-v3"
-    }
-
     fn transcribe(
         &self,
         samples: &[f32],
@@ -366,9 +421,10 @@ impl SpeechEngine for OrtProcessEngine {
         if cancelled() || stopping() {
             return Err(SttError::Cancelled);
         }
-        if samples.is_empty() || samples.len() > MAX_MODEL_SAMPLES {
+        let max_samples = self.backend.max_samples();
+        if samples.is_empty() || samples.len() > max_samples {
             return Err(SttError::InvalidWindow(format!(
-                "expected 1..={MAX_MODEL_SAMPLES} samples, got {}",
+                "expected 1..={max_samples} samples, got {}",
                 samples.len()
             )));
         }
@@ -389,6 +445,57 @@ impl SpeechEngine for OrtProcessEngine {
     }
 }
 
+/// One supervised ONNX Runtime process per speech engine, shared across audio sources.
+#[cfg(target_os = "windows")]
+pub struct OrtProcessEngine(ProcessEngine);
+
+#[cfg(target_os = "windows")]
+impl OrtProcessEngine {
+    pub fn new(model_root: impl AsRef<Path>, executable: impl AsRef<Path>) -> Self {
+        Self(ProcessEngine::new(
+            model_root.as_ref(),
+            executable.as_ref(),
+            WorkerBackend::Ort,
+        ))
+    }
+
+    /// The worker being loaded or serving inference, without locking the engine.
+    pub fn worker_pid(&self) -> Option<u32> {
+        self.0.worker_pid()
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl SpeechEngine for OrtProcessEngine {
+    fn ensure_loaded(&self) -> Result<(), SttError> {
+        self.0.ensure_loaded()
+    }
+
+    fn ensure_loaded_with_cancel(&self, cancel: &AtomicBool) -> Result<(), SttError> {
+        self.0.ensure_loaded_with_cancel(cancel)
+    }
+
+    fn unload(&self) {
+        self.0.unload();
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.0.is_loaded()
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "onnx-process-int8-tdt-v3"
+    }
+
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.0.transcribe(samples, cancel)
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn run_ort_worker(model_root: impl AsRef<Path>) -> Result<(), SttError> {
     let model_root = model_root.as_ref();
@@ -401,7 +508,7 @@ pub fn run_ort_worker(model_root: impl AsRef<Path>) -> Result<(), SttError> {
     }
     let engine = OrtInt8TdtEngine::new(model_root)
         .map_err(|error| SttError::LoadFailed(error.to_string()))?;
-    serve(io::stdin(), io::stdout().lock(), &engine)
+    serve(io::stdin(), io::stdout().lock(), &engine, MAX_MODEL_SAMPLES)
 }
 
 #[cfg(test)]

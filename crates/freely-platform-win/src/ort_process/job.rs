@@ -21,12 +21,17 @@ pub(super) struct JobChild {
 }
 
 impl JobChild {
-    pub fn spawn(executable: &Path, model_root: &Path, flag: &str) -> io::Result<Self> {
+    pub fn spawn(
+        executable: &Path,
+        model_root: &Path,
+        flag: &str,
+        arguments: &[&str],
+    ) -> io::Result<Self> {
         let executable = executable.canonicalize()?;
         if executable != std::env::current_exe()?.canonicalize()? || !model_root.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ONNX worker requires Freely's current executable and an absolute model directory",
+                "speech worker requires Freely's current executable and an absolute model directory",
             ));
         }
         let directory = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -34,6 +39,7 @@ impl JobChild {
         command
             .arg(flag)
             .arg(model_root)
+            .args(arguments)
             .current_dir(directory)
             .env_clear()
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -75,7 +81,7 @@ impl JobChild {
             let _ = self.child.try_wait();
             return true;
         }
-        tracing::warn!("ONNX worker did not acknowledge process termination");
+        tracing::warn!("speech worker did not acknowledge process termination");
         false
     }
 }

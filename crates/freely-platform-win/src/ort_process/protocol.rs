@@ -1,4 +1,3 @@
-use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::{SpeechEngine, SttError};
 use parking_lot::Mutex;
 use std::io::{self, Read, Write};
@@ -16,7 +15,6 @@ pub(super) const CANCELLED: u8 = 6;
 pub(super) const FAILED: u8 = 7;
 const HEADER_BYTES: usize = 13;
 const PCM_CHUNK_BYTES: usize = 16 * 1024;
-const MAX_PCM_BYTES: usize = MAX_MODEL_SAMPLES * size_of::<f32>();
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 struct Header {
@@ -38,7 +36,7 @@ pub(super) enum Request {
 }
 
 pub(super) fn invalid_protocol() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid ONNX worker message")
+    io::Error::new(io::ErrorKind::InvalidData, "invalid speech worker message")
 }
 
 fn read_header(reader: &mut impl Read, limit: usize) -> io::Result<Header> {
@@ -129,10 +127,11 @@ fn read_requests(
     mut reader: impl Read,
     requests: &mpsc::SyncSender<DecodeJob>,
     active: &ActiveDecode,
+    max_pcm_bytes: usize,
 ) -> io::Result<()> {
     let mut last_id = 0;
     loop {
-        let header = read_header(&mut reader, MAX_PCM_BYTES)?;
+        let header = read_header(&mut reader, max_pcm_bytes)?;
         match header.kind {
             DECODE
                 if header.id > last_id
@@ -170,6 +169,7 @@ pub(super) fn serve(
     mut reader: impl Read + Send + 'static,
     mut writer: impl Write,
     engine: &dyn SpeechEngine,
+    max_samples: usize,
 ) -> Result<(), SttError> {
     // The parent sends START only after assigning this process to its kill-on-close job.
     let start = read_header(&mut reader, 0)?;
@@ -189,10 +189,11 @@ pub(super) fn serve(
     let active = Arc::new(ActiveDecode::default());
     let (send, receive) = mpsc::sync_channel(1);
     let receiving = Arc::clone(&active);
+    let max_pcm_bytes = max_samples * size_of::<f32>();
     let control = thread::Builder::new()
-        .name("freely-ort-control".into())
+        .name("freely-speech-control".into())
         .spawn(move || {
-            let result = read_requests(reader, &send, &receiving);
+            let result = read_requests(reader, &send, &receiving, max_pcm_bytes);
             if let Some((_, cancel)) = receiving.lock().as_ref() {
                 cancel.store(true, Ordering::Release);
             }
@@ -221,7 +222,7 @@ pub(super) fn serve(
 
     match control
         .join()
-        .map_err(|_| io::Error::other("ONNX worker control thread failed"))?
+        .map_err(|_| io::Error::other("speech worker control thread failed"))?
     {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
@@ -232,6 +233,19 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_stt::tdt::MAX_MODEL_SAMPLES;
+
+    #[test]
+    fn ort_rejects_a_pcm_length_beyond_its_window_before_reading_the_body() {
+        let mut bytes = Vec::new();
+        let ort_pcm_bytes = MAX_MODEL_SAMPLES * size_of::<f32>();
+        write_header(&mut bytes, DECODE, 1, ort_pcm_bytes + size_of::<f32>()).unwrap();
+        let (send, _receive) = mpsc::sync_channel(1);
+        let active = ActiveDecode::default();
+        let error = read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(active.lock().is_none());
+    }
 
     #[test]
     fn reply_rejects_an_oversized_length_before_reading_the_body() {

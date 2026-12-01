@@ -67,6 +67,13 @@ impl SpeechEngine for TestState {
 }
 
 fn start_serving(engine: TestEngine) -> (PipeBridge, JoinHandle<Result<(), SttError>>) {
+    start_serving_with_limit(engine, MAX_MODEL_SAMPLES)
+}
+
+fn start_serving_with_limit(
+    engine: TestEngine,
+    max_samples: usize,
+) -> (PipeBridge, JoinHandle<Result<(), SttError>>) {
     let (reply_read, reply_write) = pipe().unwrap();
     let (request_read, request_write) = pipe().unwrap();
     let server = thread::spawn(move || {
@@ -74,6 +81,7 @@ fn start_serving(engine: TestEngine) -> (PipeBridge, JoinHandle<Result<(), SttEr
             request_read,
             reply_write,
             &TestState(parking_lot::Mutex::new(engine)),
+            max_samples,
         )
     });
     (
@@ -122,6 +130,7 @@ fn cooperative_cancel_reuses_worker_without_a_stale_transcript() {
         &bridge,
         1,
         &[1.0],
+        DECODE_TIMEOUT,
         || decoding.load(Ordering::Acquire),
         || false,
     );
@@ -129,11 +138,30 @@ fn cooperative_cancel_reuses_worker_without_a_stale_transcript() {
     let mut samples = vec![0.0; 4096 + 7];
     samples[0] = 1.25;
     *samples.last_mut().unwrap() = -1.5;
-    let result = decode(&bridge, 2, &samples, || false, || false)
+    let result = decode(&bridge, 2, &samples, DECODE_TIMEOUT, || false, || false)
         .unwrap()
         .unwrap();
     assert_eq!(result.text, "3fa00000:bfc00000");
     assert_eq!(result.token_count, samples.len());
+
+    bridge.disconnect();
+    server.join().unwrap().unwrap();
+    assert!(bridge.join());
+}
+
+#[test]
+fn the_shared_pipe_preserves_a_full_whisper_window() {
+    let (mut bridge, server) = start_serving_with_limit(engine(), WHISPER_MAX_MODEL_SAMPLES);
+    wait_ready(&bridge, Duration::from_secs(2), || false).unwrap();
+
+    let mut samples = vec![0.0; WHISPER_MAX_MODEL_SAMPLES];
+    samples[0] = 1.25;
+    *samples.last_mut().unwrap() = -1.5;
+    let result = decode(&bridge, 1, &samples, DECODE_TIMEOUT, || false, || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.text, "3fa00000:bfc00000");
+    assert_eq!(result.token_count, WHISPER_MAX_MODEL_SAMPLES);
 
     bridge.disconnect();
     server.join().unwrap().unwrap();
@@ -154,6 +182,7 @@ fn hung_inference_expires_when_worker_ignores_cancel() {
         &bridge,
         1,
         &[1.0],
+        DECODE_TIMEOUT,
         || decoding.load(Ordering::Acquire),
         || false,
     );
