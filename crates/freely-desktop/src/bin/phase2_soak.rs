@@ -33,7 +33,8 @@ mod macos {
     };
     use freely_mac_host::local::application_directory;
     use freely_platform_mac::{
-        current_process_memory, CoreMlProcessEngine, CoreMlTdtEngine, ProcessMemorySnapshot,
+        current_process_memory, CoreMlProcessEngine, CoreMlTdtEngine, CoreMlWorkerIncidents,
+        ProcessMemorySnapshot,
     };
     use freely_stt::{ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine};
     use parking_lot::Mutex;
@@ -117,6 +118,8 @@ mod macos {
         host: ProcessMemorySnapshot,
         worker_pid: Option<u32>,
         worker: Option<WorkerMemory>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worker_incidents: Option<CoreMlWorkerIncidents>,
     }
 
     impl MemorySample {
@@ -168,6 +171,7 @@ mod macos {
                 host,
                 worker_pid,
                 worker: child,
+                worker_incidents: None,
             };
             self.rss = self.rss.max(sample.rss_mib());
             self.footprint = self.footprint.max(footprint);
@@ -405,6 +409,7 @@ mod macos {
         // Feed both sources simultaneously in paced 20 ms frames.
         let mut warm_rss = None;
         let mut memory_peaks = MemoryPeaks::default();
+        let mut last_worker_incidents = None;
         let mut max_local_q = 0.0f64;
         let mut max_remote_q = 0.0f64;
 
@@ -427,7 +432,7 @@ mod macos {
             if frame_idx % (FRAMES_PER_SECOND * memory_gate::SAMPLE_INTERVAL_SECONDS as usize) == 0
             {
                 let audio_seconds = (frame_idx / FRAMES_PER_SECOND) as u64;
-                let observation = memory_peaks.sample(
+                let mut observation = memory_peaks.sample(
                     helper.as_deref(),
                     audio_seconds,
                     start_wall.elapsed().as_secs_f64(),
@@ -441,8 +446,16 @@ mod macos {
                     );
                 }
                 if let Some(trace) = &mut trace {
+                    let incidents = helper.as_deref().map(CoreMlProcessEngine::incidents);
+                    if incidents != last_worker_incidents {
+                        observation.worker_incidents = incidents;
+                        last_worker_incidents = incidents;
+                    }
                     serde_json::to_writer(&mut *trace, &observation)?;
                     trace.write_all(b"\n")?;
+                    if observation.worker_incidents.is_some() {
+                        trace.flush()?;
+                    }
                 }
                 max_local_q = max_local_q.max(local_ingress.snapshot().queued_seconds);
                 max_remote_q = max_remote_q.max(remote_ingress.snapshot().queued_seconds);

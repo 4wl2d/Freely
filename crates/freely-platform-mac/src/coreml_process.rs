@@ -343,7 +343,7 @@ pub struct CoreMlProcessEngine {
     incidents: Mutex<CoreMlWorkerIncidents>,
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CoreMlWorkerIncidents {
     pub unexpected_exit: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
