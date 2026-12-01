@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod chunked;
+pub use chunked::{CompatibleSpeechAuthentication, CompatibleSpeechEndpoint};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CloudSpeechProvider {
@@ -10,9 +13,12 @@ pub enum CloudSpeechProvider {
     ElevenLabs,
     MistralVoxtral,
     AwsTranscribe,
+    GroqWhisper,
+    OpenAiCompatibleTranscription,
 }
 
 impl CloudSpeechProvider {
+    /// Providers in the realtime settings and no-audio verification flow.
     pub const ALL: [Self; 6] = [
         Self::Deepgram,
         Self::OpenAiRealtime,
@@ -30,6 +36,16 @@ impl CloudSpeechProvider {
         Self::MistralVoxtral,
     ];
 
+    pub const CHUNKED_PROVIDERS: [Self; 2] =
+        [Self::GroqWhisper, Self::OpenAiCompatibleTranscription];
+
+    pub const fn is_chunked(self) -> bool {
+        matches!(
+            self,
+            Self::GroqWhisper | Self::OpenAiCompatibleTranscription
+        )
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Deepgram => "Deepgram",
@@ -38,6 +54,8 @@ impl CloudSpeechProvider {
             Self::ElevenLabs => "ElevenLabs Scribe",
             Self::MistralVoxtral => "Mistral Voxtral",
             Self::AwsTranscribe => "Amazon Transcribe",
+            Self::GroqWhisper => "Groq Whisper",
+            Self::OpenAiCompatibleTranscription => "OpenAI-compatible transcription",
         }
     }
 
@@ -49,6 +67,8 @@ impl CloudSpeechProvider {
             Self::ElevenLabs => "elevenlabs",
             Self::MistralVoxtral => "mistral-voxtral",
             Self::AwsTranscribe => "aws-transcribe",
+            Self::GroqWhisper => "groq-whisper",
+            Self::OpenAiCompatibleTranscription => "openai-compatible-transcription",
         }
     }
 
@@ -58,8 +78,9 @@ impl CloudSpeechProvider {
             Self::Deepgram => &[Global, EuropeanUnion],
             Self::AssemblyAi => &[Global, UnitedStates, EuropeanUnion],
             Self::ElevenLabs => &[Global, UnitedStates, EuropeanUnion, India, Singapore],
-            Self::OpenAiRealtime | Self::MistralVoxtral => &[Global],
+            Self::OpenAiRealtime | Self::MistralVoxtral | Self::GroqWhisper => &[Global],
             Self::AwsTranscribe => AWS_TRANSCRIBE_CLOUD_REGIONS,
+            Self::OpenAiCompatibleTranscription => &[CloudSpeechRegion::CustomEndpoint],
         }
     }
 }
@@ -73,11 +94,13 @@ pub enum CloudSpeechRegion {
     India,
     Singapore,
     AwsTranscribe(AwsTranscribeRegion),
+    CustomEndpoint,
 }
 
 impl CloudSpeechRegion {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::CustomEndpoint => "Configured server",
             Self::Global => "Global",
             Self::UnitedStates => "United States",
             Self::EuropeanUnion => "European Union",
@@ -155,6 +178,8 @@ pub struct CloudSpeechSettings {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_language_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatible_endpoint: Option<CompatibleSpeechEndpoint>,
 }
 
 impl CloudSpeechSettings {
@@ -165,6 +190,7 @@ impl CloudSpeechSettings {
             credential_id: Uuid::new_v4(),
             model,
             aws_language_code: None,
+            compatible_endpoint: None,
         }
     }
 
@@ -179,11 +205,23 @@ impl CloudSpeechSettings {
         }
     }
 
-    pub(crate) fn valid(&self) -> bool {
+    pub fn new_openai_compatible(endpoint: CompatibleSpeechEndpoint, model: String) -> Self {
+        Self {
+            compatible_endpoint: Some(endpoint),
+            ..Self::new(
+                CloudSpeechProvider::OpenAiCompatibleTranscription,
+                CloudSpeechRegion::CustomEndpoint,
+                model,
+            )
+        }
+    }
+
+    pub fn valid(&self) -> bool {
         !self.credential_id.is_nil()
             && !self.model.trim().is_empty()
             && self.model.len() <= 256
             && !self.model.chars().any(char::is_control)
+            && (!self.provider.is_chunked() || self.model.trim() == self.model)
             && self.provider.regions().contains(&self.region)
             && match self.provider {
                 CloudSpeechProvider::AwsTranscribe => self
@@ -191,6 +229,13 @@ impl CloudSpeechSettings {
                     .as_deref()
                     .is_some_and(valid_aws_transcribe_language),
                 _ => self.aws_language_code.is_none(),
+            }
+            && match self.provider {
+                CloudSpeechProvider::OpenAiCompatibleTranscription => self
+                    .compatible_endpoint
+                    .as_ref()
+                    .is_some_and(CompatibleSpeechEndpoint::valid),
+                _ => self.compatible_endpoint.is_none(),
             }
     }
 }

@@ -2,7 +2,7 @@ use freely_app::{CloudSpeechRecipient, CloudSpeechRoute};
 use freely_cloud_stt::{
     assemblyai, aws_transcribe, deepgram, elevenlabs, openai_realtime, voxtral,
 };
-use freely_llm::{CredentialStoring, AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES};
+use freely_llm::{credential_scope_digest, CredentialStoring, AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES};
 use freely_storage::{
     CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, AWS_TRANSCRIBE_STANDARD_MODEL,
 };
@@ -10,6 +10,11 @@ use freely_stt::CloudSpeechError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use zeroize::Zeroizing;
+
+mod chunked;
+pub use chunked::{
+    chunked_speech_details, verify_chunked_connection_with_synthetic_audio, ChunkedSpeechDetails,
+};
 
 enum Recognizer {
     Deepgram(deepgram::DeepgramRecognizer),
@@ -28,6 +33,18 @@ pub fn suggested_model(provider: CloudSpeechProvider) -> &'static str {
         CloudSpeechProvider::ElevenLabs => elevenlabs::DEFAULT_MODEL_ID,
         CloudSpeechProvider::MistralVoxtral => voxtral::DEFAULT_MODEL_ID,
         CloudSpeechProvider::AwsTranscribe => AWS_TRANSCRIBE_STANDARD_MODEL,
+        CloudSpeechProvider::GroqWhisper => freely_cloud_stt::chunked::GROQ_DEFAULT_MODEL_ID,
+        CloudSpeechProvider::OpenAiCompatibleTranscription => "",
+    }
+}
+
+fn credential_account(settings: &CloudSpeechSettings) -> String {
+    let id = settings.credential_id;
+    if let Some(endpoint) = &settings.compatible_endpoint {
+        let recipient = credential_scope_digest(endpoint.url());
+        format!("{id}/{recipient}")
+    } else {
+        id.to_string()
     }
 }
 
@@ -45,7 +62,7 @@ pub fn cloud_speech_keychain(
             "local.freely.desktop.speech.{}",
             settings.provider.credential_namespace()
         ),
-        settings.credential_id.to_string(),
+        credential_account(settings),
     )
 }
 
@@ -56,17 +73,20 @@ pub fn cloud_speech_credential_store(
     freely_llm::windows_credman::WindowsCredentialStore::new(format!(
         "Freely/Desktop/speech/{}/{}",
         settings.provider.credential_namespace(),
-        settings.credential_id
+        credential_account(settings)
     ))
 }
 
-/// Loads credentials and builds the exact recipient route. No socket is opened
-/// until the coordinator starts an authorized audio source.
+/// Builds the exact recipient route and loads its configured credentials.
+/// No socket is opened until the coordinator starts an authorized audio source.
 pub fn open_route(
     settings: &CloudSpeechSettings,
     speech_language: &str,
     credentials: &dyn CredentialStoring,
 ) -> Result<CloudSpeechRoute, CloudSpeechError> {
+    if settings.provider.is_chunked() {
+        return chunked::open_route(settings, speech_language, credentials);
+    }
     validate_region(settings)?;
     let key = load_credential(credentials)?;
     let recognizer = configure(settings, speech_language, &key)?;
@@ -106,6 +126,9 @@ pub async fn verify_connection(
     speech_language: &str,
     credentials: &dyn CredentialStoring,
 ) -> Result<(), CloudSpeechError> {
+    if settings.provider.is_chunked() {
+        return Err(CloudSpeechError::Configuration);
+    }
     validate_region(settings)?;
     let key = load_credential(credentials)?;
     verify_connection_with_credential(settings, speech_language, &key).await
@@ -253,7 +276,7 @@ fn configure(
                 CloudSpeechRegion::EuropeanUnion => elevenlabs::ElevenLabsRegion::EuropeanUnion,
                 CloudSpeechRegion::India => elevenlabs::ElevenLabsRegion::India,
                 CloudSpeechRegion::Singapore => elevenlabs::ElevenLabsRegion::Singapore,
-                CloudSpeechRegion::AwsTranscribe(_) => return Err(CloudSpeechError::Configuration),
+                _ => return Err(CloudSpeechError::Configuration),
             };
             let recognizer = elevenlabs::ElevenLabsRecognizer::new(
                 region,
@@ -285,6 +308,9 @@ fn configure(
                     credentials,
                 )?,
             ))
+        }
+        CloudSpeechProvider::GroqWhisper | CloudSpeechProvider::OpenAiCompatibleTranscription => {
+            Err(CloudSpeechError::Configuration)
         }
     }
 }

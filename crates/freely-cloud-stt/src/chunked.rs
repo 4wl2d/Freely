@@ -29,7 +29,7 @@ mod tests;
 mod utterance;
 use utterance::Utterance;
 
-const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+pub const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 pub const GROQ_DEFAULT_MODEL_ID: &str = "whisper-large-v3-turbo";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
@@ -42,6 +42,24 @@ pub enum ChunkedSpeechProfile {
     Groq,
     OpenAiCompatible,
     AzureFast,
+}
+
+impl ChunkedSpeechProfile {
+    pub fn timing(self) -> ChunkedSpeechTiming {
+        ChunkedSpeechTiming {
+            quiet_period: Duration::from_secs_f64(
+                SpeechWindow::ENDING_SILENCE_SAMPLES as f64 / SpeechWindow::SAMPLE_RATE,
+            ),
+            max_utterance: Duration::from_secs_f64(
+                SpeechWindow::MAXIMUM_SAMPLES as f64 / SpeechWindow::SAMPLE_RATE,
+            ),
+            request_timeout: REQUEST_TIMEOUT,
+            time_origin: match self {
+                Self::Groq | Self::AzureFast => ChunkedSpeechTimeOrigin::ProviderSegments,
+                Self::OpenAiCompatible => ChunkedSpeechTimeOrigin::CaptureWindow,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,21 +192,14 @@ impl ChunkedSpeechRecognizer {
     }
 
     pub fn timing(&self) -> ChunkedSpeechTiming {
-        ChunkedSpeechTiming {
-            quiet_period: Duration::from_secs_f64(
-                SpeechWindow::ENDING_SILENCE_SAMPLES as f64 / SpeechWindow::SAMPLE_RATE,
-            ),
-            max_utterance: Duration::from_secs_f64(
-                SpeechWindow::MAXIMUM_SAMPLES as f64 / SpeechWindow::SAMPLE_RATE,
-            ),
-            request_timeout: REQUEST_TIMEOUT,
-            time_origin: match self.profile {
-                ChunkedSpeechProfile::Groq | ChunkedSpeechProfile::AzureFast => {
-                    ChunkedSpeechTimeOrigin::ProviderSegments
-                }
-                ChunkedSpeechProfile::OpenAiCompatible => ChunkedSpeechTimeOrigin::CaptureWindow,
-            },
-        }
+        self.profile.timing()
+    }
+
+    /// Sends one half-second of generated silence through the exact transcription
+    /// operation. Call only after approval of the recipient and potential charge.
+    pub async fn verify_with_synthetic_audio(&self) -> Result<(), CloudSpeechError> {
+        let wave = utterance::synthetic_probe_wave();
+        self.submit(wave, 0.5).await.map(|_| ())
     }
 
     async fn submit(

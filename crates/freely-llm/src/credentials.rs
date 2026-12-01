@@ -18,6 +18,13 @@ pub trait CredentialStoring: Send + Sync {
     fn delete(&self) -> Result<(), CredentialStoreError>;
 }
 
+/// A stable vault name component for an exact, case-sensitive recipient scope.
+pub fn credential_scope_digest(scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    format!("{:x}", Sha256::digest(scope.as_bytes()))
+}
+
 pub fn validate_credential(credential: &str) -> Result<&str, CredentialStoreError> {
     let trimmed = credential.trim();
     if trimmed.is_empty()

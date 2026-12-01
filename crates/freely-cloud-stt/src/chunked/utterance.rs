@@ -153,6 +153,10 @@ impl UtteranceAssembler {
     }
 }
 
+pub(super) fn synthetic_probe_wave() -> Vec<u8> {
+    encode_wave(&[0.0; WAVE_SAMPLE_RATE as usize / 2])
+}
+
 fn encode_wave(samples: &[f32]) -> Vec<u8> {
     // SpeechWindow bounds the payload to 240,000 mono PCM16 samples.
     let pcm_bytes = samples.len() as u32 * 2;

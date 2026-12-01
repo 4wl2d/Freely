@@ -351,6 +351,30 @@ fn compatible_endpoint_keeps_the_selected_https_path_and_guards_cleartext() {
 }
 
 #[tokio::test]
+async fn explicit_probe_submits_only_generated_silence_to_the_exact_route() {
+    let listener = listener().await;
+    let recognizer = compatible(&listener, Some(KEY));
+    let server = async {
+        let exchange = Exchange::accept(&listener).await;
+        let pcm = exchange.wav(
+            "/v1/audio/transcriptions",
+            COMPATIBLE_MODEL,
+            "json",
+            Some(KEY),
+        );
+        assert_eq!(pcm.len(), SAMPLE_RATE / 2);
+        assert!(pcm.iter().all(|sample| *sample == 0));
+        exchange
+            .reply(200, "Content-Type: application/json\r\n", r#"{"text":""}"#)
+            .await;
+    };
+    let (result, ()) =
+        within(async { tokio::join!(recognizer.verify_with_synthetic_audio(), server) }).await;
+    assert_eq!(result, Ok(()));
+    assert!(timeout(QUIET_DEADLINE, listener.accept()).await.is_err());
+}
+
+#[tokio::test]
 async fn compatible_uploads_only_a_completed_utterance_and_uses_its_capture_window() {
     let listener = listener().await;
     let recognizer = compatible(&listener, Some(KEY));
