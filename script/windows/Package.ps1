@@ -1,15 +1,39 @@
 # Supply a native Release build of freely-desktop for the requested architecture.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Unsigned')]
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [Parameter(Mandatory)][string]$ReleaseDirectory,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [Parameter(ParameterSetName = 'Unsigned')]
+    [Parameter(Mandatory, ParameterSetName = 'Signed')]
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$VisualCppRedistVersion,
+    [Parameter(Mandatory, ParameterSetName = 'Signed')]
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$SigningCertificateThumbprint,
+    [Parameter(ParameterSetName = 'Signed')]
+    [ValidateSet('CurrentUser', 'LocalMachine')][string]$SigningCertificateStore = 'CurrentUser',
+    [Parameter(Mandatory, ParameterSetName = 'Signed')]
+    [ValidateScript({
+        $_.IsAbsoluteUri -and $_.Scheme -eq 'https' -and !$_.UserInfo -and !$_.Query -and !$_.Fragment
+    })]
+    [uri]$TimestampUrl
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+
+$signed = $PSCmdlet.ParameterSetName -eq 'Signed'
+if ($signed) {
+    Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
+    Assert-FreelySigningCertificate -Thumbprint $SigningCertificateThumbprint -Store $SigningCertificateStore
+    $signing = @{
+        SignTool = Get-FreelySignTool
+        Thumbprint = $SigningCertificateThumbprint
+        Store = $SigningCertificateStore
+        TimestampUrl = $TimestampUrl
+    }
+}
 
 function Expand-PinnedTool {
     param([string]$Name, [string]$Version, [string]$Sha256, [string]$ScratchDirectory)
@@ -26,7 +50,7 @@ function Expand-PinnedTool {
 }
 
 function Find-VisualCppRuntime {
-    param([string]$Architecture)
+    param([string]$Architecture, [string]$RequiredVersion)
 
     $programFiles32 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
     $vswhere = Join-Path $programFiles32 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -37,9 +61,9 @@ function Find-VisualCppRuntime {
     foreach ($visualStudio in $visualStudios) {
         $root = Join-Path $visualStudio 'VC/Redist/MSVC'
         if (!(Test-Path -LiteralPath $root -PathType Container)) { continue }
-        $versions = Get-ChildItem -LiteralPath $root -Directory |
-            Where-Object Name -match '^\d+\.\d+\.\d+$' |
-            Sort-Object { [version]$_.Name } -Descending
+        $versions = Get-ChildItem -LiteralPath $root -Directory | Where-Object {
+            $_.Name -match '^\d+\.\d+\.\d+$' -and (!$RequiredVersion -or $_.Name -eq $RequiredVersion)
+        } | Sort-Object { [version]$_.Name } -Descending
         foreach ($version in $versions) {
             $platform = Join-Path $version.FullName $Architecture
             if (!(Test-Path -LiteralPath $platform -PathType Container)) { continue }
@@ -47,6 +71,9 @@ function Find-VisualCppRuntime {
                 Select-Object -First 1
             if ($runtime) { return $runtime }
         }
+    }
+    if ($RequiredVersion) {
+        throw "Visual C++ app-local redistributable version $RequiredVersion is missing for $Architecture"
     }
     throw "Could not find the $Architecture Visual C++ app-local redistributable files"
 }
@@ -87,7 +114,7 @@ try {
     Copy-Item -LiteralPath $ortNotice -Destination (Join-Path $licenses 'ONNX-Runtime-ThirdPartyNotices.txt')
 
     # These DLLs are in Visual Studio's app-local distributable CRT directory.
-    $crt = Find-VisualCppRuntime -Architecture $Architecture
+    $crt = Find-VisualCppRuntime -Architecture $Architecture -RequiredVersion $VisualCppRedistVersion
     Write-Host "Visual C++ app-local CRT: $($crt.FullName)"
     $crtFiles = @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll')
     if ($Architecture -eq 'x64') { $crtFiles += 'vcruntime140_1.dll' }
@@ -96,6 +123,10 @@ try {
     }
 
     Assert-FreelyPayload -Directory $payload -Architecture $Architecture
+    if ($signed) {
+        $desktop = Join-Path $payload 'freely-desktop.exe'
+        $exeSignature = Set-FreelyAuthenticode @signing -Path $desktop
+    }
 
     $wixVersion = '5.0.2'
     $wixHash = 'f30ef0c74e2a986126539c5780be93ac24e8136eaf723b1937b26272703ae173'
@@ -108,18 +139,34 @@ try {
     & dotnet $wixCli @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX exited with code $LASTEXITCODE" }
 
+    if ($signed) {
+        $msiSignature = Set-FreelyAuthenticode @signing -Path $candidate
+    }
+
     $fileEntries = @(Get-FreelyPayloadInventory -Directory $payload.FullName)
     $msiSha = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
-    [ordered]@{
+    $inventory = [ordered]@{
         schemaVersion = 1
         package = "$name.msi"
         architecture = $Architecture
         onnxRuntime = @{ version = $ortVersion; archiveSha256 = $ortHash }
         wix = @{ version = $wixVersion; archiveSha256 = $wixHash }
+        visualCppRedistVersion = $crt.Parent.Parent.Name
         files = $fileEntries
-    } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $output "$name-components.json")
-    "$msiSha  $name.msi" | Set-Content -Encoding ascii (Join-Path $output "$name.msi.sha256")
-    Move-Item -LiteralPath $candidate -Destination (Join-Path $output "$name.msi") -Force
+    }
+    if ($signed) {
+        $inventory.authenticode = [ordered]@{
+            fileDigest = 'SHA256'
+            timestampDigest = 'SHA256'
+            executable = $exeSignature
+            installer = $msiSignature
+        }
+    }
+    $inventoryPath = Join-Path $scratch "$name-components.json"
+    $receiptPath = Join-Path $scratch "$name.msi.sha256"
+    $inventory | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $inventoryPath
+    "$msiSha  $name.msi" | Set-Content -Encoding ascii $receiptPath
+    Move-Item -LiteralPath $inventoryPath, $candidate, $receiptPath -Destination $output -Force
 }
 finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
-    [string]$PackageDirectory
+    [string]$PackageDirectory,
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint
 )
 
 Set-StrictMode -Version Latest
@@ -36,6 +37,12 @@ if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture
     $inventory.package -cne "$name.msi") {
     throw 'Component inventory does not apply to this MSI'
 }
+$expectedSigner = @{}
+if ($ExpectedSigningCertificateThumbprint) {
+    Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
+    $expectedSigner = @{ ExpectedThumbprint = $ExpectedSigningCertificateThumbprint }
+    $msiSignature = Get-FreelyAuthenticodeEvidence @expectedSigner -Path $package
+}
 $evidence = (New-Item -ItemType Directory -Force -Path (Join-Path $directory 'install-smoke')).FullName
 $report = Join-Path $evidence "freely-$Architecture-launch-$([guid]::NewGuid()).json"
 $installedPath = Join-Path $env:ProgramFiles 'Freely'
@@ -52,13 +59,17 @@ try {
         $differences | Format-Table | Out-String | Write-Host
         throw 'Installed files did not match the packaged inventory'
     }
+    $app = Join-Path $installedPath 'freely-desktop.exe'
+    if ($ExpectedSigningCertificateThumbprint) {
+        $exeSignature = Get-FreelyAuthenticodeEvidence @expectedSigner -Path $app
+    }
     $originalPath = $env:PATH
     $ortOverride = $env:ORT_DYLIB_PATH
     try {
         $env:PATH = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
         $env:ORT_DYLIB_PATH = $null
         $start = @{
-            FilePath = Join-Path $installedPath 'freely-desktop.exe'
+            FilePath = $app
             ArgumentList = "--smoke-test ""$report"""
             WorkingDirectory = $evidence
             PassThru = $true
@@ -88,14 +99,18 @@ try {
         throw "Installed Freely did not verify native rendering and ONNX Runtime. See $report."
     }
     $os = Get-CimInstance Win32_OperatingSystem
-    [ordered]@{
+    $receipt = [ordered]@{
         package = "$name.msi"
         sha256 = $msiHash
         os = $os.Caption
         osVersion = $os.Version
         architecture = $Architecture
         launchReport = Split-Path -Leaf $report
-    } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $evidence 'run.json')
+    }
+    if ($ExpectedSigningCertificateThumbprint) {
+        $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }
+    }
+    $receipt | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $evidence 'run.json')
     Write-Host "Installed Freely startup proof: $report"
 }
 finally {
