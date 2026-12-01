@@ -399,21 +399,18 @@ impl ContextBuilder {
         } else {
             language
         };
-        const USER_CONTEXT_BYTES: usize = 2_000;
         append_section!(
             "Explicitly selected user context",
             &selected_user_parts,
-            USER_CONTEXT_BYTES,
+            2_000,
             ContextProvenance::kind(ContextProvenanceKind::SelectedUserContext),
         );
 
         if period.is_none() {
-            // Profile and notes share the original user-context allocation.
-            let notes_budget = USER_CONTEXT_BYTES.saturating_sub(body.len().saturating_add(2));
             append_section!(
                 "Meeting notes (user-provided)",
                 &configuration.session_notes,
-                notes_budget,
+                1_000,
                 ContextProvenance::kind(ContextProvenanceKind::SessionNote),
             );
             append_section!(
