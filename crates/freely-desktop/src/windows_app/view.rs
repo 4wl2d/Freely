@@ -2338,7 +2338,11 @@ fn render_compact_meeting(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let status = &live.status;
-    let phase = if live.cloud_speech_revoked {
+    let phase = if live.cloud_speech_revocation_pending {
+        style
+            .t("Stopping cloud audio…", "Останавливаем отправку звука…")
+            .to_owned()
+    } else if live.cloud_speech_revoked {
         style
             .t("Cloud audio stopped", "Отправка звука остановлена")
             .to_owned()
@@ -2463,7 +2467,7 @@ fn render_compact_meeting(
                     SetupWindow::expand_meeting,
                 ))
                 .when(
-                    live.cloud_speech_active && !live.cloud_speech_revoked,
+                    live.cloud_speech_active && !live.cloud_speech_revocation_pending,
                     |actions| {
                         actions.child(style.control(
                             cx,
@@ -2552,8 +2556,13 @@ fn render_meeting(
                 "Отправка звука остановлена. Чтобы снова отправлять звук, начните новую встречу.",
             )))
         })
+        .when(live.cloud_speech_revocation_pending, |panel| {
+            panel.child(
+                style.muted(style.t("Stopping cloud audio…", "Останавливаем отправку звука…")),
+            )
+        })
         .when(
-            live.cloud_speech_active && !live.cloud_speech_revoked,
+            live.cloud_speech_active && !live.cloud_speech_revocation_pending,
             |panel| {
                 panel.child(
                     div()
@@ -2601,6 +2610,7 @@ fn render_meeting(
                 .gap_2()
                 .when(
                     !live.cloud_speech_revoked
+                        && !live.cloud_speech_revocation_pending
                         && matches!(status.phase, SessionPhase::Running | SessionPhase::Paused),
                     |actions| {
                         actions.child(style.control(

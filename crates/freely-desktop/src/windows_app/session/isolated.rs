@@ -1,4 +1,5 @@
 use super::build_speech_engine;
+use super::cloud_consent::SpeechStart;
 use super::observation::{
     mark_disconnected, AnswerObservation, Observation, StatusObservation, TranscriptObservation,
 };
@@ -8,6 +9,7 @@ use crate::windows_app::capture::NativeCapture;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{GenerationId, SessionPhase};
+use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
 use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
@@ -26,7 +28,7 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, sleep_until, timeout, Instant};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 
 pub(in crate::windows_app) use super::process::CHILD_FLAG;
 
@@ -48,7 +50,10 @@ const REAP_RETRY: Duration = Duration::from_millis(100);
 enum Command {
     Start {
         revision: [u8; 32],
+        speech: SpeechStart,
     },
+    BeginConfirmedCloudSpeech,
+    RevokeCloudSpeech,
     TogglePause {
         was_paused: bool,
         requested_at: Option<u64>,
@@ -89,23 +94,28 @@ fn valid_question(question: &str) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CaptureScope<'a> {
+    MicrophoneOnly,
     Application(&'a str),
     AllSystemAudio,
 }
 
 fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
     let audio = &settings.preferences.audio;
-    let local_session = settings.cloud_speech.is_none()
-        && settings.local_answer.as_ref().is_none_or(|local| {
-            local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
-        })
-        && settings.api_answer.is_none()
+    let cloud = settings.cloud_speech.is_some();
+    let supported = settings.local_answer.as_ref().is_none_or(|local| {
+        local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
+    }) && settings.api_answer.is_none()
         && settings.custom_answer.is_none()
         && settings.chatgpt_answer.is_none()
         && settings.grok_build_answer.is_none()
-        && (WHISPER_ENGINE_LINKED || settings.local_speech == DesktopLocalSpeechModel::Parakeet);
-    if !local_session || !audio.system_audio_enabled {
+        && (cloud
+            || WHISPER_ENGINE_LINKED
+            || settings.local_speech == DesktopLocalSpeechModel::Parakeet);
+    if !supported {
         return None;
+    }
+    if !audio.system_audio_enabled {
+        return (cloud && audio.microphone_enabled).then_some(CaptureScope::MicrophoneOnly);
     }
     match audio.system_scope {
         SystemAudioScope::Application => audio
@@ -131,6 +141,8 @@ pub(super) struct IsolatedMeeting {
     slices: Arc<AppStateSlices>,
     commands: mpsc::Sender<Command>,
     answer_stop: watch::Sender<Option<GenerationId>>,
+    cloud: bool,
+    revoke: watch::Sender<Option<Instant>>,
     end: watch::Sender<Option<Instant>>,
     owner: Mutex<Option<JoinHandle<Result<()>>>>,
 }
@@ -140,7 +152,7 @@ pub(super) struct IsolatedMeeting {
 pub(in crate::windows_app) struct UnconfirmedRetirement;
 
 impl IsolatedMeeting {
-    pub(super) fn start(revision: [u8; 32], runtime: &Handle) -> Self {
+    pub(super) fn start(revision: [u8; 32], speech: SpeechStart, runtime: &Handle) -> Self {
         let slices = Arc::new(AppStateSlices::new());
         slices.session_status.send_replace(SessionStatusSlice {
             phase: SessionPhase::Preparing,
@@ -148,15 +160,30 @@ impl IsolatedMeeting {
         });
         let (commands, incoming) = mpsc::channel(COMMAND_QUEUE);
         let (answer_stop, stops) = watch::channel(None);
+        let (revoke, revoking) = watch::channel(None);
         let (end, ending) = watch::channel(None);
+        let cloud = matches!(speech, SpeechStart::ConfirmedCloud { .. });
         let observations = Arc::clone(&slices);
         let owner = runtime.spawn(async move {
-            supervise(revision, incoming, stops, ending, &observations).await
+            supervise(
+                revision,
+                speech,
+                Controls {
+                    incoming,
+                    stops,
+                    revoking,
+                    ending,
+                },
+                &observations,
+            )
+            .await
         });
         Self {
             slices,
             commands,
             answer_stop,
+            cloud,
+            revoke,
             end,
             owner: Mutex::new(Some(owner)),
         }
@@ -175,6 +202,20 @@ impl IsolatedMeeting {
 
     pub(super) fn resume_failed_microphone(&self) {
         self.queue(Command::ResumeMicrophone);
+    }
+
+    pub(super) fn revoke_cloud_speech(&self) -> bool {
+        if !self.cloud || self.revoke.is_closed() {
+            return false;
+        }
+        self.revoke.send_if_modified(|requested| {
+            if requested.is_some() {
+                false
+            } else {
+                *requested = Some(Instant::now() + END_GRACE);
+                true
+            }
+        })
     }
 
     pub(super) fn quick_action(&self, action: QuickAction) {
@@ -203,7 +244,7 @@ impl IsolatedMeeting {
             Err(mpsc::error::TrySendError::Full(_))
         ) {
             self.slices.session_status.send_modify(|status| {
-                status.error = Some("The local meeting is busy. Try again.".into());
+                status.error = Some("The meeting is busy. Try again.".into());
             });
         }
     }
@@ -214,31 +255,49 @@ impl IsolatedMeeting {
         owner
             .await
             .map_err(|_| UnconfirmedRetirement)?
-            .map_err(|_| anyhow!("The local Windows meeting did not acknowledge a clean end."))
+            .map_err(|_| anyhow!("The Windows meeting did not acknowledge a clean end."))
     }
 }
 
 async fn supervise(
     revision: [u8; 32],
-    incoming: mpsc::Receiver<Command>,
-    stops: watch::Receiver<Option<GenerationId>>,
-    ending: watch::Receiver<Option<Instant>>,
+    speech: SpeechStart,
+    controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<()> {
-    if ending.borrow().is_some() {
+    if controls.ending.borrow().is_some() {
         slices
             .session_status
             .send_replace(SessionStatusSlice::default());
         return Ok(());
     }
-    let (pipe, process) = process::start().inspect_err(|_| mark_disconnected(slices))?;
-    let mut watchdog = ending.clone();
+    if controls.revoking.borrow().is_some() {
+        publish_revoked(slices);
+        return Ok(());
+    }
+    let (pipe, process) = process::start().inspect_err(|_| {
+        mark_disconnected(slices);
+        if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
+            // No capture can start without the authenticated Begin command.
+            publish_revoked(slices);
+        }
+    })?;
+    let mut watchdog = controls.ending.clone();
+    let mut revoke_watchdog = controls.revoking.clone();
+    let mut revoked = slices.subscribe_session_status();
     let completion = tokio::select! {
-        result = run_owned(&process, pipe, revision, incoming, stops, ending, slices) => result,
+        result = run_owned(&process, pipe, revision, speech, controls, slices) => result,
         result = async {
             sleep_until(end_deadline(&mut watchdog).await?).await;
             Result::<()>::Ok(())
-        } => result.and(Err(anyhow!("The local Windows meeting did not stop before its deadline."))),
+        } => result.and(Err(anyhow!("The Windows meeting did not stop before its deadline."))),
+        result = async {
+            let deadline = end_deadline(&mut revoke_watchdog).await?;
+            timeout_at(deadline, revoked.wait_for(|status| status.cloud_speech_revoked))
+                .await
+                .context("Cloud speech did not stop before its deadline.")??;
+            std::future::pending::<Result<SessionCompletion>>().await
+        } => result,
     };
 
     match completion {
@@ -261,9 +320,17 @@ async fn supervise(
             );
             Ok(())
         }
+        Ok(SessionCompletion::RevokedBeforeStart) => {
+            force_and_confirm_retirement(&process).await;
+            publish_revoked(slices);
+            Ok(())
+        }
         Err(error) => {
             mark_disconnected(slices);
             force_and_confirm_retirement(&process).await;
+            if revoke_watchdog.borrow().is_some() {
+                publish_revoked(slices);
+            }
             Err(error)
         }
     }
@@ -271,11 +338,26 @@ async fn supervise(
 
 enum SessionCompletion {
     CancelledBeforeStart(Instant),
+    RevokedBeforeStart,
     Ended(StatusObservation),
 }
 
+struct Controls {
+    incoming: mpsc::Receiver<Command>,
+    stops: watch::Receiver<Option<GenerationId>>,
+    revoking: watch::Receiver<Option<Instant>>,
+    ending: watch::Receiver<Option<Instant>>,
+}
+
+fn publish_revoked(slices: &AppStateSlices) {
+    slices.session_status.send_modify(|status| {
+        status.phase = SessionPhase::Paused;
+        status.cloud_speech_revoked = true;
+    });
+}
+
 async fn end_deadline(ending: &mut watch::Receiver<Option<Instant>>) -> Result<Instant> {
-    (*ending.wait_for(Option::is_some).await?).context("The local Windows meeting owner closed.")
+    (*ending.wait_for(Option::is_some).await?).context("The Windows meeting owner closed.")
 }
 
 async fn force_and_confirm_retirement(process: &process::SessionProcess) {
@@ -299,21 +381,77 @@ async fn run_owned(
     process: &process::SessionProcess,
     mut pipe: NamedPipeServer,
     revision: [u8; 32],
-    mut incoming: mpsc::Receiver<Command>,
-    mut stops: watch::Receiver<Option<GenerationId>>,
-    mut ending: watch::Receiver<Option<Instant>>,
+    speech: SpeechStart,
+    controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<SessionCompletion> {
+    let Controls {
+        mut incoming,
+        mut stops,
+        mut revoking,
+        mut ending,
+    } = controls;
     tokio::select! {
         biased;
         deadline = end_deadline(&mut ending) => {
             return Ok(SessionCompletion::CancelledBeforeStart(deadline?));
         }
+        deadline = end_deadline(&mut revoking) => {
+            deadline?;
+            return Ok(SessionCompletion::RevokedBeforeStart);
+        }
         authenticated = timeout(CONNECT_GRACE, process.authenticate(&mut pipe)) => authenticated??,
     }
     let (mut reader, mut writer) = tokio::io::split(pipe);
-    send_command(&mut writer, Command::Start { revision }).await?;
+    if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
+        let prepare = async {
+            send_command(&mut writer, Command::Start { revision, speech }).await?;
+            ensure!(
+                matches!(
+                    read_frame(&mut reader, COMMAND_BYTES).await?,
+                    Some(Observation::CloudSpeechPrepared)
+                ),
+                "The Windows session did not prepare the confirmed speech route."
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            deadline = end_deadline(&mut ending) => {
+                return Ok(SessionCompletion::CancelledBeforeStart(deadline?));
+            }
+            deadline = end_deadline(&mut revoking) => {
+                deadline?;
+                return Ok(SessionCompletion::RevokedBeforeStart);
+            }
+            prepared = timeout(CONNECT_GRACE, prepare) => prepared??,
+        }
+        // Check again before sending the first capture-admission command.
+        if revoking.borrow().is_some() {
+            return Ok(SessionCompletion::RevokedBeforeStart);
+        }
+        if let Some(deadline) = *ending.borrow() {
+            return Ok(SessionCompletion::CancelledBeforeStart(deadline));
+        }
+        tokio::select! {
+            biased;
+            deadline = end_deadline(&mut ending) => {
+                deadline?;
+                // A partial write cannot be reused and may have reached the
+                // child. Require forced retirement instead of a clean End.
+                return Err(anyhow!("Cloud audio admission was cancelled."));
+            }
+            deadline = end_deadline(&mut revoking) => {
+                deadline?;
+                return Err(anyhow!("Cloud audio admission was revoked."));
+            }
+            admitted = send_command(&mut writer, Command::BeginConfirmedCloudSpeech) => admitted?,
+        }
+    } else {
+        send_command(&mut writer, Command::Start { revision, speech }).await?;
+    }
     let end_sent = AtomicBool::new(false);
+    let revoke_sent = AtomicBool::new(false);
 
     // Each future exclusively owns one direction of the pipe. Interrupting a
     // partially read or written frame is allowed only when closing the pipe.
@@ -327,6 +465,14 @@ async fn run_owned(
                     send_command(&mut writer, Command::End).await?;
                     return Ok(deadline);
                 }
+                changed = revoking.changed() => {
+                    changed?;
+                    let requested = revoking.borrow_and_update().is_some();
+                    if requested {
+                        revoke_sent.store(true, Ordering::Release);
+                        send_command(&mut writer, Command::RevokeCloudSpeech).await?;
+                    }
+                }
                 changed = stops.changed() => {
                     changed?;
                     let generation = *stops.borrow_and_update();
@@ -335,7 +481,7 @@ async fn run_owned(
                     }
                 }
                 command = incoming.recv() => {
-                    let command = command.context("The local Windows meeting owner closed.")?;
+                    let command = command.context("The Windows meeting owner closed.")?;
                     send_command(&mut writer, command).await?;
                 }
             }
@@ -344,19 +490,28 @@ async fn run_owned(
     let receive_observations = async {
         while let Some(observation) = read_frame(&mut reader, OBSERVATION_BYTES).await? {
             match observation {
-                Observation::Status(status) => status.apply(slices)?,
+                Observation::Status(status) => {
+                    ensure!(
+                        !status.cloud_speech_revoked() || revoke_sent.load(Ordering::Acquire),
+                        "The Windows session sent an unexpected speech revoke acknowledgment."
+                    );
+                    status.apply(slices)?;
+                }
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
                 Observation::Answer(answer) => answer.apply(slices)?,
+                Observation::CloudSpeechPrepared => {
+                    return Err(anyhow!("Unexpected Windows cloud speech preparation."));
+                }
                 Observation::Ended(status) => {
                     ensure!(
                         end_sent.load(Ordering::Acquire) && status.is_ended(),
-                        "The local Windows meeting sent an unexpected end acknowledgment."
+                        "The Windows meeting sent an unexpected end acknowledgment."
                     );
                     return Ok(status);
                 }
             }
         }
-        Err(anyhow!("The local Windows meeting channel closed."))
+        Err(anyhow!("The Windows meeting channel closed."))
     };
 
     let (deadline, status) = tokio::try_join!(send_controls, receive_observations)?;
@@ -374,6 +529,25 @@ async fn send_command(writer: &mut (impl AsyncWrite + Unpin), command: Command) 
     Ok(())
 }
 
+async fn await_cloud_admission(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
+    timeout(
+        CONTROL_GRACE,
+        write_frame(writer, &Observation::CloudSpeechPrepared, OBSERVATION_BYTES),
+    )
+    .await??;
+    ensure!(
+        matches!(
+            timeout(CONNECT_GRACE, read_frame(reader, COMMAND_BYTES)).await??,
+            Some(Command::BeginConfirmedCloudSpeech)
+        ),
+        "The Windows owner did not start the prepared cloud speech route."
+    );
+    Ok(())
+}
+
 pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) -> Result<()> {
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
@@ -381,8 +555,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         .build()?;
     runtime.block_on(async {
         let (pipe, owner, owner_pid) = process::connect_child(args).await?;
-        let (mut reader, writer) = tokio::io::split(pipe);
-        let Some(Command::Start { revision }) =
+        let (mut reader, mut writer) = tokio::io::split(pipe);
+        let Some(Command::Start { revision, speech }) =
             timeout(CONNECT_GRACE, read_frame(&mut reader, COMMAND_BYTES)).await??
         else {
             return Err(anyhow!("Expected an explicit Windows meeting start."));
@@ -390,14 +564,20 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
 
         let directory = DesktopSettingsStore::default_directory()?;
         let store = DesktopSettingsStore::new(&directory);
+        // A cloud admission pins both the persisted revision and credential
+        // lookup under the same writer guard as the direct meeting path.
+        let cloud = matches!(speech, SpeechStart::ConfirmedCloud { .. });
+        let settings_lock = cloud.then(|| store.open_writer()).transpose()?;
         let (settings, actual_revision) = store.read_with_revision()?;
         ensure!(
             actual_revision == Some(revision),
             "Windows meeting settings changed before start."
         );
+        speech.validate(&settings, &revision)?;
         let scope =
             capture_scope(&settings).context("The Windows meeting scope is unsupported.")?;
         let capture = Arc::new(match scope {
+            CaptureScope::MicrophoneOnly => NativeCapture::microphone_only(),
             CaptureScope::Application(application) => {
                 NativeCapture::selected_application_only(application.to_owned())?
             }
@@ -407,29 +587,52 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 NativeCapture::all_system_excluding_parent(parent)
             }
         });
-        let models_root = directory.join("Models");
-        let installation =
-            ResolvedLocalSpeech::resolve_windows(&settings.local_speech, &models_root)?;
-        let engine = build_speech_engine(
-            &installation,
-            &models_root,
-            &std::env::current_exe()?,
-            &settings.preferences.audio.speech_language,
-        )?;
         let handle = Handle::current();
         let has_answers = settings.local_answer.is_some();
-        let meeting = Meeting::start(
-            capture,
-            engine,
-            settings.preferences,
-            MeetingAnswers::Desktop {
-                local: settings.local_answer,
-                api: None,
-            },
-            MeetingContext::default(),
-            &handle,
-        )?;
-        run_meeting(meeting, &handle, has_answers, reader, writer).await
+        let answers = MeetingAnswers::Desktop {
+            local: settings.local_answer,
+            api: None,
+        };
+        let meeting = if let Some(route) = settings.cloud_speech.as_ref() {
+            let credential = cloud_speech_credential_store(route);
+            let grant = open_route(
+                route,
+                &settings.preferences.audio.speech_language,
+                credential.as_ref(),
+            )?
+            .confirm(settings.preferences.audio.clone());
+            // Preparing the route above does not open a provider socket.
+            // Neither capture nor streaming starts before this second command.
+            await_cloud_admission(&mut reader, &mut writer).await?;
+            drop(settings_lock);
+            Meeting::start_cloud(
+                capture,
+                settings.preferences,
+                answers,
+                grant,
+                MeetingContext::default(),
+                &handle,
+            )?
+        } else {
+            let models_root = directory.join("Models");
+            let installation =
+                ResolvedLocalSpeech::resolve_windows(&settings.local_speech, &models_root)?;
+            let engine = build_speech_engine(
+                &installation,
+                &models_root,
+                &std::env::current_exe()?,
+                &settings.preferences.audio.speech_language,
+            )?;
+            Meeting::start(
+                capture,
+                engine,
+                settings.preferences,
+                answers,
+                MeetingContext::default(),
+                &handle,
+            )?
+        };
+        run_meeting(meeting, &handle, has_answers, cloud, reader, writer).await
     })
 }
 
@@ -437,6 +640,7 @@ async fn run_meeting(
     meeting: Arc<Meeting>,
     handle: &Handle,
     has_answers: bool,
+    cloud: bool,
     mut reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<()> {
@@ -452,6 +656,9 @@ async fn run_meeting(
                     meeting.pause_or_resume(handle, was_paused, requested_at);
                 }
                 Some(Command::ResumeMicrophone) => meeting.resume_failed_microphone(handle),
+                Some(Command::RevokeCloudSpeech) if cloud => {
+                    meeting.revoke_cloud_speech(handle);
+                }
                 Some(Command::QuickAction { action }) if has_answers => {
                     meeting.quick_action(action, handle);
                 }
@@ -476,6 +683,7 @@ async fn run_meeting(
     tokio::pin!(commands, output);
 
     let controls = tokio::select! {
+        biased;
         result = &mut commands => result,
         result = &mut output => {
             meeting.clone().stop().await?;
@@ -544,6 +752,32 @@ async fn publish(
 mod tests {
     use super::*;
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
+
+    #[tokio::test]
+    async fn a_prepared_cloud_route_needs_a_separate_begin_command() {
+        for (command, expected) in [
+            (Command::RevokeCloudSpeech, false),
+            (Command::BeginConfirmedCloudSpeech, true),
+        ] {
+            let (owner, child) = tokio::io::duplex(COMMAND_BYTES + 16);
+            let (mut reader, mut writer) = tokio::io::split(child);
+            let (mut owner_reader, mut owner_writer) = tokio::io::split(owner);
+            let prepared = tokio::spawn(async move {
+                await_cloud_admission(&mut reader, &mut writer)
+                    .await
+                    .is_ok()
+            });
+            assert!(matches!(
+                read_frame(&mut owner_reader, OBSERVATION_BYTES)
+                    .await
+                    .unwrap(),
+                Some(Observation::CloudSpeechPrepared)
+            ));
+            assert!(!prepared.is_finished());
+            send_command(&mut owner_writer, command).await.unwrap();
+            assert_eq!(prepared.await.unwrap(), expected);
+        }
+    }
 
     #[test]
     fn the_child_requires_linked_local_speech_and_an_explicit_system_audio_scope() {

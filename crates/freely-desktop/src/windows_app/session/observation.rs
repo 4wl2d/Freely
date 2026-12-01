@@ -21,6 +21,7 @@ const MAX_ANSWER_TEXT_BYTES: usize = 128 * 1_024;
 // A private feed for one authenticated session. Never include these messages in diagnostics.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Observation {
+    CloudSpeechPrepared,
     Status(StatusObservation),
     Transcript(TranscriptObservation),
     Answer(AnswerObservation),
@@ -32,6 +33,7 @@ pub(super) struct StatusObservation {
     session_id: Option<Uuid>,
     phase: SessionPhase,
     capture_started: bool,
+    cloud_speech_revoked: bool,
     system_paused: bool,
     preparation_stage: Option<String>,
     sources: HashMap<AudioSource, WireSource>,
@@ -84,6 +86,7 @@ impl From<&SessionStatusSlice> for StatusObservation {
             session_id: status.session_id,
             phase: status.phase,
             capture_started: status.capture_started,
+            cloud_speech_revoked: status.cloud_speech_revoked,
             system_paused: status.system_paused,
             preparation_stage: status.preparation_stage.clone(),
             sources: status
@@ -104,6 +107,10 @@ impl From<&SessionStatusSlice> for StatusObservation {
 }
 
 impl StatusObservation {
+    pub(super) fn cloud_speech_revoked(&self) -> bool {
+        self.cloud_speech_revoked
+    }
+
     pub(super) fn is_ended(&self) -> bool {
         self.phase == SessionPhase::Idle
             && self.session_id.is_none()
@@ -132,6 +139,7 @@ impl StatusObservation {
             session_id: self.session_id,
             phase: self.phase,
             capture_started: self.capture_started,
+            cloud_speech_revoked: self.cloud_speech_revoked,
             system_paused: self.system_paused,
             preparation_stage: self.preparation_stage,
             sources: self

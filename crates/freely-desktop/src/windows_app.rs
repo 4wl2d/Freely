@@ -57,6 +57,7 @@ use gpui::{
 use meeting_context::{MeetingContext, MeetingContextDraft};
 use pending_settings::PendingSettingsWork;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use session::cloud_consent::SpeechStart;
 use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
 use std::cell::{Cell, RefCell};
@@ -533,6 +534,7 @@ struct LiveMeeting {
     screen_control: screen_context::ScreenControls,
     cloud_speech_active: bool,
     cloud_speech_revoked: bool,
+    cloud_speech_revocation_pending: bool,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
     hotkey_chord: Option<freely_storage::ShortcutChord>,
@@ -561,6 +563,7 @@ impl LiveMeeting {
             || self.confirm_end
             || self.saving
             || self.cloud_speech_revoked
+            || self.cloud_speech_revocation_pending
             || !matches!(
                 self.status.phase,
                 SessionPhase::Running | SessionPhase::Recovering
@@ -1540,11 +1543,16 @@ impl SetupWindow {
                 api: desktop.settings.api_answer.clone(),
             },
         };
-        let grant = match (desktop.settings.cloud_speech.as_ref(), consent) {
-            (Some(settings), Some(approved)) => {
-                let vault = cloud_speech_credential_store(settings);
-                match open_route(settings, &audio.speech_language, vault.as_ref()) {
-                    Ok(route) => Some(route.confirm(approved.audio)),
+        let isolated_revision =
+            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings, &context));
+        let (grant, isolated_speech) = match (
+            desktop.settings.cloud_speech.as_ref(),
+            consent,
+            isolated_revision.as_ref(),
+        ) {
+            (Some(_), Some(approved), Some(revision)) => {
+                match SpeechStart::approve(&approved, revision) {
+                    Ok(proof) => (None, Some(proof)),
                     Err(error) => {
                         desktop.error = Some(error.to_string());
                         cx.notify();
@@ -1552,7 +1560,19 @@ impl SetupWindow {
                     }
                 }
             }
-            (None, None) => None,
+            (Some(settings), Some(approved), None) => {
+                let vault = cloud_speech_credential_store(settings);
+                match open_route(settings, &audio.speech_language, vault.as_ref()) {
+                    Ok(route) => (Some(route.confirm(approved.audio)), None),
+                    Err(error) => {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            (None, None, Some(_)) => (None, Some(SpeechStart::Local)),
+            (None, None, None) => (None, None),
             _ => return,
         };
         let has_answers = answers.has_answers();
@@ -1564,25 +1584,28 @@ impl SetupWindow {
             })
             .and_then(|id| desktop.applications.iter().find(|app| app.id == id))
             .map(|app| app.name.clone());
-        let cloud_speech_active = grant.is_some();
+        let cloud_speech_active = desktop.settings.cloud_speech.is_some();
         let capture = Arc::new(NativeCapture::default());
         let mut preferences = desktop.settings.preferences.clone();
         if desktop.settings.grok_build_answer.is_some() || desktop.settings.custom_answer.is_some()
         {
             preferences.ai.automatic_answers = false;
         }
-        let isolated_revision =
-            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings, &context));
-        let meeting = if let Some(revision) = isolated_revision {
-            if !desktop
-                .local_model
-                .is_ready_for(&desktop.settings.local_speech)
+        let mut settings_lock = Some(settings_lock);
+        let meeting = if let Some((revision, speech)) = isolated_revision.zip(isolated_speech) {
+            if !cloud_speech_active
+                && !desktop
+                    .local_model
+                    .is_ready_for(&desktop.settings.local_speech)
             {
                 desktop.error = Some("Verify the selected local speech model.".into());
                 cx.notify();
                 return;
             }
-            Ok(Meeting::start_isolated(revision, &desktop.runtime))
+            // The child acquires the same writer for its exact settings and
+            // scoped credential read. Release it before scheduling spawn.
+            drop(settings_lock.take());
+            Ok(Meeting::start_isolated(revision, speech, &desktop.runtime))
         } else if let Some(grant) = grant {
             Meeting::start_cloud(
                 capture,
@@ -1680,6 +1703,7 @@ impl SetupWindow {
             meeting,
             cloud_speech_active,
             cloud_speech_revoked: false,
+            cloud_speech_revocation_pending: false,
             status: initial_status,
             system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
@@ -1731,6 +1755,11 @@ impl SetupWindow {
                     }
                     if status.capture_started {
                         this.meeting_context_draft = None;
+                    }
+                    if status.cloud_speech_revoked {
+                        live.cloud_speech_active = false;
+                        live.cloud_speech_revocation_pending = false;
+                        live.cloud_speech_revoked = true;
                     }
                     if status.system_paused && !live.status.system_paused {
                         if let Some(preview) = live.screen_control.retire() {
@@ -1901,11 +1930,9 @@ impl SetupWindow {
 
     fn toggle_pause(&mut self, _: &mut Context<Self>) {
         if let Some(desktop) = self.desktop.as_ref() {
-            if let Some(active) = desktop
-                .meeting
-                .as_ref()
-                .filter(|active| !active.cloud_speech_revoked)
-            {
+            if let Some(active) = desktop.meeting.as_ref().filter(|active| {
+                !active.cloud_speech_revoked && !active.cloud_speech_revocation_pending
+            }) {
                 active.meeting.pause_or_resume(
                     &desktop.runtime,
                     active.status.phase == SessionPhase::Paused,
@@ -1937,13 +1964,12 @@ impl SetupWindow {
         let Some(active) = desktop
             .meeting
             .as_mut()
-            .filter(|active| active.cloud_speech_active)
+            .filter(|active| active.cloud_speech_active && !active.cloud_speech_revocation_pending)
         else {
             return;
         };
         if active.meeting.revoke_cloud_speech(&desktop.runtime) {
-            active.cloud_speech_active = false;
-            active.cloud_speech_revoked = true;
+            active.cloud_speech_revocation_pending = true;
             cx.notify();
         }
     }
@@ -1974,6 +2000,7 @@ impl SetupWindow {
             if let Some(active) = desktop.meeting.as_mut().filter(|meeting| {
                 meeting.has_answers
                     && !meeting.confirm_end
+                    && !meeting.cloud_speech_revocation_pending
                     && !meeting.screen_control.blocks_questions()
             }) {
                 match &request {

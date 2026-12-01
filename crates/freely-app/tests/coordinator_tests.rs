@@ -102,6 +102,7 @@ struct MockCapture {
     sys_starts: Mutex<Vec<SystemAudioSelection>>,
     hold_mic_start: Mutex<Option<Arc<Gate>>>,
     hold_mic_stop: Mutex<Option<Arc<Gate>>>,
+    hold_sys_stop: Mutex<Option<Arc<Gate>>>,
 }
 
 impl MockCapture {
@@ -115,6 +116,7 @@ impl MockCapture {
             sys_starts: Mutex::new(Vec::new()),
             hold_mic_start: Mutex::new(None),
             hold_mic_stop: Mutex::new(None),
+            hold_sys_stop: Mutex::new(None),
         })
     }
 }
@@ -170,10 +172,15 @@ impl AudioCaptureBackend for MockCapture {
     }
 
     fn stop_system(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        if let Some(i) = self.sys_ingress.lock().take() {
-            i.close();
-        }
-        Box::pin(async {})
+        let gate = self.hold_sys_stop.lock().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+            if let Some(ingress) = self.sys_ingress.lock().take() {
+                ingress.close();
+            }
+        })
     }
 }
 
@@ -1103,34 +1110,34 @@ async fn session_coordinator_independent_source_failure_and_narrow_slice_isolati
     assert_eq!(coordinator.owned_task_count(), 0);
 }
 
+struct StreamingFixture {
+    opened: Semaphore,
+    closed: Semaphore,
+}
+
+impl StreamingSpeechTranscribing for StreamingFixture {
+    fn open(
+        &self,
+        _source: StreamingSpeechSource,
+        io: StreamingSpeechIo,
+    ) -> SpeechStreamFuture<'_> {
+        Box::pin(async move {
+            struct NotifyOnDrop<'a>(&'a Semaphore);
+            impl Drop for NotifyOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.add_permits(1);
+                }
+            }
+            let _io = io;
+            let _notify_closed = NotifyOnDrop(&self.closed);
+            self.opened.add_permits(1);
+            std::future::pending().await
+        })
+    }
+}
+
 #[tokio::test]
 async fn cloud_speech_grant_matches_sources_and_revocation_closes_transport_without_fallback() {
-    struct StreamingFixture {
-        opened: Semaphore,
-        closed: Semaphore,
-    }
-
-    impl StreamingSpeechTranscribing for StreamingFixture {
-        fn open(
-            &self,
-            source: StreamingSpeechSource,
-            _io: StreamingSpeechIo,
-        ) -> SpeechStreamFuture<'_> {
-            Box::pin(async move {
-                assert_eq!(source.source, AudioSource::LocalUser);
-                struct NotifyOnDrop<'a>(&'a Semaphore);
-                impl Drop for NotifyOnDrop<'_> {
-                    fn drop(&mut self) {
-                        self.0.add_permits(1);
-                    }
-                }
-                let _notify_closed = NotifyOnDrop(&self.closed);
-                self.opened.add_permits(1);
-                std::future::pending().await
-            })
-        }
-    }
-
     let capture = MockCapture::new(false, false);
     let coordinator = SessionCoordinator::new(
         Arc::new(AppStateSlices::new()),
@@ -1207,6 +1214,95 @@ async fn cloud_speech_grant_matches_sources_and_revocation_closes_transport_with
         &[Some("approved-mic".into())]
     );
     assert!(capture.sys_starts.lock().is_empty());
+}
+
+#[tokio::test]
+async fn cloud_speech_revocation_acknowledges_both_sources_after_they_stop() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = SessionCoordinator::new(
+        Arc::new(AppStateSlices::new()),
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::new(|_, _, _| panic!("cloud speech must not fall back to a local model")),
+        Arc::new(|_, _, _| MockProvider::new(vec![LlmEvent::Completed], 0)),
+    );
+    let recognizer = Arc::new(StreamingFixture {
+        opened: Semaphore::new(0),
+        closed: Semaphore::new(0),
+    });
+    let mut prefs = AppPreferences::default();
+    prefs.audio.application_bundle_id = Some("fixture-meeting".into());
+    let grant = CloudSpeechRoute::new(
+        CloudSpeechRecipient {
+            provider: "Synthetic speech fixture".into(),
+            region: "Test".into(),
+            endpoint: "wss://example.invalid/listen".into(),
+            model_id: "fixture-model".into(),
+        },
+        recognizer.clone(),
+    )
+    .confirm(prefs.audio.clone());
+    let mut status = coordinator.slices.subscribe_session_status();
+    assert!(coordinator.start_with_cloud_speech(
+        prefs,
+        String::new(),
+        String::new(),
+        true,
+        false,
+        grant,
+    ));
+    let timeout = Duration::from_secs(3);
+    tokio::time::timeout(timeout, recognizer.opened.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+
+    let mic_stop = Gate::new();
+    let sys_stop = Gate::new();
+    *capture.hold_mic_stop.lock() = Some(mic_stop.clone());
+    *capture.hold_sys_stop.lock() = Some(sys_stop.clone());
+    assert!(coordinator.revoke_cloud_speech());
+    tokio::join!(mic_stop.wait_until_entered(), sys_stop.wait_until_entered());
+    tokio::time::timeout(timeout, recognizer.closed.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(status.borrow().phase, SessionPhase::Paused);
+    assert!(!status.borrow().cloud_speech_revoked);
+
+    mic_stop.open();
+    {
+        let state = tokio::time::timeout(
+            timeout,
+            status.wait_for(|status| {
+                status.cloud_speech_revoked || capture.mic_ingress.lock().is_none()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!state.cloud_speech_revoked);
+    }
+    assert!(capture.sys_ingress.lock().is_some());
+    sys_stop.open();
+    tokio::time::timeout(
+        timeout,
+        status.wait_for(|status| status.cloud_speech_revoked),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(capture.mic_ingress.lock().is_none());
+    assert!(capture.sys_ingress.lock().is_none());
+
+    coordinator.pause_or_resume();
+    assert_eq!(status.borrow().phase, SessionPhase::Paused);
+    assert!(status.borrow().cloud_speech_revoked);
+    coordinator.stop().await;
+    assert!(!status.borrow().cloud_speech_revoked);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

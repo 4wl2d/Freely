@@ -1642,6 +1642,9 @@ impl SessionCoordinator {
             phase: st.lifecycle.phase(),
             capture_started: st.capture_started,
             system_paused: st.system_paused,
+            // Source operations stay registered until capture and streaming workers quiesce.
+            cloud_speech_revoked: matches!(st.speech, SessionSpeech::Revoked)
+                && st.source_operations.is_empty(),
             preparation_stage: prep,
             sources: st.lifecycle.sources().clone(),
             input_levels: st.input_levels(),

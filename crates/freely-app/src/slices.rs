@@ -52,6 +52,8 @@ pub struct SessionStatusSlice {
     /// Resets when a new session is accepted.
     pub capture_started: bool,
     pub system_paused: bool,
+    /// Cloud speech was irrevocably disabled and both source operations settled.
+    pub cloud_speech_revoked: bool,
     pub preparation_stage: Option<String>,
     pub sources: HashMap<AudioSource, SourceStatus>,
     pub input_levels: HashMap<AudioSource, AudioInputLevel>,
@@ -67,6 +69,7 @@ impl Default for SessionStatusSlice {
             phase: SessionPhase::Idle,
             capture_started: false,
             system_paused: false,
+            cloud_speech_revoked: false,
             preparation_stage: None,
             sources: HashMap::new(),
             input_levels: HashMap::new(),

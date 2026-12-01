@@ -1,3 +1,4 @@
+pub(super) mod cloud_consent;
 pub(super) mod isolated;
 mod observation;
 mod process;
@@ -85,10 +86,16 @@ impl Meeting {
         )?))
     }
 
-    pub(super) fn start_isolated(revision: [u8; 32], runtime: &Handle) -> Arc<Self> {
+    pub(super) fn start_isolated(
+        revision: [u8; 32],
+        speech: cloud_consent::SpeechStart,
+        runtime: &Handle,
+    ) -> Arc<Self> {
         Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(None)),
-            backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(revision, runtime)),
+            backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
+                revision, speech, runtime,
+            )),
         })
     }
 
@@ -124,8 +131,10 @@ impl Meeting {
     }
 
     pub(super) fn revoke_cloud_speech(&self, runtime: &Handle) -> bool {
-        self.direct_meeting()
-            .is_some_and(|meeting| meeting.revoke_cloud_speech(runtime))
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.revoke_cloud_speech(runtime),
+            MeetingBackend::Isolated(meeting) => meeting.revoke_cloud_speech(),
+        }
     }
 
     pub(super) fn select_screen(

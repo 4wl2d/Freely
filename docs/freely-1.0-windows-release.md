@@ -263,6 +263,19 @@ child connects only to the verified local endpoint and uses the exact model.
 Record network evidence separately when claiming that the full meeting stayed
 offline, since the selected server controls its own activity.
 
+The separate session also supports a verified cloud transcription profile
+with transcription-only operation or a verified loopback answer model. Review
+the cloud audio prompt and explicitly approve the provider, model, region and
+sources for that meeting. The host passes the confirmation to the session via
+its private channel. The session resolves any required credential from
+Windows Credential Manager.
+
+Use a contract fixture or an authorized operator account for cloud validation.
+Check Start without approval, a changed selection, and cancellation while
+the child is still preparing. For an approved meeting, verify **Stop cloud
+audio** closes the sources and provider before the stopped status appears.
+Check that Resume and microphone retry do not reopen the revoked route.
+
 ### Sleep and wake
 
 On a Windows 11 QA machine, record the available sleep states and exercise

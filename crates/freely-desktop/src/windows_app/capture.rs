@@ -47,11 +47,19 @@ pub(super) struct NativeCapture {
 enum SystemCaptureAuthority {
     #[default]
     Direct,
+    MicrophoneOnly,
     Application(String),
     ExcludingParent(ParentProcessExclusion),
 }
 
 impl NativeCapture {
+    pub(super) fn microphone_only() -> Self {
+        Self {
+            system_authority: SystemCaptureAuthority::MicrophoneOnly,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn selected_application_only(
         application_path: String,
     ) -> Result<Self, AudioCaptureError> {
