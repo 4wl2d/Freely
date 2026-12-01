@@ -133,6 +133,26 @@ pub async fn shareable_screen_sources() -> Result<Vec<ShareableScreenSource>, Sc
     receive_native(receive).await
 }
 
+/// Checks the exact source and region without taking a screenshot, returning
+/// success only while the selected source remains available to this process.
+pub async fn verify_screen_selection(
+    selection: ScreenCaptureSelection,
+) -> Result<(), ScreenCaptureError> {
+    let (send, receive) = oneshot::channel();
+    request_shareable_content(move |content| {
+        if !send.is_closed() {
+            let result = content.and_then(|content| {
+                prepare_capture(content, selection)?;
+                screen_capture_authorized()
+                    .then_some(())
+                    .ok_or(ScreenCaptureError::PermissionRequired)
+            });
+            let _ = send.send(result);
+        }
+    })?;
+    receive_native(receive).await
+}
+
 /// Captures the selected source once. Dropping the future retires native
 /// admission and discards late results from requests already sent to macOS.
 pub async fn capture_still(
