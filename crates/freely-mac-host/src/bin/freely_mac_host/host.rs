@@ -19,11 +19,11 @@ use freely_mac_host::protocol::{
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, GrokBuildSettingsEvent,
     GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
     MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
-    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand,
-    PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure,
-    PresentationReply, PresentationRequest, Route, ScreenContextAction, ScreenContextFailure,
-    ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
-    TranscriptExportError,
+    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingStart, MeetingStartContext,
+    MeetingStartId, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
+    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
+    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
@@ -114,6 +114,8 @@ struct Session {
     screen_revoke_pending: bool,
     presentation_revoke: Option<(u64, PresentationRequest)>,
     startup_speech: Option<CloudSpeechStart>,
+    startup_context: MeetingStartContext,
+    start_request: Option<MeetingStartId>,
     revoke_cloud_speech: bool,
 }
 
@@ -146,6 +148,8 @@ struct Host {
     session: Option<Session>,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
+    startup_context: Option<(MeetingStartId, MeetingStartContext)>,
+    meeting_ready: Option<MeetingStartId>,
     session_exit: Option<ProcessExit>,
     session_snapshot: SessionSnapshot,
     session_changed: bool,
@@ -191,6 +195,8 @@ impl Host {
             session: None,
             start_session: false,
             startup_speech: None,
+            startup_context: None,
+            meeting_ready: None,
             session_exit: None,
             session_snapshot: idle_snapshot("Idle"),
             session_changed: false,
@@ -564,7 +570,7 @@ impl Host {
 
     fn start_prepared(
         &mut self,
-        preparation: MeetingPreparation,
+        start: MeetingStart,
         confirmed_speech: Option<CloudSpeechSettings>,
     ) {
         if self.quitting
@@ -587,14 +593,24 @@ impl Host {
         let Some(store) = self.desktop_settings.as_ref() else {
             return;
         };
-        self.startup_speech = match save_meeting_preparation(store, preparation, confirmed_speech) {
-            Ok(startup_speech) => startup_speech,
-            Err(error) => {
-                self.session_snapshot.error = Some(error.to_string());
-                self.session_changed = true;
-                return;
-            }
-        };
+        if !start.context.is_valid() {
+            self.session_snapshot.error = Some(match start.preparation.interface_language {
+                MeetingLanguage::English => "Shorten the meeting notes or pinned facts.".into(),
+                MeetingLanguage::Russian => "Сократите заметки или закреплённые факты.".into(),
+            });
+            self.session_changed = true;
+            return;
+        }
+        self.startup_speech =
+            match save_meeting_preparation(store, start.preparation, confirmed_speech) {
+                Ok(startup_speech) => startup_speech,
+                Err(error) => {
+                    self.session_snapshot.error = Some(error.to_string());
+                    self.session_changed = true;
+                    return;
+                }
+            };
+        self.startup_context = Some((start.request_id, start.context));
         self.start_session = true;
     }
 
@@ -702,9 +718,11 @@ impl Host {
     fn end(&mut self) {
         self.start_session = false;
         self.startup_speech = None;
+        self.startup_context = None;
         self.confirm_end = false;
         if let Some(session) = &mut self.session {
             session.end_requested = true;
+            session.startup_context = MeetingStartContext::default();
         }
     }
 
@@ -807,11 +825,14 @@ impl Host {
                 }
             }
             PanelEvent::Action(action) => self.action(action),
-            PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation, None),
-            PanelEvent::StartWithCloudSpeech {
-                preparation,
-                connection,
-            } if panel.visible => self.start_prepared(preparation, Some(connection)),
+            PanelEvent::StartPrepared(start) if panel.visible && panel.closing.is_none() => {
+                self.start_prepared(start, None)
+            }
+            PanelEvent::StartWithCloudSpeech { start, connection }
+                if panel.visible && panel.closing.is_none() =>
+            {
+                self.start_prepared(start, Some(connection))
+            }
             PanelEvent::SetCloudSpeechSettings(connection) if panel.visible => {
                 self.set_cloud_speech(connection)
             }
@@ -953,6 +974,11 @@ impl Host {
         };
         match event {
             SessionEvent::Snapshot(snapshot) => {
+                if snapshot.capture_ready {
+                    if let Some(request_id) = session.start_request.take() {
+                        self.meeting_ready = Some(request_id);
+                    }
+                }
                 self.session_snapshot = snapshot;
                 self.session_changed = true;
             }
@@ -1067,6 +1093,7 @@ impl Host {
                         revision: self.ui_revision,
                         display_share_active: active,
                         cloud_speech: session.startup_speech.clone(),
+                        context: session.startup_context.clone(),
                     }
                 } else {
                     SessionCommand::SetDisplayShare {
@@ -1077,6 +1104,7 @@ impl Host {
                 if session.process.send(command).unwrap_or(false) {
                     session.ui_sent = Some(self.ui_revision);
                     session.startup_speech = None;
+                    session.startup_context = MeetingStartContext::default();
                 }
             }
             if session.end_requested && !session.end_sent {
@@ -1180,7 +1208,17 @@ impl Host {
                 {
                     self.probe_passive = false;
                 }
+                if let Some(request_id) = self.meeting_ready {
+                    if panel
+                        .process
+                        .send(PanelCommand::MeetingStarted(request_id))
+                        .unwrap_or(true)
+                    {
+                        self.meeting_ready = None;
+                    }
+                }
                 if self.session_changed
+                    && self.meeting_ready.is_none()
                     && panel
                         .process
                         .send(PanelCommand::Session {
@@ -1443,6 +1481,10 @@ impl Host {
             Ok(Some(process)) => {
                 self.session_exit = None;
                 self.session_snapshot = idle_snapshot("Preparing");
+                let (start_request, startup_context) = self.startup_context.take().map_or_else(
+                    || (None, MeetingStartContext::default()),
+                    |(id, context)| (Some(id), context),
+                );
                 self.session = Some(Session {
                     process,
                     end_requested: false,
@@ -1454,11 +1496,15 @@ impl Host {
                     screen_revoke_pending: false,
                     presentation_revoke: None,
                     startup_speech: self.startup_speech.take(),
+                    startup_context,
+                    start_request,
                     revoke_cloud_speech: false,
                 })
             }
             Ok(None) => return false,
             Err(error) => {
+                self.startup_speech = None;
+                self.startup_context = None;
                 self.session_snapshot.status = "Failed".into();
                 self.session_snapshot.error = Some(format!("Freely session launch: {error}"));
             }

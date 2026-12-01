@@ -21,7 +21,7 @@ use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
     read_message, write_message, ExportDocument, HintShortcutState, MeetingContextSettings,
-    MeetingLanguage, MeetingPreparation, PanelCommand, PanelEvent, PanelSnapshot,
+    MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand, PanelEvent, PanelSnapshot,
     PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot, ShellAction,
     TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
@@ -87,7 +87,7 @@ pub enum Message {
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
     SubmitDraft,
-    StartPrepared(MeetingPreparation),
+    StartPrepared(MeetingStart),
     ChooseLocalSpeech(DesktopLocalSpeechModel),
     SetHintShortcut {
         expected: Option<ShortcutChord>,
@@ -369,6 +369,12 @@ async fn serve(
                     revoke
                 })?;
                 publish_screen_request(revoke)?;
+            }
+            Message::Command(PanelCommand::MeetingStarted(request_id)) => {
+                window.update(cx, |view, _, cx| {
+                    view.meeting_context.capture_ready(request_id);
+                    cx.notify();
+                })?;
             }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
                 let should_recheck_model = desktop && !running && session_running;
@@ -655,7 +661,7 @@ async fn serve(
                 publish(&PanelEvent::Action(action))?;
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
-            Message::StartPrepared(choices) if !session_running => {
+            Message::StartPrepared(start) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
                     if view.plan_settings_open()
                         || view.answer_settings_require_reload()
@@ -664,13 +670,25 @@ async fn serve(
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
-                    if !prep.submitting || prep.local_speech_busy() || prep.choices != choices {
+                    if !prep.submitting {
+                        return None;
+                    }
+                    if prep.local_speech_busy()
+                        || prep.choices != start.preparation
+                        || view.meeting_context.start_context() != &start.context
+                    {
+                        prep.submitting = false;
+                        cx.notify();
                         return None;
                     }
                     let labels = prep.source_labels();
-                    let event = view.cloud_speech.prepare_start(choices, labels);
+                    let request_id = start.request_id;
+                    let event = view.cloud_speech.prepare_start(start, labels);
                     if event.is_none() && !view.cloud_speech.awaiting_consent() {
                         prep.submitting = false;
+                    }
+                    if event.is_some() {
+                        view.meeting_context.notes_submitted(request_id);
                     }
                     cx.notify();
                     event
@@ -682,8 +700,10 @@ async fn serve(
             Message::StartPrepared(_) => {}
             Message::MeetingContext(action) if !session_running => {
                 let event = window.update(cx, |view, window, cx| {
-                    if matches!(action, MeetingContextAction::Open)
-                        && !(panel.window.isVisible() && view.can_open_plan_settings())
+                    if matches!(
+                        action,
+                        MeetingContextAction::Open | MeetingContextAction::OpenNotes
+                    ) && !(panel.window.isVisible() && view.can_open_plan_settings())
                     {
                         return None;
                     }
@@ -964,8 +984,13 @@ async fn serve(
                     let language = prep.choices.interface_language;
                     let event = match action {
                         CloudSpeechAction::ConfirmStart => {
-                            let result = view.cloud_speech.confirm_start(&prep.choices);
+                            let result = view
+                                .cloud_speech
+                                .confirm_start(&prep.choices, view.meeting_context.start_context());
                             prep.submitting = result.is_some();
+                            if let Some(PanelEvent::StartWithCloudSpeech { start, .. }) = &result {
+                                view.meeting_context.notes_submitted(start.request_id);
+                            }
                             result
                         }
                         CloudSpeechAction::CancelStart => {

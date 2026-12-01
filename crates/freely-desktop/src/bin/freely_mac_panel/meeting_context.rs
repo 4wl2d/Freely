@@ -6,7 +6,7 @@ use crate::preparation::{option, text};
 use crate::Message;
 use freely_mac_host::protocol::{
     MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
-    PanelEvent,
+    MeetingStartContext, MeetingStartId, PanelEvent,
 };
 use freely_storage::MeetingContextPreset as Preset;
 use gpui::{div, prelude::*, px, rgba, Context, Div, KeyDownEvent, Stateful};
@@ -14,12 +14,78 @@ use gpui::{div, prelude::*, px, rgba, Context, Div, KeyDownEvent, Stateful};
 #[derive(Clone, Copy)]
 pub enum Action {
     Open,
+    OpenNotes,
     Close,
     Select(Preset),
+    SelectNote(MeetingNoteField),
+    UseNotes,
     FocusInstructions,
     RestoreDefault,
     Save,
     EditorTab { backwards: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MeetingNoteField {
+    Notes,
+    PinnedFacts,
+}
+
+impl MeetingNoteField {
+    fn label(self, language: MeetingLanguage) -> &'static str {
+        match self {
+            Self::Notes => text(language, "Meeting notes", "Заметки встречи"),
+            Self::PinnedFacts => text(language, "Pinned facts", "Закреплённые факты"),
+        }
+    }
+
+    fn content(self, context: &MeetingStartContext) -> &str {
+        match self {
+            Self::Notes => &context.notes,
+            Self::PinnedFacts => &context.pinned_facts,
+        }
+    }
+
+    fn replace(self, context: &mut MeetingStartContext, content: String) {
+        match self {
+            Self::Notes => context.notes = content,
+            Self::PinnedFacts => context.pinned_facts = content,
+        }
+    }
+}
+
+enum NotesError {
+    FinishComposition,
+    TooLong,
+}
+
+struct NotesDraft {
+    field: MeetingNoteField,
+    context: MeetingStartContext,
+    error: Option<NotesError>,
+}
+
+impl NotesDraft {
+    fn capture(&mut self, panel: &NativePanel) -> bool {
+        let Some(entered) = panel.meeting_instructions() else {
+            self.error = Some(NotesError::FinishComposition);
+            return false;
+        };
+        if entered.len() > MeetingStartContext::MAX_FIELD_BYTES {
+            self.error = Some(NotesError::TooLong);
+            return false;
+        }
+        self.field.replace(&mut self.context, entered);
+        self.error = None;
+        true
+    }
+
+    fn show(&self, panel: &NativePanel, language: MeetingLanguage) {
+        panel.show_meeting_instructions(
+            self.field.content(&self.context),
+            self.field.label(language),
+        );
+    }
 }
 
 enum Status {
@@ -36,6 +102,9 @@ pub(crate) struct MeetingContextPanel {
     saved: Option<MeetingContextSettings>,
     draft: Option<MeetingContextSettings>,
     status: Status,
+    notes: MeetingStartContext,
+    notes_draft: Option<NotesDraft>,
+    notes_submitted: Option<MeetingStartId>,
 }
 
 impl MeetingContextPanel {
@@ -44,6 +113,9 @@ impl MeetingContextPanel {
             saved,
             draft: None,
             status: Status::Editing,
+            notes: MeetingStartContext::default(),
+            notes_draft: None,
+            notes_submitted: None,
         }
     }
 
@@ -52,7 +124,7 @@ impl MeetingContextPanel {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.draft.is_some()
+        self.draft.is_some() || self.notes_draft.is_some()
     }
 
     pub(crate) fn blocks_start(&self) -> bool {
@@ -65,9 +137,29 @@ impl MeetingContextPanel {
 
     pub(crate) fn close(&mut self, panel: &NativePanel) {
         self.draft = None;
+        self.notes_draft = None;
         panel.hide_meeting_instructions();
         if !matches!(self.status, Status::Saving(_) | Status::Reload) {
             self.status = Status::Editing;
+        }
+    }
+
+    pub(crate) fn start_context(&self) -> &MeetingStartContext {
+        &self.notes
+    }
+
+    pub(crate) fn has_start_context(&self) -> bool {
+        !self.notes.notes.trim().is_empty() || !self.notes.pinned_facts.trim().is_empty()
+    }
+
+    pub(crate) fn notes_submitted(&mut self, request_id: MeetingStartId) {
+        self.notes_submitted = Some(request_id);
+    }
+
+    pub(crate) fn capture_ready(&mut self, request_id: MeetingStartId) {
+        if self.notes_submitted == Some(request_id) {
+            self.notes_submitted = None;
+            self.notes = MeetingStartContext::default();
         }
     }
 
@@ -77,8 +169,33 @@ impl MeetingContextPanel {
         panel: &NativePanel,
         language: MeetingLanguage,
     ) -> Option<PanelEvent> {
+        if let Some(draft) = &mut self.notes_draft {
+            match action {
+                Action::Close => self.close(panel),
+                Action::FocusInstructions => panel.focus_meeting_instructions(),
+                Action::SelectNote(field) if field != draft.field && draft.capture(panel) => {
+                    draft.field = field;
+                    draft.show(panel, language);
+                }
+                Action::UseNotes if draft.capture(panel) => {
+                    self.notes = std::mem::take(&mut draft.context);
+                    self.close(panel);
+                }
+                _ => {}
+            }
+            return None;
+        }
         match action {
             Action::Close => self.close(panel),
+            Action::OpenNotes if !self.blocks_start() => {
+                let draft = NotesDraft {
+                    field: MeetingNoteField::Notes,
+                    context: self.notes.clone(),
+                    error: None,
+                };
+                draft.show(panel, language);
+                self.notes_draft = Some(draft);
+            }
             Action::Open if !self.is_open() && !matches!(self.status, Status::Saving(_)) => {
                 self.draft = self.saved.clone();
                 self.show_draft(panel, language);
@@ -262,6 +379,9 @@ pub(super) fn render(
     language: MeetingLanguage,
     cx: &Context<PanelView>,
 ) -> Div {
+    if let Some(draft) = &view.notes_draft {
+        return render_notes(draft, language, cx);
+    }
     let tr = |english, russian| text(language, english, russian);
     let selected = view.selection();
     let saving = matches!(view.status, Status::Saving(_));
@@ -420,10 +540,119 @@ pub(super) fn render(
         )
 }
 
+fn render_notes(draft: &NotesDraft, language: MeetingLanguage, cx: &Context<PanelView>) -> Div {
+    let tr = |english, russian| text(language, english, russian);
+    let notice = match draft.error {
+        Some(NotesError::FinishComposition) => tr(
+            "Finish composing text before continuing.",
+            "Завершите ввод текста перед продолжением.",
+        ).into(),
+        Some(NotesError::TooLong) => format!(
+            "{} {}",
+            tr("Maximum UTF-8 bytes per field", "Предел на поле в байтах UTF-8"),
+            MeetingStartContext::MAX_FIELD_BYTES,
+        ),
+        None => tr(
+            "Optional. Freely includes these when asking the selected answer model during this meeting.",
+            "Заполнять необязательно. Freely передаст эти данные выбранной модели при запросе ответа во время встречи.",
+        ).into(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .h(px(PROFILE_ROW_HEIGHT))
+                .items_center()
+                .children(
+                    [MeetingNoteField::Notes, MeetingNoteField::PinnedFacts].map(|field| {
+                        control(
+                            field.label(MeetingLanguage::English),
+                            field.label(language),
+                            field == draft.field,
+                            Action::SelectNote(field),
+                            cx,
+                        )
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(INSTRUCTIONS_LABEL_HEIGHT))
+                .child(control(
+                    "focus-meeting-notes",
+                    tr("Edit text", "Редактировать текст"),
+                    false,
+                    Action::FocusInstructions,
+                    cx,
+                )),
+        )
+        // The existing AppKit text view is aligned with this frame.
+        .child(
+            div()
+                .h(px(INSTRUCTIONS_HEIGHT))
+                .flex_none()
+                .rounded(px(5.0))
+                .bg(rgba(0x7a90a623)),
+        )
+        .child(div().min_h_0().flex_1().text_sm().child(notice))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_2()
+                .child(control(
+                    "meeting-notes-use",
+                    tr("Use for this meeting", "Применить для этой встречи"),
+                    true,
+                    Action::UseNotes,
+                    cx,
+                ))
+                .child(control(
+                    "meeting-notes-back",
+                    tr("Back", "Назад"),
+                    false,
+                    Action::Close,
+                    cx,
+                )),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use freely_storage::AppPreferences;
+
+    #[test]
+    fn only_the_matching_capture_acknowledgement_consumes_the_meeting_notes() {
+        let mut panel = MeetingContextPanel::new(None);
+        panel.notes.notes = "Preserve after a failed launch.".into();
+        panel.notes.pinned_facts = "First fact.".into();
+        panel.notes_submitted([1; 16]);
+        panel.capture_ready([2; 16]);
+        assert_eq!(
+            panel.start_context().notes,
+            "Preserve after a failed launch."
+        );
+        assert_eq!(panel.start_context().pinned_facts, "First fact.");
+
+        panel.notes.notes = "Updated notes for the retry.".into();
+        panel.notes_submitted([3; 16]);
+        panel.capture_ready([1; 16]);
+        assert_eq!(panel.start_context().notes, "Updated notes for the retry.");
+        panel.capture_ready([3; 16]);
+        assert_eq!(panel.start_context(), &MeetingStartContext::default());
+    }
 
     #[test]
     fn viewing_a_localized_default_preserves_the_shared_prompt_until_edited() {

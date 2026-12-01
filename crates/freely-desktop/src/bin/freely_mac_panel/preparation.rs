@@ -9,7 +9,7 @@ use crate::appearance::colors;
 use crate::run::Message;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
-    ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingStart,
     MeetingSystemAudio,
 };
 use freely_platform_mac::audio_capture::{
@@ -409,6 +409,13 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                         cx,
                     ))
                 })
+                .when(!prep.submitting, |actions| actions.child(meeting_context::control(
+                    "open-meeting-notes",
+                    tr("Meeting notes", "Заметки встречи"),
+                    view.meeting_context.has_start_context(),
+                    MeetingContextAction::OpenNotes,
+                    cx,
+                )))
                 .child(option(
                     "open-local-answers",
                     tr("Local AI", "Локальный ИИ"),
@@ -933,7 +940,11 @@ impl PanelView {
             if prep.can_start(self.cloud_speech.saved.is_some()) {
                 prep.submitting = true;
                 self.session.error = None;
-                let _ = self.send.send(Message::StartPrepared(prep.choices.clone()));
+                let _ = self.send.send(Message::StartPrepared(MeetingStart {
+                    request_id: *uuid::Uuid::new_v4().as_bytes(),
+                    preparation: prep.choices.clone(),
+                    context: self.meeting_context.start_context().clone(),
+                }));
             }
         }
     }

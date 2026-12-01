@@ -41,6 +41,8 @@ pub struct PanelSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub status: String,
+    #[serde(default)]
+    pub capture_ready: bool,
     pub error: Option<String>,
     pub answer: String,
     pub transcript: Vec<TranscriptLine>,
@@ -163,6 +165,40 @@ pub struct MeetingPreparation {
     pub system_audio: MeetingSystemAudio,
 }
 
+/// Session-only inputs travel over helper pipes and never through the settings store.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingStartContext {
+    pub notes: String,
+    pub pinned_facts: String,
+}
+
+impl MeetingStartContext {
+    pub const MAX_FIELD_BYTES: usize = 900;
+
+    pub fn is_valid(&self) -> bool {
+        [&self.notes, &self.pinned_facts]
+            .into_iter()
+            .all(|field| field.len() <= Self::MAX_FIELD_BYTES)
+    }
+}
+
+impl std::fmt::Debug for MeetingStartContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeetingStartContext")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingStart {
+    pub request_id: MeetingStartId,
+    pub preparation: MeetingPreparation,
+    #[serde(default)]
+    pub context: MeetingStartContext,
+}
+
+pub type MeetingStartId = [u8; 16];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAnswerSettingsUpdate {
     pub saved: Option<LocalAnswerSettings>,
@@ -269,6 +305,7 @@ pub enum PanelCommand {
         running: bool,
         snapshot: SessionSnapshot,
     },
+    MeetingStarted(MeetingStartId),
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
@@ -301,9 +338,9 @@ pub enum PanelEvent {
         snapshot: PanelSnapshot,
     },
     Action(ShellAction),
-    StartPrepared(MeetingPreparation),
+    StartPrepared(MeetingStart),
     StartWithCloudSpeech {
-        preparation: MeetingPreparation,
+        start: MeetingStart,
         connection: CloudSpeechSettings,
     },
     SetCloudSpeechSettings(Option<CloudSpeechSettings>),
@@ -352,6 +389,8 @@ pub enum SessionCommand {
         revision: u64,
         display_share_active: bool,
         cloud_speech: Option<CloudSpeechStart>,
+        #[serde(default)]
+        context: MeetingStartContext,
     },
     SetDisplayShare {
         revision: u64,
@@ -513,12 +552,50 @@ mod tests {
                 bundle_id: "org.example.Meeting".into(),
             },
         };
+        let start = MeetingStart {
+            request_id: [1; 16],
+            preparation: selection,
+            context: MeetingStartContext {
+                notes: "Личные заметки\nдля встречи".into(),
+                pinned_facts: "Meeting-local marker".into(),
+            },
+        };
+        let event = PanelEvent::StartPrepared(start.clone());
+        assert!(!format!("{event:?}").contains("Личные заметки"));
+        assert!(!format!("{event:?}").contains("Meeting-local marker"));
         let mut wire = Vec::new();
-        write_message(&mut wire, &PanelEvent::StartPrepared(selection.clone())).unwrap();
+        write_message(&mut wire, &event).unwrap();
         assert!(matches!(
             read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
-            Some(PanelEvent::StartPrepared(choices)) if choices == selection
+            Some(PanelEvent::StartPrepared(choices)) if choices == start
         ));
+
+        wire.clear();
+        write_message(
+            &mut wire,
+            &SessionCommand::Initialize {
+                revision: 7,
+                display_share_active: false,
+                cloud_speech: None,
+                context: start.context.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_message::<SessionCommand>(&mut wire.as_slice()).unwrap(),
+            Some(SessionCommand::Initialize { context, .. }) if context == start.context
+        ));
+    }
+
+    #[test]
+    fn meeting_context_limit_counts_utf8_bytes_per_field() {
+        let mut context = MeetingStartContext {
+            notes: "я".repeat(450),
+            pinned_facts: "x".repeat(900),
+        };
+        assert!(context.is_valid());
+        context.notes.push('я');
+        assert!(!context.is_valid());
     }
 
     #[test]

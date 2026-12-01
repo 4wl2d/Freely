@@ -33,8 +33,9 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, CloudSpeechStart, MeetingQuickAction, SessionCommand,
-    SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
+    read_message, write_message, CloudSpeechStart, MeetingQuickAction, MeetingStartContext,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
+    TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
@@ -639,19 +640,21 @@ impl LlmProviding for UnavailableProvider {
 async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result<()> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
-    let (revision, active, cloud_speech) = match receive.recv().await {
+    let (revision, active, cloud_speech, context) = match receive.recv().await {
         Some(Input::Command(SessionCommand::Initialize {
             revision,
             display_share_active,
             cloud_speech,
-        })) => (revision, display_share_active, cloud_speech),
+            context,
+        })) => (revision, display_share_active, cloud_speech, context),
         Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
-            (revision, active, None)
+            (revision, active, None, MeetingStartContext::default())
         }
         Some(Input::Disconnected(result)) => return Ok(result?),
         None => return Ok(()),
         _ => anyhow::bail!("Freely host omitted session initialization"),
     };
+    anyhow::ensure!(context.is_valid(), "Invalid meeting context");
     // A new headless session may start after the host has already reported readiness.
     if active {
         anyhow::ensure!(
@@ -706,8 +709,8 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     if let Some(grant) = cloud_speech {
         coordinator.start_with_cloud_speech(
             preferences,
-            String::new(),
-            String::new(),
+            context.notes,
+            context.pinned_facts,
             transcription_only,
             use_grok_build,
             grant,
@@ -715,8 +718,8 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     } else {
         coordinator.start(
             preferences,
-            String::new(),
-            String::new(),
+            context.notes,
+            context.pinned_facts,
             transcription_only,
             use_grok_build,
         );
@@ -970,7 +973,7 @@ fn snapshot(
     slices: &AppStateSlices,
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
 ) -> SessionSnapshot {
-    let (status, session_error, elapsed_seconds, session_id) = {
+    let (status, session_error, elapsed_seconds, session_id, capture_ready) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
             SessionPhase::Idle => "Stopped",
@@ -988,6 +991,7 @@ fn snapshot(
                 .map(|error| limited(error, 2048).into()),
             session.elapsed_seconds as u64,
             session.session_id,
+            session.capture_started,
         )
     };
     let export_id = session_id
@@ -1043,6 +1047,7 @@ fn snapshot(
         .sum();
     SessionSnapshot {
         status,
+        capture_ready,
         error: session_error.or(answer_error),
         answer,
         transcript,

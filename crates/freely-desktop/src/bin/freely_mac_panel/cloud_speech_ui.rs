@@ -14,7 +14,7 @@ use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{validate_credential, CredentialStoring};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, CloudSpeechSettingsUpdate, MeetingLanguage, MeetingPreparation,
-    PanelEvent,
+    MeetingStart, MeetingStartContext, PanelEvent,
 };
 use freely_storage::{
     valid_aws_transcribe_language, CloudSpeechProvider as Provider, CloudSpeechRegion as Region,
@@ -103,7 +103,7 @@ enum ProbeCompletion {
 pub struct Finished(Result<ProbeCompletion, Failure>);
 
 struct StartConsent {
-    choices: MeetingPreparation,
+    start: MeetingStart,
     connection: CloudSpeechSettings,
     source_labels: [String; 2],
 }
@@ -151,23 +151,28 @@ impl CloudSpeechPanel {
         self.consent.is_some()
     }
 
-    pub(crate) fn confirm_start(&mut self, choices: &MeetingPreparation) -> Option<PanelEvent> {
+    pub(crate) fn confirm_start(
+        &mut self,
+        preparation: &MeetingPreparation,
+        context: &MeetingStartContext,
+    ) -> Option<PanelEvent> {
         let consent = self.consent.take()?;
         if self.blocks_start()
             || self.saved.as_ref() != Some(&consent.connection)
-            || &consent.choices != choices
+            || &consent.start.preparation != preparation
+            || &consent.start.context != context
         {
             return None;
         }
         Some(PanelEvent::StartWithCloudSpeech {
-            preparation: consent.choices,
+            start: consent.start,
             connection: consent.connection,
         })
     }
 
     pub(crate) fn prepare_start(
         &mut self,
-        choices: MeetingPreparation,
+        start: MeetingStart,
         source_labels: [String; 2],
     ) -> Option<PanelEvent> {
         if self.blocks_start() || self.open || self.awaiting_consent() {
@@ -175,13 +180,13 @@ impl CloudSpeechPanel {
         }
         if let Some(connection) = self.saved.clone() {
             self.consent = Some(StartConsent {
-                choices,
+                start,
                 connection,
                 source_labels,
             });
             None
         } else {
-            Some(PanelEvent::StartPrepared(choices))
+            Some(PanelEvent::StartPrepared(start))
         }
     }
 
@@ -1344,16 +1349,20 @@ mod tests {
         )
     }
 
-    fn choices() -> MeetingPreparation {
-        MeetingPreparation {
-            onboarding_completed: true,
-            interface_language: MeetingLanguage::English,
-            microphone: MeetingMicrophone::Device {
-                uid: "studio-mic".into(),
+    fn choices() -> MeetingStart {
+        MeetingStart {
+            request_id: [1; 16],
+            preparation: MeetingPreparation {
+                onboarding_completed: true,
+                interface_language: MeetingLanguage::English,
+                microphone: MeetingMicrophone::Device {
+                    uid: "studio-mic".into(),
+                },
+                system_audio: MeetingSystemAudio::Application {
+                    bundle_id: "test.meeting".into(),
+                },
             },
-            system_audio: MeetingSystemAudio::Application {
-                bundle_id: "test.meeting".into(),
-            },
+            context: MeetingStartContext::default(),
         }
     }
 
@@ -1362,23 +1371,38 @@ mod tests {
         let connection =
             CloudSpeechSettings::new(Provider::Deepgram, Region::EuropeanUnion, "Model-ID".into());
         let mut panel = CloudSpeechPanel::new(Some(connection.clone()));
-        let choices = choices();
+        let mut choices = choices();
+        choices.context.notes = "Notes confirmed for this meeting.".into();
         let labels = ["Studio microphone".into(), "Test meeting".into()];
         assert!(panel
             .prepare_start(choices.clone(), labels.clone())
             .is_none());
         assert!(panel.awaiting_consent());
         let mut changed = choices.clone();
-        changed.system_audio = MeetingSystemAudio::AllSystemAudio;
-        assert!(panel.confirm_start(&changed).is_none());
-        assert!(panel.confirm_start(&choices).is_none());
+        changed.preparation.system_audio = MeetingSystemAudio::AllSystemAudio;
+        assert!(panel
+            .confirm_start(&changed.preparation, &changed.context)
+            .is_none());
+        assert!(panel
+            .confirm_start(&choices.preparation, &choices.context)
+            .is_none());
+        assert!(panel
+            .prepare_start(choices.clone(), labels.clone())
+            .is_none());
+        changed = choices.clone();
+        changed.context.notes = "New notes require fresh confirmation.".into();
+        assert!(panel
+            .confirm_start(&changed.preparation, &changed.context)
+            .is_none());
         assert!(panel.prepare_start(choices.clone(), labels).is_none());
-        let confirmed = panel.confirm_start(&choices);
+        let confirmed = panel.confirm_start(&choices.preparation, &choices.context);
         assert!(
-            matches!(confirmed, Some(PanelEvent::StartWithCloudSpeech { preparation, connection: confirmed })
-            if preparation == choices && confirmed == connection)
+            matches!(confirmed, Some(PanelEvent::StartWithCloudSpeech { start, connection: confirmed })
+            if start == choices && confirmed == connection)
         );
-        assert!(panel.confirm_start(&choices).is_none());
+        assert!(panel
+            .confirm_start(&choices.preparation, &choices.context)
+            .is_none());
     }
 
     #[test]
@@ -1449,7 +1473,9 @@ mod tests {
         );
         changed.credential_id = settings.credential_id;
         panel.saved = Some(changed);
-        assert!(panel.confirm_start(&choices).is_none());
+        assert!(panel
+            .confirm_start(&choices.preparation, &choices.context)
+            .is_none());
         assert!(!panel.awaiting_consent());
     }
 
@@ -1476,7 +1502,9 @@ mod tests {
         let sources = ["Microphone".into(), "Video call".into()];
         assert!(panel.prepare_start(choices.clone(), sources).is_none());
         panel.saved = Some(other_project);
-        assert!(panel.confirm_start(&choices).is_none());
+        assert!(panel
+            .confirm_start(&choices.preparation, &choices.context)
+            .is_none());
     }
 
     #[test]
@@ -1485,8 +1513,8 @@ mod tests {
         let choices = choices();
         let labels = [String::new(), String::new()];
         assert!(
-            matches!(panel.prepare_start(choices.clone(), labels.clone()), Some(PanelEvent::StartPrepared(preparation))
-            if preparation == choices)
+            matches!(panel.prepare_start(choices.clone(), labels.clone()), Some(PanelEvent::StartPrepared(start))
+            if start == choices)
         );
         panel.status = Status::Reload;
         assert!(panel.prepare_start(choices, labels).is_none());
