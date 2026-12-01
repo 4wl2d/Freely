@@ -32,6 +32,41 @@ pub enum InterfaceLanguage {
     Russian,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApiAnswerProvider {
+    OpenAi,
+    Anthropic,
+}
+
+impl ApiAnswerProvider {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+        }
+    }
+}
+
+/// Selected API-billed answer connection. The credential lives only in the OS vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiAnswerSettings {
+    pub provider: ApiAnswerProvider,
+    pub credential_id: Uuid,
+    pub model: String,
+}
+
+impl ApiAnswerSettings {
+    pub fn new(provider: ApiAnswerProvider, model: String) -> Self {
+        Self {
+            provider,
+            credential_id: Uuid::new_v4(),
+            model,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopSettings {
@@ -40,6 +75,8 @@ pub struct DesktopSettings {
     pub interface_language: InterfaceLanguage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_answer: Option<LocalAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_answer: Option<ApiAnswerSettings>,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
 }
@@ -56,6 +93,7 @@ impl Default for DesktopSettings {
             schema_version: DESKTOP_SETTINGS_SCHEMA_VERSION,
             interface_language: InterfaceLanguage::default(),
             local_answer: None,
+            api_answer: None,
             preferences,
         }
     }
@@ -77,6 +115,15 @@ impl DesktopSettings {
                 || connection.endpoint.len() > 1_024
                 || connection.endpoint.chars().any(char::is_control)
                 || local_answer_origin(&connection.endpoint).is_none()
+        }) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        if self.api_answer.as_ref().is_some_and(|connection| {
+            self.local_answer.is_some()
+                || connection.credential_id.is_nil()
+                || connection.model.trim().is_empty()
+                || connection.model.len() > 256
+                || connection.model.chars().any(char::is_control)
         }) {
             return Err(PreferencesError::InvalidConfiguration);
         }

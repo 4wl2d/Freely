@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod chatgpt_subscription;
 pub mod credentials;
+mod desktop_api_answer;
 pub mod grok_build;
 mod jobs;
 pub mod local_answer;
@@ -20,6 +21,7 @@ pub mod xai;
 pub use anthropic::*;
 pub use chatgpt_subscription::*;
 pub use credentials::*;
+pub use desktop_api_answer::*;
 pub use grok_build::*;
 pub use local_answer::*;
 pub use oauth::*;

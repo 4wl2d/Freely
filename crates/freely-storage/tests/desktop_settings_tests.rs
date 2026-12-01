@@ -1,12 +1,45 @@
 use freely_storage::{
-    AppPreferences, DesktopSettings, DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile,
-    LocalAnswerSettings, PreferencesError, SystemAudioScope, DESKTOP_SETTINGS_FORMAT,
-    DESKTOP_SETTINGS_SCHEMA_VERSION,
+    ApiAnswerProvider, ApiAnswerSettings, AppPreferences, DesktopSettings, DesktopSettingsStore,
+    InterfaceLanguage, LocalAnswerProfile, LocalAnswerSettings, PreferencesError, SystemAudioScope,
+    DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
+
+#[test]
+fn desktop_api_choice_persists_only_an_exact_model_and_credential_reference() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "ft:Meeti\u{301}ng:v1".into());
+    let mut settings = DesktopSettings::default();
+    settings.api_answer = Some(selected.clone());
+    writer.save(&settings).unwrap();
+    let bytes = fs::read(store.file_path()).unwrap();
+    let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        document["apiAnswer"],
+        json!({"provider":"openAi","credentialId": selected.credential_id, "model": selected.model})
+    );
+    assert_eq!(store.read_existing().unwrap(), settings);
+
+    settings.local_answer = Some(LocalAnswerSettings {
+        profile: LocalAnswerProfile::Ollama,
+        endpoint: "http://127.0.0.1:11434".into(),
+        model: "test-model".into(),
+    });
+    assert!(matches!(
+        writer.save(&settings),
+        Err(PreferencesError::InvalidConfiguration)
+    ));
+    assert_eq!(fs::read(store.file_path()).unwrap(), bytes);
+
+    document["apiAnswer"]["apiKey"] = json!("must-never-be-an-inline-key");
+    fs::write(store.file_path(), serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(store.read_existing().is_err());
+}
 
 #[test]
 fn desktop_v1_uses_its_own_path_and_preserves_old_settings() {

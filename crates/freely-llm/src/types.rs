@@ -238,6 +238,8 @@ pub enum GrokBuildError {
 pub enum LlmError {
     #[error("Select an answer connection in meeting preparation.")]
     NoAnswerConnection,
+    #[error("The connection did not finish the sample with visible text.")]
+    AnswerVerificationFailed,
     #[error(transparent)]
     Xai(#[from] XaiError),
     #[error(transparent)]
@@ -260,6 +262,7 @@ impl LlmError {
         match self {
             Self::Cancelled => Cf::Cancelled,
             Self::NoAnswerConnection => Cf::AnswerConnectionRequired,
+            Self::AnswerVerificationFailed => Cf::AnswerVerificationFailed,
             Self::OpenAi(_) => Cf::OpenAiRequestFailed,
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,

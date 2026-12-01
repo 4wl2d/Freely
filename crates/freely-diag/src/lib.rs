@@ -285,6 +285,7 @@ impl DiagnosticField {
 pub enum ClassifiedFailure {
     Cancelled,
     AnswerConnectionRequired,
+    AnswerVerificationFailed,
     OpenAiRequestFailed,
     AnthropicRequestFailed,
     LocalAnswerRequestFailed,
@@ -384,6 +385,7 @@ impl ClassifiedFailure {
         match self {
             Self::Cancelled => "cancelled".to_string(),
             Self::AnswerConnectionRequired => "answer.connection_required".to_string(),
+            Self::AnswerVerificationFailed => "answer.verification_failed".to_string(),
             Self::OpenAiRequestFailed => "openai.request_failed".to_string(),
             Self::AnthropicRequestFailed => "anthropic.request_failed".to_string(),
             Self::LocalAnswerRequestFailed => "local_answer.request_failed".to_string(),

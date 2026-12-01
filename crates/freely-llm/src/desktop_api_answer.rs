@@ -1,0 +1,154 @@
+use crate::{
+    AnthropicConfiguration, AnthropicMessagesProvider, CredentialStoring, LlmError, LlmEvent,
+    LlmIncompleteReason, LlmProviding, LlmRequest, OpenAiConfiguration, OpenAiResponsesProvider,
+    SharedRequestBudget,
+};
+use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub fn desktop_api_keychain(
+    settings: &ApiAnswerSettings,
+) -> crate::macos_keychain::KeychainCredentialStore {
+    crate::macos_keychain::KeychainCredentialStore::new(
+        format!(
+            "local.freely.desktop.answer.{}",
+            provider_id(settings.provider)
+        ),
+        settings.credential_id.to_string(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub fn desktop_api_credential_store(settings: &ApiAnswerSettings) -> Arc<dyn CredentialStoring> {
+    use crate::windows_credman::WindowsCredentialStore;
+    Arc::new(WindowsCredentialStore::new(format!(
+        "Freely/Desktop/answer/{}/{}",
+        provider_id(settings.provider),
+        settings.credential_id
+    )))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn provider_id(provider: ApiAnswerProvider) -> &'static str {
+    match provider {
+        ApiAnswerProvider::OpenAi => "openai",
+        ApiAnswerProvider::Anthropic => "anthropic",
+    }
+}
+
+#[derive(Clone)]
+pub struct DesktopApiAnswerConnection {
+    provider: ApiAnswerProvider,
+    credentials: Arc<dyn CredentialStoring>,
+}
+
+impl DesktopApiAnswerConnection {
+    pub fn new(provider: ApiAnswerProvider, credentials: Arc<dyn CredentialStoring>) -> Self {
+        Self {
+            provider,
+            credentials,
+        }
+    }
+
+    /// Catalog requests are read-only. Identifiers are returned as supplied by the provider.
+    pub async fn models(&self) -> Result<Vec<String>, LlmError> {
+        let budget = Arc::default();
+        match self.provider {
+            ApiAnswerProvider::OpenAi => Ok(OpenAiResponsesProvider::new(
+                self.credentials.clone(),
+                OpenAiConfiguration::new(""),
+                budget,
+            )
+            .models()
+            .await?),
+            ApiAnswerProvider::Anthropic => Ok(AnthropicMessagesProvider::new(
+                self.credentials.clone(),
+                AnthropicConfiguration::new(""),
+                budget,
+            )
+            .models()
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect()),
+        }
+    }
+
+    pub fn answer_provider(
+        &self,
+        model: &str,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Arc<dyn LlmProviding> {
+        self.create_provider(model, budget, None)
+    }
+
+    /// Sends a fixed prompt without transcript, user notes or other session contents.
+    /// The caller owns the explicit confirmation of the provider's API billing.
+    pub async fn verify(&self, model: &str) -> Result<(), LlmError> {
+        let provider = self.create_provider(model, Arc::default(), Some(128));
+        let proof = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut stream = provider
+                .stream(LlmRequest::new(
+                    "Return a one-word response.",
+                    "Say hello.",
+                    32,
+                    "api-connection-test",
+                ))
+                .await?;
+            let mut visible = false;
+            while let Some(event) = stream.recv().await {
+                match event? {
+                    LlmEvent::TextDelta(text) => visible |= !text.trim().is_empty(),
+                    LlmEvent::Completed
+                    | LlmEvent::Incomplete(LlmIncompleteReason::OutputLimit)
+                        if visible =>
+                    {
+                        return Ok(())
+                    }
+                    LlmEvent::Completed | LlmEvent::Incomplete(_) => break,
+                    _ => {}
+                }
+            }
+            Err(LlmError::AnswerVerificationFailed)
+        })
+        .await;
+        provider.cancel_all().await;
+        proof.unwrap_or(Err(LlmError::AnswerVerificationFailed))
+    }
+
+    fn create_provider(
+        &self,
+        model: &str,
+        budget: Arc<SharedRequestBudget>,
+        sample_limit: Option<usize>,
+    ) -> Arc<dyn LlmProviding> {
+        match self.provider {
+            ApiAnswerProvider::OpenAi => {
+                let mut config = OpenAiConfiguration::new(model);
+                if let Some(limit) = sample_limit {
+                    config.normal_output_tokens = limit;
+                    config.detailed_output_tokens = limit;
+                }
+                Arc::new(OpenAiResponsesProvider::new(
+                    self.credentials.clone(),
+                    config,
+                    budget,
+                ))
+            }
+            ApiAnswerProvider::Anthropic => {
+                let mut config = AnthropicConfiguration::new(model);
+                if let Some(limit) = sample_limit {
+                    config.normal_output_tokens = limit;
+                    config.detailed_output_tokens = limit;
+                }
+                Arc::new(AnthropicMessagesProvider::new(
+                    self.credentials.clone(),
+                    config,
+                    budget,
+                ))
+            }
+        }
+    }
+}
