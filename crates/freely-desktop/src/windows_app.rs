@@ -1,6 +1,7 @@
 mod answer_setup;
 mod capture;
 mod hotkey;
+mod presentation;
 mod session;
 mod smoke;
 mod text_field;
@@ -184,6 +185,7 @@ struct LiveMeeting {
     transcript: TranscriptSlice,
     answer: AnswerSlice,
     answer_text: Option<Entity<TextField>>,
+    presentation: presentation::Presentation,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
     question: Option<QuestionComposer>,
@@ -200,6 +202,7 @@ impl LiveMeeting {
     }
 
     fn update_answer(&mut self, answer: AnswerSlice, cx: &mut Context<SetupWindow>) {
+        self.presentation.retain_approved_answer(&answer, cx);
         if let Some(field) = &self.answer_text {
             let previous = self.answer.presentation.displayed();
             let current = answer.presentation.displayed();
@@ -581,6 +584,7 @@ impl SetupWindow {
             transcript: transcript.borrow_and_update().clone(),
             answer: initial_answer,
             answer_text,
+            presentation: presentation::Presentation::default(),
             has_answers,
             hotkey,
             question,
@@ -656,6 +660,9 @@ impl SetupWindow {
                     return false;
                 }
                 live.status = status;
+                if !presentation::active_phase(live.status.phase) {
+                    live.presentation.close(cx);
+                }
                 live.transcript = transcript;
                 live.update_answer(answer, cx);
                 cx.notify();
@@ -729,9 +736,10 @@ impl SetupWindow {
         {
             return;
         }
-        let Some(active) = desktop.meeting.take() else {
+        let Some(mut active) = desktop.meeting.take() else {
             return;
         };
+        active.presentation.close(cx);
         desktop.stopping = true;
         let stop = desktop.runtime.spawn(active.meeting.stop());
         cx.spawn(async move |this, cx| {

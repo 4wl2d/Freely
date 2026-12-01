@@ -1,4 +1,5 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
+use super::presentation::{self, active_phase, completed_answer};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
@@ -13,7 +14,7 @@ use gpui::{
 };
 
 #[derive(Clone, Copy)]
-struct Style {
+pub(super) struct Style {
     language: InterfaceLanguage,
     canvas: u32,
     surface: u32,
@@ -42,21 +43,21 @@ impl Style {
         }
     }
 
-    fn t(self, english: &'static str, russian: &'static str) -> &'static str {
+    pub(super) fn t(self, english: &'static str, russian: &'static str) -> &'static str {
         match self.language {
             InterfaceLanguage::English => english,
             InterfaceLanguage::Russian => russian,
         }
     }
 
-    fn muted(self, text: impl Into<SharedString>) -> Div {
+    pub(super) fn muted(self, text: impl Into<SharedString>) -> Div {
         div()
             .text_sm()
             .text_color(rgb(self.muted))
             .child(text.into())
     }
 
-    fn box_(self) -> Div {
+    pub(super) fn box_(self) -> Div {
         div()
             .flex()
             .flex_col()
@@ -68,7 +69,7 @@ impl Style {
             .p_4()
     }
 
-    fn control(
+    pub(super) fn control(
         self,
         cx: &Context<SetupWindow>,
         id: impl Into<ElementId>,
@@ -921,6 +922,9 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                         }),
                 ),
         )
+        .when(active_phase(status.phase), |panel| {
+            panel.child(presentation::render_controls(live, style, cx))
+        })
         .child(render_answer(live, style, cx))
         .child(
             div()
@@ -1171,6 +1175,12 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
     let Some(answer) = live.answer.presentation.displayed() else {
         return card;
     };
+    let can_present_answer = completed_answer(&live.answer).is_some()
+        && live
+            .presentation
+            .status(cx)
+            .is_some_and(|output| output.ready && !output.shows_answer);
+    let answer_identity = answer.identity;
     let state = match answer.lifecycle {
         AnswerLifecycle::Waiting => style.t("Waiting…", "Ожидание…"),
         AnswerLifecycle::Streaming => style.t("Generating…", "Генерируем…"),
@@ -1201,6 +1211,18 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                         style.t("Copy answer", "Копировать ответ"),
                         false,
                         SetupWindow::copy_answer,
+                    ))
+                })
+                .when(can_present_answer, |element| {
+                    element.child(style.control(
+                        cx,
+                        "approve-presentation-answer",
+                        style.t(
+                            "Show this answer in the presentation",
+                            "Показать этот ответ",
+                        ),
+                        false,
+                        move |view, cx| view.approve_presentation_answer(answer_identity, cx),
                     ))
                 })
                 .when(

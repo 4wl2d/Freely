@@ -1996,6 +1996,7 @@ dependencies = [
  "freely-storage",
  "freely-stt",
  "gpui",
+ "image",
  "libc",
  "objc2",
  "objc2-app-kit",
