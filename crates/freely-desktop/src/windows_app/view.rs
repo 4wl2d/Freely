@@ -552,6 +552,9 @@ fn render_setup(
                         style.speech_region(saved.region),
                         saved.model,
                     )))
+                    .when_some(saved.aws_language_code.as_deref(), |card, code| {
+                        card.child(style.muted(format!("{} · {code}", style.t("Speech language", "Язык речи"))))
+                    })
                 })
                 .child(style.control(
                     cx,
@@ -645,14 +648,19 @@ fn render_speech_setup(
         return card.child(style.muted(style.t("Checking connection…", "Проверяем подключение…")));
     }
 
+    let aws = editor.provider == CloudSpeechProvider::AwsTranscribe;
+    let reused_aws_credentials = editor
+        .saved_aws_scope(desktop.settings.cloud_speech.as_ref())
+        .is_some();
     card.child(style.muted(style.t(
-        "Verification sends only connection details. Freely saves a verified key in Windows Credential Manager.",
-        "Для проверки отправляются только данные подключения. После проверки Freely сохраняет ключ в диспетчере учётных данных Windows.",
+        "Verification opens a connection without sending audio. Freely saves verified credentials in Windows Credential Manager.",
+        "При проверке Freely подключается к сервису без отправки звука. Проверенные данные сохраняются в диспетчере учётных данных Windows.",
     )))
     .child(
         div().flex().flex_wrap().gap_2().children(
             CloudSpeechProvider::API_KEY_PROVIDERS
                 .into_iter()
+                .chain([CloudSpeechProvider::AwsTranscribe])
                 .enumerate()
                 .map(|(index, provider)| {
                     style.control(
@@ -686,15 +694,50 @@ fn render_speech_setup(
     .when(editor.provider.regions().len() == 1, |card| {
         card.child(style.muted(style.speech_region(editor.region)))
     })
-    .child(style.muted(style.t("Model ID", "Идентификатор модели")))
+    .when(aws, |card| {
+        card.child(style.muted(style.t(
+            "AWS speech language code (for example, en-US)",
+            "Код языка речи AWS (например, ru-RU)",
+        )))
+        .child(editor.aws_language.clone())
+    })
+    .child(style.muted(if aws {
+        style.t(
+            "AWS language model. Use (standard) or the exact custom model name in the selected region.",
+            "Языковая модель AWS. Укажите (standard) или точное имя пользовательской модели в выбранном регионе.",
+        )
+    } else {
+        style.t("Model ID", "Идентификатор модели")
+    }))
     .child(editor.model.clone())
-    .child(style.muted(style.t(
-        "API key · Enter a new key to verify and save",
-        "Ключ API · Для проверки и сохранения введите новый ключ",
-    )))
+    .child(style.muted(if aws {
+        style.t(
+            "Paste one-line IAM JSON with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
+            "Вставьте JSON одной строкой с полями accessKeyId и secretAccessKey. Для временных данных добавьте sessionToken.",
+        )
+    } else {
+        style.t(
+            "API key · Enter a new key to verify and save",
+            "Ключ API · Для проверки и сохранения введите новый ключ",
+        )
+    }))
     .child(editor.key.clone())
+    .when(reused_aws_credentials, |card| {
+        card.child(style.muted(style.t(
+            "Leave this field empty to reuse the saved credentials for this region.",
+            "Оставьте поле пустым, чтобы использовать сохранённые данные для этого региона.",
+        )))
+    })
+    .when(aws, |card| {
+        card.child(style.muted(style.t(
+            "AWS bills the AWS account for transcription. Meeting audio is sent to the selected region after you allow it.",
+            "Плата за распознавание начисляется аккаунту AWS. С вашего разрешения звук встречи отправляется в выбранный регион.",
+        )))
+    })
     .when(
-        !editor.model.read(cx).value().trim().is_empty() && editor.key.read(cx).has_secret(),
+        editor.provider.regions().contains(&editor.region)
+            && !editor.model.read(cx).value().trim().is_empty()
+            && (editor.key.read(cx).has_secret() || reused_aws_credentials),
         |card| {
             card.child(style.control(
                 cx,
@@ -753,13 +796,23 @@ fn render_speech_consent(
             "Share audio for transcription?",
             "Отправлять звук на расшифровку?",
         )))
-        .child(style.muted(style.t(
-            "During this meeting, Freely will send live audio from these sources to the provider below. API charges may apply.",
-            "Во время этой встречи Freely будет отправлять звук из указанных источников выбранному провайдеру. За использование API может взиматься плата.",
-        )))
+        .child(style.muted(if consent.settings.provider == CloudSpeechProvider::AwsTranscribe {
+            style.t(
+                "During this meeting, Freely sends audio from the listed sources to the selected AWS Region. Transcription is billed to the AWS account.",
+                "Во время этой встречи Freely отправляет звук из указанных источников в выбранный регион AWS. Плата за распознавание начисляется аккаунту AWS.",
+            )
+        } else {
+            style.t(
+                "During this meeting, Freely will send live audio from these sources to the provider below. API charges may apply.",
+                "Во время этой встречи Freely будет отправлять звук из указанных источников выбранному провайдеру. За использование API может взиматься плата.",
+            )
+        }))
         .child(format!("{} · {}", style.t("Provider", "Провайдер"), consent.settings.provider.label()))
         .child(format!("{} · {}", style.t("Region", "Регион"), style.speech_region(consent.settings.region)))
         .child(format!("{} · {}", style.t("Model", "Модель"), consent.settings.model))
+        .when_some(consent.settings.aws_language_code.as_deref(), |card, code| {
+            card.child(format!("{} · {code}", style.t("Speech language", "Язык речи")))
+        })
         .when(audio.microphone_enabled, |card| {
             card.child(format!("{} · {mic}", style.source_name(AudioSource::LocalUser)))
         })

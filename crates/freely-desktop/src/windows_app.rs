@@ -696,6 +696,7 @@ impl SetupWindow {
             self.offer_end(window, cx);
             return false;
         }
+        self.close_speech_setup(cx);
         true
     }
 
@@ -1161,7 +1162,7 @@ impl SetupWindow {
         let grant = match (desktop.settings.cloud_speech.as_ref(), consent) {
             (Some(settings), Some(approved)) => {
                 let vault = cloud_speech_credential_store(settings);
-                match open_route(settings, &audio.speech_language, &vault) {
+                match open_route(settings, &audio.speech_language, vault.as_ref()) {
                     Ok(route) => Some(route.confirm(approved.audio)),
                     Err(error) => {
                         desktop.error = Some(error.to_string());

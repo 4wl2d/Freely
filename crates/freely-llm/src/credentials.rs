@@ -446,6 +446,10 @@ pub mod windows_credman {
         core::{HRESULT, PCWSTR},
         Win32::Foundation::ERROR_NOT_FOUND,
     };
+    use zeroize::{Zeroize, Zeroizing};
+
+    mod aws_transcribe;
+    pub use aws_transcribe::AwsTranscribeCredentialStore;
 
     pub struct WindowsCredentialStore {
         target_name: String,
@@ -506,7 +510,7 @@ pub mod windows_credman {
                 return Err(CredentialStoreError::InvalidCredential);
             }
             let mut wide = self.wide_target();
-            let mut blob = bytes.to_vec();
+            let mut blob = Zeroizing::new(bytes.to_vec());
             let cred = CREDENTIALW {
                 Type: CRED_TYPE_GENERIC,
                 TargetName: windows::core::PWSTR(wide.as_mut_ptr()),
@@ -541,7 +545,17 @@ pub mod windows_credman {
 
     impl Drop for CredAllocation {
         fn drop(&mut self) {
-            unsafe { CredFree(self.0.as_ptr().cast()) };
+            // CredReadW returns a single allocation containing the credential blob.
+            unsafe {
+                let credential = self.0.as_ref();
+                let size = credential.CredentialBlobSize as usize;
+                if !credential.CredentialBlob.is_null()
+                    && size <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
+                {
+                    std::slice::from_raw_parts_mut(credential.CredentialBlob, size).zeroize();
+                }
+                CredFree(self.0.as_ptr().cast());
+            }
         }
     }
 

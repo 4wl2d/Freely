@@ -67,14 +67,17 @@ pub fn cloud_speech_keychain(
 }
 
 #[cfg(target_os = "windows")]
-pub fn cloud_speech_credential_store(
-    settings: &CloudSpeechSettings,
-) -> freely_llm::windows_credman::WindowsCredentialStore {
-    freely_llm::windows_credman::WindowsCredentialStore::new(format!(
+pub fn cloud_speech_credential_store(settings: &CloudSpeechSettings) -> Arc<dyn CredentialStoring> {
+    use freely_llm::windows_credman::{AwsTranscribeCredentialStore, WindowsCredentialStore};
+
+    if settings.provider == CloudSpeechProvider::AwsTranscribe {
+        return Arc::new(AwsTranscribeCredentialStore::new(settings.credential_id));
+    }
+    Arc::new(WindowsCredentialStore::new(format!(
         "Freely/Desktop/speech/{}/{}",
         settings.provider.credential_namespace(),
         credential_account(settings)
-    ))
+    )))
 }
 
 /// Builds the exact recipient route and loads its configured credentials.

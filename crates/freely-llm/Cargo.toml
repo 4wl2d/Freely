@@ -39,6 +39,7 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
+zeroize = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

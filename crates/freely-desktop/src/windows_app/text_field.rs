@@ -1,4 +1,6 @@
+use freely_llm::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES;
 use std::ops::Range;
+use zeroize::{Zeroize, Zeroizing};
 
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, ContentMask,
@@ -13,6 +15,7 @@ enum FieldKind {
     Endpoint,
     Question,
     Secret,
+    AwsIamCredentials,
     Answer,
 }
 
@@ -25,6 +28,7 @@ impl FieldKind {
             Self::Endpoint => 1024,
             Self::Question => 8 * 1024,
             Self::Secret => MAX_SECRET_BYTES,
+            Self::AwsIamCredentials => AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
             Self::Answer => return false,
         };
         if text.len() > limit.saturating_sub(retained) {
@@ -32,6 +36,9 @@ impl FieldKind {
         }
         match self {
             Self::Secret => text.bytes().all(|byte| byte.is_ascii_graphic()),
+            Self::AwsIamCredentials => text
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() || byte == b' '),
             _ => !text.chars().any(|character| {
                 character.is_control() && !(self == Self::Question && character == '\n')
             }),
@@ -42,8 +49,12 @@ impl FieldKind {
         matches!(self, Self::Question | Self::Answer)
     }
 
+    fn is_secret(self) -> bool {
+        matches!(self, Self::Secret | Self::AwsIamCredentials)
+    }
+
     fn displayed_text(self, text: &str) -> String {
-        if self == Self::Secret {
+        if self.is_secret() {
             // One ASCII character per byte also preserves native UTF-16 offsets.
             "*".repeat(text.len())
         } else {
@@ -73,6 +84,14 @@ pub(super) struct TextField {
 
 impl EventEmitter<SubmitQuestion> for TextField {}
 
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.kind.is_secret() {
+            self.value.zeroize();
+        }
+    }
+}
+
 impl TextField {
     pub(super) fn endpoint(value: String, cx: &mut Context<Self>) -> Self {
         Self::new(FieldKind::Endpoint, value, cx)
@@ -84,6 +103,10 @@ impl TextField {
 
     pub(super) fn secret(cx: &mut Context<Self>) -> Self {
         Self::new(FieldKind::Secret, String::new(), cx)
+    }
+
+    pub(super) fn aws_iam_credentials(cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::AwsIamCredentials, String::new(), cx)
     }
 
     pub(super) fn answer(value: &str, cx: &mut Context<Self>) -> Self {
@@ -133,7 +156,7 @@ impl TextField {
     }
 
     pub(super) fn value(&self) -> &str {
-        if self.kind == FieldKind::Secret {
+        if self.kind.is_secret() {
             ""
         } else {
             &self.value
@@ -141,7 +164,7 @@ impl TextField {
     }
 
     pub(super) fn has_secret(&self) -> bool {
-        self.kind == FieldKind::Secret && !self.value.is_empty()
+        self.kind.is_secret() && !self.value.is_empty()
     }
 
     /// Transfer the pending key once, leaving the existing focused editor empty.
@@ -160,7 +183,10 @@ impl TextField {
     }
 
     pub(super) fn set(&mut self, value: String, cx: &mut Context<Self>) {
-        if (self.kind != FieldKind::Secret || value.is_empty()) && self.kind.fits(&value, 0) {
+        if (!self.kind.is_secret() || value.is_empty()) && self.kind.fits(&value, 0) {
+            if self.kind.is_secret() {
+                self.value.zeroize();
+            }
             self.value = value;
             self.reset_view(cx);
         }
@@ -189,7 +215,16 @@ impl TextField {
         if !self.kind.fits(text, self.value.len() - range.len()) {
             return false;
         }
-        self.value.replace_range(range.clone(), text);
+        if self.kind.is_secret() {
+            let mut updated = String::with_capacity(self.value.len() - range.len() + text.len());
+            updated.push_str(&self.value[..range.start]);
+            updated.push_str(text);
+            updated.push_str(&self.value[range.end..]);
+            self.value.zeroize();
+            self.value = updated;
+        } else {
+            self.value.replace_range(range.clone(), text);
+        }
         self.caret = range.start + text.len();
         self.anchor = self.caret;
         self.marked = None;
@@ -222,7 +257,7 @@ impl TextField {
         if self.marked.is_some() || modifiers.alt {
             return;
         }
-        if self.kind == FieldKind::Secret
+        if self.kind.is_secret()
             && (((modifiers.control || modifiers.platform)
                 && matches!(key.key.as_str(), "c" | "x" | "insert"))
                 || (modifiers.shift && key.key == "delete"))
@@ -274,7 +309,11 @@ impl TextField {
                         } else {
                             text
                         };
-                        self.edit(selected, &text);
+                        if self.kind.is_secret() {
+                            self.edit(selected, &Zeroizing::new(text));
+                        } else {
+                            self.edit(selected, &text);
+                        }
                     }
                 }
                 _ => return,
@@ -414,7 +453,7 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.kind == FieldKind::Secret {
+        if self.kind.is_secret() {
             return;
         }
         let range = self.edit_range(range);
@@ -478,6 +517,7 @@ impl Render for TextField {
                 FieldKind::Endpoint => "local-answer-address",
                 FieldKind::Question => "meeting-question",
                 FieldKind::Secret => "cloud-answer-key",
+                FieldKind::AwsIamCredentials => "aws-speech-iam-credentials",
                 FieldKind::Answer => "meeting-answer-text",
             })
             .track_focus(&self.focus)
@@ -860,6 +900,18 @@ mod tests {
         assert!(!FieldKind::Secret.fits("文", 0));
         assert!(FieldKind::Secret.fits("a", MAX_SECRET_BYTES - 1));
         assert!(!FieldKind::Secret.fits("ab", MAX_SECRET_BYTES - 1));
+    }
+
+    #[test]
+    fn aws_iam_field_accepts_large_json_with_spaces_and_preserves_a_mask() {
+        let field = FieldKind::AwsIamCredentials;
+        let input = r#"{ "sessionToken": "example" }"#;
+        assert!(field.is_secret());
+        assert!(field.fits(input, 0));
+        assert_eq!(field.displayed_text(input), "*".repeat(input.len()));
+        assert!(field.fits(input, AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES - input.len()));
+        assert!(!field.fits(input, AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES - input.len() + 1));
+        assert!(!field.fits("a\r\nb", 0));
     }
 
     #[test]
