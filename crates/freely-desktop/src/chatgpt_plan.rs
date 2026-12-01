@@ -13,7 +13,8 @@ use freely_llm::{
 };
 use freely_storage::{
     ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
-    ChatGptPlanMetadata, DesktopSettings, DesktopSettingsStore, PreferencesError,
+    ChatGptPlanMetadata, CustomAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    PreferencesError,
 };
 use settings::PlanSettings;
 use std::sync::Arc;
@@ -311,6 +312,16 @@ impl DesktopChatGptPlan {
         account_id: Uuid,
         model_slug: &str,
     ) -> Result<(), DesktopChatGptPlanError> {
+        self.verify_and_select_model_with_retirement(account_id, model_slug)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn verify_and_select_model_with_retirement(
+        &mut self,
+        account_id: Uuid,
+        model_slug: &str,
+    ) -> Result<Option<CustomAnswerSettings>, DesktopChatGptPlanError> {
         let before = self.settings.snapshot()?;
         let (host_id, registration) = binding(&before, account_id)?;
         self.open_registered(host_id, &registration)?;

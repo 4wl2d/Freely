@@ -154,34 +154,7 @@ impl DesktopApiAnswerConnection {
     /// The caller owns the explicit confirmation of the provider's API billing.
     pub async fn verify(&self, model: &str) -> Result<(), LlmError> {
         let provider = self.create_provider(model, Arc::default(), Some(128));
-        let proof = tokio::time::timeout(Duration::from_secs(20), async {
-            let mut stream = provider
-                .stream(LlmRequest::new(
-                    "Return a one-word response.",
-                    "Say hello.",
-                    32,
-                    "api-connection-test",
-                ))
-                .await?;
-            let mut visible = false;
-            while let Some(event) = stream.recv().await {
-                match event? {
-                    LlmEvent::TextDelta(text) => visible |= !text.trim().is_empty(),
-                    LlmEvent::Completed
-                    | LlmEvent::Incomplete(LlmIncompleteReason::OutputLimit)
-                        if visible =>
-                    {
-                        return Ok(())
-                    }
-                    LlmEvent::Completed | LlmEvent::Incomplete(_) => break,
-                    _ => {}
-                }
-            }
-            Err(LlmError::AnswerVerificationFailed)
-        })
-        .await;
-        provider.cancel_all().await;
-        proof.unwrap_or(Err(LlmError::AnswerVerificationFailed))
+        verify_text(provider.as_ref(), "api-connection-test").await
     }
 
     fn create_provider(
@@ -274,4 +247,37 @@ impl DesktopApiAnswerConnection {
             sample_limit,
         )
     }
+}
+
+pub(crate) async fn verify_text(
+    provider: &dyn LlmProviding,
+    cache_key: &'static str,
+) -> Result<(), LlmError> {
+    let proof = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut stream = provider
+            .stream(LlmRequest::new(
+                "Return a one-word response.",
+                "Say hello.",
+                32,
+                cache_key,
+            ))
+            .await?;
+        let mut visible = false;
+        while let Some(event) = stream.recv().await {
+            match event? {
+                LlmEvent::TextDelta(text) => visible |= !text.trim().is_empty(),
+                LlmEvent::Completed | LlmEvent::Incomplete(LlmIncompleteReason::OutputLimit)
+                    if visible =>
+                {
+                    return Ok(())
+                }
+                LlmEvent::Completed | LlmEvent::Incomplete(_) => break,
+                _ => {}
+            }
+        }
+        Err(LlmError::AnswerVerificationFailed)
+    })
+    .await;
+    provider.cancel_all().await;
+    proof.unwrap_or(Err(LlmError::AnswerVerificationFailed))
 }

@@ -100,9 +100,10 @@ impl LocalAnswerError {
             ChatError::HttpStatus(429) => Self::RateLimited,
             ChatError::HttpStatus(status) => Self::Rejected { status },
             ChatError::MalformedResponse => Self::MalformedResponse,
-            ChatError::MalformedStream | ChatError::ReflectedCredential | ChatError::Job(_) => {
-                Self::MalformedStream
-            }
+            ChatError::MalformedStream
+            | ChatError::ReflectedCredential
+            | ChatError::UnexpectedModel
+            | ChatError::Job(_) => Self::MalformedStream,
             ChatError::Interrupted => Self::Interrupted,
             ChatError::OutputTooLarge => Self::OutputTooLarge,
         }
@@ -392,7 +393,7 @@ async fn generate(
         )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
-    chat_completions::receive(ChatWire::Loopback, http, output, None)
+    chat_completions::receive(ChatWire::Loopback, http, output, None, None)
         .await
         .map_err(|error| match error {
             ChatError::Job(error) => LocalAnswerError::from_job_error(error),

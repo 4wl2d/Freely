@@ -262,6 +262,8 @@ pub enum LlmError {
         #[source]
         error: CompatibleChatError,
     },
+    #[error("Custom answer: {0}")]
+    CustomAnswer(#[source] CompatibleChatError),
     #[error(transparent)]
     LocalAnswer(#[from] LocalAnswerError),
     #[error(transparent)]
@@ -282,7 +284,7 @@ impl LlmError {
             Self::OpenAi(_) | Self::ChatGptPlan(_) => Cf::OpenAiRequestFailed,
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
             Self::Gemini(_) => Cf::GeminiRequestFailed,
-            Self::CompatibleChat { .. } => Cf::CompatibleChatRequestFailed,
+            Self::CompatibleChat { .. } | Self::CustomAnswer(_) => Cf::CompatibleChatRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
             Self::XaiCatalog(_) => Cf::XaiCatalogFailed,
             Self::Xai(e) => match e {

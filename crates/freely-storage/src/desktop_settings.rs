@@ -1,5 +1,6 @@
 use crate::chatgpt_plan::{ChatGptPlanAnswerSettings, ChatGptPlanMetadata};
 use crate::cloud_speech::CloudSpeechSettings;
+use crate::custom_answer::CustomAnswerSettings;
 use crate::local_answer::{local_answer_origin, valid_local_model_id, LocalAnswerSettings};
 use crate::preferences::{
     AiPreferences, AppPreferences, AudioPreferences, ConnectionMethod, OverlayPreferences,
@@ -193,6 +194,8 @@ pub struct DesktopSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_answer: Option<ApiAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_answer: Option<CustomAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt: Option<ChatGptPlanMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
@@ -219,6 +222,7 @@ impl Default for DesktopSettings {
             interface_language: InterfaceLanguage::default(),
             local_answer: None,
             api_answer: None,
+            custom_answer: None,
             chatgpt: None,
             chatgpt_answer: None,
             local_speech: DesktopLocalSpeechModel::Parakeet,
@@ -241,6 +245,7 @@ impl DesktopSettings {
             self.local_answer = None;
             self.api_answer = None;
             self.grok_build_answer = None;
+            self.custom_answer = None;
         }
         self.chatgpt_answer = choice;
         Ok(())
@@ -259,9 +264,35 @@ impl DesktopSettings {
             self.local_answer = None;
             self.api_answer = None;
             self.chatgpt_answer = None;
+            self.custom_answer = None;
         }
         self.grok_build_answer = choice;
         Ok(())
+    }
+
+    pub fn select_custom_answer(
+        &mut self,
+        choice: Option<CustomAnswerSettings>,
+    ) -> Result<(), PreferencesError> {
+        if let Some(answer) = &choice {
+            if !answer.valid() {
+                return Err(PreferencesError::InvalidConfiguration);
+            }
+            self.local_answer = None;
+            self.api_answer = None;
+            self.chatgpt_answer = None;
+            self.grok_build_answer = None;
+        }
+        self.custom_answer = choice;
+        Ok(())
+    }
+
+    pub fn same_answer_routes(&self, other: &Self) -> bool {
+        self.local_answer == other.local_answer
+            && self.api_answer == other.api_answer
+            && self.custom_answer == other.custom_answer
+            && self.chatgpt_answer == other.chatgpt_answer
+            && self.grok_build_answer == other.grok_build_answer
     }
 
     fn validate_chatgpt_choice(
@@ -303,6 +334,7 @@ impl DesktopSettings {
         let selected_routes = [
             self.local_answer.is_some(),
             self.api_answer.is_some(),
+            self.custom_answer.is_some(),
             self.chatgpt_answer.is_some(),
             self.grok_build_answer.is_some(),
         ];
@@ -320,6 +352,13 @@ impl DesktopSettings {
                 || connection.model.len() > 256
                 || connection.model.chars().any(char::is_control)
         }) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        if self
+            .custom_answer
+            .as_ref()
+            .is_some_and(|answer| !answer.valid())
+        {
             return Err(PreferencesError::InvalidConfiguration);
         }
         if let Some(answer) = self.chatgpt_answer.as_ref() {

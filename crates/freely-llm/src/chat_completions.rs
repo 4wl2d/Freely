@@ -24,6 +24,7 @@ pub(crate) enum NamedChatProfile {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatWire {
     Loopback,
+    Custom,
     Named(NamedChatProfile),
 }
 
@@ -39,6 +40,7 @@ pub(crate) enum ChatError {
     Interrupted,
     OutputTooLarge,
     ReflectedCredential,
+    UnexpectedModel,
     Job(LlmError),
 }
 
@@ -196,6 +198,7 @@ pub(crate) async fn receive(
     http: reqwest::RequestBuilder,
     output: &RequestOutput,
     key: Option<&str>,
+    expected_model: Option<&str>,
 ) -> Result<(), ChatError> {
     let first_deadline =
         Instant::now() + Duration::from_secs(if wire == ChatWire::Loopback { 10 } else { 20 });
@@ -234,7 +237,7 @@ pub(crate) async fn receive(
                 .append_byte(byte)
                 .map_err(|_| ChatError::MalformedStream)?;
             if let Some(event) = event {
-                for event in chat.decode(wire, event)? {
+                for event in chat.decode(wire, event, expected_model)? {
                     if chat.done {
                         if let Some(fence) = secret.as_mut() {
                             let tail = std::mem::take(&mut fence.pending);
@@ -313,7 +316,12 @@ impl Finish {
 }
 
 impl ChatStream {
-    fn decode(&mut self, wire: ChatWire, event: SseEvent) -> Result<Vec<LlmEvent>, ChatError> {
+    fn decode(
+        &mut self,
+        wire: ChatWire,
+        event: SseEvent,
+        expected_model: Option<&str>,
+    ) -> Result<Vec<LlmEvent>, ChatError> {
         if event.name.as_deref().is_some_and(|name| name != "message") {
             return Err(ChatError::MalformedStream);
         }
@@ -324,6 +332,11 @@ impl ChatStream {
         }
         let chunk: Chunk =
             serde_json::from_str(&event.data).map_err(|_| ChatError::MalformedStream)?;
+        if let Some(expected_model) = expected_model {
+            if chunk.model.as_ref().and_then(Value::as_str) != Some(expected_model) {
+                return Err(ChatError::UnexpectedModel);
+            }
+        }
         let groq = if wire == ChatWire::Named(NamedChatProfile::Groq) {
             chunk.x_groq
         } else {
@@ -395,6 +408,7 @@ impl ChatStream {
 
 #[derive(Deserialize)]
 struct Chunk {
+    model: Option<Value>,
     choices: Option<Vec<Choice>>,
     usage: Option<Usage>,
     error: Option<Value>,

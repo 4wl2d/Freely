@@ -1,6 +1,6 @@
 use freely_storage::{
     ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
-    ChatGptPlanMetadata, DesktopSettings, DesktopSettingsStore,
+    ChatGptPlanMetadata, CustomAnswerSettings, DesktopSettings, DesktopSettingsStore,
 };
 use uuid::Uuid;
 
@@ -102,16 +102,20 @@ impl PlanSettings {
         host_id: Uuid,
         registration: &ChatGptAccountRegistration,
         model_slug: String,
-    ) -> Result<(), DesktopChatGptPlanError> {
+    ) -> Result<Option<CustomAnswerSettings>, DesktopChatGptPlanError> {
         let mut writer = self.store.open_writer()?;
         let mut settings = self.snapshot()?;
         require_selection(&settings, expected, host_id, registration)?;
+        let retired_custom = settings
+            .custom_answer
+            .clone()
+            .filter(|answer| answer.endpoint.auth.credential_id().is_some());
         settings.select_chatgpt_answer(Some(ChatGptPlanAnswerSettings {
             account_id: registration.account_id,
             model_slug,
         }))?;
         writer.save(&settings)?;
-        Ok(())
+        Ok(retired_custom)
     }
 
     pub(super) fn clear_signed_out(
@@ -201,11 +205,7 @@ fn require_selection(
     host_id: Uuid,
     registration: &ChatGptAccountRegistration,
 ) -> Result<(), DesktopChatGptPlanError> {
-    if current.local_answer != expected.local_answer
-        || current.api_answer != expected.api_answer
-        || current.chatgpt_answer != expected.chatgpt_answer
-        || current.grok_build_answer != expected.grok_build_answer
-    {
+    if !current.same_answer_routes(expected) {
         return Err(DesktopChatGptPlanError::SelectionChanged);
     }
     require_account(current, host_id, registration)

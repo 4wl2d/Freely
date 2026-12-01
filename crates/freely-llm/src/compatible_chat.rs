@@ -1,4 +1,4 @@
-//! Named cloud Chat Completions connections with fixed HTTPS origins.
+//! Chat Completions connections with a fixed named or explicitly selected base.
 use crate::chat_completions::{self, ChatError, ChatWire, CompatibleModels, NamedChatProfile};
 use crate::credentials::CredentialStoring;
 use crate::jobs::RequestJobs;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::time::timeout;
+use url::Url;
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,8 @@ const MAX_CONTEXT: usize = 32_768;
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum CompatibleChatError {
+    #[error("Review the saved answer endpoint and authentication choice.")]
+    InvalidEndpoint,
     #[error("The configured API key is missing or unavailable.")]
     MissingCredential,
     #[error("Check the exact API model identifier and request limits.")]
@@ -55,9 +58,13 @@ pub enum CompatibleChatError {
     OutputTooLarge,
     #[error("Freely rejected a response containing the API credential.")]
     ProtectedResponse,
+    #[error("The exact selected model is absent from the endpoint's catalogue.")]
+    ModelUnavailable,
+    #[error("The endpoint did not confirm the exact requested model.")]
+    UnexpectedModel,
 }
 
-fn map_chat_error(profile: NamedChatProfile, error: ChatError) -> LlmError {
+fn map_chat_error(profile: Option<NamedChatProfile>, error: ChatError) -> LlmError {
     let failure = match error {
         ChatError::Job(error) => return map_job_error(profile, error),
         ChatError::InvalidConfiguration => CompatibleChatError::InvalidConfiguration,
@@ -74,19 +81,27 @@ fn map_chat_error(profile: NamedChatProfile, error: ChatError) -> LlmError {
         ChatError::Interrupted => CompatibleChatError::Interrupted,
         ChatError::OutputTooLarge => CompatibleChatError::OutputTooLarge,
         ChatError::ReflectedCredential => CompatibleChatError::ProtectedResponse,
+        ChatError::UnexpectedModel => CompatibleChatError::UnexpectedModel,
     };
-    profile.failure(failure)
+    connection_failure(profile, failure)
 }
 
-fn map_job_error(profile: NamedChatProfile, error: LlmError) -> LlmError {
+fn map_job_error(profile: Option<NamedChatProfile>, error: LlmError) -> LlmError {
     match error {
         LlmError::Xai(XaiError::LocalRateLimited | XaiError::RateLimited { .. }) => {
-            profile.failure(CompatibleChatError::RateLimited)
+            connection_failure(profile, CompatibleChatError::RateLimited)
         }
         LlmError::Xai(XaiError::OutputBufferOverflow) => {
-            profile.failure(CompatibleChatError::OutputTooLarge)
+            connection_failure(profile, CompatibleChatError::OutputTooLarge)
         }
         other => other,
+    }
+}
+
+fn connection_failure(profile: Option<NamedChatProfile>, error: CompatibleChatError) -> LlmError {
+    match profile {
+        Some(profile) => profile.failure(error),
+        None => LlmError::CustomAnswer(error),
     }
 }
 
@@ -130,50 +145,128 @@ impl NamedChatProfile {
 }
 
 #[derive(Clone)]
-struct Connection {
-    profile: NamedChatProfile,
+enum Destination {
+    Named(NamedChatProfile),
+    Custom(Url),
+}
+
+#[derive(Clone)]
+pub(crate) struct CompatibleChatConnection {
+    destination: Destination,
     client: Result<reqwest::Client, CompatibleChatError>,
-    credentials: Arc<dyn CredentialStoring>,
+    credentials: Option<Arc<dyn CredentialStoring>>,
     #[cfg(test)]
     fixture_origin: Option<String>,
 }
 
-impl Connection {
-    fn url(&self, path: &str) -> String {
-        #[cfg(test)]
-        if let Some(origin) = &self.fixture_origin {
-            return format!("{origin}{path}");
+impl CompatibleChatConnection {
+    pub(crate) fn custom(base: Url, credentials: Option<Arc<dyn CredentialStoring>>) -> Self {
+        Self {
+            client: connected_client(base.scheme() == "https"),
+            destination: Destination::Custom(base),
+            credentials,
+            #[cfg(test)]
+            fixture_origin: None,
         }
-        format!("{}{path}", self.profile.origin())
+    }
+
+    fn profile(&self) -> Option<NamedChatProfile> {
+        match &self.destination {
+            Destination::Named(profile) => Some(*profile),
+            Destination::Custom(_) => None,
+        }
+    }
+
+    fn url(&self, method: &Method) -> Result<Url, LlmError> {
+        let fetch_catalogue = method == &Method::GET;
+        match &self.destination {
+            Destination::Named(profile) => self.named_url(
+                *profile,
+                if fetch_catalogue {
+                    profile.models_path()
+                } else {
+                    profile.chat_path()
+                },
+            ),
+            Destination::Custom(base) => base
+                .join(if fetch_catalogue {
+                    "models"
+                } else {
+                    "chat/completions"
+                })
+                .map_err(|_| LlmError::CustomAnswer(CompatibleChatError::InvalidEndpoint)),
+        }
+    }
+
+    fn named_url(&self, profile: NamedChatProfile, path: &str) -> Result<Url, LlmError> {
+        #[cfg(test)]
+        let origin = self.fixture_origin.as_deref().unwrap_or(profile.origin());
+        #[cfg(not(test))]
+        let origin = profile.origin();
+        Url::parse(&format!("{origin}{path}"))
+            .map_err(|_| profile.failure(CompatibleChatError::InvalidEndpoint))
     }
 
     fn request(
         &self,
         method: Method,
-        path: &str,
-        key: &str,
+        key: Option<&str>,
         accept: &'static str,
     ) -> Result<reqwest::RequestBuilder, LlmError> {
         let client = self
             .client
             .as_ref()
-            .map_err(|error| self.profile.failure(error.clone()))?;
-        Ok(client
-            .request(method, self.url(path))
-            .bearer_auth(key)
+            .map_err(|error| connection_failure(self.profile(), error.clone()))?;
+        let url = self.url(&method)?;
+        let request = client
+            .request(method, url)
             .header(reqwest::header::ACCEPT, accept)
-            .header(reqwest::header::CACHE_CONTROL, "no-store"))
+            .header(reqwest::header::CACHE_CONTROL, "no-store");
+        Ok(match key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        })
     }
 
-    async fn credential(&self) -> Result<String, LlmError> {
-        load_api_key(self.credentials.clone())
-            .await
-            .map_err(|_| self.profile.failure(CompatibleChatError::MissingCredential))
+    async fn credential(&self) -> Result<Option<String>, LlmError> {
+        match &self.credentials {
+            Some(store) => load_api_key(store.clone()).await.map(Some).map_err(|_| {
+                connection_failure(self.profile(), CompatibleChatError::MissingCredential)
+            }),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn provider(
+        &self,
+        model: &str,
+        budget: Arc<SharedRequestBudget>,
+        output_override: Option<usize>,
+    ) -> CompatibleChatProvider {
+        CompatibleChatProvider {
+            connection: self.clone(),
+            model: model.to_owned(),
+            budget,
+            output_override,
+            jobs: RequestJobs::default(),
+        }
     }
 }
 
+fn connected_client(https_only: bool) -> Result<reqwest::Client, CompatibleChatError> {
+    reqwest::Client::builder()
+        .https_only(https_only)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(2)
+        .build()
+        .map_err(|_| CompatibleChatError::Network)
+}
+
 pub(crate) struct CompatibleChatProvider {
-    connection: Connection,
+    connection: CompatibleChatConnection,
     model: String,
     budget: Arc<SharedRequestBudget>,
     output_override: Option<usize>,
@@ -188,28 +281,14 @@ impl CompatibleChatProvider {
         budget: Arc<SharedRequestBudget>,
         output_override: Option<usize>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .build()
-            .map_err(|_| CompatibleChatError::Network);
-        Self {
-            connection: Connection {
-                profile,
-                client,
-                credentials,
-                #[cfg(test)]
-                fixture_origin: None,
-            },
-            model: model.to_owned(),
-            budget,
-            output_override,
-            jobs: RequestJobs::default(),
+        CompatibleChatConnection {
+            destination: Destination::Named(profile),
+            client: connected_client(true),
+            credentials: Some(credentials),
+            #[cfg(test)]
+            fixture_origin: None,
         }
+        .provider(model, budget, output_override)
     }
 
     #[cfg(test)]
@@ -235,39 +314,45 @@ impl CompatibleChatProvider {
     }
 
     pub(crate) async fn models(&self) -> Result<Vec<String>, LlmError> {
-        let profile = self.connection.profile;
+        let profile = self.connection.profile();
         let key = self.connection.credential().await?;
-        let request = self.connection.request(
-            Method::GET,
-            self.connection.profile.models_path(),
-            &key,
-            "application/json",
-        )?;
+        let request = self
+            .connection
+            .request(Method::GET, key.as_deref(), "application/json")?;
         let catalogue: CompatibleModels<ProfileModel> = chat_completions::bounded_json(request)
             .await
             .map_err(|error| map_chat_error(profile, error))?;
         if catalogue.data.len() > MAX_MODELS {
-            return Err(profile.failure(CompatibleChatError::MalformedCatalogue));
+            return Err(connection_failure(
+                profile,
+                CompatibleChatError::MalformedCatalogue,
+            ));
         }
         let mut seen = HashSet::with_capacity(catalogue.data.len());
         for model in &catalogue.data {
-            if model.id.contains(key.as_str()) {
-                return Err(profile.failure(CompatibleChatError::ProtectedResponse));
+            if key.as_deref().is_some_and(|key| model.id.contains(key)) {
+                return Err(connection_failure(
+                    profile,
+                    CompatibleChatError::ProtectedResponse,
+                ));
             }
             if model.id.trim().is_empty()
                 || !valid_local_model_id(&model.id)
                 || !seen.insert(model.id.as_str())
             {
-                return Err(profile.failure(CompatibleChatError::MalformedCatalogue));
+                return Err(connection_failure(
+                    profile,
+                    CompatibleChatError::MalformedCatalogue,
+                ));
             }
         }
         drop(seen);
         Ok(catalogue
             .data
             .into_iter()
-            .filter(|model| match self.connection.profile {
-                NamedChatProfile::Groq => model.active != Some(false),
-                NamedChatProfile::Mistral => {
+            .filter(|model| match profile {
+                Some(NamedChatProfile::Groq) => model.active != Some(false),
+                Some(NamedChatProfile::Mistral) => {
                     model
                         .capabilities
                         .as_ref()
@@ -282,15 +367,19 @@ impl CompatibleChatProvider {
     }
 
     fn start(&self, request: LlmRequest) -> Result<LlmEventStream, LlmError> {
-        let profile = self.connection.profile;
+        let profile = self.connection.profile();
         if self.model.trim().is_empty() {
-            return Err(profile.failure(CompatibleChatError::InvalidConfiguration));
+            return Err(connection_failure(
+                profile,
+                CompatibleChatError::InvalidConfiguration,
+            ));
         }
         let epoch = self
             .jobs
             .admission_epoch()
             .map_err(|error| map_job_error(profile, error))?;
-        let wire = ChatWire::Named(profile);
+        let wire = profile.map_or(ChatWire::Custom, ChatWire::Named);
+        let expected_model = (wire == ChatWire::Custom).then(|| self.model.clone());
         let output_limit =
             self.output_override
                 .unwrap_or(if request.detailed { 1_024 } else { 256 });
@@ -308,14 +397,14 @@ impl CompatibleChatProvider {
                     output.check_cancelled()?;
                     budget.acquire().map_err(LlmError::from).map_err(|error| map_job_error(profile, error))?;
                     let http = connection.request(
-                        Method::POST, connection.profile.chat_path(), &key, "text/event-stream",
+                        Method::POST, key.as_deref(), "text/event-stream",
                     )?
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body);
-                    chat_completions::receive(wire, http, &output, Some(&key))
+                    chat_completions::receive(wire, http, &output, key.as_deref(), expected_model.as_deref())
                         .await
                         .map_err(|error| map_chat_error(profile, error))
-                }) => outcome.map_err(|_| profile.failure(CompatibleChatError::TimedOut))?,
+                }) => outcome.map_err(|_| connection_failure(profile, CompatibleChatError::TimedOut))?,
             }
         }).map_err(|error| map_job_error(profile, error))
     }

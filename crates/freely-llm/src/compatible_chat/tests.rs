@@ -1,9 +1,11 @@
 use super::{CompatibleChatError, CompatibleChatProvider, NamedChatProfile};
 use crate::{
-    InMemoryCredentialStore, LlmError, LlmEvent, LlmEventStream, LlmIncompleteReason, LlmProviding,
-    LlmRequest, LlmUsage, SharedRequestBudget,
+    CustomAnswerBilling, CustomAnswerConnection, InMemoryCredentialStore, LlmError, LlmEvent,
+    LlmEventStream, LlmIncompleteReason, LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
 };
-use freely_storage::ApiAnswerProvider;
+use freely_storage::{
+    ApiAnswerProvider, CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings,
+};
 use serde_json::{json, Value};
 use std::{future::Future, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
@@ -50,6 +52,15 @@ fn request() -> LlmRequest {
 }
 
 async fn accept(listener: &TcpListener, method: &str, path: &str) -> (TcpStream, Value) {
+    accept_auth(listener, method, path, Some(BEARER)).await
+}
+
+async fn accept_auth(
+    listener: &TcpListener,
+    method: &str,
+    path: &str,
+    expected_auth: Option<&str>,
+) -> (TcpStream, Value) {
     let (mut socket, _) = listener.accept().await.unwrap();
     let request_line = format!("{method} {path} HTTP/1.1");
     let mut request = Vec::new();
@@ -69,7 +80,7 @@ async fn accept(listener: &TcpListener, method: &str, path: &str) -> (TcpStream,
                 key.eq_ignore_ascii_case(name).then(|| value.trim())
             })
         };
-        assert_eq!(header("authorization"), Some(BEARER));
+        assert_eq!(header("authorization"), expected_auth);
         let start = end + 4;
         let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
         assert!(length <= 8192);
@@ -121,6 +132,109 @@ fn frame(value: Value) -> String {
 
 fn delta(text: &str) -> String {
     frame(json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}))
+}
+
+#[tokio::test]
+async fn custom_verification_uses_the_exact_base_key_model_and_synthetic_text() {
+    within(async {
+        let listener = listen().await;
+        let base = format!("http://{}/proxy/Tenant/v1", listener.local_addr().unwrap());
+        let endpoint = CustomAnswerEndpoint::new(&base, CustomAnswerAuth::new_api_key()).unwrap();
+        let connection = CustomAnswerConnection::with_api_key(&endpoint, KEY).unwrap();
+        let disclosure = connection.disclosure();
+        assert_eq!(disclosure.base_url, format!("{base}/"));
+        assert!(disclosure.sends_api_key && disclosure.sends_meeting_text);
+        assert_eq!(disclosure.billing, CustomAnswerBilling::EndpointManaged);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener, "GET", "/proxy/Tenant/v1/models").await;
+            send_json(
+                &mut socket,
+                json!({"data": [{"id": MODEL}, {"id": OTHER_MODEL}]}),
+            )
+            .await;
+            let (mut socket, request) =
+                accept(&listener, "POST", "/proxy/Tenant/v1/chat/completions").await;
+            assert_eq!(request["model"], MODEL);
+            assert_eq!(request["messages"][1]["content"], "Say hello.");
+            assert!(request.get("provider").is_none());
+            let body = frame(json!({
+                "model": MODEL,
+                "choices": [{"index":0, "delta":{"content":"Hello"}, "finish_reason":"stop"}],
+            })) + DONE;
+            send_sse(&mut socket, &body, body.len()).await;
+        });
+        assert_eq!(
+            connection.verify(MODEL).await.unwrap(),
+            CustomAnswerSettings {
+                endpoint,
+                model: MODEL.into()
+            }
+        );
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn custom_no_auth_stream_rejects_a_different_model_before_emitting_its_text() {
+    within(async {
+        let listener = listen().await;
+        let endpoint = CustomAnswerEndpoint::new(
+            &format!("http://{}/proxy/v1", listener.local_addr().unwrap()),
+            CustomAnswerAuth::None,
+        )
+        .unwrap();
+        let connection = CustomAnswerConnection::new(&endpoint, None).unwrap();
+        let saved = CustomAnswerSettings::new(endpoint, MODEL.into()).unwrap();
+        let provider = connection.answer_provider(&saved, Arc::default()).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, request) =
+                accept_auth(&listener, "POST", "/proxy/v1/chat/completions", None).await;
+            assert_eq!(request["model"], MODEL);
+            let body = frame(json!({
+                "model": OTHER_MODEL,
+                "choices": [{"index":0, "delta":{"content":"fallback"}, "finish_reason":"stop"}],
+            })) + DONE;
+            send_sse(&mut socket, &body, body.len()).await;
+        });
+        let outcome = collect(provider.stream(request()).await).await;
+        assert!(outcome.text.is_empty());
+        assert_eq!(
+            outcome.terminal,
+            Some(Err(LlmError::CustomAnswer(
+                CompatibleChatError::UnexpectedModel
+            )))
+        );
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn custom_api_key_catalogue_rejects_redirects_without_sending_to_the_target() {
+    within(async {
+        let listener = listen().await;
+        let redirect_target = listen().await;
+        let endpoint = CustomAnswerEndpoint::new(
+            &format!("http://{}/origin/v1", listener.local_addr().unwrap()),
+            CustomAnswerAuth::new_api_key(),
+        ).unwrap();
+        let connection = CustomAnswerConnection::with_api_key(&endpoint, KEY).unwrap();
+        let location = format!("Location: http://{}/target\r\n", redirect_target.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener, "GET", "/origin/v1/models").await;
+            respond(&mut socket, 307, &location, "", 0).await;
+        });
+        tokio::select! {
+            biased;
+            result = redirect_target.accept() => panic!("custom endpoint followed redirect: {result:?}"),
+            result = connection.models() => assert_eq!(
+                result,
+                Err(LlmError::CustomAnswer(CompatibleChatError::Rejected { status: 307 }))
+            ),
+        }
+        server.await.unwrap();
+    }).await;
 }
 
 #[derive(Debug, Default)]

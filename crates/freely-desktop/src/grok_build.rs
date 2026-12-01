@@ -3,8 +3,8 @@ use freely_llm::{
     LlmProviding, LlmRequest, SharedRequestBudget, XaiConfiguration,
 };
 use freely_storage::{
-    AiPreferences, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore, DesktopSettingsWriter,
-    GrokBuildAnswerSettings, PreferencesError, XaiReasoningEffort,
+    AiPreferences, ApiAnswerSettings, CustomAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    DesktopSettingsWriter, GrokBuildAnswerSettings, PreferencesError, XaiReasoningEffort,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +45,7 @@ pub struct VerifiedGrokBuildModel {
 pub struct DesktopGrokBuildCommit {
     pub settings: DesktopSettings,
     pub retired_api: Option<ApiAnswerSettings>,
+    pub retired_custom: Option<CustomAnswerSettings>,
 }
 
 impl DesktopGrokBuild {
@@ -109,14 +110,19 @@ impl DesktopGrokBuild {
         }
         let mut writer = self.store.open_writer()?;
         let mut current = self.store.read_existing()?;
-        if !same_routes(&proof.before, &current) {
+        if !proof.before.same_answer_routes(&current) {
             return Err(DesktopGrokBuildError::SelectionChanged);
         }
         let retired_api = current.api_answer.clone();
+        let retired_custom = current
+            .custom_answer
+            .clone()
+            .filter(|answer| answer.endpoint.auth.credential_id().is_some());
         current.select_grok_build_answer(Some(proof.selection))?;
         Ok(DesktopGrokBuildCommit {
             settings: save_and_readback(&mut writer, &self.store, &current)?,
             retired_api,
+            retired_custom,
         })
     }
 
@@ -214,7 +220,7 @@ fn save_and_readback(
     let current = store
         .read_existing()
         .map_err(|_| DesktopGrokBuildError::ReloadRequired)?;
-    match (save, same_routes(expected, &current)) {
+    match (save, expected.same_answer_routes(&current)) {
         (Ok(()), true) => Ok(current),
         (Err(error), false) => Err(error.into()),
         _ => Err(DesktopGrokBuildError::ReloadRequired),
@@ -242,13 +248,6 @@ fn configuration(model: &str, preferences: &AiPreferences) -> XaiConfiguration {
         max_retries: 0,
         ..XaiConfiguration::from(preferences)
     }
-}
-
-fn same_routes(before: &DesktopSettings, current: &DesktopSettings) -> bool {
-    before.local_answer == current.local_answer
-        && before.api_answer == current.api_answer
-        && before.chatgpt_answer == current.chatgpt_answer
-        && before.grok_build_answer == current.grok_build_answer
 }
 
 async fn verify_sample(provider: &GrokBuildProvider) -> Result<(), DesktopGrokBuildError> {
