@@ -56,7 +56,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use text_field::{SubmitQuestion, TextField};
-use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Builder, Handle};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -1763,7 +1762,7 @@ impl SetupWindow {
                 let markdown = path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-                let (runtime, text) = this.update(cx, |this, _| {
+                let (runtime, text, language) = this.update(cx, |this, _| {
                     let desktop = this.desktop.as_ref().context("Meeting unavailable")?;
                     let active = desktop
                         .meeting
@@ -1791,17 +1790,33 @@ impl SetupWindow {
                             format_summary(period, text, markdown)
                         }
                     };
-                    Ok::<_, anyhow::Error>((desktop.runtime.clone(), text))
+                    Ok::<_, anyhow::Error>((
+                        desktop.runtime.clone(),
+                        text,
+                        desktop.settings.interface_language,
+                    ))
                 })??;
                 runtime
-                    .spawn(async move {
-                        let mut file = tokio::fs::OpenOptions::new()
+                    .spawn_blocking(move || {
+                        use std::io::Write as _;
+                        let directory = DesktopSettingsStore::default_directory()?;
+                        if freely_storage::export_destination_is_managed(&directory, &path)? {
+                            match language {
+                                InterfaceLanguage::English => {
+                                    bail!("Choose a folder outside Freely's model and temporary files.")
+                                }
+                                InterfaceLanguage::Russian => {
+                                    bail!("Выберите папку вне каталогов моделей и временных файлов Freely.")
+                                }
+                            }
+                        }
+                        let mut file = std::fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
-                            .open(path)
-                            .await?;
-                        file.write_all(text.as_bytes()).await?;
-                        file.sync_all().await
+                            .open(path)?;
+                        file.write_all(text.as_bytes())?;
+                        file.sync_all()?;
+                        Ok::<_, anyhow::Error>(())
                     })
                     .await??;
                 Ok::<_, anyhow::Error>(true)

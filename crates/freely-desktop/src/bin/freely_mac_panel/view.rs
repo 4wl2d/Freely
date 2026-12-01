@@ -420,6 +420,10 @@ impl PanelView {
                 "Choose a file with the selected extension.",
                 "Выберите файл с нужным расширением.",
             ),
+            TranscriptExportError::ManagedDestination => tr(
+                "Choose a folder outside Freely's model and temporary files.",
+                "Выберите папку вне каталогов моделей и временных файлов Freely.",
+            ),
             TranscriptExportError::WriteFailed => tr(
                 "The file could not be saved. Choose a writable location.",
                 "Не удалось сохранить файл. Выберите папку с правом записи.",

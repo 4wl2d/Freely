@@ -33,6 +33,52 @@ pub fn validate_desktop_cleanup_files(root: &Path) -> Result<(), PreferencesErro
     cleanup_plan(root).map(|_| ())
 }
 
+/// Meeting exports must outlive installer replacements and transient CLI workspaces.
+pub fn export_destination_is_managed(root: &Path, path: &Path) -> io::Result<bool> {
+    let parent = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an absolute export path",
+            )
+        })?;
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if is_managed_export_tree(&root, &parent.canonicalize()?) {
+        return Ok(true);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(is_managed_export_tree(&root, &path.canonicalize()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_managed_export_tree(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    let (Some(tree), Some(name)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some(name) = name.as_os_str().to_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if tree.as_os_str().eq_ignore_ascii_case("Models") {
+        is_desktop_model_directory(&name)
+    } else if tree.as_os_str().eq_ignore_ascii_case("GrokRuns") {
+        is_canonical_uuid(&name)
+    } else {
+        false
+    }
+}
+
 /// Clears Desktop-owned files while the caller holds the platform owner lease.
 /// Meeting exports and lock files stay at their original paths.
 pub fn clear_desktop_files(root: &Path) -> Result<(), PreferencesError> {
@@ -345,6 +391,43 @@ mod tests {
     fn write_fixture(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"synthetic").unwrap();
+    }
+
+    #[test]
+    fn export_rejects_installer_and_cli_workspaces_but_keeps_other_folders_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Freely/Desktop");
+        for managed in [
+            "Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
+            "Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1",
+            "GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work",
+        ] {
+            let managed = root.join(managed);
+            fs::create_dir_all(&managed).unwrap();
+            assert!(export_destination_is_managed(&root, &managed.join("meeting.md")).unwrap());
+        }
+        let other = root.join("Models/User reports");
+        fs::create_dir_all(&other).unwrap();
+        assert!(!export_destination_is_managed(&root, &other.join("meeting.md")).unwrap());
+        assert!(!export_destination_is_managed(&root, &dir.path().join("meeting.txt")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_a_link_into_a_managed_model_installation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Freely/Desktop");
+        let model = root.join("Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6");
+        let written = model.join("meeting.txt");
+        write_fixture(&written);
+        let directory_link = dir.path().join("model-folder");
+        let file_link = dir.path().join("meeting.txt");
+        symlink(&model, &directory_link).unwrap();
+        symlink(&written, &file_link).unwrap();
+        assert!(export_destination_is_managed(&root, &directory_link.join("new.txt")).unwrap());
+        assert!(export_destination_is_managed(&root, &file_link).unwrap());
     }
 
     #[test]

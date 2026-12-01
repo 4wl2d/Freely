@@ -178,6 +178,7 @@ pub enum ExportDocument {
 pub enum TranscriptExportError {
     Unavailable,
     Destination,
+    ManagedDestination,
     WriteFailed,
 }
 

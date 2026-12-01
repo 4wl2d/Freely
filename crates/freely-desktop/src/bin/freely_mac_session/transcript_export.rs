@@ -3,6 +3,7 @@ use freely_core::{
     AudioDiscontinuity, AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality,
     TranscriptSegment,
 };
+use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
 use freely_mac_host::protocol::{
     ExportDocument, MeetingLanguage, SummaryExport, TranscriptExport, TranscriptExportError,
     TranscriptExportFormat,
@@ -30,6 +31,14 @@ pub fn save(
     }
     if !valid_destination(&export.destination, export.format) {
         return Err(TranscriptExportError::Destination);
+    }
+    if DESKTOP_RELEASE {
+        let directory = application_directory().map_err(|_| TranscriptExportError::WriteFailed)?;
+        if freely_storage::export_destination_is_managed(&directory, Path::new(&export.destination))
+            .map_err(|_| TranscriptExportError::WriteFailed)?
+        {
+            return Err(TranscriptExportError::ManagedDestination);
+        }
     }
     let text = match &export.document {
         ExportDocument::Transcript => {

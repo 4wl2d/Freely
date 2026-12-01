@@ -23,7 +23,7 @@ Compare the merged Git tree with the accepted tree. When they differ, rebuild an
 
 ## Remove Desktop data before uninstalling
 
-To clear the Freely Desktop profile, exit Freely and run the installed executable with `--clear-desktop-data` as the user who owns the profile. This action removes Desktop settings, managed models and stored connections. Older Freely profiles and user-selected export destinations are outside the Desktop profile.
+To clear the Freely Desktop profile, exit Freely and run the installed executable with `--clear-desktop-data` as the user who owns the profile. This action removes Desktop settings, managed models and stored connections. Save new meeting exports in regular folders outside the managed model and temporary workspaces so they survive model replacement.
 
 On macOS, use the executable inside the installed app bundle.
 
