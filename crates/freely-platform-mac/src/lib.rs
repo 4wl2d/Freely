@@ -13,6 +13,8 @@ pub mod panel;
 #[cfg(target_os = "macos")]
 pub mod presentation_stream;
 #[cfg(target_os = "macos")]
+pub mod presentation_window;
+#[cfg(target_os = "macos")]
 pub mod screen_capture;
 
 #[cfg(target_os = "macos")]

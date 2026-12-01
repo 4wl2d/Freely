@@ -5,6 +5,11 @@ use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings
 use freely_stt::CloudSpeechError;
 use std::sync::Arc;
 
+enum Recognizer {
+    Deepgram(deepgram::DeepgramRecognizer),
+    OpenAi(OpenAiRealtimeRecognizer),
+}
+
 #[cfg(target_os = "macos")]
 pub fn cloud_speech_keychain(
     settings: &CloudSpeechSettings,
@@ -36,6 +41,41 @@ pub fn open_route(
     speech_language: &str,
     credentials: &dyn CredentialStoring,
 ) -> Result<CloudSpeechRoute, CloudSpeechError> {
+    let recognizer = configure(settings, speech_language, credentials)?;
+    let recipient = |endpoint: &str| CloudSpeechRecipient {
+        provider: settings.provider.label().into(),
+        region: settings.region.label().into(),
+        endpoint: endpoint.into(),
+        model_id: settings.model.clone(),
+    };
+    Ok(match recognizer {
+        Recognizer::Deepgram(recognizer) => CloudSpeechRoute::new(
+            recipient(recognizer.region().endpoint()),
+            Arc::new(recognizer),
+        ),
+        Recognizer::OpenAi(recognizer) => {
+            CloudSpeechRoute::new(recipient(recognizer.endpoint()), Arc::new(recognizer))
+        }
+    })
+}
+
+/// Checks the selected API connection in settings without using either audio source.
+pub async fn verify_connection(
+    settings: &CloudSpeechSettings,
+    speech_language: &str,
+    credentials: &dyn CredentialStoring,
+) -> Result<(), CloudSpeechError> {
+    match configure(settings, speech_language, credentials)? {
+        Recognizer::Deepgram(recognizer) => recognizer.verify_connection().await,
+        Recognizer::OpenAi(recognizer) => recognizer.verify_connection().await,
+    }
+}
+
+fn configure(
+    settings: &CloudSpeechSettings,
+    speech_language: &str,
+    credentials: &dyn CredentialStoring,
+) -> Result<Recognizer, CloudSpeechError> {
     if settings.credential_id.is_nil()
         || (settings.provider == CloudSpeechProvider::OpenAiRealtime
             && settings.region != CloudSpeechRegion::Global)
@@ -46,12 +86,6 @@ pub fn open_route(
         .load()
         .map_err(|_| CloudSpeechError::Authentication)?
         .ok_or(CloudSpeechError::Authentication)?;
-    let recipient = |endpoint: &str| CloudSpeechRecipient {
-        provider: settings.provider.label().into(),
-        region: settings.region.label().into(),
-        endpoint: endpoint.into(),
-        model_id: settings.model.clone(),
-    };
     match settings.provider {
         CloudSpeechProvider::Deepgram => {
             let region = match settings.region {
@@ -69,10 +103,7 @@ pub fn open_route(
                 language.into(),
                 &key,
             )?;
-            Ok(CloudSpeechRoute::new(
-                recipient(region.endpoint()),
-                Arc::new(recognizer),
-            ))
+            Ok(Recognizer::Deepgram(recognizer))
         }
         CloudSpeechProvider::OpenAiRealtime => {
             let language = speech_language.to_ascii_lowercase();
@@ -82,10 +113,7 @@ pub fn open_route(
                 _ => Some(language.split('-').next().unwrap_or(&language).to_owned()),
             };
             let recognizer = OpenAiRealtimeRecognizer::new(settings.model.clone(), language, &key)?;
-            Ok(CloudSpeechRoute::new(
-                recipient(recognizer.endpoint()),
-                Arc::new(recognizer),
-            ))
+            Ok(Recognizer::OpenAi(recognizer))
         }
     }
 }
