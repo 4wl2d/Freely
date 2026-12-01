@@ -6,3 +6,4 @@ pub mod elevenlabs;
 pub mod google_speech;
 pub mod openai_realtime;
 pub mod voxtral;
+pub mod yandex_speechkit;
