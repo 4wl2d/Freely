@@ -1,10 +1,12 @@
-//! Capture one frame of an item explicitly granted by the Windows capture picker.
+//! Capture stills of picker-granted items and stream explicit external windows.
 //! Frame bytes stay in memory and are not shared by this module.
 
 #[cfg(target_os = "windows")]
 mod native;
 #[cfg(target_os = "windows")]
 pub use native::{graphics_capture_supported, pick_screen_source, WindowsScreenSource};
+#[cfg(target_os = "windows")]
+pub use native::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
 
 const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_FRAME_SIDE: u32 = 8192;
@@ -33,7 +35,7 @@ pub struct ScreenFrame {
     pub bgra: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ScreenCaptureError {
     #[error("Windows Graphics Capture is unavailable on this device.")]
     Unsupported,
@@ -63,6 +65,59 @@ pub enum ScreenCaptureError {
     Native(u32),
 }
 
+pub enum PresentationUpdate {
+    /// No newer frame is ready.
+    Waiting,
+    Frame(ScreenFrame),
+    /// The source cannot be used again through this capture.
+    Lost(ScreenCaptureError),
+    Stopped,
+}
+
+impl PresentationUpdate {
+    fn is_live(&self) -> bool {
+        matches!(self, Self::Waiting | Self::Frame(_))
+    }
+
+    fn publish(&mut self, frame: ScreenFrame) {
+        if !self.is_live() {
+            return;
+        }
+        match frame.size.packed_len() {
+            Ok(len) if frame.bgra.len() == len => *self = Self::Frame(frame),
+            Ok(_) => self.lose(ScreenCaptureError::InvalidFrame),
+            Err(error) => self.lose(error),
+        }
+    }
+
+    fn clear_frame(&mut self) {
+        if matches!(self, Self::Frame(_)) {
+            *self = Self::Waiting;
+        }
+    }
+
+    fn lose(&mut self, error: ScreenCaptureError) {
+        if self.is_live() {
+            *self = Self::Lost(error);
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.is_live() {
+            *self = Self::Stopped;
+        }
+    }
+
+    fn take_update(&mut self) -> Self {
+        match self {
+            Self::Frame(_) => std::mem::replace(self, Self::Waiting),
+            Self::Waiting => Self::Waiting,
+            Self::Lost(error) => Self::Lost(*error),
+            Self::Stopped => Self::Stopped,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CopyRegion {
     left: u32,
@@ -82,6 +137,11 @@ impl ScreenSize {
             return Err(ScreenCaptureError::FrameTooLarge);
         }
         Ok(())
+    }
+
+    fn packed_len(self) -> Result<usize, ScreenCaptureError> {
+        self.check_frame()?;
+        Ok(self.width as usize * self.height as usize * BYTES_PER_PIXEL)
     }
 }
 
@@ -235,5 +295,71 @@ mod tests {
             mapped_layout(size, usize::MAX),
             Err(ScreenCaptureError::InvalidFrame)
         );
+    }
+
+    fn frame(byte: u8) -> ScreenFrame {
+        ScreenFrame {
+            size: ScreenSize {
+                width: 2,
+                height: 1,
+            },
+            bgra: vec![byte; 8],
+        }
+    }
+
+    #[test]
+    fn presentation_takes_only_the_newest_frame_and_loss_is_sticky() {
+        let mut slot = PresentationUpdate::Waiting;
+        slot.publish(frame(1));
+        slot.publish(frame(2));
+        let PresentationUpdate::Frame(newest) = slot.take_update() else {
+            panic!("newest frame was not available");
+        };
+        assert_eq!(newest.bgra, vec![2; 8]);
+        assert!(matches!(slot.take_update(), PresentationUpdate::Waiting));
+
+        slot.publish(frame(3));
+        slot.lose(ScreenCaptureError::SourceUnavailable);
+        slot.publish(frame(4));
+        slot.lose(ScreenCaptureError::WorkerStopped);
+        slot.stop();
+        assert!(matches!(
+            slot.take_update(),
+            PresentationUpdate::Lost(ScreenCaptureError::SourceUnavailable)
+        ));
+    }
+
+    #[test]
+    fn presentation_resize_clears_its_slot_and_stop_rejects_late_frames() {
+        let mut slot = PresentationUpdate::Waiting;
+        slot.publish(frame(1));
+        slot.clear_frame();
+        assert!(matches!(slot.take_update(), PresentationUpdate::Waiting));
+        slot.publish(frame(2));
+        slot.stop();
+        slot.publish(frame(3));
+        slot.lose(ScreenCaptureError::SourceUnavailable);
+        assert!(matches!(slot.take_update(), PresentationUpdate::Stopped));
+    }
+
+    #[test]
+    fn presentation_rejects_unpacked_or_oversized_frames() {
+        let mut slot = PresentationUpdate::Waiting;
+        let mut malformed = frame(0);
+        malformed.bgra.pop();
+        slot.publish(malformed);
+        assert!(matches!(
+            slot.take_update(),
+            PresentationUpdate::Lost(ScreenCaptureError::InvalidFrame)
+        ));
+
+        let mut slot = PresentationUpdate::Waiting;
+        let mut oversized = frame(0);
+        oversized.size.width = MAX_FRAME_SIDE + 1;
+        slot.publish(oversized);
+        assert!(matches!(
+            slot.take_update(),
+            PresentationUpdate::Lost(ScreenCaptureError::FrameTooLarge)
+        ));
     }
 }

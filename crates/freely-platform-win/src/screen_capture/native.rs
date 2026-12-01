@@ -28,8 +28,12 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+mod presentation;
+pub use presentation::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
+
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+const CAPTURE_PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 pub fn graphics_capture_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
@@ -151,6 +155,13 @@ impl Drop for CancelCapture {
 
 struct Apartment;
 
+impl Apartment {
+    fn initialize() -> Result<Self, ScreenCaptureError> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(native_error)?;
+        Ok(Self)
+    }
+}
+
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: captures own this successful initialization on their worker thread.
@@ -159,9 +170,65 @@ impl Drop for Apartment {
 }
 
 struct CapturePool {
+    graphics: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     arrived: Option<i64>,
     capture: Option<GraphicsCaptureSession>,
+}
+
+impl CapturePool {
+    fn new(
+        device: &ID3D11Device,
+        item: &GraphicsCaptureItem,
+        initial: SizeInt32,
+    ) -> Result<(Self, mpsc::Receiver<()>), ScreenCaptureError> {
+        let dxgi: IDXGIDevice = device.cast().map_err(native_error)?;
+        let graphics: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|object| object.cast())
+            .map_err(native_error)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &graphics,
+            CAPTURE_PIXEL_FORMAT,
+            1,
+            initial,
+        )
+        .map_err(native_error)?;
+        let mut operation = Self {
+            graphics,
+            pool,
+            arrived: None,
+            capture: None,
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let arrived =
+            TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                let _ = sender.try_send(());
+                Ok(())
+            });
+        operation.arrived = Some(
+            operation
+                .pool
+                .FrameArrived(&arrived)
+                .map_err(native_error)?,
+        );
+        operation.capture = Some(
+            operation
+                .pool
+                .CreateCaptureSession(item)
+                .map_err(native_error)?,
+        );
+        Ok((operation, receiver))
+    }
+
+    fn session(&self) -> &GraphicsCaptureSession {
+        self.capture.as_ref().expect("created capture session")
+    }
+
+    fn recreate(&self, size: SizeInt32) -> Result<(), ScreenCaptureError> {
+        self.pool
+            .Recreate(&self.graphics, CAPTURE_PIXEL_FORMAT, 1, size)
+            .map_err(native_error)
+    }
 }
 
 impl Drop for CapturePool {
@@ -183,52 +250,14 @@ fn capture(
 ) -> Result<ScreenFrame, ScreenCaptureError> {
     let deadline = Instant::now() + FRAME_TIMEOUT;
     check_capture(selection, cancel, deadline)?;
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(native_error)?;
-    let _apartment = Apartment;
+    let _apartment = Apartment::initialize()?;
 
     let initial = selection.item.Size().map_err(native_error)?;
     CopyRegion::for_frame(screen_size(initial)?, crop)?;
     let (device, context) = create_device()?;
-    let dxgi: IDXGIDevice = device.cast().map_err(native_error)?;
-    let graphics: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-        .and_then(|object| object.cast())
-        .map_err(native_error)?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &graphics,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        initial,
-    )
-    .map_err(native_error)?;
-    let mut operation = CapturePool {
-        pool,
-        arrived: None,
-        capture: None,
-    };
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let arrived =
-        TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-            let _ = sender.try_send(());
-            Ok(())
-        });
-    operation.arrived = Some(
-        operation
-            .pool
-            .FrameArrived(&arrived)
-            .map_err(native_error)?,
-    );
-    let capture = operation
-        .pool
-        .CreateCaptureSession(&selection.item)
-        .map_err(native_error)?;
-    operation.capture = Some(capture);
+    let (operation, receiver) = CapturePool::new(&device, &selection.item, initial)?;
     check_capture(selection, cancel, deadline)?;
-    operation
-        .capture
-        .as_ref()
-        .unwrap()
-        .StartCapture()
-        .map_err(native_error)?;
+    operation.session().StartCapture().map_err(native_error)?;
 
     loop {
         check_capture(selection, cancel, deadline)?;
@@ -242,7 +271,7 @@ fn capture(
     }
     check_capture(selection, cancel, deadline)?;
     let frame = operation.pool.TryGetNextFrame().map_err(native_error)?;
-    let result = copy_frame(&frame, &device, &context, initial, crop, || {
+    let result = copy_frame(&frame, &device, &context, initial, crop, &mut None, || {
         check_capture(selection, cancel, deadline)
     });
     let _ = frame.Close();
@@ -276,6 +305,7 @@ fn copy_frame(
     context: &ID3D11DeviceContext,
     initial: SizeInt32,
     crop: Option<ScreenCrop>,
+    staging: &mut Option<StagingTexture>,
     check: impl Fn() -> Result<(), ScreenCaptureError>,
 ) -> Result<ScreenFrame, ScreenCaptureError> {
     let size = screen_size(frame.ContentSize().map_err(native_error)?)?;
@@ -296,24 +326,16 @@ fn copy_frame(
     {
         return Err(ScreenCaptureError::InvalidFrame);
     }
-    let staging_desc = D3D11_TEXTURE2D_DESC {
-        Width: output.width,
-        Height: output.height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_STAGING,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        ..Default::default()
-    };
-    let mut staging = None;
-    unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-        .map_err(native_error)?;
-    let staging = staging.ok_or(ScreenCaptureError::InvalidFrame)?;
+    if staging
+        .as_ref()
+        .is_some_and(|texture| texture.size != output)
+    {
+        *staging = None;
+    }
+    if staging.is_none() {
+        *staging = Some(StagingTexture::new(device, output)?);
+    }
+    let staging = &staging.as_ref().expect("created staging texture").texture;
     let source = D3D11_BOX {
         left: area.left,
         top: area.top,
@@ -322,7 +344,7 @@ fn copy_frame(
         bottom: area.bottom,
         back: 1,
     };
-    unsafe { context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &texture, 0, Some(&source)) };
+    unsafe { context.CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&source)) };
     // Submit once before nonblocking mapping. No borrowed GPU pointer outlives Unmap.
     unsafe { context.Flush() };
     let mut mapping = D3D11_MAPPED_SUBRESOURCE::default();
@@ -330,7 +352,7 @@ fn copy_frame(
         check()?;
         match unsafe {
             context.Map(
-                &staging,
+                staging,
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -345,9 +367,39 @@ fn copy_frame(
         }
     }
     let copied = copy_mapping(output, &mapping);
-    unsafe { context.Unmap(&staging, 0) };
+    unsafe { context.Unmap(staging, 0) };
     check()?;
     copied
+}
+
+struct StagingTexture {
+    size: ScreenSize,
+    texture: ID3D11Texture2D,
+}
+
+impl StagingTexture {
+    fn new(device: &ID3D11Device, size: ScreenSize) -> Result<Self, ScreenCaptureError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width,
+            Height: size.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(native_error)?;
+        Ok(Self {
+            size,
+            texture: texture.ok_or(ScreenCaptureError::InvalidFrame)?,
+        })
+    }
 }
 
 fn copy_mapping(
@@ -362,7 +414,7 @@ fn copy_mapping(
     // SAFETY: Map returned this staging texture and the format/dimensions have been checked.
     // Each copy stays within the last actual pixel of the mapped 2D subresource.
     let rows = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped_bytes) };
-    let mut bgra = Vec::with_capacity(row_bytes * size.height as usize);
+    let mut bgra = Vec::with_capacity(size.packed_len()?);
     for row in 0..size.height as usize {
         let start = row * pitch;
         bgra.extend_from_slice(&rows[start..start + row_bytes]);
