@@ -1,5 +1,6 @@
 pub mod installer;
 pub mod tdt;
+pub mod whisper_models;
 pub mod worker;
 
 use std::sync::atomic::{AtomicBool, Ordering};
