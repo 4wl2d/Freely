@@ -92,9 +92,12 @@ try {
     }
 
     $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+    $readbackMethods = @('composedDesktop', 'windowReadback')
     if ($result.schemaVersion -ne 1 -or $result.architecture -ne $Architecture -or
         $result.rendered -isnot [bool] -or !$result.rendered -or
         $result.repainted -isnot [bool] -or !$result.repainted -or
+        $result.firstFrameReadback -cnotin $readbackMethods -or
+        $result.repaintReadback -cnotin $readbackMethods -or
         $result.onnxRuntimeLoaded -isnot [bool] -or !$result.onnxRuntimeLoaded) {
         throw "Installed Freely did not verify native rendering and ONNX Runtime. See $report."
     }

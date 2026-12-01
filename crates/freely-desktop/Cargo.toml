@@ -25,6 +25,7 @@ freely-storage = { path = "../freely-storage" }
 freely-llm = { path = "../freely-llm" }
 windows = { workspace = true, features = [
     "Win32_Devices_FunctionDiscovery",
+    "Win32_Storage_Xps",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",

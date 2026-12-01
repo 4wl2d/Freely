@@ -11,9 +11,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC, CLR_INVALID};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+    GetPixel, ReleaseDC, SelectObject, CLR_INVALID, HDC,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClientRect, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GetAncestor, GetClientRect, IsWindowVisible, SetWindowPos, WindowFromPoint, GA_ROOT,
+    HWND_TOPMOST, PW_RENDERFULLCONTENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
 };
 
 pub(super) const INITIAL_COLOR: u32 = 0x0000ff;
@@ -29,6 +34,8 @@ struct SmokeResult {
     architecture: &'static str,
     rendered: bool,
     repainted: bool,
+    first_frame_readback: &'static str,
+    repaint_readback: &'static str,
     onnx_runtime_loaded: bool,
 }
 
@@ -62,27 +69,47 @@ pub(super) async fn run(
         bail!("installed smoke must use the bundled ONNX Runtime");
     }
 
-    view.update(cx, |_, window, _| window.activate_window())?;
-    await_color(view, cx, INITIAL_COLOR)
+    let window = view.update(cx, |_, window, _| {
+        window.activate_window();
+        hwnd(window)
+    })??;
+    // A runner's shell may retain the foreground after the programmatic activate.
+    // Pin only this disposable smoke window above it while reading composed pixels.
+    unsafe {
+        SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    }
+    .context("showing the installed smoke window")?;
+    cx.background_executor()
+        .spawn(async { verify_runtime() })
+        .await
+        .context("initializing bundled ONNX Runtime")?;
+    eprintln!("Installed Freely loaded its ONNX Runtime");
+    let first_frame_readback = await_color(window, cx, INITIAL_COLOR)
         .await
         .context("first paint")?;
     view.update(cx, |setup, _, cx| {
         setup.smoke_color = Some(REPAINT_COLOR);
         cx.notify();
     })?;
-    await_color(view, cx, REPAINT_COLOR)
+    let repaint_readback = await_color(window, cx, REPAINT_COLOR)
         .await
         .context("repaint")?;
-    cx.background_executor()
-        .spawn(async { verify_runtime() })
-        .await
-        .context("initializing bundled ONNX Runtime")?;
 
     let result = SmokeResult {
         schema_version: 1,
         architecture,
         rendered: true,
         repainted: true,
+        first_frame_readback,
+        repaint_readback,
         onnx_runtime_loaded: true,
     };
     let file = OpenOptions::new()
@@ -93,18 +120,25 @@ pub(super) async fn run(
     serde_json::to_writer(file, &result).context("writing smoke result")
 }
 
-async fn await_color(
-    view: WindowHandle<SetupWindow>,
-    cx: &mut AsyncApp,
-    expected: u32,
-) -> Result<()> {
-    let deadline = Instant::now() + PAINT_TIMEOUT;
+async fn await_color(window: HWND, cx: &mut AsyncApp, expected: u32) -> Result<&'static str> {
+    let started = Instant::now();
     loop {
-        if screen_pixel_matches(view.update(cx, |_, window, _| hwnd(window))??, expected) {
-            return Ok(());
+        let visible = screen_pixel(window);
+        if color_matches(visible, expected) {
+            return Ok("composedDesktop");
         }
-        if Instant::now() >= deadline {
-            bail!("Freely's rendered client area is not visible on the desktop");
+        // PrintWindow reads only our own client region. A blank, stale or failed
+        // readback cannot satisfy the two distinct, ordered smoke colors.
+        let printed = if started.elapsed() >= Duration::from_secs(1) {
+            print_window_pixel(window)
+        } else {
+            None
+        };
+        if color_matches(printed, expected) {
+            return Ok("windowReadback");
+        }
+        if started.elapsed() >= PAINT_TIMEOUT {
+            bail!("Expected Freely frame {expected:#08x}; desktop pixel {visible:?}, own window pixel {printed:?}");
         }
         cx.background_executor().timer(PAINT_POLL).await;
     }
@@ -119,42 +153,95 @@ fn hwnd(window: &Window) -> Result<HWND> {
     }
 }
 
-fn screen_pixel_matches(window: HWND, expected: u32) -> bool {
+fn client_size(window: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(window, &mut client) }.ok()?;
+    (client.right >= 64 && client.bottom >= 64).then_some(client)
+}
+
+fn sample_point(client: RECT) -> POINT {
+    POINT {
+        x: client.right / 2,
+        y: client.bottom - 20,
+    }
+}
+
+fn screen_pixel(window: HWND) -> Option<u32> {
     // GPUI's frame callback runs before Present and the renderer logs rather than returns
     // presentation errors. Sample the composed desktop where this application's own visible
     // window is on top, near the center of the strip we draw at the bottom of its client area.
     unsafe {
-        let mut client = RECT::default();
-        if !IsWindowVisible(window).as_bool()
-            || GetClientRect(window, &mut client).is_err()
-            || client.right < 32
-            || client.bottom < 32
-            || DwmFlush().is_err()
-        {
-            return false;
+        if !IsWindowVisible(window).as_bool() || DwmFlush().is_err() {
+            return None;
         }
-        let mut point = POINT {
-            x: client.right / 2,
-            y: client.bottom - 8,
-        };
+        let mut point = sample_point(client_size(window)?);
         if !ClientToScreen(window, &mut point).as_bool()
             || GetAncestor(WindowFromPoint(point), GA_ROOT) != window
         {
-            return false;
+            return None;
         }
 
         let dc = GetDC(None);
         if dc.is_invalid() {
-            return false;
+            return None;
         }
-        let observed = GetPixel(dc, point.x, point.y).0;
+        let observed = read_pixel(dc, point);
         let _ = ReleaseDC(None, dc);
-        let rgb = ((observed & 0xff) << 16) | (observed & 0xff00) | ((observed >> 16) & 0xff);
-        observed != CLR_INVALID
-            && [0, 8, 16]
-                .iter()
-                .all(|offset| channel(rgb, *offset).abs_diff(channel(expected, *offset)) <= 4)
+        observed
     }
+}
+
+fn print_window_pixel(window: HWND) -> Option<u32> {
+    let client = client_size(window)?;
+    if client.right > 4096 || client.bottom > 4096 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let copy = CreateCompatibleDC(Some(screen));
+        let image = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        let _ = ReleaseDC(None, screen);
+        let observed = if !copy.is_invalid() && !image.is_invalid() {
+            let previous = SelectObject(copy, image.into());
+            if previous.is_invalid() {
+                None
+            } else {
+                let flags = PW_CLIENTONLY | PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT);
+                let observed = PrintWindow(window, copy, flags)
+                    .as_bool()
+                    .then(|| read_pixel(copy, sample_point(client)))
+                    .flatten();
+                let _ = SelectObject(copy, previous);
+                observed
+            }
+        } else {
+            None
+        };
+        if !image.is_invalid() {
+            let _ = DeleteObject(image.into());
+        }
+        if !copy.is_invalid() {
+            let _ = DeleteDC(copy);
+        }
+        observed
+    }
+}
+
+fn read_pixel(dc: HDC, point: POINT) -> Option<u32> {
+    let color = unsafe { GetPixel(dc, point.x, point.y) }.0;
+    (color != CLR_INVALID)
+        .then(|| ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff))
+}
+
+fn color_matches(actual: Option<u32>, expected: u32) -> bool {
+    actual.is_some_and(|actual| {
+        [0, 8, 16]
+            .iter()
+            .all(|offset| channel(actual, *offset).abs_diff(channel(expected, *offset)) <= 4)
+    })
 }
 
 fn channel(rgb: u32, offset: u32) -> u8 {
