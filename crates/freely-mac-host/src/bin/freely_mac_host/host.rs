@@ -1,5 +1,6 @@
 mod chatgpt_settings;
 mod child;
+mod custom_answer;
 mod grok_build_settings;
 mod hint_shortcut;
 mod meeting_context;
@@ -16,14 +17,15 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
-    ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, GrokBuildSettingsEvent,
-    GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
-    MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
-    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingStart, MeetingStartContext,
-    MeetingStartId, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
-    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
+    ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
+    CustomAnswerSettingsUpdate, GrokBuildSettingsEvent, GrokBuildSettingsOutput, HintShortcutError,
+    HintShortcutState, LocalAnswerSettingsUpdate, MeetingContextSave, MeetingContextSaveFailure,
+    MeetingContextSettings, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingQuickAction, MeetingStart, MeetingStartContext, MeetingStartId, MeetingSystemAudio,
+    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
+    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
+    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
@@ -101,6 +103,7 @@ struct Panel {
     last_grok_build_request: u64,
     grok_build_reply: Option<(u64, GrokBuildSettingsEvent)>,
     meeting_context_result: Option<Result<MeetingContextSettings, MeetingContextSaveFailure>>,
+    custom_answer_result: Option<Result<CustomAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
 }
 
 struct Session {
@@ -652,6 +655,28 @@ impl Host {
         self.api_answer_result = Some(result);
     }
 
+    fn set_custom_answer(&mut self, request: CustomAnswerSettingsRequest) {
+        let result = self
+            .connection_settings_store()
+            .ok_or_else(|| {
+                ApiAnswerSettingsFailure::Rejected(CONNECTION_SETTINGS_UNAVAILABLE.into())
+            })
+            .and_then(|store| custom_answer::save(store, request));
+        if matches!(
+            &result,
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)
+                | ApiAnswerSettingsFailure::SelectionChanged)
+        ) || result
+            .as_ref()
+            .is_ok_and(|update| update.durability_warning)
+        {
+            self.connection_settings_unconfirmed = true;
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            panel.custom_answer_result = Some(result);
+        }
+    }
+
     fn set_cloud_speech(&mut self, connection: Option<CloudSpeechSettings>) {
         let result = match self.connection_settings_store() {
             Some(store) => save_cloud_speech(store, connection),
@@ -860,6 +885,9 @@ impl Host {
             }
             PanelEvent::ConfirmApiImageInput(connection) => {
                 self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
+            }
+            PanelEvent::SetCustomAnswerSettings(request) if panel.visible => {
+                self.set_custom_answer(request)
             }
             PanelEvent::SaveMeetingContext(edit) if panel.visible => self.set_meeting_context(edit),
             PanelEvent::ChatGptSettings {
@@ -1254,6 +1282,15 @@ impl Host {
                         self.api_answer_result = None;
                     }
                 }
+                if let Some(result) = &panel.custom_answer_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::CustomAnswerSettingsResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        panel.custom_answer_result = None;
+                    }
+                }
                 if let Some(result) = &self.cloud_speech_result {
                     if panel
                         .process
@@ -1391,6 +1428,9 @@ impl Host {
         let api_answer = settings
             .as_ref()
             .and_then(|settings| settings.api_answer.clone());
+        let custom_answer = settings
+            .as_ref()
+            .and_then(|settings| settings.custom_answer.clone());
         let cloud_speech = settings
             .as_ref()
             .and_then(|settings| settings.cloud_speech.clone());
@@ -1441,6 +1481,7 @@ impl Host {
             last_grok_build_request: 0,
             grok_build_reply: None,
             meeting_context_result: None,
+            custom_answer_result: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -1453,6 +1494,7 @@ impl Host {
             preparation,
             local_answer,
             api_answer,
+            custom_answer,
             cloud_speech,
             chatgpt_answer,
             grok_build_answer,
@@ -1806,12 +1848,12 @@ fn save_local_answer(
 ) -> Result<LocalAnswerSettingsUpdate, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
-    let retired_api_answer = if connection.is_some() {
+    let (retired_api_answer, retired_custom_answer) = if connection.is_some() {
         settings.chatgpt_answer = None;
         settings.grok_build_answer = None;
-        settings.api_answer.take()
+        (settings.api_answer.take(), settings.custom_answer.take())
     } else {
-        None
+        (None, None)
     };
     settings.local_answer = connection.clone();
     let durability_warning = match writer.save(&settings) {
@@ -1821,7 +1863,7 @@ fn save_local_answer(
             // value the next session will actually read.
             if !store
                 .read_existing()
-                .is_ok_and(|current| answer_selection_matches(&current, &settings))
+                .is_ok_and(|current| current.same_answer_routes(&settings))
             {
                 return Err(error);
             }
@@ -1832,6 +1874,7 @@ fn save_local_answer(
         saved: connection,
         durability_warning,
         retired_api_answer: retired_api_answer.filter(|_| !durability_warning),
+        retired_custom_answer: retired_custom_answer.filter(|_| !durability_warning),
     })
 }
 
@@ -1885,15 +1928,18 @@ fn save_api_answer(
             .is_none_or(|next| !same_api_scope(previous, next))
     });
     settings.api_answer = connection.clone();
-    if connection.is_some() {
+    let retired_custom_answer = if connection.is_some() {
         settings.local_answer = None;
         settings.chatgpt_answer = None;
         settings.grok_build_answer = None;
-    }
+        settings.custom_answer.take()
+    } else {
+        None
+    };
     let durability_warning = match writer.save(&settings) {
         Ok(()) => false,
         Err(error) => match store.read_existing() {
-            Ok(current) if answer_selection_matches(&current, &settings) => true,
+            Ok(current) if current.same_answer_routes(&settings) => true,
             Ok(current)
                 if !current
                     .api_answer
@@ -1915,14 +1961,8 @@ fn save_api_answer(
         durability_warning,
         // Failed directory sync can still leave the previous selection after recovery.
         retired_api_answer: retired_api_answer.filter(|_| !durability_warning),
+        retired_custom_answer: retired_custom_answer.filter(|_| !durability_warning),
     })
-}
-
-fn answer_selection_matches(current: &DesktopSettings, intended: &DesktopSettings) -> bool {
-    current.api_answer == intended.api_answer
-        && current.local_answer == intended.local_answer
-        && current.chatgpt_answer == intended.chatgpt_answer
-        && current.grok_build_answer == intended.grok_build_answer
 }
 
 fn same_api_scope(current: &ApiAnswerSettings, other: &ApiAnswerSettings) -> bool {
@@ -1997,9 +2037,11 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod answer_settings_tests {
     use super::*;
+    use freely_mac_host::protocol::AnswerRouteSelection;
     use freely_storage::{
-        ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, GrokBuildAnswerSettings,
-        LocalAnswerProfile, MeetingContextPreset,
+        ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, CustomAnswerAuth,
+        CustomAnswerEndpoint, CustomAnswerSettings, GrokBuildAnswerSettings, LocalAnswerProfile,
+        MeetingContextPreset,
     };
     use std::fs;
 
@@ -2018,6 +2060,148 @@ mod answer_settings_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn custom_connection(model: &str) -> CustomAnswerSettings {
+        CustomAnswerSettings {
+            endpoint: CustomAnswerEndpoint::new(
+                "https://answers.example.test/v1",
+                CustomAnswerAuth::new_api_key(),
+            )
+            .unwrap(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn custom_answer_uses_the_authoritative_route_and_preserves_unrelated_changes() {
+        let api = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&api);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        settings.api_answer = Some(api.clone());
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let expected = AnswerRouteSelection::from_settings(&settings);
+
+        settings.interface_language = InterfaceLanguage::Russian;
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let selected = custom_connection("exact-model");
+        let receipt = custom_answer::save(
+            &store,
+            CustomAnswerSettingsRequest {
+                expected: expected.clone(),
+                proposed: Some(selected.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.saved, Some(selected.clone()));
+        assert_eq!(receipt.retired_api_answer, Some(api));
+        assert!(!receipt.durability_warning);
+        let committed = store.read_existing().unwrap();
+        assert_eq!(committed.custom_answer, Some(selected));
+        assert!(committed.api_answer.is_none());
+        assert_eq!(committed.interface_language, InterfaceLanguage::Russian);
+
+        assert_eq!(
+            custom_answer::save(
+                &store,
+                CustomAnswerSettingsRequest {
+                    expected,
+                    proposed: Some(custom_connection("stale-model")),
+                }
+            ),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        );
+        assert_eq!(store.read_existing().unwrap(), committed);
+    }
+
+    #[test]
+    fn retiring_the_custom_route_preserves_a_reused_key_and_leaves_no_fallback() {
+        let fixture = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&fixture);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        let first = custom_connection("first");
+        settings.select_custom_answer(Some(first.clone())).unwrap();
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        let replacement = CustomAnswerSettings {
+            model: "replacement".into(),
+            ..first
+        };
+        let saved = custom_answer::save(
+            &store,
+            CustomAnswerSettingsRequest {
+                expected: AnswerRouteSelection::from_settings(&settings),
+                proposed: Some(replacement.clone()),
+            },
+        )
+        .unwrap();
+        assert!(saved.retired_custom_answer.is_none());
+
+        let settings = store.read_existing().unwrap();
+        let removed = custom_answer::save(
+            &store,
+            CustomAnswerSettingsRequest {
+                expected: AnswerRouteSelection::from_settings(&settings),
+                proposed: None,
+            },
+        )
+        .unwrap();
+        assert!(removed.saved.is_none());
+        assert_eq!(removed.retired_custom_answer, Some(replacement));
+        let settings = store.read_existing().unwrap();
+        assert!(settings.same_answer_routes(&DesktopSettings::default()));
+        assert_eq!(
+            custom_answer::save(
+                &store,
+                CustomAnswerSettingsRequest {
+                    expected: AnswerRouteSelection::from_settings(&settings),
+                    proposed: None,
+                }
+            ),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        );
+    }
+
+    #[test]
+    fn only_a_positive_local_or_api_selection_retires_custom_answer() {
+        let api = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&api);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        let previous = custom_connection("selected");
+        settings
+            .select_custom_answer(Some(previous.clone()))
+            .unwrap();
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        assert!(save_local_answer(&store, None)
+            .unwrap()
+            .retired_custom_answer
+            .is_none());
+        assert!(save_api_answer(&store, ApiAnswerSelection::Replace(None))
+            .unwrap()
+            .retired_custom_answer
+            .is_none());
+        assert_eq!(store.read_existing().unwrap(), settings);
+
+        let local = LocalAnswerSettings {
+            profile: LocalAnswerProfile::Ollama,
+            endpoint: "http://127.0.0.1:11434".into(),
+            model: "local-model".into(),
+        };
+        let receipt = save_local_answer(&store, Some(local.clone())).unwrap();
+        assert_eq!(receipt.retired_custom_answer, Some(previous.clone()));
+        assert_eq!(store.read_existing().unwrap().local_answer, Some(local));
+
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let receipt =
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(api.clone()))).unwrap();
+        assert_eq!(receipt.retired_custom_answer, Some(previous));
+        let settings = store.read_existing().unwrap();
+        assert!(settings.custom_answer.is_none());
+        assert_eq!(settings.api_answer, Some(api));
     }
 
     #[test]
