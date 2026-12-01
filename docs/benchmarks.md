@@ -16,6 +16,27 @@ Maximum retained state: 601 segments, 43,230 transcript bytes, 20 questions, 5,4
 
 A retained baseline records context construction around 220/235 ms before the ranking optimization. The old sort comparator repeatedly normalized each turn; the final code scores each turn once. Valid assertions were preserved. See [core evidence](core-evidence.md) for the method and exact commands.
 
+## Rust Core ML memory measurement
+
+The November 22 Rust headless soak processed 720,000 paced frames per source without drops or gaps. The worker exited and teardown took 37.14 ms. A single 30-second sampled RSS of 109.17 MiB and a pre-stop sample of 122.77 MiB gave 12.45% growth. The old result's pass flag covered frame delivery, teardown and memory ceilings. It did not include a growth gate.
+
+The historical minute log records 114.53 MiB at 1 min, 118.50 MiB at 30 min, 118.98 MiB at 120 min and a plateau around 122.6–122.8 MiB after 123 min. The trace retained summed RSS, a worker peak and a combined physical-footprint peak. These data cannot attribute the steps to one process or determine whether they reflect retained allocations or allocator caches. In a separate run with a different binary, the host showed about 8.19 MiB of resident empty `MALLOC_SMALL` regions. That run establishes allocator sensitivity. Keep intrusive VM inspection on a separate diagnostic run so the acceptance workload retains its timing.
+
+The clean raw result and minute log remain in `.cache/rust-migration/phase2/4h-clean.KvkDf9iG/`. SHA-256 of the historical binary was `552297bdc2daa28d39dee16fb9e5a98b966b4b4e5b89f2edfebc771e1b160145`.
+
+For the Mac headless growth gate, use the existing verified Parakeet model and two source fixtures with the release-profile benchmark.
+
+```sh
+kb run project-cargo -- cargo-crates-freely-desktop-run --release --locked \
+  --bin phase2_soak -- --coreml-process --release-memory-gate \
+  --output .cache/rust-migration/phase2/release-memory.json
+```
+
+- The gate samples every 5 s over 14,490 s of paced audio. The two 60 s comparison windows start at 30 s and 14,430 s. Corresponding observations are four hours apart. The median summed RSS across the same host and worker must grow by less than 5%. Missing, zero or discontinuous process samples invalidate the gate.
+- The JSONL sidecar records fixture time and wall time, host RSS and physical footprint, available host allocator ledgers, worker PID, worker RSS and worker physical footprint. `--memory-trace` enables the same sidecar without the release growth gate. Legacy single-point summary fields remain available for comparison with old runs.
+- This workload exercises paced fixture audio in the Mac Core ML headless path. The installed app's four-hour scenario still requires native capture and full session acceptance. Windows needs equivalent sampling of the installed process tree and the ONNX worker. Linux has no Freely 1.0.0 acceptance target.
+- Hidden idle is measured separately at +2 s and +30 s after End and Hide over ten cycles. The November Preview left only the host and recorded 8.92–9.09 MiB across both checkpoints. The installed release candidate needs its own measurement.
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.

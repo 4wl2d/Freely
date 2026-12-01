@@ -17,7 +17,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "phase2_soak/memory_gate.rs"]
+mod memory_gate;
+
+#[cfg(target_os = "macos")]
 mod macos {
+    use super::memory_gate::{self, MemoryGate};
     use anyhow::{ensure, Context, Result};
     use freely_audio::{
         monotonic_uptime_seconds, AudioIngress, SourcePipeline, WorkerTranscriberAdapter,
@@ -25,12 +30,15 @@ mod macos {
     use freely_core::{
         AudioSource, ConversationEngine, SessionEpoch, SessionId, SourceEpoch, TranscriptEvent,
     };
-    use freely_platform_mac::{current_process_memory, CoreMlProcessEngine, CoreMlTdtEngine};
+    use freely_platform_mac::{
+        current_process_memory, CoreMlProcessEngine, CoreMlTdtEngine, ProcessMemorySnapshot,
+    };
     use freely_stt::{ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine};
     use parking_lot::Mutex;
+    use serde::Serialize;
     use std::collections::BTreeMap;
-    use std::fs::File;
-    use std::io::{BufReader, Read, Seek};
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufReader, BufWriter, Read, Seek, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
@@ -40,6 +48,37 @@ mod macos {
         include_bytes!("../../../../Benchmarks/STT/tdt-model-manifest.json");
     const BYTES_PER_MIB: f64 = 1_048_576.0;
     const SAMPLES_PER_FRAME: usize = 320;
+    const FRAMES_PER_SECOND: usize = 50;
+
+    #[derive(Clone, Copy, Serialize)]
+    struct WorkerMemory {
+        rss_bytes: u64,
+        physical_footprint_bytes: u64,
+    }
+
+    #[derive(Serialize)]
+    struct MemorySample {
+        audio_seconds: u64,
+        wall_seconds: f64,
+        host_pid: u32,
+        host: ProcessMemorySnapshot,
+        worker_pid: Option<u32>,
+        worker: Option<WorkerMemory>,
+    }
+
+    impl MemorySample {
+        fn worker_rss(&self) -> Option<(u32, u64)> {
+            self.worker_pid
+                .zip(self.worker.map(|memory| memory.rss_bytes))
+        }
+
+        fn rss_mib(&self) -> f64 {
+            self.host.resident_mib
+                + self
+                    .worker
+                    .map_or(0.0, |memory| memory.rss_bytes as f64 / BYTES_PER_MIB)
+        }
+    }
 
     #[derive(Default)]
     struct MemoryPeaks {
@@ -50,26 +89,36 @@ mod macos {
     }
 
     impl MemoryPeaks {
-        fn sample(&mut self, worker: Option<&CoreMlProcessEngine>) -> f64 {
+        fn sample(
+            &mut self,
+            worker: Option<&CoreMlProcessEngine>,
+            audio_seconds: u64,
+            wall_seconds: f64,
+        ) -> MemorySample {
             let host = current_process_memory();
-            let child = worker
-                .and_then(CoreMlProcessEngine::worker_pid)
-                .and_then(child_memory_mib);
-            if let Some((rss, _)) = child {
-                self.worker_rss = self.worker_rss.max(rss);
+            let worker_pid = worker.and_then(CoreMlProcessEngine::worker_pid);
+            let child = worker_pid.and_then(child_memory);
+            let mut footprint = host.phys_footprint_mib;
+            if let Some(memory) = child {
+                self.worker_rss = self.worker_rss.max(memory.rss_bytes as f64 / BYTES_PER_MIB);
+                footprint += memory.physical_footprint_bytes as f64 / BYTES_PER_MIB;
                 self.worker_samples += 1;
             }
-            let (child_rss, child_footprint) = child.unwrap_or_default();
-            let rss = host.resident_mib + child_rss;
-            self.rss = self.rss.max(rss);
-            self.footprint = self
-                .footprint
-                .max(host.phys_footprint_mib + child_footprint);
-            rss
+            let sample = MemorySample {
+                audio_seconds,
+                wall_seconds,
+                host_pid: std::process::id(),
+                host,
+                worker_pid,
+                worker: child,
+            };
+            self.rss = self.rss.max(sample.rss_mib());
+            self.footprint = self.footprint.max(footprint);
+            sample
         }
     }
 
-    fn child_memory_mib(pid: u32) -> Option<(f64, f64)> {
+    fn child_memory(pid: u32) -> Option<WorkerMemory> {
         let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
         // RUSAGE_INFO_V4 writes one rusage_info_v4 to the caller's buffer.
         let status = unsafe {
@@ -83,10 +132,10 @@ mod macos {
             return None;
         }
         let info = unsafe { info.assume_init() };
-        Some((
-            info.ri_resident_size as f64 / BYTES_PER_MIB,
-            info.ri_phys_footprint as f64 / BYTES_PER_MIB,
-        ))
+        Some(WorkerMemory {
+            rss_bytes: info.ri_resident_size,
+            physical_footprint_bytes: info.ri_phys_footprint,
+        })
     }
 
     struct PcmFixture(BufReader<File>);
@@ -127,27 +176,42 @@ mod macos {
     #[tokio::main(worker_threads = 2)]
     pub async fn run() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
-        let mut duration_secs = 60.0;
+        let mut duration_secs = None;
         let mut output_path = None;
         let mut isolated = false;
+        let mut trace_memory = false;
+        let mut release_memory_gate = false;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--seconds") => {
-                    duration_secs = args
+                    duration_secs = Some(args
                         .next()
                         .and_then(|value| value.to_str()?.parse::<f64>().ok())
-                        .context("expected a number after --seconds")?;
+                        .context("expected a number after --seconds")?);
                 }
                 Some("--output") => {
                     output_path =
                         Some(PathBuf::from(args.next().context("missing --output path")?));
                 }
                 Some("--coreml-process") => isolated = true,
-                _ => anyhow::bail!("expected --seconds, --output, or --coreml-process"),
+                Some("--memory-trace") => trace_memory = true,
+                Some("--release-memory-gate") => release_memory_gate = true,
+                _ => anyhow::bail!("expected --seconds, --output, --coreml-process, --memory-trace, or --release-memory-gate"),
             }
         }
+        let release_duration = memory_gate::RUN_SECONDS as f64;
+        let duration_secs = if release_memory_gate {
+            ensure!(isolated, "--release-memory-gate requires --coreml-process");
+            ensure!(
+                duration_secs.is_none_or(|seconds| seconds == release_duration),
+                "--release-memory-gate requires {release_duration} seconds"
+            );
+            release_duration
+        } else {
+            duration_secs.unwrap_or(60.0)
+        };
         let duration = Duration::try_from_secs_f64(duration_secs).context("invalid --seconds")?;
-        let total_frames = (duration_secs * 50.0) as usize;
+        let total_frames = (duration_secs * FRAMES_PER_SECOND as f64) as usize;
         ensure!(
             total_frames > 0 && total_frames.checked_mul(SAMPLES_PER_FRAME).is_some(),
             "duration is outside the supported range"
@@ -158,6 +222,27 @@ mod macos {
                 "Benchmarks/results/rust-phase2{variant}-soak-{duration_secs}s.json"
             ))
         });
+        let trace_path = (trace_memory || release_memory_gate)
+            .then(|| output_path.with_extension("memory.jsonl"));
+        let mut trace = trace_path
+            .as_ref()
+            .map(|path| -> Result<_> {
+                ensure!(
+                    path != &output_path,
+                    "memory trace path equals the report path"
+                );
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .with_context(|| format!("create memory trace {}", path.display()))?;
+                Ok(BufWriter::new(file))
+            })
+            .transpose()?;
+        let mut growth_gate = release_memory_gate.then(MemoryGate::new);
 
         let home = std::env::var_os("HOME").context("HOME not set")?;
         let manifest = ModelManifest::from_json_bytes(MODEL_MANIFEST)?;
@@ -277,8 +362,26 @@ mod macos {
             local_ingress.offer(&l_chunk, 16_000.0, ts);
             remote_ingress.offer(&r_chunk, 16_000.0, ts);
 
-            if frame_idx % 250 == 0 {
-                let rss = memory_peaks.sample(helper.as_deref());
+            if frame_idx % (FRAMES_PER_SECOND * memory_gate::SAMPLE_INTERVAL_SECONDS as usize) == 0
+            {
+                let audio_seconds = (frame_idx / FRAMES_PER_SECOND) as u64;
+                let observation = memory_peaks.sample(
+                    helper.as_deref(),
+                    audio_seconds,
+                    start_wall.elapsed().as_secs_f64(),
+                );
+                let rss = observation.rss_mib();
+                if let Some(gate) = &mut growth_gate {
+                    gate.record(
+                        audio_seconds,
+                        observation.host.resident_bytes,
+                        observation.worker_rss(),
+                    );
+                }
+                if let Some(trace) = &mut trace {
+                    serde_json::to_writer(&mut *trace, &observation)?;
+                    trace.write_all(b"\n")?;
+                }
                 max_local_q = max_local_q.max(local_ingress.snapshot().queued_seconds);
                 max_remote_q = max_remote_q.max(remote_ingress.snapshot().queued_seconds);
                 if warm_rss.is_none()
@@ -316,7 +419,13 @@ mod macos {
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
         let mem_before_stop = current_process_memory();
-        let rss_before_stop = memory_peaks.sample(helper.as_deref());
+        let rss_before_stop = memory_peaks
+            .sample(
+                helper.as_deref(),
+                (total_frames / FRAMES_PER_SECOND) as u64,
+                start_wall.elapsed().as_secs_f64(),
+            )
+            .rss_mib();
         let helper_pid = helper.as_ref().and_then(|engine| engine.worker_pid());
         let local_snap = local_pipeline.snapshot();
         let remote_snap = remote_pipeline.snapshot();
@@ -351,9 +460,13 @@ mod macos {
         let warm_rss = warm_rss.unwrap_or(rss_before_stop);
         let worker_reaped = helper.as_ref().is_none_or(|engine| {
             engine.worker_pid().is_none()
-                && helper_pid.is_some_and(|pid| child_memory_mib(pid).is_none())
+                && helper_pid.is_some_and(|pid| child_memory(pid).is_none())
         });
-        let gates = BTreeMap::from([
+        if let Some(trace) = &mut trace {
+            trace.flush()?;
+        }
+        let growth = growth_gate.map(MemoryGate::finish);
+        let mut gates = BTreeMap::from([
             (
                 "all_frames_received",
                 local_snap.received_frames == total_frames as u64
@@ -387,6 +500,9 @@ mod macos {
             ),
             ("teardown_lt_100_ms", teardown_ms < 100.0),
         ]);
+        if let Some(growth) = &growth {
+            gates.insert("four_hour_rss_growth_lt_5_percent", growth.passed);
+        }
         let passed = gates.values().all(|pass| *pass);
 
         let report = serde_json::json!({
@@ -402,6 +518,20 @@ mod macos {
             "retained_gaps": retained_gaps,
             "gap_events": gap_events,
             "worker_stats": worker_stats,
+            "memory_trace": trace_path,
+            "release_memory_growth": growth.map(|growth| serde_json::json!({
+                "elapsed_axis": "paced_audio_seconds",
+                "metric": "median summed host and worker RSS",
+                "warmup_seconds": memory_gate::WARMUP_SECONDS,
+                "window_seconds": memory_gate::WINDOW_SECONDS,
+                "comparison_offset_seconds": memory_gate::COMPARISON_OFFSET_SECONDS,
+                "sample_interval_seconds": memory_gate::SAMPLE_INTERVAL_SECONDS,
+                "limit_percent_exclusive": memory_gate::LIMIT_PERCENT,
+                "complete_same_worker": growth.complete,
+                "start_median_rss_bytes": growth.start_median_rss_bytes,
+                "end_median_rss_bytes": growth.end_median_rss_bytes,
+                "growth_percent": growth.growth_percent,
+            })),
             "local_source": {
                 "received_frames": local_snap.received_frames,
                 "dropped_seconds": local_snap.dropped_seconds,
