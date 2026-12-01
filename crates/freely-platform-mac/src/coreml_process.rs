@@ -7,8 +7,9 @@ use std::mem::{size_of, size_of_val};
 use std::net::Shutdown;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -345,6 +346,10 @@ pub struct CoreMlProcessEngine {
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct CoreMlWorkerIncidents {
     pub unexpected_exit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_unexpected_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_unexpected_exit_signal: Option<i32>,
     pub wait_status_failed: u64,
     pub spawn_failed: u64,
     pub readiness_failed: u64,
@@ -359,6 +364,18 @@ pub struct CoreMlWorkerIncidents {
 }
 
 impl CoreMlWorkerIncidents {
+    fn record_worker_status(&mut self, status: io::Result<Option<ExitStatus>>) {
+        match status {
+            Ok(Some(status)) => {
+                self.unexpected_exit += 1;
+                self.last_unexpected_exit_code = status.code();
+                self.last_unexpected_exit_signal = status.signal();
+            }
+            Ok(None) => {}
+            Err(_) => self.wait_status_failed += 1,
+        }
+    }
+
     fn record_decode_ipc(&mut self, failure: &DecodeIpcError) {
         match failure.error().kind() {
             io::ErrorKind::TimedOut => {
@@ -422,8 +439,7 @@ impl CoreMlProcessEngine {
         if let Some(active) = worker.as_mut() {
             match active.child.try_wait() {
                 Ok(None) => return Ok(()),
-                Ok(Some(_)) => self.incidents.lock().unexpected_exit += 1,
-                Err(_) => self.incidents.lock().wait_status_failed += 1,
+                status => self.incidents.lock().record_worker_status(status),
             }
             self.remove_worker(worker);
         }
@@ -474,11 +490,11 @@ impl SpeechEngine for CoreMlProcessEngine {
 
     fn is_loaded(&self) -> bool {
         let mut worker = self.worker.lock();
-        if worker
-            .as_mut()
-            .is_some_and(|active| matches!(active.child.try_wait(), Ok(None)))
-        {
-            return true;
+        if let Some(active) = worker.as_mut() {
+            match active.child.try_wait() {
+                Ok(None) => return true,
+                status => self.incidents.lock().record_worker_status(status),
+            }
         }
         self.remove_worker(&mut worker);
         false
@@ -513,12 +529,16 @@ impl SpeechEngine for CoreMlProcessEngine {
             Ok(_) if cancelled() => Err(SttError::Cancelled),
             Ok(result) => result,
             Err(error) => {
+                // Sample the child before Drop can send its own termination signal.
+                let observed_status = active.child.try_wait();
                 self.remove_worker(&mut worker);
                 if cancelled() {
                     self.incidents.lock().cancelled_ipc += 1;
                     Err(SttError::Cancelled)
                 } else {
-                    self.incidents.lock().record_decode_ipc(&error);
+                    let mut incidents = self.incidents.lock();
+                    incidents.record_decode_ipc(&error);
+                    incidents.record_worker_status(observed_status);
                     Err(SttError::InferenceFailed(error.error().to_string()))
                 }
             }
@@ -669,6 +689,21 @@ pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_worker_status_distinguishes_signal_exit_and_pid_still_running() {
+        let mut incidents = CoreMlWorkerIncidents::default();
+        incidents.record_worker_status(Ok(None));
+        assert_eq!(incidents.unexpected_exit, 0);
+        incidents.record_worker_status(Ok(Some(ExitStatus::from_raw(libc::SIGKILL))));
+        assert_eq!(incidents.unexpected_exit, 1);
+        assert_eq!(incidents.last_unexpected_exit_signal, Some(libc::SIGKILL));
+        assert_eq!(incidents.last_unexpected_exit_code, None);
+        incidents.record_worker_status(Ok(Some(ExitStatus::from_raw(7 << 8))));
+        assert_eq!(incidents.unexpected_exit, 2);
+        assert_eq!(incidents.last_unexpected_exit_code, Some(7));
+        assert_eq!(incidents.last_unexpected_exit_signal, None);
+    }
 
     #[test]
     fn timed_out_ipc_identifies_the_request_or_response_deadline() {
