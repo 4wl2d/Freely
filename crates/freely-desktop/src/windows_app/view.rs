@@ -149,6 +149,7 @@ impl Style {
             CloudSpeechRegion::EuropeanUnion => self.t("European Union", "Европейский союз"),
             CloudSpeechRegion::India => self.t("India", "Индия"),
             CloudSpeechRegion::Singapore => self.t("Singapore", "Сингапур"),
+            CloudSpeechRegion::AwsTranscribe(region) => region.code(),
         }
     }
 
@@ -634,7 +635,7 @@ fn render_speech_setup(
     )))
     .child(
         div().flex().flex_wrap().gap_2().children(
-            CloudSpeechProvider::ALL
+            CloudSpeechProvider::API_KEY_PROVIDERS
                 .into_iter()
                 .enumerate()
                 .map(|(index, provider)| {

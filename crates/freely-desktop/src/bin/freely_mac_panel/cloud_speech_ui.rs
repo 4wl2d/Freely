@@ -3,21 +3,25 @@ use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::Message;
-use freely_desktop::cloud_speech::{cloud_speech_keychain, suggested_model, verify_connection};
+use freely_desktop::cloud_speech::{
+    cloud_speech_keychain, normalize_aws_transcribe_credential, suggested_model,
+    verify_connection_with_credential,
+};
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
-use freely_llm::{CredentialStoring, InMemoryCredentialStore};
+use freely_llm::{validate_credential, CredentialStoring};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, CloudSpeechSettingsUpdate, MeetingLanguage, MeetingPreparation,
     PanelEvent,
 };
 use freely_storage::{
-    CloudSpeechProvider as Provider, CloudSpeechRegion as Region, CloudSpeechSettings,
-    DesktopSettingsStore,
+    valid_aws_transcribe_language, CloudSpeechProvider as Provider, CloudSpeechRegion as Region,
+    CloudSpeechSettings, DesktopSettingsStore,
 };
 use freely_stt::CloudSpeechError;
 use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent, Stateful};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -27,6 +31,7 @@ pub enum Action {
     Region(Region),
     FocusModel,
     FocusKey,
+    FocusAwsLanguage,
     Verify,
     UseLocal,
     ConfirmStart,
@@ -47,6 +52,8 @@ enum Status {
 enum Failure {
     Model,
     Key,
+    AwsCredential,
+    AwsLanguage,
     Connection(CloudSpeechError),
     Vault,
     Settings,
@@ -56,11 +63,11 @@ enum Failure {
 }
 
 enum ProbeCredential {
-    Entered(Arc<InMemoryCredentialStore>),
+    Entered(Zeroizing<String>),
     Saved(CloudSpeechSettings),
 }
 
-pub struct Finished(Result<(CloudSpeechSettings, Arc<InMemoryCredentialStore>), Failure>);
+pub struct Finished(Result<(CloudSpeechSettings, Zeroizing<String>), Failure>);
 
 struct StartConsent {
     choices: MeetingPreparation,
@@ -155,33 +162,50 @@ impl CloudSpeechPanel {
 
     fn reset_fields(&self, panel: &NativePanel, language: MeetingLanguage) {
         panel.clear_speech_key();
-        let model = self
+        let saved = self
             .saved
             .as_ref()
-            .filter(|saved| Some(saved.provider) == self.provider)
-            .map_or_else(
-                || self.provider.map_or("", suggested_model),
-                |saved| saved.model.as_str(),
-            );
-        panel.set_speech_model(model, language);
+            .filter(|saved| Some(saved.provider) == self.provider);
+        let model = saved.map_or_else(
+            || self.provider.map_or("", suggested_model),
+            |saved| saved.model.as_str(),
+        );
+        let aws = self.provider == Some(Provider::AwsTranscribe);
+        panel.set_speech_model(model, language, aws);
+        panel.set_aws_speech_language(
+            saved
+                .and_then(|saved| saved.aws_language_code.as_deref())
+                .unwrap_or(""),
+            language,
+        );
     }
 
     fn refresh_fields(&self, panel: &NativePanel, language: MeetingLanguage) {
-        let label = text(language, "Speech API key", "Ключ API распознавания");
+        let aws = self.provider == Some(Provider::AwsTranscribe);
+        let label = if aws {
+            text(language, "IAM credentials JSON", "Данные IAM в JSON")
+        } else {
+            text(language, "Speech API key", "Ключ API распознавания")
+        };
         let placeholder = if self.saved_for_selection().is_some() {
             text(
                 language,
-                "Leave empty to reuse the saved key",
-                "Пустое поле оставит сохранённый ключ",
+                "Leave empty to reuse saved credentials",
+                "Пустое поле оставит сохранённые данные",
+            )
+        } else if aws {
+            text(
+                language,
+                "Paste one line of JSON",
+                "Вставьте JSON одной строкой",
             )
         } else {
             label
         };
         panel.set_speech_key_label(label, placeholder);
-        panel.show_speech_fields(
-            self.open && self.provider.is_some(),
-            self.open && !self.busy() && !self.needs_reload(),
-        );
+        let editable = self.open && !self.busy() && !self.needs_reload();
+        panel.show_speech_fields(self.open && self.provider.is_some(), editable);
+        panel.show_aws_speech_language(self.open && aws, editable);
     }
 
     pub(crate) fn close(&mut self, panel: &NativePanel) {
@@ -196,6 +220,7 @@ impl CloudSpeechPanel {
         }
         // An in-flight publication remains owned by the host until its durable outcome.
         panel.show_speech_fields(false, false);
+        panel.show_aws_speech_language(false, false);
     }
 
     pub(crate) fn action(
@@ -244,6 +269,7 @@ impl CloudSpeechPanel {
             Action::Verify => self.verify(panel, language, send),
             Action::FocusModel => panel.focus_speech_model(),
             Action::FocusKey => panel.focus_speech_key(),
+            Action::FocusAwsLanguage => panel.focus_aws_speech_language(),
             Action::UseLocal if self.provider.is_none() && self.saved.is_some() => {
                 self.status = Status::Saving(None);
                 self.refresh_fields(panel, language);
@@ -268,27 +294,54 @@ impl CloudSpeechPanel {
             return;
         };
         let model = panel.speech_model();
-        let entered = panel.read_and_clear_speech_key();
+        let entered = Zeroizing::new(panel.read_and_clear_speech_key());
         if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
             self.status = Status::Error(Failure::Model);
             return;
         }
+        let aws = provider == Provider::AwsTranscribe;
+        let settings = match self.region {
+            Region::AwsTranscribe(region) => {
+                let code = panel.aws_speech_language();
+                if !valid_aws_transcribe_language(&code) {
+                    self.status = Status::Error(Failure::AwsLanguage);
+                    return;
+                }
+                CloudSpeechSettings::new_aws(region, code, model)
+            }
+            region => CloudSpeechSettings::new(provider, region, model),
+        };
+        let key_error = if aws {
+            Failure::AwsCredential
+        } else {
+            Failure::Key
+        };
         let credential = if entered.is_empty() {
             let Some(saved) = self.saved_for_selection().cloned() else {
-                self.status = Status::Error(Failure::Key);
+                self.status = Status::Error(key_error);
                 return;
             };
             ProbeCredential::Saved(saved)
         } else {
-            let key = Arc::new(InMemoryCredentialStore::default());
-            if key.save(&entered).is_err() {
-                self.status = Status::Error(Failure::Key);
-                return;
+            let validated = if aws {
+                normalize_aws_transcribe_credential(&entered).map_err(|_| key_error)
+            } else {
+                validate_credential(&entered)
+                    .map(|key| Zeroizing::new(key.to_owned()))
+                    .map_err(|_| key_error)
+            };
+            match validated {
+                Ok(credential) => ProbeCredential::Entered(credential),
+                Err(error) => {
+                    self.status = Status::Error(error);
+                    return;
+                }
             }
-            ProbeCredential::Entered(key)
         };
-        panel.set_speech_model(&model, language);
-        let settings = CloudSpeechSettings::new(provider, self.region, model);
+        panel.set_speech_model(&settings.model, language, aws);
+        if let Some(code) = &settings.aws_language_code {
+            panel.set_aws_speech_language(code, language);
+        }
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         let (cancel, cancelled) = oneshot::channel();
@@ -333,9 +386,8 @@ impl CloudSpeechPanel {
         self.cancel = None;
         let event = match outcome.0 {
             Ok((settings, credentials)) => {
-                let staged = credentials.load().ok().flatten().is_some_and(|key| {
-                    speech_vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())
-                });
+                let staged =
+                    speech_vault(&settings).is_ok_and(|vault| vault.save(&credentials).is_ok());
                 if staged {
                     self.status = Status::Saving(Some(settings.clone()));
                     Some(PanelEvent::SetCloudSpeechSettings(Some(settings)))
@@ -425,39 +477,51 @@ fn delete_credential(settings: &CloudSpeechSettings) -> bool {
 async fn probe(
     settings: CloudSpeechSettings,
     credential: ProbeCredential,
-) -> Result<(CloudSpeechSettings, Arc<InMemoryCredentialStore>), Failure> {
+) -> Result<(CloudSpeechSettings, Zeroizing<String>), Failure> {
     let credentials = match credential {
         ProbeCredential::Entered(key) => key,
-        ProbeCredential::Saved(saved) => {
-            let entered = speech_vault(&saved)?
-                .load()
-                .map_err(|_| Failure::Vault)?
-                .ok_or(Failure::Key)?;
-            let key = Arc::new(InMemoryCredentialStore::default());
-            key.save(&entered).map_err(|_| Failure::Vault)?;
-            key
-        }
+        ProbeCredential::Saved(saved) => speech_vault(&saved)?
+            .load()
+            .map_err(|_| Failure::Vault)?
+            .map(Zeroizing::new)
+            .ok_or(if saved.provider == Provider::AwsTranscribe {
+                Failure::AwsCredential
+            } else {
+                Failure::Key
+            })?,
     };
-    let directory = DesktopSettingsStore::default_directory().map_err(|_| Failure::Settings)?;
-    let language = DesktopSettingsStore::new(directory)
-        .read_existing()
-        .map_err(|_| Failure::Settings)?
-        .preferences
-        .audio
-        .speech_language;
-    verify_connection(&settings, &language, credentials.as_ref())
+    let language = if settings.provider == Provider::AwsTranscribe {
+        settings
+            .aws_language_code
+            .clone()
+            .ok_or(Failure::AwsLanguage)?
+    } else {
+        let directory = DesktopSettingsStore::default_directory().map_err(|_| Failure::Settings)?;
+        DesktopSettingsStore::new(directory)
+            .read_existing()
+            .map_err(|_| Failure::Settings)?
+            .preferences
+            .audio
+            .speech_language
+    };
+    verify_connection_with_credential(&settings, &language, &credentials)
         .await
         .map_err(Failure::Connection)?;
     Ok((settings, credentials))
 }
 
 pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) -> String {
-    format!(
+    let mut summary = format!(
         "{} · {} · {}",
         saved.provider.label(),
         region_label(saved.region, language),
         saved.model
-    )
+    );
+    if let Some(code) = &saved.aws_language_code {
+        summary.push_str(" · ");
+        summary.push_str(code);
+    }
+    summary
 }
 
 fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
@@ -467,6 +531,7 @@ fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
         Region::EuropeanUnion => text(language, "European Union", "Европейский союз"),
         Region::India => text(language, "India", "Индия"),
         Region::Singapore => text(language, "Singapore", "Сингапур"),
+        Region::AwsTranscribe(region) => region.code(),
     }
 }
 
@@ -536,7 +601,8 @@ pub(super) fn render(
             .into_iter()
             .map(|provider| (provider.label(), provider.label(), Some(provider))),
     );
-    // The first three rows match the fixed AppKit field frames in NativePanel.
+    let aws = view.provider == Some(Provider::AwsTranscribe);
+    // Keep the AppKit field frames in NativePanel aligned with these rows.
     keyboard_panel()
         .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
             options.map(|(id, label, provider)| {
@@ -544,8 +610,11 @@ pub(super) fn render(
             }),
         ))
         .when(view.provider.is_some(), |body| {
-            body.child(native_row("speech-model-focus", tr("Exact model ID", "Точный ID модели"), Action::FocusModel, cx))
-                .child(native_row("speech-key-focus", tr("API key", "Ключ API"), Action::FocusKey, cx))
+            body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx))
+                .child(native_row("speech-key-focus", if aws { tr("IAM credentials JSON", "Данные IAM в JSON") } else { tr("API key", "Ключ API") }, Action::FocusKey, cx))
+        })
+        .when(aws, |body| {
+            body.child(native_row("speech-aws-language-focus", tr("AWS speech language", "Язык речи AWS"), Action::FocusAwsLanguage, cx))
         })
         .child(div().id("speech-settings-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
             .when_some(view.provider, |details, provider| {
@@ -554,6 +623,20 @@ pub(super) fn render(
                                 control(region.label(), region_label(region, language), view.region == region, Action::Region(region), cx)
                             }),
                     ))
+                    .when(aws, |details| {
+                        details.child(div().text_sm().child(tr(
+                            "Choose an AWS Region and enter a speech language code such as en-US. Use (standard) or enter the exact custom language model name in that region.",
+                            "Выберите регион AWS и введите код языка речи, например en-US. Укажите (standard) или точное имя пользовательской языковой модели в этом регионе.",
+                        )))
+                        .child(div().text_sm().child(tr(
+                            "Paste a one-line JSON object with accessKeyId and secretAccessKey. For temporary IAM credentials, include sessionToken. Freely stores these credentials in Keychain.",
+                            "Вставьте JSON одной строкой с полями accessKeyId и secretAccessKey. Для временных данных IAM добавьте sessionToken. Freely сохранит эти данные в Связке ключей.",
+                        )))
+                        .child(div().text_sm().child(tr(
+                            "Amazon Transcribe bills the AWS account for transcription. Meeting audio is sent to the selected AWS Region after you allow it.",
+                            "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS. С вашего разрешения аудио встречи отправляется в выбранный регион AWS.",
+                        )))
+                    })
                     .child(div().text_sm().child(tr(
                         "Verify opens a connection without sending audio. A successful check saves the connection.",
                         "Проверка открывает подключение без отправки аудио. После успешной проверки подключение сохраняется.",
@@ -565,8 +648,10 @@ pub(super) fn render(
         )
         .child(div().flex().flex_none().flex_wrap().gap_2()
             .when(!view.busy() && !view.needs_reload(), |actions| {
-                if view.provider.is_some() {
-                    actions.child(control("speech-verify", tr("Verify and save", "Проверить и сохранить"), true, Action::Verify, cx))
+                if let Some(provider) = view.provider {
+                    actions.when(allowed(provider, view.region), |actions| {
+                        actions.child(control("speech-verify", tr("Verify and save", "Проверить и сохранить"), true, Action::Verify, cx))
+                    })
                 } else if view.saved.is_some() {
                     actions.child(control("speech-use-local", tr("Use local speech", "Перейти на локальное распознавание"), true, Action::UseLocal, cx))
                 } else {
@@ -610,6 +695,13 @@ pub(super) fn render_consent(
             .child(div().child(format!("{} · {}", tr("Recipient", "Получатель"), consent.connection.provider.label())))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(consent.connection.region, language))))
             .child(div().child(format!("{} · {}", tr("Model", "Модель"), consent.connection.model)))
+            .when_some(consent.connection.aws_language_code.as_ref(), |details, code| {
+                details.child(div().child(format!("{} · {}", tr("Speech language", "Язык речи"), code)))
+                    .child(div().text_sm().child(tr(
+                        "Amazon Transcribe bills the AWS account for transcription.",
+                        "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS.",
+                    )))
+            })
             .children(consent.source_labels.iter().cloned().map(|source| div().child(source)))
             .child(div().text_sm().child(tr(
                 "Only these selected sources are sent for this meeting. You can stop transmission from the meeting panel.",
@@ -637,8 +729,16 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
                 "Enter the provider API key.",
                 "Введите ключ API поставщика.",
             ),
+            Failure::AwsCredential => tr(
+                "Enter an IAM credential JSON with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
+                "Введите JSON с полями accessKeyId и secretAccessKey. Для временных данных добавьте sessionToken.",
+            ),
+            Failure::AwsLanguage => tr(
+                "Enter an AWS speech language code, such as en-US.",
+                "Введите код языка речи AWS, например en-US.",
+            ),
             Failure::Connection(CloudSpeechError::Authentication) => {
-                tr("The provider refused the key.", "Поставщик отклонил ключ.")
+                tr("The provider refused the credentials.", "Поставщик отклонил данные для входа.")
             }
             Failure::Connection(CloudSpeechError::RateLimited) => tr(
                 "The provider limited the connection. Try again later.",

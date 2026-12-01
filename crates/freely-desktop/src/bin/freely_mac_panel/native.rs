@@ -28,6 +28,7 @@ const MARGIN: f64 = 16.0;
 const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
 const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
 const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
+const AWS_SPEECH_LANGUAGE_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -36,6 +37,7 @@ pub struct NativePanel {
     api_key: Option<ApiKeyField>,
     speech_model: Option<Retained<NSTextField>>,
     speech_key: Option<ApiKeyField>,
+    aws_speech_language: Option<Retained<NSTextField>>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -102,6 +104,11 @@ impl NativePanel {
                 ENDPOINT_FIELD_HEIGHT as f64,
             )
         });
+        let aws_speech_language = desktop.then(|| {
+            let field = install_text_field(&content, view, mtm, AWS_SPEECH_LANGUAGE_TOP);
+            field.setUsesSingleLineMode(true);
+            field
+        });
 
         let previous_frontmost = Rc::new(Cell::new(None));
         let editor_visible = Rc::new(Cell::new(true));
@@ -114,6 +121,7 @@ impl NativePanel {
                 (api_key.as_ref().map(ApiKeyField::control), true),
                 (speech_model.as_deref(), false),
                 (speech_key.as_ref().map(ApiKeyField::control), true),
+                (aws_speech_language.as_deref(), false),
             ],
             mtm,
             previous_frontmost.clone(),
@@ -128,6 +136,7 @@ impl NativePanel {
             api_key,
             speech_model,
             speech_key,
+            aws_speech_language,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -222,36 +231,23 @@ impl NativePanel {
             .unwrap_or_default()
     }
 
-    pub fn set_speech_model(&self, model: &str, language: MeetingLanguage) {
+    pub fn set_speech_model(&self, model: &str, language: MeetingLanguage, aws: bool) {
         if let Some(field) = &self.speech_model {
-            field.abortEditing();
-            let label = NSString::from_str(text(language, "Exact model ID", "Точный ID модели"));
-            field.setAccessibilityLabel(Some(&label));
-            field.setPlaceholderString(Some(&label));
-            field.setStringValue(&NSString::from_str(model));
+            let label = if aws {
+                text(language, "AWS language model", "Языковая модель AWS")
+            } else {
+                text(language, "Exact model ID", "Точный ID модели")
+            };
+            set_text_field(field, model, label, label);
         }
     }
 
     pub fn speech_model(&self) -> String {
-        self.speech_model
-            .as_ref()
-            .map_or_else(String::new, |field| {
-                field.currentEditor().map_or_else(
-                    || field.stringValue().to_string(),
-                    |editor| editor.string().to_string(),
-                )
-            })
+        text_field_value(self.speech_model.as_deref())
     }
 
     pub fn focus_speech_model(&self) {
-        if let Some(field) = self
-            .speech_model
-            .as_ref()
-            .filter(|field| !field.isHidden() && field.isEditable())
-        {
-            self.window.makeKeyWindow();
-            self.window.makeFirstResponder(Some(field));
-        }
+        self.focus_speech_field(self.speech_model.as_deref());
     }
 
     pub fn focus_speech_key(&self) {
@@ -285,23 +281,46 @@ impl NativePanel {
 
     pub fn show_speech_fields(&self, visible: bool, editable: bool) {
         if let Some(field) = &self.speech_model {
-            if !visible || !editable {
-                field.abortEditing();
-            }
-            if !visible {
-                field.setStringValue(ns_string!(""));
-            }
-            field.setEditable(editable);
-            field.setHidden(!visible);
+            show_text_field(field, visible, editable);
         }
         if let Some(field) = &self.speech_key {
             field.set_visible(visible && editable);
         }
     }
 
+    pub fn set_aws_speech_language(&self, value: &str, language: MeetingLanguage) {
+        if let Some(field) = &self.aws_speech_language {
+            let label = text(language, "AWS speech language code", "Код языка речи AWS");
+            let placeholder = text(language, "Example: en-US", "Например: ru-RU");
+            set_text_field(field, value, label, placeholder);
+        }
+    }
+
+    pub fn aws_speech_language(&self) -> String {
+        text_field_value(self.aws_speech_language.as_deref())
+    }
+
+    pub fn focus_aws_speech_language(&self) {
+        self.focus_speech_field(self.aws_speech_language.as_deref());
+    }
+
+    pub fn show_aws_speech_language(&self, visible: bool, editable: bool) {
+        if let Some(field) = &self.aws_speech_language {
+            show_text_field(field, visible, editable);
+        }
+    }
+
+    fn focus_speech_field(&self, field: Option<&NSTextField>) {
+        if let Some(field) = field.filter(|field| !field.isHidden() && field.isEditable()) {
+            self.window.makeKeyWindow();
+            self.window.makeFirstResponder(Some(field));
+        }
+    }
+
     pub fn hide(&self) -> anyhow::Result<()> {
         self.show_api_key(false);
         self.show_speech_fields(false, false);
+        self.show_aws_speech_language(false, false);
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
@@ -331,6 +350,33 @@ impl Drop for NativePanel {
         // The token is from addLocalMonitorForEventsMatchingMask:handler:.
         unsafe { NSEvent::removeMonitor(&self.local_monitor) };
     }
+}
+
+fn set_text_field(field: &NSTextField, value: &str, label: &str, placeholder: &str) {
+    field.abortEditing();
+    field.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+    field.setStringValue(&NSString::from_str(value));
+}
+
+fn text_field_value(field: Option<&NSTextField>) -> String {
+    field.map_or_else(String::new, |field| {
+        field.currentEditor().map_or_else(
+            || field.stringValue().to_string(),
+            |editor| editor.string().to_string(),
+        )
+    })
+}
+
+fn show_text_field(field: &NSTextField, visible: bool, editable: bool) {
+    if !visible || !editable {
+        field.abortEditing();
+    }
+    if !visible {
+        field.setStringValue(ns_string!(""));
+    }
+    field.setEditable(editable);
+    field.setHidden(!visible);
 }
 
 fn remember_frontmost(previous: &Cell<Option<i32>>) {
@@ -368,7 +414,7 @@ fn install_text_field(
 fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
-    fields: [(Option<&NSTextField>, bool); 4],
+    fields: [(Option<&NSTextField>, bool); 5],
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,

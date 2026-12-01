@@ -25,6 +25,7 @@ gpui.workspace = true
 raw-window-handle = "0.6"
 reqwest.workspace = true
 semver = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 freely-app = { path = "../freely-app" }

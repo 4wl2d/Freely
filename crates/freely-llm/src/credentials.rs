@@ -1,6 +1,9 @@
 use parking_lot::Mutex;
 use thiserror::Error;
 
+// Space for the IAM fields and JSON escaping of a maximum-size STS token.
+pub const AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES: usize = 34 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CredentialStoreError {
     #[error("Enter a nonempty API key without whitespace.")]
@@ -147,6 +150,7 @@ pub mod macos_keychain {
         service: String,
         account: String,
         require_unlocked: bool,
+        opaque_limit: Option<usize>,
         lock: Mutex<()>,
         interaction: Option<Arc<KeychainInteraction>>,
     }
@@ -157,6 +161,7 @@ pub mod macos_keychain {
                 service: service.into(),
                 account: account.into(),
                 require_unlocked: false,
+                opaque_limit: None,
                 lock: Mutex::new(()),
                 interaction: None,
             }
@@ -168,6 +173,14 @@ pub mod macos_keychain {
 
         pub fn desktop_xai() -> Self {
             Self::new("local.freely.desktop.xai-api", "default")
+        }
+
+        pub fn desktop_aws_transcribe(account: impl Into<String>) -> Self {
+            Self {
+                require_unlocked: true,
+                opaque_limit: Some(AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES),
+                ..Self::new("local.freely.desktop.speech.aws-transcribe", account)
+            }
         }
 
         pub(crate) fn desktop_chatgpt_plan(
@@ -387,10 +400,24 @@ pub mod macos_keychain {
 
     impl CredentialStoring for KeychainCredentialStore {
         fn load(&self) -> Result<Option<String>, CredentialStoreError> {
+            if let Some(limit) = self.opaque_limit {
+                return self
+                    .load_data(limit)?
+                    .map(|data| {
+                        String::from_utf8(data).map_err(|_| CredentialStoreError::InvalidCredential)
+                    })
+                    .transpose();
+            }
             self.load_data(4_096)?.map(decode_credential).transpose()
         }
 
         fn save(&self, credential: &str) -> Result<(), CredentialStoreError> {
+            if let Some(limit) = self.opaque_limit {
+                if credential.is_empty() || credential.len() > limit {
+                    return Err(CredentialStoreError::InvalidCredential);
+                }
+                return self.save_data(credential.as_bytes());
+            }
             self.save_data(validate_credential(credential)?.as_bytes())
         }
 
