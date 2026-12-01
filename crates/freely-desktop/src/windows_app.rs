@@ -1,15 +1,32 @@
+mod capture;
+mod session;
 mod smoke;
+mod view;
 
 use anyhow::{bail, Context as _, Result};
-use freely_platform_win::ort_tdt::verify_runtime;
-use gpui::{
-    div, prelude::*, px, rgb, size, Application, Bounds, Context, FocusHandle, TitlebarOptions,
-    Window, WindowAppearance, WindowBounds, WindowOptions,
+use capture::{NativeCapture, WinAudioApplication};
+use freely_app::{SessionStatusSlice, TranscriptSlice};
+use freely_core::{AudioSource, TranscriptFinality, TranscriptSegment};
+use freely_platform_win::wasapi_capture::WinAudioDevice;
+use freely_platform_win::{
+    run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
 };
+use freely_storage::{DesktopSettings, DesktopSettingsStore, SystemAudioScope};
+use freely_stt::ModelInstallError;
+use gpui::{
+    prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
+};
+use session::{model_bytes, prepare_models, Meeting};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::runtime::{Builder, Handle};
 use windows::core::{w, PCWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -24,6 +41,13 @@ pub fn main() -> ExitCode {
             }
             let _deadline = smoke::start_deadline()?;
             run(Some(output))
+        })(),
+        Some(flag) if flag == ORT_WORKER_FLAG => (|| {
+            let root = PathBuf::from(args.next().context("missing speech model path")?);
+            if args.next().is_some() || !root.is_absolute() {
+                bail!("local speech worker requires exactly one absolute model directory");
+            }
+            run_ort_worker(root).context("running local speech worker")
         })(),
         Some(_) => Err(anyhow::anyhow!("unrecognized startup argument")),
     };
@@ -53,6 +77,20 @@ fn show_startup_error(error: &anyhow::Error) {
 
 fn run(smoke_output: Option<PathBuf>) -> Result<()> {
     let is_smoke = smoke_output.is_some();
+    let runtime = if is_smoke {
+        None
+    } else {
+        Some(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?,
+        )
+    };
+    let desktop = runtime
+        .as_ref()
+        .map(|runtime| Desktop::load(runtime.handle().clone()))
+        .transpose()?;
     let outcome = Rc::new(RefCell::new(None));
     let launch_outcome = Rc::clone(&outcome);
     Application::new().run(move |cx| {
@@ -69,16 +107,23 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
             window_min_size: Some(size(px(360.0), px(280.0))),
             ..Default::default()
         };
-        let handle =
-            match cx.open_window(options, |_, cx| cx.new(|cx| SetupWindow::new(is_smoke, cx))) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    *launch_outcome.borrow_mut() =
-                        Some(Err(error.context("opening the Freely window")));
-                    cx.quit();
-                    return;
-                }
-            };
+        let handle = match cx.open_window(options, |window, cx| {
+            let view = cx.new(|cx| SetupWindow::new(desktop, cx));
+            let weak = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                weak.update(cx, |view, cx| view.may_close(window, cx))
+                    .unwrap_or(true)
+            });
+            view
+        }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                *launch_outcome.borrow_mut() =
+                    Some(Err(error.context("opening the Freely window")));
+                cx.quit();
+                return;
+            }
+        };
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {
                 let result = smoke::run(handle, cx, &output).await;
@@ -88,7 +133,9 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
             .detach();
         }
     });
-
+    if let Some(runtime) = runtime {
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
     match outcome.take() {
         Some(result) => result,
         None if is_smoke => Err(anyhow::anyhow!("window closed before smoke verification")),
@@ -96,170 +143,451 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RuntimeStatus {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceChooser {
+    Microphone,
+    Application,
+}
+
+enum ModelState {
     Checking,
-    Available,
-    Unavailable,
+    Downloading,
+    DownloadNeeded,
+    Ready,
+    Failed(String),
+}
+
+struct LiveMeeting {
+    meeting: Arc<Meeting>,
+    status: SessionStatusSlice,
+    transcript: TranscriptSlice,
+}
+
+struct Desktop {
+    settings_store: DesktopSettingsStore,
+    settings: DesktopSettings,
+    runtime: Handle,
+    model_root: PathBuf,
+    installation: Arc<OrtModelInstallation>,
+    model_state: ModelState,
+    prepare_cancel: Option<Arc<AtomicBool>>,
+    microphones: Vec<WinAudioDevice>,
+    applications: Vec<WinAudioApplication>,
+    sources_busy: bool,
+    error: Option<String>,
+    chooser: Option<SourceChooser>,
+    meeting: Option<LiveMeeting>,
+    stopping: bool,
+    close_after_stop: Option<AnyWindowHandle>,
+}
+
+impl Desktop {
+    fn load(runtime: Handle) -> Result<Self> {
+        let directory = DesktopSettingsStore::default_directory()?;
+        let model_root = directory.join("Models");
+        let settings_store = DesktopSettingsStore::new(directory);
+        let settings = settings_store.read_existing()?;
+        let installation = Arc::new(OrtModelInstallation::new(&model_root)?);
+        Ok(Self {
+            settings_store,
+            settings,
+            runtime,
+            model_root,
+            installation,
+            model_state: ModelState::Checking,
+            prepare_cancel: None,
+            microphones: Vec::new(),
+            applications: Vec::new(),
+            sources_busy: false,
+            error: None,
+            chooser: None,
+            meeting: None,
+            stopping: false,
+            close_after_stop: None,
+        })
+    }
+
+    fn edit_settings(&mut self, edit: impl FnOnce(&mut DesktopSettings)) -> Result<()> {
+        let mut writer = self.settings_store.open_writer()?;
+        let mut settings = self.settings_store.read_existing()?;
+        edit(&mut settings);
+        writer.save(&settings)?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    fn can_start(&self) -> bool {
+        matches!(self.model_state, ModelState::Ready)
+            && self.meeting.is_none()
+            && !self.stopping
+            && (self.settings.preferences.audio.microphone_enabled
+                || self.settings.preferences.audio.system_audio_enabled)
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.prepare_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 struct SetupWindow {
-    runtime: RuntimeStatus,
-    retry_focus: FocusHandle,
+    desktop: Option<Desktop>,
     smoke_color: Option<u32>,
 }
 
 impl SetupWindow {
-    fn new(smoke_mode: bool, cx: &mut Context<Self>) -> Self {
+    fn new(desktop: Option<Desktop>, cx: &mut Context<Self>) -> Self {
+        let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
-            runtime: RuntimeStatus::Checking,
-            retry_focus: cx.focus_handle().tab_stop(true),
-            smoke_color: smoke_mode.then_some(smoke::INITIAL_COLOR),
+            desktop,
+            smoke_color,
         };
-        if !smoke_mode {
-            setup.check_runtime(cx);
-        }
+        setup.prepare_model(false, cx);
+        setup.reload_sources(cx);
         setup
     }
 
-    fn check_runtime(&mut self, cx: &mut Context<Self>) {
-        self.runtime = RuntimeStatus::Checking;
-        cx.notify();
-        let check = cx
-            .background_executor()
-            .spawn(async { verify_runtime().is_ok() });
+    fn may_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return true;
+        };
+        if desktop.stopping || desktop.meeting.is_some() {
+            desktop.close_after_stop = Some(window.window_handle());
+            self.end_meeting(cx);
+            return false;
+        }
+        true
+    }
+
+    fn prepare_model(&mut self, download: bool, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if desktop.prepare_cancel.is_some() || desktop.meeting.is_some() || desktop.stopping {
+            return;
+        }
+        desktop.model_state = if download {
+            ModelState::Downloading
+        } else {
+            ModelState::Checking
+        };
+        let cancel = Arc::<AtomicBool>::default();
+        desktop.prepare_cancel = Some(cancel.clone());
+        let job = desktop.runtime.spawn(prepare_models(
+            desktop.installation.clone(),
+            cancel,
+            download,
+        ));
         cx.spawn(async move |this, cx| {
-            let status = if check.await {
-                RuntimeStatus::Available
-            } else {
-                RuntimeStatus::Unavailable
-            };
+            while download && !job.is_finished() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+            let result = job.await;
             let _ = this.update(cx, |this, cx| {
-                this.runtime = status;
+                if let Some(desktop) = this.desktop.as_mut() {
+                    desktop.prepare_cancel = None;
+                    desktop.model_state = match result {
+                        Ok(Ok(())) => ModelState::Ready,
+                        Ok(Err(ModelInstallError::NotInstalled | ModelInstallError::Cancelled)) => {
+                            ModelState::DownloadNeeded
+                        }
+                        Ok(Err(error)) => ModelState::Failed(error.to_string()),
+                        Err(error) => ModelState::Failed(error.to_string()),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.prepare_cancel.as_ref())
+        {
+            cancel.store(true, Ordering::Release);
+            cx.notify();
+        }
+    }
+
+    fn reload_sources(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if desktop.sources_busy {
+            return;
+        }
+        desktop.sources_busy = true;
+        let task = desktop.runtime.spawn(async {
+            tokio::join!(capture::list_microphones(), capture::list_applications())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(desktop) = this.desktop.as_mut() else {
+                    return;
+                };
+                desktop.sources_busy = false;
+                match result {
+                    Ok((microphones, applications)) => {
+                        desktop.error = microphones
+                            .as_ref()
+                            .err()
+                            .or_else(|| applications.as_ref().err())
+                            .map(ToString::to_string);
+                        desktop.microphones = microphones.unwrap_or_default();
+                        desktop.applications = applications.unwrap_or_default();
+                    }
+                    Err(error) => desktop.error = Some(error.to_string()),
+                }
                 cx.notify();
             });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn edit_settings(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut DesktopSettings)) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if desktop.meeting.is_none() && !desktop.stopping {
+            desktop.error = desktop
+                .edit_settings(edit)
+                .err()
+                .map(|error| error.to_string());
+            desktop.chooser = None;
+            cx.notify();
+        }
+    }
+
+    fn toggle_chooser(&mut self, chooser: SourceChooser, cx: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.chooser = (desktop.chooser != Some(chooser)).then_some(chooser);
+            cx.notify();
+        }
+    }
+
+    fn choose_microphone(&mut self, enabled: bool, id: Option<String>, cx: &mut Context<Self>) {
+        self.edit_settings(cx, |settings| {
+            settings.preferences.audio.microphone_enabled = enabled;
+            settings.preferences.audio.microphone_device_uid = id;
+        });
+    }
+
+    fn choose_system(&mut self, app: Option<String>, all_audio: bool, cx: &mut Context<Self>) {
+        self.edit_settings(cx, |settings| {
+            let audio = &mut settings.preferences.audio;
+            audio.system_audio_enabled = all_audio || app.is_some();
+            audio.system_scope = if all_audio {
+                SystemAudioScope::AllSystemAudio
+            } else {
+                SystemAudioScope::Application
+            };
+            audio.application_bundle_id = app;
+        });
+    }
+
+    fn start_meeting(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if !desktop.can_start() {
+            return;
+        }
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        desktop.error = None;
+        desktop.chooser = None;
+        let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
+        let meeting = Meeting::start(
+            Arc::new(NativeCapture::default()),
+            engine,
+            desktop.settings.preferences.clone(),
+            &desktop.runtime,
+        );
+        let mut status = meeting.slices().subscribe_session_status();
+        let mut transcript = meeting.slices().subscribe_transcript();
+        desktop.meeting = Some(LiveMeeting {
+            meeting,
+            status: status.borrow_and_update().clone(),
+            transcript: transcript.borrow_and_update().clone(),
+        });
+        cx.spawn(async move |this, cx| loop {
+            let changed = tokio::select! {
+                result = status.changed() => result,
+                result = transcript.changed() => result,
+            };
+            if changed.is_err() {
+                break;
+            }
+            let status = status.borrow_and_update().clone();
+            let transcript = transcript.borrow_and_update().clone();
+            let updated = this.update(cx, |this, cx| {
+                let Some(live) = this.desktop.as_mut().and_then(|d| d.meeting.as_mut()) else {
+                    return false;
+                };
+                if live.status.session_id != status.session_id {
+                    return false;
+                }
+                live.status = status;
+                live.transcript = transcript;
+                cx.notify();
+                true
+            });
+            if !updated.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn end_meeting(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(active) = desktop.meeting.take() else {
+            return;
+        };
+        desktop.stopping = true;
+        let stop = desktop.runtime.spawn(active.meeting.stop());
+        cx.spawn(async move |this, cx| {
+            let result = stop
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let close = this.update(cx, |this, cx| {
+                let desktop = this.desktop.as_mut()?;
+                desktop.stopping = false;
+                desktop.error = result.err().map(|error| error.to_string());
+                cx.notify();
+                desktop.close_after_stop.take()
+            });
+            if let Ok(Some(handle)) = close {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_pause(&mut self, _: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_ref() {
+            if let Some(active) = desktop.meeting.as_ref() {
+                active.meeting.pause_or_resume(&desktop.runtime);
+            }
+        }
+    }
+
+    fn save_transcript(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .and_then(|active| active.status.session_id)
+        else {
+            return;
+        };
+        let selection = cx.prompt_for_new_path(Path::new(""), Some("Freely transcript.txt"));
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = selection.await?? else {
+                    return Ok(());
+                };
+                let launch = this.update(cx, |this, _| {
+                    let desktop = this.desktop.as_ref()?;
+                    let active = desktop.meeting.as_ref()?;
+                    if active.status.session_id != Some(session_id) {
+                        return None;
+                    }
+                    let markdown = path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+                    let text = format_transcript(&active.transcript.segments, markdown);
+                    Some((desktop.runtime.clone(), text))
+                })?;
+                if let Some((runtime, text)) = launch {
+                    runtime
+                        .spawn(async move {
+                            let mut file = tokio::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(path)
+                                .await?;
+                            file.write_all(text.as_bytes()).await?;
+                            file.sync_all().await
+                        })
+                        .await??;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(desktop) = this.desktop.as_mut() {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
     }
 }
 
-impl Render for SetupWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (canvas, surface, ink, muted, outline, accent) = match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                (0x181a1e, 0x22252b, 0xf0f3f8, 0xb6bfcc, 0x383e48, 0x91bdff)
-            }
-            _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x4b576b, 0xd5dde9, 0x1a55a9),
+fn format_transcript(segments: &[TranscriptSegment], markdown: bool) -> String {
+    use std::fmt::Write as _;
+    let mut text = if markdown {
+        "# Freely transcript\n\n".into()
+    } else {
+        String::new()
+    };
+    for segment in segments
+        .iter()
+        .filter(|segment| segment.finality == TranscriptFinality::Final)
+    {
+        let source = match segment.source {
+            AudioSource::LocalUser => "Microphone",
+            AudioSource::SystemAudio => "Computer audio",
         };
-        let runtime = match self.runtime {
-            RuntimeStatus::Checking => "Checking local speech runtime…",
-            RuntimeStatus::Available => "Local speech runtime available",
-            RuntimeStatus::Unavailable => "Local speech runtime unavailable",
-        };
-
-        div()
-            .relative()
-            .size_full()
-            .bg(rgb(canvas))
-            .text_color(rgb(ink))
-            .child(
-                div()
-                    .id("setup")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_6()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Prepare a meeting"),
-                            )
-                            .child(div().text_sm().text_color(rgb(muted)).child(
-                                "Speech is local by default. Freely is idle and capture is off.",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(outline))
-                            .bg(rgb(surface))
-                            .p_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .child("Microphone")
-                                    .child("Off"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .child("Meeting application audio")
-                                    .child("Off"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_sm().text_color(rgb(muted)).child(runtime))
-                            .when(matches!(self.runtime, RuntimeStatus::Unavailable), |row| {
-                                row.child(
-                                    div()
-                                        .id("check-local-runtime")
-                                        .track_focus(&self.retry_focus)
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(gpui::transparent_black())
-                                        .focus(move |style| style.border_color(rgb(accent)))
-                                        .cursor_pointer()
-                                        .text_color(rgb(accent))
-                                        .child("Check again")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.check_runtime(cx)),
-                                        )
-                                        .on_key_down(cx.listener(
-                                            |this, event: &gpui::KeyDownEvent, _, cx| {
-                                                if matches!(
-                                                    event.keystroke.key.as_str(),
-                                                    "enter" | "space"
-                                                ) {
-                                                    this.check_runtime(cx);
-                                                }
-                                            },
-                                        )),
-                                )
-                            }),
-                    ),
-            )
-            .when_some(self.smoke_color, |root, color| {
-                root.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h_10()
-                        .bg(rgb(color)),
-                )
-            })
+        let time = segment.start_time.max(0.0) as u64;
+        if markdown {
+            let _ = writeln!(
+                &mut text,
+                "- `{:02}:{:02}` **{}** — {}",
+                time / 60,
+                time % 60,
+                source,
+                segment.text
+            );
+        } else {
+            let _ = writeln!(
+                &mut text,
+                "{:02}:{:02} {} — {}",
+                time / 60,
+                time % 60,
+                source,
+                segment.text
+            );
+        }
     }
+    text
 }
