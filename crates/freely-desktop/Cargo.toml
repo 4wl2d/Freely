@@ -29,6 +29,8 @@ semver = "1"
 zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+accesskit = "=0.25.2"
+accesskit_windows = "=0.35.2"
 freely-app = { path = "../freely-app" }
 freely-cloud-stt = { path = "../freely-cloud-stt" }
 freely-storage = { path = "../freely-storage" }

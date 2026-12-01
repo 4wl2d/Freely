@@ -13,6 +13,7 @@ The application uses system frameworks and the pinned native dependencies below.
 | NVIDIA Parakeet TDT 0.6B v3, FluidInference Core ML conversion | HF 7dd20fe6b1797d35f5e3307e8b1732d9a178edfe | CC BY 4.0; NVIDIA and FluidInference | 483,105,645 bytes across 21 verified files downloaded into Application Support, excluded from app bundle/Git. |
 | whisper-rs and whisper-rs-sys | 0.16.0 and 0.15.0 | Unlicense | Rust bindings linked into Freely. Full license bundled in `Resources/Licenses/Whisper-LICENSES.txt`. |
 | whisper.cpp and ggml CPU | whisper.cpp 1.8.3 bundled by whisper-rs-sys 0.15.0 | MIT; the ggml authors | Native implementation linked into Freely. Full license bundled in `Resources/Licenses/Whisper-LICENSES.txt`. |
+| AccessKit and Windows UI Automation adapter | 0.25.2, consumer 0.39.2, Windows adapter 0.35.2 | MIT; the AccessKit authors | Linked into Freely on Windows. The upstream MIT license is bundled in `Resources/Licenses/AccessKit-MIT.txt`. |
 
 The TDT manifest is [Freely/Resources/model-manifest.json](Freely/Resources/model-manifest.json). Actual encoder metadata reports mixed Float16/6-bit palettization under FluidAudio's `.int8` selector; the model is not uniformly INT8. Source and license: [pinned model card](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/blob/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/README.md), [CC BY 4.0 legal code](https://creativecommons.org/licenses/by/4.0/legalcode).
 
