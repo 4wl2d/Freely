@@ -82,7 +82,8 @@ $smoke = @{
 
 The smoke checks the MSI receipt and signature, installs the package, verifies
 the exact installed files and the Freely executable signature, and checks
-native rendering, repaint and packaged ONNX Runtime startup. It uninstalls its
+native rendering, repaint, packaged ONNX Runtime startup and the two display-sharing
+recovery shortcuts. It uninstalls its
 test copy. Save the install, launch and uninstall logs and the run report with
 the release evidence. Use the signed candidate and exact recorded SHA-256 in
 the remaining acceptance scenarios.
@@ -94,3 +95,16 @@ Keep the preceding signed package and receipts for rollback. To roll back,
 export or back up any user data needed for the return, uninstall the current
 app, verify the older package's SHA-256 and signature, and install the older
 package on the matching architecture.
+
+## Check full-display sharing
+
+Begin **Hide Freely for full-display sharing** during a meeting. From a shell,
+run the installed executable with `--display-share-status`. Readiness requires
+`active: true`, `ready: true` and `visible_windows: 0`. Repeat during an active
+Presentation and verify readiness follows native capture teardown. Capture the
+receiver's view separately and confirm the meeting remains active.
+
+After sharing, press Ctrl+Alt+Shift+F8 or choose **Freely End Display Sharing**
+in Start. The hidden owner moves to `awaiting_show`. Press Ctrl+Alt+Shift+F9
+or choose **Freely Show** to return to the panel. Repeat after terminating and
+restarting the owner to verify the saved mode and the two explicit transitions.
