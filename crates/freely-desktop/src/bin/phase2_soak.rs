@@ -30,6 +30,7 @@ mod macos {
     use freely_core::{
         AudioSource, ConversationEngine, SessionEpoch, SessionId, SourceEpoch, TranscriptEvent,
     };
+    use freely_mac_host::local::application_directory;
     use freely_platform_mac::{
         current_process_memory, CoreMlProcessEngine, CoreMlTdtEngine, ProcessMemorySnapshot,
     };
@@ -45,7 +46,7 @@ mod macos {
     use std::time::{Duration, Instant};
 
     const MODEL_MANIFEST: &[u8] =
-        include_bytes!("../../../../Benchmarks/STT/tdt-model-manifest.json");
+        include_bytes!("../../../../Resources/Models/macos-parakeet-v3.json");
     const BYTES_PER_MIB: f64 = 1_048_576.0;
     const SAMPLES_PER_FRAME: usize = 320;
     const FRAMES_PER_SECOND: usize = 50;
@@ -178,25 +179,30 @@ mod macos {
         let mut args = std::env::args_os().skip(1);
         let mut duration_secs = None;
         let mut output_path = None;
+        let mut corpus_dir = PathBuf::from(".cache/redesign-soak-corpus");
         let mut isolated = false;
         let mut trace_memory = false;
         let mut release_memory_gate = false;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--seconds") => {
-                    duration_secs = Some(args
-                        .next()
-                        .and_then(|value| value.to_str()?.parse::<f64>().ok())
-                        .context("expected a number after --seconds")?);
+                    duration_secs = Some(
+                        args.next()
+                            .and_then(|value| value.to_str()?.parse::<f64>().ok())
+                            .context("expected a number after --seconds")?,
+                    );
                 }
                 Some("--output") => {
                     output_path =
                         Some(PathBuf::from(args.next().context("missing --output path")?));
                 }
+                Some("--corpus-dir") => {
+                    corpus_dir = PathBuf::from(args.next().context("missing --corpus-dir path")?);
+                }
                 Some("--coreml-process") => isolated = true,
                 Some("--memory-trace") => trace_memory = true,
                 Some("--release-memory-gate") => release_memory_gate = true,
-                _ => anyhow::bail!("expected --seconds, --output, --coreml-process, --memory-trace, or --release-memory-gate"),
+                _ => anyhow::bail!("unrecognized soak option"),
             }
         }
         let release_duration = memory_gate::RUN_SECONDS as f64;
@@ -244,12 +250,10 @@ mod macos {
             .transpose()?;
         let mut growth_gate = release_memory_gate.then(MemoryGate::new);
 
-        let home = std::env::var_os("HOME").context("HOME not set")?;
         let manifest = ModelManifest::from_json_bytes(MODEL_MANIFEST)?;
-        let model_dir = PathBuf::from(home)
-            .join("Library/Application Support/Freely/Models")
+        let model_dir = application_directory()?
+            .join("Models")
             .join(format!("{}-{}", manifest.id, manifest.revision));
-        let corpus_dir = PathBuf::from(".cache/redesign-soak-corpus");
 
         let mem_baseline = current_process_memory();
         ModelInstaller::verify_directory(&model_dir, &manifest, &AtomicBool::new(false))?;

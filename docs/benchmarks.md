@@ -27,13 +27,16 @@ The clean raw result and minute log remain in `.cache/rust-migration/phase2/4h-c
 For the Mac headless growth gate, use the existing verified Parakeet model and two source fixtures with the release-profile benchmark.
 
 ```sh
-kb run project-cargo -- cargo-crates-freely-desktop-run --release --locked \
-  --bin phase2_soak -- --coreml-process --release-memory-gate \
+kb run project-cargo -- cargo-run --release --locked -p freely-desktop \
+  --features freely-mac-host/desktop-release --bin phase2_soak -- \
+  --coreml-process --release-memory-gate \
+  --corpus-dir .cache/redesign-soak-corpus \
   --output .cache/rust-migration/phase2/release-memory.json
 ```
 
 - The gate samples every 5 s over 14,490 s of paced audio. The two 60 s comparison windows start at 30 s and 14,430 s. Corresponding observations are four hours apart. The median summed RSS across the same host and worker must grow by less than 5%. Missing, zero or discontinuous process samples invalidate the gate.
 - The JSONL sidecar records fixture time and wall time, host RSS and physical footprint, available host allocator ledgers, worker PID, worker RSS and worker physical footprint. `--memory-trace` enables the same sidecar without the release growth gate. Legacy single-point summary fields remain available for comparison with old runs.
+- The Desktop profile verifies the same manifest and installed model path as Freely. The benchmark supplies fixture audio and launches its own Core ML worker using the production process implementation.
 - This workload exercises paced fixture audio in the Mac Core ML headless path. The installed app's four-hour scenario still requires native capture and full session acceptance. Windows needs equivalent sampling of the installed process tree and the ONNX worker. Linux has no Freely 1.0.0 acceptance target.
 - Hidden idle is measured separately at +2 s and +30 s after End and Hide over ten cycles. The November Preview left only the host and recorded 8.92–9.09 MiB across both checkpoints. The installed release candidate needs its own measurement.
 
