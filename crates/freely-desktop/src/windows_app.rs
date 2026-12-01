@@ -10,6 +10,7 @@ use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
+use freely_desktop::updates::{self, UpdateStatus};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
     run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
@@ -161,6 +162,13 @@ enum ModelState {
     Failed(String),
 }
 
+enum UpdateCheck {
+    Idle,
+    Checking,
+    Checked(UpdateStatus),
+    Failed,
+}
+
 struct LiveMeeting {
     meeting: Arc<Meeting>,
     status: SessionStatusSlice,
@@ -198,6 +206,7 @@ struct Desktop {
     model_root: PathBuf,
     installation: Arc<OrtModelInstallation>,
     model_state: ModelState,
+    update_check: UpdateCheck,
     prepare_cancel: Option<Arc<AtomicBool>>,
     microphones: Vec<WinAudioDevice>,
     applications: Vec<WinAudioApplication>,
@@ -223,6 +232,7 @@ impl Desktop {
             model_root,
             installation,
             model_state: ModelState::Checking,
+            update_check: UpdateCheck::Idle,
             prepare_cancel: None,
             microphones: Vec::new(),
             applications: Vec::new(),
@@ -280,6 +290,32 @@ impl SetupWindow {
         setup.prepare_model(false, cx);
         setup.reload_sources(cx);
         setup
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut().filter(|desktop| {
+            desktop.meeting.is_none()
+                && !desktop.stopping
+                && !matches!(desktop.update_check, UpdateCheck::Checking)
+        }) else {
+            return;
+        };
+        desktop.update_check = UpdateCheck::Checking;
+        let check = desktop.runtime.spawn(updates::check());
+        cx.spawn(async move |this, cx| {
+            let result = match check.await {
+                Ok(Ok(status)) => UpdateCheck::Checked(status),
+                _ => UpdateCheck::Failed,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(desktop) = this.desktop.as_mut() {
+                    desktop.update_check = result;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn may_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {

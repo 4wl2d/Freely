@@ -1,9 +1,11 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, API_PROVIDERS, PAGE_SIZE, PROFILES};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
+    UpdateCheck,
 };
 use freely_app::QuickAction;
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
+use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_storage::{InterfaceLanguage, SystemAudioScope};
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
@@ -200,9 +202,75 @@ fn render_desktop(
         .flex_col()
         .gap_3()
         .child(content)
+        .when(desktop.meeting.is_none() && !desktop.stopping, |element| {
+            element.child(render_updates(&desktop.update_check, style, cx))
+        })
         .when_some(desktop.error.as_ref(), |element, error| {
             element.child(style.muted(error.clone()))
         })
+}
+
+fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let status = match state {
+        UpdateCheck::Idle => None,
+        UpdateCheck::Checking => Some(
+            style
+                .t("Checking for updates…", "Проверяем обновления…")
+                .into(),
+        ),
+        UpdateCheck::Checked(UpdateStatus::Current) => Some(
+            style
+                .t(
+                    "Freely is up to date.",
+                    "Установлена актуальная версия Freely.",
+                )
+                .into(),
+        ),
+        UpdateCheck::Checked(UpdateStatus::Available(tag)) => Some(format!(
+            "{} {tag}",
+            style.t("Available version", "Доступная версия"),
+        )),
+        UpdateCheck::Checked(UpdateStatus::Unpublished) => Some(
+            style
+                .t("Stable release pending.", "Ожидается стабильный выпуск.")
+                .into(),
+        ),
+        UpdateCheck::Failed => Some(
+            style
+                .t("Update check failed.", "Не удалось проверить обновления.")
+                .into(),
+        ),
+    };
+    style
+        .box_()
+        .when_some(status, |card, status| card.child(style.muted(status)))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .when(!matches!(state, UpdateCheck::Checking), |actions| {
+                    actions.child(style.control(
+                        cx,
+                        "check-for-updates",
+                        style.t("Check for updates", "Проверить обновления"),
+                        false,
+                        SetupWindow::check_updates,
+                    ))
+                })
+                .when(
+                    matches!(state, UpdateCheck::Checked(UpdateStatus::Available(_))),
+                    |actions| {
+                        actions.child(style.control(
+                            cx,
+                            "open-freely-release",
+                            style.t("Open release page", "Открыть страницу выпуска"),
+                            true,
+                            |_, cx| cx.open_url(RELEASES_URL),
+                        ))
+                    },
+                ),
+        )
 }
 
 fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
