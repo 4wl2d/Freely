@@ -105,14 +105,43 @@ pub fn all_system_excluding_self(own_pid: u32) -> LoopbackActivationConfig {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProcessIdentity {
+    pid: u32,
+    created: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ProcessIdentity {
+    fn is_authenticated_parent(
+        self,
+        authenticated_pid: u32,
+        observed_parent_pid: Option<u32>,
+        child: Self,
+    ) -> bool {
+        self.pid != 0
+            && self.pid != child.pid
+            && self.pid == authenticated_pid
+            && observed_parent_pid == Some(self.pid)
+            && self.created != 0
+            && self.created < child.created
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use native::ParentProcessExclusion;
+
 #[cfg(target_os = "windows")]
 pub mod native {
     use super::*;
     use std::mem::ManuallyDrop;
+    use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use std::sync::mpsc::{sync_channel, SyncSender};
+    use std::sync::Arc;
     use std::time::Duration;
     use windows::core::{implement, Interface, Ref};
-    use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED};
+    use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED, FILETIME, HANDLE, WAIT_TIMEOUT};
     use windows::Win32::Media::Audio::{
         ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
@@ -130,13 +159,87 @@ pub mod native {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessId, GetProcessTimes, WaitForSingleObject,
+    };
     use windows::Win32::System::Variant::VT_BLOB;
+
+    /// A process tree rooted in the exact, authenticated process that started
+    /// this worker. The handle must include query and synchronize rights.
+    #[derive(Clone)]
+    pub struct ParentProcessExclusion {
+        handle: Arc<OwnedHandle>,
+        identity: ProcessIdentity,
+    }
+
+    impl ParentProcessExclusion {
+        /// Use the retained handle from the caller's authenticated connection.
+        /// The live handle must match both that peer and this process's parent.
+        pub fn from_authenticated_parent(
+            handle: OwnedHandle,
+            authenticated_pid: u32,
+        ) -> Result<Self, WasapiLoopbackError> {
+            let identity = process_identity(HANDLE(handle.as_raw_handle()))?;
+            let child = process_identity(unsafe { GetCurrentProcess() })?;
+            let expected_parent = enumerate_processes()?
+                .into_iter()
+                .find(|process| process.pid == child.pid)
+                .map(|process| process.parent_pid);
+            if !identity.is_authenticated_parent(authenticated_pid, expected_parent, child) {
+                return Err(WasapiLoopbackError::InvalidScope);
+            }
+            let parent = Self {
+                handle: Arc::new(handle),
+                identity,
+            };
+            parent.check_identity()?;
+            Ok(parent)
+        }
+
+        pub(crate) fn handle(&self) -> &OwnedHandle {
+            &self.handle
+        }
+
+        pub(crate) fn activation_config(&self) -> LoopbackActivationConfig {
+            LoopbackActivationConfig {
+                target_pid: self.identity.pid,
+                mode: ProcessLoopbackMode::ExcludeTargetProcessTree,
+                expected_image: None,
+            }
+        }
+
+        fn check_identity(&self) -> Result<(), WasapiLoopbackError> {
+            let handle = HANDLE(self.handle.as_raw_handle());
+            if process_identity(handle)? != self.identity
+                || unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT
+            {
+                return Err(WasapiLoopbackError::InvalidScope);
+            }
+            Ok(())
+        }
+    }
+
+    fn process_identity(handle: HANDLE) -> Result<ProcessIdentity, WasapiLoopbackError> {
+        let pid = unsafe { GetProcessId(handle) };
+        if pid == 0 {
+            return Err(WasapiLoopbackError::InvalidScope);
+        }
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+            .map_err(hresult)?;
+        let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Ok(ProcessIdentity { pid, created })
+    }
 
     #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
     struct ActivationCompleted {
         notify: SyncSender<()>,
         // The OS holds the completion handler until it finishes activation, including on timeout.
         _params: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
+        _parent: Option<ParentProcessExclusion>,
     }
 
     impl IAgileObject_Impl for ActivationCompleted_Impl {}
@@ -155,8 +258,14 @@ pub mod native {
     /// keeps the OS capture scope tied to the explicit PID and mode.
     pub(crate) unsafe fn activate_process_loopback(
         cfg: &LoopbackActivationConfig,
+        parent: Option<&ParentProcessExclusion>,
     ) -> Result<IAudioClient, WasapiLoopbackError> {
-        if !cfg.is_valid_for(std::process::id()) {
+        if let Some(parent) = parent {
+            if *cfg != parent.activation_config() {
+                return Err(WasapiLoopbackError::InvalidScope);
+            }
+            parent.check_identity()?;
+        } else if !cfg.is_valid_for(std::process::id()) {
             return Err(WasapiLoopbackError::InvalidScope);
         }
         let mut params = Box::new(build_activation_params(cfg));
@@ -178,6 +287,7 @@ pub mod native {
         let callback: IActivateAudioInterfaceCompletionHandler = ActivationCompleted {
             notify,
             _params: params,
+            _parent: parent.cloned(),
         }
         .into();
         let operation = ActivateAudioInterfaceAsync(
@@ -196,10 +306,14 @@ pub mod native {
             .GetActivateResult(&mut status, &mut interface)
             .map_err(hresult)?;
         status.ok().map_err(hresult)?;
-        interface
+        let client = interface
             .ok_or(WasapiLoopbackError::HResult(E_UNEXPECTED.0 as u32))?
             .cast()
-            .map_err(hresult)
+            .map_err(hresult)?;
+        if let Some(parent) = parent {
+            parent.check_identity()?;
+        }
+        Ok(client)
     }
 
     fn hresult(error: windows::core::Error) -> WasapiLoopbackError {
@@ -320,5 +434,26 @@ mod tests {
         config.mode = ProcessLoopbackMode::IncludeTargetProcessTree;
         assert!(!config.is_valid_for(999));
         assert!(!config.is_valid_for(200));
+    }
+
+    #[test]
+    fn exclusion_parent_must_be_the_authenticated_older_direct_parent() {
+        let parent = ProcessIdentity {
+            pid: 42,
+            created: 10,
+        };
+        let child = ProcessIdentity {
+            pid: 60,
+            created: 20,
+        };
+        assert!(parent.is_authenticated_parent(42, Some(42), child));
+        assert!(!parent.is_authenticated_parent(41, Some(42), child));
+        assert!(!parent.is_authenticated_parent(42, Some(41), child));
+        assert!(!parent.is_authenticated_parent(42, None, child));
+        assert!(!child.is_authenticated_parent(60, Some(60), child));
+        for created in [0, 20, 21] {
+            let former_or_reused_parent = ProcessIdentity { created, ..parent };
+            assert!(!former_or_reused_parent.is_authenticated_parent(42, Some(42), child));
+        }
     }
 }

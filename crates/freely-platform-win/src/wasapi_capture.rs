@@ -1,4 +1,6 @@
 use crate::wasapi_loopback::LoopbackActivationConfig;
+#[cfg(target_os = "windows")]
+use crate::wasapi_loopback::ParentProcessExclusion;
 use freely_audio::{AudioCaptureError, AudioIngress};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -67,10 +69,31 @@ impl WasapiCaptureStream {
         config: LoopbackActivationConfig,
         ingress: Arc<AudioIngress>,
     ) -> Result<Self, AudioCaptureError> {
+        Self::start_loopback_worker(config, None, ingress)
+    }
+
+    /// Captures explicitly authorized system audio outside the authenticated
+    /// parent tree. This scope becomes invalid if the parent exits.
+    #[cfg(target_os = "windows")]
+    pub fn start_all_system_excluding_parent(
+        parent: ParentProcessExclusion,
+        ingress: Arc<AudioIngress>,
+    ) -> Result<Self, AudioCaptureError> {
+        Self::start_loopback_worker(parent.activation_config(), Some(parent), ingress)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_loopback_worker(
+        config: LoopbackActivationConfig,
+        parent: Option<ParentProcessExclusion>,
+        ingress: Arc<AudioIngress>,
+    ) -> Result<Self, AudioCaptureError> {
         Self::start_worker(
             "freely-wasapi-loopback",
             ingress,
-            move |ingress, stop, ready| native::run_loopback_capture(config, ingress, stop, ready),
+            move |ingress, stop, ready| {
+                native::run_loopback_capture(config, parent, ingress, stop, ready)
+            },
         )
     }
 
@@ -213,25 +236,33 @@ mod native {
 
     pub fn run_loopback_capture(
         config: LoopbackActivationConfig,
+        parent: Option<ParentProcessExclusion>,
         ingress: &AudioIngress,
         stop: &AtomicBool,
         ready: &mut CaptureReady,
     ) -> Result<(), AudioCaptureError> {
         let _apartment = ComApartment::initialize()?;
         unsafe {
-            let target = match config.mode {
+            let application = match config.mode {
                 ProcessLoopbackMode::IncludeTargetProcessTree => Some(open_target(&config)?),
                 ProcessLoopbackMode::ExcludeTargetProcessTree => None,
             };
-            check_target(target.as_ref())?;
-            let client = activate_process_loopback(&config).map_err(|error| match error {
-                WasapiLoopbackError::InvalidScope => AudioCaptureError::NoApplication,
-                WasapiLoopbackError::HResult(code) if code == E_ACCESSDENIED.0 as u32 => {
-                    AudioCaptureError::Denied
-                }
-                _ => AudioCaptureError::Configuration(error.to_string()),
-            })?;
-            check_target(target.as_ref())?;
+            let target = parent
+                .as_ref()
+                .map(ParentProcessExclusion::handle)
+                .or(application.as_ref());
+            check_target(target)?;
+            let client =
+                activate_process_loopback(&config, parent.as_ref()).map_err(
+                    |error| match error {
+                        WasapiLoopbackError::InvalidScope => AudioCaptureError::NoApplication,
+                        WasapiLoopbackError::HResult(code) if code == E_ACCESSDENIED.0 as u32 => {
+                            AudioCaptureError::Denied
+                        }
+                        _ => AudioCaptureError::Configuration(error.to_string()),
+                    },
+                )?;
+            check_target(target)?;
             // The process loopback endpoint has no physical device mix format. Windows converts
             // to the PCM format requested by the application.
             let wave_format = WAVEFORMATEX {
@@ -249,7 +280,7 @@ mod native {
                 &wave_format,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             )?;
-            capture_packets(&client, format, target.as_ref(), None, ingress, stop, ready)
+            capture_packets(&client, format, target, None, ingress, stop, ready)
         }
     }
 
@@ -309,6 +340,7 @@ mod native {
             .Start()
             .map_err(|error| capture_error("start", error))?;
         let _started = StartedClient(client);
+        check_target(target)?;
         if let Some(microphone) = microphone {
             microphone.check()?;
         }
@@ -343,6 +375,7 @@ mod native {
                     .map_err(|error| capture_error("get packet size", error))?
                     != 0
             {
+                check_target(target)?;
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0;
                 let mut flags = 0;
@@ -361,13 +394,13 @@ mod native {
                     .ReleaseBuffer(frames)
                     .map_err(|error| capture_error("release packet", error))?;
                 copied?;
-                check_target(target)?;
                 if let Some(microphone) = microphone {
                     microphone.check()?;
                 }
                 if frames > 0 {
                     let timestamp =
                         clock.packet_start(qpc, flags, frames as f64 / format.sample_rate);
+                    check_target(target)?;
                     ingress.offer(&mono[..frames as usize], format.sample_rate, timestamp);
                 }
             }
