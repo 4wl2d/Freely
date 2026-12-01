@@ -21,6 +21,26 @@ Check clean installation and upgrade on the minimum supported client OS for ever
 
 Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
 
+## Remove Desktop data before uninstalling
+
+To clear the Freely Desktop profile, exit Freely and run the installed executable with `--clear-desktop-data` as the user who owns the profile. This action removes Desktop settings, managed models and stored connections. Older Freely profiles and user-selected export destinations are outside the Desktop profile.
+
+On macOS, use the executable inside the installed app bundle.
+
+```sh
+/Applications/Freely.app/Contents/MacOS/Freely --clear-desktop-data
+```
+
+On Windows, wait for the GUI-subsystem process and check its exit code.
+
+```powershell
+$freely = Join-Path $env:ProgramFiles 'Freely\freely-desktop.exe'
+$result = Start-Process -FilePath $freely -ArgumentList '--clear-desktop-data' -Wait -PassThru
+$result.ExitCode
+```
+
+After a successful exit, uninstall the app and verify that a clean reinstall opens first-run setup. Verify a normal uninstall separately in a disposable profile to exercise settings retention during upgrade and reinstall.
+
 ## Restore a previous signed version
 
 Verify the previous installer's archived SHA-256 and signature before reinstalling. Exit Freely and retain its application data. On macOS, replace the app from the previous signed DMG and check the installed copy with Gatekeeper. On Windows, use the previous signed MSI on the matching architecture. If Windows Installer blocks the downgrade, uninstall the current application before installing the older package. Inspect the startup result and preserved data before resuming capture.
