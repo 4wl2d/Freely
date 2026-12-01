@@ -9,8 +9,9 @@ pub use ingress::{
     CapturedAudioLoss, RealtimeCaptureFailure,
 };
 pub use pipeline::{
-    monotonic_uptime_seconds, SourcePipeline, SourceProcessingMetrics, SpeechTranscribing,
-    WorkerTranscriberAdapter,
+    monotonic_uptime_seconds, SourcePipeline, SourceProcessingMetrics, SpeechStreamFuture,
+    SpeechTranscribing, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,
+    StreamingSpeechSource, StreamingSpeechTranscribing, WorkerTranscriberAdapter,
 };
 pub use resampler::AudioNormalizer;
 pub use vad::SpeechWindow;

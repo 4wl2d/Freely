@@ -14,7 +14,15 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+mod streaming;
+
+pub use streaming::{
+    SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,
+    StreamingSpeechSource, StreamingSpeechTranscribing,
+};
 
 static MONOTONIC_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -155,11 +163,19 @@ struct PipelineInner {
     summary_recorded: bool,
 }
 
+enum Recognizer {
+    Windowed(Arc<dyn SpeechTranscribing>),
+    Streaming {
+        transcriber: Arc<dyn StreamingSpeechTranscribing>,
+        finalize: Notify,
+    },
+}
+
 pub struct SourcePipeline {
     pub source: AudioSource,
     pub stream_epoch: SourceEpoch,
     pub ingress: Arc<AudioIngress>,
-    transcriber: Arc<dyn SpeechTranscribing>,
+    recognizer: Recognizer,
     session_origin: f64,
     session_id: Option<Uuid>,
     cancelled: Arc<AtomicBool>,
@@ -175,11 +191,51 @@ impl SourcePipeline {
         session_origin: f64,
         session_id: Option<Uuid>,
     ) -> Self {
+        Self::with_recognizer(
+            source,
+            stream_epoch,
+            ingress,
+            Recognizer::Windowed(transcriber),
+            session_origin,
+            session_id,
+        )
+    }
+
+    /// The session owner must authorize the streaming destination before starting this pipeline.
+    pub fn new_streaming(
+        source: AudioSource,
+        stream_epoch: SourceEpoch,
+        ingress: Arc<AudioIngress>,
+        transcriber: Arc<dyn StreamingSpeechTranscribing>,
+        session_origin: f64,
+        session_id: Option<Uuid>,
+    ) -> Self {
+        Self::with_recognizer(
+            source,
+            stream_epoch,
+            ingress,
+            Recognizer::Streaming {
+                transcriber,
+                finalize: Notify::new(),
+            },
+            session_origin,
+            session_id,
+        )
+    }
+
+    fn with_recognizer(
+        source: AudioSource,
+        stream_epoch: SourceEpoch,
+        ingress: Arc<AudioIngress>,
+        recognizer: Recognizer,
+        session_origin: f64,
+        session_id: Option<Uuid>,
+    ) -> Self {
         Self {
             source,
             stream_epoch,
             ingress,
-            transcriber,
+            recognizer,
             session_origin,
             session_id,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -192,6 +248,19 @@ impl SourcePipeline {
 
     pub fn cancel_token(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
+    }
+
+    /// Requests finalization after the currently buffered capture has been sent.
+    /// Returns false when the source has stopped or uses local VAD/windowing.
+    pub fn finalize_utterance(&self) -> bool {
+        let Recognizer::Streaming { finalize, .. } = &self.recognizer else {
+            return false;
+        };
+        if self.streaming_cancelled() {
+            return false;
+        }
+        finalize.notify_one();
+        true
     }
 
     pub fn snapshot(&self) -> SourceProcessingMetrics {
@@ -212,6 +281,15 @@ impl SourcePipeline {
     where
         F: FnMut(TranscriptEvent) + Send,
     {
+        if let Recognizer::Streaming {
+            transcriber,
+            finalize,
+        } = &self.recognizer
+        {
+            self.run_streaming(transcriber.as_ref(), finalize, &mut on_event)
+                .await;
+            return;
+        }
         let mut window = match self.source {
             AudioSource::SystemAudio => SpeechWindow::system_default(),
             AudioSource::LocalUser => SpeechWindow::local_default(),
@@ -529,7 +607,10 @@ impl SourcePipeline {
         let speech_end = window.speech_end();
         let start = Instant::now();
 
-        let transcriber = Arc::clone(&self.transcriber);
+        let Recognizer::Windowed(transcriber) = &self.recognizer else {
+            unreachable!("window decoding requires a windowed recognizer");
+        };
+        let transcriber = Arc::clone(transcriber);
         let cancel = Arc::clone(&self.cancelled);
         let samples = Arc::new(std::mem::take(&mut window.samples));
         let worker_samples = Arc::clone(&samples);
@@ -660,7 +741,9 @@ impl SourcePipeline {
             }
         };
         if should_log {
-            self.transcriber.stop();
+            if let Recognizer::Windowed(transcriber) = &self.recognizer {
+                transcriber.stop();
+            }
             let final_snap = self.snapshot();
             freely_diag::record(
                 DiagnosticName::SourceSummary,
