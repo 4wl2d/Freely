@@ -1,4 +1,5 @@
 use super::{preparation, PanelView};
+use crate::appearance::colors;
 use crate::Message;
 use freely_mac_host::protocol::{
     HintShortcutAvailability, HintShortcutError, HintShortcutState, MeetingLanguage,
@@ -136,7 +137,12 @@ pub(super) fn render(
                     "Скройте и снова откройте Freely, чтобы перечитать сохранённое сочетание.",
                 ),
             };
-            panel.child(div().text_sm().text_color(rgb(0xffbead)).child(message))
+            panel.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(colors().danger))
+                    .child(message),
+            )
         })
         .child(div().flex().child(
             preparation::option("hint-shortcut-back", tr("Back", "Назад"), false).on_click(

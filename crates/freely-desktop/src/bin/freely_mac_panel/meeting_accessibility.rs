@@ -111,7 +111,7 @@ define_class!(
     pub(crate) struct MeetingAccessibility;
 
     impl MeetingAccessibility {
-        #[unsafe(method(hitTest:))]
+        #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
             // GPUI and the native editors own pointer input and keyboard focus.
             None
