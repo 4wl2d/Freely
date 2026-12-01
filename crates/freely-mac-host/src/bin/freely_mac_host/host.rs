@@ -21,8 +21,9 @@ use freely_mac_host::protocol::{
     ShellAction, TranscriptExportError,
 };
 use freely_storage::{
-    ApiAnswerSettings, CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction,
-    InterfaceLanguage, LocalAnswerSettings, PreferencesError, ShortcutBinding, SystemAudioScope,
+    ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
+    DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
+    ShortcutBinding, SystemAudioScope,
 };
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
@@ -114,6 +115,7 @@ struct Host {
     local_answer_result: Option<Result<LocalAnswerSettingsUpdate, String>>,
     api_answer_result: Option<Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
     cloud_speech_result: Option<Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>>,
+    local_speech_result: Option<Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>>,
     connection_settings_unconfirmed: bool,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
@@ -156,6 +158,7 @@ impl Host {
             local_answer_result: None,
             api_answer_result: None,
             cloud_speech_result: None,
+            local_speech_result: None,
             connection_settings_unconfirmed: false,
             ui_revision: 0,
             share_replies: Vec::new(),
@@ -616,6 +619,22 @@ impl Host {
         self.cloud_speech_result = Some(result);
     }
 
+    fn set_local_speech_model(&mut self, model: DesktopLocalSpeechModel) {
+        let result = match self.connection_settings_store() {
+            Some(store) => save_local_speech_model(store, model),
+            None => Err(ApiAnswerSettingsFailure::Rejected(
+                CONNECTION_SETTINGS_UNAVAILABLE.into(),
+            )),
+        };
+        if matches!(
+            &result,
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_))
+        ) {
+            self.connection_settings_unconfirmed = true;
+        }
+        self.local_speech_result = Some(result);
+    }
+
     fn end(&mut self) {
         self.start_session = false;
         self.startup_speech = None;
@@ -731,6 +750,9 @@ impl Host {
             } if panel.visible => self.start_prepared(preparation, Some(connection)),
             PanelEvent::SetCloudSpeechSettings(connection) if panel.visible => {
                 self.set_cloud_speech(connection)
+            }
+            PanelEvent::SetLocalSpeechModel(model) if panel.visible => {
+                self.set_local_speech_model(model)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1113,6 +1135,15 @@ impl Host {
                         self.cloud_speech_result = None;
                     }
                 }
+                if let Some(result) = &self.local_speech_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::LocalSpeechModelResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        self.local_speech_result = None;
+                    }
+                }
                 if let Some(error) = panel.export_failure {
                     if panel
                         .process
@@ -1206,6 +1237,10 @@ impl Host {
         let chatgpt_answer = settings
             .as_ref()
             .and_then(|settings| settings.chatgpt_answer.clone());
+        let local_speech = settings
+            .as_ref()
+            .map(|settings| settings.local_speech.clone())
+            .unwrap_or_default();
         let preparation = settings.map(meeting_preparation);
         let Some(process) = Helper::spawn(
             &self
@@ -1248,11 +1283,13 @@ impl Host {
             api_answer,
             cloud_speech,
             chatgpt_answer,
+            local_speech,
         })?;
         self.session_changed = false;
         self.local_answer_result = None;
         self.api_answer_result = None;
         self.cloud_speech_result = None;
+        self.local_speech_result = None;
         Ok(())
     }
 
@@ -1501,6 +1538,28 @@ fn save_meeting_preparation(
         connection,
         audio: settings.preferences.audio,
     }))
+}
+
+fn save_local_speech_model(
+    store: &DesktopSettingsStore,
+    model: DesktopLocalSpeechModel,
+) -> Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure> {
+    let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
+    let mut writer = store.open_writer().map_err(rejected)?;
+    let mut settings = store.read_existing().map_err(rejected)?;
+    settings.local_speech = model.clone();
+    if let Err(error) = writer.save(&settings) {
+        match store.read_existing() {
+            Ok(saved) if saved.local_speech == model => {}
+            Ok(_) => return Err(rejected(error)),
+            Err(_) => {
+                return Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                    error.to_string(),
+                ))
+            }
+        }
+    }
+    Ok(model)
 }
 
 fn save_cloud_speech(

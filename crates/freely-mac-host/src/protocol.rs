@@ -5,7 +5,7 @@ mod screen_context;
 pub use chatgpt_settings::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
-    LocalAnswerSettings,
+    DesktopLocalSpeechModel, LocalAnswerSettings,
 };
 pub use presentation::*;
 pub use screen_context::*;
@@ -244,6 +244,8 @@ pub enum PanelCommand {
         cloud_speech: Option<CloudSpeechSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
+        #[serde(default)]
+        local_speech: DesktopLocalSpeechModel,
     },
     Hide {
         revision: u64,
@@ -258,6 +260,7 @@ pub enum PanelCommand {
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
+    LocalSpeechModelResult(Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>),
     ChatGptSettings {
         request_id: u64,
         event: ChatGptSettingsEvent,
@@ -285,6 +288,7 @@ pub enum PanelEvent {
         connection: CloudSpeechSettings,
     },
     SetCloudSpeechSettings(Option<CloudSpeechSettings>),
+    SetLocalSpeechModel(DesktopLocalSpeechModel),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
