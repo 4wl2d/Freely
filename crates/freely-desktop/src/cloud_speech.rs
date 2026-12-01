@@ -210,36 +210,40 @@ mod tests {
     #[test]
     fn newly_supported_speech_routes_admit_only_listed_regions_before_reading_a_key() {
         let vault = InMemoryCredentialStore::default();
-        for (provider, allowed, rejected) in [
+        for (provider, allowed) in [
             (
                 CloudSpeechProvider::AssemblyAi,
                 CloudSpeechRegion::UnitedStates,
-                CloudSpeechRegion::India,
             ),
             (
                 CloudSpeechProvider::ElevenLabs,
                 CloudSpeechRegion::Singapore,
-                CloudSpeechRegion::Global,
             ),
             (
                 CloudSpeechProvider::MistralVoxtral,
                 CloudSpeechRegion::Global,
-                CloudSpeechRegion::EuropeanUnion,
             ),
         ] {
-            let mut settings =
+            let settings =
                 CloudSpeechSettings::new(provider, allowed, suggested_model(provider).into());
             assert!(matches!(
                 open_route(&settings, "ru", &vault),
                 Err(CloudSpeechError::Authentication)
             ));
-            settings.region = rejected;
-            let error = open_route(&settings, "ru", &vault);
-            if provider.regions().contains(&rejected) {
-                assert!(matches!(error, Err(CloudSpeechError::Authentication)));
-            } else {
-                assert!(matches!(error, Err(CloudSpeechError::Configuration)));
-            }
+        }
+        for (provider, rejected) in [
+            (CloudSpeechProvider::AssemblyAi, CloudSpeechRegion::India),
+            (
+                CloudSpeechProvider::MistralVoxtral,
+                CloudSpeechRegion::EuropeanUnion,
+            ),
+        ] {
+            let settings =
+                CloudSpeechSettings::new(provider, rejected, suggested_model(provider).into());
+            assert!(matches!(
+                open_route(&settings, "ru", &vault),
+                Err(CloudSpeechError::Configuration)
+            ));
         }
     }
 }
