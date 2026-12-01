@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentationStatus {
@@ -18,21 +19,29 @@ pub enum PresentationPhase {
     Neutral,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentationSource {
     pub id: String,
     pub label: String,
     pub is_display: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl fmt::Debug for PresentationSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PresentationSource")
+            .field("is_display", &self.is_display)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresentationRequest {
     pub request_id: u64,
     pub session_id: String,
     pub action: PresentationAction,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PresentationAction {
     List,

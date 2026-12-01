@@ -13,7 +13,8 @@ use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
     MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
+    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
     SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
 };
 use freely_storage::{
@@ -78,6 +79,8 @@ struct Panel {
     screen_request: Option<u64>,
     screen_reply: Option<ScreenContextReply>,
     screen_invalidation: Option<ScreenContextReply>,
+    presentation_request: Option<u64>,
+    presentation_reply: Option<PresentationReply>,
 }
 
 struct Session {
@@ -89,6 +92,7 @@ struct Session {
     export_panel_revision: Option<u64>,
     screen_owner: Option<u64>,
     screen_revoke_pending: bool,
+    presentation_revoke: Option<(u64, PresentationRequest)>,
 }
 
 struct Host {
@@ -706,6 +710,47 @@ impl Host {
                     });
                 }
             }
+            PanelEvent::Presentation(request) if panel.visible => {
+                let request_id = request.request_id;
+                let session_id = request.session_id.clone();
+                let revokes = matches!(
+                    &request.action,
+                    PresentationAction::Stop | PresentationAction::ClearAnswer
+                );
+                panel.presentation_request = Some(request_id);
+                panel.presentation_reply = None;
+                let allowed = DESKTOP_RELEASE
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self
+                        .session_snapshot
+                        .presentation
+                        .as_ref()
+                        .is_some_and(|status| status.session_id == session_id);
+                let forwarded = allowed
+                    && self.session.as_mut().is_some_and(|session| {
+                        if session.end_requested || session.presentation_revoke.is_some() {
+                            return false;
+                        }
+                        match session.process.send(SessionCommand::Presentation {
+                            panel_revision: panel.revision,
+                            request: request.clone(),
+                        }) {
+                            Ok(true) => true,
+                            Ok(false) if revokes => {
+                                session.presentation_revoke = Some((panel.revision, request));
+                                true
+                            }
+                            _ => false,
+                        }
+                    });
+                if !forwarded {
+                    panel.presentation_reply = Some(PresentationReply {
+                        request_id,
+                        session_id,
+                        result: Err(PresentationFailure::Unavailable),
+                    });
+                }
+            }
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -773,6 +818,28 @@ impl Host {
                     }
                 }
             }
+            SessionEvent::Presentation {
+                panel_revision,
+                reply,
+            } => {
+                let current = !session.end_requested
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self
+                        .session_snapshot
+                        .presentation
+                        .as_ref()
+                        .is_some_and(|status| status.session_id == reply.session_id);
+                if current {
+                    if let Some(panel) = self.panel.as_mut().filter(|panel| {
+                        panel.revision == panel_revision
+                            && panel.visible
+                            && panel.closing.is_none()
+                            && panel.presentation_request == Some(reply.request_id)
+                    }) {
+                        panel.presentation_reply = Some(reply);
+                    }
+                }
+            }
         }
     }
 
@@ -816,6 +883,21 @@ impl Host {
                     session.screen_revoke_pending = false;
                 }
             }
+            if let Some((panel_revision, request)) = &session.presentation_revoke {
+                let inactive =
+                    session.end_requested || self.shell.display_share() != DisplayShare::Inactive;
+                if inactive
+                    || session
+                        .process
+                        .send(SessionCommand::Presentation {
+                            panel_revision: *panel_revision,
+                            request: request.clone(),
+                        })
+                        .unwrap_or(true)
+                {
+                    session.presentation_revoke = None;
+                }
+            }
         }
 
         if self.desired_visible && self.panel.is_none() {
@@ -836,6 +918,8 @@ impl Host {
                 panel.screen_reply = None;
                 panel.screen_request = None;
                 panel.screen_invalidation = None;
+                panel.presentation_reply = None;
+                panel.presentation_request = None;
                 if now >= closing.until && !closing.forced {
                     // Only this child's owned handle can be terminated. Reaping still gates Show.
                     closing.forced = true;
@@ -941,6 +1025,27 @@ impl Host {
                         panel.screen_request = None;
                     }
                 }
+                if let Some(reply) = &panel.presentation_reply {
+                    let current = self.shell.display_share() == DisplayShare::Inactive
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| !session.end_requested)
+                        && self
+                            .session_snapshot
+                            .presentation
+                            .as_ref()
+                            .is_some_and(|status| status.session_id == reply.session_id);
+                    if !current
+                        || panel
+                            .process
+                            .send(PanelCommand::Presentation(reply.clone()))
+                            .unwrap_or(true)
+                    {
+                        panel.presentation_reply = None;
+                        panel.presentation_request = None;
+                    }
+                }
             }
         }
         self.reply_to_display_share();
@@ -995,6 +1100,8 @@ impl Host {
             screen_request: None,
             screen_reply: None,
             screen_invalidation: None,
+            presentation_request: None,
+            presentation_reply: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -1035,6 +1142,7 @@ impl Host {
                     export_panel_revision: None,
                     screen_owner: None,
                     screen_revoke_pending: false,
+                    presentation_revoke: None,
                 })
             }
             Ok(None) => return false,
