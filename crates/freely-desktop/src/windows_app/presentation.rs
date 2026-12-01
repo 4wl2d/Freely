@@ -382,13 +382,10 @@ fn open_output(
     cx: &mut Context<SetupWindow>,
 ) -> Option<WindowHandle<Output>> {
     let parent = cx.entity().downgrade();
+    let bounds = Bounds::centered(None, size(px(OUTPUT_WIDTH), px(OUTPUT_HEIGHT)), cx);
     cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(OUTPUT_WIDTH), px(OUTPUT_HEIGHT)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some(WINDOW_TITLE.into()),
                 ..Default::default()
