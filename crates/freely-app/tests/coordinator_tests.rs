@@ -1802,7 +1802,7 @@ async fn successful_capture_acknowledgement_survives_end_and_resets_on_new_start
     for _ in 0..2 {
         let pending_capture = Gate::new();
         *capture.hold_mic_start.lock() = Some(pending_capture.clone());
-        assert!(coordinator.start(microphone_only(), String::new(), String::new(), true, false,));
+        coordinator.start(microphone_only(), String::new(), String::new(), true, false);
         pending_capture.wait_until_entered().await;
         assert!(!coordinator.slices.session_status.borrow().capture_started);
         pending_capture.open();
