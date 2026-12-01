@@ -274,6 +274,7 @@ fn run(
                 show_startup_error(error);
             }
         })?;
+    close_trace::mark("panel-desktop-loaded");
     // Keep the owner lease alive through window and runtime teardown.
     let retired = Rc::new(Cell::new(false));
     let mut bootstrap = None;
@@ -399,6 +400,7 @@ fn run(
                 return;
             }
         };
+        close_trace::mark("panel-window-opened");
         if !handle
             .read(cx)
             .is_ok_and(|view| view.accessibility.is_some())
@@ -432,6 +434,7 @@ fn run(
                 cx.quit();
                 return;
             }
+            close_trace::mark("panel-ui-ready");
             let launch_outcome = Rc::clone(&launch_outcome);
             cx.spawn(async move |cx| {
                 if permit.await.is_err() {
@@ -449,6 +452,7 @@ fn run(
                         freely_platform_win::screen_capture::set_screen_captures_blocked(false);
                         window.activate_window();
                         window.refresh();
+                        close_trace::mark("panel-window-activation-requested");
                     });
                 }
             })

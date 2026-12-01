@@ -1,5 +1,6 @@
 //! Opt-in profile owner that creates a GPUI panel only while it needs one.
 
+use super::close_trace;
 use super::display_share::RecoveryAction;
 use super::display_share_control::{
     private_panel_listener, random_nonce, Command, ControlFailure, ControlRequest,
@@ -74,24 +75,38 @@ impl PreparedPanel {
         let nonce = random_nonce()?;
         let name = pipe_name(&nonce);
         let mut pipe = private_panel_listener(&name)?;
+        close_trace::mark("owner-private-endpoint-created");
         let process = Arc::new(PanelProcess::start_resident(
             executable,
             &nonce,
             std::process::id(),
         )?);
+        close_trace::mark("owner-panel-started");
         // The panel stays guarded and non-interactive until RUN is received.
         let boot = timeout(BOOTSTRAP_TIMEOUT, async {
             accept_child(&mut pipe, &process).await?;
+            close_trace::mark("owner-panel-authenticated");
             expect_frame(&mut pipe, HELLO).await?;
+            close_trace::mark("owner-panel-hello-received");
             pipe.write_all(&BOOT).await?;
             pipe.write_u8(u8::from(shortcuts_available)).await?;
+            close_trace::mark("owner-boot-sent");
             expect_frame(&mut pipe, READY).await?;
+            close_trace::mark("owner-panel-ready-received");
             Ok::<_, anyhow::Error>(())
         })
-        .await
-        .context("resident Windows panel bootstrap timed out")
-        .and_then(|result| result);
+        .await;
+        if boot.is_err() {
+            close_trace::mark("owner-bootstrap-timed-out");
+        }
+        let boot = boot
+            .context("resident Windows panel bootstrap timed out")
+            .and_then(|result| result);
         if let Err(error) = boot {
+            close_trace::mark("owner-bootstrap-failed");
+            if let Ok(code) = process.wait_for_exit(Duration::ZERO) {
+                close_trace::panel_exit("owner-bootstrap", code);
+            }
             process
                 .stop_failed_bootstrap()
                 .with_context(|| format!("{error:#}"))?;
@@ -201,6 +216,7 @@ async fn serve_owner(
     if matches!(start, RelayStart::Authorize) {
         // Authorize interaction only after the owner adopts the panel.
         pipe.write_all(&RUN).await?;
+        close_trace::mark("owner-run-sent");
     }
     while child.is_alive() && !requests.is_closed() {
         if reconnect {
@@ -268,9 +284,11 @@ async fn relay_requests(
 }
 
 pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
+    close_trace::start_for_resident_smoke(close_trace::Role::Owner);
     ensure!(extra.is_none(), "--resident-panel takes no arguments");
     let directory = DesktopSettingsStore::default_directory()?;
     let owner = DisplayShareStore::open(&directory)?;
+    close_trace::mark("owner-profile-lease-acquired");
     let executable = std::env::current_exe()?.canonicalize()?;
     let _image = std::fs::OpenOptions::new()
         .read(true)
@@ -279,11 +297,13 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let (mut control, mut requests) =
         DisplayShareControl::bind(&directory, owner, runtime.handle())?;
+    close_trace::mark("owner-public-endpoint-bound");
     let (hotkeys, keys) = recovery_hotkeys();
     runtime.block_on(async {
         let mut keys = keys;
         let mut requests_open = true;
         let mut retired = false;
+        let mut observed_status = [false; 2];
         let shortcuts_available = || hotkeys.as_ref().is_some_and(|hotkeys| hotkeys.is_active());
         let mut panel = if control.store().mode() == DisplayShareMode::Inactive {
             Some(
@@ -327,9 +347,11 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                 }
                 _ = reap.tick(), if panel.is_some() => {
                     if let Some(code) = panel.as_ref().and_then(ResidentPanel::finished) {
+                        close_trace::panel_exit("owner-reaped", code);
                         let provisional = panel.as_ref().is_some_and(|panel| panel.relay.is_none());
                         panel = None;
                         control.store_mut().reload()?;
+                        close_trace::mark("owner-profile-reloaded");
                         if provisional {
                             ensure!(control.store().mode() == DisplayShareMode::AwaitingShow,
                                 "the provisional panel changed display-sharing mode");
@@ -356,6 +378,16 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                     Some(&request),
                 )
                 .await;
+                if request.command == Command::Status {
+                    let returned = reply.is_ok();
+                    if !std::mem::replace(&mut observed_status[returned as usize], true) {
+                        close_trace::mark(if returned {
+                            "owner-status-returned"
+                        } else {
+                            "owner-status-failed"
+                        });
+                    }
+                }
                 let _ = request.reply.send(reply);
             }
         }
@@ -448,7 +480,9 @@ async fn show_cold_panel(
 }
 
 pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
+    close_trace::start_for_resident_smoke(close_trace::Role::Panel);
     let (nonce, parent_pid) = child_arguments(args)?;
+    close_trace::mark("panel-bootstrap-arguments-valid");
     let name = pipe_name(&nonce);
     let runtime = Builder::new_multi_thread()
         .worker_threads(1)
@@ -457,18 +491,20 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
     let (pipe, shortcuts_available) = runtime.block_on(async {
         timeout(BOOTSTRAP_TIMEOUT, async {
             let mut pipe = connect_host(&name, parent_pid).await?;
+            close_trace::mark("panel-owner-authenticated");
             pipe.write_all(&HELLO).await?;
             expect_frame(&mut pipe, BOOT).await?;
             let shortcuts = pipe.read_u8().await?;
             ensure!(shortcuts <= 1, "invalid recovery shortcut state");
+            close_trace::mark("panel-boot-received");
             Ok::<_, anyhow::Error>((pipe, shortcuts == 1))
         })
         .await
         .context("waiting for the resident Windows owner")?
     })?;
-    super::close_trace::start_for_resident_smoke();
     let directory = DesktopSettingsStore::default_directory()?;
     let state = DisplayShareState::load(&directory)?;
+    close_trace::mark("panel-profile-state-loaded");
     let (commands, requests) = mpsc::channel(1);
     let (ready, wait_ready) = oneshot::channel();
     let (allow_run, permit) = oneshot::channel();
@@ -501,7 +537,9 @@ async fn serve_panel(
 ) -> Result<()> {
     ready.await?;
     pipe.write_all(&READY).await?;
+    close_trace::mark("panel-ready-sent");
     expect_frame(&mut pipe, RUN).await?;
+    close_trace::mark("panel-run-received");
     owner_connected.store(true, Ordering::Release);
     allow_run
         .send(())

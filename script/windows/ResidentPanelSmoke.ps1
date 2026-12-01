@@ -32,9 +32,10 @@ function Get-FreelyResidentStatus {
 }
 
 function Wait-FreelyResidentPanel {
-    param($Job, [Diagnostics.Process]$Owner, [string]$Executable, [string]$Directory)
+    param($Job, [Diagnostics.Process]$Owner, [string]$Executable, [string]$Directory, [int]$HostedRound)
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $candidateSeen = $false
     while (!$Owner.HasExited -and $timer.Elapsed.TotalSeconds -lt 40) {
         $ids = $Job.ProcessIds()
         if ($ids.Length -eq 2 -and $ids -contains $Owner.Id) {
@@ -47,6 +48,10 @@ function Wait-FreelyResidentPanel {
                 $window = $panel.MainWindowHandle
                 if ($panel.MainModule.FileName -eq $Executable -and $panel.MainWindowTitle -ceq 'Freely' -and
                     $window -ne [IntPtr]::Zero) {
+                    if ($HostedRound -and !$candidateSeen) {
+                        $candidateSeen = $true
+                        Write-Host "Resident Startup round $HostedRound found the exact native window candidate."
+                    }
                     $status = Get-FreelyResidentStatus $Executable $Directory
                     if ($status -and $status['mode'] -ceq 'inactive' -and !$status['active'] -and
                         !$status['ready'] -and $status['visible_windows'] -ge 1 -and
@@ -400,7 +405,7 @@ function Invoke-FreelyResidentSmoke {
     $startupFailure = $null
     $welcomeFailure = $null
     $welcomeRetirement = $null
-    $captureCloseTrace = $Mode -eq 'Startup' -and $env:GITHUB_ACTIONS -ceq 'true' -and
+    $traceHostedStartup = $Mode -eq 'Startup' -and $env:GITHUB_ACTIONS -ceq 'true' -and
         $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
     for ($i = 0; $i -lt $roundCount; $i++) {
         $isWelcomeRound = $i -eq $ordinaryRounds
@@ -410,16 +415,23 @@ function Invoke-FreelyResidentSmoke {
         $replacement = $null
         $failure = $null
         try {
-            $closeTrace = "$Report.round-$($i + 1).close-trace.log"
+            $roundNumber = $i + 1
+            $closeTrace = "$Report.round-$roundNumber.close-trace.log"
             $priorCloseTrace = $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE
+            $hostedRound = 0
             try {
-                if ($captureCloseTrace) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $closeTrace }
+                if ($traceHostedStartup) {
+                    $hostedRound = $roundNumber
+                    $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $closeTrace
+                    Write-Host "Resident Startup round $roundNumber is starting its owner."
+                }
                 $owner = $job.Start($Executable, '--resident-panel', $Directory)
             }
             finally {
-                if ($captureCloseTrace) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $priorCloseTrace }
+                if ($traceHostedStartup) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $priorCloseTrace }
             }
-            $initial = Wait-FreelyResidentPanel $job $owner $Executable $Directory
+            $initial = Wait-FreelyResidentPanel $job $owner $Executable $Directory $hostedRound
+            if ($hostedRound) { Write-Host "Resident Startup round $hostedRound verified visible status." }
             $panel = $initial.Process
             $round = [ordered]@{
                 ownerPid = $owner.Id
@@ -464,17 +476,25 @@ function Invoke-FreelyResidentSmoke {
                 $round.recoveredPanelPid = $panel.Id
                 $round.recoveredVisibleWindows = $replacement.Status['visible_windows']
             }
-            $crashExecutable = if ($captureCloseTrace) { $Executable }
+            $crashExecutable = if ($traceHostedStartup) { $Executable }
             $startedAt = if ($replacement) { $replacement.StartedAt } else { $initial.StartedAt }
             $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable $startedAt
+            if ($hostedRound) {
+                $stageLabel = if ($isWelcomeRound) { 'welcome panel retirement' } else { 'ordinary close' }
+                Write-Host "Resident Startup round $hostedRound verified $stageLabel."
+            }
             if ($isWelcomeRound) { $welcomeRetirement = $round }
             else { $rounds += $round }
         }
         catch {
             $failure = $_
-            if ($captureCloseTrace -and (Test-Path -LiteralPath $closeTrace -PathType Leaf)) {
-                Write-Host "Resident callback trace $(Split-Path -Leaf $closeTrace)"
-                Get-Content -LiteralPath $closeTrace -TotalCount 64 -ErrorAction SilentlyContinue | Write-Host
+            if ($traceHostedStartup) {
+                foreach ($trace in @([IO.Path]::ChangeExtension($closeTrace, 'owner.log'), $closeTrace)) {
+                    if (Test-Path -LiteralPath $trace -PathType Leaf) {
+                        Write-Host "Resident process trace $(Split-Path -Leaf $trace)"
+                        Get-Content -LiteralPath $trace -TotalCount 64 -ErrorAction SilentlyContinue | Write-Host
+                    }
+                }
             }
             if (!$WelcomeProbe) { throw }
             if ($isWelcomeRound) {

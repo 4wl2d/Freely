@@ -12,7 +12,12 @@ struct Trace {
     lines: u8,
 }
 
-pub(super) fn start_for_resident_smoke() {
+pub(super) enum Role {
+    Owner,
+    Panel,
+}
+
+pub(super) fn start_for_resident_smoke(role: Role) {
     if !std::env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true")
         || !std::env::var_os("RUNNER_ENVIRONMENT").is_some_and(|value| value == "github-hosted")
     {
@@ -35,6 +40,10 @@ pub(super) fn start_for_resident_smoke() {
     {
         return;
     }
+    let (path, entry) = match role {
+        Role::Owner => (path.with_extension("owner.log"), "resident-owner-entered"),
+        Role::Panel => (path, "resident-panel-entered"),
+    };
     let Ok(file) = OpenOptions::new().write(true).create_new(true).open(path) else {
         return;
     };
@@ -56,7 +65,7 @@ pub(super) fn start_for_resident_smoke() {
         }
         previous(info);
     }));
-    mark("resident-authenticated");
+    mark(entry);
 }
 
 pub(super) fn is_active() -> bool {
@@ -65,6 +74,10 @@ pub(super) fn is_active() -> bool {
 
 pub(super) fn mark(stage: &'static str) {
     record(format_args!("{stage}"));
+}
+
+pub(super) fn panel_exit(stage: &'static str, code: u32) {
+    record(format_args!("{stage} panel-exit=0x{code:08X}"));
 }
 
 pub(super) fn subclass(stage: &'static str, message: u32, edge: &'static str) {
