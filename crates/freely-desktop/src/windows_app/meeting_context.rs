@@ -2,15 +2,10 @@ use super::context_settings;
 use super::text_field::TextField;
 use super::view::Style;
 use super::SetupWindow;
+pub(super) use freely_desktop::windows_session::MeetingContext;
 use gpui::{div, prelude::*, AppContext, Context, Div, Entity, FontWeight};
 
 pub(super) const MAX_CONTEXT_FIELD_BYTES: usize = 900;
-
-#[derive(Default)]
-pub(super) struct MeetingContext {
-    pub(super) notes: String,
-    pub(super) pinned_facts: String,
-}
 
 pub(super) struct MeetingContextDraft {
     notes: Entity<TextField>,

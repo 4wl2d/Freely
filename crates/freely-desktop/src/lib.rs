@@ -25,3 +25,5 @@ pub mod scene_trace;
 pub mod updates;
 #[cfg(target_os = "windows")]
 pub mod windows_screen_context;
+#[cfg(target_os = "windows")]
+pub mod windows_session;
