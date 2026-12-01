@@ -138,6 +138,11 @@ impl Meeting {
         self.coordinator.quick_action(action);
     }
 
+    pub(super) fn ask_question(&self, question: &str, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator.answer_now(question, false, false);
+    }
+
     pub(super) fn cancel_answer(&self, runtime: &tokio::runtime::Handle) {
         let _runtime = runtime.enter();
         self.coordinator.cancel_answer();
@@ -341,6 +346,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn meeting_hint_streams_from_the_selected_loopback_model() {
+        assert_loopback_answer(None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn meeting_question_keeps_line_breaks_and_streams_without_a_transcript() {
+        assert_loopback_answer(Some("First question.\n続けて説明して。")).await;
+    }
+
+    async fn assert_loopback_answer(question: Option<&'static str>) {
         use freely_core::{
             AnswerLifecycle, SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment,
         };
@@ -374,7 +388,15 @@ mod tests {
             socket.read_exact(&mut body).await.unwrap();
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["model"], MODEL);
-            assert!(request.to_string().contains(SPOKEN));
+            assert!(request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(question.unwrap_or(SPOKEN)))
+                }));
             let response = concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Измерить p95.\"}}]}\r\n\r\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
@@ -413,28 +435,32 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let source = AudioSource::LocalUser;
-        let epoch = meeting.coordinator.active_epoch();
-        let stream_epoch = meeting.coordinator.current_source_epoch(source);
-        meeting.coordinator.receive_event(
-            TranscriptEvent::Insert(TranscriptSegment {
-                id: SegmentId::new(),
-                source,
-                stream_epoch,
-                sequence: 1,
-                start_time: 0.0,
-                end_time: 0.01,
-                text: SPOKEN.into(),
-                confidence: None,
-                finality: TranscriptFinality::Final,
-                revision: 1,
-            }),
-            source,
-            epoch,
-            stream_epoch,
-        );
         let mut answer = meeting.slices().subscribe_answer();
-        meeting.quick_action(QuickAction::Hint, &runtime);
+        if let Some(question) = question {
+            meeting.ask_question(question, &runtime);
+        } else {
+            let source = AudioSource::LocalUser;
+            let epoch = meeting.coordinator.active_epoch();
+            let stream_epoch = meeting.coordinator.current_source_epoch(source);
+            meeting.coordinator.receive_event(
+                TranscriptEvent::Insert(TranscriptSegment {
+                    id: SegmentId::new(),
+                    source,
+                    stream_epoch,
+                    sequence: 1,
+                    start_time: 0.0,
+                    end_time: 0.01,
+                    text: SPOKEN.into(),
+                    confidence: None,
+                    finality: TranscriptFinality::Final,
+                    revision: 1,
+                }),
+                source,
+                epoch,
+                stream_epoch,
+            );
+            meeting.quick_action(QuickAction::Hint, &runtime);
+        }
         tokio::time::timeout(
             Duration::from_secs(5),
             answer.wait_for(|slice| {

@@ -1,15 +1,15 @@
 mod answer_setup;
 mod capture;
-mod endpoint;
 mod hotkey;
 mod session;
 mod smoke;
+mod text_field;
 mod view;
 
 use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
-use freely_core::{AudioSource, TranscriptFinality, TranscriptSegment};
+use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
     run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
@@ -17,8 +17,8 @@ use freely_platform_win::{
 use freely_storage::{DesktopSettings, DesktopSettingsStore, SystemAudioScope};
 use freely_stt::ModelInstallError;
 use gpui::{
-    prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, Entity, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use session::{model_bytes, prepare_models, Meeting};
 use std::cell::RefCell;
@@ -28,6 +28,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use text_field::{SubmitQuestion, TextField};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Builder, Handle};
 use windows::core::{w, PCWSTR};
@@ -167,7 +168,19 @@ struct LiveMeeting {
     answer: AnswerSlice,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
-    last_action: Option<QuickAction>,
+    question: Option<QuestionComposer>,
+    last_request: Option<AnswerRequest>,
+}
+
+struct QuestionComposer {
+    input: Entity<TextField>,
+    _submit: Subscription,
+}
+
+#[derive(Clone)]
+enum AnswerRequest {
+    Quick(QuickAction),
+    Question(String),
 }
 
 struct Desktop {
@@ -448,6 +461,24 @@ impl SetupWindow {
             _ => (None, None),
         };
         let owner = Arc::downgrade(&meeting);
+        let question = has_answers.then(|| {
+            let input = cx.new(TextField::question);
+            let submit = cx.subscribe(&input, |this, input, _: &SubmitQuestion, cx| {
+                let current_input = this
+                    .desktop
+                    .as_ref()
+                    .and_then(|desktop| desktop.meeting.as_ref())
+                    .and_then(|meeting| meeting.question.as_ref())
+                    .map(|question| &question.input);
+                if current_input == Some(&input) {
+                    this.submit_question(cx);
+                }
+            });
+            QuestionComposer {
+                input,
+                _submit: submit,
+            }
+        });
         desktop.meeting = Some(LiveMeeting {
             meeting,
             status: status.borrow_and_update().clone(),
@@ -455,7 +486,8 @@ impl SetupWindow {
             answer: answer.borrow_and_update().clone(),
             has_answers,
             hotkey,
-            last_action: None,
+            question,
+            last_request: None,
         });
         if let Some(mut receiver) = receiver {
             let owner = owner.clone();
@@ -565,27 +597,57 @@ impl SetupWindow {
     }
 
     fn request_quick_action(&mut self, action: QuickAction, cx: &mut Context<Self>) {
+        self.request_answer(AnswerRequest::Quick(action), cx);
+    }
+
+    fn submit_question(&mut self, cx: &mut Context<Self>) {
+        let question = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .and_then(|meeting| meeting.question.as_ref())
+            .and_then(|question| question.input.read(cx).question_to_send())
+            .map(str::to_owned);
+        if let Some(question) = question {
+            self.request_answer(AnswerRequest::Question(question), cx);
+        }
+    }
+
+    fn request_answer(&mut self, request: AnswerRequest, cx: &mut Context<Self>) {
         if let Some(desktop) = self.desktop.as_mut() {
             if let Some(active) = desktop
                 .meeting
                 .as_mut()
                 .filter(|meeting| meeting.has_answers)
             {
-                active.last_action = Some(action);
-                active.meeting.quick_action(action, &desktop.runtime);
+                match &request {
+                    AnswerRequest::Quick(action) => {
+                        active.meeting.quick_action(*action, &desktop.runtime)
+                    }
+                    AnswerRequest::Question(question) => {
+                        if !matches!(
+                            active.status.phase,
+                            SessionPhase::Running | SessionPhase::Recovering
+                        ) {
+                            return;
+                        }
+                        active.meeting.ask_question(question, &desktop.runtime);
+                    }
+                }
+                active.last_request = Some(request);
                 cx.notify();
             }
         }
     }
 
     fn repeat_answer(&mut self, cx: &mut Context<Self>) {
-        let action = self
+        let request = self
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.meeting.as_ref())
-            .and_then(|meeting| meeting.last_action);
-        if let Some(action) = action {
-            self.request_quick_action(action, cx);
+            .and_then(|meeting| meeting.last_request.clone());
+        if let Some(request) = request {
+            self.request_answer(request, cx);
         }
     }
 

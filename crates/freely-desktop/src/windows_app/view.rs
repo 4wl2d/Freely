@@ -725,10 +725,11 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
             "Не удалось зарегистрировать Ctrl+Enter. Нажмите «Подсказать».",
         )));
     }
-    if matches!(
+    let can_ask = matches!(
         live.status.phase,
         SessionPhase::Running | SessionPhase::Recovering
-    ) {
+    );
+    if can_ask {
         let actions = [
             (
                 QuickAction::Hint,
@@ -763,6 +764,31 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                         }),
                 ),
         );
+    }
+    if let Some(question) = &live.question {
+        card = card
+            .child(div().child(style.t("Your question", "Ваш вопрос")))
+            .child(question.input.clone())
+            .when(can_ask, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(style.control(
+                            cx,
+                            "submit-meeting-question",
+                            style.t("Send question", "Отправить вопрос"),
+                            true,
+                            SetupWindow::submit_question,
+                        ))
+                        .child(style.muted(style.t(
+                            "Enter to send · Shift+Enter for a new line",
+                            "Enter отправляет · Shift+Enter добавляет строку",
+                        ))),
+                )
+            });
     }
     let Some(answer) = live.answer.presentation.displayed() else {
         return card;
@@ -812,7 +838,8 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                     },
                 )
                 .when(
-                    live.last_action.is_some()
+                    can_ask
+                        && live.last_request.is_some()
                         && matches!(
                             answer.lifecycle,
                             AnswerLifecycle::Interrupted

@@ -1,4 +1,4 @@
-use super::endpoint::EndpointField;
+use super::text_field::TextField;
 use super::SetupWindow;
 use freely_llm::{LlmError, LocalAnswerConfiguration, LocalAnswerConnection};
 use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
@@ -14,7 +14,7 @@ pub(super) const PROFILES: [(LocalAnswerProfile, &str); 3] = [
 pub(super) const PAGE_SIZE: usize = 12;
 
 pub(super) struct AnswerSetup {
-    pub(super) input: Entity<EndpointField>,
+    pub(super) input: Entity<TextField>,
     pub(super) profile: LocalAnswerProfile,
     pub(super) models: Option<Vec<String>>,
     pub(super) page: usize,
@@ -76,7 +76,7 @@ impl SetupWindow {
             || profile.default_endpoint().to_owned(),
             |settings| settings.endpoint.clone(),
         );
-        let input = cx.new(|cx| EndpointField::new(address.clone(), cx));
+        let input = cx.new(|cx| TextField::endpoint(address.clone(), cx));
         let watch_input = cx.observe(&input, |this, input, cx| {
             if let Some(editor) = this
                 .answer_setup

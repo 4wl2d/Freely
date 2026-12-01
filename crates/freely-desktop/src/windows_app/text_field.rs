@@ -2,37 +2,75 @@ use std::ops::Range;
 
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, ContentMask,
-    Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, Pixels, Point,
-    ShapedLine, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
+    Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, Pixels,
+    Point, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
+    WrappedLine,
 };
 
-const MAX_ENDPOINT_BYTES: usize = 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Endpoint,
+    Question,
+}
 
-pub(super) struct EndpointField {
+impl FieldKind {
+    fn fits(self, text: &str, retained: usize) -> bool {
+        let limit: usize = match self {
+            Self::Endpoint => 1024,
+            Self::Question => 8 * 1024,
+        };
+        text.len() <= limit.saturating_sub(retained)
+            && !text.chars().any(|character| {
+                character.is_control() && !(self == Self::Question && character == '\n')
+            })
+    }
+
+    fn question_to_send(self, value: &str, composing: bool) -> Option<&str> {
+        (self == Self::Question && !composing && !value.trim().is_empty()).then_some(value)
+    }
+}
+
+pub(super) struct SubmitQuestion;
+
+pub(super) struct TextField {
+    kind: FieldKind,
     value: String,
     focus: FocusHandle,
     anchor: usize,
     caret: usize,
     marked: Option<Range<usize>>,
-    layout: Option<(Bounds<Pixels>, Pixels, ShapedLine)>,
+    layout: Option<FieldLayout>,
+    scroll: Pixels,
     dragging: bool,
 }
 
-impl EndpointField {
-    pub(super) fn new(value: String, cx: &mut Context<Self>) -> Self {
-        let value = if fits_field(&value, 0) {
+impl EventEmitter<SubmitQuestion> for TextField {}
+
+impl TextField {
+    pub(super) fn endpoint(value: String, cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::Endpoint, value, cx)
+    }
+
+    pub(super) fn question(cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::Question, String::new(), cx)
+    }
+
+    fn new(kind: FieldKind, value: String, cx: &mut Context<Self>) -> Self {
+        let value = if kind.fits(&value, 0) {
             value
         } else {
             String::new()
         };
         Self {
+            kind,
             caret: value.len(),
             anchor: value.len(),
             value,
             focus: cx.focus_handle().tab_stop(true),
             marked: None,
             layout: None,
+            scroll: px(0.),
             dragging: false,
         }
     }
@@ -41,13 +79,19 @@ impl EndpointField {
         &self.value
     }
 
+    pub(super) fn question_to_send(&self) -> Option<&str> {
+        self.kind
+            .question_to_send(&self.value, self.marked.is_some())
+    }
+
     pub(super) fn set(&mut self, value: String, cx: &mut Context<Self>) {
-        if fits_field(&value, 0) {
+        if self.kind.fits(&value, 0) {
             self.value = value;
             self.caret = self.value.len();
             self.anchor = self.caret;
             self.marked = None;
             self.layout = None;
+            self.scroll = px(0.);
             self.dragging = false;
             cx.notify();
         }
@@ -58,7 +102,7 @@ impl EndpointField {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str) -> bool {
-        if !fits_field(text, self.value.len() - range.len()) {
+        if !self.kind.fits(text, self.value.len() - range.len()) {
             return false;
         }
         self.value.replace_range(range.clone(), text);
@@ -77,12 +121,14 @@ impl EndpointField {
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
-        self.layout
-            .as_ref()
-            .map_or(self.caret, |(_, origin, line)| {
-                self.value
-                    .floor_char_boundary(line.closest_index_for_x(position.x - *origin))
-            })
+        self.layout.as_ref().map_or(self.caret, |layout| {
+            let position = if self.kind == FieldKind::Endpoint {
+                point(position.x, layout.bounds.top())
+            } else {
+                position
+            };
+            self.value.floor_char_boundary(layout.index_at(position))
+        })
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -123,6 +169,12 @@ impl EndpointField {
                 "c" | "x" => {}
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        // Windows clipboard text represents line breaks with CRLF.
+                        let text = if self.kind == FieldKind::Question {
+                            text.replace("\r\n", "\n")
+                        } else {
+                            text
+                        };
                         self.edit(selected, &text);
                     }
                 }
@@ -130,6 +182,24 @@ impl EndpointField {
             }
         } else {
             match key.key.as_str() {
+                "enter" if self.kind == FieldKind::Question => {
+                    if modifiers.shift {
+                        self.edit(selected, "\n");
+                    } else if !event.is_held && self.question_to_send().is_some() {
+                        cx.emit(SubmitQuestion);
+                    }
+                }
+                "up" | "down" if self.kind == FieldKind::Question => {
+                    if let Some(layout) = &self.layout {
+                        let position = layout.position(self.caret);
+                        let dy = if key.key == "up" { -1. } else { 1. };
+                        self.caret =
+                            self.index_at(position + point(px(0.), layout.line_height * dy));
+                        if !modifiers.shift {
+                            self.anchor = self.caret;
+                        }
+                    }
+                }
                 "left" | "right" | "home" | "end" => {
                     self.caret = match key.key.as_str() {
                         "left" if !modifiers.shift && !selected.is_empty() => selected.start,
@@ -161,11 +231,6 @@ impl EndpointField {
     }
 }
 
-fn fits_field(text: &str, retained_bytes: usize) -> bool {
-    text.len() <= MAX_ENDPOINT_BYTES.saturating_sub(retained_bytes)
-        && !text.chars().any(char::is_control)
-}
-
 fn utf8_offset(text: &str, offset: usize) -> usize {
     let mut consumed = 0;
     for (byte_index, character) in text.char_indices() {
@@ -186,7 +251,7 @@ fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
     text[..range.start].encode_utf16().count()..text[..range.end].encode_utf16().count()
 }
 
-impl EntityInputHandler for EndpointField {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -262,14 +327,18 @@ impl EntityInputHandler for EndpointField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (bounds, origin, line) = self.layout.as_ref()?;
+        let layout = self.layout.as_ref()?;
         let range = utf8_range(&self.value, range);
-        let x = |index| (*origin + line.x_for_index(index)).clamp(bounds.left(), bounds.right());
-        let left = x(range.start);
-        let right = x(range.end);
+        let start = layout.position(range.start);
+        let end = layout.position(range.end);
+        let (left, right) = if start.y == end.y {
+            (start.x.min(end.x), start.x.max(end.x) + px(1.))
+        } else {
+            (layout.bounds.left(), layout.bounds.right())
+        };
         Some(Bounds::from_corners(
-            point(left.min(right), bounds.top()),
-            point(left.max(right) + px(1.), bounds.bottom()),
+            point(left, start.y),
+            point(right, end.y + layout.line_height),
         ))
     }
 
@@ -279,20 +348,22 @@ impl EntityInputHandler for EndpointField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let (bounds, _, _) = self.layout.as_ref()?;
-        bounds.localize(&position)?;
+        self.layout.as_ref()?.bounds.localize(&position)?;
         Some(self.value[..self.index_at(position)].encode_utf16().count())
     }
 }
 
-impl Render for EndpointField {
+impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = match window.appearance() {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => 0x666d79,
             _ => 0x667386,
         };
         div()
-            .id("local-answer-address")
+            .id(match self.kind {
+                FieldKind::Endpoint => "local-answer-address",
+                FieldKind::Question => "meeting-question",
+            })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .border_1()
@@ -328,13 +399,96 @@ impl Render for EndpointField {
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),
             )
-            .child(EndpointLine(cx.entity()))
+            .child(FieldText(cx.entity()))
     }
 }
 
-struct EndpointLine(Entity<EndpointField>);
+struct PaintedLine {
+    top: Pixels,
+    start: usize,
+    text: WrappedLine,
+}
 
-impl IntoElement for EndpointLine {
+struct FieldLayout {
+    bounds: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    lines: Vec<PaintedLine>,
+    line_height: Pixels,
+}
+
+impl FieldLayout {
+    fn position(&self, index: usize) -> Point<Pixels> {
+        self.lines
+            .iter()
+            .find_map(|line| {
+                let index = index.checked_sub(line.start)?;
+                let local = line.text.position_for_index(index, self.line_height)?;
+                Some(self.origin + point(local.x, line.top + local.y))
+            })
+            .unwrap_or(self.origin)
+    }
+
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        let relative = position - self.origin;
+        if relative.y < px(0.) {
+            return 0;
+        }
+        let line = self
+            .lines
+            .iter()
+            .find(|line| relative.y < line.top + line.text.size(self.line_height).height);
+        if let Some(line) = line {
+            let position = point(relative.x, relative.y - line.top);
+            let index = line
+                .text
+                .closest_index_for_position(position, self.line_height)
+                .unwrap_or_else(|index| index);
+            return line.start + index;
+        }
+        self.lines
+            .last()
+            .map_or(0, |line| line.start + line.text.len())
+    }
+
+    fn paint_selection(&self, selection: Range<usize>, window: &mut Window) {
+        let start = self.position(selection.start);
+        let end = self.position(selection.end);
+        let mut paint = |left, right, top, bottom| {
+            if left < right && top < bottom {
+                window.paint_quad(fill(
+                    Bounds::from_corners(point(left, top), point(right, bottom)),
+                    rgba(0x4585dc60),
+                ));
+            }
+        };
+        if start.y == end.y {
+            paint(
+                start.x.min(end.x),
+                start.x.max(end.x),
+                start.y,
+                end.y + self.line_height,
+            );
+        } else {
+            paint(
+                start.x,
+                self.bounds.right(),
+                start.y,
+                start.y + self.line_height,
+            );
+            paint(
+                self.bounds.left(),
+                self.bounds.right(),
+                start.y + self.line_height,
+                end.y,
+            );
+            paint(self.bounds.left(), end.x, end.y, end.y + self.line_height);
+        }
+    }
+}
+
+struct FieldText(Entity<TextField>);
+
+impl IntoElement for FieldText {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -342,9 +496,9 @@ impl IntoElement for EndpointLine {
     }
 }
 
-impl Element for EndpointLine {
+impl Element for FieldText {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<FieldLayout>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -363,7 +517,12 @@ impl Element for EndpointLine {
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        let rows = if self.0.read(cx).kind == FieldKind::Question {
+            4usize
+        } else {
+            1
+        };
+        style.size.height = (window.line_height() * rows).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -371,26 +530,12 @@ impl Element for EndpointLine {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Option<FieldLayout> {
         let field = self.0.read(cx);
-        let focus = field.focus.clone();
-        let selection = field.selection();
         let caret = field.caret;
         let style = window.text_style();
         let run = TextRun {
@@ -425,47 +570,100 @@ impl Element for EndpointLine {
                 ]
             },
         );
-        let line = window.text_system().shape_line(
-            field.value.clone().into(),
-            style.font_size.to_pixels(window.rem_size()),
-            &runs,
-            None,
-        );
-        let caret_x = line.x_for_index(caret);
-        let offset = (caret_x - bounds.size.width + px(4.)).max(px(0.));
-        let origin = bounds.left() - offset;
+        let line_height = window.line_height();
+        let wrap = (field.kind == FieldKind::Question).then_some(bounds.size.width.max(px(1.)));
+        let shaped = window
+            .text_system()
+            .shape_text(
+                field.value.clone().into(),
+                style.font_size.to_pixels(window.rem_size()),
+                &runs,
+                wrap,
+                None,
+            )
+            .ok()?;
+        let mut start = 0;
+        let mut top = px(0.);
+        let lines = shaped
+            .into_iter()
+            .map(|text| {
+                let line = PaintedLine { top, start, text };
+                start += line.text.len() + 1;
+                top += line.text.size(line_height).height;
+                line
+            })
+            .collect();
+        let mut layout = FieldLayout {
+            bounds,
+            origin: bounds.origin,
+            line_height,
+            lines,
+        };
+        let cursor = layout.position(caret) - bounds.origin;
+        if field.kind == FieldKind::Question {
+            let max_scroll = (top - bounds.size.height).max(px(0.));
+            let scroll = field
+                .scroll
+                .max(cursor.y + line_height - bounds.size.height)
+                .min(cursor.y)
+                .clamp(px(0.), max_scroll);
+            layout.origin.y -= scroll;
+        } else {
+            layout.origin.x -= (cursor.x - bounds.size.width + px(4.)).max(px(0.));
+        }
+        Some(layout)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(layout) = prepaint.take() else {
+            return;
+        };
+        let field = self.0.read(cx);
+        let focus = field.focus.clone();
+        let selection = field.selection();
+        let caret = field.caret;
+        let color = window.text_style().color;
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if focus.is_focused(window) && !selection.is_empty() {
-                let x = origin + line.x_for_index(selection.start);
-                let y = origin + line.x_for_index(selection.end);
-                window.paint_quad(fill(
-                    Bounds::from_corners(
-                        point(x.min(y), bounds.top()),
-                        point(x.max(y), bounds.bottom()),
-                    ),
-                    rgba(0x4585dc60),
-                ));
+                layout.paint_selection(selection.clone(), window);
             }
-            let _ = line.paint(
-                point(origin, bounds.top()),
-                window.line_height(),
-                window,
-                cx,
-            );
+            for line in &layout.lines {
+                let origin = layout.origin + point(px(0.), line.top);
+                if origin.y < bounds.bottom()
+                    && origin.y + line.text.size(layout.line_height).height > bounds.top()
+                {
+                    let _ = line.text.paint(
+                        origin,
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
             if focus.is_focused(window) && selection.is_empty() {
-                let x = origin + caret_x;
+                let start = layout.position(caret);
                 window.paint_quad(fill(
-                    Bounds::from_corners(
-                        point(x, bounds.top()),
-                        point(x + px(1.), bounds.bottom()),
-                    ),
-                    style.color,
+                    Bounds::from_corners(start, start + point(px(1.), layout.line_height)),
+                    color,
                 ));
             }
         });
-        self.0
-            .update(cx, |field, _| field.layout = Some((bounds, origin, line)));
+        self.0.update(cx, |field, _| {
+            field.scroll = bounds.top() - layout.origin.y;
+            field.layout = Some(layout);
+        });
     }
 }
 
@@ -474,17 +672,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn editing_rejects_multiline_and_overlong_replacements() {
-        assert!(fits_field("http://[::1]:1234/v1/", 0));
-        assert!(!fits_field("http://localhost:\n1234", 0));
-        assert!(!fits_field("12", MAX_ENDPOINT_BYTES - 1));
+    fn only_the_question_accepts_newlines_and_both_fields_are_bounded() {
+        assert!(FieldKind::Endpoint.fits("http://[::1]:1234/v1/", 0));
+        assert!(!FieldKind::Endpoint.fits("http://localhost:\n1234", 0));
+        assert!(!FieldKind::Endpoint.fits("12", 1023));
+        assert!(FieldKind::Question.fits("First line\nSecond line", 0));
+        assert!(!FieldKind::Question.fits("No\0controls", 0));
+        assert!(!FieldKind::Question.fits("12", 8191));
     }
 
     #[test]
     fn native_ranges_are_clamped_to_character_boundaries() {
-        let text = "a🧪д";
+        let text = "a🧪д\n日";
         assert_eq!(utf8_range(text, 1..3), 1..5);
-        assert_eq!(utf8_range(text, 2..99), 1..7);
+        assert_eq!(utf8_range(text, 2..99), 1..11);
         assert_eq!(utf16_range(text, 1..5), 1..3);
+        assert_eq!(utf8_range(text, 5..6), 8..11);
+    }
+
+    #[test]
+    fn submitting_requires_committed_nonblank_question_text() {
+        let draft = "Первая строка.\n続き";
+        assert_eq!(FieldKind::Question.question_to_send(draft, true), None);
+        assert_eq!(FieldKind::Question.question_to_send(" \n ", false), None);
+        assert_eq!(
+            FieldKind::Question.question_to_send(draft, false),
+            Some(draft)
+        );
+        assert_eq!(FieldKind::Endpoint.question_to_send(draft, false), None);
     }
 }
