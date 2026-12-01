@@ -74,6 +74,9 @@ pub enum SttError {
     LoadFailed(String),
     #[error("inference failed: {0}")]
     InferenceFailed(String),
+    /// Local decoder transport broke before delivering a hypothesis.
+    #[error("local speech worker disconnected during inference")]
+    WorkerDisconnected,
     #[error(transparent)]
     CloudSpeech(#[from] CloudSpeechError),
     #[error("io error: {0}")]

@@ -6,6 +6,7 @@ use freely_core::{
 use freely_diag::{DiagnosticName, FREELY_LOG};
 use freely_stt::{SpeechHypothesis, SttError};
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -362,6 +363,116 @@ impl SpeechTranscribing for FixtureTranscriber {
             processing_ms: 0.5,
         })
     }
+}
+
+struct ScriptedTranscriber(Mutex<VecDeque<Result<&'static str, SttError>>>);
+
+impl SpeechTranscribing for ScriptedTranscriber {
+    fn transcribe(
+        &self,
+        _samples: &[f32],
+        _cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        let text = self.0.lock().pop_front().expect("unexpected decode")?;
+        Ok(SpeechHypothesis {
+            text: text.into(),
+            confidence: None,
+            token_count: 1,
+            processing_ms: 0.0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio() {
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::default());
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::LocalUser,
+        SourceEpoch::new(2),
+        Arc::clone(&ingress),
+        Arc::new(ScriptedTranscriber(Mutex::new(VecDeque::from([
+            Ok("before"),
+            Err(SttError::WorkerDisconnected),
+            Ok("after"),
+            Err(SttError::WorkerDisconnected),
+            Err(SttError::WorkerDisconnected),
+        ])))),
+        origin,
+        None,
+    ));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let running = Arc::clone(&pipeline);
+    let task = tokio::spawn(async move {
+        running
+            .run(|event| {
+                let _ = events.send(event);
+            })
+            .await;
+    });
+    let offer = |batch: usize| {
+        for frame in batch * 25..(batch + 1) * 25 {
+            ingress.offer(&[0.1; 320], 16_000.0, origin + frame as f64 / 50.0);
+        }
+    };
+
+    offer(0);
+    let TranscriptEvent::Upsert(partial) = next_decode_event(&mut received).await else {
+        panic!("expected partial before disconnect");
+    };
+    offer(1);
+    assert!(matches!(
+        next_decode_event(&mut received).await,
+        TranscriptEvent::Retract { id, revision, .. }
+            if id == partial.id && revision == partial.revision + 1
+    ));
+    let TranscriptEvent::Gap(gap) = next_decode_event(&mut received).await else {
+        panic!("expected a gap for the discarded window");
+    };
+    assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
+    assert!((gap.start_time - 0.0).abs() < 0.00001);
+    assert!((gap.end_time - 1.0).abs() < 0.00001);
+    assert!(pipeline.snapshot().failure.is_none());
+
+    offer(2);
+    let TranscriptEvent::Upsert(resumed) = next_decode_event(&mut received).await else {
+        panic!("expected transcription from new audio");
+    };
+    assert_eq!(resumed.text, "after");
+    assert_ne!(resumed.id, partial.id);
+    assert_eq!(resumed.sequence, partial.sequence + 1);
+    assert!((resumed.start_time - 1.0).abs() < 0.00001);
+    assert_eq!(pipeline.snapshot().received_frames, 75);
+
+    // A successful decode permits another recovery. A disconnect on its next
+    // decode, with no intervening result, stops the source via the usual path.
+    offer(3);
+    assert!(matches!(
+        next_decode_event(&mut received).await,
+        TranscriptEvent::Retract { id, .. } if id == resumed.id
+    ));
+    assert!(matches!(
+        next_decode_event(&mut received).await,
+        TranscriptEvent::Gap(gap) if gap.cause == DiscontinuityCause::DecodingFailure
+    ));
+    assert!(pipeline.snapshot().failure.is_none());
+
+    offer(4);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a consecutive disconnect must stop the source")
+        .unwrap();
+    assert!(pipeline.snapshot().failure.is_some());
+    assert_eq!(pipeline.snapshot().received_frames, 125);
+}
+
+async fn next_decode_event(
+    received: &mut tokio::sync::mpsc::UnboundedReceiver<TranscriptEvent>,
+) -> TranscriptEvent {
+    tokio::time::timeout(Duration::from_secs(2), received.recv())
+        .await
+        .expect("expected a decode event")
+        .expect("source stopped before the expected decode event")
 }
 
 #[test]

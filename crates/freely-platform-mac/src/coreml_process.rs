@@ -218,6 +218,25 @@ impl DecodeIpcError {
             Self::WriteRequest(error) | Self::ReadResponse(error) => error,
         }
     }
+
+    fn is_disconnected(&self) -> bool {
+        matches!(
+            self.error().kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+        )
+    }
+
+    fn into_stt_error(self) -> SttError {
+        if self.is_disconnected() {
+            SttError::WorkerDisconnected
+        } else {
+            SttError::InferenceFailed(self.error().to_string())
+        }
+    }
 }
 
 impl WorkerProcess {
@@ -385,11 +404,7 @@ impl CoreMlWorkerIncidents {
                     DecodeIpcError::ReadResponse(_) => self.response_read_timeouts += 1,
                 }
             }
-            io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::NotConnected => self.disconnected_ipc += 1,
+            _ if failure.is_disconnected() => self.disconnected_ipc += 1,
             io::ErrorKind::InvalidData => self.invalid_ipc += 1,
             _ => self.other_ipc += 1,
         }
@@ -539,7 +554,7 @@ impl SpeechEngine for CoreMlProcessEngine {
                     let mut incidents = self.incidents.lock();
                     incidents.record_decode_ipc(&error);
                     incidents.record_worker_status(observed_status);
-                    Err(SttError::InferenceFailed(error.error().to_string()))
+                    Err(error.into_stt_error())
                 }
             }
         }
@@ -721,6 +736,24 @@ mod tests {
         assert_eq!(incidents.request_write_timeouts, 1);
         assert_eq!(incidents.response_read_timeouts, 1);
         assert_eq!(incidents.disconnected_ipc, 1);
+    }
+
+    #[test]
+    fn ipc_disconnects_are_typed_separately_from_deadline_and_corrupt_frames() {
+        assert!(matches!(
+            DecodeIpcError::WriteRequest(io::ErrorKind::BrokenPipe.into()).into_stt_error(),
+            SttError::WorkerDisconnected
+        ));
+        assert!(matches!(
+            DecodeIpcError::ReadResponse(io::ErrorKind::UnexpectedEof.into()).into_stt_error(),
+            SttError::WorkerDisconnected
+        ));
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
+            assert!(matches!(
+                DecodeIpcError::ReadResponse(kind.into()).into_stt_error(),
+                SttError::InferenceFailed(_)
+            ));
+        }
     }
 
     struct TestEngine {

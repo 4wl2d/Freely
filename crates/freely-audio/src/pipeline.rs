@@ -174,6 +174,11 @@ enum Recognizer {
     },
 }
 
+enum WindowDecode {
+    Continue,
+    DiscardWindow,
+}
+
 pub struct SourcePipeline {
     pub source: AudioSource,
     pub stream_epoch: SourceEpoch,
@@ -308,6 +313,7 @@ impl SourcePipeline {
         let mut last_frame_sequence: Option<u64> = None;
         let mut latest_reported_overflow: Option<AudioDiscontinuity> = None;
         let mut last_sample_rate: Option<f64> = None;
+        let mut recovering_worker = false;
 
         let reset_state = |window: &mut SpeechWindow,
                            segment_id: &mut SegmentId,
@@ -473,6 +479,7 @@ impl SourcePipeline {
                                 &mut revision,
                                 &mut last_text,
                                 &mut last_decode_end,
+                                &mut recovering_worker,
                                 &mut on_event,
                             )
                             .await?;
@@ -503,6 +510,7 @@ impl SourcePipeline {
                                 &mut revision,
                                 &mut last_text,
                                 &mut last_decode_end,
+                                &mut recovering_worker,
                                 &mut on_event,
                             )
                             .await?;
@@ -522,17 +530,29 @@ impl SourcePipeline {
                 }
 
                 if window.can_decode() && window.represented_end() - last_decode_end >= 0.32 {
-                    self.decode_window(
-                        false,
-                        &mut window,
-                        segment_id,
-                        segment_sequence,
-                        &mut revision,
-                        &mut last_text,
-                        &mut last_decode_end,
-                        &mut on_event,
-                    )
-                    .await?;
+                    let outcome = self
+                        .decode_window(
+                            false,
+                            &mut window,
+                            segment_id,
+                            segment_sequence,
+                            &mut revision,
+                            &mut last_text,
+                            &mut last_decode_end,
+                            &mut recovering_worker,
+                            &mut on_event,
+                        )
+                        .await?;
+                    if matches!(outcome, WindowDecode::DiscardWindow) {
+                        reset_state(
+                            &mut window,
+                            &mut segment_id,
+                            &mut segment_sequence,
+                            &mut revision,
+                            &mut last_text,
+                            &mut last_decode_end,
+                        );
+                    }
                 }
 
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -547,20 +567,12 @@ impl SourcePipeline {
                     "Local transcription failed. Resume this source to reload its decoder."
                         .to_string(),
                 );
-                freely_diag::record(
-                    DiagnosticName::DecodeFailed,
-                    DiagnosticLevel::Error,
-                    DiagnosticScope {
-                        session: self.session_id,
-                        request: None,
-                        source: Some(self.source),
-                    },
-                    &[(
-                        DiagnosticField::Failure,
-                        DiagnosticValue::failure(ClassifiedFailure::AudioConfiguration),
-                    )],
-                    None,
-                );
+                let failure = if matches!(err, PipelineError::Stt(SttError::WorkerDisconnected)) {
+                    ClassifiedFailure::SpeechWorkerDisconnected
+                } else {
+                    ClassifiedFailure::AudioConfiguration
+                };
+                self.record_decode_failure(DiagnosticLevel::Error, failure);
                 let end = self.elapsed();
                 on_event(TranscriptEvent::Gap(AudioDiscontinuity {
                     source: self.source,
@@ -577,6 +589,20 @@ impl SourcePipeline {
         window.reset();
     }
 
+    fn record_decode_failure(&self, level: DiagnosticLevel, failure: ClassifiedFailure) {
+        freely_diag::record(
+            DiagnosticName::DecodeFailed,
+            level,
+            DiagnosticScope {
+                session: self.session_id,
+                request: None,
+                source: Some(self.source),
+            },
+            &[(DiagnosticField::Failure, DiagnosticValue::failure(failure))],
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn decode_window<F>(
         &self,
@@ -587,8 +613,9 @@ impl SourcePipeline {
         revision: &mut u64,
         last_text: &mut String,
         last_decode_end: &mut f64,
+        recovering_worker: &mut bool,
         on_event: &mut F,
-    ) -> Result<(), PipelineError>
+    ) -> Result<WindowDecode, PipelineError>
     where
         F: FnMut(TranscriptEvent),
     {
@@ -602,7 +629,7 @@ impl SourcePipeline {
                     sequence: Some(segment_sequence),
                 });
             }
-            return Ok(());
+            return Ok(WindowDecode::Continue);
         }
 
         let captured_start = window.start_time();
@@ -622,24 +649,52 @@ impl SourcePipeline {
         })
         .await;
         window.samples = Arc::unwrap_or_clone(samples);
-        let hypothesis = result
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    PipelineError::Cancelled
-                } else {
-                    PipelineError::Stt(SttError::InferenceFailed(
-                        "speech worker terminated during inference".to_owned(),
-                    ))
-                }
-            })?
-            .map_err(|e| match e {
-                SttError::Cancelled => PipelineError::Cancelled,
-                other => PipelineError::Stt(other),
-            })?;
-
         if self.cancelled.load(Ordering::Acquire) {
             return Err(PipelineError::Cancelled);
         }
+        let hypothesis = match result.map_err(|error| {
+            if error.is_cancelled() {
+                PipelineError::Cancelled
+            } else {
+                PipelineError::Stt(SttError::InferenceFailed(
+                    "speech worker terminated during inference".to_owned(),
+                ))
+            }
+        })? {
+            Ok(hypothesis) => {
+                *recovering_worker = false;
+                hypothesis
+            }
+            Err(SttError::WorkerDisconnected) if !*recovering_worker => {
+                // The shared worker may need a cold start. Discard this failed window
+                // and let the next new audio window use the normal worker admission.
+                *recovering_worker = true;
+                self.record_decode_failure(
+                    DiagnosticLevel::Warning,
+                    ClassifiedFailure::SpeechWorkerDisconnected,
+                );
+                if *revision > 0 {
+                    on_event(TranscriptEvent::Retract {
+                        id: segment_id,
+                        source: self.source,
+                        stream_epoch: self.stream_epoch,
+                        revision: *revision + 1,
+                        sequence: Some(segment_sequence),
+                    });
+                }
+                on_event(TranscriptEvent::Gap(AudioDiscontinuity {
+                    source: self.source,
+                    stream_epoch: self.stream_epoch,
+                    start_time: captured_start.max(0.0),
+                    end_time: captured_end.max(0.0),
+                    cause: DiscontinuityCause::DecodingFailure,
+                    lost_duration: None,
+                }));
+                return Ok(WindowDecode::DiscardWindow);
+            }
+            Err(SttError::Cancelled) => return Err(PipelineError::Cancelled),
+            Err(error) => return Err(PipelineError::Stt(error)),
+        };
 
         let inference = start.elapsed().as_secs_f64();
         freely_diag::record(
@@ -695,11 +750,11 @@ impl SourcePipeline {
                     sequence: Some(segment_sequence),
                 });
             }
-            return Ok(());
+            return Ok(WindowDecode::Continue);
         }
 
         if !is_final && hypothesis.text == *last_text {
-            return Ok(());
+            return Ok(WindowDecode::Continue);
         }
         *revision = revision.wrapping_add(1);
         *last_text = hypothesis.text.clone();
@@ -729,7 +784,7 @@ impl SourcePipeline {
         } else {
             TranscriptEvent::Upsert(segment)
         });
-        Ok(())
+        Ok(WindowDecode::Continue)
     }
 
     pub fn stop(&self) {
