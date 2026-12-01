@@ -10,6 +10,19 @@ const FULL_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: 
 const RANGE_HEADER: &str =
     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-15/16\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
 
+#[cfg(unix)]
+#[test]
+fn dropping_a_lock_releases_it_even_when_a_child_inherited_the_descriptor() {
+    let root = tempfile::tempdir().unwrap();
+    let lock = installation_lock(root.path(), true).unwrap();
+    // A concurrent fork inherits the same open-file description until exec
+    // closes its CLOEXEC descriptor. A duplicate models the inheritance until then.
+    let inherited = lock.0.try_clone().unwrap();
+    drop(lock);
+    assert!(installation_lock(root.path(), true).is_ok());
+    drop(inherited);
+}
+
 fn fixture(root: &Path, capacity: u64) -> ModelInstaller {
     let revision = "a".repeat(40);
     let manifest = ModelManifest {

@@ -195,8 +195,18 @@ impl ModelInstallProgress {
     }
 }
 
+struct InstallationLock(File);
+
+impl Drop for InstallationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the same open-file description alive
+        // until exec, even with CLOEXEC. Release the lock at the owner boundary.
+        let _ = self.0.unlock();
+    }
+}
+
 /// On macOS this uses the same flock as the Swift installer. Windows uses LockFileEx.
-fn installation_lock(root: &Path, exclusive: bool) -> Result<File, ModelInstallError> {
+fn installation_lock(root: &Path, exclusive: bool) -> Result<InstallationLock, ModelInstallError> {
     let handle = nofollow_options()
         .create(true)
         .truncate(false)
@@ -214,7 +224,7 @@ fn installation_lock(root: &Path, exclusive: bool) -> Result<File, ModelInstallE
         TryLockError::WouldBlock => ModelInstallError::Busy,
         TryLockError::Error(_) => ModelInstallError::StorageUnavailable,
     })?;
-    Ok(handle)
+    Ok(InstallationLock(handle))
 }
 
 pub type CapacityFn = Arc<dyn Fn(&Path) -> Result<u64, ModelInstallError> + Send + Sync>;
@@ -819,7 +829,10 @@ fn check_model_file_parents(
     Ok(())
 }
 
-fn lock_verified_installation(root: &Path, target: &Path) -> Result<File, ModelInstallError> {
+fn lock_verified_installation(
+    root: &Path,
+    target: &Path,
+) -> Result<InstallationLock, ModelInstallError> {
     let lock = installation_lock(root, false)?;
     if existing_directory(target)? {
         return Ok(lock);
