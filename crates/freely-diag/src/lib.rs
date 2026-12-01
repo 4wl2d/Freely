@@ -284,6 +284,7 @@ impl DiagnosticField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassifiedFailure {
     Cancelled,
+    AnswerConnectionRequired,
     OpenAiRequestFailed,
     LocalAnswerRequestFailed,
     XaiUnauthorized(u16),
@@ -381,6 +382,7 @@ impl ClassifiedFailure {
     pub fn code_string(&self) -> String {
         match self {
             Self::Cancelled => "cancelled".to_string(),
+            Self::AnswerConnectionRequired => "answer.connection_required".to_string(),
             Self::OpenAiRequestFailed => "openai.request_failed".to_string(),
             Self::LocalAnswerRequestFailed => "local_answer.request_failed".to_string(),
             Self::XaiUnauthorized(c) => format!("xai.unauthorized.{c}"),

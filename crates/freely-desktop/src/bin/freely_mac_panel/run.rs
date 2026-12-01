@@ -230,6 +230,12 @@ async fn serve(
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
                 focus_question(cx, window, &panel)?;
             }
+            Message::Command(PanelCommand::ShowAnswer) => {
+                window.update(cx, |view, _, cx| {
+                    view.select_route(Route::Answer);
+                    cx.notify();
+                })?;
+            }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;

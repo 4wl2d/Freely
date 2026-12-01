@@ -685,6 +685,9 @@ mod tests {
         let captured = context
             .capture_with(true, no_native_capture, |_| future::ready(Ok(())))
             .await;
-        assert!(matches!(captured, Err(ScreenContextError::ConfirmationRequired)));
+        assert!(matches!(
+            captured,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
     }
 }

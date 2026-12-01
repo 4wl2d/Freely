@@ -910,13 +910,20 @@ impl SessionCoordinator {
                         .send_replace(SourceMetricsSlice { metrics });
                 }
 
+                let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+                me.slices.session_status.send_if_modified(|status| {
+                    if status.elapsed_seconds as u64 == now as u64 {
+                        return false;
+                    }
+                    status.elapsed_seconds = now;
+                    true
+                });
                 if !matches!(
                     st.lifecycle.phase(),
                     SessionPhase::Running | SessionPhase::Recovering
                 ) {
                     continue;
                 }
-                let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
                 let update = me.conversation.lock().tick(now, Some(epoch));
                 me.apply_conversation_update_locked(&mut st, update, now);
                 if now - last_summary_check < 1.0 {

@@ -30,6 +30,8 @@ pub struct SessionSnapshot {
     pub transcript: Vec<TranscriptLine>,
     pub transcript_segments: usize,
     pub audio_seconds: f64,
+    #[serde(default)]
+    pub elapsed_seconds: u64,
     pub generation_status: String,
 }
 
@@ -77,6 +79,15 @@ pub struct LocalAnswerSettingsUpdate {
     pub durability_warning: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingQuickAction {
+    Hint,
+    Say,
+    Clarify,
+    Summary,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellAction {
@@ -87,7 +98,10 @@ pub enum ShellAction {
     Start,
     End,
     ToggleSession,
+    EnableShortcuts,
+    TogglePause,
     Ask { question: String },
+    QuickAction { action: MeetingQuickAction },
     ToggleMicrophone,
     ToggleSystemAudio,
     ClearAnswer,
@@ -113,6 +127,7 @@ pub enum PanelCommand {
         revision: u64,
     },
     FocusQuestion,
+    ShowAnswer,
     Session {
         running: bool,
         snapshot: SessionSnapshot,
@@ -154,6 +169,8 @@ pub enum SessionCommand {
     SetDisplayShare { revision: u64, active: bool },
     End,
     Ask { question: String },
+    QuickAction { action: MeetingQuickAction },
+    TogglePause,
     ToggleMicrophone,
     ToggleSystemAudio,
     ClearAnswer,

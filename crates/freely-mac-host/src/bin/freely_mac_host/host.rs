@@ -11,8 +11,9 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
-    MeetingPreparation, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent,
+    PanelSnapshot, PassiveFocusReport, Route, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction,
 };
 use freely_storage::{
     DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings,
@@ -187,8 +188,14 @@ impl Host {
             }
             Event::Hotkey(action) => {
                 let action = if action == HotkeyAction::AnswerNow {
-                    Some(ShellAction::Ask {
-                        question: String::new(),
+                    Some(if DESKTOP_RELEASE {
+                        ShellAction::QuickAction {
+                            action: MeetingQuickAction::Hint,
+                        }
+                    } else {
+                        ShellAction::Ask {
+                            question: String::new(),
+                        }
                     })
                 } else {
                     quartz::shell_action(action)
@@ -375,6 +382,18 @@ impl Host {
                 }
             }
             ShellAction::Ask { question } => self.session_command(SessionCommand::Ask { question }),
+            ShellAction::QuickAction { action } => self.quick_action(action),
+            ShellAction::TogglePause => self.session_command(SessionCommand::TogglePause),
+            ShellAction::EnableShortcuts if self.session.is_none() => {
+                self.set_hotkeys(true);
+                self.session_snapshot.error = self.error.clone().or_else(|| {
+                    (!self.hotkeys.tap_status().enabled).then(|| {
+                        "Allow Freely in macOS Accessibility, then enable shortcuts again.".into()
+                    })
+                });
+                self.session_changed = true;
+            }
+            ShellAction::EnableShortcuts => {}
             ShellAction::ToggleMicrophone => self.session_command(SessionCommand::ToggleMicrophone),
             ShellAction::ToggleSystemAudio => {
                 self.session_command(SessionCommand::ToggleSystemAudio)
@@ -483,6 +502,22 @@ impl Host {
         if let Some(session) = &mut self.session {
             session.end_requested = true;
         }
+    }
+
+    fn quick_action(&mut self, action: MeetingQuickAction) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.end_requested)
+            || !self.show(false)
+        {
+            return;
+        }
+        self.panel_snapshot.route = Route::Answer;
+        if let Some(panel) = self.panel.as_ref().filter(|panel| panel.closing.is_none()) {
+            let _ = panel.process.send(PanelCommand::ShowAnswer);
+        }
+        self.session_command(SessionCommand::QuickAction { action });
     }
 
     fn session_command(&mut self, command: SessionCommand) {

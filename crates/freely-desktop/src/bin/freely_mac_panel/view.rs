@@ -2,7 +2,7 @@ use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_mac_host::protocol::{
-    MeetingLanguage, PanelSnapshot, Route, SessionSnapshot, ShellAction,
+    MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot, ShellAction,
 };
 use freely_storage::LocalAnswerSettings;
 use gpui::{
@@ -129,6 +129,21 @@ impl Render for PanelView {
             .h(px(26.0))
             .child(div().text_lg().child("Freely"))
             .child(div().flex_1().text_color(rgb(0xb9c5dc)).child(status))
+            .when(self.session_running, |header| {
+                let elapsed = self.session.elapsed_seconds;
+                let timer = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
+                header.child(timer)
+            })
+            .when(
+                self.preparation.is_some() && !self.session_running && answer_settings.is_none(),
+                |header| {
+                    header.child(self.action(
+                        "enable-shortcuts",
+                        tr("Enable shortcuts", "Включить клавиши"),
+                        ShellAction::EnableShortcuts,
+                    ))
+                },
+            )
             .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
 
         let panel = div()
@@ -168,11 +183,21 @@ impl Render for PanelView {
             ))
             .when(self.session_running, |controls| {
                 let send = self.send.clone();
-                controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
-                    move |_, _, _| {
-                        let _ = send.send(Message::SubmitDraft);
-                    },
-                ))
+                controls
+                    .child(self.action(
+                        "pause",
+                        if self.session.status == "Paused" {
+                            tr("Resume", "Продолжить")
+                        } else {
+                            tr("Pause", "Пауза")
+                        },
+                        ShellAction::TogglePause,
+                    ))
+                    .child(
+                        button("ask", tr("Ask", "Спросить"), false).on_click(move |_, _, _| {
+                            let _ = send.send(Message::SubmitDraft);
+                        }),
+                    )
             });
 
         let tabs = div()
@@ -202,6 +227,28 @@ impl Render for PanelView {
                 })),
             );
 
+        let quick_actions = [
+            (
+                "quick-hint",
+                tr("Hint", "Подсказать"),
+                MeetingQuickAction::Hint,
+            ),
+            (
+                "quick-say",
+                tr("What to say", "Что сказать"),
+                MeetingQuickAction::Say,
+            ),
+            (
+                "quick-clarify",
+                tr("Clarify", "Уточнить"),
+                MeetingQuickAction::Clarify,
+            ),
+            (
+                "quick-summary",
+                tr("Summary · 5 min", "Итоги · 5 мин"),
+                MeetingQuickAction::Summary,
+            ),
+        ];
         let body = div()
             .id("session-content")
             .flex()
@@ -257,6 +304,16 @@ impl Render for PanelView {
                     .bg(rgba(0xffffff0d)),
             )
             .child(controls)
+            .when(
+                self.session_running && self.preparation.is_some(),
+                |panel| {
+                    panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
+                        quick_actions.into_iter().map(|(id, label, action)| {
+                            self.action(id, label, ShellAction::QuickAction { action })
+                        }),
+                    ))
+                },
+            )
             .child(tabs)
             .when_some(self.session.error.as_deref(), |panel, error| {
                 panel.child(

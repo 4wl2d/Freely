@@ -235,6 +235,8 @@ pub enum GrokBuildError {
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum LlmError {
+    #[error("Select an answer connection in meeting preparation.")]
+    NoAnswerConnection,
     #[error(transparent)]
     Xai(#[from] XaiError),
     #[error(transparent)]
@@ -254,6 +256,7 @@ impl LlmError {
         use freely_diag::ClassifiedFailure as Cf;
         match self {
             Self::Cancelled => Cf::Cancelled,
+            Self::NoAnswerConnection => Cf::AnswerConnectionRequired,
             Self::OpenAi(_) => Cf::OpenAiRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
             Self::Xai(e) => match e {

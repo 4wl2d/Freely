@@ -5,7 +5,7 @@ mod native_capture;
 
 use anyhow::{Context, Result};
 use freely_app::{
-    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, ProviderFactory,
+    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, ProviderFactory, QuickAction,
     SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
@@ -22,8 +22,8 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
-    TranscriptLine,
+    read_message, write_message, MeetingQuickAction, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction, TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::CoreMlProcessEngine;
@@ -192,6 +192,7 @@ struct PreparedSession {
     speech: Arc<Speech>,
     stopping: watch::Sender<bool>,
     use_grok_build: bool,
+    transcription_only: bool,
 }
 
 impl PreparedSession {
@@ -201,64 +202,73 @@ impl PreparedSession {
         let directory = application_directory()?;
         let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
-        let (preferences, capture, provider, use_grok_build) = if let Some(fixture) =
-            (!DESKTOP_RELEASE)
+        let (preferences, capture, provider, use_grok_build, transcription_only) =
+            if let Some(fixture) = (!DESKTOP_RELEASE)
                 .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
                 .flatten()
-        {
-            let mut preferences = AppPreferences::default();
-            preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
-            preferences.ai.automatic_answers = false;
-            preferences.ai.experimental_speculation = false;
-            (
-                preferences,
-                Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
-                    as Arc<dyn AudioCaptureBackend>,
-                Arc::new(fixture_provider) as ProviderFactory,
-                false,
-            )
-        } else {
-            let (preferences, local_answer) = if DESKTOP_RELEASE {
-                let settings = DesktopSettingsStore::new(&directory)
-                    .read_existing()
-                    .context("Could not load Freely settings")?;
-                (settings.preferences, settings.local_answer)
-            } else {
+            {
+                let mut preferences = AppPreferences::default();
+                preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+                preferences.ai.automatic_answers = false;
+                preferences.ai.experimental_speculation = false;
                 (
-                    read_application_preferences(&directory)
-                        .context("Could not load Freely preferences")?,
-                    None,
+                    preferences,
+                    Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
+                        as Arc<dyn AudioCaptureBackend>,
+                    Arc::new(fixture_provider) as ProviderFactory,
+                    false,
+                    false,
+                )
+            } else {
+                let (preferences, local_answer) = if DESKTOP_RELEASE {
+                    let settings = DesktopSettingsStore::new(&directory)
+                        .read_existing()
+                        .context("Could not load Freely settings")?;
+                    (settings.preferences, settings.local_answer)
+                } else {
+                    (
+                        read_application_preferences(&directory)
+                            .context("Could not load Freely preferences")?,
+                        None,
+                    )
+                };
+                let transcription_only = DESKTOP_RELEASE && local_answer.is_none();
+                let (provider, use_grok_build) = match local_answer {
+                    Some(settings) => {
+                        let connection =
+                            LocalAnswerConnection::new(settings.profile, &settings.endpoint, None);
+                        let configuration = LocalAnswerConfiguration::new(settings.model);
+                        let make_provider: ProviderFactory =
+                            Arc::new(move |_, budget, _| match &connection {
+                                Ok(connection) => {
+                                    Arc::new(connection.provider(configuration.clone(), budget))
+                                }
+                                Err(error) => Arc::new(UnavailableProvider(error.clone().into())),
+                            });
+                        (make_provider, false)
+                    }
+                    None if DESKTOP_RELEASE => {
+                        let unavailable: ProviderFactory = Arc::new(|_, _, _| {
+                            Arc::new(UnavailableProvider(LlmError::NoAnswerConnection))
+                        });
+                        (unavailable, false)
+                    }
+                    None => live_provider(
+                        &preferences,
+                        &bundle,
+                        &directory,
+                        ui.keychain_interaction.clone(),
+                    ),
+                };
+                (
+                    preferences,
+                    Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
+                        as Arc<dyn AudioCaptureBackend>,
+                    provider,
+                    use_grok_build,
+                    transcription_only,
                 )
             };
-            let (provider, use_grok_build) = match local_answer {
-                Some(settings) => {
-                    let connection =
-                        LocalAnswerConnection::new(settings.profile, &settings.endpoint, None);
-                    let configuration = LocalAnswerConfiguration::new(settings.model);
-                    let make_provider: ProviderFactory =
-                        Arc::new(move |_, budget, _| match &connection {
-                            Ok(connection) => {
-                                Arc::new(connection.provider(configuration.clone(), budget))
-                            }
-                            Err(error) => Arc::new(UnavailableProvider(error.clone().into())),
-                        });
-                    (make_provider, false)
-                }
-                None => live_provider(
-                    &preferences,
-                    &bundle,
-                    &directory,
-                    ui.keychain_interaction.clone(),
-                ),
-            };
-            (
-                preferences,
-                Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
-                    as Arc<dyn AudioCaptureBackend>,
-                provider,
-                use_grok_build,
-            )
-        };
 
         let coordinator = SessionCoordinator::new(
             Arc::new(AppStateSlices::new()),
@@ -274,6 +284,7 @@ impl PreparedSession {
             speech,
             stopping,
             use_grok_build,
+            transcription_only,
         })
     }
 }
@@ -466,12 +477,13 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         speech,
         stopping,
         use_grok_build,
+        transcription_only,
     } = prepared;
     coordinator.start(
         preferences,
         String::new(),
         String::new(),
-        false,
+        transcription_only,
         use_grok_build,
     );
     let mut latest = snapshot(&coordinator.slices);
@@ -571,6 +583,13 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
     match command {
         SessionCommand::End | SessionCommand::SetDisplayShare { .. } => {}
         SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
+        SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
+            MeetingQuickAction::Hint => QuickAction::Hint,
+            MeetingQuickAction::Say => QuickAction::Say,
+            MeetingQuickAction::Clarify => QuickAction::Clarify,
+            MeetingQuickAction::Summary => QuickAction::Summary,
+        }),
+        SessionCommand::TogglePause => coordinator.pause_or_resume(),
         SessionCommand::ToggleMicrophone => coordinator.toggle_source(AudioSource::LocalUser),
         SessionCommand::ToggleSystemAudio => coordinator.toggle_source(AudioSource::SystemAudio),
         SessionCommand::ClearAnswer => coordinator.clear_answer(),
@@ -586,7 +605,7 @@ fn publish(output: &mut impl Write, snapshot: SessionSnapshot) -> io::Result<()>
 }
 
 fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
-    let (status, session_error) = {
+    let (status, session_error, elapsed_seconds) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
             SessionPhase::Idle => "Stopped",
@@ -602,6 +621,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
                 .error
                 .as_deref()
                 .map(|error| limited(error, 2048).into()),
+            session.elapsed_seconds as u64,
         )
     };
     let (answer, generation_status, answer_error) = {
@@ -639,6 +659,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
         transcript,
         transcript_segments: segments.len(),
         audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
+        elapsed_seconds,
         generation_status,
     }
 }
