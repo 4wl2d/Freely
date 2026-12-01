@@ -1374,8 +1374,15 @@ impl GenerationCoordinator {
             if st.summary_id != Some(request.id) {
                 return;
             }
+            // Cancellation can arrive after the model responds while the provider
+            // still owns cleanup. The attempt keeps its ID until cleanup finishes.
+            let uncancelled = st
+                .summary_task
+                .as_ref()
+                .is_some_and(|summary| summary.cancel.is_some());
             let mut conversation = self.conversation.lock();
             let succeeded = st.active
+                && uncancelled
                 && st.pending.is_none()
                 && text.is_some_and(|text| {
                     conversation.commit_summary(&request, text, vec![], vec![], now)

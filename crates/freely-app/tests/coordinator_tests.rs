@@ -1390,6 +1390,43 @@ async fn foreground_cancels_background_summary_and_waits_for_same_provider_owner
 }
 
 #[tokio::test]
+async fn cancelled_summary_cannot_commit_after_its_provider_cleanup() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(Arc::clone(&cleanup));
+    let (coordinator, _, conversation) =
+        generation_fixture(provider, Arc::new(MockScreen::default()));
+    seed_summary(&conversation);
+    coordinator.compact_if_needed(310.0);
+    let (_, summary_events) = next_request(&mut requests).await;
+    summary_events
+        .send(Ok(LlmEvent::TextDelta("Cancelled provider summary".into())))
+        .await
+        .unwrap();
+    summary_events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    cleanup.wait_until_entered().await;
+
+    coordinator.request(
+        QuestionState::manual("Ask about the queue"),
+        true,
+        false,
+        false,
+    );
+    assert!(coordinator.has_pending_intent());
+    coordinator.cancel_foreground();
+    assert!(!coordinator.has_pending_intent());
+    cleanup.open();
+
+    eventually(|| coordinator.owned_task_count() == 0).await;
+    assert!(conversation
+        .lock()
+        .rolling_summary()
+        .is_some_and(|summary| summary.is_extractive_fallback));
+    assert!(requests.try_recv().is_err());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn changing_screen_selection_fences_capture_before_the_new_native_commit() {
     let (provider, mut requests) = ControlledProvider::new();
     let native = Arc::new(MockScreen::default());
