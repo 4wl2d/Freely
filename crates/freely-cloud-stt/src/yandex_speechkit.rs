@@ -8,17 +8,17 @@ use freely_audio::{
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{stream, Stream};
+use futures_util::{stream, Stream, StreamExt};
 use results::Results;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
 use tokio::{sync::mpsc, time};
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
-use tonic::{client::Grpc, Code, Request, Streaming};
+use tonic::{client::Grpc, CancellationHandle, Code, Request, Streaming};
 use tonic_prost::ProstCodec;
 use zeroize::Zeroizing;
 
@@ -127,7 +127,7 @@ impl YandexSpeechKitRecognizer {
     /// An authentication, configuration, or service error is returned as a typed result.
     pub async fn verify_connection(&self) -> Result<(), CloudSpeechError> {
         time::timeout(OPEN_TIMEOUT, async {
-            let mut response = self.call(stream::iter([self.session_options()])).await?;
+            let (mut response, _cancel) = self.call(stream::iter([self.session_options()])).await?;
             while let Some(message) = response.message().await.map_err(|s| classify(s.code()))? {
                 check_status(&message)?;
             }
@@ -154,8 +154,13 @@ impl YandexSpeechKitRecognizer {
     async fn call(
         &self,
         requests: impl Stream<Item = StreamingRequest> + Send + 'static,
-    ) -> Result<Streaming<StreamingResponse>, CloudSpeechError> {
-        time::timeout(OPEN_TIMEOUT, async {
+    ) -> Result<(Streaming<StreamingResponse>, CancelRpc), CloudSpeechError> {
+        let mut request = Request::new(requests);
+        request
+            .metadata_mut()
+            .insert("authorization", self.authorization()?);
+        let cancel = CancelRpc(Some(request.cancellation_handle()));
+        let stream = time::timeout(OPEN_TIMEOUT, async {
             let endpoint = Endpoint::from_static(self.endpoint())
                 .connect_timeout(OPEN_TIMEOUT)
                 .tls_config(ClientTlsConfig::new().with_native_roots())
@@ -171,10 +176,6 @@ impl YandexSpeechKitRecognizer {
                 .ready()
                 .await
                 .map_err(|_| CloudSpeechError::Unavailable)?;
-            let mut request = Request::new(requests);
-            request
-                .metadata_mut()
-                .insert("authorization", self.authorization()?);
             // No redirect resolver, credential discovery, or retry middleware is used.
             let path = wire::RECOGNIZE_STREAMING
                 .parse()
@@ -183,10 +184,11 @@ impl YandexSpeechKitRecognizer {
                 .streaming(request, path, ProstCodec::default())
                 .await
                 .map_err(|status| classify(status.code()))?;
-            Ok(response.into_inner())
+            Ok::<_, CloudSpeechError>(response.into_inner())
         })
         .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
+        .map_err(|_| CloudSpeechError::TimedOut)??;
+        Ok((stream, cancel))
     }
 
     async fn run(
@@ -234,11 +236,11 @@ impl YandexSpeechKitRecognizer {
             return Err(SttError::Cancelled);
         }
         let (send, receive) = mpsc::channel(2);
-        let progress = Arc::new(ConnectionProgress::default());
+        let sent_samples = Arc::new(AtomicU64::new(0));
         let sender = send_audio(send, first_pcm, normalizer, input, output);
         let receiver = async {
-            let requests = stream_requests(self.session_options(), receive, progress.clone());
-            let mut response = self.call(requests).await?;
+            let requests = stream_requests(self.session_options(), receive, sent_samples.clone());
+            let (mut response, _cancel) = self.call(requests).await?;
             loop {
                 let message = time::timeout(RESPONSE_TIMEOUT, response.message())
                     .await
@@ -248,14 +250,13 @@ impl YandexSpeechKitRecognizer {
                     return Ok::<(), SttError>(());
                 };
                 check_status(&message)?;
-                let samples = progress.sent_samples.load(Ordering::Acquire);
+                let samples = sent_samples.load(Ordering::Acquire);
                 for event in results.receive(message, samples, next_sequence)? {
                     output.publish(event).await?;
                 }
             }
         };
         tokio::pin!(sender, receiver);
-        let _stop = StopSending(&progress);
         tokio::select! {
             biased;
             sent = &mut sender => {
@@ -315,48 +316,32 @@ fn classify(code: Code) -> CloudSpeechError {
     }
 }
 
-#[derive(Default)]
-struct ConnectionProgress {
-    sent_samples: AtomicU64,
-    stopped: AtomicBool,
-}
+// Tonic wakes its outgoing encoder and resets the HTTP/2 stream when this
+// guard drops, including while the client still waits for response headers.
+struct CancelRpc(Option<CancellationHandle>);
 
-// Tonic may poll the owned request stream while the application future is being dropped.
-// Fence queued audio as well as the sender's capture loop.
-struct StopSending<'a>(&'a ConnectionProgress);
-
-impl Drop for StopSending<'_> {
+impl Drop for CancelRpc {
     fn drop(&mut self) {
-        self.0.stopped.store(true, Ordering::Release);
+        if let Some(handle) = self.0.take() {
+            handle.cancel();
+        }
     }
 }
 
 fn stream_requests(
     options: StreamingRequest,
     receive: mpsc::Receiver<Vec<u8>>,
-    progress: Arc<ConnectionProgress>,
+    sent_samples: Arc<AtomicU64>,
 ) -> impl Stream<Item = StreamingRequest> {
-    stream::unfold(
-        (Some(options), receive, progress),
-        |(mut options, mut receive, progress)| async move {
-            if progress.stopped.load(Ordering::Acquire) {
-                return None;
-            }
-            let request = if let Some(options) = options.take() {
-                options
-            } else {
-                let pcm = receive.recv().await?;
-                if progress.stopped.load(Ordering::Acquire) {
-                    return None;
-                }
-                progress
-                    .sent_samples
-                    .fetch_add((pcm.len() / 2) as u64, Ordering::Release);
-                StreamingRequest::audio(pcm)
-            };
-            Some((request, (options, receive, progress)))
+    let audio = stream::unfold(
+        (receive, sent_samples),
+        |(mut receive, sent_samples)| async move {
+            let pcm = receive.recv().await?;
+            sent_samples.fetch_add((pcm.len() / 2) as u64, Ordering::Release);
+            Some((StreamingRequest::audio(pcm), (receive, sent_samples)))
         },
-    )
+    );
+    stream::iter([options]).chain(audio)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -486,7 +471,6 @@ async fn flush_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt;
     use prost::Message;
 
     #[test]
@@ -539,27 +523,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn options_precede_audio_and_cancellation_fences_queued_bytes() {
+    async fn options_precede_audio_and_progress_tracks_the_outgoing_stream() {
         let settings = StreamingRequest::configure("general", "auto");
         let settings_bytes = settings.encode_to_vec();
-        let progress = Arc::new(ConnectionProgress::default());
+        let sent_samples = Arc::new(AtomicU64::new(0));
         let (send, receive) = mpsc::channel(2);
         send.try_send(vec![1, 2, 3, 4]).unwrap();
         send.try_send(vec![5, 6]).unwrap();
-        let requests = stream_requests(settings, receive, progress.clone());
+        let requests = stream_requests(settings, receive, sent_samples.clone());
         tokio::pin!(requests);
         assert_eq!(
             requests.next().await.unwrap().encode_to_vec(),
             settings_bytes
         );
-        assert_eq!(progress.sent_samples.load(Ordering::Acquire), 0);
+        assert_eq!(sent_samples.load(Ordering::Acquire), 0);
         assert_eq!(
             requests.next().await.unwrap().encode_to_vec(),
             [0x12, 6, 0x0a, 4, 1, 2, 3, 4]
         );
-        assert_eq!(progress.sent_samples.load(Ordering::Acquire), 2);
-        drop(StopSending(&progress));
+        assert_eq!(sent_samples.load(Ordering::Acquire), 2);
+        drop(send);
+        assert_eq!(
+            requests.next().await.unwrap().encode_to_vec(),
+            [0x12, 4, 0x0a, 2, 5, 6]
+        );
         assert!(requests.next().await.is_none());
-        assert_eq!(progress.sent_samples.load(Ordering::Acquire), 2);
+        assert_eq!(sent_samples.load(Ordering::Acquire), 3);
     }
 }
