@@ -120,10 +120,22 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked --release -p freely-desktop --bin freely-desktop
+          $gpuiOutputs = @()
+          cargo build --locked --release -p freely-desktop --bin freely-desktop --message-format=json-render-diagnostics |
+            ForEach-Object {
+              $event = ConvertFrom-Json -InputObject $_
+              if ($event.reason -eq 'build-script-executed' -and $event.package_id -match '#gpui@') {
+                $gpuiOutputs += $event.out_dir
+              }
+            }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $shaderBindings = Get-ChildItem target/release/build/gpui-*/out/shaders_bytes.rs
-          if (!$shaderBindings) { throw 'GPUI Release generated no shader bytecode bindings' }
+          $shaderBindings = $gpuiOutputs | ForEach-Object {
+            Get-Item -LiteralPath (Join-Path $_ 'shaders_bytes.rs') -ErrorAction SilentlyContinue
+          } | Where-Object { $_.Length -gt 0 }
+          if (!$shaderBindings) {
+            throw "GPUI Release generated no shader bytecode bindings in: $($gpuiOutputs -join ', ')"
+          }
+          $shaderBindings | ForEach-Object { Write-Host "Embedded shader bindings: $($_.FullName)" }
 
       - name: Build Windows MSI
         if: runner.os == 'Windows'
