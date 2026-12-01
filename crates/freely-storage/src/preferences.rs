@@ -6,6 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+const MAXIMUM_CUSTOM_PROFILES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConnectionMethod {
@@ -133,6 +134,60 @@ impl AppPreferences {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    pub fn selected_meeting_preset(&self) -> Option<MeetingContextPreset> {
+        MeetingContextPreset::from_id(self.selected_profile_id?)
+    }
+
+    /// Returns the saved preset or its default draft without changing the
+    /// selected profile or writing settings.
+    pub fn meeting_preset(&self, preset: MeetingContextPreset) -> UserProfile {
+        let id = preset.id();
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut profile = UserProfile::with_id(id, preset.default_name());
+                profile.custom_instructions = preset.default_instructions().to_owned();
+                profile
+            })
+    }
+
+    /// Edits the instructions for the next meeting. Selecting a preset is a
+    /// separate action so an edit to another preset preserves the current one.
+    pub fn save_meeting_preset(
+        &mut self,
+        preset: MeetingContextPreset,
+        instructions: String,
+    ) -> Result<(), PreferencesError> {
+        let mut profile = self.meeting_preset(preset);
+        profile.custom_instructions = instructions;
+        self.store_meeting_preset(profile)
+    }
+
+    pub fn select_meeting_preset(
+        &mut self,
+        preset: MeetingContextPreset,
+    ) -> Result<(), PreferencesError> {
+        self.store_meeting_preset(self.meeting_preset(preset))?;
+        self.selected_profile_id = Some(preset.id());
+        Ok(())
+    }
+
+    fn store_meeting_preset(&mut self, profile: UserProfile) -> Result<(), PreferencesError> {
+        profile.validate()?;
+        if let Some(saved) = self
+            .profiles
+            .iter_mut()
+            .find(|saved| saved.id == profile.id)
+        {
+            *saved = profile;
+        } else {
+            self.profiles.push(profile);
+        }
+        Ok(())
+    }
+
     pub fn validated(self) -> Result<Self, PreferencesError> {
         self.validate_fields()?;
         if self.audio.speech_language != "en" {
@@ -180,7 +235,12 @@ impl AppPreferences {
                 .application_bundle_id
                 .as_ref()
                 .is_some_and(|s| s.len() > 512)
-            || self.profiles.len() > 20
+            || self
+                .profiles
+                .iter()
+                .filter(|profile| MeetingContextPreset::from_id(profile.id).is_none())
+                .count()
+                > MAXIMUM_CUSTOM_PROFILES
         {
             return Err(PreferencesError::InvalidConfiguration);
         }
@@ -452,6 +512,59 @@ impl Default for OverlayPreferences {
     }
 }
 
+/// Stable identities let Desktop v1 reuse the existing profile storage while
+/// preserving all previously saved custom profiles and selections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeetingContextPreset {
+    General,
+    WorkMeeting,
+    Interview,
+    LanguageLearning,
+}
+
+impl MeetingContextPreset {
+    pub const ALL: [Self; 4] = [
+        Self::General,
+        Self::WorkMeeting,
+        Self::Interview,
+        Self::LanguageLearning,
+    ];
+    // Leave room for language and provenance framing in the 2 KB context share.
+    pub const MAX_INSTRUCTIONS_BYTES: usize = 1_600;
+
+    pub const fn id(self) -> Uuid {
+        Uuid::from_u128(match self {
+            Self::General => 0x22ec_9721_37ec_4f66_9713_17d3_6bc8_7901,
+            Self::WorkMeeting => 0x22ec_9721_37ec_4f66_9713_17d3_6bc8_7902,
+            Self::Interview => 0x22ec_9721_37ec_4f66_9713_17d3_6bc8_7903,
+            Self::LanguageLearning => 0x22ec_9721_37ec_4f66_9713_17d3_6bc8_7904,
+        })
+    }
+
+    fn from_id(id: Uuid) -> Option<Self> {
+        Self::ALL.into_iter().find(|preset| preset.id() == id)
+    }
+
+    fn default_name(self) -> &'static str {
+        match self {
+            Self::General => "General assistant",
+            Self::WorkMeeting => "Work meeting",
+            Self::Interview => "Interview",
+            Self::LanguageLearning => "Language learning",
+        }
+    }
+
+    pub const fn default_instructions(self) -> &'static str {
+        match self {
+            Self::General => "",
+            Self::WorkMeeting => "Focus on concrete decisions, trade-offs, blockers, and next steps supported by the conversation.",
+            Self::Interview => "Keep suggested replies natural and specific. Use only experience the user supplied, and offer a clarification when details are missing.",
+            Self::LanguageLearning => "Use clear, natural phrasing. When relevant to the question, briefly explain one helpful correction or vocabulary choice.",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserProfile {
@@ -483,8 +596,12 @@ impl Default for UserProfile {
 
 impl UserProfile {
     pub fn new(name: impl Into<String>) -> Self {
+        Self::with_id(Uuid::new_v4(), name)
+    }
+
+    fn with_id(id: Uuid, name: impl Into<String>) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id,
             name: name.into(),
             role: String::new(),
             professional_background: String::new(),
@@ -498,6 +615,11 @@ impl UserProfile {
     }
 
     pub fn validate(&self) -> Result<(), PreferencesError> {
+        let instruction_limit = if MeetingContextPreset::from_id(self.id).is_some() {
+            MeetingContextPreset::MAX_INSTRUCTIONS_BYTES
+        } else {
+            8_192
+        };
         if self.name.trim().is_empty()
             || self.name.len() > 120
             || self.role.len() > 2_048
@@ -506,7 +628,7 @@ impl UserProfile {
             || self.project_context.len() > 16_384
             || self.answer_preferences.len() > 4_096
             || self.vocabulary.len() > 8_192
-            || self.custom_instructions.len() > 8_192
+            || self.custom_instructions.len() > instruction_limit
             || self.imported_context.len() > 131_072
         {
             return Err(PreferencesError::ProfileTooLarge);
@@ -587,8 +709,10 @@ impl UserProfile {
             score: usize,
         }
         let mut candidates = Vec::new();
+        let is_meeting_preset = MeetingContextPreset::from_id(self.id).is_some();
         for (label, field, priority) in fields {
-            for line in field.split('\n') {
+            let keep_together = is_meeting_preset && label == "User custom instructions";
+            for line in field.split(|c| c == '\n' && !keep_together) {
                 let text = line.trim();
                 if text.is_empty() {
                     continue;
