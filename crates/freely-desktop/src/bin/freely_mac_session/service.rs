@@ -15,8 +15,8 @@ use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     CredentialStoreError, GrokBuildError, LlmError, LlmEventStream, LlmProviding, LlmRequest,
-    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
-    XaiConfiguration,
+    LocalAnswerConfiguration, LocalAnswerConnection, OAuthTokenClient, SelectedLlmProvider,
+    SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
@@ -27,7 +27,7 @@ use freely_mac_host::protocol::{
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::CoreMlProcessEngine;
-use freely_storage::{AppPreferences, ConnectionMethod, SystemAudioScope};
+use freely_storage::{AppPreferences, ConnectionMethod, DesktopSettingsStore, SystemAudioScope};
 use freely_stt::{ModelInstaller, SingleModelWorker, SpeechEngine};
 use native_capture::{AudioAuthorization, NativeCapture};
 use objc2::rc::autoreleasepool;
@@ -218,14 +218,39 @@ impl PreparedSession {
                 false,
             )
         } else {
-            let preferences = read_application_preferences(&directory)
-                .context("Could not load Freely settings")?;
-            let (provider, use_grok_build) = live_provider(
-                &preferences,
-                &bundle,
-                &directory,
-                ui.keychain_interaction.clone(),
-            );
+            let (preferences, local_answer) = if DESKTOP_RELEASE {
+                let settings = DesktopSettingsStore::new(&directory)
+                    .read_existing()
+                    .context("Could not load Freely settings")?;
+                (settings.preferences, settings.local_answer)
+            } else {
+                (
+                    read_application_preferences(&directory)
+                        .context("Could not load Freely preferences")?,
+                    None,
+                )
+            };
+            let (provider, use_grok_build) = match local_answer {
+                Some(settings) => {
+                    let connection =
+                        LocalAnswerConnection::new(settings.profile, &settings.endpoint, None);
+                    let configuration = LocalAnswerConfiguration::new(settings.model);
+                    let make_provider: ProviderFactory =
+                        Arc::new(move |_, budget, _| match &connection {
+                            Ok(connection) => {
+                                Arc::new(connection.provider(configuration.clone(), budget))
+                            }
+                            Err(error) => Arc::new(UnavailableProvider(error.clone().into())),
+                        });
+                    (make_provider, false)
+                }
+                None => live_provider(
+                    &preferences,
+                    &bundle,
+                    &directory,
+                    ui.keychain_interaction.clone(),
+                ),
+            };
             (
                 preferences,
                 Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
