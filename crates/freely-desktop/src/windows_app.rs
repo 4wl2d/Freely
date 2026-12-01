@@ -157,6 +157,7 @@ fn headless_privacy_command(
 fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore) -> Result<()> {
     let is_smoke = smoke_output.is_some();
     let visible = !owner.mode().is_hidden();
+    freely_platform_win::screen_capture::set_screen_captures_blocked(!visible);
     let runtime = if is_smoke {
         None
     } else {

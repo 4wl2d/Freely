@@ -4,7 +4,7 @@ use super::display_share_control::{
 };
 use super::SetupWindow;
 use anyhow::{bail, Result};
-use freely_platform_win::screen_capture::presentations_drained;
+use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
 use freely_storage::{DisplayShareMode, DisplayShareStore};
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -130,6 +130,7 @@ impl SetupWindow {
                 return;
             }
         }
+        set_screen_captures_blocked(true);
         guard.set_blocked(true);
         owner.notice = None;
         owner.confirming = false;
@@ -299,6 +300,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
                 {
                     return Err(ControlFailure::Rejected);
                 }
+                set_screen_captures_blocked(false);
                 owner.notice = None;
                 cx.notify();
                 Ok(())
@@ -340,7 +342,7 @@ impl NativeStatus {
         let reason = if self.mode == DisplayShareMode::Active {
             if self.dialog_open {
                 Some(Reason::DialogOpen)
-            } else if !presentations_drained() {
+            } else if !screen_captures_drained() {
                 Some(Reason::PresentationDraining)
             } else {
                 match display_share::verify_hidden() {
