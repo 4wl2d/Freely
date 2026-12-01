@@ -3,9 +3,9 @@ use freely_audio::monotonic_uptime_seconds;
 use freely_core::{
     AnswerLifecycle, AnswerPresentation, AnswerStyle, AppError, AppErrorCategory, AppErrorDomain,
     AudioSource, ContextConfiguration, ContextTask, ConversationEngine, ConversationUpdate,
-    GenerationFence, GenerationIdentity, IntentHeuristics, QuestionId, QuestionState,
-    QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate, SummaryRequest,
-    TokenUsage, TurnId,
+    GenerationFence, GenerationIdentity, IntentHeuristics, MeetingPeriod, QuestionId,
+    QuestionState, QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate,
+    SummaryRequest, TokenUsage, TurnId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -156,6 +156,7 @@ struct GenState {
     last_ui_update: f64,
     active_question_end: Option<f64>,
     active_context_id: Option<Uuid>,
+    completed_summary: Option<(GenerationIdentity, MeetingPeriod)>,
 }
 
 /// Owns foreground generation fencing, speculation admission, context/screen invalidation,
@@ -241,6 +242,7 @@ impl GenerationCoordinator {
                 last_ui_update: 0.0,
                 active_question_end: None,
                 active_context_id: None,
+                completed_summary: None,
             }),
         })
     }
@@ -1045,6 +1047,9 @@ impl GenerationCoordinator {
                                 usage.and_then(Self::core_usage),
                                 None,
                             );
+                            if let ContextTask::Summary(period) = intent.task {
+                                st.completed_summary = Some((identity, period));
+                            }
                             st.diagnostics.status = "Completed".to_string();
                             if !intent.visual.is_requested() {
                                 if let Some(answer) = st
@@ -1470,6 +1475,7 @@ impl GenerationCoordinator {
         st.output_identity = None;
         st.output_pending.clear();
         st.active_context_id = None;
+        st.completed_summary = None;
         if clear_pending {
             st.pending = None;
         }
@@ -1527,10 +1533,17 @@ impl GenerationCoordinator {
     }
 
     fn publish_answer(&self, st: &GenState) {
+        let summary_period = st.completed_summary.and_then(|(identity, period)| {
+            st.presentation
+                .displayed()
+                .filter(|answer| answer.identity == identity)
+                .map(|_| period)
+        });
         self.slices.answer.send_replace(AnswerSlice {
             presentation: st.presentation.clone(),
             diagnostics: st.diagnostics.clone(),
             speculation: st.speculation_diag,
+            summary_period,
         });
     }
 

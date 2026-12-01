@@ -473,10 +473,24 @@ async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_di
             assert!(request.trusted_instructions.contains("00:00–"));
             assert!(!request.selected_context.contains("private planning note"));
             assert!(!request.selected_context.contains("Private fact"));
+            assert!(slices.answer.borrow().completed_summary().is_none());
+            events
+                .send(Ok(LlmEvent::TextDelta("Решение по отчёту.".into())))
+                .await
+                .unwrap();
         }
         events.send(Ok(LlmEvent::Completed)).await.unwrap();
+        if action == QuickAction::Summary {
+            eventually(|| slices.answer.borrow().completed_summary().is_some()).await;
+        }
     }
+    let answer = slices.answer.borrow();
+    let (period, text) = answer.completed_summary().expect("completed summary");
+    assert!(period.label().starts_with("00:00–"));
+    assert_eq!(text, "Решение по отчёту.");
+    drop(answer);
     coordinator.stop().await;
+    assert!(slices.answer.borrow().completed_summary().is_none());
 }
 
 #[tokio::test]

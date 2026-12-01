@@ -1,5 +1,7 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, API_PROVIDERS, PAGE_SIZE, PROFILES};
-use super::{model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow, SourceChooser};
+use super::{
+    model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
+};
 use freely_app::QuickAction;
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_storage::{InterfaceLanguage, SystemAudioScope};
@@ -663,6 +665,9 @@ fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) ->
 }
 
 fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+    if live.confirm_end {
+        return render_end_confirmation(live, style, cx);
+    }
     let status = &live.status;
     let elapsed = status.elapsed_seconds.max(0.0) as u64;
     let phase = match status.phase {
@@ -736,10 +741,12 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                     },
                 )
                 .when(
-                    live.transcript
-                        .segments
-                        .iter()
-                        .any(|segment| segment.finality == TranscriptFinality::Final),
+                    !live.saving
+                        && live
+                            .transcript
+                            .segments
+                            .iter()
+                            .any(|segment| segment.finality == TranscriptFinality::Final),
                     |actions| {
                         actions.child(style.control(
                             cx,
@@ -755,7 +762,7 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                     "end",
                     style.t("End meeting", "Завершить встречу"),
                     true,
-                    SetupWindow::end_meeting,
+                    SetupWindow::offer_end,
                 )),
         )
         .child(
@@ -782,6 +789,85 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                         )
                 })),
         )
+}
+
+fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let card = style.box_().child(
+        div()
+            .text_xl()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(style.t("End meeting", "Завершить встречу")),
+    );
+    if live.saving {
+        return card
+            .child(style.muted(style.t("Saving the meeting file…", "Сохраняем файл встречи…")));
+    }
+    let has_transcript = live
+        .transcript
+        .segments
+        .iter()
+        .any(|segment| segment.finality == TranscriptFinality::Final);
+    let has_summary = live.answer.completed_summary().is_some();
+    let choices = [
+        (
+            MeetingFile::Transcript,
+            false,
+            has_transcript,
+            style.t("Save transcript as TXT", "Сохранить транскрипт в TXT"),
+        ),
+        (
+            MeetingFile::Transcript,
+            true,
+            has_transcript,
+            style.t(
+                "Save transcript as Markdown",
+                "Сохранить транскрипт в Markdown",
+            ),
+        ),
+        (
+            MeetingFile::Summary,
+            false,
+            has_summary,
+            style.t("Save summary as TXT", "Сохранить итоги в TXT"),
+        ),
+        (
+            MeetingFile::Summary,
+            true,
+            has_summary,
+            style.t("Save summary as Markdown", "Сохранить итоги в Markdown"),
+        ),
+    ];
+    card.children(
+        choices
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, _, available, _))| *available)
+            .map(|(index, (kind, markdown, _, label))| {
+                style.control(cx, ("end-export", index), label, false, move |view, cx| {
+                    view.save_meeting_file(kind, markdown, true, cx);
+                })
+            }),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(style.control(
+                cx,
+                "end-discard",
+                style.t("End without saving", "Завершить без сохранения"),
+                true,
+                SetupWindow::end_meeting,
+            ))
+            .child(style.control(
+                cx,
+                "end-continue",
+                style.t("Continue meeting", "Продолжить встречу"),
+                false,
+                SetupWindow::continue_meeting,
+            )),
+    )
 }
 
 fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {

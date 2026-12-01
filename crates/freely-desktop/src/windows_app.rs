@@ -170,6 +170,14 @@ struct LiveMeeting {
     hotkey: Option<hotkey::HintHotkey>,
     question: Option<QuestionComposer>,
     last_request: Option<AnswerRequest>,
+    confirm_end: bool,
+    saving: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MeetingFile {
+    Transcript,
+    Summary,
 }
 
 struct QuestionComposer {
@@ -280,7 +288,7 @@ impl SetupWindow {
         };
         if desktop.stopping || desktop.meeting.is_some() {
             desktop.close_after_stop = Some(window.window_handle());
-            self.end_meeting(cx);
+            self.offer_end(cx);
             return false;
         }
         true
@@ -490,6 +498,8 @@ impl SetupWindow {
             hotkey,
             question,
             last_request: None,
+            confirm_end: false,
+            saving: false,
         });
         if let Some(mut receiver) = receiver {
             let owner = owner.clone();
@@ -565,6 +575,13 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
+        if desktop
+            .meeting
+            .as_ref()
+            .is_some_and(|meeting| meeting.saving)
+        {
+            return;
+        }
         let Some(active) = desktop.meeting.take() else {
             return;
         };
@@ -673,58 +690,135 @@ impl SetupWindow {
     }
 
     fn save_transcript(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self
+        self.save_meeting_file(MeetingFile::Transcript, false, false, cx);
+    }
+
+    fn offer_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(active) = self
             .desktop
-            .as_ref()
-            .and_then(|desktop| desktop.meeting.as_ref())
-            .and_then(|active| active.status.session_id)
-        else {
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            active.confirm_end = true;
+            cx.notify();
+        }
+    }
+
+    fn continue_meeting(&mut self, cx: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            if let Some(active) = desktop.meeting.as_mut().filter(|meeting| !meeting.saving) {
+                active.confirm_end = false;
+                desktop.close_after_stop = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_meeting_file(
+        &mut self,
+        kind: MeetingFile,
+        markdown: bool,
+        end_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        let selection = cx.prompt_for_new_path(Path::new(""), Some("Freely transcript.txt"));
+        let Some(active) = desktop.meeting.as_mut().filter(|active| !active.saving) else {
+            return;
+        };
+        let Some(session_id) = active.status.session_id else {
+            return;
+        };
+        active.saving = true;
+        let stem = match kind {
+            MeetingFile::Transcript => "Freely transcript",
+            MeetingFile::Summary => "Freely summary",
+        };
+        let extension = if markdown { "md" } else { "txt" };
+        let name = format!("{stem}.{extension}");
+        let selection = cx.prompt_for_new_path(Path::new(""), Some(&name));
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = async {
                 let Some(path) = selection.await?? else {
-                    return Ok(());
+                    return Ok(false);
                 };
-                let launch = this.update(cx, |this, _| {
-                    let desktop = this.desktop.as_ref()?;
-                    let active = desktop.meeting.as_ref()?;
-                    if active.status.session_id != Some(session_id) {
-                        return None;
-                    }
-                    let markdown = path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-                    let text = format_transcript(&active.transcript.segments, markdown);
-                    Some((desktop.runtime.clone(), text))
-                })?;
-                if let Some((runtime, text)) = launch {
-                    runtime
-                        .spawn(async move {
-                            let mut file = tokio::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(path)
-                                .await?;
-                            file.write_all(text.as_bytes()).await?;
-                            file.sync_all().await
-                        })
-                        .await??;
-                }
-                Ok::<_, anyhow::Error>(())
+                let markdown = path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+                let (runtime, text) = this.update(cx, |this, _| {
+                    let desktop = this.desktop.as_ref().context("Meeting unavailable")?;
+                    let active = desktop
+                        .meeting
+                        .as_ref()
+                        .filter(|active| active.status.session_id == Some(session_id))
+                        .context("Meeting unavailable")?;
+                    let slices = active.meeting.slices();
+                    let text = match kind {
+                        MeetingFile::Transcript => {
+                            format_transcript(&slices.transcript.borrow().segments, markdown)
+                        }
+                        MeetingFile::Summary => {
+                            let answer = slices.answer.borrow();
+                            let (period, text) = answer
+                                .completed_summary()
+                                .context("Run Summary again before saving")?;
+                            format_summary(period, text, markdown)
+                        }
+                    };
+                    Ok::<_, anyhow::Error>((desktop.runtime.clone(), text))
+                })??;
+                runtime
+                    .spawn(async move {
+                        let mut file = tokio::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(path)
+                            .await?;
+                        file.write_all(text.as_bytes()).await?;
+                        file.sync_all().await
+                    })
+                    .await??;
+                Ok::<_, anyhow::Error>(true)
             }
             .await;
-            if let Err(error) = result {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(desktop) = this.desktop.as_mut() {
-                        desktop.error = Some(error.to_string());
-                        cx.notify();
-                    }
-                });
-            }
+            let _ = this.update(cx, |this, cx| {
+                let Some(desktop) = this.desktop.as_mut() else {
+                    return;
+                };
+                let Some(active) = desktop
+                    .meeting
+                    .as_mut()
+                    .filter(|active| active.status.session_id == Some(session_id))
+                else {
+                    return;
+                };
+                active.saving = false;
+                match result {
+                    Ok(true) if end_after => this.end_meeting(cx),
+                    Err(error) => desktop.error = Some(error.to_string()),
+                    _ => {}
+                }
+                cx.notify();
+            });
         })
         .detach();
+    }
+}
+
+fn format_summary(period: freely_core::MeetingPeriod, answer: &str, markdown: bool) -> String {
+    let title = format!("Freely summary · {}", period.label());
+    let answer = answer.replace("\r\n", "\n").replace('\r', "\n");
+    if markdown {
+        let literal = answer
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("# {title}\n\n{literal}\n")
+    } else {
+        format!("{title}\n\n{answer}\n")
     }
 }
 
