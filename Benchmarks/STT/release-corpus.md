@@ -15,17 +15,24 @@ The selector uses AMI's manually assigned elicitation dialogue acts and retains 
 Place the annotation ZIP and three WAV files named in [the pinned manifest](release-ami-manifest.json) in a local data directory. Either annotation archive in the manifest can be used. The manifest pins the input sizes and digests and the digest of the generated reference. Keep the downloaded audio and the generated text in a local cache or outside the checkout. AMI corpus and annotations are attributed to the AMI Consortium, University of Edinburgh and partner institutions under CC BY 4.0. [Publisher downloads and license](https://groups.inf.ed.ac.uk/ami/download/) · [FluidInference mirror](https://huggingface.co/datasets/FluidInference/ami-corpus-mirror)
 
 ```sh
-kb run script-benchmarks-stt-run -- release-ami --data-dir /absolute/path/to/ami-inputs --output /absolute/path/to/ami-en-questions.json
+kb run project-script -- script-benchmarks-stt-prepare-release-ami \
+  --data-dir /absolute/path/to/ami-inputs \
+  --output /absolute/path/to/ami-en-questions.json \
+  --review-output /absolute/path/to/ami-en-review.json
 ```
 
 Use the generated timestamps with the named 16 kHz headset mixes. Record clean and noisy evaluation windows separately and identify the native timestamp and paint sources when reporting latency. The fixture verifies the provenance and timing bounds of positive references. Release scoring also requires explicit negative and ambiguous labels, the conversational Russian and mixed cohorts, and runs on the release candidates.
+
+The optional review index binds both the audio and annotation hashes and leaves decisions blank. Its 3,050 manual dialogue-act spans include 1,449 candidates for negative examples, such as backchannels and statements, and 431 candidates for ambiguous examples, such as fragments and acts marked Other. It also indexes 126 additional question-mark or elicitation spans for review, including short questions and requests without a question mark. Timed spans cover 75.58%–79.99% of each recording and 148 spans lack complete timing. The pinned archive's README lists the meetings with addressee annotations and excludes these three. Reply links describe an observed response.
+
+Review the full audio without consulting candidate outputs, including the gaps between annotated acts. Establish whose questions warrant help in each replay. Confirm positive questions, record clear negatives and mark intervals with uncertain intent or addressees as ambiguous. Transfer the reviewed labels into the automatic-help replay plan and mark the negative review complete only after checking continuous coverage.
 
 ## Corpus coverage
 
 | Track | Available reference | Required evidence |
 | --- | --- | --- |
 | EN2001a regression | The [original AMI manifest](corpus-manifest.json) pins one English meeting and the 300-second held-out split. | Keep the original AMI word profile and WER ≤24% gate. |
-| English questions | 133 positive questions from 11 speakers with pinned recording and annotation hashes. | Add negative and ambiguous utterances from the continuous recordings, including short questions and indirect requests. |
+| English questions | 133 positive questions from 11 speakers and a timestamped review index with pinned recording and annotation hashes. | Verify short questions, indirect requests, negatives and ambiguous intervals through continuous review. |
 | Russian read questions | 539 distinct Common Voice test clips and question prompts from 437 pseudonymous contributor codes. The reference digest is fixed. | Verify version-matched recording provenance and replay the clips for scripted Russian WER. |
 | Russian conversations | RINCO provides timed question diagnostics. DataHive offers a natural telephone speech pool for annotation. | Freeze at least 100 positive questions from at least 10 distinct speakers and label negative and ambiguous utterances. |
 | Mixed conversations | RUEG supplies examples of English insertions in elicited Russian narratives. CS-YODAS supplies a noncommercial collection of mined mixed-language samples. | Freeze a separate, appropriately licensed conversational track with question labels, word timings, and speaker IDs. Record language coverage within the track. |
