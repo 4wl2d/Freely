@@ -18,6 +18,8 @@ use url::Url;
 const KEY: &str = "synthetic-chunked-speech-key";
 const COMPATIBLE_MODEL: &str = "local-model/exact-id";
 const GROQ_MODEL: &str = "whisper-large-v3-turbo";
+const AZURE_PATH: &str = "/speechtotext/transcriptions:transcribe?api-version=2025-10-15";
+const AZURE_LOCALE: &str = "ru-RU";
 const LANGUAGE: &str = "ru";
 const SOURCE: AudioSource = AudioSource::SystemAudio;
 const EPOCH: SourceEpoch = SourceEpoch::new(9);
@@ -135,6 +137,13 @@ fn compatible(listener: &TcpListener, key: Option<&str>) -> ChunkedSpeechRecogni
     .unwrap()
 }
 
+fn azure(listener: &TcpListener) -> ChunkedSpeechRecognizer {
+    let mut recognizer =
+        ChunkedSpeechRecognizer::azure_fast("northeurope", AZURE_LOCALE.into(), KEY).unwrap();
+    recognizer.endpoint_override = Some(Url::parse(&endpoint(listener, AZURE_PATH)).unwrap());
+    recognizer
+}
+
 struct Exchange {
     socket: TcpStream,
     request_line: String,
@@ -164,7 +173,7 @@ impl Exchange {
             headers.insert(name.to_ascii_lowercase(), value.trim_start().to_owned());
         }
         let length: usize = headers["content-length"].parse().unwrap();
-        assert!((44..=512 * 1024).contains(&length));
+        assert!(length == 0 || (44..=512 * 1024).contains(&length));
         let mut body = vec![0; length];
         socket.read_exact(&mut body).await.unwrap();
         Self {
@@ -190,7 +199,10 @@ impl Exchange {
         assert!(!parts.contains_key("url"));
         assert!(parts.get("stream").is_none_or(|part| part.body == b"false"));
 
-        let file = &parts["file"];
+        Self::wav_pcm(&parts["file"])
+    }
+
+    fn wav_pcm(file: &Part<'_>) -> Vec<i16> {
         assert!(file.headers.contains("filename=\"utterance.wav\""));
         assert!(file
             .headers
@@ -419,6 +431,156 @@ async fn groq_uploads_after_silence_and_uses_reported_segment_bounds() {
     assert_time(segment.start_time, CAPTURE_START + 0.06);
     assert_time(segment.end_time, CAPTURE_START + 0.31);
     capture.stop().await;
+}
+
+#[test]
+fn azure_uses_only_the_explicit_supported_public_region_and_locale() {
+    for region in [
+        "centralus",
+        "NORTHEUROPE",
+        "",
+        "../eastus",
+        "eastus@other.test",
+    ] {
+        assert!(matches!(
+            ChunkedSpeechRecognizer::azure_fast(region, AZURE_LOCALE.into(), KEY),
+            Err(CloudSpeechError::Configuration)
+        ));
+    }
+    for locale in ["", "auto", "ru", "ru--RU", "ru_RU", "ru-RU\n"] {
+        assert!(matches!(
+            ChunkedSpeechRecognizer::azure_fast("northeurope", locale.into(), KEY),
+            Err(CloudSpeechError::Configuration)
+        ));
+    }
+    assert!(matches!(
+        ChunkedSpeechRecognizer::azure_fast("northeurope", AZURE_LOCALE.into(), "invalid key"),
+        Err(CloudSpeechError::Authentication)
+    ));
+    let recognizer =
+        ChunkedSpeechRecognizer::azure_fast("northeurope", AZURE_LOCALE.into(), KEY).unwrap();
+    assert_eq!(
+        recognizer.endpoint(),
+        format!("https://northeurope.api.cognitive.microsoft.com{AZURE_PATH}")
+    );
+    assert_eq!(
+        recognizer.model_id(),
+        super::AZURE_FAST_TRANSCRIPTION_PROFILE_ID
+    );
+    assert_eq!(recognizer.language(), Some(AZURE_LOCALE));
+    assert!(recognizer.authorization.as_ref().unwrap().is_sensitive());
+    assert_eq!(
+        recognizer.timing().time_origin,
+        ChunkedSpeechTimeOrigin::ProviderSegments
+    );
+}
+
+#[tokio::test]
+async fn azure_validates_credentials_without_uploading_audio() {
+    let listener = listener().await;
+    let recognizer = azure(&listener);
+    let server = async {
+        let exchange = Exchange::accept(&listener).await;
+        assert_eq!(
+            exchange.request_line.trim_end(),
+            "POST /sts/v1.0/issueToken HTTP/1.1"
+        );
+        assert_eq!(exchange.headers["ocp-apim-subscription-key"], KEY);
+        assert_eq!(
+            exchange.headers["content-type"],
+            "application/x-www-form-urlencoded"
+        );
+        assert!(!exchange.headers.contains_key("authorization"));
+        assert!(exchange.body.is_empty());
+        exchange.reply(200, "", "synthetic-unused-token").await;
+    };
+    let (result, ()) =
+        within(async { tokio::join!(recognizer.verify_azure_fast_credentials(), server) }).await;
+    assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
+async fn azure_uploads_a_completed_wav_with_its_locale_and_maps_phrase_times() {
+    let listener = listener().await;
+    let mut capture = Capture::start(azure(&listener));
+    capture.offer(0, VOICED_FRAMES, 0.125);
+    assert!(timeout(QUIET_DEADLINE, listener.accept()).await.is_err());
+    assert!(capture.events.is_empty());
+
+    assert!(capture.pipeline.finalize_utterance());
+    let exchange = within(Exchange::accept(&listener)).await;
+    assert_eq!(
+        exchange.request_line.trim_end(),
+        format!("POST {AZURE_PATH} HTTP/1.1")
+    );
+    assert_eq!(exchange.headers["ocp-apim-subscription-key"], KEY);
+    assert!(!exchange.headers.contains_key("authorization"));
+    let parts = exchange.multipart();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        Exchange::wav_pcm(&parts["audio"]),
+        vec![4096; VOICED_FRAMES * FRAME_SAMPLES]
+    );
+    let definition: serde_json::Value = serde_json::from_slice(parts["definition"].body).unwrap();
+    assert_eq!(
+        definition,
+        serde_json::json!({"locales": [AZURE_LOCALE], "profanityFilterMode": "None"})
+    );
+    within(exchange.reply(
+        200,
+        "Content-Type: application/json\r\n",
+        r#"{
+          "durationMilliseconds":400,
+          "combinedPhrases":[{"text":"Проверка. Готово."}],
+          "phrases":[
+            {"locale":"ru-RU","text":"Проверка.","offsetMilliseconds":60,"durationMilliseconds":140},
+            {"locale":"ru-RU","text":"Готово.","offsetMilliseconds":260,"durationMilliseconds":100}
+          ]
+        }"#,
+    ))
+    .await;
+    let segment = capture.next_final().await;
+    assert_eq!(segment.text, "Проверка. Готово.");
+    assert_time(segment.start_time, CAPTURE_START + 0.06);
+    assert_time(segment.end_time, CAPTURE_START + 0.36);
+    capture.stop().await;
+}
+
+#[test]
+fn azure_silence_is_empty_and_timestamps_cannot_escape_the_uploaded_wav() {
+    use super::azure::decode;
+    assert_eq!(
+        decode(br#"{"combinedPhrases":[],"phrases":[]}"#, 0.4),
+        Ok(None)
+    );
+    for times in [
+        r#"[]"#,
+        r#"[{"offsetMilliseconds":401,"durationMilliseconds":100}]"#,
+        r#"[{"offsetMilliseconds":300,"durationMilliseconds":200}]"#,
+        r#"[{"offsetMilliseconds":-1,"durationMilliseconds":2}]"#,
+    ] {
+        let response = format!(r#"{{"combinedPhrases":[{{"text":"fixture"}}],"phrases":{times}}}"#);
+        assert_eq!(
+            decode(response.as_bytes(), 0.4),
+            Err(CloudSpeechError::Protocol)
+        );
+    }
+}
+
+#[tokio::test]
+async fn azure_protects_the_resource_key_and_audio_when_origin_redirects() {
+    let origin = listener().await;
+    let redirected = listener().await;
+    let capture = Capture::start(azure(&origin));
+    capture.complete_speech();
+    let exchange = within(Exchange::accept(&origin)).await;
+    let location = format!("Location: {}\r\n", endpoint(&redirected, AZURE_PATH));
+    within(exchange.reply(307, &location, "")).await;
+    capture
+        .expect_failure(CloudSpeechError::RedirectDenied)
+        .await;
+    assert!(timeout(QUIET_DEADLINE, redirected.accept()).await.is_err());
+    assert!(timeout(QUIET_DEADLINE, origin.accept()).await.is_err());
 }
 
 #[tokio::test]

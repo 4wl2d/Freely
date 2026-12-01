@@ -21,6 +21,9 @@ use std::{
 use tokio::sync::mpsc;
 use url::{Host, Url};
 
+mod azure;
+pub use azure::{AZURE_FAST_TRANSCRIPTION_PROFILE_ID, AZURE_FAST_TRANSCRIPTION_REGIONS};
+
 #[cfg(test)]
 mod tests;
 mod utterance;
@@ -38,6 +41,7 @@ const TIMESTAMP_ROUNDING_SECS: f64 = 0.050;
 pub enum ChunkedSpeechProfile {
     Groq,
     OpenAiCompatible,
+    AzureFast,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,13 +119,23 @@ impl ChunkedSpeechRecognizer {
             || model_id.len() > 256
             || model_id.trim() != model_id
             || model_id.chars().any(char::is_control)
-            || language.as_ref().is_some_and(|code| {
-                code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_lowercase())
-            })
+            || match profile {
+                ChunkedSpeechProfile::AzureFast => {
+                    !language.as_deref().is_some_and(azure::valid_locale)
+                }
+                _ => language.as_ref().is_some_and(|code| {
+                    code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_lowercase())
+                }),
+            }
         {
             return Err(CloudSpeechError::Configuration);
         }
-        let authorization = api_key.map(bearer).transpose()?;
+        let authorization = match profile {
+            ChunkedSpeechProfile::AzureFast => Some(azure::resource_key(
+                api_key.ok_or(CloudSpeechError::Authentication)?,
+            )?),
+            _ => api_key.map(bearer).transpose()?,
+        };
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -169,7 +183,9 @@ impl ChunkedSpeechRecognizer {
             ),
             request_timeout: REQUEST_TIMEOUT,
             time_origin: match self.profile {
-                ChunkedSpeechProfile::Groq => ChunkedSpeechTimeOrigin::ProviderSegments,
+                ChunkedSpeechProfile::Groq | ChunkedSpeechProfile::AzureFast => {
+                    ChunkedSpeechTimeOrigin::ProviderSegments
+                }
                 ChunkedSpeechProfile::OpenAiCompatible => ChunkedSpeechTimeOrigin::CaptureWindow,
             },
         }
@@ -184,30 +200,22 @@ impl ChunkedSpeechRecognizer {
             .file_name("utterance.wav")
             .mime_str("audio/wav")
             .map_err(|_| CloudSpeechError::Configuration)?;
-        let mut form = Form::new()
-            .part("file", file)
-            .text("model", self.model_id.clone())
-            .text(
-                "response_format",
-                match self.profile {
-                    ChunkedSpeechProfile::Groq => "verbose_json",
-                    ChunkedSpeechProfile::OpenAiCompatible => "json",
-                },
-            );
-        if let Some(language) = &self.language {
-            form = form.text("language", language.clone());
-        }
-        let endpoint = &self.endpoint;
-        #[cfg(test)]
-        let endpoint = self.endpoint_override.as_ref().unwrap_or(endpoint);
-        let mut request = self
+        let form = match self.profile {
+            ChunkedSpeechProfile::AzureFast => azure::multipart(
+                file,
+                self.language
+                    .as_deref()
+                    .ok_or(CloudSpeechError::Configuration)?,
+            ),
+            ChunkedSpeechProfile::Groq => self.openai_multipart(file, "verbose_json"),
+            ChunkedSpeechProfile::OpenAiCompatible => self.openai_multipart(file, "json"),
+        };
+        let request = self
             .client
-            .post(endpoint.clone())
+            .post(self.request_endpoint().clone())
             .header(ACCEPT, "application/json");
-        if let Some(value) = &self.authorization {
-            request = request.header(AUTHORIZATION, value.clone());
-        }
-        let response = request
+        let response = self
+            .authenticate(request)
             .multipart(form)
             .send()
             .await
@@ -215,8 +223,12 @@ impl ChunkedSpeechRecognizer {
         if !response.status().is_success() {
             return Err(status_error(response.status().as_u16()));
         }
-        let result: Transcription = serde_json::from_slice(&bounded_response(response).await?)
-            .map_err(|_| CloudSpeechError::Protocol)?;
+        let body = bounded_response(response).await?;
+        if self.profile == ChunkedSpeechProfile::AzureFast {
+            return azure::decode(&body, duration);
+        }
+        let result: Transcription =
+            serde_json::from_slice(&body).map_err(|_| CloudSpeechError::Protocol)?;
         let text = result.text.trim();
         if text.is_empty() {
             return Ok(None);
@@ -224,11 +236,42 @@ impl ChunkedSpeechRecognizer {
         if text.len() > MAX_TRANSCRIPT_BYTES {
             return Err(CloudSpeechError::Protocol);
         }
-        let (start, end) = match self.profile {
-            ChunkedSpeechProfile::Groq => provider_bounds(&result.segments, duration)?,
-            ChunkedSpeechProfile::OpenAiCompatible => (0.0, duration),
+        let (start, end) = if self.profile == ChunkedSpeechProfile::Groq {
+            provider_bounds(result.segments, duration)?
+        } else {
+            (0.0, duration)
         };
         Ok(Some((text.to_owned(), start, end)))
+    }
+
+    fn openai_multipart(&self, file: Part, format: &'static str) -> Form {
+        let mut form = Form::new()
+            .part("file", file)
+            .text("model", self.model_id.clone())
+            .text("response_format", format);
+        if let Some(language) = &self.language {
+            form = form.text("language", language.clone());
+        }
+        form
+    }
+
+    fn request_endpoint(&self) -> &Url {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.endpoint_override {
+            return endpoint;
+        }
+        &self.endpoint
+    }
+
+    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let Some(value) = &self.authorization else {
+            return request;
+        };
+        let name = match self.profile {
+            ChunkedSpeechProfile::AzureFast => azure::RESOURCE_KEY_HEADER,
+            _ => AUTHORIZATION,
+        };
+        request.header(name, value.clone())
     }
 
     async fn consume(
@@ -338,10 +381,11 @@ struct SegmentTime {
 }
 
 fn provider_bounds(
-    segments: &[SegmentTime],
+    segments: impl IntoIterator<Item = SegmentTime>,
     duration: f64,
 ) -> Result<(f64, f64), CloudSpeechError> {
-    let start = segments.first().ok_or(CloudSpeechError::Protocol)?.start;
+    let mut segments = segments.into_iter().peekable();
+    let start = segments.peek().ok_or(CloudSpeechError::Protocol)?.start;
     let mut previous = start;
     let mut end = start;
     for segment in segments {
