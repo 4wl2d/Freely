@@ -62,9 +62,11 @@ on run argv
         set guestDrives to {{removable:true, interface:USB, source:windowsISO}, {guest size:81920, raw:false, interface:NVMe}, toolsDrive}
         set guestNetwork to {{hardware:"virtio-net-pci", mode:shared}}
         set guestDisplay to {{hardware:"virtio-ramfb-gl", dynamic resolution:false, native resolution:false}}
+        -- The installed dictionary resolves "serial ports" to the serial-port class (SeRi).
+        -- SrPt is the QEMU configuration property code.
         set guestConfig to {name:guestName, architecture:"aarch64", machine:"virt", hypervisor:true, ¬
             cpu cores:4, memory:8192, uefi:true, tpm:true, rtc local time:true, ¬
-            drives:guestDrives, network interfaces:guestNetwork, displays:guestDisplay, serial ports:{}}
+            drives:guestDrives, network interfaces:guestNetwork, displays:guestDisplay, «class SrPt»:{}}
         set guest to make new virtual machine with properties {backend:qemu, configuration:guestConfig}
         return id of guest
     end tell
