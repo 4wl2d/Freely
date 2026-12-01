@@ -3,6 +3,7 @@ use super::chatgpt_settings;
 use super::context_settings::{self, ContextSettings};
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
+use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
 use super::presentation::{self, active_phase, completed_answer};
 use super::screen_context;
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
@@ -205,6 +206,7 @@ impl Render for SetupWindow {
             && self.grok_build_settings.is_none()
             && self.speech_setup.is_none()
             && self.speech_consent.is_none()
+            && self.hint_shortcut_editor.is_none()
             && self.pending_plan_start.is_none()
             && self
                 .desktop
@@ -235,7 +237,9 @@ impl Render for SetupWindow {
                     .when(compact, |panel| panel.px_3().py_2())
                     .when(!compact, |panel| panel.p_6())
                     .when_some(
-                        live.filter(|_| !compact && !confirming_end),
+                        live.filter(|_| {
+                            !compact && !confirming_end && self.hint_shortcut_editor.is_none()
+                        }),
                         |panel, live| panel.track_scroll(&live.panel_scroll),
                     )
                     .when_some(
@@ -368,50 +372,63 @@ fn render_desktop(
     {
         return context_settings::render(settings, style, cx);
     }
-    let content = match desktop.meeting.as_ref() {
-        Some(live) => render_meeting(live, view.context_settings.as_ref(), style, cx),
-        None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
-        None if view.pending_plan_start.is_some() => style
-            .box_()
-            .child(
-                style.muted(if desktop.settings.grok_build_answer.is_some() {
-                    style.t(
-                        "Checking the selected Grok Build model…",
-                        "Проверяем выбранную модель Grok Build…",
-                    )
-                } else {
-                    style.t(
-                        "Checking the selected ChatGPT account and model…",
-                        "Проверяем выбранный аккаунт ChatGPT и модель…",
-                    )
-                }),
-            )
-            .when_some(selected_answer(desktop, style), |panel, model| {
-                panel.child(style.muted(model))
-            })
-            .child(style.control(
-                cx,
-                "cancel-plan-start",
-                style.t("Cancel start", "Отменить запуск"),
-                false,
-                SetupWindow::cancel_pending_plan_start,
-            )),
-        None => match (
-            &view.chatgpt_settings,
-            &view.grok_build_settings,
-            &view.speech_consent,
-            &view.speech_setup,
-            &view.answer_setup,
-        ) {
-            (Some(settings), _, _, _, _) => chatgpt_settings::render(settings, style, cx),
-            (_, Some(settings), _, _, _) => {
-                grok_build_settings::render(desktop, settings, style, cx)
+    let shortcut_editor = view.hint_shortcut_editor.as_ref().filter(|_| {
+        !desktop.stopping
+            && desktop
+                .meeting
+                .as_ref()
+                .is_none_or(|live| !live.confirm_end)
+    });
+    let content = if let Some(editor) = shortcut_editor {
+        render_hint_shortcut_editor(desktop, editor, style, cx)
+    } else {
+        match desktop.meeting.as_ref() {
+            Some(live) => render_meeting(live, view.context_settings.as_ref(), style, cx),
+            None if desktop.stopping => {
+                div().child(style.t("Ending meeting…", "Завершаем встречу…"))
             }
-            (_, _, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
-            (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
-            (_, _, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
-            _ => render_setup(desktop, view.local_model_options_open, style, cx),
-        },
+            None if view.pending_plan_start.is_some() => style
+                .box_()
+                .child(
+                    style.muted(if desktop.settings.grok_build_answer.is_some() {
+                        style.t(
+                            "Checking the selected Grok Build model…",
+                            "Проверяем выбранную модель Grok Build…",
+                        )
+                    } else {
+                        style.t(
+                            "Checking the selected ChatGPT account and model…",
+                            "Проверяем выбранный аккаунт ChatGPT и модель…",
+                        )
+                    }),
+                )
+                .when_some(selected_answer(desktop, style), |panel, model| {
+                    panel.child(style.muted(model))
+                })
+                .child(style.control(
+                    cx,
+                    "cancel-plan-start",
+                    style.t("Cancel start", "Отменить запуск"),
+                    false,
+                    SetupWindow::cancel_pending_plan_start,
+                )),
+            None => match (
+                &view.chatgpt_settings,
+                &view.grok_build_settings,
+                &view.speech_consent,
+                &view.speech_setup,
+                &view.answer_setup,
+            ) {
+                (Some(settings), _, _, _, _) => chatgpt_settings::render(settings, style, cx),
+                (_, Some(settings), _, _, _) => {
+                    grok_build_settings::render(desktop, settings, style, cx)
+                }
+                (_, _, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
+                (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
+                (_, _, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
+                _ => render_setup(desktop, view.local_model_options_open, style, cx),
+            },
+        }
     };
     div()
         .flex()
@@ -590,6 +607,13 @@ fn render_setup(
                     SetupWindow::open_answers,
                 )),
         )
+        .child(style.window_control(
+            cx,
+            "hint-shortcut-settings",
+            format!("{} · {}", style.t("Hint shortcut", "Клавиши подсказки"), configured_hint_label(desktop, style)),
+            false,
+            SetupWindow::open_hint_shortcuts,
+        ))
         .when(desktop.can_start(), |container| {
             container.child(style.window_control(
                 cx,
@@ -1763,6 +1787,127 @@ fn elapsed_label(status: &SessionStatusSlice) -> String {
     format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
 }
 
+fn configured_hint_label(desktop: &Desktop, style: Style) -> String {
+    let choice = desktop.meeting.as_ref().map_or_else(
+        || hotkey::configured_hint(&desktop.settings),
+        |live| live.hotkey_chord,
+    );
+    match choice {
+        None => style.t("Off", "Выкл.").into(),
+        Some(chord) => hotkey::label(chord).unwrap_or_else(|| {
+            style
+                .t("Unsupported shortcut", "Неподдерживаемое сочетание")
+                .into()
+        }),
+    }
+}
+
+fn hint_issue_message(issue: HintShortcutIssue, style: Style) -> &'static str {
+    match issue {
+        HintShortcutIssue::Unsupported => style.t(
+            "This shortcut is unavailable on Windows. Choose one of the supported combinations.",
+            "Это сочетание недоступно в Windows. Выберите одно из поддерживаемых сочетаний.",
+        ),
+        HintShortcutIssue::InUse => style.t(
+            "Windows reports that this shortcut is already in use. Choose another combination or use the Hint button.",
+            "Windows сообщает, что сочетание уже занято. Выберите другое или нажмите «Подсказать».",
+        ),
+        HintShortcutIssue::Unavailable => style.t(
+            "Windows could not activate the shortcut. Retry or use the Hint button.",
+            "Не удалось включить сочетание в Windows. Повторите попытку или нажмите «Подсказать».",
+        ),
+        HintShortcutIssue::AlreadyAssigned => style.t(
+            "This shortcut is assigned to another Freely action. Choose another combination.",
+            "Это сочетание назначено другому действию Freely. Выберите другое.",
+        ),
+        HintShortcutIssue::SettingsChanged => style.t(
+            "The saved shortcut changed. Reopen these settings before saving.",
+            "Сохранённое сочетание изменилось. Откройте настройки заново.",
+        ),
+        HintShortcutIssue::SaveFailed => style.t(
+            "Could not save the shortcut. Review the settings and try again.",
+            "Не удалось сохранить сочетание. Проверьте настройки и повторите попытку.",
+        ),
+    }
+}
+
+fn render_hint_shortcut_editor(
+    desktop: &Desktop,
+    editor: &HintShortcutEditor,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let current = configured_hint_label(desktop, style);
+    let active_issue = desktop.meeting.as_ref().and_then(|live| live.hotkey_issue);
+    style
+        .box_()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(style.t("Hint shortcut", "Клавиши подсказки")),
+        )
+        .child(style.muted(format!(
+            "{} · {current}",
+            style.t("Current assignment", "Текущее сочетание")
+        )))
+        .when_some(editor.issue.or(active_issue), |card, issue| {
+            card.child(style.muted(hint_issue_message(issue, style)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(hotkey::choices().enumerate().filter_map(|(index, chord)| {
+                    Some(style.control(
+                        cx,
+                        ("hint-shortcut-choice", index),
+                        hotkey::label(chord)?,
+                        editor.choice == Some(chord),
+                        move |view, cx| view.choose_hint_shortcut(Some(chord), cx),
+                    ))
+                })),
+        )
+        .child(style.control(
+            cx,
+            "hint-shortcut-disabled",
+            style.t("Disable shortcut", "Отключить сочетание"),
+            editor.choice.is_none(),
+            |view, cx| view.choose_hint_shortcut(None, cx),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(style.control(
+                    cx,
+                    "cancel-hint-shortcut",
+                    style.t("Back", "Назад"),
+                    false,
+                    SetupWindow::close_hint_shortcuts,
+                ))
+                .child(style.control(
+                    cx,
+                    "save-hint-shortcut",
+                    style.t("Save shortcut", "Сохранить сочетание"),
+                    true,
+                    SetupWindow::save_hint_shortcut,
+                )),
+        )
+}
+
+fn hint_label(live: &LiveMeeting, style: Style) -> String {
+    let action = style.t("Hint", "Подсказать");
+    if live.hotkey.is_some() {
+        if let Some(chord) = live.hotkey_chord.and_then(hotkey::label) {
+            return format!("{action} · {chord}");
+        }
+    }
+    action.into()
+}
+
 fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
     let status = &live.status;
     let phase = if live.cloud_speech_revoked {
@@ -1842,12 +1987,25 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                         actions.child(style.window_control(
                             cx,
                             "compact-hint",
-                            style.t("Hint", "Подсказать"),
+                            hint_label(live, style),
                             true,
                             SetupWindow::show_hint,
                         ))
                     },
                 )
+                .when_some(live.hotkey_issue, |actions, issue| {
+                    actions.child(style.window_control(
+                        cx,
+                        "compact-hint-conflict",
+                        if issue == HintShortcutIssue::InUse {
+                            style.t("Shortcut in use", "Клавиши заняты")
+                        } else {
+                            style.t("Shortcut unavailable", "Клавиши недоступны")
+                        },
+                        false,
+                        SetupWindow::open_hint_shortcuts,
+                    ))
+                })
                 .child(style.window_control(
                     cx,
                     "expand-meeting",
@@ -2137,22 +2295,24 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
             "Подключите модель ответов перед следующей встречей.",
         )));
     }
-    if live.hotkey.is_none() {
-        card = card.child(style.muted(style.t(
-            "Windows could not register Ctrl+Enter. Use the Hint button.",
-            "Не удалось зарегистрировать Ctrl+Enter. Нажмите «Подсказать».",
-        )));
-    }
+    card = card
+        .when_some(live.hotkey_issue, |card, issue| {
+            card.child(style.muted(hint_issue_message(issue, style)))
+        })
+        .child(style.window_control(
+            cx,
+            "change-live-hint-shortcut",
+            style.t("Change Hint shortcut", "Изменить клавиши подсказки"),
+            false,
+            SetupWindow::open_hint_shortcuts,
+        ));
     let can_ask = matches!(
         live.status.phase,
         SessionPhase::Running | SessionPhase::Recovering
     );
     if can_ask {
         let actions = [
-            (
-                QuickAction::Hint,
-                style.t("Hint · Ctrl+Enter", "Подсказать · Ctrl+Enter"),
-            ),
+            (QuickAction::Hint, style.t("Hint", "Подсказать")),
             (QuickAction::Say, style.t("What to say", "Что сказать")),
             (QuickAction::Clarify, style.t("Clarify", "Уточнить")),
             (
@@ -2170,6 +2330,11 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                         .into_iter()
                         .enumerate()
                         .map(|(index, (action, label))| {
+                            let label = if action == QuickAction::Hint {
+                                hint_label(live, style)
+                            } else {
+                                label.to_owned()
+                            };
                             style.control(
                                 cx,
                                 ("meeting-quick-action", index),

@@ -336,6 +336,8 @@ struct LiveMeeting {
     cloud_speech_revoked: bool,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
+    hotkey_chord: Option<freely_storage::ShortcutChord>,
+    hotkey_issue: Option<hotkey::HintShortcutIssue>,
     question: Option<QuestionComposer>,
     last_request: Option<AnswerRequest>,
     expanded: bool,
@@ -624,6 +626,7 @@ struct SetupWindow {
     display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
     expanded_size: Size<Pixels>,
+    hint_shortcut_editor: Option<hotkey::HintShortcutEditor>,
 }
 
 impl SetupWindow {
@@ -648,6 +651,7 @@ impl SetupWindow {
             display_share,
             smoke_color,
             expanded_size: PANEL_SIZE,
+            hint_shortcut_editor: None,
         };
         setup.prepare_model(false, cx);
         setup.reload_sources(cx);
@@ -1045,7 +1049,7 @@ impl SetupWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.hint_shortcut_editor.is_some() {
             return;
         }
         if self.answer_setup.is_some()
@@ -1232,9 +1236,14 @@ impl SetupWindow {
                 .map_or("", |state| state.text.as_str());
             cx.new(|cx| TextField::answer(text, cx))
         });
-        let (hotkey, receiver) = match has_answers.then(hotkey::HintHotkey::register) {
-            Some(Ok((hotkey, receiver))) => (Some(hotkey), Some(receiver)),
-            _ => (None, None),
+        let hotkey_chord = hotkey::configured_hint(&desktop.settings);
+        let (hotkey, receiver, hotkey_issue) = match hotkey_chord
+            .filter(|_| has_answers)
+            .map(hotkey::HintHotkey::register)
+        {
+            Some(Ok((hotkey, receiver))) => (Some(hotkey), Some(receiver), None),
+            Some(Err(issue)) => (None, None, Some(issue)),
+            None => (None, None, None),
         };
         let owner = Arc::downgrade(&meeting);
         let question = has_answers.then(|| {
@@ -1268,6 +1277,8 @@ impl SetupWindow {
             screen_control: screen_context::ScreenControls::default(),
             has_answers,
             hotkey,
+            hotkey_chord,
+            hotkey_issue,
             question,
             last_request: None,
             expanded: false,
@@ -1277,49 +1288,8 @@ impl SetupWindow {
         });
         self.remember_expanded_size(window);
         resize_to_compact(window);
-        if let Some(mut receiver) = receiver {
-            let owner = owner.clone();
-            let window = self.window;
-            cx.spawn(async move |this, cx| {
-                while receiver.recv().await.is_some() {
-                    let applied = window.update(cx, |_, window, cx| {
-                        this.update(cx, |this, cx| {
-                            let Some(active) = this
-                                .desktop
-                                .as_ref()
-                                .and_then(|desktop| desktop.meeting.as_ref())
-                            else {
-                                return false;
-                            };
-                            if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
-                                return false;
-                            }
-                            if !active.confirm_end && !this.display_ui_hidden() {
-                                this.show_hint(window, cx);
-                                window.activate_window();
-                            }
-                            true
-                        })
-                    });
-                    if !matches!(applied, Ok(Ok(true))) {
-                        break;
-                    }
-                }
-                let _ = this.update(cx, |this, cx| {
-                    let Some(active) = this
-                        .desktop
-                        .as_mut()
-                        .and_then(|desktop| desktop.meeting.as_mut())
-                    else {
-                        return;
-                    };
-                    if std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
-                        active.hotkey.take();
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        if let Some(receiver) = receiver {
+            self.listen_hint_registration(receiver, cx);
         }
         let window = self.window;
         cx.spawn(async move |this, cx| loop {
@@ -1411,7 +1381,7 @@ impl SetupWindow {
     }
 
     fn show_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.hint_shortcut_editor.is_some() {
             return;
         }
         let Some(active) = self
@@ -1442,6 +1412,7 @@ impl SetupWindow {
             return;
         };
         self.context_settings = None;
+        self.hint_shortcut_editor = None;
         active.presentation.close(cx);
         active.meeting.revoke_screen(&desktop.runtime);
         let image = active.screen_control.retire();

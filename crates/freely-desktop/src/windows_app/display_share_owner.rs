@@ -139,6 +139,7 @@ impl SetupWindow {
         self.close_grok_build_settings(cx);
         self.close_context_settings(cx);
         self.close_speech_setup(cx);
+        self.close_hint_shortcuts(cx);
         let preview = self.desktop.as_mut().and_then(|desktop| {
             let live = desktop.meeting.as_mut()?;
             live.presentation.retire_for_display_share(cx);

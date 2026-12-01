@@ -225,6 +225,10 @@ impl TextField {
             .question_to_send(&self.value, self.marked.is_some())
     }
 
+    pub(super) fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub(super) fn set(&mut self, value: String, cx: &mut Context<Self>) {
         if (!self.kind.is_secret() || value.is_empty()) && self.kind.fits(&value, 0) {
             if self.kind.is_secret() {
