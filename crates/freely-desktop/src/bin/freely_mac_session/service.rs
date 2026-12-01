@@ -2,6 +2,8 @@
 mod fixture;
 #[path = "native_capture.rs"]
 mod native_capture;
+#[path = "presentation.rs"]
+mod presentation;
 #[path = "screen_context.rs"]
 mod screen_context;
 #[path = "transcript_export.rs"]
@@ -13,7 +15,7 @@ use freely_app::{
     SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{AudioSource, SessionPhase};
+use freely_core::{AudioSource, SessionEpoch, SessionPhase};
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
@@ -42,6 +44,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSBundle, NSDate, NSDefaultRunLoopMode, NSString};
 use parking_lot::Mutex;
+use presentation::{PresentationBridge, PresentationDriver, PresentationSession};
 use screen_context::ScreenContextSession;
 use std::future::Future;
 use std::io::{self, BufReader, Write};
@@ -80,6 +83,7 @@ struct SessionUi {
     requested: watch::Sender<Option<DisplayShare>>,
     applied: watch::Sender<Option<DisplayShare>>,
     screen_permission: Mutex<Option<oneshot::Sender<bool>>>,
+    presentation: PresentationBridge,
 }
 
 impl SessionUi {
@@ -90,6 +94,7 @@ impl SessionUi {
             requested: watch::Sender::new(None),
             applied: watch::Sender::new(None),
             screen_permission: Mutex::default(),
+            presentation: PresentationBridge::new(),
         }
     }
 
@@ -101,6 +106,15 @@ impl SessionUi {
 
     fn hidden_for_display_share(&self) -> bool {
         self.requested.borrow().is_some_and(|mode| mode.active)
+    }
+
+    fn presentation_revision(&self) -> Option<u64> {
+        if !DESKTOP_RELEASE {
+            return None;
+        }
+        let requested = (*self.requested.borrow())?;
+        (!requested.active && Some(requested) == *self.applied.borrow())
+            .then_some(requested.revision)
     }
 
     fn request_screen_permission(&self) -> oneshot::Receiver<bool> {
@@ -124,6 +138,7 @@ impl SessionUi {
         mtm: MainThreadMarker,
         send: &mpsc::Sender<Input>,
         tray: &mut Option<StatusItem>,
+        presentation_drained: bool,
     ) -> Result<(), CredentialStoreError> {
         if mode.active && tray.take().is_some() {
             // Let AppKit process the removal before acknowledging the transition.
@@ -133,7 +148,7 @@ impl SessionUi {
             return Ok(());
         }
         if mode.active {
-            if !self.audio_authorization.is_idle() {
+            if !self.audio_authorization.is_idle() || !presentation_drained {
                 return Ok(());
             }
         } else if tray.is_none() {
@@ -169,23 +184,33 @@ pub(super) fn run() -> Result<()> {
         .spawn(move || read_commands(commands, authorization))?;
     let session = runtime.spawn(serve(receive, ui.clone()));
     let mut tray = None;
+    let mut output = PresentationDriver::new(mtm);
     let mut failed = None;
 
     app.finishLaunching();
     // An AVFoundation prompt belongs to the system until the completion callback runs.
     // Keep the service's UI lease until that dialog settles if teardown races
     // the share request or the host dies before it can send its saved lock.
-    while !session.is_finished() || ui.audio_authorization.wait_before_exit() {
+    while !session.is_finished()
+        || ui.audio_authorization.wait_before_exit()
+        || !output.is_drained()
+    {
         // Status items need AppKit events even when the GPUI helper is gone.
         autoreleasepool(|_| {
-            if session.is_finished() {
+            let finished = session.is_finished();
+            output.tick(
+                mtm,
+                &ui.presentation,
+                (!finished).then(|| ui.presentation_revision()).flatten(),
+            );
+            if finished {
                 drop(tray.take());
             } else {
                 let requested = *ui.requested.borrow();
                 if let Some(mode) = requested
                     .filter(|mode| Some(*mode) != *ui.applied.borrow() && Some(*mode) != failed)
                 {
-                    if let Err(error) = ui.apply(mode, mtm, &send, &mut tray) {
+                    if let Err(error) = ui.apply(mode, mtm, &send, &mut tray, output.is_drained()) {
                         eprintln!("Freely display sharing Keychain mode: {error}");
                         failed = Some(mode);
                     }
@@ -526,9 +551,18 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         transcription_only,
         use_grok_build,
     );
-    let mut screen = ScreenContextSession::new(screen_capture);
-    let mut latest = snapshot(&coordinator.slices);
-    latest.screen_context = screen.route(&coordinator, ui.hidden_for_display_share());
+    let mut visuals = SessionVisuals {
+        screen: ScreenContextSession::new(screen_capture),
+        presentation: PresentationSession::new(&ui.presentation),
+    };
+    let mut latest = snapshot(
+        &coordinator.slices,
+        ui.presentation_revision()
+            .map(|_| (&visuals.presentation, coordinator.active_epoch())),
+    );
+    latest.screen_context = visuals
+        .screen
+        .route(&coordinator, ui.hidden_for_display_share());
     let process = if coordinator.is_active() {
         let result = drive(
             &coordinator,
@@ -537,14 +571,16 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
             &mut latest,
             &ui,
             &mut applied,
-            &mut screen,
+            &mut visuals,
         )
         .await;
-        screen.revoke(&coordinator);
+        visuals.screen.revoke(&coordinator);
+        visuals.presentation.revoke();
         match result {
             Ok(()) => {
                 latest.status = "Stopping".into();
                 latest.screen_context = None;
+                latest.presentation = None;
                 publish(&mut output, latest)
             }
             Err(error) => Err(error),
@@ -561,7 +597,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     stopping.send_replace(true);
     coordinator.stop().await;
     speech.worker.shutdown();
-    let terminal = snapshot(&coordinator.slices);
+    let terminal = snapshot(&coordinator.slices, None);
     let write = publish(&mut output, terminal);
     if write.as_ref().is_err_and(is_broken_pipe) {
         ui.audio_authorization.disconnect();
@@ -582,6 +618,11 @@ fn is_broken_pipe(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::BrokenPipe
 }
 
+struct SessionVisuals<'a> {
+    screen: ScreenContextSession,
+    presentation: PresentationSession<'a>,
+}
+
 async fn drive(
     coordinator: &Arc<SessionCoordinator>,
     receive: &mut mpsc::Receiver<Input>,
@@ -589,9 +630,14 @@ async fn drive(
     latest: &mut SessionSnapshot,
     ui: &SessionUi,
     applied: &mut watch::Receiver<Option<DisplayShare>>,
-    screen: &mut ScreenContextSession,
+    visuals: &mut SessionVisuals<'_>,
 ) -> io::Result<()> {
+    let SessionVisuals {
+        screen,
+        presentation,
+    } = visuals;
     publish(output, latest.clone())?;
+    presentation.record_snapshot(latest.presentation.is_some());
     let mut source_losses = screen.capture.source_losses();
     let mut ticks = tokio::time::interval(SNAPSHOT_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -609,6 +655,7 @@ async fn drive(
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                     if active {
                         screen.revoke(coordinator);
+                        presentation.revoke();
                     }
                     ui.request(revision, active);
                 }
@@ -618,13 +665,30 @@ async fn drive(
                         panel_revision,
                         request,
                         ui.hidden_for_display_share(),
-                        || ui.request_screen_permission(),
+                        || {
+                            if !screen_capture_authorized() {
+                                presentation.revoke();
+                            }
+                            ui.request_screen_permission()
+                        },
                     ) {
                         write_message(output, &event)?;
                     }
                 }
                 Some(Input::Command(SessionCommand::RevokeScreenContext { panel_revision, retire_panel })) => {
                     screen.revoke_from_host(coordinator, panel_revision, retire_panel);
+                }
+                Some(Input::Command(SessionCommand::Presentation { panel_revision, request })) => {
+                    if let Some(event) = presentation.request(
+                        coordinator,
+                        latest,
+                        panel_revision,
+                        request,
+                        ui.presentation_revision(),
+                        || ui.request_screen_permission(),
+                    ) {
+                        write_message(output, &event)?;
+                    }
                 }
                 Some(Input::Command(SessionCommand::SaveTranscriptAndEnd(export))) => {
                     let result = if DESKTOP_RELEASE && !ui.hidden_for_display_share() {
@@ -641,6 +705,11 @@ async fn drive(
             },
             result = screen.next_work() => {
                 if let Some(event) = screen.finish_work(coordinator, result, ui.hidden_for_display_share()) {
+                    write_message(output, &event)?;
+                }
+            }
+            result = presentation.next_work() => {
+                if let Some(event) = presentation.finish_work(coordinator, result, ui.presentation_revision()) {
                     write_message(output, &event)?;
                 }
             }
@@ -664,14 +733,22 @@ async fn drive(
                 }
             }
             _ = ticks.tick() => {
-                let mut current = snapshot(&coordinator.slices);
+                let presentation_revision = ui.presentation_revision();
+                presentation.recheck_source(presentation_revision);
+                let mut current = snapshot(
+                    &coordinator.slices,
+                    presentation_revision
+                        .map(|_| (&*presentation, coordinator.active_epoch())),
+                );
                 current.screen_context = screen.route(coordinator, ui.hidden_for_display_share());
                 if let Some(event) = screen.tick(coordinator, current.screen_context.as_ref()) {
                     write_message(output, &event)?;
                 }
-                if *latest != current {
+                let presentation_available = current.presentation.is_some();
+                if *latest != current || presentation.snapshot_revision_changed(presentation_available) {
                     *latest = current;
                     publish(output, latest.clone())?;
+                    presentation.record_snapshot(presentation_available);
                 }
             }
         }
@@ -684,6 +761,7 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
         | SessionCommand::SetDisplayShare { .. }
         | SessionCommand::ScreenContext { .. }
         | SessionCommand::RevokeScreenContext { .. }
+        | SessionCommand::Presentation { .. }
         | SessionCommand::SaveTranscriptAndEnd(_) => {}
         SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
         SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
@@ -707,7 +785,10 @@ fn publish(output: &mut impl Write, snapshot: SessionSnapshot) -> io::Result<()>
     write_message(output, &SessionEvent::Snapshot(snapshot))
 }
 
-fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
+fn snapshot(
+    slices: &AppStateSlices,
+    presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
+) -> SessionSnapshot {
     let (status, session_error, elapsed_seconds, session_id) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
@@ -733,12 +814,12 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
             DESKTOP_RELEASE && matches!(status.as_str(), "Running" | "Paused" | "Recovering")
         })
         .map(|id| id.to_string());
-    let (answer, generation_status, answer_error, summary_export) = {
+    let (answer, generation_status, answer_error, summary_export, presentation_status) = {
         let slice = slices.answer.borrow();
         let displayed = slice.presentation.displayed();
         (
             displayed
-                .map(|answer| limited(&answer.text, 48 * 1024).into())
+                .map(|answer| limited(&answer.text, presentation::PUBLISHED_ANSWER_BYTES).into())
                 .unwrap_or_default(),
             limited(&slice.diagnostics.status, 2048).into(),
             displayed
@@ -747,6 +828,14 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
             export_id
                 .as_deref()
                 .and_then(|id| transcript_export::summary_target(&slice, id)),
+            presentation
+                .zip(export_id.as_ref())
+                .map(|((output, epoch), session_id)| {
+                    output.status(
+                        session_id.clone(),
+                        presentation::eligible_answer(&slice, epoch),
+                    )
+                }),
         )
     };
     let (segments, transcript_export_id) = {
@@ -783,6 +872,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
         elapsed_seconds,
         generation_status,
         screen_context: None,
+        presentation: presentation_status,
     }
 }
 
