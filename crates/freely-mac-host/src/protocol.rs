@@ -1,7 +1,9 @@
 mod presentation;
 mod screen_context;
 
-use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
+use freely_storage::{
+    ApiAnswerSettings, AudioPreferences, CloudSpeechSettings, LocalAnswerSettings,
+};
 pub use presentation::*;
 pub use screen_context::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -46,6 +48,8 @@ pub struct SessionSnapshot {
     pub screen_context: Option<ScreenContextRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<PresentationStatus>,
+    #[serde(default)]
+    pub cloud_speech_active: bool,
 }
 
 impl SessionSnapshot {
@@ -167,6 +171,19 @@ pub struct ApiAnswerSettingsUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSpeechSettingsUpdate {
+    pub saved: Option<CloudSpeechSettings>,
+    pub durability_warning: bool,
+    pub retired: Option<CloudSpeechSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloudSpeechStart {
+    pub connection: CloudSpeechSettings,
+    pub audio: AudioPreferences,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiAnswerSettingsFailure {
     Rejected(String),
@@ -220,6 +237,8 @@ pub enum PanelCommand {
         local_answer: Option<LocalAnswerSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_answer: Option<ApiAnswerSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_speech: Option<CloudSpeechSettings>,
     },
     Hide {
         revision: u64,
@@ -233,6 +252,7 @@ pub enum PanelCommand {
     },
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
+    CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
     ScreenContext(ScreenContextReply),
     Presentation(PresentationReply),
     TranscriptExportFailed(TranscriptExportError),
@@ -251,6 +271,12 @@ pub enum PanelEvent {
     },
     Action(ShellAction),
     StartPrepared(MeetingPreparation),
+    StartWithCloudSpeech {
+        preparation: MeetingPreparation,
+        connection: CloudSpeechSettings,
+    },
+    SetCloudSpeechSettings(Option<CloudSpeechSettings>),
+    RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     ReuseApiAnswerSettings(ApiAnswerSettings),
@@ -275,6 +301,11 @@ pub struct PassiveFocusReport {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionCommand {
+    Initialize {
+        revision: u64,
+        display_share_active: bool,
+        cloud_speech: Option<CloudSpeechStart>,
+    },
     SetDisplayShare {
         revision: u64,
         active: bool,
@@ -292,6 +323,7 @@ pub enum SessionCommand {
         request: PresentationRequest,
     },
     End,
+    RevokeCloudSpeech,
     SaveTranscriptAndEnd(TranscriptExport),
     Ask {
         question: String,
