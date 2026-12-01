@@ -39,6 +39,8 @@ pub enum ChatGptPlanError {
     Rejected { status: u16 },
     #[error("The ChatGPT plan connection was interrupted. Any partial answer has been preserved.")]
     Network,
+    #[error("The selected ChatGPT plan could not be reopened. Check the saved account or sign in again.")]
+    SessionUnavailable,
     #[error("The ChatGPT plan request timed out. Any partial answer has been preserved.")]
     TimedOut,
     #[error("ChatGPT returned an invalid answer stream.")]

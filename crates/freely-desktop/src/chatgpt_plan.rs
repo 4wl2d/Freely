@@ -1,22 +1,22 @@
+mod session;
 mod settings;
 #[cfg(test)]
 mod tests;
+
+pub use session::DesktopChatGptSession;
 
 use freely_llm::{
     ChatGptAuthError, ChatGptIssuedClient, ChatGptLoginAttempt, ChatGptModel, ChatGptPlanError,
     ChatGptPlanProvider, ChatGptPlanSignOut, ChatGptPlanStateError, ChatGptPlanVault,
     ChatGptPlanVaultError, ChatGptRegistration, ChatGptSignedInAccount, ChatGptStoredPlan,
-    ChatGptSubscriptionClient, LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest,
-    SharedRequestBudget,
+    ChatGptSubscriptionClient, LlmError, LlmEvent, LlmProviding, LlmRequest, SharedRequestBudget,
 };
 use freely_storage::{
     ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanMetadata, DesktopSettings,
     DesktopSettingsStore, PreferencesError,
 };
 use settings::PlanSettings;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use uuid::Uuid;
@@ -99,26 +99,6 @@ pub struct DesktopChatGptPlan {
     vault_factory: ChatGptPlanVaultFactory,
     open: Option<OpenAccount>,
     sign_in_generation: Option<Uuid>,
-}
-
-/// An admitted route owns its account lease until the session releases it.
-/// Settings work uses a separate actor and cannot replace this account.
-pub struct DesktopChatGptSession {
-    provider: ChatGptPlanProvider,
-    _owner: Mutex<DesktopChatGptPlan>,
-}
-
-impl LlmProviding for DesktopChatGptSession {
-    fn stream(
-        &self,
-        request: LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        self.provider.stream(request)
-    }
-
-    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        self.provider.cancel_all()
-    }
 }
 
 impl DesktopChatGptPlan {
@@ -323,22 +303,21 @@ impl DesktopChatGptPlan {
     }
 
     /// Resolves the selected exact account and model and transfers the vault
-    /// lease to the session. The admitted provider enforces the grant expiry.
+    /// lease to the session. The session renews only this account and model.
     pub async fn bind_selected_session(
         mut self,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<DesktopChatGptSession, DesktopChatGptPlanError> {
-        let provider = self.resume_selected_provider(budget).await?;
-        Ok(DesktopChatGptSession {
-            provider,
-            _owner: Mutex::new(self),
-        })
+        let (model_slug, provider) = self.resume_selected_provider(budget.clone()).await?;
+        Ok(DesktopChatGptSession::new(
+            self, model_slug, budget, provider,
+        ))
     }
 
     async fn resume_selected_provider(
         &mut self,
         budget: Arc<SharedRequestBudget>,
-    ) -> Result<ChatGptPlanProvider, DesktopChatGptPlanError> {
+    ) -> Result<(String, ChatGptPlanProvider), DesktopChatGptPlanError> {
         let before = self.settings.snapshot()?;
         let selected = before
             .chatgpt_answer
@@ -349,9 +328,10 @@ impl DesktopChatGptPlan {
         self.current_catalog().await?;
         self.settings
             .check_selection(&before, host_id, &registration)?;
-        Ok(self
-            .client
-            .answer_provider(self.signed_in()?, &selected.model_slug, budget)?)
+        let provider =
+            self.client
+                .answer_provider(self.signed_in()?, &selected.model_slug, budget)?;
+        Ok((selected.model_slug.clone(), provider))
     }
 
     /// The vault fences the account locally before the remote revocation starts.
@@ -430,25 +410,32 @@ impl DesktopChatGptPlan {
     }
 
     async fn current_catalog(&mut self) -> Result<Vec<ChatGptModel>, DesktopChatGptPlanError> {
+        self.renew_if_due().await?;
+        self.read_catalog().await
+    }
+
+    async fn renew_if_due(&mut self) -> Result<(), DesktopChatGptPlanError> {
         let opened = self
             .open
             .as_mut()
             .ok_or(DesktopChatGptPlanError::SignInRequired)?;
         self.settings
             .check_account(opened.host_id, &opened.registration)?;
-        let expires_at = opened
-            .plan
-            .access_expires_at_unix()
-            .ok_or(DesktopChatGptPlanError::SignInRequired)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| DesktopChatGptPlanError::ClockUnavailable)?
-            .as_secs();
-        if now >= expires_at.saturating_sub(REFRESH_MARGIN_SECONDS) {
+        if refresh_due(&opened.plan)? {
             opened.plan.refresh(&self.client).await?;
             self.settings
                 .check_account(opened.host_id, &opened.registration)?;
         }
+        Ok(())
+    }
+
+    async fn read_catalog(&mut self) -> Result<Vec<ChatGptModel>, DesktopChatGptPlanError> {
+        let opened = self
+            .open
+            .as_mut()
+            .ok_or(DesktopChatGptPlanError::SignInRequired)?;
+        self.settings
+            .check_account(opened.host_id, &opened.registration)?;
         let signed_in = opened
             .plan
             .account()
@@ -458,6 +445,23 @@ impl DesktopChatGptPlan {
             .check_account(opened.host_id, &opened.registration)?;
         Ok(models)
     }
+}
+
+fn refresh_due(plan: &ChatGptStoredPlan) -> Result<bool, DesktopChatGptPlanError> {
+    let account = plan
+        .account()
+        .ok_or(DesktopChatGptPlanError::SignInRequired)?;
+    if account.access_remaining() <= Duration::from_secs(REFRESH_MARGIN_SECONDS) {
+        return Ok(true);
+    }
+    let expires_at = plan
+        .access_expires_at_unix()
+        .ok_or(DesktopChatGptPlanError::SignInRequired)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| DesktopChatGptPlanError::ClockUnavailable)?
+        .as_secs();
+    Ok(now >= expires_at.saturating_sub(REFRESH_MARGIN_SECONDS))
 }
 
 enum ExchangeTarget {

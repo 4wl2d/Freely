@@ -247,6 +247,10 @@ impl ChatGptSignedInAccount {
         self.scopes.contains(PLAN_SCOPE) && self.scopes.contains(INVOKE_SCOPE)
     }
 
+    pub fn access_remaining(&self) -> Duration {
+        self.expires_at.saturating_duration_since(Instant::now())
+    }
+
     /// Call only in response to the user's explicit decision to use this account's plan.
     /// The token response supplies the service permission for personal and workspace accounts.
     pub fn approve_plan_use(&mut self) -> Result<(), ChatGptAuthError> {
