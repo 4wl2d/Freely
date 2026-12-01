@@ -5,6 +5,7 @@ use super::{
 use crate::screen_capture::{PresentationUpdate, ScreenCaptureError};
 use parking_lot::Mutex;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use windows::core::{factory, IInspectable, BOOL};
@@ -20,6 +21,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MAX_WINDOWS: usize = 256;
 const MAX_TITLE_UNITS: usize = 256;
+
+static PRESENTATION_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether all Presentation workers in this process have released their native
+/// resources. The caller must keep new captures from starting while relying on
+/// this snapshot.
+pub fn presentations_drained() -> bool {
+    PRESENTATION_WORKERS.load(Ordering::Acquire) == 0
+}
+
+struct WorkerLease(&'static AtomicUsize);
+
+impl WorkerLease {
+    fn acquire(workers: &'static AtomicUsize) -> Self {
+        workers.fetch_add(1, Ordering::AcqRel);
+        Self(workers)
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WindowIdentity {
@@ -96,9 +121,12 @@ impl PresentationWindow {
         let identity = self.identity;
         let slot = Arc::new(Mutex::new(PresentationUpdate::Waiting));
         let worker_slot = slot.clone();
+        let lease = WorkerLease::acquire(&PRESENTATION_WORKERS);
         std::thread::Builder::new()
             .name("freely-presentation-capture".to_owned())
             .spawn(move || {
+                // Hold through stream teardown and the worker's last state update.
+                let _lease = lease;
                 let worker = CaptureWorker(worker_slot);
                 if let Err(error) = stream(identity, &worker.0) {
                     worker.0.lock().lose(error);
@@ -305,5 +333,25 @@ fn check_source(
     } else {
         slot.lock().lose(ScreenCaptureError::SourceUnavailable);
         Err(ScreenCaptureError::SourceUnavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_and_replaced_workers_count_until_their_lease_drops() {
+        static WORKERS: AtomicUsize = AtomicUsize::new(0);
+        let replaced = WorkerLease::acquire(&WORKERS);
+        let pending = WorkerLease::acquire(&WORKERS);
+        let launch = move || drop(pending);
+        assert_eq!(WORKERS.load(Ordering::Acquire), 2);
+
+        // A failed spawn drops its launch closure. The replaced worker still owns its lease.
+        drop(launch);
+        assert_eq!(WORKERS.load(Ordering::Acquire), 1);
+        drop(replaced);
+        assert_eq!(WORKERS.load(Ordering::Acquire), 0);
     }
 }

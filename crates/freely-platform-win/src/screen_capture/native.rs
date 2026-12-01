@@ -29,7 +29,9 @@ use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 mod presentation;
-pub use presentation::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
+pub use presentation::{
+    presentation_windows, presentations_drained, PresentationWindow, WindowsPresentationCapture,
+};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
