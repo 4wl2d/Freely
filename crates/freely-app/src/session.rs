@@ -143,6 +143,7 @@ impl SourceRecognizer {
 
 struct CoordinatorInner {
     lifecycle: SessionLifecycle,
+    capture_started: bool,
     preferences: AppPreferences,
     speech: SessionSpeech,
     transcription_only: bool,
@@ -199,6 +200,7 @@ impl SessionCoordinator {
             transcriber_acquisition: tokio::sync::Mutex::new(()),
             inner: Mutex::new(CoordinatorInner {
                 lifecycle: SessionLifecycle::new(),
+                capture_started: false,
                 preferences: AppPreferences::default(),
                 speech: SessionSpeech::Local,
                 transcription_only: false,
@@ -317,6 +319,7 @@ impl SessionCoordinator {
         let Some(epoch) = st.lifecycle.start() else {
             return false;
         };
+        st.capture_started = false;
         let session_id = st
             .lifecycle
             .session_id()
@@ -634,6 +637,7 @@ impl SessionCoordinator {
                 st.pipelines.insert(source, Arc::clone(&pipeline));
                 st.lifecycle
                     .set_source(source, SourceStatus::Running, epoch);
+                st.capture_started = true;
                 if let Some(paused_at) = st.paused_at.remove(&source) {
                     self.receive_event_locked(
                         &mut st,
@@ -1377,6 +1381,7 @@ impl SessionCoordinator {
                     st.last_question = None;
                     let teardown = (monotonic_uptime_seconds() - stop_start).max(0.0);
                     me.slices.session_status.send_replace(SessionStatusSlice {
+                        capture_started: st.capture_started,
                         teardown_seconds: Some(teardown),
                         ..Default::default()
                     });
@@ -1517,6 +1522,7 @@ impl SessionCoordinator {
         self.slices.session_status.send_replace(SessionStatusSlice {
             session_id: st.lifecycle.session_id().map(|id| id.raw_value()),
             phase: st.lifecycle.phase(),
+            capture_started: st.capture_started,
             preparation_stage: prep,
             sources: st.lifecycle.sources().clone(),
             error,

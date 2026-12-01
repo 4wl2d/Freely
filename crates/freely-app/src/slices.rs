@@ -47,6 +47,9 @@ pub struct SpeculationDiagnostics {
 pub struct SessionStatusSlice {
     pub session_id: Option<Uuid>,
     pub phase: SessionPhase,
+    /// At least one native capture started in the current or just-ended session.
+    /// Resets when a new session is accepted.
+    pub capture_started: bool,
     pub preparation_stage: Option<String>,
     pub sources: HashMap<AudioSource, SourceStatus>,
     pub error: Option<String>,
@@ -59,6 +62,7 @@ impl Default for SessionStatusSlice {
         Self {
             session_id: None,
             phase: SessionPhase::Idle,
+            capture_started: false,
             preparation_stage: None,
             sources: HashMap::new(),
             error: None,
