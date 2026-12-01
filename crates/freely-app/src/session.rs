@@ -1079,7 +1079,7 @@ impl SessionCoordinator {
             }
         };
         let question = match task {
-            ContextTask::Summary(_) => QuestionState::manual(fallback),
+            ContextTask::Clarify | ContextTask::Summary(_) => QuestionState::manual(fallback),
             _ => st
                 .last_question
                 .clone()

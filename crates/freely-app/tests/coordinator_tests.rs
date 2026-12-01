@@ -674,6 +674,8 @@ async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_di
         Arc::new(move |_, _, _| provider.clone()),
     );
     let mut prefs = microphone_only();
+    prefs.audio.system_audio_enabled = true;
+    prefs.audio.system_scope = SystemAudioScope::AllSystemAudio;
     prefs.ai.automatic_answers = false;
     prefs.ai.answer_language = "Russian".into();
     coordinator.start(
@@ -683,7 +685,13 @@ async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_di
         false,
         false,
     );
-    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    eventually(|| {
+        let status = slices.session_status.borrow();
+        [AudioSource::LocalUser, AudioSource::SystemAudio]
+            .iter()
+            .all(|source| status.sources.get(source) == Some(&SourceStatus::Running))
+    })
+    .await;
     coordinator.quick_action(QuickAction::Summary);
     assert!(requests.try_recv().is_err());
     assert_eq!(
@@ -707,6 +715,27 @@ async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_di
         coordinator.active_epoch(),
         stream,
     );
+    let observed_question = "Which dashboard should we review first?";
+    let source = AudioSource::SystemAudio;
+    let stream = coordinator.current_source_epoch(source);
+    let mut segment = final_segment(source, stream, 1, observed_question);
+    segment.start_time = 0.000_001;
+    segment.end_time = 0.000_002;
+    coordinator.receive_event(
+        TranscriptEvent::Insert(segment),
+        source,
+        coordinator.active_epoch(),
+        stream,
+    );
+    eventually(|| {
+        slices
+            .transcript
+            .borrow()
+            .last_question
+            .as_ref()
+            .is_some_and(|question| question.text == observed_question)
+    })
+    .await;
     let selection = coordinator.prepare_screen_selection(screen("fixture"));
     assert!(coordinator.commit_screen_intent(selection));
     let mode = coordinator.prepare_screen_consent(ScreenContextMode::Automatic);
@@ -735,6 +764,23 @@ async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_di
             .contains("Answer language: Russian"));
         assert!(request.selected_context.contains("review the dashboard"));
         assert!(request.image.is_none());
+        let expected_anchor = match action {
+            QuickAction::Hint | QuickAction::Say => observed_question,
+            QuickAction::Clarify => "Suggest questions I can ask to clarify.",
+            QuickAction::Summary => "Summarize the selected meeting period.",
+        };
+        if action == QuickAction::Clarify {
+            assert_eq!(
+                request.selected_context.matches(observed_question).count(),
+                1
+            );
+        }
+        assert!(
+            request
+                .selected_context
+                .ends_with(&format!("Current question:\n{expected_anchor}")),
+            "{action:?} used the wrong request anchor"
+        );
         if action == QuickAction::Summary {
             assert!(request.trusted_instructions.contains("00:00–"));
             assert!(!request.selected_context.contains("private planning note"));
