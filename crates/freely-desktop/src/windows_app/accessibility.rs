@@ -194,6 +194,12 @@ pub(super) struct Bridge {
     frame_revision: Cell<u64>,
 }
 
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        super::close_trace::mark("accesskit-adapter-dropping");
+    }
+}
+
 impl Bridge {
     pub(super) fn attach(window: &Window, cx: &mut Context<SetupWindow>) -> Option<Rc<Self>> {
         let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).ok()?.as_raw()

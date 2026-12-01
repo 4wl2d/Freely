@@ -466,6 +466,7 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
         .await
         .context("waiting for the resident Windows owner")?
     })?;
+    super::close_trace::start_for_resident_smoke();
     let directory = DesktopSettingsStore::default_directory()?;
     let state = DisplayShareState::load(&directory)?;
     let (commands, requests) = mpsc::channel(1);

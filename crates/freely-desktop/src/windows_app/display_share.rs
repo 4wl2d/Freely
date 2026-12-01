@@ -1,3 +1,4 @@
+use super::close_trace;
 use std::cell::Cell;
 use std::fmt;
 use std::io;
@@ -259,6 +260,7 @@ unsafe extern "system" fn guard_reveal(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    close_trace::subclass("reveal", message, "entered");
     let native_ref = data as *const RevealState;
     // Refdata owns a reference on this thread. Forwarding can reentrantly
     // destroy the HWND or drop the guard, so retain an independent call reference.
@@ -271,6 +273,7 @@ unsafe extern "system" fn guard_reveal(
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(guard_reveal), id) };
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         drop(retained);
+        close_trace::subclass("reveal", message, "returned");
         return result;
     }
     if state.blocked.get() {
@@ -289,7 +292,9 @@ unsafe extern "system" fn guard_reveal(
             position.flags = hidden_window_position(position.flags);
         }
     }
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    close_trace::subclass("reveal", message, "returned");
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

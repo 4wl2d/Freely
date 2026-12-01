@@ -283,6 +283,8 @@ function Invoke-FreelyResidentSmoke {
     }
     $rounds = @()
     $roundCount = if ($Mode -eq 'ManualHide') { 1 } else { 2 }
+    $captureCloseTrace = $Mode -eq 'Startup' -and $env:GITHUB_ACTIONS -ceq 'true' -and
+        $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
     for ($i = 0; $i -lt $roundCount; $i++) {
         $job = [Freely.InstalledTests.ResidentSmokeJob]::new()
         $owner = $null
@@ -290,7 +292,15 @@ function Invoke-FreelyResidentSmoke {
         $replacement = $null
         $failure = $null
         try {
-            $owner = $job.Start($Executable, '--resident-panel', $Directory)
+            $closeTrace = "$Report.round-$($i + 1).close-trace.log"
+            $priorCloseTrace = $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE
+            try {
+                if ($captureCloseTrace) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $closeTrace }
+                $owner = $job.Start($Executable, '--resident-panel', $Directory)
+            }
+            finally {
+                if ($captureCloseTrace) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $priorCloseTrace }
+            }
             $initial = Wait-FreelyResidentPanel $job $owner $Executable $Directory
             $panel = $initial.Process
             $round = [ordered]@{
@@ -332,6 +342,10 @@ function Invoke-FreelyResidentSmoke {
         }
         catch {
             $failure = $_
+            if ($captureCloseTrace -and (Test-Path -LiteralPath $closeTrace -PathType Leaf)) {
+                Write-Host "Resident callback trace $(Split-Path -Leaf $closeTrace)"
+                Get-Content -LiteralPath $closeTrace -TotalCount 64 -ErrorAction SilentlyContinue | Write-Host
+            }
             throw
         }
         finally {

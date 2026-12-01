@@ -1,4 +1,4 @@
-use super::SetupWindow;
+use super::{close_trace, SetupWindow};
 use gpui::{App, Context, Global, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
@@ -135,6 +135,7 @@ unsafe extern "system" fn on_message(
     id: usize,
     data: usize,
 ) -> LRESULT {
+    close_trace::subclass("contrast", message, "entered");
     let native_ref = data as *const Observer;
     match message {
         WM_NCDESTROY if unsafe { &*native_ref }.installed.replace(false) => {
@@ -142,6 +143,7 @@ unsafe extern "system" fn on_message(
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(on_message), id) };
             let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
             drop(retained);
+            close_trace::subclass("contrast", message, "returned");
             return result;
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SHOWWINDOW => {
@@ -157,7 +159,9 @@ unsafe extern "system" fn on_message(
         }
         _ => {}
     }
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    close_trace::subclass("contrast", message, "returned");
+    result
 }
 
 #[test]

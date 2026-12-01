@@ -3,6 +3,7 @@ mod answer_setup;
 mod backdrop;
 mod capture;
 mod chatgpt_settings;
+mod close_trace;
 mod context_settings;
 mod contrast;
 mod data_cleanup;
@@ -341,8 +342,16 @@ fn run(
             });
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                weak.update(cx, |view, cx| view.may_close(window, cx))
-                    .unwrap_or(true)
+                close_trace::mark("gpui-close-decision-entered");
+                let allowed = weak
+                    .update(cx, |view, cx| view.may_close(window, cx))
+                    .unwrap_or(true);
+                close_trace::mark(if allowed {
+                    "gpui-close-allowed"
+                } else {
+                    "gpui-close-vetoed"
+                });
+                allowed
             });
             view
         }) {
@@ -450,6 +459,7 @@ fn run(
             .detach();
         }
     });
+    close_trace::mark("gpui-loop-returned");
     if let Some(runtime) = runtime {
         // Account operations may outlive the editor that initiated them.
         // Keep the profile owner's lease until their durable work settles.
