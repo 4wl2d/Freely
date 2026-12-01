@@ -226,6 +226,7 @@ impl SetupWindow {
             || self.speech_setup.is_some()
             || self.speech_consent.is_some()
             || self.chatgpt_settings.is_some()
+            || self.pending_plan_start.is_some()
             || !self
                 .desktop
                 .as_ref()

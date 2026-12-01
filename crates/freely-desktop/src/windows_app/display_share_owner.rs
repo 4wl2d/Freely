@@ -135,6 +135,7 @@ impl SetupWindow {
         owner.notice = None;
         owner.confirming = false;
         self.cancel_pending_plan_start(cx);
+        self.discard_chatgpt_settings(cx);
         let preview = self.desktop.as_mut().and_then(|desktop| {
             let live = desktop.meeting.as_mut()?;
             live.presentation.retire_for_display_share(cx);

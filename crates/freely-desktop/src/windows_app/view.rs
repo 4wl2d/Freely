@@ -1,4 +1,5 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
+use super::chatgpt_settings;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::presentation::{self, active_phase, completed_answer};
 use super::screen_context;
@@ -202,6 +203,7 @@ impl Render for SetupWindow {
             && !confirming_end
             && confirmation.is_none()
             && self.answer_setup.is_none()
+            && self.chatgpt_settings.is_none()
             && self.speech_setup.is_none()
             && self.speech_consent.is_none()
             && self.pending_plan_start.is_none()
@@ -379,6 +381,11 @@ fn render_desktop(
                 false,
                 SetupWindow::cancel_pending_plan_start,
             )),
+        None if view.chatgpt_settings.is_some() => chatgpt_settings::render(
+            view.chatgpt_settings.as_ref().expect("checked settings"),
+            style,
+            cx,
+        ),
         None => match (&view.speech_consent, &view.speech_setup, &view.answer_setup) {
             (Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
             (_, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
@@ -873,6 +880,13 @@ fn render_answer_setup(
                 })
             },
         )
+        .child(style.control(
+            cx,
+            "open-chatgpt-settings",
+            style.t("Use a ChatGPT plan", "Использовать план ChatGPT"),
+            false,
+            SetupWindow::open_chatgpt_settings,
+        ))
         .child(style.muted(style.t("Local servers", "Локальные серверы")))
         .child(div().flex().flex_wrap().gap_2().children(PROFILES.into_iter().enumerate().map(|(index, (profile, label))| {
             let source = AnswerSource::Local(profile);

@@ -1,5 +1,6 @@
 mod answer_setup;
 mod capture;
+mod chatgpt_settings;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
@@ -516,6 +517,7 @@ struct SetupWindow {
     desktop: Option<Desktop>,
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
+    chatgpt_settings: Option<chatgpt_settings::ChatGptSettings>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
     pending_plan_start: Option<Arc<()>>,
@@ -536,6 +538,7 @@ impl SetupWindow {
             desktop,
             window,
             answer_setup: None,
+            chatgpt_settings: None,
             speech_setup: None,
             speech_consent: None,
             pending_plan_start: None,
@@ -842,6 +845,7 @@ impl SetupWindow {
         }
         if self.answer_setup.is_some()
             || self.speech_setup.is_some()
+            || self.chatgpt_settings.is_some()
             || self.pending_plan_start.is_some()
         {
             return;

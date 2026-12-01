@@ -195,6 +195,9 @@ impl Drop for AnswerSetup {
 
 impl SetupWindow {
     pub(super) fn open_answers(&mut self, cx: &mut Context<Self>) {
+        if self.chatgpt_settings.is_some() || self.pending_plan_start.is_some() {
+            return;
+        }
         let Some(desktop) = self
             .desktop
             .as_ref()
