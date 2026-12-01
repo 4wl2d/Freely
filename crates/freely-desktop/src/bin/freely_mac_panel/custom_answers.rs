@@ -141,6 +141,10 @@ impl CustomAnswers {
         )
     }
 
+    pub(crate) fn awaiting_save_receipt(&self) -> bool {
+        matches!(self.status, Status::Saving { .. })
+    }
+
     pub(crate) fn close(&mut self, panel: &NativePanel) {
         if self.open {
             self.open = false;
@@ -473,6 +477,8 @@ impl CustomAnswers {
         let Status::Saving { proposed, staged } = &self.status else {
             return false;
         };
+        let cleanup_failed = rejected_staged_key(staged.as_ref(), &result)
+            .is_some_and(|endpoint| !delete_key(endpoint));
         let selected = match result {
             Ok(update) if update.saved == *proposed => {
                 self.saved = update.saved;
@@ -501,10 +507,7 @@ impl CustomAnswers {
                 self.saved.is_some()
             }
             Err(ApiAnswerSettingsFailure::Rejected(_)) => {
-                self.status = if staged
-                    .as_ref()
-                    .is_some_and(|endpoint| !delete_key(endpoint))
-                {
+                self.status = if cleanup_failed {
                     Status::CleanupWarning
                 } else {
                     Status::Error(Failure::Publication)
@@ -512,9 +515,6 @@ impl CustomAnswers {
                 false
             }
             Err(ApiAnswerSettingsFailure::SelectionChanged) => {
-                if let Some(endpoint) = staged {
-                    let _ = delete_key(endpoint);
-                }
                 self.status = Status::Reload;
                 false
             }
@@ -574,6 +574,19 @@ impl CustomAnswers {
             editable,
         );
         panel.show_speech_route_detail(visible, editable);
+    }
+}
+
+fn rejected_staged_key<'a>(
+    staged: Option<&'a CustomAnswerEndpoint>,
+    result: &Result<CustomAnswerSettingsUpdate, ApiAnswerSettingsFailure>,
+) -> Option<&'a CustomAnswerEndpoint> {
+    // These responses guarantee that this request did not publish the candidate.
+    match result {
+        Err(ApiAnswerSettingsFailure::Rejected(_) | ApiAnswerSettingsFailure::SelectionChanged) => {
+            staged
+        }
+        _ => None,
     }
 }
 
@@ -827,6 +840,7 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_storage::DesktopSettings;
 
     #[test]
     fn test_confirmation_is_single_use_and_pins_the_exact_model_and_endpoint() {
@@ -848,5 +862,60 @@ mod tests {
         assert_eq!(review.settings, settings);
         assert_eq!(review.route.endpoint, settings.endpoint);
         assert!(panel.take_review(10).is_none());
+    }
+
+    #[test]
+    fn hide_waits_for_a_save_receipt_only_after_submission() {
+        let endpoint =
+            CustomAnswerEndpoint::new("https://answer.example/v1", CustomAnswerAuth::new_api_key())
+                .unwrap();
+        let settings = CustomAnswerSettings::new(endpoint.clone(), "exact-model".into()).unwrap();
+        for staged in [None, Some(endpoint)] {
+            let mut panel = CustomAnswers::new(None);
+            panel.expected = Some(AnswerRouteSelection::from_settings(
+                &DesktopSettings::default(),
+            ));
+            panel.status = Status::Verifying;
+            assert!(!panel.awaiting_save_receipt());
+            assert!(panel.begin_save(Some(settings.clone()), staged).is_some());
+            assert!(panel.awaiting_save_receipt());
+        }
+    }
+
+    #[test]
+    fn a_closing_save_deletes_its_staged_key_only_on_definite_rejection() {
+        let endpoint =
+            CustomAnswerEndpoint::new("https://answer.example/v1", CustomAnswerAuth::new_api_key())
+                .unwrap();
+        let staged = Some(&endpoint);
+        let committed = CustomAnswerSettings::new(endpoint.clone(), "exact-model".into()).unwrap();
+        for result in [
+            Err(ApiAnswerSettingsFailure::Rejected(
+                "Panel is closing".into(),
+            )),
+            Err(ApiAnswerSettingsFailure::SelectionChanged),
+        ] {
+            assert_eq!(rejected_staged_key(staged, &result), staged);
+            assert!(rejected_staged_key(None, &result).is_none());
+        }
+        for result in [
+            Ok(CustomAnswerSettingsUpdate {
+                saved: Some(committed.clone()),
+                retired_api_answer: None,
+                retired_custom_answer: None,
+                durability_warning: false,
+            }),
+            Ok(CustomAnswerSettingsUpdate {
+                saved: Some(committed),
+                retired_api_answer: None,
+                retired_custom_answer: None,
+                durability_warning: true,
+            }),
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                "fixture".into(),
+            )),
+        ] {
+            assert!(rejected_staged_key(staged, &result).is_none());
+        }
     }
 }

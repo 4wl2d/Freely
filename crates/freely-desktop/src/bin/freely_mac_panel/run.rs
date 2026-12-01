@@ -288,6 +288,7 @@ async fn serve(
     let mut pending_update = None;
     let mut status_item =
         (!session_running).then(|| idle_status_item(mtm, send.clone(), initial_language));
+    let mut hidden_pending_receipt = None;
     let mut probing = initial.passive_probe.is_some();
     if let Some(probe) = initial.passive_probe {
         run_probe(cx, window, &panel.window, probe, send.clone());
@@ -300,6 +301,15 @@ async fn serve(
     })?;
 
     while let Some(message) = messages.recv().await {
+        if hidden_pending_receipt.is_some()
+            && !matches!(
+                &message,
+                Message::Command(PanelCommand::CustomAnswerSettingsResult(_))
+                    | Message::ParentClosed
+            )
+        {
+            continue;
+        }
         match message {
             Message::RefreshAppearance => {
                 if appearance::refresh(&panel.window, mtm) {
@@ -312,39 +322,47 @@ async fn serve(
                 if let Some(model) = &model {
                     model.cancel();
                 }
-                let (snapshot, revoke, close_plans) = window.update(cx, |view, window, _| {
-                    let close_plans = (
-                        view.chatgpt_settings.close(),
-                        view.grok_build_settings.close(),
-                    );
-                    view.cloud_speech.close(&panel);
-                    view.meeting_context.close(&panel);
-                    view.custom_answers.close(&panel);
-                    view.presentation_picker.close();
-                    let revoke = view.screen_picker.close(window);
-                    if let Some(local) = view.local_answers.as_mut() {
-                        local.close(&panel);
-                    }
-                    if let Some(api) = view.api_answers.as_mut() {
-                        api.close(&panel);
-                    }
-                    let snapshot = PanelSnapshot {
-                        route: view.route,
-                        scroll: view.scroll_offset(),
-                        draft: panel.question.editor.string().to_string(),
-                        selection: panel.question.selection(),
-                        draft_scroll: panel.question.scroll_offset(),
-                    };
-                    (snapshot, revoke, close_plans)
-                })?;
+                let (snapshot, revoke, close_plans, awaiting_receipt) =
+                    window.update(cx, |view, window, _| {
+                        let close_plans = (
+                            view.chatgpt_settings.close(),
+                            view.grok_build_settings.close(),
+                        );
+                        view.cloud_speech.close(&panel);
+                        view.meeting_context.close(&panel);
+                        view.custom_answers.close(&panel);
+                        view.presentation_picker.close();
+                        let revoke = view.screen_picker.close(window);
+                        if let Some(local) = view.local_answers.as_mut() {
+                            local.close(&panel);
+                        }
+                        if let Some(api) = view.api_answers.as_mut() {
+                            api.close(&panel);
+                        }
+                        let snapshot = PanelSnapshot {
+                            route: view.route,
+                            scroll: view.scroll_offset(),
+                            draft: panel.question.editor.string().to_string(),
+                            selection: panel.question.selection(),
+                            draft_scroll: panel.question.scroll_offset(),
+                        };
+                        (
+                            snapshot,
+                            revoke,
+                            close_plans,
+                            view.custom_answers.awaiting_save_receipt(),
+                        )
+                    })?;
                 close_plan_settings(close_plans)?;
                 publish_screen_request(revoke)?;
                 panel.hide()?;
-                drop(status_item);
-                drop(panel);
-                window.update(cx, |_, window, _| window.remove_window())?;
-                publish(&PanelEvent::Hidden { revision, snapshot })?;
-                return Ok(());
+                drop(status_item.take());
+                if awaiting_receipt {
+                    // The exact receipt determines which credential can be removed.
+                    hidden_pending_receipt = Some((revision, snapshot));
+                } else {
+                    return finish_hide(window, cx, panel, revision, snapshot);
+                }
             }
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
                 focus_question(cx, window, &panel)?;
@@ -527,6 +545,9 @@ async fn serve(
                     }
                     cx.notify();
                 })?;
+                if let Some((revision, snapshot)) = hidden_pending_receipt.take() {
+                    return finish_hide(window, cx, panel, revision, snapshot);
+                }
             }
             Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
                 let changed_route = window.update(cx, |view, _, cx| {
@@ -1233,6 +1254,7 @@ async fn serve(
             Message::ParentClosed => {
                 export_dialog.cancel();
                 drop(pending_update.take());
+                // A lost host pipe leaves any staged key's publication uncertain.
                 window.update(cx, |view, window, _| {
                     view.chatgpt_settings.close();
                     view.grok_build_settings.close();
@@ -1254,6 +1276,19 @@ async fn serve(
             }
         }
     }
+    Ok(())
+}
+
+fn finish_hide(
+    window: WindowHandle<PanelView>,
+    cx: &mut AsyncApp,
+    panel: NativePanel,
+    revision: u64,
+    snapshot: PanelSnapshot,
+) -> anyhow::Result<()> {
+    drop(panel);
+    window.update(cx, |_, window, _| window.remove_window())?;
+    publish(&PanelEvent::Hidden { revision, snapshot })?;
     Ok(())
 }
 
