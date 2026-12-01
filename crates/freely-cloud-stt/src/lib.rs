@@ -1,2 +1,3 @@
 pub mod deepgram;
+pub mod elevenlabs;
 pub mod openai_realtime;
