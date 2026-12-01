@@ -1,4 +1,5 @@
 use crate::anthropic::AnthropicError;
+use crate::gemini::GeminiError;
 use crate::local_answer::LocalAnswerError;
 use crate::oauth::OAuthError;
 use crate::openai::OpenAiError;
@@ -247,6 +248,8 @@ pub enum LlmError {
     #[error(transparent)]
     Anthropic(#[from] AnthropicError),
     #[error(transparent)]
+    Gemini(#[from] GeminiError),
+    #[error(transparent)]
     LocalAnswer(#[from] LocalAnswerError),
     #[error(transparent)]
     GrokBuild(#[from] GrokBuildError),
@@ -265,6 +268,7 @@ impl LlmError {
             Self::AnswerVerificationFailed => Cf::AnswerVerificationFailed,
             Self::OpenAi(_) => Cf::OpenAiRequestFailed,
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
+            Self::Gemini(_) => Cf::GeminiRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
             Self::Xai(e) => match e {
                 XaiError::Unauthorized { status } => Cf::XaiUnauthorized(*status),
