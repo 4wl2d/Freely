@@ -114,6 +114,15 @@ Five supplemental system-voice framework fixtures produced TDT WER 25.27% and ex
 
 On December 1, the Rust `ami-heldout` replay at revision `25ed97cce09fa7317c54adafb9fd19cb7f1aff99` met the 24% English regression threshold on the same frozen AMI EN2001a remote source. The verified Core ML Parakeet TDT v3 model (`7dd20fe6b1797d35f5e3307e8b1732d9a178edfe`) processed 300 s and 15,000 frames per source on the Mac listed above. The whole-source [endpoint scorer](../Benchmarks/STT/endpoint_analyze.py) counted 210 errors over 894 remote reference words (23.49%) and 14 over 28 microphone reference words (50.00%). The executable SHA-256 is `73bc3102aa231a9521c9822f583c7cc4d0871acf6a51dc7d676b506fe9b32c19`. The unpaced direct Core ML replay covers this accuracy regression. Installed-app recognition, other languages and visible latency require separate evidence.
 
+On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read Russian questions from 437 Common Voice contributors with networking blocked. Each backend received the same 2,294.97 seconds of audio, one 16 kHz window per recording. The Unicode scorer used all 3,302 reference words. Both backends completed every clip and produced no empty output. [Corpus](../Benchmarks/STT/release-corpus.md#rebuild-the-russian-scripted-references) · [Hashes and measurement receipt](../Benchmarks/results/macos-packaged-russian-common-voice.json)
+
+| Model | Word errors | WER |
+| --- | ---: | ---: |
+| Core ML Parakeet TDT v3 int8 | 262 | 7.93% |
+| Whisper base q5_1 with Russian language selected | 1,005 | 30.44% |
+
+The recordings have unknown acoustic conditions. Conversation, mixed-language speech, live capture, visible-text timing and automatic assistance require separate runs.
+
 ## Integration and platform timing
 
 - Real model installation through the app verified 21 files / 483,105,645 bytes. The Core ML load/silence sanity check passed inside the proper app bundle.
