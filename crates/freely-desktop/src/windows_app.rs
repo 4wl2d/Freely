@@ -624,6 +624,7 @@ impl SetupWindow {
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.meeting.as_ref())
+            .filter(|meeting| !meeting.confirm_end)
             .and_then(|meeting| meeting.question.as_ref())
             .and_then(|question| question.input.read(cx).question_to_send())
             .map(str::to_owned);
@@ -637,7 +638,7 @@ impl SetupWindow {
             if let Some(active) = desktop
                 .meeting
                 .as_mut()
-                .filter(|meeting| meeting.has_answers)
+                .filter(|meeting| meeting.has_answers && !meeting.confirm_end)
             {
                 match &request {
                     AnswerRequest::Quick(action) => {
