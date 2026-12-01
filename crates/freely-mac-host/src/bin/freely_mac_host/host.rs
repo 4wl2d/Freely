@@ -541,6 +541,8 @@ impl Host {
             ShellAction::ToggleSystemAudio => {
                 self.session_command(SessionCommand::ToggleSystemAudio)
             }
+            // Audio recovery requires the authenticated panel's current snapshot.
+            ShellAction::RetryAudioSource(_) => {}
             ShellAction::ClearAnswer => self.session_command(SessionCommand::ClearAnswer),
             ShellAction::TogglePin => self.session_command(SessionCommand::TogglePin),
         }
@@ -979,6 +981,17 @@ impl Host {
                     });
                 if !accepted {
                     panel.export_failure = Some(TranscriptExportError::Unavailable);
+                }
+            }
+            PanelEvent::Action(ShellAction::RetryAudioSource(retry)) => {
+                if DESKTOP_RELEASE
+                    && !self.quitting
+                    && self.desired_visible
+                    && panel.visible
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.session_snapshot.audio_source_retries.contains(&retry)
+                {
+                    self.session_command(SessionCommand::RetryAudioSource(retry));
                 }
             }
             PanelEvent::Action(action) => self.action(action),

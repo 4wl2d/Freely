@@ -59,6 +59,19 @@ pub enum AudioSourceActivity {
     High,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingAudioSource {
+    Microphone,
+    SystemAudio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSourceRetry {
+    pub session_id: String,
+    pub source: MeetingAudioSource,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub status: String,
@@ -68,6 +81,8 @@ pub struct SessionSnapshot {
     pub microphone_activity: AudioSourceActivity,
     #[serde(default)]
     pub system_audio_activity: AudioSourceActivity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_source_retries: Vec<AudioSourceRetry>,
     pub error: Option<String>,
     pub answer: String,
     #[serde(default, skip_serializing_if = "AnswerControls::is_empty")]
@@ -336,6 +351,7 @@ pub enum ShellAction {
     RetryAnswer { generation: AnswerGenerationId },
     ToggleMicrophone,
     ToggleSystemAudio,
+    RetryAudioSource(AudioSourceRetry),
     ClearAnswer,
     TogglePin,
 }
@@ -532,6 +548,7 @@ pub enum SessionCommand {
     TogglePause,
     ToggleMicrophone,
     ToggleSystemAudio,
+    RetryAudioSource(AudioSourceRetry),
     ClearAnswer,
     TogglePin,
 }

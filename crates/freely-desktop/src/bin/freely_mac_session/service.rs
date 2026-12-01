@@ -47,7 +47,9 @@ use freely_mac_host::protocol::{
     SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
     TranscriptSceneIdentity,
 };
-use freely_mac_host::protocol::{DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply};
+use freely_mac_host::protocol::{
+    AudioSourceRetry, DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, MeetingAudioSource,
+};
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
     request_screen_capture_access, screen_capture_authorized,
@@ -785,6 +787,7 @@ async fn serve(
         &coordinator.slices,
         ui.presentation_revision()
             .map(|_| (&visuals.presentation, coordinator.active_epoch())),
+        DESKTOP_RELEASE && !ui.hidden_for_display_share(),
     );
     latest.screen_context = visuals
         .screen
@@ -812,6 +815,7 @@ async fn serve(
                 latest.screen_context = None;
                 latest.presentation = None;
                 latest.cloud_speech_active = false;
+                latest.audio_source_retries.clear();
                 publish(&mut output, latest)
             }
             Err(error) => Err(error),
@@ -836,7 +840,7 @@ async fn serve(
         speech.worker.shutdown();
     }
     scene_trace::export_automatic_help(benchmark_session).await;
-    let terminal = snapshot(&coordinator.slices, None);
+    let terminal = snapshot(&coordinator.slices, None, false);
     let hidden_idle_end = hidden_idle_eligible
         && explicit_end
         && terminal.capture_ready
@@ -1029,6 +1033,18 @@ async fn drive(
                         }
                     }
                 }
+                Some(Input::Command(SessionCommand::RetryAudioSource(retry))) => {
+                    let current = audio_source_retries(
+                        &coordinator.slices.session_status.borrow(),
+                        DESKTOP_RELEASE && !ui.hidden_for_display_share() && !power_pause.interrupted(),
+                    );
+                    if current.contains(&retry) {
+                        coordinator.resume_failed_source(match retry.source {
+                            MeetingAudioSource::Microphone => AudioSource::LocalUser,
+                            MeetingAudioSource::SystemAudio => AudioSource::SystemAudio,
+                        });
+                    }
+                }
                 Some(Input::Command(SessionCommand::Ask { .. } | SessionCommand::QuickAction { .. }
                     | SessionCommand::RetryAnswer { .. })) if power_pause.interrupted() => {}
                 Some(Input::Command(command)) => handle(coordinator, command),
@@ -1073,6 +1089,7 @@ async fn drive(
                     &coordinator.slices,
                     presentation_revision
                         .map(|_| (&*presentation, coordinator.active_epoch())),
+                    DESKTOP_RELEASE && !ui.hidden_for_display_share() && !power_pause.interrupted(),
                 );
                 current.screen_context =
                     screen.route(coordinator, ui.hidden_for_display_share() || power_pause.interrupted());
@@ -1100,7 +1117,8 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
         | SessionCommand::RevokeScreenContext { .. }
         | SessionCommand::Presentation { .. }
         | SessionCommand::SaveTranscriptAndEnd(_)
-        | SessionCommand::SaveDiagnostics { .. } => {}
+        | SessionCommand::SaveDiagnostics { .. }
+        | SessionCommand::RetryAudioSource(_) => {}
         SessionCommand::RevokeCloudSpeech => {
             coordinator.revoke_cloud_speech();
         }
@@ -1147,6 +1165,29 @@ fn audio_activity(session: &SessionStatusSlice, source: AudioSource) -> AudioSou
         },
         None | Some(SourceStatus::Stopped) => AudioSourceActivity::Off,
     }
+}
+
+fn audio_source_retries(session: &SessionStatusSlice, allowed: bool) -> Vec<AudioSourceRetry> {
+    let Some(session_id) = session.session_id.filter(|_| {
+        allowed
+            && matches!(
+                session.phase,
+                SessionPhase::Running | SessionPhase::Recovering
+            )
+    }) else {
+        return Vec::new();
+    };
+    AudioSource::ALL
+        .into_iter()
+        .filter(|source| matches!(session.sources.get(source), Some(SourceStatus::Failed(_))))
+        .map(|source| AudioSourceRetry {
+            session_id: session_id.to_string(),
+            source: match source {
+                AudioSource::LocalUser => MeetingAudioSource::Microphone,
+                AudioSource::SystemAudio => MeetingAudioSource::SystemAudio,
+            },
+        })
+        .collect()
 }
 
 fn save_diagnostics(
@@ -1196,6 +1237,7 @@ fn save_diagnostics(
 fn snapshot(
     slices: &AppStateSlices,
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
+    allow_audio_retry: bool,
 ) -> SessionSnapshot {
     let (
         status,
@@ -1206,6 +1248,7 @@ fn snapshot(
         capture_ready,
         microphone_activity,
         system_audio_activity,
+        audio_source_retries,
     ) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
@@ -1234,6 +1277,7 @@ fn snapshot(
             session.capture_started,
             audio_activity(&session, AudioSource::LocalUser),
             audio_activity(&session, AudioSource::SystemAudio),
+            audio_source_retries(&session, allow_audio_retry),
         )
     };
     let export_id = session_id
@@ -1326,6 +1370,7 @@ fn snapshot(
         capture_ready,
         microphone_activity,
         system_audio_activity,
+        audio_source_retries,
         error: session_error.or(answer_error),
         answer,
         answer_controls,
@@ -1346,6 +1391,57 @@ fn snapshot(
 
 fn limited(text: &str, maximum_bytes: usize) -> &str {
     &text[..text.floor_char_boundary(maximum_bytes)]
+}
+
+#[cfg(test)]
+mod audio_source_retry_tests {
+    use super::*;
+    use freely_core::{AppError, AppErrorCategory, AppErrorDomain, SessionId};
+
+    #[test]
+    fn retry_scope_offers_only_the_failed_source_in_the_current_meeting() {
+        let session_id = SessionId::new().raw_value();
+        let failed = SourceStatus::Failed(AppError::new(
+            AppErrorDomain::Audio,
+            AppErrorCategory::Unavailable,
+            "Selected microphone disconnected",
+            "source_unavailable",
+        ));
+        let mut status = SessionStatusSlice {
+            session_id: Some(session_id),
+            phase: SessionPhase::Running,
+            sources: [
+                (AudioSource::LocalUser, failed.clone()),
+                (AudioSource::SystemAudio, SourceStatus::Running),
+            ]
+            .into_iter()
+            .collect(),
+            ..SessionStatusSlice::default()
+        };
+        let microphone = AudioSourceRetry {
+            session_id: session_id.to_string(),
+            source: MeetingAudioSource::Microphone,
+        };
+        assert_eq!(audio_source_retries(&status, true), [microphone.clone()]);
+        assert!(audio_source_retries(&status, false).is_empty());
+        status.phase = SessionPhase::Paused;
+        assert!(audio_source_retries(&status, true).is_empty());
+
+        status.phase = SessionPhase::Recovering;
+        status.session_id = Some(SessionId::new().raw_value());
+        assert!(!audio_source_retries(&status, true).contains(&microphone));
+        status
+            .sources
+            .insert(AudioSource::LocalUser, SourceStatus::Paused);
+        status.sources.insert(AudioSource::SystemAudio, failed);
+        assert_eq!(
+            audio_source_retries(&status, true),
+            [AudioSourceRetry {
+                session_id: status.session_id.unwrap().to_string(),
+                source: MeetingAudioSource::SystemAudio,
+            }]
+        );
+    }
 }
 
 #[cfg(test)]

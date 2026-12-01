@@ -35,7 +35,9 @@ use freely_mac_host::protocol::{
     Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
-use freely_mac_host::protocol::{DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply};
+use freely_mac_host::protocol::{
+    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, MeetingAudioSource,
+};
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
     GrokBuildAnswerSettings, LocalAnswerSettings,
@@ -1341,7 +1343,7 @@ impl PanelView {
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,
-                |panel| panel.child(audio_sources(&self.session, language)),
+                |panel| panel.child(audio_sources(self, language)),
             )
             .when(self.can_quick_actions(), |panel| {
                 panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
@@ -1371,7 +1373,8 @@ impl PanelView {
     }
 }
 
-fn audio_sources(session: &SessionSnapshot, language: MeetingLanguage) -> Div {
+fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
+    let session = &view.session;
     let tr = |english, russian| text(language, english, russian);
     let activity_label = |activity| match activity {
         AudioSourceActivity::Off => tr("Off", "Выкл."),
@@ -1391,6 +1394,28 @@ fn audio_sources(session: &SessionSnapshot, language: MeetingLanguage) -> Div {
             AudioSourceActivity::NoAudio | AudioSourceActivity::Quiet
         )
     };
+    let source_row =
+        |id: &'static str, source, name: &'static str, retry_label: &'static str, activity| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(format!("{name} · {}", activity_label(activity)))
+                .when_some(
+                    session
+                        .audio_source_retries
+                        .iter()
+                        .find(|retry| view.end_confirmation.is_none() && retry.source == source),
+                    |row, retry| {
+                        row.child(view.action(
+                            id,
+                            retry_label,
+                            ShellAction::RetryAudioSource(retry.clone()),
+                        ))
+                    },
+                )
+        };
     div()
         .flex()
         .flex_col()
@@ -1402,15 +1427,19 @@ fn audio_sources(session: &SessionSnapshot, language: MeetingLanguage) -> Div {
                 .flex()
                 .flex_wrap()
                 .gap_3()
-                .child(format!(
-                    "{} · {}",
+                .child(source_row(
+                    "retry-microphone",
+                    MeetingAudioSource::Microphone,
                     tr("Microphone", "Микрофон"),
-                    activity_label(session.microphone_activity)
+                    tr("Retry microphone", "Подключить микрофон снова"),
+                    session.microphone_activity,
                 ))
-                .child(format!(
-                    "{} · {}",
+                .child(source_row(
+                    "retry-meeting-audio",
+                    MeetingAudioSource::SystemAudio,
                     tr("Meeting audio", "Звук встречи"),
-                    activity_label(session.system_audio_activity)
+                    tr("Retry meeting audio", "Подключить звук встречи снова"),
+                    session.system_audio_activity,
                 )),
         )
         .when(needs_input(session.microphone_activity), |sources| {
