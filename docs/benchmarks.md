@@ -41,8 +41,23 @@ caffeinate -i target/aarch64-apple-darwin/release/phase2_soak \
 - The gate samples every 5 s over 14,490 s of paced audio. The two 60 s comparison windows start at 30 s and 14,430 s. Corresponding observations are four hours apart. The median summed RSS across the same host and worker must grow by less than 5%. Missing, zero or discontinuous process samples invalidate the gate.
 - The JSONL sidecar records fixture time and wall time, host RSS and physical footprint, available host allocator ledgers, worker PID, worker RSS and worker physical footprint. `--memory-trace` enables the same sidecar without the release growth gate. Legacy single-point summary fields remain available for comparison with old runs.
 - The Desktop profile verifies the same manifest and installed model path as Freely. The benchmark supplies fixture audio and launches its own Core ML worker using the production process implementation.
-- This workload exercises paced fixture audio in the Mac Core ML headless path. The installed app's four-hour scenario still requires native capture and full session acceptance. Windows needs equivalent sampling of the installed process tree and the ONNX worker. Linux has no Freely 1.0.0 acceptance target.
+- This workload exercises paced fixture audio in the Mac Core ML headless path. The installed app's four-hour scenario still requires native capture and full session acceptance.
 - Hidden idle is measured separately at +2 s and +30 s after End and Hide over ten cycles. The November Preview left only the host and recorded 8.92–9.09 MiB across both checkpoints. The installed release candidate needs its own measurement.
+
+## Windows ONNX memory measurement
+
+On a native Windows 11 x64 or ARM64 candidate machine, install Freely and verify the signed installer's SHA-256. Prepare the two 16 kHz little-endian mono f32 fixtures as `local.f32` and `remote.f32` in one directory. Complete the Parakeet model download in the installed app and close its meeting session. Use the `phase2_soak.exe` harness built from the same clean checkout and pinned Rust toolchain.
+
+```powershell
+& $soakExe --installed-freely $installedFreelyExe --release-memory-gate `
+    --corpus-dir $corpusDirectory --model-root $verifiedModelsDirectory `
+    --output $newReportPath
+if ($LASTEXITCODE -ne 0) { throw "The Windows speech replay failed: $LASTEXITCODE" }
+```
+
+All paths in the example are absolute. `--model-root` can be omitted to use the Desktop profile's standard `Models` root. The harness opens the installed executable in headless replay mode. Its worker comes from the same installed executable, verifies the shipped model manifests and loads the adjacent ONNX Runtime. Preserve the report, its memory JSONL sidecar, the installer and benchmark hashes, the fixture hashes and a machine inventory with the Windows version and architecture.
+
+The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
 ## STT gate
 

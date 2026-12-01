@@ -76,6 +76,7 @@ pub fn main() -> ExitCode {
             let _deadline = smoke::start_deadline()?;
             launch(Some(output))
         })(),
+        Some(flag) if flag == "--speech-soak" => crate::speech_soak::run(args),
         Some(flag) if flag == ORT_WORKER_FLAG => (|| {
             let root = PathBuf::from(args.next().context("missing speech model path")?);
             if args.next().is_some() || !root.is_absolute() {
