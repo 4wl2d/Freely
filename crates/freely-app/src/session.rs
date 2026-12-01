@@ -1342,6 +1342,9 @@ impl SessionCoordinator {
             if st.lifecycle.phase() != SessionPhase::Paused {
                 return;
             }
+            if let Some(generator) = &st.generation {
+                generator.cancel_background_summary();
+            }
             self.publish_status_locked(
                 &st,
                 None,

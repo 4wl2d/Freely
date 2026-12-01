@@ -2,6 +2,8 @@
 mod fixture;
 #[path = "native_capture.rs"]
 mod native_capture;
+#[path = "power.rs"]
+mod power;
 #[path = "presentation.rs"]
 mod presentation;
 #[path = "screen_context.rs"]
@@ -58,6 +60,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSBundle, NSDate, NSDefaultRunLoopMode, NSString};
 use parking_lot::Mutex;
+use power::{PowerEvent, PowerPause, PowerWatch};
 use presentation::{PresentationBridge, PresentationDriver, PresentationSession};
 use screen_context::ScreenContextSession;
 use std::future::Future;
@@ -191,13 +194,15 @@ pub(super) fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let (send, receive) = mpsc::channel(32);
+    let (notify_power, power_events) = mpsc::unbounded_channel();
+    let _power_watch = PowerWatch::start(notify_power);
     let ui = Arc::new(SessionUi::new());
     let commands = send.clone();
     let authorization = ui.audio_authorization.clone();
     std::thread::Builder::new()
         .name("freely-session-control".into())
         .spawn(move || read_commands(commands, authorization))?;
-    let session = runtime.spawn(serve(receive, ui.clone()));
+    let session = runtime.spawn(serve(receive, power_events, ui.clone()));
     let mut tray = None;
     let mut output = PresentationDriver::new(mtm);
     let mut failed = None;
@@ -671,10 +676,19 @@ impl LlmProviding for UnavailableProvider {
     }
 }
 
-async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result<()> {
+async fn serve(
+    mut receive: mpsc::Receiver<Input>,
+    mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
+    ui: Arc<SessionUi>,
+) -> Result<()> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
-    let (revision, active, cloud_speech, context) = match receive.recv().await {
+    let initial = tokio::select! {
+        biased;
+        power = power_events.recv() => return interrupted_preparation(&mut output, power),
+        initial = receive.recv() => initial,
+    };
+    let (revision, active, cloud_speech, context) = match initial {
         Some(Input::Command(SessionCommand::Initialize {
             revision,
             display_share_active,
@@ -702,6 +716,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     let prepared = loop {
         tokio::select! {
             biased;
+            power = power_events.recv() => return interrupted_preparation(&mut output, power),
             input = receive.recv() => match input {
                 Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
                 Some(Input::Disconnected(result)) => return Ok(result?),
@@ -740,6 +755,9 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         screen_capture,
         cloud_speech,
     } = prepared;
+    if let Ok(power) = power_events.try_recv() {
+        return interrupted_preparation(&mut output, Some(power));
+    }
     let hidden_idle_eligible = DESKTOP_RELEASE && speech.is_some() && transcription_only;
     if let Some(grant) = cloud_speech {
         coordinator.start_with_cloud_speech(
@@ -777,6 +795,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         let result = drive(
             &coordinator,
             &mut receive,
+            &mut power_events,
             &mut output,
             &mut latest,
             &ui,
@@ -838,6 +857,21 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     Ok(())
 }
 
+fn interrupted_preparation(output: &mut impl Write, event: Option<PowerEvent>) -> Result<()> {
+    if let Some(PowerEvent::Sleep(acknowledge)) = event {
+        let _ = acknowledge.try_send(());
+    }
+    publish(
+        output,
+        SessionSnapshot {
+            status: "Stopped".into(),
+            error: Some("Sleep interrupted meeting preparation. Start the meeting again.".into()),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
 fn pipe_closed(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(error) if is_broken_pipe(&error) => Ok(()),
@@ -857,6 +891,7 @@ struct SessionVisuals<'a> {
 async fn drive(
     coordinator: &Arc<SessionCoordinator>,
     receive: &mut mpsc::Receiver<Input>,
+    power_events: &mut mpsc::UnboundedReceiver<PowerEvent>,
     output: &mut (impl Write + Send),
     latest: &mut SessionSnapshot,
     ui: &SessionUi,
@@ -872,9 +907,35 @@ async fn drive(
     let mut source_losses = screen.capture.source_losses();
     let mut ticks = tokio::time::interval(SNAPSHOT_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut power_pause = PowerPause::default();
+    let mut pausing = None;
+    let mut sleep_acknowledgement = None;
     loop {
         tokio::select! {
             biased;
+            power = power_events.recv() => {
+                let Some(power) = power else { return Ok(false) };
+                let sleeping = matches!(&power, PowerEvent::Sleep(_));
+                power_pause.interrupt(sleeping, &coordinator.slices.session_status.borrow());
+                if let PowerEvent::Sleep(acknowledge) = power {
+                    sleep_acknowledgement = Some(acknowledge);
+                }
+                screen.revoke(coordinator);
+                presentation.revoke();
+                if pausing.is_none() {
+                    pausing = Some(Box::pin(coordinator.pause_for_system_event()));
+                }
+            }
+            _ = async {
+                if let Some(pause) = &mut pausing {
+                    pause.await;
+                }
+            }, if pausing.is_some() => {
+                pausing = None;
+                if let Some(acknowledge) = sleep_acknowledgement.take() {
+                    let _ = acknowledge.try_send(());
+                }
+            }
             input = receive.recv() => match input {
                 Some(Input::Command(SessionCommand::End)) => return Ok(true),
                 None => return Ok(false),
@@ -896,7 +957,7 @@ async fn drive(
                         coordinator,
                         panel_revision,
                         request,
-                        ui.hidden_for_display_share(),
+                        ui.hidden_for_display_share() || power_pause.interrupted(),
                         || {
                             if !screen_capture_authorized() {
                                 presentation.revoke();
@@ -916,7 +977,7 @@ async fn drive(
                         latest,
                         panel_revision,
                         request,
-                        ui.presentation_revision(),
+                        ui.presentation_revision().filter(|_| !power_pause.interrupted()),
                         || ui.request_screen_permission(),
                     ) {
                         write_message(output, &event)?;
@@ -944,15 +1005,43 @@ async fn drive(
                         reply: DiagnosticsReply { request_id: export.request_id, result },
                     })?;
                 }
+                Some(Input::Command(SessionCommand::TogglePause)) if power_pause.interrupted() => {
+                    if power_pause.can_resume(pausing.is_none()) {
+                        match power_pause.active_sources() {
+                            Some(sources) => {
+                                for &source in sources {
+                                    coordinator.toggle_source(source);
+                                }
+                            }
+                            None => coordinator.pause_or_resume(),
+                        }
+                        if coordinator.phase() != SessionPhase::Paused {
+                            power_pause.resumed();
+                        }
+                    }
+                }
+                Some(Input::Command(command @ (SessionCommand::ToggleMicrophone
+                    | SessionCommand::ToggleSystemAudio))) if power_pause.interrupted() => {
+                    if power_pause.can_resume(pausing.is_none()) {
+                        handle(coordinator, command);
+                        if coordinator.phase() != SessionPhase::Paused {
+                            power_pause.resumed();
+                        }
+                    }
+                }
+                Some(Input::Command(SessionCommand::Ask { .. } | SessionCommand::QuickAction { .. }
+                    | SessionCommand::RetryAnswer { .. })) if power_pause.interrupted() => {}
                 Some(Input::Command(command)) => handle(coordinator, command),
             },
             result = screen.next_work() => {
-                if let Some(event) = screen.finish_work(coordinator, result, ui.hidden_for_display_share()) {
+                if let Some(event) = screen.finish_work(coordinator, result,
+                    ui.hidden_for_display_share() || power_pause.interrupted()) {
                     write_message(output, &event)?;
                 }
             }
             result = presentation.next_work() => {
-                if let Some(event) = presentation.finish_work(coordinator, result, ui.presentation_revision()) {
+                let revision = ui.presentation_revision().filter(|_| !power_pause.interrupted());
+                if let Some(event) = presentation.finish_work(coordinator, result, revision) {
                     write_message(output, &event)?;
                 }
             }
@@ -960,7 +1049,8 @@ async fn drive(
                 if changed.is_ok() {
                     let loss = source_losses.borrow_and_update().clone();
                     if let Some(loss) = loss.filter(|loss| screen.capture.is_current_loss(loss)) {
-                        if let Some(route) = screen.route(coordinator, ui.hidden_for_display_share()) {
+                        if let Some(route) = screen.route(coordinator,
+                            ui.hidden_for_display_share() || power_pause.interrupted()) {
                             if let Some(event) = screen.invalidate(coordinator, &route, screen_context::native_failure(loss.error)) {
                                 write_message(output, &event)?;
                             }
@@ -976,14 +1066,16 @@ async fn drive(
                 }
             }
             _ = ticks.tick() => {
-                let presentation_revision = ui.presentation_revision();
+                let presentation_revision =
+                    ui.presentation_revision().filter(|_| !power_pause.interrupted());
                 presentation.recheck_source(presentation_revision);
                 let mut current = snapshot(
                     &coordinator.slices,
                     presentation_revision
                         .map(|_| (&*presentation, coordinator.active_epoch())),
                 );
-                current.screen_context = screen.route(coordinator, ui.hidden_for_display_share());
+                current.screen_context =
+                    screen.route(coordinator, ui.hidden_for_display_share() || power_pause.interrupted());
                 current.cloud_speech_active = coordinator.cloud_speech_recipient().is_some();
                 if let Some(event) = screen.tick(coordinator, current.screen_context.as_ref()) {
                     write_message(output, &event)?;

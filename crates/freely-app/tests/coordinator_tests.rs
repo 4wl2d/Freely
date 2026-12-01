@@ -1953,6 +1953,43 @@ async fn latest_source_intent_waits_for_old_capture_then_uses_updated_device() {
 }
 
 #[tokio::test]
+async fn system_pause_closes_the_current_input_and_answer_until_explicit_resume() {
+    let capture = MockCapture::new(false, false);
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        Arc::clone(&capture),
+        Arc::new(MockScreen::default()),
+        provider,
+        silent_model(),
+    );
+    coordinator.start(
+        microphone_only(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let ingress = capture.mic_ingress.lock().clone().unwrap();
+    coordinator.answer_now("What is the current topic?", false, false);
+    let (_, answer) = next_request(&mut requests).await;
+
+    coordinator.pause_for_system_event().await;
+    coordinator.pause_for_system_event().await;
+    assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    assert!(!ingress.is_accepting());
+    assert!(capture.mic_ingress.lock().is_none());
+    eventually(|| answer.is_closed()).await;
+    coordinator.answer_now("Do not send this while paused", false, false);
+    assert!(requests.try_recv().is_err());
+
+    coordinator.pause_or_resume();
+    eventually(|| capture.mic_ingress.lock().is_some()).await;
+    assert!(requests.try_recv().is_err());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn active_input_levels_follow_their_own_capture_and_clear_on_pause() {
     let capture = MockCapture::new(false, false);
     let coordinator = session_fixture(

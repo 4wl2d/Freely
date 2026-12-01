@@ -1463,6 +1463,12 @@ impl GenerationCoordinator {
         self.cancel_foreground_locked(&mut st);
     }
 
+    pub(crate) fn cancel_background_summary(&self) {
+        if let Some(summary) = self.state.lock().summary_task.as_mut() {
+            summary.cancel();
+        }
+    }
+
     pub(crate) fn stop_answer(&self, generation: GenerationId) -> bool {
         let mut st = self.state.lock();
         if !st.active || Self::stoppable_answer(&st) != Some(generation) {
