@@ -11,7 +11,13 @@ Freely begins capture when you choose **Start meeting**. The microphone and appl
 | Screen context | Each meeting starts with screen context off. Preview the selected window, display or region and the recipient before approving one frame or enabling automatic context separately. Changing the source, revoking approval or ending the meeting invalidates the previous frame. |
 | Presentation | The separate **Freely Presentation** window shows an explicitly selected source. A completed answer is added only after separate approval. A lost source clears the output. When sharing the full display, use Freely's display-sharing hide control and check the recipient's view. |
 | Settings and credentials | The versioned Freely Desktop settings file holds preferences separately from the earlier preview's profile. API credentials use Keychain or Windows Credential Manager. Plan credentials use protected per-account storage. Older files and explicit exports remain separate from the meeting state. |
-| Retention and diagnostics | The transcript and context remain in bounded session memory until End. Explicit transcript and summary exports use the chosen file path. Desktop diagnostic reports contain lifecycle state, versions, counters and error codes. Review OS crash reports and memory dumps before sharing. |
+| Retention and diagnostics | Freely keeps its meeting state in bounded session memory until End. Explicit transcript and summary exports use the chosen file path. Desktop diagnostic reports contain lifecycle state, versions, counters and error codes. Review OS crash reports and memory dumps before sharing. |
+
+Grok Build stages the selected context, request instructions and any approved
+image in a private temporary workspace for its official client. Freely removes
+the workspace during normal cleanup. Abrupt termination can leave request files
+behind. The Desktop data-removal command clears these workspaces while Freely
+is stopped.
 
 Provider checks explain what they send. A completed-chunk speech check needs approval before sending a synthetic audio sample. Choosing an answer provider does not approve cloud speech or screen context. [Migration and native acceptance checks](freely-1.0.0-parity.md)
 
