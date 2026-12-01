@@ -37,6 +37,7 @@ pub enum InterfaceLanguage {
 pub enum ApiAnswerProvider {
     OpenAi,
     Anthropic,
+    Gemini,
 }
 
 impl ApiAnswerProvider {
@@ -44,6 +45,7 @@ impl ApiAnswerProvider {
         match self {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
+            Self::Gemini => "Google Gemini",
         }
     }
 }

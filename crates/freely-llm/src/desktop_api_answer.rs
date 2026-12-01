@@ -1,7 +1,7 @@
 use crate::{
-    AnthropicConfiguration, AnthropicMessagesProvider, CredentialStoring, LlmError, LlmEvent,
-    LlmIncompleteReason, LlmProviding, LlmRequest, OpenAiConfiguration, OpenAiResponsesProvider,
-    SharedRequestBudget,
+    AnthropicConfiguration, AnthropicMessagesProvider, CredentialStoring, GeminiConfiguration,
+    GeminiProvider, LlmError, LlmEvent, LlmIncompleteReason, LlmProviding, LlmRequest,
+    OpenAiConfiguration, OpenAiResponsesProvider, SharedRequestBudget,
 };
 use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
 use std::sync::Arc;
@@ -40,6 +40,7 @@ fn provider_id(provider: ApiAnswerProvider) -> &'static str {
     match provider {
         ApiAnswerProvider::OpenAi => "openai",
         ApiAnswerProvider::Anthropic => "anthropic",
+        ApiAnswerProvider::Gemini => "gemini",
     }
 }
 
@@ -71,6 +72,16 @@ impl DesktopApiAnswerConnection {
             ApiAnswerProvider::Anthropic => Ok(AnthropicMessagesProvider::new(
                 self.credentials.clone(),
                 AnthropicConfiguration::new(""),
+                budget,
+            )
+            .models()
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect()),
+            ApiAnswerProvider::Gemini => Ok(GeminiProvider::new(
+                self.credentials.clone(),
+                GeminiConfiguration::new(""),
                 budget,
             )
             .models()
@@ -149,6 +160,18 @@ impl DesktopApiAnswerConnection {
                     config.detailed_output_tokens = limit;
                 }
                 Arc::new(AnthropicMessagesProvider::new(
+                    self.credentials.clone(),
+                    config,
+                    budget,
+                ))
+            }
+            ApiAnswerProvider::Gemini => {
+                let mut config = GeminiConfiguration::new(model);
+                if let Some(limit) = sample_limit {
+                    config.normal_output_tokens = limit;
+                    config.detailed_output_tokens = limit;
+                }
+                Arc::new(GeminiProvider::new(
                     self.credentials.clone(),
                     config,
                     budget,

@@ -43,3 +43,43 @@ impl LlmProviding for UnavailableAnswer {
         Box::pin(async {})
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_llm::{InMemoryCredentialStore, OpenAiError, SharedRequestBudget};
+    use freely_storage::{AiPreferences, ApiAnswerProvider, LocalAnswerProfile};
+
+    #[tokio::test]
+    async fn desktop_api_route_with_missing_key_never_falls_back_to_another_connection() {
+        let api = DesktopApiAnswerConnection::new(
+            ApiAnswerProvider::OpenAi,
+            Arc::new(InMemoryCredentialStore::default()),
+        );
+        let request = || LlmRequest::new("Return a short answer.", "Sample question", 32, "test");
+        let only_api = desktop_answer_factory(None, Some((api.clone(), "test-model".into())));
+        let chosen = only_api(
+            &AiPreferences::default(),
+            Arc::<SharedRequestBudget>::default(),
+            false,
+        );
+        assert!(matches!(
+            chosen.stream(request()).await,
+            Err(LlmError::OpenAi(OpenAiError::MissingCredential))
+        ));
+
+        let conflicting = desktop_answer_factory(
+            Some(LocalAnswerSettings {
+                profile: LocalAnswerProfile::Ollama,
+                endpoint: "http://127.0.0.1:11434".into(),
+                model: "test-local".into(),
+            }),
+            Some((api, "test-model".into())),
+        );
+        let chosen = conflicting(&AiPreferences::default(), Arc::default(), false);
+        assert!(matches!(
+            chosen.stream(request()).await,
+            Err(LlmError::NoAnswerConnection)
+        ));
+    }
+}
