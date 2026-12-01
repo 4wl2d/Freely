@@ -164,22 +164,29 @@ impl DesktopSettingsStore {
             Err(TryLockError::Error(_)) => return Err(PreferencesError::StorageUnavailable),
         }
 
-        let staging = self.directory.join(SETTINGS_STAGING_FILE);
+        let writer = DesktopSettingsWriter {
+            store: self,
+            staging: self.directory.join(SETTINGS_STAGING_FILE),
+            lock,
+        };
         // Any staged bytes remaining after the previous writer exited were
         // never published. Keep the complete committed file and discard them.
-        remove_file_if_present(&staging)?;
-        Ok(DesktopSettingsWriter {
-            store: self,
-            staging,
-            _lock: lock,
-        })
+        remove_file_if_present(&writer.staging)?;
+        Ok(writer)
     }
 }
 
 pub struct DesktopSettingsWriter<'a> {
     store: &'a DesktopSettingsStore,
     staging: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for DesktopSettingsWriter<'_> {
+    fn drop(&mut self) {
+        // An inherited descriptor can retain the same open-file lock on Unix.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl DesktopSettingsWriter<'_> {
