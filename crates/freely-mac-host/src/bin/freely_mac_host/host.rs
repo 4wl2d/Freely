@@ -807,8 +807,10 @@ impl Host {
             return;
         };
         if let Some(closing) = &mut panel.closing {
-            if let PanelEvent::Hidden { revision, snapshot } = event {
-                if revision == closing.revision && !closing.acknowledged && !closing.forced {
+            match event {
+                PanelEvent::Hidden { revision, snapshot }
+                    if revision == closing.revision && !closing.acknowledged && !closing.forced =>
+                {
                     closing.acknowledged = true;
                     panel.visible = false;
                     if self.desktop_settings.is_none()
@@ -820,6 +822,12 @@ impl Host {
                         self.panel_snapshot = snapshot;
                     }
                 }
+                PanelEvent::SetCustomAnswerSettings(_)
+                    if !closing.acknowledged && !closing.forced =>
+                {
+                    custom_answer::reject_while_closing(&mut panel.custom_answer_result);
+                }
+                _ => {}
             }
             return;
         }
@@ -1218,7 +1226,25 @@ impl Host {
                         })
                         .unwrap_or(true);
                 }
-            } else {
+            }
+            // Put Hide ahead of the final settings result if both are queued. A
+            // closing panel can still settle the staged key after hiding its windows.
+            if panel
+                .closing
+                .as_ref()
+                .is_none_or(|closing| closing.sent && !closing.forced)
+            {
+                if let Some(result) = &panel.custom_answer_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::CustomAnswerSettingsResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        panel.custom_answer_result = None;
+                    }
+                }
+            }
+            if panel.closing.is_none() {
                 if self.focus_question
                     && panel.visible
                     && panel
@@ -1280,15 +1306,6 @@ impl Host {
                         .unwrap_or(true)
                     {
                         self.api_answer_result = None;
-                    }
-                }
-                if let Some(result) = &panel.custom_answer_result {
-                    if panel
-                        .process
-                        .send(PanelCommand::CustomAnswerSettingsResult(result.clone()))
-                        .unwrap_or(true)
-                    {
-                        panel.custom_answer_result = None;
                     }
                 }
                 if let Some(result) = &self.cloud_speech_result {

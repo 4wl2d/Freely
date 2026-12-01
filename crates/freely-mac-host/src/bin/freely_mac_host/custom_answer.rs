@@ -4,6 +4,18 @@ use freely_mac_host::protocol::{
 };
 use freely_storage::{DesktopSettingsStore, PreferencesError};
 
+pub(super) fn reject_while_closing(
+    result: &mut Option<Result<CustomAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
+) {
+    // The panel can only have one publication in flight. Preserve its receipt
+    // if it has already reached the writer.
+    let _ = result.get_or_insert_with(|| {
+        Err(ApiAnswerSettingsFailure::Rejected(
+            "The settings panel is closing.".into(),
+        ))
+    });
+}
+
 pub(super) fn save(
     store: &DesktopSettingsStore,
     CustomAnswerSettingsRequest { expected, proposed }: CustomAnswerSettingsRequest,
@@ -55,4 +67,45 @@ pub(super) fn save(
         retired_custom_answer,
         durability_warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_storage::{CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings};
+
+    #[test]
+    fn closing_rejects_a_late_save_and_preserves_existing_receipts() {
+        let mut late = None;
+        reject_while_closing(&mut late);
+        assert!(matches!(
+            late,
+            Some(Err(ApiAnswerSettingsFailure::Rejected(_)))
+        ));
+
+        let saved = CustomAnswerSettings::new(
+            CustomAnswerEndpoint::new(
+                "https://answers.example.test/v1",
+                CustomAnswerAuth::new_api_key(),
+            )
+            .unwrap(),
+            "exact-model".into(),
+        )
+        .unwrap();
+        for receipt in [
+            Ok(CustomAnswerSettingsUpdate {
+                saved: Some(saved),
+                retired_api_answer: None,
+                retired_custom_answer: None,
+                durability_warning: false,
+            }),
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                "unconfirmed fixture".into(),
+            )),
+        ] {
+            let mut pending = Some(receipt.clone());
+            reject_while_closing(&mut pending);
+            assert_eq!(pending, Some(receipt));
+        }
+    }
 }
