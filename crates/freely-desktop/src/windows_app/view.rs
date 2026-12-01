@@ -18,7 +18,7 @@ use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
 };
-use freely_app::{AudioInputLevel, QuickAction, SessionStatusSlice};
+use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::cloud_speech::{chunked_speech_details, ChunkedSpeechDetails};
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
@@ -2695,8 +2695,9 @@ fn render_answer(
                 )
             });
     }
+    let controls = answer_controls(live, style, cx);
     let Some(answer) = live.answer.presentation.displayed() else {
-        return card;
+        return card.when_some(controls, |card, controls| card.child(controls));
     };
     let can_present_answer = completed_answer(&live.answer).is_some()
         && live
@@ -2766,40 +2767,52 @@ fn render_answer(
                         false,
                         move |view, cx| view.approve_presentation_answer(answer_identity, cx),
                     ))
-                })
-                .when(
-                    matches!(
-                        answer.lifecycle,
-                        AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
-                    ),
-                    |element| {
-                        element.child(style.control(
-                            cx,
-                            "answer-stop",
-                            style.t("Stop answer", "Остановить ответ"),
-                            false,
-                            SetupWindow::cancel_answer,
-                        ))
-                    },
-                )
-                .when(
-                    can_ask
-                        && live.last_request.is_some()
-                        && matches!(
-                            answer.lifecycle,
-                            AnswerLifecycle::Interrupted
-                                | AnswerLifecycle::Failed
-                                | AnswerLifecycle::Cancelled
-                        ),
-                    |element| {
-                        element.child(style.control(
-                            cx,
-                            "answer-retry",
-                            style.t("Retry", "Повторить"),
-                            false,
-                            SetupWindow::repeat_answer,
-                        ))
-                    },
-                ),
+                }),
         )
+        .when_some(controls, |card, controls| card.child(controls))
+}
+
+fn answer_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Option<Div> {
+    if !live.can_control_answer() {
+        return None;
+    }
+    let stop = live.answer.controls.stop;
+    let retry = live.answer.controls.retry.filter(|retry| {
+        screen_context::active(live.status.phase)
+            && (!matches!(retry, AnswerRetry::Screen(_))
+                || live.meeting.screen.recipient().is_some())
+    });
+    if stop.is_none() && retry.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .when_some(stop, |controls, generation| {
+                controls.child(style.control(
+                    cx,
+                    "answer-stop",
+                    style.t("Stop answer", "Остановить ответ"),
+                    false,
+                    move |view, cx| view.stop_answer(generation, cx),
+                ))
+            })
+            .when_some(retry, |controls, retry| {
+                let label = match retry {
+                    AnswerRetry::Text(_) => style.t("Retry", "Повторить"),
+                    AnswerRetry::Screen(_) => {
+                        style.t("Retry with a new frame", "Повторить с новым кадром")
+                    }
+                };
+                controls.child(style.window_control(
+                    cx,
+                    "answer-retry",
+                    label,
+                    false,
+                    move |view, window, cx| view.repeat_answer(retry, window, cx),
+                ))
+            }),
+    )
 }

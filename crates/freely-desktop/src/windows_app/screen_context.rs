@@ -1,8 +1,8 @@
-use super::session::Meeting;
+use super::session::{Meeting, ScreenApproval};
 use super::text_field::TextField;
 use super::view::Style;
 use super::{LiveMeeting, SetupWindow};
-use freely_core::SessionPhase;
+use freely_core::{GenerationId, SessionPhase, VisualSnapshotId};
 use freely_desktop::windows_screen_context::{
     pick_screen_source, ScreenCrop, ScreenPreview, ScreenSize, WindowsScreenSource,
 };
@@ -21,7 +21,7 @@ pub(super) struct ScreenControls {
     picking: bool,
     preparing: bool,
     automatic: bool,
-    review_automatic: bool,
+    review: ReviewAction,
     revision: u64,
     source: Option<WindowsScreenSource>,
     source_label: Option<String>,
@@ -48,6 +48,24 @@ enum Notice {
     Stale,
     Region,
     Question,
+    RetryChanged,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReviewAction {
+    #[default]
+    Question,
+    Retry(GenerationId),
+    Automatic,
+}
+
+impl ReviewAction {
+    fn without_automatic(self) -> Self {
+        match self {
+            Self::Automatic => Self::Question,
+            action => action,
+        }
+    }
 }
 
 impl ScreenControls {
@@ -63,12 +81,20 @@ impl ScreenControls {
         self.open || self.picking
     }
 
+    pub(super) fn begin_retry(&mut self, generation: GenerationId, window: &mut Window) {
+        if let Some(image) = self.retire() {
+            let _ = window.drop_image(image);
+        }
+        self.open = true;
+        self.review = ReviewAction::Retry(generation);
+    }
+
     pub(super) fn retire(&mut self) -> Option<Arc<RenderImage>> {
         self.revision = self.revision.wrapping_add(1);
         self.open = false;
         self.preparing = false;
         self.automatic = false;
-        self.review_automatic = false;
+        self.review = ReviewAction::Question;
         self.source = None;
         self.source_label = None;
         self.region = None;
@@ -76,12 +102,21 @@ impl ScreenControls {
         self.preview.take().map(|preview| preview.image)
     }
 
+    fn clear_source_for_review(&mut self) -> Option<Arc<RenderImage>> {
+        let was_open = self.open;
+        let review = self.review.without_automatic();
+        let image = self.retire();
+        self.open = was_open;
+        self.review = review;
+        image
+    }
+
     fn forget_preview(&mut self, window: &mut Window) {
         if let Some(preview) = self.preview.take() {
             let _ = window.drop_image(preview.image);
         }
         self.region = None;
-        self.review_automatic = false;
+        self.review = self.review.without_automatic();
     }
 
     pub(super) fn check_live(
@@ -103,11 +138,9 @@ impl ScreenControls {
         };
         if let Some(notice) = notice {
             meeting.revoke_screen(runtime);
-            let was_open = self.open;
-            if let Some(image) = self.retire() {
+            if let Some(image) = self.clear_source_for_review() {
                 let _ = window.drop_image(image);
             }
-            self.open = was_open;
             self.notice = Some(notice);
         }
     }
@@ -173,11 +206,16 @@ impl SetupWindow {
         if state.picking || !state.open {
             return;
         }
+        if matches!(state.review, ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation))
+        {
+            state.notice = Some(Notice::RetryChanged);
+            cx.notify();
+            return;
+        }
         live.meeting.revoke_screen(&desktop.runtime);
-        if let Some(image) = state.retire() {
+        if let Some(image) = state.clear_source_for_review() {
             let _ = window.drop_image(image);
         }
-        state.open = true;
         state.picking = true;
         let revision = state.revision;
         let owner = Arc::downgrade(&live.meeting);
@@ -369,7 +407,7 @@ impl SetupWindow {
             .map(|live| &mut live.screen_control)
         {
             state.region = None;
-            state.review_automatic = false;
+            state.review = state.review.without_automatic();
             state.notice = None;
             cx.notify();
         }
@@ -382,29 +420,26 @@ impl SetupWindow {
             .and_then(|desktop| desktop.meeting.as_mut())
             .map(|live| &mut live.screen_control)
         {
-            if state.preview.is_some() && state.region.is_none() {
-                state.review_automatic = true;
+            if state.open
+                && state.review == ReviewAction::Question
+                && state.preview.is_some()
+                && state.region.is_none()
+            {
+                state.review = ReviewAction::Automatic;
                 state.notice = None;
                 cx.notify();
             }
         }
     }
 
-    fn send_screen_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_screen_approval(false, window, cx);
-    }
-
-    fn enable_automatic_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_screen_approval(true, window, cx);
-    }
-
     fn apply_screen_approval(
         &mut self,
-        automatic: bool,
+        reviewed: VisualSnapshotId,
+        action: ReviewAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.native_dialog_open() {
             return;
         }
         let Some(desktop) = self.desktop.as_mut() else {
@@ -418,40 +453,49 @@ impl SetupWindow {
             return;
         };
         let state = &mut live.screen_control;
-        let Some(preview) = state
-            .preview
-            .as_ref()
-            .filter(|_| state.region.is_none() && state.review_automatic == automatic)
-        else {
+        let Some(preview) = state.preview.as_ref().filter(|preview| {
+            state.open
+                && state.region.is_none()
+                && preview.frame.id == reviewed
+                && state.review == action
+        }) else {
             return;
         };
-        let question = live
-            .question
-            .as_ref()
-            .and_then(|question| question.input.read(cx).question_to_send());
-        if !automatic && question.is_none() {
-            state.notice = Some(Notice::Question);
-            cx.notify();
-            return;
-        }
-        let result = live.meeting.confirm_screen(
-            &preview.frame,
-            if automatic { None } else { question },
-            &desktop.runtime,
-        );
+        let approval = match action {
+            ReviewAction::Question => {
+                let Some(question) = live
+                    .question
+                    .as_ref()
+                    .and_then(|question| question.input.read(cx).question_to_send())
+                else {
+                    state.notice = Some(Notice::Question);
+                    cx.notify();
+                    return;
+                };
+                ScreenApproval::Question(question)
+            }
+            ReviewAction::Retry(generation) => ScreenApproval::Retry(generation),
+            ReviewAction::Automatic => ScreenApproval::Automatic,
+        };
+        let result = live
+            .meeting
+            .confirm_screen(&preview.frame, approval, &desktop.runtime);
         state.forget_preview(window);
         if result.is_ok() {
             state.open = false;
-            state.automatic = automatic;
+            state.automatic = action == ReviewAction::Automatic;
+            state.review = ReviewAction::Question;
             state.notice = None;
-            if !automatic {
-                live.last_request = None;
-            }
         } else {
             live.meeting.revoke_screen(&desktop.runtime);
             state.source = None;
             state.source_label = None;
-            state.notice = Some(Notice::Stale);
+            state.notice = Some(match action {
+                ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation) => {
+                    Notice::RetryChanged
+                }
+                _ => Notice::Stale,
+            });
         }
         cx.notify();
     }
@@ -525,6 +569,12 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
     style.box_()
         .child(format!("{} · {} · {}",
             style.t("Image recipient", "Получатель кадра"), recipient.provider_label, recipient.model_id))
+        .when(matches!(state.review, ReviewAction::Retry(_)), |card| {
+            card.child(style.muted(style.t(
+                "Review and approve a new frame to retry this answer.",
+                "Просмотрите и подтвердите новый кадр, чтобы повторить ответ.",
+            )))
+        })
         .when_some(state.source_label.as_ref(), |card, label| card.child(style.muted(format!(
             "{} · {}", style.t("Selected source", "Выбранный источник"), label))))
         .when(state.picking, |card| card.child(style.muted(style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
@@ -536,22 +586,42 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
             Notice::Stale => style.t("The preview or consent changed. Choose a new source.", "Кадр или согласие изменились. Выберите источник снова."),
             Notice::Region => style.t("Enter a region within the source, at least 8 × 8 pixels.", "Введите область внутри источника размером не менее 8 × 8 пикселей."),
             Notice::Question => style.t("Write a question before sending the image.", "Введите вопрос перед отправкой кадра."),
+            Notice::RetryChanged => style.t("The answer changed. Close screen context and try again.", "Ответ изменился. Закройте контекст экрана и повторите попытку."),
         })))
         .when_some(state.preview.as_ref(), |card, preview| {
+            let reviewed = preview.frame.id;
+            let action = state.review;
             card.child(img(preview.image.clone()).object_fit(ObjectFit::Contain).w_full().h(px(196.0)))
                 .when_some(preview.frame.selection.display_crop, |card, [x, y, width, height]| {
                     card.child(style.muted(format!("{} · {width} × {height} · {x}, {y}",
                         style.t("Region", "Область"))))
                 })
-                .when(state.region.is_none() && !state.review_automatic, |card| {
+                .when(state.region.is_none() && action != ReviewAction::Automatic, |card| {
+                    let label = if matches!(action, ReviewAction::Retry(_)) {
+                        style.t("Send new frame and retry", "Отправить новый кадр и повторить")
+                    } else {
+                        style.t("Send once with question", "Отправить один кадр с вопросом")
+                    };
                     card.child(style.control(cx, "screen-region-edit", style.t("Choose region", "Выбрать область"),
                             false, SetupWindow::edit_screen_region))
-                        .child(style.window_control(cx, "screen-send-once",
-                            style.t("Send once with question", "Отправить один кадр с вопросом"),
-                            true, SetupWindow::send_screen_once))
-                        .child(style.control(cx, "screen-auto-review",
+                        .child(style.window_control(cx, "screen-send-once", label, true,
+                            move |view, window, cx| view.apply_screen_approval(reviewed, action, window, cx)))
+                        .when(action == ReviewAction::Question, |card| card.child(style.control(
+                            cx, "screen-auto-review",
                             style.t("Automatic screen context", "Автоматический контекст экрана"),
-                            false, SetupWindow::review_automatic_screen))
+                            false, SetupWindow::review_automatic_screen)))
+                })
+                .when(action == ReviewAction::Automatic, |card| {
+                    card.child(style.muted(style.t(
+                        "The model above may receive a fresh frame of this source for questions about the screen, including automatic answers if enabled.",
+                        "Эта модель может получать новый кадр источника для вопросов об экране, в том числе для автоматических ответов, если они включены.",
+                    )))
+                        .child(style.window_control(cx, "screen-auto-enable",
+                            style.t("Enable automatic screen context", "Включить автоматический контекст экрана"),
+                            true, move |view, window, cx| view.apply_screen_approval(reviewed, action, window, cx)))
+                        .child(style.control(cx, "screen-auto-cancel",
+                            style.t("Back to preview", "Назад к предпросмотру"),
+                            false, SetupWindow::back_to_screen_preview))
                 })
         })
         .when_some(state.region.as_ref(), |card, region| {
@@ -569,17 +639,6 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                 .child(style.control(cx, "screen-region-cancel", style.t("Back to preview", "Назад к предпросмотру"),
                     false, SetupWindow::back_to_screen_preview))
         })
-        .when(state.review_automatic, |card| {
-            card.child(style.muted(style.t(
-                "The model above may receive a fresh frame of this source for questions about the screen, including automatic answers if enabled.",
-                "Эта модель может получать новый кадр источника для вопросов об экране, в том числе для автоматических ответов, если они включены.",
-            )))
-                .child(style.window_control(cx, "screen-auto-enable",
-                    style.t("Enable automatic screen context", "Включить автоматический контекст экрана"),
-                    true, SetupWindow::enable_automatic_screen))
-                .child(style.control(cx, "screen-auto-cancel", style.t("Back to preview", "Назад к предпросмотру"),
-                    false, SetupWindow::back_to_screen_preview))
-        })
         .child(div().flex().flex_wrap().gap_2()
             .when(!state.picking, |controls| {
                 controls.child(style.window_control(cx, "screen-source-choose",
@@ -593,6 +652,23 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_source_keeps_the_retry_intent_until_the_picker_closes() {
+        let generation = GenerationId::new();
+        let mut state = ScreenControls {
+            open: true,
+            review: ReviewAction::Retry(generation),
+            ..ScreenControls::default()
+        };
+        let _ = state.clear_source_for_review();
+        assert!(state.blocks_questions());
+        assert_eq!(state.review, ReviewAction::Retry(generation));
+
+        let _ = state.retire();
+        assert!(!state.blocks_questions());
+        assert_eq!(state.review, ReviewAction::Question);
+    }
 
     #[test]
     fn crop_uses_the_reviewed_source_extent_and_rejects_overflow() {

@@ -29,8 +29,8 @@ use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
 use display_share_owner::{DisplayShareOwner, SharedControl};
-use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
-use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
+use freely_app::{AnswerRetry, AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
+use freely_core::{AudioSource, GenerationId, SessionPhase, TranscriptFinality, TranscriptSegment};
 use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
@@ -442,7 +442,6 @@ struct LiveMeeting {
     hotkey_chord: Option<freely_storage::ShortcutChord>,
     hotkey_issue: Option<hotkey::HintShortcutIssue>,
     question: Option<QuestionComposer>,
-    last_request: Option<AnswerRequest>,
     expanded: bool,
     panel_scroll: ScrollHandle,
     confirm_end: bool,
@@ -450,6 +449,13 @@ struct LiveMeeting {
 }
 
 impl LiveMeeting {
+    fn can_control_answer(&self) -> bool {
+        self.has_answers
+            && !self.confirm_end
+            && !self.saving
+            && !self.screen_control.blocks_questions()
+    }
+
     fn is_compact(&self) -> bool {
         !self.expanded && !self.confirm_end
     }
@@ -479,7 +485,6 @@ struct QuestionComposer {
     _submit: Subscription,
 }
 
-#[derive(Clone)]
 enum AnswerRequest {
     Quick(QuickAction),
     Question(String),
@@ -1476,7 +1481,6 @@ impl SetupWindow {
             hotkey_chord,
             hotkey_issue,
             question,
-            last_request: None,
             expanded: false,
             panel_scroll: ScrollHandle::new(),
             confirm_end: false,
@@ -1731,27 +1735,49 @@ impl SetupWindow {
                         active.meeting.ask_question(question, &desktop.runtime);
                     }
                 }
-                active.last_request = Some(request);
                 cx.notify();
             }
         }
     }
 
-    fn repeat_answer(&mut self, cx: &mut Context<Self>) {
-        let request = self
-            .desktop
-            .as_ref()
-            .and_then(|desktop| desktop.meeting.as_ref())
-            .and_then(|meeting| meeting.last_request.clone());
-        if let Some(request) = request {
-            self.request_answer(request, cx);
+    fn repeat_answer(&mut self, retry: AnswerRetry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() || self.native_dialog_open() {
+            return;
         }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(active) = desktop.meeting.as_mut().filter(|meeting| {
+            meeting.can_control_answer()
+                && screen_context::active(meeting.status.phase)
+                && meeting.answer.controls.retry == Some(retry)
+        }) else {
+            return;
+        };
+        match retry {
+            AnswerRetry::Text(generation) => {
+                active
+                    .meeting
+                    .retry_text_answer(generation, &desktop.runtime);
+            }
+            AnswerRetry::Screen(generation) if active.meeting.can_retry_screen(generation) => {
+                active.meeting.revoke_screen(&desktop.runtime);
+                active.screen_control.begin_retry(generation, window);
+            }
+            AnswerRetry::Screen(_) => return,
+        }
+        cx.notify();
     }
 
-    fn cancel_answer(&mut self, _: &mut Context<Self>) {
+    fn stop_answer(&mut self, generation: GenerationId, _: &mut Context<Self>) {
+        if self.display_ui_hidden() || self.native_dialog_open() {
+            return;
+        }
         if let Some(desktop) = self.desktop.as_ref() {
-            if let Some(active) = desktop.meeting.as_ref() {
-                active.meeting.cancel_answer(&desktop.runtime);
+            if let Some(active) = desktop.meeting.as_ref().filter(|meeting| {
+                meeting.can_control_answer() && meeting.answer.controls.stop == Some(generation)
+            }) {
+                active.meeting.stop_answer(generation, &desktop.runtime);
             }
         }
     }

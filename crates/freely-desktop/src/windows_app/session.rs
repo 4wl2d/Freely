@@ -6,7 +6,7 @@ use freely_app::{
     QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{ScreenContextMode, SessionPhase};
+use freely_core::{GenerationId, ScreenContextMode, SessionPhase};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_screen_context::{
@@ -141,6 +141,13 @@ pub(super) struct Meeting {
     coordinator: Arc<SessionCoordinator>,
     pub(super) screen: Arc<WindowsScreenContext>,
     local_speech: Option<LocalSpeech>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ScreenApproval<'a> {
+    Question(&'a str),
+    Retry(GenerationId),
+    Automatic,
 }
 
 pub(super) enum MeetingAnswers {
@@ -349,7 +356,7 @@ impl Meeting {
     pub(super) fn confirm_screen(
         &self,
         preview: &ScreenPreview,
-        question: Option<&str>,
+        approval: ScreenApproval<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
         let _runtime = runtime.enter();
@@ -359,22 +366,38 @@ impl Meeting {
         ) {
             return Err(ScreenContextError::Stale);
         }
-        let mode = if question.is_some() {
-            self.screen
-                .confirm_one_frame(preview.id, &preview.recipient)?;
-            ScreenContextMode::Manual
-        } else {
-            self.screen
-                .confirm_automatic(preview.id, &preview.recipient)?;
-            ScreenContextMode::Automatic
+        if matches!(approval, ScreenApproval::Retry(generation) if !self.can_retry_screen(generation))
+        {
+            return Err(ScreenContextError::Stale);
+        }
+        let mode = match approval {
+            ScreenApproval::Question(_) | ScreenApproval::Retry(_) => {
+                self.screen
+                    .confirm_one_frame(preview.id, &preview.recipient)?;
+                ScreenContextMode::Manual
+            }
+            ScreenApproval::Automatic => {
+                self.screen
+                    .confirm_automatic(preview.id, &preview.recipient)?;
+                ScreenContextMode::Automatic
+            }
         };
         let intent = self.coordinator.prepare_screen_consent(mode);
         if !self.coordinator.commit_screen_intent(intent) {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);
         }
-        if let Some(question) = question {
-            self.coordinator.answer_now(question, true, false);
+        match approval {
+            ScreenApproval::Question(question) => {
+                self.coordinator.answer_now(question, true, false)
+            }
+            ScreenApproval::Retry(generation) => {
+                if !self.coordinator.retry_answer(generation, Some(intent)) {
+                    self.revoke_screen(runtime);
+                    return Err(ScreenContextError::Stale);
+                }
+            }
+            ScreenApproval::Automatic => {}
         }
         Ok(())
     }
@@ -409,9 +432,23 @@ impl Meeting {
         self.coordinator.answer_now(question, false, false);
     }
 
-    pub(super) fn cancel_answer(&self, runtime: &tokio::runtime::Handle) {
+    pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
+        self.screen.recipient().is_some()
+            && self.coordinator.can_retry_answer_with_screen(generation)
+    }
+
+    pub(super) fn retry_text_answer(
+        &self,
+        generation: GenerationId,
+        runtime: &tokio::runtime::Handle,
+    ) {
         let _runtime = runtime.enter();
-        self.coordinator.cancel_answer();
+        self.coordinator.retry_answer(generation, None);
+    }
+
+    pub(super) fn stop_answer(&self, generation: GenerationId, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator.stop_answer(generation);
     }
 
     pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
