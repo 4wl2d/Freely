@@ -1,5 +1,6 @@
 mod chatgpt_settings;
 mod custom_answer_settings;
+mod diagnostics;
 mod grok_build_settings;
 mod hint_shortcut;
 mod meeting_context_settings;
@@ -8,6 +9,7 @@ mod screen_context;
 
 pub use chatgpt_settings::*;
 pub use custom_answer_settings::*;
+pub use diagnostics::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
     CustomAnswerSettings, DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
@@ -76,6 +78,8 @@ pub struct SessionSnapshot {
     pub transcript_segments: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_export_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_export: Option<SummaryExport>,
     pub audio_seconds: f64,
@@ -400,6 +404,11 @@ pub enum PanelCommand {
     ScreenContext(ScreenContextReply),
     Presentation(PresentationReply),
     TranscriptExportFailed(TranscriptExportError),
+    PreparationDiagnostics {
+        request_id: u64,
+        host_error: bool,
+    },
+    DiagnosticsResult(DiagnosticsReply),
     ProbePassive,
 }
 
@@ -449,6 +458,7 @@ pub enum PanelEvent {
     ScreenContext(ScreenContextRequest),
     Presentation(PresentationRequest),
     SaveTranscriptAndEnd(TranscriptExport),
+    SaveDiagnostics(DiagnosticsExport),
     PassiveResult(PassiveFocusReport),
 }
 
@@ -503,6 +513,10 @@ pub enum SessionCommand {
     End,
     RevokeCloudSpeech,
     SaveTranscriptAndEnd(TranscriptExport),
+    SaveDiagnostics {
+        panel_revision: u64,
+        export: DiagnosticsExport,
+    },
     Ask {
         question: String,
     },
@@ -533,6 +547,10 @@ pub enum SessionEvent {
         active: bool,
     },
     TranscriptExportResult(Result<(), TranscriptExportError>),
+    DiagnosticsSaved {
+        panel_revision: u64,
+        reply: DiagnosticsReply,
+    },
     ScreenContext {
         panel_revision: u64,
         reply: ScreenContextReply,

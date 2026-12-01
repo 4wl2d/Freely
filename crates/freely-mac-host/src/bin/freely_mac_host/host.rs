@@ -27,6 +27,7 @@ use freely_mac_host::protocol::{
     ScreenContextAction, ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent,
     SessionSnapshot, ShellAction, TranscriptExportError, PANEL_OPACITY_CHOICES,
 };
+use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
@@ -85,6 +86,12 @@ struct ClosingPanel {
     forced: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DiagnosticsResponse {
+    Preparation { request_id: u64, host_error: bool },
+    Result(DiagnosticsReply),
+}
+
 struct Panel {
     process: Helper<PanelCommand>,
     revision: u64,
@@ -94,6 +101,8 @@ struct Panel {
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
+    last_diagnostics_request: u64,
+    diagnostics_response: Option<DiagnosticsResponse>,
     screen_request: Option<u64>,
     screen_reply: Option<ScreenContextReply>,
     screen_invalidation: Option<ScreenContextReply>,
@@ -901,6 +910,53 @@ impl Host {
         }
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::SaveDiagnostics(export)
+                if export.request_id > panel.last_diagnostics_request =>
+            {
+                let request_id = export.request_id;
+                panel.last_diagnostics_request = request_id;
+                let unavailable = DiagnosticsResponse::Result(DiagnosticsReply {
+                    request_id,
+                    result: Err(TranscriptExportError::Unavailable),
+                });
+                let allowed = DESKTOP_RELEASE
+                    && self.desired_visible
+                    && panel.visible
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive;
+                panel.diagnostics_response = if allowed {
+                    match &export.owner {
+                        DiagnosticsOwner::Preparation
+                            if self.session.is_none() && !self.start_session =>
+                        {
+                            Some(DiagnosticsResponse::Preparation {
+                                request_id,
+                                host_error: self.error.is_some(),
+                            })
+                        }
+                        DiagnosticsOwner::Session { session_id }
+                            if self.session_snapshot.diagnostics_session_id.as_deref()
+                                == Some(session_id.as_str()) =>
+                        {
+                            let sent = self.session.as_ref().is_some_and(|session| {
+                                !session.end_requested
+                                    && session.export_panel_revision.is_none()
+                                    && session
+                                        .process
+                                        .send(SessionCommand::SaveDiagnostics {
+                                            panel_revision: panel.revision,
+                                            export,
+                                        })
+                                        .unwrap_or(false)
+                            });
+                            (!sent).then_some(unavailable)
+                        }
+                        _ => Some(unavailable),
+                    }
+                } else {
+                    Some(unavailable)
+                };
+            }
             PanelEvent::SaveTranscriptAndEnd(export) => {
                 let allowed = DESKTOP_RELEASE
                     && panel.visible
@@ -1111,6 +1167,19 @@ impl Host {
                     .filter(|panel| Some(panel.revision) == owner)
                 {
                     panel.export_failure = Some(error);
+                }
+            }
+            SessionEvent::DiagnosticsSaved {
+                panel_revision,
+                reply,
+            } => {
+                if let Some(panel) = self.panel.as_mut().filter(|panel| {
+                    panel.revision == panel_revision
+                        && panel.visible
+                        && panel.closing.is_none()
+                        && panel.last_diagnostics_request == reply.request_id
+                }) {
+                    panel.diagnostics_response = Some(DiagnosticsResponse::Result(reply));
                 }
             }
             SessionEvent::DisplayShareApplied { revision, active } => {
@@ -1450,6 +1519,31 @@ impl Host {
                         panel.export_failure = None;
                     }
                 }
+                if let Some(response) = panel.diagnostics_response {
+                    let command = match response {
+                        DiagnosticsResponse::Preparation {
+                            request_id,
+                            host_error,
+                        } if self.session.is_none() && !self.start_session => {
+                            PanelCommand::PreparationDiagnostics {
+                                request_id,
+                                host_error,
+                            }
+                        }
+                        DiagnosticsResponse::Preparation { request_id, .. } => {
+                            PanelCommand::DiagnosticsResult(DiagnosticsReply {
+                                request_id,
+                                result: Err(TranscriptExportError::Unavailable),
+                            })
+                        }
+                        DiagnosticsResponse::Result(reply) => {
+                            PanelCommand::DiagnosticsResult(reply)
+                        }
+                    };
+                    if panel.process.send(command).unwrap_or(true) {
+                        panel.diagnostics_response = None;
+                    }
+                }
                 let current_route = (self.shell.display_share() == DisplayShare::Inactive
                     && self
                         .session
@@ -1578,6 +1672,8 @@ impl Host {
             panel_opacity_result: None,
             closing: None,
             export_failure: None,
+            last_diagnostics_request: 0,
+            diagnostics_response: None,
             screen_request: None,
             screen_reply: None,
             screen_invalidation: None,

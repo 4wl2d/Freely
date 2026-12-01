@@ -3,15 +3,12 @@ use freely_core::{
     AudioDiscontinuity, AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality,
     TranscriptSegment,
 };
-use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
+use freely_desktop::macos_export::ExportDestination;
 use freely_mac_host::protocol::{
     ExportDocument, MeetingLanguage, SummaryExport, TranscriptExport, TranscriptExportError,
     TranscriptExportFormat,
 };
-use objc2::rc::autoreleasepool;
-use objc2_foundation::{NSString, NSUTF8StringEncoding, NSURL};
 use std::fmt::Write as _;
-use std::path::Path;
 
 pub fn save(
     slices: &AppStateSlices,
@@ -29,17 +26,7 @@ pub fn save(
     if !valid_session {
         return Err(TranscriptExportError::Unavailable);
     }
-    if !valid_destination(&export.destination, export.format) {
-        return Err(TranscriptExportError::Destination);
-    }
-    if DESKTOP_RELEASE {
-        let directory = application_directory().map_err(|_| TranscriptExportError::WriteFailed)?;
-        if freely_storage::export_destination_is_managed(&directory, Path::new(&export.destination))
-            .map_err(|_| TranscriptExportError::WriteFailed)?
-        {
-            return Err(TranscriptExportError::ManagedDestination);
-        }
-    }
+    let destination = ExportDestination::new(&export.destination, export.format.extension())?;
     let text = match &export.document {
         ExportDocument::Transcript => {
             let transcript = slices.transcript.borrow().clone();
@@ -56,12 +43,7 @@ pub fn save(
             format_summary(period, text, export.format, export.language)
         }
     };
-    autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&export.destination));
-        NSString::from_str(&text)
-            .writeToURL_atomically_encoding_error(&url, true, NSUTF8StringEncoding)
-            .map_err(|_| TranscriptExportError::WriteFailed)
-    })
+    destination.write_utf8(&text)
 }
 
 fn completed_summary(answer: &AnswerSlice) -> Option<(MeetingPeriod, &str, GenerationId)> {
@@ -77,16 +59,6 @@ pub(super) fn summary_target(answer: &AnswerSlice, session_id: &str) -> Option<S
         answer_id: generation.raw_value().to_string(),
         period_label: period.label(),
     })
-}
-
-fn valid_destination(destination: &str, format: TranscriptExportFormat) -> bool {
-    let path = Path::new(destination);
-    path.is_absolute()
-        && !destination.contains('\0')
-        && path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case(format.extension()))
 }
 
 enum Entry<'a> {

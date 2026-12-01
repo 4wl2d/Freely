@@ -9,6 +9,10 @@ pub mod grok_build;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod local_speech;
 #[cfg(target_os = "macos")]
+pub mod macos_diagnostics;
+#[cfg(target_os = "macos")]
+pub mod macos_export;
+#[cfg(target_os = "macos")]
 pub mod macos_model;
 #[cfg(target_os = "macos")]
 pub mod macos_question_input;

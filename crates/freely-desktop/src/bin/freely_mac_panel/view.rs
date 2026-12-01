@@ -35,6 +35,7 @@ use freely_mac_host::protocol::{
     Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
+use freely_mac_host::protocol::{DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
     GrokBuildAnswerSettings, LocalAnswerSettings,
@@ -100,6 +101,9 @@ pub struct PanelView {
     pub(super) screen_picker: ScreenPicker,
     pub(super) presentation_picker: PresentationPicker,
     end_confirmation: Option<EndConfirmation>,
+    last_diagnostics_request: u64,
+    diagnostics_pending: Option<DiagnosticsExport>,
+    diagnostics_result: Option<Result<(), TranscriptExportError>>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
 }
@@ -141,6 +145,9 @@ impl PanelView {
             presentation_picker: PresentationPicker::default(),
             preparation,
             end_confirmation: None,
+            last_diagnostics_request: 0,
+            diagnostics_pending: None,
+            diagnostics_result: None,
             scroll,
             send,
         }
@@ -377,6 +384,163 @@ impl PanelView {
         self.session = snapshot;
         self.session_running = running;
         !running || export_expired
+    }
+
+    fn diagnostics_owner(&self) -> Option<DiagnosticsOwner> {
+        let preparation = self.preparation.as_ref()?;
+        if self.session_running {
+            if self.end_confirmation.is_some()
+                || self.screen_picker.is_open()
+                || self.presentation_picker.is_open()
+            {
+                return None;
+            }
+            return self
+                .session
+                .diagnostics_session_id
+                .as_ref()
+                .map(|session_id| DiagnosticsOwner::Session {
+                    session_id: session_id.clone(),
+                });
+        }
+        (!preparation.submitting
+            && !self.hint_shortcut.open
+            && !self.plan_settings_open()
+            && !self.custom_answers.open
+            && !self.meeting_context.is_open()
+            && !self.cloud_speech.open
+            && !self.cloud_speech.awaiting_consent()
+            && !self.local_answers.as_ref().is_some_and(|local| local.open)
+            && !self.api_answers.as_ref().is_some_and(|api| api.open))
+        .then_some(DiagnosticsOwner::Preparation)
+    }
+
+    pub(super) fn choose_diagnostics(
+        &mut self,
+    ) -> Option<(u64, DiagnosticsOwner, MeetingLanguage)> {
+        if self.diagnostics_pending.is_some() {
+            return None;
+        }
+        let owner = self.diagnostics_owner()?;
+        let language = self.preparation.as_ref()?.choices.interface_language;
+        let request_id = self.last_diagnostics_request.checked_add(1)?;
+        self.last_diagnostics_request = request_id;
+        self.diagnostics_result = None;
+        self.diagnostics_pending = Some(DiagnosticsExport {
+            request_id,
+            owner: owner.clone(),
+            destination: String::new(),
+        });
+        Some((request_id, owner, language))
+    }
+
+    pub(super) fn diagnostics_destination(
+        &mut self,
+        request_id: u64,
+        result: Result<Option<String>, TranscriptExportError>,
+    ) -> Option<DiagnosticsExport> {
+        let owner = self.diagnostics_owner();
+        let request = self
+            .diagnostics_pending
+            .as_mut()
+            .filter(|request| request.request_id == request_id && request.destination.is_empty())?;
+        if owner.as_ref() != Some(&request.owner) {
+            self.cancel_diagnostics();
+            return None;
+        }
+        match result {
+            Ok(Some(destination)) => {
+                request.destination = destination;
+                Some(request.clone())
+            }
+            Ok(None) => {
+                self.cancel_diagnostics();
+                None
+            }
+            Err(error) => {
+                self.cancel_diagnostics();
+                self.diagnostics_result = Some(Err(error));
+                None
+            }
+        }
+    }
+
+    pub(super) fn preparation_diagnostics_path(&self, request_id: u64) -> Option<&str> {
+        let request = self.diagnostics_pending.as_ref()?;
+        (request.request_id == request_id
+            && !request.destination.is_empty()
+            && request.owner == DiagnosticsOwner::Preparation
+            && self.diagnostics_owner() == Some(DiagnosticsOwner::Preparation))
+        .then_some(request.destination.as_str())
+    }
+
+    pub(super) fn diagnostics_result(&mut self, reply: DiagnosticsReply) {
+        if self.diagnostics_pending.as_ref().is_some_and(|request| {
+            request.request_id == reply.request_id && !request.destination.is_empty()
+        }) {
+            self.diagnostics_pending = None;
+            self.diagnostics_result = Some(reply.result);
+        }
+    }
+
+    pub(super) fn cancel_diagnostics(&mut self) -> bool {
+        self.diagnostics_pending.take().is_some()
+    }
+
+    pub(super) fn diagnostics_in_progress(&self) -> bool {
+        self.diagnostics_pending.is_some()
+    }
+
+    pub(super) fn cancel_stale_diagnostics(&mut self) -> bool {
+        self.diagnostics_pending
+            .as_ref()
+            .is_some_and(|request| self.diagnostics_owner().as_ref() != Some(&request.owner))
+            && self.cancel_diagnostics()
+    }
+
+    fn diagnostics_controls(&self, language: MeetingLanguage, cx: &Context<Self>) -> Div {
+        let tr = |english, russian| text(language, english, russian);
+        let status = self.diagnostics_result.map(|result| match result {
+            Ok(()) => tr("Report saved.", "Отчёт сохранён."),
+            Err(TranscriptExportError::Unavailable) => tr(
+                "Diagnostics are unavailable for this window.",
+                "Диагностика недоступна для этого окна.",
+            ),
+            Err(TranscriptExportError::Destination) => {
+                tr("Choose a JSON file.", "Выберите файл JSON.")
+            }
+            Err(TranscriptExportError::ManagedDestination) => tr(
+                "Choose a folder outside Freely's model and temporary files.",
+                "Выберите папку вне каталогов моделей и временных файлов Freely.",
+            ),
+            Err(TranscriptExportError::WriteFailed) => tr(
+                "The report could not be saved.",
+                "Не удалось сохранить отчёт.",
+            ),
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .when_else(
+                self.diagnostics_in_progress(),
+                |row| row.child(tr("Saving diagnostics…", "Сохраняем диагностику…")),
+                |row| {
+                    row.child(
+                        button(
+                            "save-diagnostics",
+                            tr("Save diagnostics", "Сохранить диагностику"),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, _| {
+                            let _ = view.send.send(Message::ChooseDiagnostics);
+                        })),
+                    )
+                },
+            )
+            .when_some(status, |row, status| row.child(status))
     }
 
     pub(super) fn choose_export(
@@ -835,7 +999,10 @@ impl PanelView {
                     }
                 }
             })
-            .child(header);
+            .child(header)
+            .when(self.diagnostics_owner().is_some(), |panel| {
+                panel.child(self.diagnostics_controls(language, cx))
+            });
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             if let Some(state) = self.hint_shortcut.state.filter(|_| self.hint_shortcut.open) {
                 return panel.child(hint_shortcut::render(

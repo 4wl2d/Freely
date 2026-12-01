@@ -18,8 +18,11 @@ use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
 use crate::view::{PanelView, SavedConnections, UpdateNotice};
 use anyhow::{bail, Context as _};
+use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
+use freely_diag::DiagnosticValue;
+use freely_mac_host::protocol::DiagnosticsReply;
 use freely_mac_host::protocol::{
     read_message, write_message, AnswerRetry, ExportDocument, HintShortcutState,
     MeetingContextSettings, MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand,
@@ -115,6 +118,11 @@ pub enum Message {
     CloudSpeechFinished(u64, CloudSpeechFinished),
     ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
+    ChooseDiagnostics,
+    DiagnosticsDestination {
+        request_id: u64,
+        result: Result<Option<String>, TranscriptExportError>,
+    },
     IdleMenuLanguageChanged(MeetingLanguage),
     CheckUpdates,
     UpdateChecked(u64, Option<UpdateStatus>),
@@ -411,6 +419,9 @@ async fn serve(
             Message::SelectRoute(route) => change_route(cx, window, route)?,
             Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
                 let revoke = window.update(cx, |view, window, cx| {
+                    if view.cancel_diagnostics() {
+                        export_dialog.cancel();
+                    }
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     view.confirm_end();
@@ -431,7 +442,10 @@ async fn serve(
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
                     let route = snapshot.screen_context.as_ref().filter(|_| running);
                     let revoke = view.screen_picker.update_route(route, window);
-                    if view.update_session(running, snapshot) {
+                    let transcript_expired = view.update_session(running, snapshot);
+                    if view.cancel_stale_diagnostics()
+                        || (transcript_expired && !view.diagnostics_in_progress())
+                    {
                         export_dialog.cancel();
                     }
                     let close_plans = (
@@ -1232,6 +1246,84 @@ async fn serve(
                 if let Some(export) = export {
                     publish(&PanelEvent::SaveTranscriptAndEnd(export))?;
                 }
+            }
+            Message::ChooseDiagnostics if panel.window.isVisible() => {
+                let request = window.update(cx, |view, _, cx| {
+                    let request = view.choose_diagnostics();
+                    if request.is_some() {
+                        cx.notify();
+                    }
+                    request
+                })?;
+                if let Some((request_id, owner, language)) = request {
+                    if !export_dialog.show_diagnostics(
+                        &panel.window,
+                        mtm,
+                        request_id,
+                        &owner,
+                        language,
+                        send.clone(),
+                    ) {
+                        let _ = send.send(Message::DiagnosticsDestination {
+                            request_id,
+                            result: Err(TranscriptExportError::Unavailable),
+                        });
+                    }
+                }
+            }
+            Message::ChooseDiagnostics => {}
+            Message::DiagnosticsDestination { request_id, result } => {
+                let export = window.update(cx, |view, _, cx| {
+                    let export = if panel.window.isVisible() {
+                        view.diagnostics_destination(request_id, result)
+                    } else {
+                        view.cancel_diagnostics();
+                        None
+                    };
+                    cx.notify();
+                    export
+                })?;
+                if let Some(export) = export {
+                    publish(&PanelEvent::SaveDiagnostics(export))?;
+                }
+            }
+            Message::Command(PanelCommand::PreparationDiagnostics {
+                request_id,
+                host_error,
+            }) => {
+                let path = window.update(cx, |view, _, cx| {
+                    if view.cancel_stale_diagnostics() {
+                        cx.notify();
+                    }
+                    view.preparation_diagnostics_path(request_id)
+                        .map(str::to_owned)
+                })?;
+                if let Some(path) = path {
+                    let result = if panel.window.isVisible() {
+                        macos_diagnostics::save_report(
+                            &path,
+                            [
+                                ("scope", DiagnosticValue::state("meeting_preparation")),
+                                ("phase", DiagnosticValue::state("idle")),
+                                ("hostHasError", DiagnosticValue::flag(host_error)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )
+                    } else {
+                        Err(TranscriptExportError::Unavailable)
+                    };
+                    window.update(cx, |view, _, cx| {
+                        view.diagnostics_result(DiagnosticsReply { request_id, result });
+                        cx.notify();
+                    })?;
+                }
+            }
+            Message::Command(PanelCommand::DiagnosticsResult(reply)) => {
+                window.update(cx, |view, _, cx| {
+                    view.diagnostics_result(reply);
+                    cx.notify();
+                })?;
             }
             Message::ScreenContext(action) => {
                 let request = window.update(cx, |view, window, cx| {

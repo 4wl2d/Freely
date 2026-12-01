@@ -23,10 +23,12 @@ use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
 use freely_desktop::local_speech::ResolvedLocalSpeech;
+use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::scene_trace;
+use freely_diag::DiagnosticValue;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
@@ -43,6 +45,7 @@ use freely_mac_host::protocol::{
     SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
     TranscriptSceneIdentity,
 };
+use freely_mac_host::protocol::{DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply};
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
     request_screen_capture_access, screen_capture_authorized,
@@ -930,6 +933,17 @@ async fn drive(
                         return Ok(true);
                     }
                 }
+                Some(Input::Command(SessionCommand::SaveDiagnostics { panel_revision, export })) => {
+                    let result = if DESKTOP_RELEASE && !ui.hidden_for_display_share() {
+                        save_diagnostics(&coordinator.slices, &export)
+                    } else {
+                        Err(TranscriptExportError::Unavailable)
+                    };
+                    write_message(output, &SessionEvent::DiagnosticsSaved {
+                        panel_revision,
+                        reply: DiagnosticsReply { request_id: export.request_id, result },
+                    })?;
+                }
                 Some(Input::Command(command)) => handle(coordinator, command),
             },
             result = screen.next_work() => {
@@ -993,7 +1007,8 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
         | SessionCommand::ScreenContext { .. }
         | SessionCommand::RevokeScreenContext { .. }
         | SessionCommand::Presentation { .. }
-        | SessionCommand::SaveTranscriptAndEnd(_) => {}
+        | SessionCommand::SaveTranscriptAndEnd(_)
+        | SessionCommand::SaveDiagnostics { .. } => {}
         SessionCommand::RevokeCloudSpeech => {
             coordinator.revoke_cloud_speech();
         }
@@ -1042,6 +1057,50 @@ fn audio_activity(session: &SessionStatusSlice, source: AudioSource) -> AudioSou
     }
 }
 
+fn save_diagnostics(
+    slices: &AppStateSlices,
+    export: &DiagnosticsExport,
+) -> Result<(), TranscriptExportError> {
+    let DiagnosticsOwner::Session { session_id } = &export.owner else {
+        return Err(TranscriptExportError::Unavailable);
+    };
+    let state = {
+        let status = slices.session_status.borrow();
+        if !status
+            .session_id
+            .is_some_and(|id| id.to_string() == *session_id)
+        {
+            return Err(TranscriptExportError::Unavailable);
+        }
+        let phase = match status.phase {
+            SessionPhase::Preparing => "preparing",
+            SessionPhase::Running => "running",
+            SessionPhase::Paused => "paused",
+            SessionPhase::Recovering => "recovering",
+            SessionPhase::Idle | SessionPhase::Stopping => {
+                return Err(TranscriptExportError::Unavailable);
+            }
+        };
+        [
+            ("scope", DiagnosticValue::state("meeting")),
+            ("phase", DiagnosticValue::state(phase)),
+            (
+                "captureStarted",
+                DiagnosticValue::flag(status.capture_started),
+            ),
+            ("sourceCount", DiagnosticValue::int(status.sources.len())),
+            (
+                "elapsedSeconds",
+                DiagnosticValue::number(status.elapsed_seconds),
+            ),
+            ("hasError", DiagnosticValue::flag(status.error.is_some())),
+        ]
+        .into_iter()
+        .collect()
+    };
+    macos_diagnostics::save_report(&export.destination, state)
+}
+
 fn snapshot(
     slices: &AppStateSlices,
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
@@ -1051,6 +1110,7 @@ fn snapshot(
         session_error,
         elapsed_seconds,
         session_id,
+        diagnostics_session_id,
         capture_ready,
         microphone_activity,
         system_audio_activity,
@@ -1072,6 +1132,13 @@ fn snapshot(
                 .map(|error| limited(error, 2048).into()),
             session.elapsed_seconds as u64,
             session.session_id,
+            session
+                .session_id
+                .filter(|_| {
+                    DESKTOP_RELEASE
+                        && !matches!(session.phase, SessionPhase::Idle | SessionPhase::Stopping)
+                })
+                .map(|id| id.to_string()),
             session.capture_started,
             audio_activity(&session, AudioSource::LocalUser),
             audio_activity(&session, AudioSource::SystemAudio),
@@ -1174,6 +1241,7 @@ fn snapshot(
         transcript,
         transcript_segments: segments.len(),
         transcript_export_id,
+        diagnostics_session_id,
         summary_export,
         audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
         elapsed_seconds,
@@ -1186,6 +1254,49 @@ fn snapshot(
 
 fn limited(text: &str, maximum_bytes: usize) -> &str {
     &text[..text.floor_char_boundary(maximum_bytes)]
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use freely_core::SessionId;
+
+    #[test]
+    fn diagnostics_require_the_current_session_and_export_only_typed_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("diagnostics.json");
+        let session_id = SessionId::new().raw_value();
+        let slices = AppStateSlices::new();
+        let mut export = DiagnosticsExport {
+            request_id: 1,
+            owner: DiagnosticsOwner::Session {
+                session_id: SessionId::new().raw_value().to_string(),
+            },
+            destination: destination.to_str().unwrap().into(),
+        };
+        slices.session_status.send_modify(|status| {
+            status.phase = SessionPhase::Paused;
+            status.session_id = Some(session_id);
+            status.capture_started = true;
+            status.error = Some("synthetic sensitive meeting error".into());
+        });
+        assert_eq!(
+            save_diagnostics(&slices, &export),
+            Err(TranscriptExportError::Unavailable)
+        );
+        assert!(!destination.exists());
+
+        export.owner = DiagnosticsOwner::Session {
+            session_id: session_id.to_string(),
+        };
+        save_diagnostics(&slices, &export).unwrap();
+        let text = std::fs::read_to_string(destination).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["state"]["scope"].as_str(), Some("meeting"));
+        assert_eq!(report["state"]["phase"].as_str(), Some("paused"));
+        assert_eq!(report["state"]["hasError"].as_str(), Some("true"));
+        assert!(!text.contains("synthetic sensitive meeting error"));
+    }
 }
 
 #[cfg(all(test, not(feature = "whisper-local")))]
