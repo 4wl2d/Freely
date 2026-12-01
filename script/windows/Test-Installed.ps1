@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
     [string]$PackageDirectory,
-    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
+    [switch]$VerifyHostedPanel
 )
 
 Set-StrictMode -Version Latest
@@ -98,25 +99,48 @@ try {
     }
     $originalPath = $env:PATH
     $ortOverride = $env:ORT_DYLIB_PATH
+    $launches = @(@{
+        Flag = '--smoke-test'; Report = $report
+        Stdout = 'stdout.log'; Stderr = 'stderr.log'; Deadline = 30000
+    })
+    if ($VerifyHostedPanel) {
+        $hostedReport = Join-Path $evidence "freely-$Architecture-hosted-panel-$([guid]::NewGuid()).json"
+        $launches += @{
+            Flag = '--hosted-panel-smoke-test'; Report = $hostedReport
+            Stdout = 'hosted-panel.stdout.log'; Stderr = 'hosted-panel.stderr.log'; Deadline = 45000
+        }
+    }
+    $readbackMethods = @('composedDesktop', 'windowReadback')
     try {
         $env:PATH = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
         $env:ORT_DYLIB_PATH = $null
-        $start = @{
-            FilePath = $app
-            ArgumentList = "--smoke-test ""$report"""
-            WorkingDirectory = $evidence
-            PassThru = $true
-            RedirectStandardOutput = Join-Path $evidence 'stdout.log'
-            RedirectStandardError = Join-Path $evidence 'stderr.log'
-        }
-        $process = Start-Process @start
-        if (!$process.WaitForExit(30000)) {
-            $process.Kill($true)
-            $process.WaitForExit()
-            throw 'Installed Freely launch timed out'
-        }
-        if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $report -PathType Leaf)) {
-            throw "Installed Freely did not produce smoke evidence (exit $($process.ExitCode))."
+        foreach ($launch in $launches) {
+            $start = @{
+                FilePath = $app
+                ArgumentList = "$($launch.Flag) ""$($launch.Report)"""
+                WorkingDirectory = $evidence
+                PassThru = $true
+                RedirectStandardOutput = Join-Path $evidence $launch.Stdout
+                RedirectStandardError = Join-Path $evidence $launch.Stderr
+            }
+            $process = Start-Process @start
+            if (!$process.WaitForExit($launch.Deadline)) {
+                $process.Kill($true)
+                $process.WaitForExit()
+                throw "Installed Freely $($launch.Flag) timed out"
+            }
+            if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $launch.Report -PathType Leaf)) {
+                throw "Installed Freely $($launch.Flag) did not produce smoke evidence (exit $($process.ExitCode))."
+            }
+            $result = Get-Content -LiteralPath $launch.Report -Raw | ConvertFrom-Json
+            if ($result.schemaVersion -ne 1 -or $result.architecture -ne $Architecture -or
+                $result.rendered -isnot [bool] -or !$result.rendered -or
+                $result.repainted -isnot [bool] -or !$result.repainted -or
+                $result.firstFrameReadback -cnotin $readbackMethods -or
+                $result.repaintReadback -cnotin $readbackMethods -or
+                $result.onnxRuntimeLoaded -isnot [bool] -or !$result.onnxRuntimeLoaded) {
+                throw "Installed Freely did not verify native rendering and ONNX Runtime. See $($launch.Report)."
+            }
         }
     }
     finally {
@@ -124,16 +148,6 @@ try {
         $env:ORT_DYLIB_PATH = $ortOverride
     }
 
-    $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    $readbackMethods = @('composedDesktop', 'windowReadback')
-    if ($result.schemaVersion -ne 1 -or $result.architecture -ne $Architecture -or
-        $result.rendered -isnot [bool] -or !$result.rendered -or
-        $result.repainted -isnot [bool] -or !$result.repainted -or
-        $result.firstFrameReadback -cnotin $readbackMethods -or
-        $result.repaintReadback -cnotin $readbackMethods -or
-        $result.onnxRuntimeLoaded -isnot [bool] -or !$result.onnxRuntimeLoaded) {
-        throw "Installed Freely did not verify native rendering and ONNX Runtime. See $report."
-    }
     $os = Get-CimInstance Win32_OperatingSystem
     $receipt = [ordered]@{
         package = "$name.msi"
@@ -143,6 +157,10 @@ try {
         architecture = $Architecture
         launchReport = Split-Path -Leaf $report
         displayShareShortcutsVerified = $true
+    }
+    if ($VerifyHostedPanel) {
+        $receipt.hostedPanelReport = Split-Path -Leaf $hostedReport
+        Write-Host "Installed Freely private host proof: $hostedReport"
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }

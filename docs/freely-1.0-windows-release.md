@@ -136,7 +136,9 @@ $process = Start-Process -FilePath $exe -ArgumentList "--hosted-panel-smoke-test
 if ($process.ExitCode -ne 0) { throw "Hosted panel smoke failed ($($process.ExitCode))" }
 ~~~
 
-Give each run a new report path in an existing directory. Use the installed
+Hosted CI runs this command with the installed candidate after the ordinary
+launch check and preserves its separate report and logs. Give each manual run a
+new report path in an existing directory. Use the installed
 smoke and hidden-idle audit for the ordinary application path and its memory
 checks.
 
