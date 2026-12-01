@@ -1,7 +1,7 @@
 use crate::ingress::{AudioCaptureError, CapturedAudio};
 
 pub const TARGET_SAMPLE_RATE: f64 = 16_000.0;
-const SPEECH_BAND_HZ: f64 = 6_400.0;
+const REALTIME_SAMPLE_RATE: f64 = 24_000.0;
 
 struct LowPassSection {
     feedforward: [f64; 3],
@@ -10,8 +10,8 @@ struct LowPassSection {
 }
 
 impl LowPassSection {
-    fn new(sample_rate: f64, q: f64) -> Self {
-        let frequency = std::f64::consts::TAU * SPEECH_BAND_HZ / sample_rate;
+    fn new(sample_rate: f64, cutoff: f64, q: f64) -> Self {
+        let frequency = std::f64::consts::TAU * cutoff / sample_rate;
         let (sin, cos) = frequency.sin_cos();
         let alpha = sin / (2.0 * q);
         let gain = (1.0 - cos) / (1.0 + alpha);
@@ -30,9 +30,10 @@ impl LowPassSection {
     }
 }
 
-/// Resamples mono audio to 16 kHz with persistent fractional phase and scratch buffers.
+/// Resamples mono audio with persistent fractional phase and scratch buffers.
 /// A sixth-order Butterworth filter attenuates frequencies above the speech band before downsampling.
 pub struct AudioNormalizer {
+    output_rate: f64,
     input_rate: f64,
     phase: f64,
     /// Small 4-sample history window for seamless cubic interpolation across chunk boundaries.
@@ -52,8 +53,19 @@ impl Default for AudioNormalizer {
 }
 
 impl AudioNormalizer {
+    /// Normalize mono audio to 16 kHz.
     pub fn new() -> Self {
+        Self::with_output_rate(TARGET_SAMPLE_RATE)
+    }
+
+    /// Normalize mono audio to 24 kHz.
+    pub fn for_24khz() -> Self {
+        Self::with_output_rate(REALTIME_SAMPLE_RATE)
+    }
+
+    fn with_output_rate(output_rate: f64) -> Self {
         Self {
+            output_rate,
             input_rate: 0.0,
             phase: 0.0,
             history: [0.0; 4],
@@ -76,7 +88,7 @@ impl AudioNormalizer {
         if !(8_000.0..=384_000.0).contains(&frame.sample_rate) || frame.samples.len() > 768_000 {
             return Err(AudioCaptureError::InvalidFormat);
         }
-        if (frame.sample_rate - TARGET_SAMPLE_RATE).abs() < 1e-6 {
+        if (frame.sample_rate - self.output_rate).abs() < 1e-6 {
             if self.input_rate != 0.0 {
                 self.reset();
             }
@@ -86,10 +98,12 @@ impl AudioNormalizer {
         if (self.input_rate - frame.sample_rate).abs() > 1e-6 {
             self.reset();
             self.input_rate = frame.sample_rate;
-            if self.input_rate > TARGET_SAMPLE_RATE {
+            if self.input_rate > self.output_rate {
+                // Leave the upper fifth of the output band for filter roll-off.
+                let cutoff = self.output_rate * 2.0 / 5.0;
                 self.low_pass = Some(std::array::from_fn(|index| {
                     let pole = (2 * index + 1) as f64 * std::f64::consts::PI / 12.0;
-                    LowPassSection::new(self.input_rate, 1.0 / (2.0 * pole.cos()))
+                    LowPassSection::new(self.input_rate, cutoff, 1.0 / (2.0 * pole.cos()))
                 }));
             }
         }
@@ -100,7 +114,7 @@ impl AudioNormalizer {
             return Ok(&self.scratch);
         }
 
-        let step = frame.sample_rate / TARGET_SAMPLE_RATE;
+        let step = frame.sample_rate / self.output_rate;
 
         // Build contiguous [4 history samples | current input] in reusable work buffer.
         self.work_in.clear();

@@ -142,6 +142,75 @@ fn converter_handles_sequential_blocks_and_rate_changes_without_stale_audio() {
         .all(|&s| s == 0.0));
 }
 
+#[test]
+fn normalizer_24khz_keeps_the_wider_band_and_rejects_aliasing() {
+    let rms_after_downsampling = |frequency: f64| {
+        let mut normalizer = AudioNormalizer::for_24khz();
+        let mut output = Vec::new();
+        let sample_rate = 48_000.0;
+        let block = 479;
+        for index in 0..12 {
+            let samples = (index * block..(index + 1) * block)
+                .map(|position| {
+                    (position as f64 * std::f64::consts::TAU * frequency / sample_rate).sin() as f32
+                })
+                .collect();
+            let frame = CapturedAudio {
+                samples,
+                sample_rate,
+                timestamp: (index * block) as f64 / sample_rate,
+                sequence: index as u64,
+            };
+            output.extend_from_slice(normalizer.convert_into_scratch(&frame).unwrap());
+        }
+        assert_eq!(output.len(), 12 * block / 2);
+        let steady = &output[480..];
+        (steady.iter().map(|sample| sample * sample).sum::<f32>() / steady.len() as f32).sqrt()
+    };
+
+    assert!(rms_after_downsampling(8_000.0) > 0.6);
+    assert!(rms_after_downsampling(18_000.0) < 0.02);
+}
+
+#[test]
+fn normalizer_24khz_carries_upsample_phase_and_passes_through_native_pcm() {
+    let mut normalizer = AudioNormalizer::for_24khz();
+    let mut output = Vec::new();
+    let frequency = 110.0;
+    let sample_rate = 16_000.0;
+    let block = 127;
+    for index in 0..10 {
+        let samples = (index * block..(index + 1) * block)
+            .map(|position| {
+                (position as f64 * std::f64::consts::TAU * frequency / sample_rate).sin() as f32
+            })
+            .collect();
+        let frame = CapturedAudio {
+            samples,
+            sample_rate,
+            timestamp: (index * block) as f64 / sample_rate,
+            sequence: index as u64,
+        };
+        output.extend_from_slice(normalizer.convert_into_scratch(&frame).unwrap());
+    }
+    assert!(output.len().abs_diff(10 * block * 3 / 2) <= 1);
+    for (position, sample) in output.into_iter().enumerate() {
+        let expected =
+            (position as f64 * std::f64::consts::TAU * frequency / 24_000.0).sin() as f32;
+        assert!((sample - expected).abs() < 0.055);
+    }
+
+    let native = CapturedAudio {
+        samples: vec![-0.5, 0.25, 0.9],
+        sample_rate: 24_000.0,
+        timestamp: 1.0,
+        sequence: 10,
+    };
+    let normalized = normalizer.convert_into_scratch(&native).unwrap();
+    assert_eq!(normalized.as_ptr(), native.samples.as_ptr());
+    assert_eq!(normalized, native.samples.as_slice());
+}
+
 // =========================================================================
 // NativePCMTests
 // =========================================================================
