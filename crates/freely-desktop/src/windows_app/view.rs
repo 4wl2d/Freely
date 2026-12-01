@@ -1,4 +1,4 @@
-use super::answer_setup::{AnswerSetup, Probe, PAGE_SIZE, PROFILES};
+use super::answer_setup::{AnswerSetup, AnswerSource, Probe, API_PROVIDERS, PAGE_SIZE, PROFILES};
 use super::{model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow, SourceChooser};
 use freely_app::QuickAction;
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
@@ -245,11 +245,11 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(style.t("Answer model", "Модель ответов")),
                 )
-                .child(match desktop.settings.local_answer.as_ref() {
-                    Some(saved) => style.muted(saved.model.clone()),
+                .child(match selected_answer(desktop, style) {
+                    Some(saved) => style.muted(saved),
                     None => style.muted(style.t(
-                        "Optional. Connect a model on this PC.",
-                        "Необязательно. Подключите модель на этом компьютере.",
+                        "Optional. Connect an answer model.",
+                        "Необязательно. Подключите модель для ответов.",
                     )),
                 })
                 .child(style.control(
@@ -271,6 +271,22 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
         })
 }
 
+fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
+    if let Some(saved) = &desktop.settings.api_answer {
+        return Some(format!(
+            "{} · {} · {}",
+            saved.provider.label(),
+            saved.model,
+            style.t("API billing", "Оплата по API"),
+        ));
+    }
+    desktop
+        .settings
+        .local_answer
+        .as_ref()
+        .map(|saved| saved.model.clone())
+}
+
 fn render_answer_setup(
     desktop: &Desktop,
     editor: &AnswerSetup,
@@ -278,20 +294,67 @@ fn render_answer_setup(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let answering_in_russian = desktop.settings.preferences.ai.answer_language == "Russian";
+    let setup = match editor.source {
+        AnswerSource::Local(_) => div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style.muted(style.t(
+                "Start your local server. LM Studio can use remote machines if LM Link is configured.",
+                "Запустите локальный сервер. LM Studio может использовать другие компьютеры через LM Link.",
+            )))
+            .child(style.muted(style.t("Server address", "Адрес сервера")))
+            .child(editor.address.clone()),
+        AnswerSource::Api(provider) => div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(style.muted(format!(
+                "{} · {}",
+                provider.label(),
+                style.t("API billing", "Оплата по API"),
+            )))
+            .child(style.muted(style.t(
+                "The provider receives a short test prompt during verification and conversation context when you request answers. Successful connections store the key in Windows Credential Manager.",
+                "Провайдер получает короткий тестовый запрос при проверке и контекст разговора при запросе ответа. После проверки ключ сохраняется в диспетчере учётных данных Windows.",
+            )))
+            .when(!editor.has_pending_key(), |setup| {
+                setup.child(style.muted(style.t("API key", "Ключ API"))).child(editor.key.clone())
+            })
+            .when(editor.has_pending_key(), |setup| {
+                setup.child(style.control(
+                    cx, "change-answer-key", style.t("Enter a different API key", "Ввести другой ключ API"),
+                    false, SetupWindow::change_answer_key,
+                ))
+            }),
+    };
+    let can_load = matches!(editor.source, AnswerSource::Local(_))
+        || editor.has_pending_key()
+        || editor.key.read(cx).has_secret();
     let mut body = style.box_()
-        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Local answer model", "Локальная модель ответов")))
+        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Answer model", "Модель ответов")))
         .child(style.control(cx, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_answers))
-        .child(style.muted(style.t(
-            "Check that your server is running. Freely connects directly to this PC. LM Studio can use remote machines if LM Link is configured.",
-            "Убедитесь, что сервер запущен. Freely подключается к этому компьютеру. LM Studio может использовать другие компьютеры через LM Link.",
-        )))
+        .when_some(selected_answer(desktop, style), |body, configured| {
+            body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured)))
+                .when(editor.probing.is_none(), |body| {
+                    body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
+                })
+        })
+        .child(style.muted(style.t("Local servers", "Локальные серверы")))
         .child(div().flex().flex_wrap().gap_2().children(PROFILES.into_iter().enumerate().map(|(index, (profile, label))| {
-            style.control(cx, ("answer-profile", index), label, editor.profile == profile, move |view, cx| {
-                view.choose_answer_profile(profile, cx);
+            let source = AnswerSource::Local(profile);
+            style.control(cx, ("answer-profile", index), label, editor.source == source, move |view, cx| {
+                view.choose_answer_source(source, cx);
             })
         })))
-        .child(style.muted(style.t("Server address", "Адрес сервера")))
-        .child(editor.input.clone())
+        .child(style.muted(style.t("Cloud providers · API key", "Облачные провайдеры · ключ API")))
+        .child(div().flex().flex_wrap().gap_2().children(API_PROVIDERS.into_iter().enumerate().map(|(index, provider)| {
+            let source = AnswerSource::Api(provider);
+            style.control(cx, ("answer-api-provider", index), provider.label(), editor.source == source, move |view, cx| {
+                view.choose_answer_source(source, cx);
+            })
+        })))
+        .child(setup)
         .child(
             div().flex().flex_wrap().gap_2()
                 .child(style.control(cx, "answer-language", if answering_in_russian {
@@ -303,20 +366,18 @@ fn render_answer_setup(
                         settings.preferences.ai.answer_language = if answering_in_russian {"English"} else {"Russian"}.into();
                     });
                 }))
-                .when(editor.probing.is_none(), |controls| {
+                .when(can_load && editor.probing.is_none(), |controls| {
                     controls.child(style.control(
                         cx, "load-answer-models", style.t("Load models", "Загрузить список моделей"),
                         true, SetupWindow::load_answer_models,
                     ))
                 })
         )
-        .when_some(desktop.settings.local_answer.as_ref(), |body, configured| {
-            body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured.model)))
-                .when(editor.probing.is_none(), |body| {
-                    body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
-                })
-        })
-        .when_some(editor.error.as_ref(), |body, error| body.child(style.muted(error.clone())));
+        .when_some(editor.error.as_ref(), |body, error| body.child(style.muted(error.clone())))
+        .when(editor.cleanup_error.is_some(), |body| body.child(style.muted(style.t(
+            "Connection updated. Windows could not remove the previous key from Credential Manager.",
+            "Подключение обновлено. Windows не удалось удалить предыдущий ключ из диспетчера учётных данных.",
+        ))));
     if let Some(probe) = editor.probing {
         return body.child(style.muted(match probe {
             Probe::Catalog => style.t("Reading model catalog…", "Читаем список моделей…"),
@@ -329,22 +390,38 @@ fn render_answer_setup(
     if let Some(models) = &editor.models {
         if models.is_empty() {
             return body.child(style.muted(style.t(
-                "The server lists no available models.",
-                "Сервер не вернул доступных моделей.",
+                "The connection lists no available models.",
+                "Подключение не вернуло доступных моделей.",
             )));
         }
-        body = body.child(style.muted(style.t(
-            "Choose a model to test and use",
-            "Выберите модель для проверки и подключения",
-        )));
+        let api = matches!(editor.source, AnswerSource::Api(_));
+        body = if api {
+            body.child(style.muted(style.t(
+                "Select a model to send a short test. The provider may charge for this request.",
+                "Выберите модель для короткого теста. Провайдер может взимать плату за этот запрос.",
+            )))
+        } else {
+            body.child(style.muted(style.t(
+                "Choose a model to test and use",
+                "Выберите модель для проверки и подключения",
+            )))
+        };
         let from = editor.page * PAGE_SIZE;
         body = body.children(models.iter().enumerate().skip(from).take(PAGE_SIZE).map(
             |(index, model)| {
                 let model = model.clone();
+                let label = if api {
+                    format!(
+                        "{} · {model}",
+                        style.t("Test and select", "Проверить и выбрать")
+                    )
+                } else {
+                    model.clone()
+                };
                 style.control(
                     cx,
                     ("answer-model", index),
-                    model.clone(),
+                    label,
                     false,
                     move |view, cx| {
                         view.verify_answer_model(&model, cx);
