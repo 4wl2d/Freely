@@ -255,6 +255,10 @@ pub enum PanelCommand {
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
+    ChatGptSettings {
+        request_id: u64,
+        event: ChatGptSettingsEvent,
+    },
     ScreenContext(ScreenContextReply),
     Presentation(PresentationReply),
     TranscriptExportFailed(TranscriptExportError),
@@ -283,6 +287,11 @@ pub enum PanelEvent {
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     ReuseApiAnswerSettings(ApiAnswerSettings),
     ConfirmApiImageInput(ApiAnswerSettings),
+    ChatGptSettings {
+        request_id: u64,
+        command: ChatGptSettingsCommand,
+    },
+    CloseChatGptSettings,
     ScreenContext(ScreenContextRequest),
     Presentation(PresentationRequest),
     SaveTranscriptAndEnd(TranscriptExport),

@@ -30,7 +30,7 @@ pub enum ChatGptSettingsCommand {
     Close,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatGptSettingsEvent {
     State {
@@ -70,13 +70,13 @@ impl fmt::Debug for ChatGptSettingsEvent {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatGptSettingsSelection {
     pub account_id: String,
     pub model_slug: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatGptSettingsModel {
     pub slug: String,
     pub display_name: String,
