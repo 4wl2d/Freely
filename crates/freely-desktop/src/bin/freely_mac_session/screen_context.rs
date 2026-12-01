@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use freely_app::{ScreenSelection, SessionCoordinator};
-use freely_core::{ScreenContextMode, SessionPhase, VisualSnapshotId};
+use freely_app::{ScreenIntentToken, ScreenSelection, SessionCoordinator};
+use freely_core::{GenerationId, ScreenContextMode, SessionPhase, VisualSnapshotId};
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextError, ScreenPreview};
 use freely_mac_host::protocol::{
     ScreenContextAction, ScreenContextData, ScreenContextFailure, ScreenContextPreview,
@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_SOURCES: usize = 96;
@@ -200,10 +201,18 @@ impl ScreenContextSession {
                 let result = self.send_once(coordinator, &preview_id, &question);
                 return Some(target.reply(result));
             }
+            ScreenContextAction::RetryOnce {
+                preview_id,
+                generation,
+            } => {
+                let generation = GenerationId::from_uuid(Uuid::from_bytes(generation));
+                let result = self.retry_once(coordinator, &preview_id, generation);
+                return Some(target.reply(result));
+            }
             ScreenContextAction::EnableAutomatic { preview_id } => {
                 let result = self
                     .approve_preview(coordinator, &preview_id, PreviewApproval::Automatic)
-                    .map(|()| ScreenContextData::AutomaticEnabled);
+                    .map(|_| ScreenContextData::AutomaticEnabled);
                 return Some(target.reply(result));
             }
             ScreenContextAction::Revoke => {
@@ -274,7 +283,7 @@ impl ScreenContextSession {
         coordinator: &SessionCoordinator,
         preview_id: &str,
         approval: PreviewApproval,
-    ) -> Result<(), ScreenContextFailure> {
+    ) -> Result<ScreenIntentToken, ScreenContextFailure> {
         let Some(panel) = self.panel.as_mut() else {
             return Err(ScreenContextFailure::Stale);
         };
@@ -319,7 +328,24 @@ impl ScreenContextSession {
             self.revoke(coordinator);
             return Err(ScreenContextFailure::Stale);
         }
-        Ok(())
+        Ok(intent)
+    }
+
+    fn retry_once(
+        &mut self,
+        coordinator: &SessionCoordinator,
+        preview_id: &str,
+        generation: GenerationId,
+    ) -> Result<ScreenContextData, ScreenContextFailure> {
+        if !coordinator.can_retry_answer_with_screen(generation) {
+            return Err(ScreenContextFailure::Stale);
+        }
+        let consent = self.approve_preview(coordinator, preview_id, PreviewApproval::OneFrame)?;
+        if !coordinator.retry_answer(generation, Some(consent)) {
+            self.revoke(coordinator);
+            return Err(ScreenContextFailure::Stale);
+        }
+        Ok(ScreenContextData::Sent)
     }
 
     pub(super) async fn next_work(&mut self) -> Result<CompletedWork, ScreenContextFailure> {

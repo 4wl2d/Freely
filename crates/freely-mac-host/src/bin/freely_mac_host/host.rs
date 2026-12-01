@@ -511,6 +511,12 @@ impl Host {
             }
             ShellAction::Ask { question } => self.session_command(SessionCommand::Ask { question }),
             ShellAction::QuickAction { action } => self.quick_action(action),
+            ShellAction::StopAnswer { generation } => {
+                self.session_command(SessionCommand::StopAnswer { generation });
+            }
+            ShellAction::RetryAnswer { generation } => {
+                self.session_command(SessionCommand::RetryAnswer { generation });
+            }
             ShellAction::TogglePause => self.session_command(SessionCommand::TogglePause),
             ShellAction::EnableShortcuts if self.session.is_none() => {
                 self.set_hotkeys(true);
@@ -835,7 +841,9 @@ impl Host {
         {
             let asks_for_answer = matches!(
                 &command,
-                SessionCommand::Ask { .. } | SessionCommand::QuickAction { .. }
+                SessionCommand::Ask { .. }
+                    | SessionCommand::QuickAction { .. }
+                    | SessionCommand::RetryAnswer { .. }
             );
             if asks_for_answer
                 && (session.screen_revoke_pending

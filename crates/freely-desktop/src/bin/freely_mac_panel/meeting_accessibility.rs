@@ -1,5 +1,5 @@
 use super::Message;
-use freely_mac_host::protocol::{MeetingQuickAction, ShellAction};
+use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled};
 use objc2::rc::{Retained, Weak};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
@@ -22,9 +22,11 @@ pub(crate) enum Target {
     Clarify,
     Summary,
     Answer,
+    StopAnswer,
+    RetryAnswer,
 }
 
-const NODE_COUNT: usize = 6;
+const NODE_COUNT: usize = 8;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -34,11 +36,13 @@ impl Target {
         Self::Clarify,
         Self::Summary,
         Self::Answer,
+        Self::StopAnswer,
+        Self::RetryAnswer,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
         match self {
-            Self::Status | Self::Answer => None,
+            Self::Status | Self::Answer | Self::StopAnswer | Self::RetryAnswer => None,
             Self::Hint => Some(MeetingQuickAction::Hint),
             Self::Say => Some(MeetingQuickAction::Say),
             Self::Clarify => Some(MeetingQuickAction::Clarify),
@@ -54,6 +58,8 @@ impl Target {
             Self::Clarify => "freely-quick-clarify",
             Self::Summary => "freely-quick-summary",
             Self::Answer => "freely-meeting-answer",
+            Self::StopAnswer => "freely-answer-stop",
+            Self::RetryAnswer => "freely-answer-retry",
         }
     }
 }
@@ -69,9 +75,49 @@ impl From<MeetingQuickAction> for Target {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AnswerControl {
+    Stop(AnswerGenerationId),
+    Retry(AnswerRetry),
+}
+
+impl AnswerControl {
+    pub(crate) fn message(self) -> Message {
+        match self {
+            Self::Stop(generation) => Message::Action(ShellAction::StopAnswer { generation }),
+            Self::Retry(AnswerRetry::Text(generation)) => {
+                Message::Action(ShellAction::RetryAnswer { generation })
+            }
+            Self::Retry(AnswerRetry::Screen(generation)) => Message::ScreenContext(
+                crate::view::screen_context::Action::OpenForRetry(generation),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Press {
+    Quick(MeetingQuickAction),
+    Answer(AnswerControl),
+}
+
+impl Press {
+    fn message(self) -> Message {
+        match self {
+            Self::Quick(action) => Message::Action(ShellAction::QuickAction { action }),
+            Self::Answer(action) => action.message(),
+        }
+    }
+}
+
 struct Action {
-    kind: MeetingQuickAction,
+    press: Rc<Cell<Option<Press>>>,
     send: UnboundedSender<Message>,
+}
+
+pub(crate) struct Node {
+    view: Retained<NSView>,
+    press: Option<Rc<Cell<Option<Press>>>>,
 }
 
 define_class!(
@@ -97,9 +143,9 @@ define_class!(
             !self.isHiddenOrHasHiddenAncestor()
                 && self.window().is_some_and(|window| window.isVisible())
                 && action
-                    .send
-                    .send(Message::Action(ShellAction::QuickAction { action: action.kind }))
-                    .is_ok()
+                    .press
+                    .get()
+                    .is_some_and(|press| action.send.send(press.message()).is_ok())
         }
     }
 );
@@ -107,7 +153,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = [Retained<NSView>; NODE_COUNT]]
+    #[ivars = [Node; NODE_COUNT]]
     pub(crate) struct MeetingAccessibility;
 
     impl MeetingAccessibility {
@@ -127,28 +173,31 @@ impl MeetingAccessibility {
         send: UnboundedSender<Message>,
     ) -> Retained<Self> {
         let nodes = Target::ALL.map(|target| {
-            let (view, role) = match target.action() {
-                Some(kind) => {
-                    let view = ActionView::alloc(mtm).set_ivars(Action {
-                        kind,
-                        send: send.clone(),
-                    });
-                    let view: Retained<ActionView> =
-                        unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
-                    (view.into_super().into_super().into_super(), unsafe {
-                        NSAccessibilityButtonRole
-                    })
-                }
-                None => (
+            let (view, role, press) = if matches!(target, Target::Status | Target::Answer) {
+                (
                     NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO),
                     unsafe { NSAccessibilityStaticTextRole },
-                ),
+                    None,
+                )
+            } else {
+                let press = Rc::new(Cell::new(None));
+                let view = ActionView::alloc(mtm).set_ivars(Action {
+                    press: press.clone(),
+                    send: send.clone(),
+                });
+                let view: Retained<ActionView> =
+                    unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
+                (
+                    view.into_super().into_super().into_super(),
+                    unsafe { NSAccessibilityButtonRole },
+                    Some(press),
+                )
             };
             view.setAccessibilityElement(true);
             view.setAccessibilityRole(Some(role));
             view.setAccessibilityIdentifier(Some(&NSString::from_str(target.identifier())));
             view.setHidden(true);
-            view
+            Node { view, press }
         });
         let group = Self::alloc(mtm).set_ivars(nodes);
         let group: Retained<Self> =
@@ -157,8 +206,8 @@ impl MeetingAccessibility {
         group.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
         group.setAccessibilityLabel(Some(ns_string!("Freely")));
         group.setAutoresizingMask(gpui_view.autoresizingMask());
-        for view in group.ivars() {
-            group.addSubview(view);
+        for node in group.ivars() {
+            group.addSubview(&node.view);
         }
         content.addSubview_positioned_relativeTo(
             &group,
@@ -177,8 +226,12 @@ impl MeetingAccessibility {
         let visible = self.window().is_some_and(|window| window.isVisible());
         let height = self.bounds().size.height;
         let mut layout_changed = false;
-        for ((target, view), sample) in Target::ALL.into_iter().zip(self.ivars()).zip(frame) {
+        for ((target, node), sample) in Target::ALL.into_iter().zip(self.ivars()).zip(frame) {
+            let view = &node.view;
             let Some(sample) = sample.filter(|_| visible) else {
+                if let Some(press) = &node.press {
+                    press.set(None);
+                }
                 if !view.isHidden() {
                     view.setHidden(true);
                     view.setAccessibilityLabel(None);
@@ -188,6 +241,14 @@ impl MeetingAccessibility {
                 }
                 continue;
             };
+            if let Some(press) = &node.press {
+                press.set(
+                    sample
+                        .action
+                        .map(Press::Answer)
+                        .or_else(|| target.action().map(Press::Quick)),
+                );
+            }
             let rect = cocoa_frame(sample.bounds, height);
             if rect != view.frame() {
                 view.setFrame(rect);
@@ -233,6 +294,7 @@ struct Sample {
     bounds: Bounds<Pixels>,
     label: String,
     value: Option<String>,
+    action: Option<AnswerControl>,
 }
 
 pub(crate) struct Frame(Rc<FrameState>);
@@ -258,6 +320,28 @@ impl Frame {
         label: String,
         value: Option<String>,
     ) -> impl IntoElement + use<> {
+        self.sample(target, label, value, None)
+    }
+
+    pub(crate) fn answer_marker(
+        &self,
+        label: &'static str,
+        action: AnswerControl,
+    ) -> impl IntoElement + use<> {
+        let target = match action {
+            AnswerControl::Stop(_) => Target::StopAnswer,
+            AnswerControl::Retry(_) => Target::RetryAnswer,
+        };
+        self.sample(target, label.to_owned(), None, Some(action))
+    }
+
+    fn sample(
+        &self,
+        target: Target,
+        label: String,
+        value: Option<String>,
+        action: Option<AnswerControl>,
+    ) -> impl IntoElement + use<> {
         let frame = self.0.clone();
         canvas(
             move |bounds, window, cx| {
@@ -267,6 +351,7 @@ impl Frame {
                         bounds,
                         label,
                         value,
+                        action,
                     });
                 }
                 if !frame.scheduled.replace(true) {

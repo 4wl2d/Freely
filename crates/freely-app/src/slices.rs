@@ -108,7 +108,20 @@ pub struct AnswerSlice {
     pub presentation: AnswerPresentation,
     pub diagnostics: GenerationDiagnostics,
     pub speculation: SpeculationDiagnostics,
+    pub controls: AnswerControls,
     pub(crate) summary_period: Option<MeetingPeriod>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnswerControls {
+    pub stop: Option<freely_core::GenerationId>,
+    pub retry: Option<AnswerRetry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerRetry {
+    Text(freely_core::GenerationId),
+    Screen(freely_core::GenerationId),
 }
 
 impl AnswerSlice {
@@ -127,6 +140,7 @@ impl Default for AnswerSlice {
             presentation: AnswerPresentation::default(),
             diagnostics: GenerationDiagnostics::idle(),
             speculation: SpeculationDiagnostics::default(),
+            controls: AnswerControls::default(),
             summary_period: None,
         }
     }

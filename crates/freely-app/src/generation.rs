@@ -1,9 +1,12 @@
-use crate::slices::{AnswerSlice, AppStateSlices, GenerationDiagnostics, SpeculationDiagnostics};
+use crate::slices::{
+    AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, GenerationDiagnostics,
+    SpeculationDiagnostics,
+};
 use freely_audio::monotonic_uptime_seconds;
 use freely_core::{
     AnswerLifecycle, AnswerPresentation, AnswerStyle, AppError, AppErrorCategory, AppErrorDomain,
     AudioSource, ContextConfiguration, ContextTask, ConversationEngine, ConversationUpdate,
-    GenerationFence, GenerationIdentity, IntentHeuristics, MeetingPeriod, QuestionId,
+    GenerationFence, GenerationId, GenerationIdentity, IntentHeuristics, MeetingPeriod, QuestionId,
     QuestionState, QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate,
     SummaryRequest, TokenUsage, TurnId,
 };
@@ -92,16 +95,34 @@ struct PendingIntent {
     created_at: f64,
 }
 
+struct RetryAttempt {
+    generation: GenerationId,
+    intent: PendingIntent,
+    available: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisualIntent {
     None,
     Approved,
+    ApprovedRetry(u64),
     NeedsConsent,
 }
 
 impl VisualIntent {
     fn is_requested(self) -> bool {
         self != Self::None
+    }
+
+    fn retry_consent_matches(self, st: &GenState) -> bool {
+        match self {
+            Self::ApprovedRetry(revision) => {
+                st.screen_mode == ScreenContextMode::Manual
+                    && st.screen_intent_revision == revision
+                    && st.screen_committed_revision == Some(revision)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -123,6 +144,7 @@ struct GenState {
     presentation: AnswerPresentation,
     diagnostics: GenerationDiagnostics,
     pending: Option<PendingIntent>,
+    retry: Option<RetryAttempt>,
     running_identity: Option<GenerationIdentity>,
     task: Option<OwnedAttempt>,
     summary_task: Option<OwnedAttempt>,
@@ -209,6 +231,7 @@ impl GenerationCoordinator {
                 presentation: AnswerPresentation::default(),
                 diagnostics: GenerationDiagnostics::idle(),
                 pending: None,
+                retry: None,
                 running_identity: None,
                 task: None,
                 summary_task: None,
@@ -287,6 +310,7 @@ impl GenerationCoordinator {
             || st.presentation.displayed().is_some()
             || st.speculative_question.is_some();
         Self::invalidate_foreground_locked(&mut st, true);
+        st.retry = None;
         st.presentation.clear();
         st.visual_answers.clear();
         // Purge at the same boundary as the profile change, including when no later
@@ -521,9 +545,18 @@ impl GenerationCoordinator {
         if st.pending.as_ref().is_some_and(|p| p.question.id == id) {
             st.pending = None;
         }
+        let invalidated_retry = st
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.intent.question.id == id);
+        if invalidated_retry {
+            st.retry = None;
+        }
         if st.fence.active().is_some_and(|a| a.question_id == id) {
             Self::invalidate_foreground_locked(&mut st, false);
             st.diagnostics.status = "Cancelled".to_string();
+            self.publish_answer(&st);
+        } else if invalidated_retry {
             self.publish_answer(&st);
         }
     }
@@ -543,6 +576,7 @@ impl GenerationCoordinator {
             );
         }
         Self::invalidate_foreground_locked(&mut st, false);
+        st.retry = None;
         self.conversation
             .lock()
             .discard_suggestions(self.session_epoch);
@@ -647,6 +681,7 @@ impl GenerationCoordinator {
                 st.pending = Some(intent);
                 return;
             }
+            st.retry = None;
             st.pending = Some(intent);
             Self::invalidate_foreground_locked(&mut st, false);
             if let Some(summary) = st.summary_task.as_mut() {
@@ -669,6 +704,19 @@ impl GenerationCoordinator {
         st.speculation_confirmed = true;
         st.speculative_question = Some(question.clone());
         st.speculation_diag.reused += 1;
+        st.retry = Some(RetryAttempt {
+            generation: identity.generation_id,
+            intent: PendingIntent {
+                question: question.clone(),
+                task: ContextTask::Answer,
+                manual: false,
+                visual: VisualIntent::None,
+                detailed: false,
+                speculative: false,
+                created_at: monotonic_uptime_seconds(),
+            },
+            available: false,
+        });
         Self::begin_presentation(st, identity, question.clone());
         self.trace_automatic_help(identity, question);
         if !st.speculative_text.is_empty() {
@@ -711,6 +759,11 @@ impl GenerationCoordinator {
         st.output_pending.clear();
         st.active_question_end = None;
         if !intent.speculative {
+            st.retry = Some(RetryAttempt {
+                generation: identity.generation_id,
+                intent: intent.clone(),
+                available: false,
+            });
             Self::begin_presentation(&mut st, identity, intent.question.clone());
             if !intent.manual {
                 self.trace_automatic_help(identity, &intent.question);
@@ -898,6 +951,9 @@ impl GenerationCoordinator {
                     if !Self::accepts_locked(&st, self.session_epoch, identity) {
                         return Poll::Ready(Err(RunError::Cancelled));
                     }
+                    if !intent.visual.retry_consent_matches(&st) {
+                        return Poll::Ready(Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into())));
+                    }
                     if intent.visual == VisualIntent::NeedsConsent {
                         return Poll::Ready(Err(RunError::Screen(
                             "Select a screen and confirm sharing a frame for this question."
@@ -938,6 +994,9 @@ impl GenerationCoordinator {
                 let mut st = self.state.lock();
                 if !Self::accepts_locked(&st, self.session_epoch, identity) {
                     return Poll::Ready(Err(RunError::Cancelled));
+                }
+                if !intent.visual.retry_consent_matches(&st) {
+                    return Poll::Ready(Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into())));
                 }
                 let conversation = self.conversation.lock();
                 if !conversation.generation_context_is_current(context_id) {
@@ -982,6 +1041,9 @@ impl GenerationCoordinator {
                 let mut st = self.state.lock();
                 if !Self::accepts_locked(&st, self.session_epoch, identity) {
                     return Err(RunError::Cancelled);
+                }
+                if !intent.visual.retry_consent_matches(&st) {
+                    return Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into()));
                 }
                 let mut conversation = self.conversation.lock();
                 if !conversation.generation_context_is_current(context_id) {
@@ -1124,6 +1186,7 @@ impl GenerationCoordinator {
                             usage.and_then(Self::core_usage),
                             None,
                         );
+                        Self::allow_retry(&mut st, identity.generation_id);
                         st.diagnostics.status = if reason == LlmIncompleteReason::OutputLimit {
                             "Output limit reached · partial answer".to_string()
                         } else {
@@ -1166,6 +1229,7 @@ impl GenerationCoordinator {
                     let _ =
                         st.presentation
                             .finish(identity, AnswerLifecycle::Cancelled, None, None);
+                    Self::allow_retry(&mut st, identity.generation_id);
                     st.diagnostics.status = "Cancelled".to_string();
                     self.publish_answer(&st);
                 }
@@ -1227,6 +1291,7 @@ impl GenerationCoordinator {
                                 "answer_interrupted",
                             )),
                         );
+                        Self::allow_retry(&mut st, identity.generation_id);
                         st.diagnostics.status = msg;
                     }
                     self.publish_answer(&st);
@@ -1383,6 +1448,7 @@ impl GenerationCoordinator {
             return;
         }
         Self::invalidate_foreground_locked(&mut st, true);
+        st.retry = None;
         st.presentation.clear();
         st.visual_answers.clear();
         st.diagnostics = GenerationDiagnostics::idle();
@@ -1394,9 +1460,99 @@ impl GenerationCoordinator {
         if !st.active {
             return;
         }
-        Self::invalidate_foreground_locked(&mut st, true);
+        self.cancel_foreground_locked(&mut st);
+    }
+
+    pub(crate) fn stop_answer(&self, generation: GenerationId) -> bool {
+        let mut st = self.state.lock();
+        if !st.active || Self::stoppable_answer(&st) != Some(generation) {
+            return false;
+        }
+        self.cancel_foreground_locked(&mut st);
+        true
+    }
+
+    fn cancel_foreground_locked(&self, st: &mut GenState) {
+        if let Some(generation) = Self::stoppable_answer(st) {
+            Self::allow_retry(st, generation);
+        }
+        Self::invalidate_foreground_locked(st, true);
         st.diagnostics.status = "Cancelled".to_string();
+        self.publish_answer(st);
+    }
+
+    pub(crate) fn can_retry_with_screen(&self, generation: GenerationId) -> bool {
+        let st = self.state.lock();
+        Self::retry_attempt(&st, generation).is_some_and(|retry| retry.intent.visual.is_requested())
+    }
+
+    pub(crate) fn retry_answer(
+        self: &Arc<Self>,
+        generation: GenerationId,
+        screen_revision: Option<u64>,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let Some(retry) = Self::retry_attempt(&st, generation) else {
+            return false;
+        };
+        let mut intent = retry.intent.clone();
+        intent.visual = match (intent.visual.is_requested(), screen_revision) {
+            (false, None) => VisualIntent::None,
+            (true, Some(revision))
+                if VisualIntent::ApprovedRetry(revision).retry_consent_matches(&st)
+                    && std::mem::take(&mut st.manual_frame_available) =>
+            {
+                VisualIntent::ApprovedRetry(revision)
+            }
+            _ => return false,
+        };
+        intent.manual = true;
+        intent.speculative = false;
+        intent.created_at = monotonic_uptime_seconds();
+        st.retry = None;
+        st.pending = Some(intent);
+        Self::invalidate_foreground_locked(&mut st, false);
+        if let Some(summary) = st.summary_task.as_mut() {
+            summary.cancel();
+        }
         self.publish_answer(&st);
+        drop(st);
+        self.start_pending_if_possible();
+        true
+    }
+
+    fn retry_attempt(st: &GenState, generation: GenerationId) -> Option<&RetryAttempt> {
+        if !st.active || st.pending.as_ref().is_some_and(|intent| intent.manual) {
+            return None;
+        }
+        st.retry
+            .as_ref()
+            .filter(|retry| retry.available && retry.generation == generation)
+    }
+
+    fn allow_retry(st: &mut GenState, generation: GenerationId) {
+        if let Some(retry) = st
+            .retry
+            .as_mut()
+            .filter(|retry| retry.generation == generation)
+        {
+            retry.available = true;
+        }
+    }
+
+    fn stoppable_answer(st: &GenState) -> Option<GenerationId> {
+        let active = st.presentation.active_identity()?;
+        st.presentation
+            .latest_replacement()
+            .or_else(|| st.presentation.displayed())
+            .filter(|answer| {
+                answer.identity == active
+                    && matches!(
+                        answer.lifecycle,
+                        AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
+                    )
+            })
+            .map(|answer| answer.id())
     }
 
     pub fn invalidate_session(&self) {
@@ -1405,6 +1561,7 @@ impl GenerationCoordinator {
             return;
         }
         st.active = false;
+        st.retry = None;
         st.manual_frame_available = false;
         st.screen_mode = ScreenContextMode::Off;
         st.screen_selection = None;
@@ -1566,10 +1723,25 @@ impl GenerationCoordinator {
                 .filter(|answer| answer.identity == identity)
                 .map(|_| period)
         });
+        let retry = st
+            .presentation
+            .displayed()
+            .and_then(|answer| Self::retry_attempt(st, answer.id()))
+            .map(|retry| {
+                if retry.intent.visual.is_requested() {
+                    AnswerRetry::Screen(retry.generation)
+                } else {
+                    AnswerRetry::Text(retry.generation)
+                }
+            });
         self.slices.answer.send_replace(AnswerSlice {
             presentation: st.presentation.clone(),
             diagnostics: st.diagnostics.clone(),
             speculation: st.speculation_diag,
+            controls: AnswerControls {
+                stop: st.active.then(|| Self::stoppable_answer(st)).flatten(),
+                retry,
+            },
             summary_period,
         });
     }

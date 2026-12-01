@@ -1,3 +1,4 @@
+use super::AnswerGenerationId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -37,6 +38,10 @@ pub enum ScreenContextAction {
     SendOnce {
         preview_id: String,
         question: String,
+    },
+    RetryOnce {
+        preview_id: String,
+        generation: AnswerGenerationId,
     },
     EnableAutomatic {
         preview_id: String,

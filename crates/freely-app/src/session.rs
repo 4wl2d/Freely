@@ -9,9 +9,10 @@ use freely_audio::{
 };
 use freely_core::{
     AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
-    ContextTask, ConversationEngine, ConversationUpdate, DiscontinuityCause, MeetingPeriod,
-    QuestionState, QuestionTrigger, ReconciliationResult, ScreenContextMode, SessionEpoch,
-    SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus, TranscriptEvent, TranscriptFinality,
+    ContextTask, ConversationEngine, ConversationUpdate, DiscontinuityCause, GenerationId,
+    MeetingPeriod, QuestionState, QuestionTrigger, ReconciliationResult, ScreenContextMode,
+    SessionEpoch, SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus, TranscriptEvent,
+    TranscriptFinality,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -1094,6 +1095,41 @@ impl SessionCoordinator {
         if let Some(generator) = &self.inner.lock().generation {
             generator.cancel_foreground();
         }
+    }
+
+    pub fn stop_answer(&self, generation: GenerationId) -> bool {
+        self.inner
+            .lock()
+            .generation
+            .as_ref()
+            .is_some_and(|generator| generator.stop_answer(generation))
+    }
+
+    pub fn can_retry_answer_with_screen(&self, generation: GenerationId) -> bool {
+        let st = self.inner.lock();
+        matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) && st
+            .generation
+            .as_ref()
+            .is_some_and(|generator| generator.can_retry_with_screen(generation))
+    }
+
+    pub fn retry_answer(
+        &self,
+        generation: GenerationId,
+        screen: Option<ScreenIntentToken>,
+    ) -> bool {
+        let st = self.inner.lock();
+        if !self.can_request_answer(&st)
+            || screen.is_some_and(|screen| screen.session_epoch != st.lifecycle.epoch())
+        {
+            return false;
+        }
+        st.generation.as_ref().is_some_and(|generator| {
+            generator.retry_answer(generation, screen.map(|screen| screen.revision))
+        })
     }
 
     fn can_request_answer(&self, st: &CoordinatorInner) -> bool {

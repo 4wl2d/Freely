@@ -21,10 +21,10 @@ use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
-    read_message, write_message, ExportDocument, HintShortcutState, MeetingContextSettings,
-    MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand, PanelEvent, PanelSnapshot,
-    PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot, ShellAction,
-    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    read_message, write_message, AnswerRetry, ExportDocument, HintShortcutState,
+    MeetingContextSettings, MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand,
+    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot,
+    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -755,6 +755,18 @@ async fn serve(
                     publish(&PanelEvent::Action(action))?;
                 }
             }
+            Message::Action(action @ ShellAction::StopAnswer { generation }) => {
+                if window.update(cx, |view, _, _| view.can_stop_answer(generation))? {
+                    publish(&PanelEvent::Action(action))?;
+                }
+            }
+            Message::Action(action @ ShellAction::RetryAnswer { generation }) => {
+                if window.update(cx, |view, _, _| {
+                    view.can_retry_answer(AnswerRetry::Text(generation))
+                })? {
+                    publish(&PanelEvent::Action(action))?;
+                }
+            }
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
                     let close_plans = (
@@ -1222,15 +1234,30 @@ async fn serve(
                 }
             }
             Message::ScreenContext(action) => {
-                let question = (matches!(&action, ScreenPickerAction::SendOnce(_))
-                    && !panel.question.editor.hasMarkedText())
-                .then(|| panel.question.editor.string().to_string());
                 let request = window.update(cx, |view, window, cx| {
+                    if let ScreenPickerAction::OpenForRetry(generation) = &action {
+                        if !view.can_retry_answer(AnswerRetry::Screen(*generation)) {
+                            return None;
+                        }
+                    }
                     let route = view.screen_context_route().cloned();
-                    if matches!(&action, ScreenPickerAction::Open) && route.is_some() {
+                    if matches!(
+                        &action,
+                        ScreenPickerAction::Open | ScreenPickerAction::OpenForRetry(_)
+                    ) && route.is_some()
+                    {
                         view.presentation_picker.close();
                         view.select_route(Route::Answer);
                     }
+                    let question = match &action {
+                        ScreenPickerAction::SendOnce(preview_id)
+                            if view.screen_picker.can_send_question(preview_id)
+                                && !panel.question.editor.hasMarkedText() =>
+                        {
+                            Some(panel.question.editor.string().to_string())
+                        }
+                        _ => None,
+                    };
                     let request =
                         view.screen_picker
                             .action(action, route.as_ref(), question, window);

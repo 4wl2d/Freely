@@ -68,6 +68,8 @@ pub struct SessionSnapshot {
     pub system_audio_activity: AudioSourceActivity,
     pub error: Option<String>,
     pub answer: String,
+    #[serde(default, skip_serializing_if = "AnswerControls::is_empty")]
+    pub answer_controls: AnswerControls,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_scene: Option<AnswerSceneIdentity>,
     pub transcript: Vec<TranscriptLine>,
@@ -86,6 +88,27 @@ pub struct SessionSnapshot {
     pub presentation: Option<PresentationStatus>,
     #[serde(default)]
     pub cloud_speech_active: bool,
+}
+
+pub type AnswerGenerationId = [u8; 16];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerControls {
+    pub stop: Option<AnswerGenerationId>,
+    pub retry: Option<AnswerRetry>,
+}
+
+impl AnswerControls {
+    fn is_empty(&self) -> bool {
+        self.stop.is_none() && self.retry.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerRetry {
+    Text(AnswerGenerationId),
+    Screen(AnswerGenerationId),
 }
 
 impl SessionSnapshot {
@@ -305,6 +328,8 @@ pub enum ShellAction {
     TogglePause,
     Ask { question: String },
     QuickAction { action: MeetingQuickAction },
+    StopAnswer { generation: AnswerGenerationId },
+    RetryAnswer { generation: AnswerGenerationId },
     ToggleMicrophone,
     ToggleSystemAudio,
     ClearAnswer,
@@ -483,6 +508,12 @@ pub enum SessionCommand {
     },
     QuickAction {
         action: MeetingQuickAction,
+    },
+    StopAnswer {
+        generation: AnswerGenerationId,
+    },
+    RetryAnswer {
+        generation: AnswerGenerationId,
     },
     TogglePause,
     ToggleMicrophone,

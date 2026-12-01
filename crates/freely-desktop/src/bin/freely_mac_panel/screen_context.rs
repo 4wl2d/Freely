@@ -3,9 +3,9 @@ use crate::appearance::colors;
 use crate::preparation::{option, text};
 use crate::Message;
 use freely_mac_host::protocol::{
-    MeetingLanguage, ScreenContextAction, ScreenContextData, ScreenContextFailure,
-    ScreenContextPreview, ScreenContextReply, ScreenContextRequest, ScreenContextRoute,
-    ScreenContextSource, MAX_SCREEN_PREVIEW_PNG_BYTES,
+    AnswerGenerationId, MeetingLanguage, ScreenContextAction, ScreenContextData,
+    ScreenContextFailure, ScreenContextPreview, ScreenContextReply, ScreenContextRequest,
+    ScreenContextRoute, ScreenContextSource, MAX_SCREEN_PREVIEW_PNG_BYTES,
 };
 use gpui::{
     canvas, div, img, outline, point, prelude::*, px, rgb, size, App, BorderStyle, Bounds, Context,
@@ -20,6 +20,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub enum Action {
     Open,
+    OpenForRetry(AnswerGenerationId),
     Refresh,
     RequestPermission,
     Preview(String),
@@ -27,6 +28,7 @@ pub enum Action {
     CancelRegion(String),
     PreviewRegion { preview: String, crop: [i32; 4] },
     SendOnce(String),
+    RetryOnce(String),
     ReviewAutomatic(String),
     CancelAutomaticReview,
     EnableAutomatic(String),
@@ -43,6 +45,7 @@ pub(crate) struct ScreenPicker {
 
 struct Picker {
     route: ScreenContextRoute,
+    retry: Option<AnswerGenerationId>,
     sources: Vec<ScreenContextSource>,
     pending: Option<Pending>,
     preview: Option<Preview>,
@@ -166,6 +169,16 @@ impl Picker {
             Some(Expected::Sources | Expected::Permission | Expected::Sent | Expected::Automatic)
         )
     }
+
+    fn can_send(&self, preview_id: &str) -> bool {
+        self.pending.is_none()
+            && self.region.is_none()
+            && !self.review_automatic
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.id == preview_id)
+    }
 }
 
 impl ScreenPicker {
@@ -185,6 +198,12 @@ impl ScreenPicker {
 
     pub(crate) fn blocks_questions(&self) -> bool {
         self.is_open() || self.is_disabling_automatic()
+    }
+
+    pub(crate) fn can_send_question(&self, preview_id: &str) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.retry.is_none() && picker.can_send(preview_id))
     }
 
     pub(crate) fn update_route(
@@ -215,12 +234,13 @@ impl ScreenPicker {
 
     pub(crate) fn close(&mut self, window: &mut Window) -> Option<ScreenContextRequest> {
         let (route, was_automatic) = if let Some(mut picker) = self.picker.take() {
-            let enabling = matches!(
-                picker.pending.as_ref().map(|pending| &pending.expected),
-                Some(Expected::Automatic)
-            );
+            let was_automatic = self.automatic.is_some()
+                || matches!(
+                    picker.pending.as_ref().map(|pending| &pending.expected),
+                    Some(Expected::Automatic)
+                );
             picker.clear_preview(window);
-            (picker.route, enabling)
+            (picker.route, was_automatic)
         } else {
             (self.automatic.take()?.route, true)
         };
@@ -277,9 +297,21 @@ impl ScreenPicker {
             return self.close(window);
         }
         let route = route?;
-        if matches!(action, Action::Open) && self.picker.is_none() && self.automatic.is_none() {
+        let retry = match &action {
+            Action::Open if self.automatic.is_none() => Some(None),
+            Action::OpenForRetry(generation)
+                if self.automatic.as_ref().is_none_or(|automatic| {
+                    &automatic.route == route && automatic.disabling.is_none()
+                }) =>
+            {
+                Some(Some(*generation))
+            }
+            _ => None,
+        };
+        if let Some(retry) = retry.filter(|_| self.picker.is_none()) {
             self.picker = Some(Picker {
                 route: route.clone(),
+                retry,
                 sources: Vec::new(),
                 pending: None,
                 preview: None,
@@ -370,12 +402,7 @@ impl ScreenPicker {
                 )
             }
             Action::SendOnce(preview_id)
-                if picker
-                    .preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.id == preview_id)
-                    && picker.region.is_none()
-                    && !picker.review_automatic =>
+                if picker.retry.is_none() && picker.can_send(&preview_id) =>
             {
                 let Some(question) = question.filter(|question| !question.trim().is_empty()) else {
                     picker.error = Some(ScreenContextFailure::EmptyQuestion);
@@ -390,8 +417,20 @@ impl ScreenPicker {
                     Expected::Sent,
                 )
             }
+            Action::RetryOnce(preview_id) if picker.can_send(&preview_id) => {
+                let generation = picker.retry?;
+                picker.clear_preview(window);
+                self.request(
+                    ScreenContextAction::RetryOnce {
+                        preview_id,
+                        generation,
+                    },
+                    Expected::Sent,
+                )
+            }
             Action::ReviewAutomatic(id)
-                if picker.region.is_none()
+                if picker.retry.is_none()
+                    && picker.region.is_none()
                     && picker.pending.is_none()
                     && picker
                         .preview
@@ -407,7 +446,8 @@ impl ScreenPicker {
                 None
             }
             Action::EnableAutomatic(preview_id)
-                if picker.review_automatic
+                if picker.retry.is_none()
+                    && picker.review_automatic
                     && picker.region.is_none()
                     && picker.pending.is_none()
                     && picker
@@ -481,6 +521,10 @@ impl ScreenPicker {
         match (expected, reply.result) {
             (_, Err(error)) => picker.error = Some(error),
             (Expected::Sources, Ok(ScreenContextData::Sources(sources))) => {
+                if picker.retry.is_some() {
+                    // A new list revokes the previous native screen approval.
+                    self.automatic = None;
+                }
                 picker.sources = sources;
             }
             (Expected::Permission, Ok(ScreenContextData::PermissionGranted)) => {
@@ -788,10 +832,17 @@ pub(super) fn render(
             "{} · {}",
             picker.route.provider, picker.route.model
         ))
-        .child(tr(
-            "Review the frame, write your question, then choose Send once.",
-            "Проверьте кадр, введите вопрос и нажмите «Отправить один кадр».",
-        ))
+        .child(if picker.retry.is_some() {
+            tr(
+                "Review a new frame to retry the original question.",
+                "Проверьте новый кадр для повтора исходного вопроса.",
+            )
+        } else {
+            tr(
+                "Review the frame, write your question, then choose Send once.",
+                "Проверьте кадр, введите вопрос и нажмите «Отправить один кадр».",
+            )
+        })
         .child(
             div()
                 .flex()
@@ -895,18 +946,29 @@ pub(super) fn render(
                     let display = picker.sources.iter().any(|source| {
                         source.id == preview.source && source.display_size_points.is_some()
                     });
+                    let (label, send) = if picker.retry.is_some() {
+                        (
+                            tr("Retry with this frame", "Повторить с этим кадром"),
+                            Action::RetryOnce(preview.id.clone()),
+                        )
+                    } else {
+                        (
+                            tr("Send once with question", "Отправить один кадр с вопросом"),
+                            Action::SendOnce(preview.id.clone()),
+                        )
+                    };
                     content
                         .when(display && preview.crop.is_none(), |content| {
                             content.child(control(cx, "screen-choose-region",
                                 tr("Choose region", "Выбрать область"),
                                 false, Action::ChooseRegion(preview.id.clone())))
                         })
-                        .child(control(cx, "screen-send-once",
-                            tr("Send once with question", "Отправить один кадр с вопросом"),
-                            true, Action::SendOnce(preview.id.clone())))
-                        .child(control(cx, "screen-review-automatic",
-                            tr("Automatic screen context", "Автоматический контекст экрана"),
-                            false, Action::ReviewAutomatic(preview.id.clone())))
+                        .child(control(cx, "screen-send-once", label, true, send))
+                        .when(picker.retry.is_none(), |content| {
+                            content.child(control(cx, "screen-review-automatic",
+                                tr("Automatic screen context", "Автоматический контекст экрана"),
+                                false, Action::ReviewAutomatic(preview.id.clone())))
+                        })
                 })
                 .when(picker.review_automatic, |content| {
                     content
@@ -999,6 +1061,7 @@ mod tests {
         };
         let mut picker = Picker {
             route: route.clone(),
+            retry: None,
             sources: Vec::new(),
             pending: Some(Pending {
                 request_id: 9,

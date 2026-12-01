@@ -18,7 +18,7 @@ pub(super) mod screen_context;
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::native::meeting_accessibility::{
-    Frame as AccessibilityFrame, MeetingAccessibility, Target,
+    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, Target,
 };
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
@@ -29,11 +29,11 @@ use custom_answers::CustomAnswers;
 use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    AnswerRouteSelection, AudioSourceActivity, ExportDocument, HintShortcutAvailability,
-    HintShortcutState, MeetingContextSettings, MeetingLanguage, MeetingQuickAction,
-    PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus, Route,
-    ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
-    TranscriptExportFormat,
+    AnswerGenerationId, AnswerRetry, AnswerRouteSelection, AudioSourceActivity, ExportDocument,
+    HintShortcutAvailability, HintShortcutState, MeetingContextSettings, MeetingLanguage,
+    MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus,
+    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
+    TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
@@ -216,6 +216,25 @@ impl PanelView {
             && !self.screen_picker.blocks_questions()
     }
 
+    fn can_control_answer(&self) -> bool {
+        self.session_running
+            && matches!(self.route, Route::Answer)
+            && self.end_confirmation.is_none()
+            && !self.presentation_picker.is_open()
+            && !self.screen_picker.blocks_questions()
+    }
+
+    pub(super) fn can_stop_answer(&self, generation: AnswerGenerationId) -> bool {
+        self.can_control_answer() && self.session.answer_controls.stop == Some(generation)
+    }
+
+    pub(super) fn can_retry_answer(&self, retry: AnswerRetry) -> bool {
+        self.can_control_answer()
+            && matches!(self.session.status.as_str(), "Running" | "Recovering")
+            && self.session.answer_controls.retry == Some(retry)
+            && (!matches!(retry, AnswerRetry::Screen(_)) || self.screen_context_route().is_some())
+    }
+
     pub(super) fn presentation_status(&self) -> Option<&PresentationStatus> {
         if self.session_running && self.end_confirmation.is_none() {
             self.session.presentation.as_ref()
@@ -246,6 +265,83 @@ impl PanelView {
         button(id, label, false).on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
             let _ = send.send(Message::Action(action.clone()));
         })
+    }
+
+    fn answer_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: AnswerControl,
+        accessibility: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        button(id, label, false)
+            .on_click(cx.listener(move |view, _, _, _| {
+                let _ = view.send.send(action.message());
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if !event.is_held && preparation::activates_model_control(event) {
+                    cx.stop_propagation();
+                    let _ = view.send.send(action.message());
+                }
+            }))
+            .relative()
+            .when_some(accessibility, |button, accessibility| {
+                button.child(accessibility.answer_marker(label, action))
+            })
+    }
+
+    fn answer_controls(
+        &self,
+        language: MeetingLanguage,
+        accessibility: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let stop = self
+            .session
+            .answer_controls
+            .stop
+            .filter(|generation| self.can_stop_answer(*generation));
+        let retry = self
+            .session
+            .answer_controls
+            .retry
+            .filter(|retry| self.can_retry_answer(*retry));
+        if stop.is_none() && retry.is_none() {
+            return None;
+        }
+        let tr = |english, russian| text(language, english, russian);
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .gap_2()
+                .when_some(stop, |controls, generation| {
+                    controls.child(self.answer_action(
+                        "answer-stop",
+                        tr("Stop answer", "Остановить ответ"),
+                        AnswerControl::Stop(generation),
+                        accessibility,
+                        cx,
+                    ))
+                })
+                .when_some(retry, |controls, retry| {
+                    let label = match retry {
+                        AnswerRetry::Text(_) => tr("Retry", "Повторить"),
+                        AnswerRetry::Screen(_) => {
+                            tr("Retry with a new frame", "Повторить с новым кадром")
+                        }
+                    };
+                    controls.child(self.answer_action(
+                        "answer-retry",
+                        label,
+                        AnswerControl::Retry(retry),
+                        accessibility,
+                        cx,
+                    ))
+                }),
+        )
     }
 
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
@@ -1092,6 +1188,10 @@ impl PanelView {
                 ))
             })
             .child(tabs)
+            .when_some(
+                self.answer_controls(language, accessibility.as_ref(), cx),
+                |panel, controls| panel.child(controls),
+            )
             .when_some(self.session.error.as_deref(), |panel, error| {
                 panel.child(
                     div()

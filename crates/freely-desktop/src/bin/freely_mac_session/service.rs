@@ -16,7 +16,8 @@ use freely_app::{
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{
-    AnswerLifecycle, AudioSource, SessionEpoch, SessionPhase, SourceStatus, TranscriptFinality,
+    AnswerLifecycle, AudioSource, GenerationId, SessionEpoch, SessionPhase, SourceStatus,
+    TranscriptFinality,
 };
 use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
@@ -37,9 +38,10 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, AnswerSceneIdentity, AudioSourceActivity, CloudSpeechStart,
-    MeetingQuickAction, MeetingStartContext, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError, TranscriptLine, TranscriptSceneIdentity,
+    read_message, write_message, AnswerControls, AnswerRetry, AnswerSceneIdentity,
+    AudioSourceActivity, CloudSpeechStart, MeetingQuickAction, MeetingStartContext, SessionCommand,
+    SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
+    TranscriptSceneIdentity,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
@@ -63,6 +65,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, OnceCell};
+use uuid::Uuid;
 
 const TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("Show Freely", ShellAction::Show),
@@ -1001,6 +1004,12 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
             MeetingQuickAction::Clarify => QuickAction::Clarify,
             MeetingQuickAction::Summary => QuickAction::Summary,
         }),
+        SessionCommand::StopAnswer { generation } => {
+            coordinator.stop_answer(GenerationId::from_uuid(Uuid::from_bytes(generation)));
+        }
+        SessionCommand::RetryAnswer { generation } => {
+            coordinator.retry_answer(GenerationId::from_uuid(Uuid::from_bytes(generation)), None);
+        }
         SessionCommand::TogglePause => coordinator.pause_or_resume(),
         SessionCommand::ToggleMicrophone => coordinator.toggle_source(AudioSource::LocalUser),
         SessionCommand::ToggleSystemAudio => coordinator.toggle_source(AudioSource::SystemAudio),
@@ -1076,6 +1085,7 @@ fn snapshot(
     let trace_scene = scene_trace::enabled();
     let (
         answer,
+        answer_controls,
         answer_scene,
         generation_status,
         answer_error,
@@ -1088,6 +1098,20 @@ fn snapshot(
             displayed
                 .map(|answer| limited(&answer.text, presentation::PUBLISHED_ANSWER_BYTES).into())
                 .unwrap_or_default(),
+            AnswerControls {
+                stop: slice
+                    .controls
+                    .stop
+                    .map(|generation| *generation.raw_value().as_bytes()),
+                retry: slice.controls.retry.map(|retry| match retry {
+                    freely_app::AnswerRetry::Text(generation) => {
+                        AnswerRetry::Text(*generation.raw_value().as_bytes())
+                    }
+                    freely_app::AnswerRetry::Screen(generation) => {
+                        AnswerRetry::Screen(*generation.raw_value().as_bytes())
+                    }
+                }),
+            },
             displayed
                 .filter(|_| trace_scene)
                 .map(|answer| AnswerSceneIdentity {
@@ -1145,6 +1169,7 @@ fn snapshot(
         system_audio_activity,
         error: session_error.or(answer_error),
         answer,
+        answer_controls,
         answer_scene,
         transcript,
         transcript_segments: segments.len(),

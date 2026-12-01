@@ -4,7 +4,7 @@ use freely_audio::{
     StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_core::{
-    AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, QuestionState,
+    AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, GenerationId, QuestionState,
     ScreenContextMode, SegmentId, SessionEpoch, SessionId, SessionPhase, SourceEpoch, SourceStatus,
     TranscriptEvent, TranscriptFinality, TranscriptSegment,
 };
@@ -415,6 +415,175 @@ fn final_segment(
         finality: TranscriptFinality::Final,
         revision: 1,
     }
+}
+
+#[tokio::test]
+async fn partial_answer_waits_for_explicit_retry_and_stop_is_generation_scoped() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(cleanup.clone());
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(MockScreen::default()),
+        provider,
+        silent_model(),
+    );
+    coordinator.start(
+        microphone_only(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    coordinator.answer_now("What does this diagram show?", false, false);
+    let (first, events) = next_request(&mut requests).await;
+    let first_id = GenerationId::from_uuid(first.diagnostic_request_id);
+    assert!(first.image.is_none());
+    assert_eq!(
+        coordinator.slices.answer.borrow().controls.stop,
+        Some(first_id)
+    );
+    events
+        .send(Ok(LlmEvent::TextDelta("First visible fragment.".into())))
+        .await
+        .unwrap();
+    events
+        .send(Err(LlmError::Xai(XaiError::EarlyEof)))
+        .await
+        .unwrap();
+    cleanup.wait_until_entered().await;
+    {
+        let answer = coordinator.slices.answer.borrow();
+        let displayed = answer.presentation.displayed().unwrap();
+        assert_eq!(displayed.text, "First visible fragment.");
+        assert_eq!(displayed.lifecycle, AnswerLifecycle::Interrupted);
+        assert_eq!(answer.controls.retry, Some(AnswerRetry::Text(first_id)));
+    }
+    assert!(requests.try_recv().is_err());
+
+    // A newly enabled automatic screen route cannot change a text retry.
+    coordinator.select_screen(screen("new-source"));
+    coordinator.set_screen_mode(ScreenContextMode::Automatic);
+    assert!(coordinator.retry_answer(first_id, None));
+    assert!(!coordinator.retry_answer(first_id, None));
+    assert!(requests.try_recv().is_err());
+    cleanup.open();
+    let (retry, events) = next_request(&mut requests).await;
+    let retry_id = GenerationId::from_uuid(retry.diagnostic_request_id);
+    assert_ne!(first_id, retry_id);
+    assert_eq!(first.trusted_instructions, retry.trusted_instructions);
+    assert_eq!(first.selected_context, retry.selected_context);
+    assert!(retry.image.is_none());
+    assert!(!coordinator.stop_answer(first_id));
+    events
+        .send(Ok(LlmEvent::TextDelta("Second visible fragment.".into())))
+        .await
+        .unwrap();
+    eventually(|| {
+        coordinator
+            .slices
+            .answer
+            .borrow()
+            .presentation
+            .displayed()
+            .is_some_and(|answer| answer.lifecycle == AnswerLifecycle::Streaming)
+    })
+    .await;
+    assert!(coordinator.stop_answer(retry_id));
+    let answer = coordinator.slices.answer.borrow().clone();
+    let displayed = answer.presentation.displayed().unwrap();
+    assert_eq!(displayed.text, "Second visible fragment.");
+    assert_eq!(displayed.lifecycle, AnswerLifecycle::Cancelled);
+    assert_eq!(answer.controls.retry, Some(AnswerRetry::Text(retry_id)));
+    coordinator.stop().await;
+    assert!(events.is_closed());
+}
+
+#[tokio::test]
+async fn visual_retry_requires_a_new_committed_one_frame_consent() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        native.clone(),
+        provider.clone(),
+        silent_model(),
+    );
+    coordinator.start(
+        microphone_only(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    coordinator.select_screen(screen("first-source"));
+    let used = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    assert!(coordinator.commit_screen_intent(used));
+    coordinator.answer_now("Describe this diagram", true, false);
+    let (first, events) = next_request(&mut requests).await;
+    let generation = GenerationId::from_uuid(first.diagnostic_request_id);
+    assert!(first.image.is_some());
+    events
+        .send(Err(LlmError::Xai(XaiError::EarlyEof)))
+        .await
+        .unwrap();
+    eventually(|| {
+        coordinator.slices.answer.borrow().controls.retry == Some(AnswerRetry::Screen(generation))
+    })
+    .await;
+    assert!(coordinator.can_retry_answer_with_screen(generation));
+    assert!(!coordinator.retry_answer(generation, None));
+    assert!(!coordinator.retry_answer(generation, Some(used)));
+
+    // A new protected preview revokes the previous frame and its derived answer.
+    coordinator.select_screen(screen("fresh-source"));
+    assert!(coordinator
+        .slices
+        .answer
+        .borrow()
+        .presentation
+        .displayed()
+        .is_none());
+    let fresh = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    assert!(!coordinator.retry_answer(generation, Some(fresh)));
+    assert!(requests.try_recv().is_err());
+    assert!(coordinator.commit_screen_intent(fresh));
+    assert!(coordinator.retry_answer(generation, Some(fresh)));
+    assert!(!coordinator.retry_answer(generation, Some(fresh)));
+    let (retried, events) = next_request(&mut requests).await;
+    assert_ne!(retried.diagnostic_request_id, first.diagnostic_request_id);
+    assert_eq!(retried.selected_context, first.selected_context);
+    assert!(retried.image.is_some());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    assert_eq!(native.config.lock().1, screen("fresh-source"));
+
+    let cleanup = Gate::new();
+    *provider.hold_cleanup.lock() = Some(cleanup.clone());
+    let retried_generation = GenerationId::from_uuid(retried.diagnostic_request_id);
+    events
+        .send(Err(LlmError::Xai(XaiError::EarlyEof)))
+        .await
+        .unwrap();
+    cleanup.wait_until_entered().await;
+    let queued = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    assert!(coordinator.commit_screen_intent(queued));
+    assert!(coordinator.retry_answer(retried_generation, Some(queued)));
+    // Reapproving the same selection changes only the consent revision.
+    let replaced = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    assert!(coordinator.commit_screen_intent(replaced));
+    cleanup.open();
+    eventually(|| {
+        matches!(
+            coordinator.slices.answer.borrow().controls.retry,
+            Some(AnswerRetry::Screen(next)) if next != retried_generation
+        )
+    })
+    .await;
+    assert!(requests.try_recv().is_err());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    coordinator.stop().await;
 }
 
 #[tokio::test]
