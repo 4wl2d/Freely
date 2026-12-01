@@ -170,6 +170,17 @@ pub mod macos_keychain {
             Self::new("local.freely.desktop.xai-api", "default")
         }
 
+        pub(crate) fn desktop_chatgpt_plan(
+            account: impl Into<String>,
+            interaction: Arc<KeychainInteraction>,
+        ) -> Self {
+            Self {
+                require_unlocked: true,
+                ..Self::new("local.freely.desktop.chatgpt-plan", account)
+                    .with_interaction(interaction)
+            }
+        }
+
         pub fn with_interaction(mut self, interaction: Arc<KeychainInteraction>) -> Self {
             self.interaction = Some(interaction);
             self

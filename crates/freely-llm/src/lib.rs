@@ -1,5 +1,7 @@
 pub mod anthropic;
 mod chat_completions;
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, unix)))]
+mod chatgpt_plan_vault;
 pub mod chatgpt_subscription;
 mod compatible_chat;
 pub mod credentials;
@@ -22,6 +24,10 @@ pub mod types;
 pub mod xai;
 
 pub use anthropic::*;
+#[cfg(target_os = "macos")]
+pub use chatgpt_plan_vault::MacChatGptPlanVault;
+#[cfg(target_os = "windows")]
+pub use chatgpt_plan_vault::WindowsChatGptPlanVault;
 pub use chatgpt_subscription::*;
 pub use compatible_chat::CompatibleChatError;
 pub use credentials::*;
