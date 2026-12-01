@@ -6,8 +6,9 @@ use crate::Message;
 use freely_cloud_stt::chunked::{ChunkedSpeechProfile, ChunkedSpeechTiming};
 use freely_desktop::cloud_speech::{
     chunked_speech_details, cloud_speech_keychain, normalize_aws_transcribe_credential,
-    suggested_model, verify_chunked_connection_with_synthetic_audio,
-    verify_connection_with_credential, ChunkedSpeechDetails,
+    suggested_model, verify_azure_fast_credentials_with_key,
+    verify_chunked_connection_with_synthetic_audio, verify_connection_with_credential,
+    ChunkedSpeechDetails,
 };
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{validate_credential, CredentialStoring};
@@ -35,6 +36,7 @@ pub enum Action {
     FocusModel,
     FocusKey,
     FocusRouteDetail,
+    FocusProject,
     SetAuthentication(Authentication),
     Verify,
     ConfirmChunkedProbe(u64),
@@ -62,6 +64,8 @@ enum Failure {
     Endpoint,
     AwsCredential,
     AwsLanguage,
+    RegionalFields(Provider),
+    RegionalCredential(Provider),
     Connection(CloudSpeechError),
     Vault,
     Settings,
@@ -82,12 +86,21 @@ struct PendingChunkedProbe {
     details: ChunkedSpeechDetails,
 }
 
-struct VerifiedConnection {
-    settings: CloudSpeechSettings,
-    credential: Option<Zeroizing<String>>,
+#[derive(Clone, Copy)]
+enum ProbeMode {
+    VerifyAndSave,
+    AzureCredentials,
 }
 
-pub struct Finished(Result<VerifiedConnection, Failure>);
+enum ProbeCompletion {
+    Verified {
+        settings: CloudSpeechSettings,
+        credential: Option<Zeroizing<String>>,
+    },
+    AzureCredentials(Box<PendingChunkedProbe>),
+}
+
+pub struct Finished(Result<ProbeCompletion, Failure>);
 
 struct StartConsent {
     choices: MeetingPreparation,
@@ -200,12 +213,21 @@ impl CloudSpeechPanel {
     fn refresh_fields(&self, panel: &NativePanel, language: MeetingLanguage) {
         let aws = self.provider == Some(Provider::AwsTranscribe);
         let custom = self.provider == Some(Provider::OpenAiCompatibleTranscription);
-        let label = if aws {
-            text(language, "IAM credentials JSON", "Данные IAM в JSON")
-        } else {
-            text(language, "Speech API key", "Ключ API распознавания")
-        };
-        let placeholder = if custom && self.saved_for_selection().is_some() {
+        let managed_model = self.provider == Some(Provider::AzureFast);
+        let project = self.provider == Some(Provider::GoogleCloudSpeech);
+        let regional = self
+            .provider
+            .is_some_and(|provider| Provider::REGIONAL_PROVIDERS.contains(&provider));
+        let label = self
+            .provider
+            .map_or("", |provider| credential_label(provider, language));
+        let placeholder = if project && self.saved_for_selection().is_some() {
+            text(
+                language,
+                "Reuse token for the saved project or paste a new one",
+                "Токен сохранённого проекта или новый токен",
+            )
+        } else if custom && self.saved_for_selection().is_some() {
             text(
                 language,
                 "Leave empty to reuse the key for the saved URL",
@@ -230,8 +252,13 @@ impl CloudSpeechPanel {
         let editable = self.open && !self.busy() && !self.needs_reload();
         let visible = self.open && !matches!(self.status, Status::ConfirmingChunked(_));
         let show_key = !custom || self.authentication == Authentication::ApiKey;
-        panel.show_speech_fields(visible && self.provider.is_some(), editable, show_key);
-        panel.show_speech_route_detail(visible && (aws || custom), editable);
+        panel.show_speech_fields(
+            visible && self.provider.is_some() && !managed_model,
+            visible && self.provider.is_some() && show_key,
+            editable,
+        );
+        panel.show_speech_route_detail(visible && (aws || custom || regional), editable);
+        panel.show_speech_project(visible && project, editable);
     }
 
     pub(crate) fn close(&mut self, panel: &NativePanel) {
@@ -250,6 +277,7 @@ impl CloudSpeechPanel {
         // An in-flight publication remains owned by the host until its durable outcome.
         panel.show_speech_fields(false, false, false);
         panel.show_speech_route_detail(false, false);
+        panel.show_speech_project(false, false);
     }
 
     pub(crate) fn action(
@@ -278,7 +306,12 @@ impl CloudSpeechPanel {
             Action::ConfirmChunkedProbe(revision) => {
                 if let Some(probe) = self.take_chunked_probe(revision) {
                     set_candidate_fields(panel, &probe.settings, language);
-                    self.start_probe(probe.settings, probe.credential, send);
+                    self.start_probe(
+                        probe.settings,
+                        probe.credential,
+                        ProbeMode::VerifyAndSave,
+                        send,
+                    );
                 }
             }
             Action::CancelChunkedProbe(revision) => {
@@ -331,6 +364,7 @@ impl CloudSpeechPanel {
             Action::FocusModel => panel.focus_speech_model(),
             Action::FocusKey => panel.focus_speech_key(),
             Action::FocusRouteDetail => panel.focus_speech_route_detail(),
+            Action::FocusProject => panel.focus_speech_project(),
             Action::UseLocal if self.provider.is_none() && self.saved.is_some() => {
                 self.status = Status::Saving(None);
                 self.refresh_fields(panel, language);
@@ -354,7 +388,11 @@ impl CloudSpeechPanel {
         else {
             return;
         };
-        let model = panel.speech_model();
+        let model = if provider == Provider::AzureFast {
+            suggested_model(provider).to_owned()
+        } else {
+            panel.speech_model()
+        };
         if model.trim().is_empty()
             || model.len() > 256
             || model.chars().any(char::is_control)
@@ -383,14 +421,26 @@ impl CloudSpeechPanel {
                 };
                 CloudSpeechSettings::new_openai_compatible(endpoint, model)
             }
+            Region::GoogleCloudSpeech(region) => CloudSpeechSettings::new_google(
+                region,
+                panel.speech_project(),
+                panel.speech_route_detail(),
+                model,
+            ),
+            Region::AzureSpeech(region) => {
+                CloudSpeechSettings::new_azure_fast(region, panel.speech_route_detail())
+            }
+            Region::YandexSpeechKit(region) => {
+                CloudSpeechSettings::new_yandex(region, panel.speech_route_detail(), model)
+            }
             region => CloudSpeechSettings::new(provider, region, model),
         };
+        if Provider::REGIONAL_PROVIDERS.contains(&provider) && !settings.valid() {
+            self.status = Status::Error(Failure::RegionalFields(provider));
+            return;
+        }
         let entered = Zeroizing::new(panel.read_and_clear_speech_key());
-        let key_error = if aws {
-            Failure::AwsCredential
-        } else {
-            Failure::Key
-        };
+        let key_error = credential_failure(provider);
         let credential = if saved_authentication(Some(&settings)) == Authentication::NoAuth {
             ProbeCredential::NoAuth
         } else if entered.is_empty() {
@@ -419,7 +469,10 @@ impl CloudSpeechPanel {
                 }
             }
         };
-        if provider.is_chunked() {
+        if provider == Provider::AzureFast {
+            set_candidate_fields(panel, &settings, language);
+            self.start_probe(settings, credential, ProbeMode::AzureCredentials, send);
+        } else if provider.is_chunked() {
             match chunked_speech_details(&settings) {
                 Ok(details) => {
                     self.revision = self.revision.wrapping_add(1);
@@ -433,7 +486,7 @@ impl CloudSpeechPanel {
             }
         } else {
             set_candidate_fields(panel, &settings, language);
-            self.start_probe(settings, credential, send);
+            self.start_probe(settings, credential, ProbeMode::VerifyAndSave, send);
         }
     }
 
@@ -452,6 +505,7 @@ impl CloudSpeechPanel {
         &mut self,
         settings: CloudSpeechSettings,
         credential: ProbeCredential,
+        mode: ProbeMode,
         send: UnboundedSender<Message>,
     ) {
         self.revision = self.revision.wrapping_add(1);
@@ -468,7 +522,7 @@ impl CloudSpeechPanel {
                         tokio::select! {
                             biased;
                             _ = cancelled => None,
-                            checked = probe(settings, credential) => Some(Finished(checked)),
+                            checked = probe(settings, credential, mode) => Some(Finished(checked)),
                         }
                     }),
                     Err(_) => Some(Finished(Err(Failure::Worker))),
@@ -497,7 +551,12 @@ impl CloudSpeechPanel {
         }
         self.cancel = None;
         let event = match outcome.0 {
-            Ok(VerifiedConnection {
+            Ok(ProbeCompletion::AzureCredentials(probe)) => {
+                self.revision = self.revision.wrapping_add(1);
+                self.status = Status::ConfirmingChunked(probe);
+                None
+            }
+            Ok(ProbeCompletion::Verified {
                 settings,
                 credential,
             }) => {
@@ -547,6 +606,7 @@ impl CloudSpeechPanel {
                             current.provider != retired.provider
                                 || current.credential_id != retired.credential_id
                                 || current.compatible_endpoint != retired.compatible_endpoint
+                                || current.google_project != retired.google_project
                         })
                     })
                     .is_some_and(|retired| !delete_credential(retired))
@@ -580,6 +640,26 @@ fn allowed(provider: Provider, region: Region) -> bool {
     provider.regions().contains(&region)
 }
 
+fn credential_label(provider: Provider, language: MeetingLanguage) -> &'static str {
+    match provider {
+        Provider::AwsTranscribe => text(language, "IAM credentials JSON", "Данные IAM в JSON"),
+        Provider::GoogleCloudSpeech => text(language, "OAuth access token", "Токен OAuth"),
+        Provider::AzureFast => text(language, "Azure resource key", "Ключ ресурса Azure"),
+        Provider::YandexSpeechKit => text(language, "Service account key", "Ключ аккаунта"),
+        _ => text(language, "API key", "Ключ API"),
+    }
+}
+
+fn credential_failure(provider: Provider) -> Failure {
+    match provider {
+        Provider::AwsTranscribe => Failure::AwsCredential,
+        Provider::GoogleCloudSpeech | Provider::AzureFast | Provider::YandexSpeechKit => {
+            Failure::RegionalCredential(provider)
+        }
+        _ => Failure::Key,
+    }
+}
+
 fn saved_authentication(settings: Option<&CloudSpeechSettings>) -> Authentication {
     settings
         .and_then(|settings| settings.compatible_endpoint.as_ref())
@@ -589,6 +669,7 @@ fn saved_authentication(settings: Option<&CloudSpeechSettings>) -> Authenticatio
 fn can_reuse_credential(saved: &CloudSpeechSettings, candidate: &CloudSpeechSettings) -> bool {
     saved.provider == candidate.provider
         && saved.region == candidate.region
+        && saved.google_project == candidate.google_project
         && saved.compatible_endpoint == candidate.compatible_endpoint
         && saved_authentication(Some(candidate)) == Authentication::ApiKey
 }
@@ -627,6 +708,29 @@ fn set_route_field(
             text(language, "Transcription URL", "Адрес распознавания"),
             "https://server.example/v1/audio/transcriptions",
         ),
+        Some(provider) if Provider::REGIONAL_PROVIDERS.contains(&provider) => {
+            let placeholder = if provider == Provider::YandexSpeechKit {
+                text(language, "ru-RU or auto", "ru-RU или auto")
+            } else {
+                text(language, "For example, en-US", "Например, en-US")
+            };
+            panel.set_speech_route_detail(
+                saved
+                    .and_then(|saved| saved.locale.as_deref())
+                    .unwrap_or(""),
+                text(language, "Speech locale", "Локаль речи"),
+                placeholder,
+            );
+            if provider == Provider::GoogleCloudSpeech {
+                panel.set_speech_project(
+                    saved
+                        .and_then(|saved| saved.google_project.as_deref())
+                        .unwrap_or(""),
+                    text(language, "Project ID or number", "ID или номер проекта"),
+                    text(language, "Google Cloud project", "Проект Google Cloud"),
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -649,7 +753,8 @@ fn delete_credential(settings: &CloudSpeechSettings) -> bool {
 async fn probe(
     settings: CloudSpeechSettings,
     credential: ProbeCredential,
-) -> Result<VerifiedConnection, Failure> {
+    mode: ProbeMode,
+) -> Result<ProbeCompletion, Failure> {
     let credential = match credential {
         ProbeCredential::Entered(key) => Some(key),
         ProbeCredential::Saved(saved) => Some(
@@ -657,19 +762,31 @@ async fn probe(
                 .load()
                 .map_err(|_| Failure::Vault)?
                 .map(Zeroizing::new)
-                .ok_or(if saved.provider == Provider::AwsTranscribe {
-                    Failure::AwsCredential
-                } else {
-                    Failure::Key
-                })?,
+                .ok_or_else(|| credential_failure(saved.provider))?,
         ),
         ProbeCredential::NoAuth => None,
     };
+    if matches!(mode, ProbeMode::AzureCredentials) {
+        let credential = credential.ok_or(Failure::RegionalCredential(Provider::AzureFast))?;
+        verify_azure_fast_credentials_with_key(&settings, &credential)
+            .await
+            .map_err(Failure::Connection)?;
+        let details = chunked_speech_details(&settings).map_err(Failure::Connection)?;
+        return Ok(ProbeCompletion::AzureCredentials(Box::new(
+            PendingChunkedProbe {
+                settings,
+                credential: ProbeCredential::Entered(credential),
+                details,
+            },
+        )));
+    }
     let language = if settings.provider == Provider::AwsTranscribe {
         settings
             .aws_language_code
             .clone()
             .ok_or(Failure::AwsLanguage)?
+    } else if let Some(locale) = &settings.locale {
+        locale.clone()
     } else {
         let directory = DesktopSettingsStore::default_directory().map_err(|_| Failure::Settings)?;
         DesktopSettingsStore::new(directory)
@@ -686,7 +803,7 @@ async fn probe(
         verify_connection_with_credential(&settings, &language, raw.ok_or(Failure::Key)?).await
     };
     result.map_err(Failure::Connection)?;
-    Ok(VerifiedConnection {
+    Ok(ProbeCompletion::Verified {
         settings,
         credential,
     })
@@ -697,11 +814,15 @@ pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) ->
         "{} · {} · {}",
         provider_label(saved.provider, language),
         region_label(saved.region, language),
-        saved.model
+        model_label(saved, language)
     );
-    if let Some(code) = &saved.aws_language_code {
+    if let Some(code) = saved.aws_language_code.as_ref().or(saved.locale.as_ref()) {
         summary.push_str(" · ");
         summary.push_str(code);
+    }
+    if let Some(project) = &saved.google_project {
+        summary.push_str(" · ");
+        summary.push_str(project);
     }
     if saved.provider == Provider::OpenAiCompatibleTranscription {
         if let Ok(details) = chunked_speech_details(saved) {
@@ -720,6 +841,14 @@ fn provider_label(provider: Provider, language: MeetingLanguage) -> &'static str
     }
 }
 
+fn model_label(settings: &CloudSpeechSettings, language: MeetingLanguage) -> &str {
+    if settings.provider == Provider::AzureFast {
+        text(language, "Managed by Azure", "Модель под управлением Azure")
+    } else {
+        &settings.model
+    }
+}
+
 fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
     match region {
         Region::Global => text(language, "Global", "Глобальный"),
@@ -732,6 +861,9 @@ fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
         Region::AzureSpeech(region) => region.code(),
         Region::YandexSpeechKit(region) => region.code(),
         Region::CustomEndpoint => text(language, "Configured server", "Настроенный сервер"),
+        Region::GoogleCloudSpeech(region) => region.code(),
+        Region::AzureSpeech(region) => region.code(),
+        Region::YandexSpeechKit(region) => region.code(),
     }
 }
 
@@ -803,6 +935,7 @@ pub(super) fn render(
         Provider::ALL
             .into_iter()
             .chain(Provider::CHUNKED_PROVIDERS)
+            .chain(Provider::REGIONAL_PROVIDERS)
             .map(|provider| {
                 (
                     provider.label(),
@@ -813,6 +946,9 @@ pub(super) fn render(
     );
     let aws = view.provider == Some(Provider::AwsTranscribe);
     let custom = view.provider == Some(Provider::OpenAiCompatibleTranscription);
+    let regional = view
+        .provider
+        .is_some_and(|provider| Provider::REGIONAL_PROVIDERS.contains(&provider));
     // Keep the AppKit field frames in NativePanel aligned with these rows.
     keyboard_panel()
         .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
@@ -820,9 +956,13 @@ pub(super) fn render(
                 control(id, label, view.provider == provider, Action::Select(provider), cx).flex_none()
             }),
         ))
-        .when(view.provider.is_some(), |body| {
-            body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx))
-                .when(!custom, |body| body.child(native_row("speech-key-focus", if aws { tr("IAM credentials JSON", "Данные IAM в JSON") } else { tr("API key", "Ключ API") }, Action::FocusKey, cx)))
+        .when_some(view.provider, |body, provider| {
+            body.when(provider != Provider::AzureFast, |body| body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx)))
+                .when(provider == Provider::AzureFast, |body| body.child(
+                    div().flex().flex_none().h(px(ENDPOINT_FIELD_HEIGHT)).items_center().text_sm()
+                        .child(tr("Model managed by Azure", "Модель под управлением Azure"))
+                ))
+                .when(!custom, |body| body.child(native_row("speech-key-focus", credential_label(provider, language), Action::FocusKey, cx)))
                 .when(custom, |body| body.child(authentication_row(view.authentication, language, cx)))
         })
         .when(aws, |body| {
@@ -830,6 +970,12 @@ pub(super) fn render(
         })
         .when(custom, |body| {
             body.child(native_row("speech-url-focus", tr("Transcription URL", "Адрес распознавания"), Action::FocusRouteDetail, cx))
+        })
+        .when(regional, |body| {
+            body.child(native_row("speech-locale-focus", tr("Speech locale", "Локаль речи"), Action::FocusRouteDetail, cx))
+        })
+        .when(view.provider == Some(Provider::GoogleCloudSpeech), |body| {
+            body.child(native_row("speech-project-focus", tr("Project ID or number", "ID или номер проекта"), Action::FocusProject, cx))
         })
         .child(div().id("speech-settings-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
             .when_some(view.provider, |details, provider| {
@@ -854,11 +1000,18 @@ pub(super) fn render(
                             "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS. С вашего разрешения аудио встречи отправляется в выбранный регион AWS.",
                         )))
                     })
+                    .when_some(regional_note(provider, language), |details, note| {
+                        details.child(div().text_sm().child(note))
+                    })
                     .when(provider.is_chunked(), |details| {
-                        let profile = if custom { ChunkedSpeechProfile::OpenAiCompatible } else { ChunkedSpeechProfile::Groq };
+                        let profile = match provider {
+                            Provider::AzureFast => ChunkedSpeechProfile::AzureFast,
+                            Provider::OpenAiCompatibleTranscription => ChunkedSpeechProfile::OpenAiCompatible,
+                            _ => ChunkedSpeechProfile::Groq,
+                        };
                         details.child(div().text_sm().child(timing_note(profile.timing(), language)))
                     })
-                    .when(!provider.is_chunked(), |details| {
+                    .when(!provider.is_chunked() && provider != Provider::GoogleCloudSpeech, |details| {
                         details.child(div().text_sm().child(tr(
                             "Verify opens a connection without sending audio. A successful check saves the connection.",
                             "Проверка открывает подключение без отправки аудио. После успешной проверки подключение сохраняется.",
@@ -873,10 +1026,10 @@ pub(super) fn render(
             .when(!view.busy() && !view.needs_reload(), |actions| {
                 if let Some(provider) = view.provider {
                     actions.when(allowed(provider, view.region), |actions| {
-                        let label = if provider.is_chunked() {
-                            tr("Review test", "Перейти к проверке")
-                        } else {
-                            tr("Verify and save", "Проверить и сохранить")
+                        let label = match provider {
+                            Provider::AzureFast => tr("Check regional key", "Проверить ключ региона"),
+                            provider if provider.is_chunked() => tr("Review test", "Перейти к проверке"),
+                            _ => tr("Verify and save", "Проверить и сохранить"),
                         };
                         actions.child(control("speech-verify", label, true, Action::Verify, cx))
                     })
@@ -888,6 +1041,25 @@ pub(super) fn render(
             })
             .child(control("speech-close", tr("Back", "Назад"), false, Action::Close, cx)),
         )
+}
+
+fn regional_note(provider: Provider, language: MeetingLanguage) -> Option<&'static str> {
+    let tr = |english, russian| text(language, english, russian);
+    match provider {
+        Provider::GoogleCloudSpeech => Some(tr(
+            "Use a short-lived Google Cloud OAuth access token. Replace and verify it after expiry. Verify checks the regional model catalog without audio.",
+            "Используйте краткосрочный токен OAuth Google Cloud. После истечения срока замените и проверьте его. Проверка обращается к каталогу моделей региона без аудио.",
+        )),
+        Provider::AzureFast => Some(tr(
+            "Use a Speech resource key for this region. The key check sends no audio. The following step asks before sending a test file.",
+            "Используйте ключ ресурса Speech для этого региона. Проверка ключа проходит без аудио. Отправка пробного файла требует отдельного подтверждения.",
+        )),
+        Provider::YandexSpeechKit => Some(tr(
+            "Use an API key with the yc.ai.speechkitStt.execute scope from a service account in the selected region. Its folder must grant ai.speechkit-stt.user.",
+            "Используйте ключ API с областью yc.ai.speechkitStt.execute от сервисного аккаунта выбранного региона. Аккаунту нужна роль ai.speechkit-stt.user в его каталоге.",
+        )),
+        _ => None,
+    }
 }
 
 fn authentication_row(
@@ -932,7 +1104,19 @@ fn timing_note(timing: ChunkedSpeechTiming, language: MeetingLanguage) -> String
     }
 }
 
-fn billing_note(details: &ChunkedSpeechDetails, language: MeetingLanguage) -> String {
+fn billing_note(
+    provider: Provider,
+    details: &ChunkedSpeechDetails,
+    language: MeetingLanguage,
+) -> String {
+    if provider == Provider::AzureFast {
+        return text(
+            language,
+            "Azure may bill the selected Speech resource for this audio.",
+            "Azure может начислить плату за это аудио выбранному ресурсу Speech.",
+        )
+        .into();
+    }
     if let Some(minimum) = details.minimum_billed_audio_per_request {
         let seconds = minimum.as_secs();
         match language {
@@ -965,13 +1149,22 @@ fn render_probe_consent(
             .child(div().text_xl().child(tr("Send a test file?", "Отправить пробный файл?")))
             .child(div().child(format!("{} · {}", tr("Provider", "Поставщик"), provider_label(probe.settings.provider, language))))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(probe.settings.region, language))))
-            .child(div().child(format!("{} · {}", tr("Model", "Модель"), probe.details.recipient.model_id)))
+            .child(div().child(format!("{} · {}", tr("Model", "Модель"), model_label(&probe.settings, language))))
+            .when_some(probe.settings.locale.as_ref(), |details, locale| {
+                details.child(div().child(format!("{} · {}", tr("Speech locale", "Локаль речи"), locale)))
+            })
             .child(div().id("speech-test-url").overflow_x_scroll().min_w_0().child(probe.details.recipient.endpoint.clone()))
+            .when(probe.settings.provider == Provider::AzureFast, |details| {
+                details.child(div().text_sm().child(tr(
+                    "Azure accepted the resource key for this region.",
+                    "Azure принял ключ ресурса для этого региона.",
+                )))
+            })
             .child(div().text_sm().child(tr(
                 "Freely sends half a second of generated silence. It saves the connection if the check succeeds.",
                 "Freely отправит полсекунды синтетической тишины и сохранит подключение после успешной проверки.",
             )))
-            .child(div().text_sm().child(billing_note(&probe.details, language)))
+            .child(div().text_sm().child(billing_note(probe.settings.provider, &probe.details, language)))
         )
         .child(div().flex().flex_none().flex_wrap().gap_2()
             .child(control("speech-send-test", tr("Send test and save", "Отправить тест и сохранить"), true, Action::ConfirmChunkedProbe(revision), cx))
@@ -1010,7 +1203,7 @@ pub(super) fn render_consent(
             .child(div().text_xl().child(tr("Send audio for this meeting?", "Передавать аудио этой встречи?")))
             .child(div().child(format!("{} · {}", tr("Recipient", "Получатель"), provider_label(consent.connection.provider, language))))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(consent.connection.region, language))))
-            .child(div().child(format!("{} · {}", tr("Model", "Модель"), consent.connection.model)))
+            .child(div().child(format!("{} · {}", tr("Model", "Модель"), model_label(&consent.connection, language))))
             .when_some(consent.connection.aws_language_code.as_ref(), |details, code| {
                 details.child(div().child(format!("{} · {}", tr("Speech language", "Язык речи"), code)))
                     .child(div().text_sm().child(tr(
@@ -1018,11 +1211,17 @@ pub(super) fn render_consent(
                         "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS.",
                     )))
             })
+            .when_some(consent.connection.locale.as_ref(), |details, locale| {
+                details.child(div().child(format!("{} · {}", tr("Speech locale", "Локаль речи"), locale)))
+            })
+            .when_some(consent.connection.google_project.as_ref(), |details, project| {
+                details.child(div().child(format!("{} · {}", tr("Google Cloud project", "Проект Google Cloud"), project)))
+            })
             .when_some(chunked_speech_details(&consent.connection).ok(), |details, route| {
                 details
                     .child(div().id("speech-consent-url").overflow_x_scroll().min_w_0().child(route.recipient.endpoint.clone()))
                     .child(div().text_sm().child(timing_note(route.timing, language)))
-                    .child(div().text_sm().child(billing_note(&route, language)))
+                    .child(div().text_sm().child(billing_note(consent.connection.provider, &route, language)))
             })
             .children(consent.source_labels.iter().cloned().map(|source| div().child(source)))
             .child(div().text_sm().child(tr(
@@ -1063,6 +1262,34 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
                 "Enter an AWS speech language code, such as en-US.",
                 "Введите код языка речи AWS, например en-US.",
             ),
+            Failure::RegionalFields(provider) => match provider {
+                Provider::GoogleCloudSpeech => tr(
+                    "Check the Google Cloud project ID or number, speech locale and model ID.",
+                    "Проверьте ID или номер проекта Google Cloud, локаль речи и ID модели.",
+                ),
+                Provider::AzureFast => tr(
+                    "Enter a supported Azure speech locale such as en-US.",
+                    "Укажите поддерживаемую локаль Azure, например en-US.",
+                ),
+                _ => tr(
+                    "Enter a SpeechKit locale such as ru-RU or auto, and the exact model ID.",
+                    "Укажите локаль SpeechKit, например ru-RU или auto, и точный ID модели.",
+                ),
+            },
+            Failure::RegionalCredential(provider) => match provider {
+                Provider::GoogleCloudSpeech => tr(
+                    "Enter a valid Google Cloud OAuth access token for the selected project.",
+                    "Введите действующий токен OAuth Google Cloud для выбранного проекта.",
+                ),
+                Provider::AzureFast => tr(
+                    "Enter the Speech resource key for the selected Azure region.",
+                    "Введите ключ ресурса Speech для выбранного региона Azure.",
+                ),
+                _ => tr(
+                    "Enter the API key of a service account in the selected Yandex Cloud region.",
+                    "Введите ключ API сервисного аккаунта выбранного региона Yandex Cloud.",
+                ),
+            },
             Failure::Connection(CloudSpeechError::Authentication) => {
                 tr("The provider refused the credentials.", "Поставщик отклонил данные для входа.")
             }
@@ -1108,6 +1335,7 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
 mod tests {
     use super::*;
     use freely_mac_host::protocol::{MeetingMicrophone, MeetingSystemAudio};
+    use freely_storage::GoogleCloudSpeechRegion;
 
     fn compatible(url: &str, authentication: Authentication) -> CloudSpeechSettings {
         CloudSpeechSettings::new_openai_compatible(
@@ -1223,6 +1451,32 @@ mod tests {
         panel.saved = Some(changed);
         assert!(panel.confirm_start(&choices).is_none());
         assert!(!panel.awaiting_consent());
+    }
+
+    #[test]
+    fn google_token_reuse_and_meeting_consent_are_bound_to_the_project_and_region() {
+        let settings = CloudSpeechSettings::new_google(
+            GoogleCloudSpeechRegion::Eu,
+            "meeting-project".into(),
+            "en-US".into(),
+            "long".into(),
+        );
+        let mut same = settings.clone();
+        same.model = "chirp_3".into();
+        assert!(can_reuse_credential(&settings, &same));
+        let mut other_region = settings.clone();
+        other_region.region = Region::GoogleCloudSpeech(GoogleCloudSpeechRegion::Us);
+        assert!(!can_reuse_credential(&settings, &other_region));
+        let mut other_project = settings.clone();
+        other_project.google_project = Some("other-project".into());
+        assert!(!can_reuse_credential(&settings, &other_project));
+
+        let mut panel = CloudSpeechPanel::new(Some(settings));
+        let choices = choices();
+        let sources = ["Microphone".into(), "Video call".into()];
+        assert!(panel.prepare_start(choices.clone(), sources).is_none());
+        panel.saved = Some(other_project);
+        assert!(panel.confirm_start(&choices).is_none());
     }
 
     #[test]

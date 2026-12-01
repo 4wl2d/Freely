@@ -29,6 +29,7 @@ const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
 const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
 const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
+const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -38,6 +39,7 @@ pub struct NativePanel {
     speech_model: Option<Retained<NSTextField>>,
     speech_key: Option<ApiKeyField>,
     speech_route_detail: Option<Retained<NSTextField>>,
+    speech_project: Option<Retained<NSTextField>>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -109,6 +111,11 @@ impl NativePanel {
             field.setUsesSingleLineMode(true);
             field
         });
+        let speech_project = desktop.then(|| {
+            let field = install_text_field(&content, view, mtm, SPEECH_PROJECT_TOP);
+            field.setUsesSingleLineMode(true);
+            field
+        });
 
         let previous_frontmost = Rc::new(Cell::new(None));
         let editor_visible = Rc::new(Cell::new(true));
@@ -122,6 +129,7 @@ impl NativePanel {
                 (speech_model.as_deref(), false),
                 (speech_key.as_ref().map(ApiKeyField::control), true),
                 (speech_route_detail.as_deref(), false),
+                (speech_project.as_deref(), false),
             ],
             mtm,
             previous_frontmost.clone(),
@@ -137,6 +145,7 @@ impl NativePanel {
             speech_model,
             speech_key,
             speech_route_detail,
+            speech_project,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -279,12 +288,12 @@ impl NativePanel {
         }
     }
 
-    pub fn show_speech_fields(&self, visible: bool, editable: bool, show_key: bool) {
+    pub fn show_speech_fields(&self, show_model: bool, show_key: bool, editable: bool) {
         if let Some(field) = &self.speech_model {
-            show_text_field(field, visible, editable);
+            show_text_field(field, show_model, editable);
         }
         if let Some(field) = &self.speech_key {
-            field.set_visible(visible && editable && show_key);
+            field.set_visible(show_key && editable);
         }
     }
 
@@ -308,6 +317,26 @@ impl NativePanel {
         }
     }
 
+    pub fn set_speech_project(&self, value: &str, label: &str, placeholder: &str) {
+        if let Some(field) = &self.speech_project {
+            set_text_field(field, value, label, placeholder);
+        }
+    }
+
+    pub fn speech_project(&self) -> String {
+        text_field_value(self.speech_project.as_deref())
+    }
+
+    pub fn focus_speech_project(&self) {
+        self.focus_speech_field(self.speech_project.as_deref());
+    }
+
+    pub fn show_speech_project(&self, visible: bool, editable: bool) {
+        if let Some(field) = &self.speech_project {
+            show_text_field(field, visible, editable);
+        }
+    }
+
     fn focus_speech_field(&self, field: Option<&NSTextField>) {
         if let Some(field) = field.filter(|field| !field.isHidden() && field.isEditable()) {
             self.window.makeKeyWindow();
@@ -319,6 +348,7 @@ impl NativePanel {
         self.show_api_key(false);
         self.show_speech_fields(false, false, false);
         self.show_speech_route_detail(false, false);
+        self.show_speech_project(false, false);
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
@@ -412,7 +442,7 @@ fn install_text_field(
 fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
-    fields: [(Option<&NSTextField>, bool); 5],
+    fields: [(Option<&NSTextField>, bool); 6],
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,
