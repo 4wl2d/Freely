@@ -1,12 +1,13 @@
 use crate::credentials::CredentialStoring;
 use crate::request::{valid_inline_image, InputMessage};
 use crate::responses_http::{
-    load_api_key, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
+    http_error, load_api_key, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
 };
 use crate::types::{
     LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use thiserror::Error;
 const RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const MAX_REQUEST_BYTES: usize = 8 * 1_024 * 1_024;
 const MAX_TEXT_BYTES: usize = 128 * 1_024;
+const MAX_CATALOG_BYTES: usize = 2 * 1_024 * 1_024;
+const MAX_CATALOG_MODELS: usize = 4_096;
 
 #[derive(Clone, Debug)]
 pub struct OpenAiConfiguration {
@@ -70,6 +73,8 @@ pub enum OpenAiError {
     TimedOut,
     #[error("OpenAI returned a malformed answer stream. Any partial answer has been preserved.")]
     MalformedStream,
+    #[error("OpenAI returned an invalid model catalog.")]
+    MalformedCatalog,
     #[error("The OpenAI stream closed before a terminal response. Any partial answer has been preserved.")]
     Interrupted,
     #[error("OpenAI reported a failed generation. Any partial answer has been preserved.")]
@@ -123,6 +128,62 @@ impl OpenAiResponsesProvider {
         )
     }
 
+    /// Lists the exact model identifiers advertised to the credential for this connection.
+    /// The caller can drop this future to cancel discovery. Discovery grants no model capabilities.
+    pub async fn models(&self) -> Result<Vec<String>, OpenAiError> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let key = load_api_key(self.credentials.clone())
+                .await
+                .map_err(OpenAiError::from_transport)?;
+            let (client, responses) = self.transport.client_and_endpoint();
+            let url = reqwest::Url::parse(responses)
+                .and_then(|url| url.join("/v1/models"))
+                .map_err(|_| OpenAiError::InvalidConfiguration)?;
+            let mut response = client
+                .get(url)
+                .bearer_auth(key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::CACHE_CONTROL, "no-store")
+                .send()
+                .await
+                .map_err(catalog_transport_error)?;
+            if !response.status().is_success() {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok());
+                return Err(OpenAiError::from_transport(http_error(
+                    response.status().as_u16(),
+                    retry_after,
+                    chrono::Utc::now(),
+                )));
+            }
+            let json = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+            if !json
+                || response
+                    .content_length()
+                    .is_some_and(|size| size > MAX_CATALOG_BYTES as u64)
+            {
+                return Err(OpenAiError::MalformedCatalog);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(catalog_transport_error)? {
+                if chunk.len() > MAX_CATALOG_BYTES - body.len() {
+                    return Err(OpenAiError::MalformedCatalog);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            parse_catalog(&body)
+        })
+        .await
+        .map_err(|_| OpenAiError::TimedOut)?
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_endpoint(
         credentials: Arc<dyn CredentialStoring>,
@@ -158,6 +219,43 @@ impl OpenAiResponsesProvider {
             transport,
         }
     }
+}
+
+fn catalog_transport_error(error: reqwest::Error) -> OpenAiError {
+    if error.is_timeout() {
+        OpenAiError::TimedOut
+    } else {
+        OpenAiError::Network
+    }
+}
+
+fn parse_catalog(body: &[u8]) -> Result<Vec<String>, OpenAiError> {
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct Catalog {
+        object: String,
+        data: Vec<Model>,
+    }
+
+    let catalog: Catalog =
+        serde_json::from_slice(body).map_err(|_| OpenAiError::MalformedCatalog)?;
+    if catalog.object != "list" || catalog.data.len() > MAX_CATALOG_MODELS {
+        return Err(OpenAiError::MalformedCatalog);
+    }
+    let mut seen = HashSet::with_capacity(catalog.data.len());
+    for model in &catalog.data {
+        if model.id.trim().is_empty()
+            || model.id.len() > 256
+            || model.id.chars().any(char::is_control)
+            || !seen.insert(model.id.as_str())
+        {
+            return Err(OpenAiError::MalformedCatalog);
+        }
+    }
+    Ok(catalog.data.into_iter().map(|model| model.id).collect())
 }
 
 impl LlmProviding for OpenAiResponsesProvider {

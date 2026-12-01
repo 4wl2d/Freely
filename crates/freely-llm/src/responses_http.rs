@@ -55,6 +55,13 @@ struct ResponsesHttpExecution {
 }
 
 impl ResponsesHttp {
+    pub(crate) fn client_and_endpoint(&self) -> (&reqwest::Client, &str) {
+        (
+            &self.execution.client,
+            &self.execution.configuration.endpoint,
+        )
+    }
+
     pub(crate) fn new(
         configuration: ResponsesHttpConfiguration,
         budget: Arc<SharedRequestBudget>,

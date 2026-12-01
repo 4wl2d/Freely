@@ -11,7 +11,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const API_KEY: &str = "fixture-openai-key";
@@ -94,6 +94,60 @@ async fn respond_sse(socket: &mut TcpStream, body: &[u8], length: usize) {
         body,
         length,
     )
+    .await;
+}
+
+#[tokio::test]
+async fn openai_catalog_uses_the_selected_api_key_and_keeps_order_and_exact_ids() {
+    within(async {
+        let data = [
+            (
+                json!({"object": "list", "data": [{"id": MODEL}, {"id": "gpt-example"}]}),
+                Ok(vec![MODEL.to_owned(), "gpt-example".into()]),
+            ),
+            (
+                json!({"object": "list", "data": [{"id": MODEL}, {"id": MODEL}]}),
+                Err(OpenAiError::MalformedCatalog),
+            ),
+        ];
+        for (body, result) in data {
+            let listener = listen().await;
+            let provider = provider(&listener);
+            let wire = serde_json::to_vec(&body).unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
+                let mut authenticated = false;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            assert_eq!(value.trim(), format!("Bearer {API_KEY}"));
+                            authenticated = true;
+                        }
+                    }
+                }
+                assert!(authenticated);
+                respond(
+                    socket.get_mut(),
+                    200,
+                    "Content-Type: application/json; charset=utf-8\r\n",
+                    &wire,
+                    wire.len(),
+                )
+                .await;
+            });
+            assert_eq!(provider.models().await, result);
+            server.await.unwrap();
+        }
+    })
     .await;
 }
 
