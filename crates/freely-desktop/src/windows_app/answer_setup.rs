@@ -195,7 +195,10 @@ impl Drop for AnswerSetup {
 
 impl SetupWindow {
     pub(super) fn open_answers(&mut self, cx: &mut Context<Self>) {
-        if self.chatgpt_settings.is_some() || self.pending_plan_start.is_some() {
+        if self.chatgpt_settings.is_some()
+            || self.grok_build_settings.is_some()
+            || self.pending_plan_start.is_some()
+        {
             return;
         }
         let Some(desktop) = self
@@ -550,6 +553,10 @@ fn publish_answer_selection(
     let previous_api = next.api_answer.clone();
     let candidate_vault = match selection {
         AnswerSelection::Disconnected => {
+            if next.grok_build_answer.is_some() {
+                *current = next;
+                anyhow::bail!("Open Grok Build settings to disconnect the selected account.");
+            }
             next.api_answer = None;
             next.local_answer = None;
             next.chatgpt_answer = None;
@@ -559,6 +566,7 @@ fn publish_answer_selection(
             next.api_answer = None;
             next.local_answer = Some(settings);
             next.chatgpt_answer = None;
+            next.grok_build_answer = None;
             None
         }
         AnswerSelection::Api(settings, pending) => {
@@ -573,6 +581,7 @@ fn publish_answer_selection(
             next.api_answer = Some(settings);
             next.local_answer = None;
             next.chatgpt_answer = None;
+            next.grok_build_answer = None;
             Some(stored)
         }
         AnswerSelection::SavedApiModel { scope, model } => {

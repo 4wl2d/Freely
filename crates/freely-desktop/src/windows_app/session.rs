@@ -11,7 +11,10 @@ use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
 };
-use freely_llm::{desktop_api_credential_store, DesktopApiAnswerConnection, SharedRequestBudget};
+use freely_llm::{
+    desktop_api_credential_store, DesktopApiAnswerConnection, GrokBuildProvider,
+    SharedRequestBudget,
+};
 use freely_platform_win::OrtProcessEngine;
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::WhisperProcessEngine;
@@ -146,13 +149,17 @@ pub(super) enum MeetingAnswers {
         session: DesktopChatGptSession,
         budget: Arc<SharedRequestBudget>,
     },
+    GrokBuild {
+        provider: Arc<GrokBuildProvider>,
+        budget: Arc<SharedRequestBudget>,
+    },
 }
 
 impl MeetingAnswers {
     pub(super) fn has_answers(&self) -> bool {
         match self {
             Self::Desktop { local, api } => local.is_some() || api.is_some(),
-            Self::ChatGpt { .. } => true,
+            Self::ChatGpt { .. } | Self::GrokBuild { .. } => true,
         }
     }
 }
@@ -273,6 +280,10 @@ impl Meeting {
                 let session = Arc::new(session);
                 let provider: ProviderFactory = Arc::new(move |_, _, _| session.clone());
                 (provider, WindowsScreenContext::new(None), budget)
+            }
+            MeetingAnswers::GrokBuild { provider, budget } => {
+                let factory: ProviderFactory = Arc::new(move |_, _, _| provider.clone());
+                (factory, WindowsScreenContext::new(None), budget)
             }
         };
         let screen = Arc::new(screen);

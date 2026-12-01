@@ -4,6 +4,7 @@ mod chatgpt_settings;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
+mod grok_build_settings;
 mod hotkey;
 mod presentation;
 mod screen_context;
@@ -19,8 +20,9 @@ use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
 use display_share_owner::{DisplayShareOwner, SharedControl};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
-use freely_desktop::chatgpt_plan::{DesktopChatGptPlan, DesktopChatGptSession};
+use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
+use freely_desktop::grok_build::DesktopGrokBuild;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
@@ -379,8 +381,20 @@ enum AnswerRequest {
 
 struct PreparedPlanStart {
     expected: DesktopSettings,
-    session: DesktopChatGptSession,
-    budget: Arc<SharedRequestBudget>,
+    answers: MeetingAnswers,
+}
+
+struct PendingPlanStart {
+    token: Arc<()>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for PendingPlanStart {
+    fn drop(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+    }
 }
 
 fn same_chatgpt_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
@@ -406,6 +420,12 @@ fn same_speech_selection(expected: &DesktopSettings, committed: &DesktopSettings
     expected.preferences.audio == committed.preferences.audio
         && expected.cloud_speech == committed.cloud_speech
         && (committed.cloud_speech.is_some() || expected.local_speech == committed.local_speech)
+}
+
+fn same_grok_build_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
+    expected.grok_build_answer == committed.grok_build_answer
+        && (committed.grok_build_answer.is_none()
+            || expected.preferences.ai == committed.preferences.ai)
 }
 
 #[cfg(test)]
@@ -496,6 +516,29 @@ mod plan_start_tests {
         quantized.cloud_speech = original.cloud_speech.clone();
         assert!(same_speech_selection(&original, &quantized));
     }
+
+    #[test]
+    fn grok_start_requires_the_exact_saved_model_and_ai_preferences() {
+        use freely_storage::GrokBuildAnswerSettings;
+
+        let disconnected = DesktopSettings::default();
+        let mut expected = disconnected.clone();
+        expected
+            .select_grok_build_answer(Some(GrokBuildAnswerSettings {
+                model: "grok-4.7".into(),
+            }))
+            .unwrap();
+        assert!(same_grok_build_selection(&expected, &expected.clone()));
+        assert!(!same_grok_build_selection(&expected, &disconnected));
+
+        let mut changed = expected.clone();
+        changed.grok_build_answer.as_mut().unwrap().model = "grok-4.6".into();
+        assert!(!same_grok_build_selection(&expected, &changed));
+
+        let mut changed = expected.clone();
+        changed.preferences.ai.normal_output_tokens += 1;
+        assert!(!same_grok_build_selection(&expected, &changed));
+    }
 }
 
 struct Desktop {
@@ -571,10 +614,11 @@ struct SetupWindow {
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
     chatgpt_settings: Option<chatgpt_settings::ChatGptSettings>,
+    grok_build_settings: Option<grok_build_settings::GrokBuildSettings>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
     local_model_options_open: bool,
-    pending_plan_start: Option<Arc<()>>,
+    pending_plan_start: Option<PendingPlanStart>,
     display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
     expanded_size: Size<Pixels>,
@@ -593,6 +637,7 @@ impl SetupWindow {
             window,
             answer_setup: None,
             chatgpt_settings: None,
+            grok_build_settings: None,
             speech_setup: None,
             speech_consent: None,
             local_model_options_open: false,
@@ -659,6 +704,7 @@ impl SetupWindow {
             || self.pending_plan_start.is_some()
             || self.speech_consent.is_some()
             || self.chatgpt_settings.is_some()
+            || self.grok_build_settings.is_some()
             || self.answer_setup.is_some()
             || self.speech_setup.is_some()
         {
@@ -900,7 +946,6 @@ impl SetupWindow {
     }
 
     pub(super) fn cancel_pending_plan_start(&mut self, cx: &mut Context<Self>) {
-        // Invalidate launch while letting the account owner finish an in-flight renewal.
         if self.pending_plan_start.take().is_some() {
             cx.notify();
         }
@@ -914,40 +959,59 @@ impl SetupWindow {
         consent: Option<SpeechConsent>,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = expected.chatgpt_answer.clone() else {
-            return;
-        };
+        // A ChatGPT renewal may be updating durable credentials. Grok's start
+        // only checks the installed client's catalog and can be aborted.
+        let abortable = expected.grok_build_answer.is_some();
         let pending = Arc::new(());
-        self.pending_plan_start = Some(pending.clone());
         let job = runtime.spawn(async move {
-            let store = DesktopSettingsStore::new(directory.clone());
-            let vault = Arc::new(move |account| {
-                WindowsChatGptPlanVault::open(&directory, account)
-                    .map(|vault| Box::new(vault) as Box<dyn ChatGptPlanVault>)
-            });
-            let actor = DesktopChatGptPlan::new(store, vault)?;
             let budget = Arc::<SharedRequestBudget>::default();
-            let session = actor
-                .bind_selected_session(&selection, budget.clone())
-                .await?;
-            Ok::<_, anyhow::Error>(PreparedPlanStart {
-                expected,
-                session,
-                budget,
-            })
+            let answers = if let Some(selection) = expected.grok_build_answer.as_ref() {
+                let client = DesktopGrokBuild::installed(directory)?;
+                let provider = client
+                    .bind_selected_provider_with_preferences(
+                        selection,
+                        &expected.preferences.ai,
+                        budget.clone(),
+                    )
+                    .await?;
+                MeetingAnswers::GrokBuild {
+                    provider: Arc::new(provider),
+                    budget,
+                }
+            } else {
+                let selection = expected
+                    .chatgpt_answer
+                    .as_ref()
+                    .context("Missing ChatGPT plan selection")?;
+                let store = DesktopSettingsStore::new(directory.clone());
+                let vault = Arc::new(move |account| {
+                    WindowsChatGptPlanVault::open(&directory, account)
+                        .map(|vault| Box::new(vault) as Box<dyn ChatGptPlanVault>)
+                });
+                let actor = DesktopChatGptPlan::new(store, vault)?;
+                let session = actor
+                    .bind_selected_session(selection, budget.clone())
+                    .await?;
+                MeetingAnswers::ChatGpt { session, budget }
+            };
+            Ok::<_, anyhow::Error>(PreparedPlanStart { expected, answers })
+        });
+        self.pending_plan_start = Some(PendingPlanStart {
+            token: pending.clone(),
+            abort: abortable.then(|| job.abort_handle()),
         });
         let window = self.window;
         cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .context("The ChatGPT plan check stopped unexpectedly.")
+                .context("The answer connection check stopped unexpectedly.")
                 .and_then(|result| result);
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     if !this
                         .pending_plan_start
                         .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(active, &pending))
+                        .is_some_and(|active| Arc::ptr_eq(&active.token, &pending))
                     {
                         return;
                     }
@@ -983,6 +1047,7 @@ impl SetupWindow {
         if self.answer_setup.is_some()
             || self.speech_setup.is_some()
             || self.chatgpt_settings.is_some()
+            || self.grok_build_settings.is_some()
             || self.pending_plan_start.is_some()
         {
             return;
@@ -1015,6 +1080,7 @@ impl SetupWindow {
             .as_ref()
             .map_or(&desktop.settings, |prepared| &prepared.expected);
         let unchanged_plan = same_chatgpt_selection(expected, &selected);
+        let unchanged_grok = same_grok_build_selection(expected, &selected);
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -1032,6 +1098,12 @@ impl SetupWindow {
         if !unchanged_plan {
             desktop.error =
                 Some("The ChatGPT plan selection changed. Review it and start again.".into());
+            cx.notify();
+            return;
+        }
+        if !unchanged_grok {
+            desktop.error =
+                Some("The Grok Build selection changed. Review it and start again.".into());
             cx.notify();
             return;
         }
@@ -1063,14 +1135,13 @@ impl SetupWindow {
             }
         }
         let answers = match prepared_plan {
-            Some(prepared) => MeetingAnswers::ChatGpt {
-                session: prepared.session,
-                budget: prepared.budget,
-            },
-            None if desktop.settings.chatgpt_answer.is_some() => {
+            Some(prepared) => prepared.answers,
+            None if desktop.settings.chatgpt_answer.is_some()
+                || desktop.settings.grok_build_answer.is_some() =>
+            {
                 let Some(directory) = desktop.settings_store.file_path().parent() else {
                     desktop.error =
-                        Some("The ChatGPT plan settings location is unavailable.".into());
+                        Some("The answer connection settings location is unavailable.".into());
                     cx.notify();
                     return;
                 };
@@ -1113,7 +1184,10 @@ impl SetupWindow {
             .map(|app| app.name.clone());
         let cloud_speech_active = grant.is_some();
         let capture = Arc::new(NativeCapture::default());
-        let preferences = desktop.settings.preferences.clone();
+        let mut preferences = desktop.settings.preferences.clone();
+        if desktop.settings.grok_build_answer.is_some() {
+            preferences.ai.automatic_answers = false;
+        }
         let meeting = if let Some(grant) = grant {
             Meeting::start_cloud(capture, preferences, answers, grant, &desktop.runtime)
         } else {

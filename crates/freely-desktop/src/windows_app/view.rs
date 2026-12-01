@@ -1,6 +1,7 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::chatgpt_settings;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
+use super::grok_build_settings;
 use super::presentation::{self, active_phase, completed_answer};
 use super::screen_context;
 use super::speech_setup::{SpeechConsent, SpeechSetup};
@@ -207,6 +208,7 @@ impl Render for SetupWindow {
             && confirmation.is_none()
             && self.answer_setup.is_none()
             && self.chatgpt_settings.is_none()
+            && self.grok_build_settings.is_none()
             && self.speech_setup.is_none()
             && self.speech_consent.is_none()
             && self.pending_plan_start.is_none()
@@ -370,10 +372,19 @@ fn render_desktop(
         None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
         None if view.pending_plan_start.is_some() => style
             .box_()
-            .child(style.muted(style.t(
-                "Checking the selected ChatGPT account and model…",
-                "Проверяем выбранный аккаунт ChatGPT и модель…",
-            )))
+            .child(
+                style.muted(if desktop.settings.grok_build_answer.is_some() {
+                    style.t(
+                        "Checking the selected Grok Build model…",
+                        "Проверяем выбранную модель Grok Build…",
+                    )
+                } else {
+                    style.t(
+                        "Checking the selected ChatGPT account and model…",
+                        "Проверяем выбранный аккаунт ChatGPT и модель…",
+                    )
+                }),
+            )
             .when_some(selected_answer(desktop, style), |panel, model| {
                 panel.child(style.muted(model))
             })
@@ -386,14 +397,18 @@ fn render_desktop(
             )),
         None => match (
             &view.chatgpt_settings,
+            &view.grok_build_settings,
             &view.speech_consent,
             &view.speech_setup,
             &view.answer_setup,
         ) {
-            (Some(settings), _, _, _) => chatgpt_settings::render(settings, style, cx),
-            (_, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
-            (_, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
-            (_, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
+            (Some(settings), _, _, _, _) => chatgpt_settings::render(settings, style, cx),
+            (_, Some(settings), _, _, _) => {
+                grok_build_settings::render(desktop, settings, style, cx)
+            }
+            (_, _, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
+            (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
+            (_, _, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
             _ => render_setup(desktop, view.local_model_options_open, style, cx),
         },
     };
@@ -780,6 +795,9 @@ fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
             plan.model_slug,
         ));
     }
+    if let Some(saved) = &desktop.settings.grok_build_answer {
+        return Some(format!("Grok Build · {}", saved.model));
+    }
     if let Some(saved) = &desktop.settings.api_answer {
         return Some(format!(
             "{} · {} · {}",
@@ -858,7 +876,7 @@ fn render_answer_setup(
         .child(style.control(cx, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_answers))
         .when_some(selected_answer(desktop, style), |body, configured| {
             body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured)))
-                .when(editor.probing.is_none(), |body| {
+                .when(editor.probing.is_none() && desktop.settings.grok_build_answer.is_none(), |body| {
                     body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
                 })
         })
@@ -895,6 +913,13 @@ fn render_answer_setup(
             style.t("Use a ChatGPT plan", "Использовать план ChatGPT"),
             false,
             SetupWindow::open_chatgpt_settings,
+        ))
+        .child(style.control(
+            cx,
+            "open-grok-build-settings",
+            style.t("Connect Grok Build", "Подключить Grok Build"),
+            false,
+            SetupWindow::open_grok_build_settings,
         ))
         .child(style.muted(style.t("Local servers", "Локальные серверы")))
         .child(div().flex().flex_wrap().gap_2().children(PROFILES.into_iter().enumerate().map(|(index, (profile, label))| {

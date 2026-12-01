@@ -52,6 +52,7 @@ impl SetupWindow {
     pub(super) fn open_speech_setup(&mut self, cx: &mut Context<Self>) {
         if self.answer_setup.is_some()
             || self.chatgpt_settings.is_some()
+            || self.grok_build_settings.is_some()
             || self.pending_plan_start.is_some()
             || self.speech_consent.is_some()
             || self.speech_setup.is_some()
