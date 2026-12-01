@@ -3,9 +3,11 @@ use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::Message;
+use freely_cloud_stt::chunked::{ChunkedSpeechProfile, ChunkedSpeechTiming};
 use freely_desktop::cloud_speech::{
-    cloud_speech_keychain, normalize_aws_transcribe_credential, suggested_model,
-    verify_connection_with_credential,
+    chunked_speech_details, cloud_speech_keychain, normalize_aws_transcribe_credential,
+    suggested_model, verify_chunked_connection_with_synthetic_audio,
+    verify_connection_with_credential, ChunkedSpeechDetails,
 };
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{validate_credential, CredentialStoring};
@@ -15,7 +17,8 @@ use freely_mac_host::protocol::{
 };
 use freely_storage::{
     valid_aws_transcribe_language, CloudSpeechProvider as Provider, CloudSpeechRegion as Region,
-    CloudSpeechSettings, DesktopSettingsStore,
+    CloudSpeechSettings, CompatibleSpeechAuthentication as Authentication,
+    CompatibleSpeechEndpoint, DesktopSettingsStore,
 };
 use freely_stt::CloudSpeechError;
 use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent, Stateful};
@@ -31,8 +34,11 @@ pub enum Action {
     Region(Region),
     FocusModel,
     FocusKey,
-    FocusAwsLanguage,
+    FocusRouteDetail,
+    SetAuthentication(Authentication),
     Verify,
+    ConfirmChunkedProbe(u64),
+    CancelChunkedProbe(u64),
     UseLocal,
     ConfirmStart,
     CancelStart,
@@ -41,6 +47,7 @@ pub enum Action {
 
 enum Status {
     Idle,
+    ConfirmingChunked(Box<PendingChunkedProbe>),
     Verifying,
     Saving(Option<CloudSpeechSettings>),
     Saved,
@@ -52,6 +59,7 @@ enum Status {
 enum Failure {
     Model,
     Key,
+    Endpoint,
     AwsCredential,
     AwsLanguage,
     Connection(CloudSpeechError),
@@ -65,9 +73,21 @@ enum Failure {
 enum ProbeCredential {
     Entered(Zeroizing<String>),
     Saved(CloudSpeechSettings),
+    NoAuth,
 }
 
-pub struct Finished(Result<(CloudSpeechSettings, Zeroizing<String>), Failure>);
+struct PendingChunkedProbe {
+    settings: CloudSpeechSettings,
+    credential: ProbeCredential,
+    details: ChunkedSpeechDetails,
+}
+
+struct VerifiedConnection {
+    settings: CloudSpeechSettings,
+    credential: Option<Zeroizing<String>>,
+}
+
+pub struct Finished(Result<VerifiedConnection, Failure>);
 
 struct StartConsent {
     choices: MeetingPreparation,
@@ -80,6 +100,7 @@ pub(crate) struct CloudSpeechPanel {
     pub(crate) saved: Option<CloudSpeechSettings>,
     provider: Option<Provider>,
     region: Region,
+    authentication: Authentication,
     status: Status,
     revision: u64,
     cancel: Option<oneshot::Sender<()>>,
@@ -92,6 +113,7 @@ impl CloudSpeechPanel {
             open: false,
             provider: saved.as_ref().map(|saved| saved.provider),
             region: saved.as_ref().map_or(Region::Global, |saved| saved.region),
+            authentication: saved_authentication(saved.as_ref()),
             saved,
             status: Status::Idle,
             revision: 0,
@@ -172,22 +194,24 @@ impl CloudSpeechPanel {
         );
         let aws = self.provider == Some(Provider::AwsTranscribe);
         panel.set_speech_model(model, language, aws);
-        panel.set_aws_speech_language(
-            saved
-                .and_then(|saved| saved.aws_language_code.as_deref())
-                .unwrap_or(""),
-            language,
-        );
+        set_route_field(panel, self.provider, saved, language);
     }
 
     fn refresh_fields(&self, panel: &NativePanel, language: MeetingLanguage) {
         let aws = self.provider == Some(Provider::AwsTranscribe);
+        let custom = self.provider == Some(Provider::OpenAiCompatibleTranscription);
         let label = if aws {
             text(language, "IAM credentials JSON", "Данные IAM в JSON")
         } else {
             text(language, "Speech API key", "Ключ API распознавания")
         };
-        let placeholder = if self.saved_for_selection().is_some() {
+        let placeholder = if custom && self.saved_for_selection().is_some() {
+            text(
+                language,
+                "Leave empty to reuse the key for the saved URL",
+                "Пустое поле оставит ключ для сохранённого адреса",
+            )
+        } else if self.saved_for_selection().is_some() {
             text(
                 language,
                 "Leave empty to reuse saved credentials",
@@ -204,8 +228,10 @@ impl CloudSpeechPanel {
         };
         panel.set_speech_key_label(label, placeholder);
         let editable = self.open && !self.busy() && !self.needs_reload();
-        panel.show_speech_fields(self.open && self.provider.is_some(), editable);
-        panel.show_aws_speech_language(self.open && aws, editable);
+        let visible = self.open && !matches!(self.status, Status::ConfirmingChunked(_));
+        let show_key = !custom || self.authentication == Authentication::ApiKey;
+        panel.show_speech_fields(visible && self.provider.is_some(), editable, show_key);
+        panel.show_speech_route_detail(visible && (aws || custom), editable);
     }
 
     pub(crate) fn close(&mut self, panel: &NativePanel) {
@@ -215,12 +241,15 @@ impl CloudSpeechPanel {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
-        if matches!(self.status, Status::Verifying) {
+        if matches!(
+            self.status,
+            Status::ConfirmingChunked(_) | Status::Verifying
+        ) {
             self.status = Status::Idle;
         }
         // An in-flight publication remains owned by the host until its durable outcome.
-        panel.show_speech_fields(false, false);
-        panel.show_aws_speech_language(false, false);
+        panel.show_speech_fields(false, false, false);
+        panel.show_speech_route_detail(false, false);
     }
 
     pub(crate) fn action(
@@ -242,16 +271,35 @@ impl CloudSpeechPanel {
                     .saved
                     .as_ref()
                     .map_or(Region::Global, |saved| saved.region);
+                self.authentication = saved_authentication(self.saved.as_ref());
                 self.reset_fields(panel, language);
             }
             _ if !self.open || self.busy() || self.needs_reload() => return None,
+            Action::ConfirmChunkedProbe(revision) => {
+                if let Some(probe) = self.take_chunked_probe(revision) {
+                    set_candidate_fields(panel, &probe.settings, language);
+                    self.start_probe(probe.settings, probe.credential, send);
+                }
+            }
+            Action::CancelChunkedProbe(revision) => {
+                if let Some(probe) = self.take_chunked_probe(revision) {
+                    set_candidate_fields(panel, &probe.settings, language);
+                }
+            }
+            _ if matches!(self.status, Status::ConfirmingChunked(_)) => return None,
             Action::Select(provider) if provider != self.provider => {
                 self.provider = provider;
-                self.region = self
+                let saved = self
                     .saved
                     .as_ref()
-                    .filter(|saved| Some(saved.provider) == provider)
-                    .map_or(Region::Global, |saved| saved.region);
+                    .filter(|saved| Some(saved.provider) == provider);
+                let default_region = if provider == Some(Provider::OpenAiCompatibleTranscription) {
+                    Region::CustomEndpoint
+                } else {
+                    Region::Global
+                };
+                self.region = saved.map_or(default_region, |saved| saved.region);
+                self.authentication = saved_authentication(saved);
                 self.status = Status::Idle;
                 self.reset_fields(panel, language);
             }
@@ -266,10 +314,23 @@ impl CloudSpeechPanel {
                     self.status = Status::Idle;
                 }
             }
+            Action::SetAuthentication(authentication)
+                if self.provider == Some(Provider::OpenAiCompatibleTranscription) =>
+            {
+                if self.authentication != authentication {
+                    self.authentication = authentication;
+                    panel.clear_speech_key();
+                    self.status = Status::Idle;
+                }
+                if authentication == Authentication::ApiKey {
+                    self.refresh_fields(panel, language);
+                    panel.focus_speech_key();
+                }
+            }
             Action::Verify => self.verify(panel, language, send),
             Action::FocusModel => panel.focus_speech_model(),
             Action::FocusKey => panel.focus_speech_key(),
-            Action::FocusAwsLanguage => panel.focus_aws_speech_language(),
+            Action::FocusRouteDetail => panel.focus_speech_route_detail(),
             Action::UseLocal if self.provider.is_none() && self.saved.is_some() => {
                 self.status = Status::Saving(None);
                 self.refresh_fields(panel, language);
@@ -294,30 +355,50 @@ impl CloudSpeechPanel {
             return;
         };
         let model = panel.speech_model();
-        let entered = Zeroizing::new(panel.read_and_clear_speech_key());
-        if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        if model.trim().is_empty()
+            || model.len() > 256
+            || model.chars().any(char::is_control)
+            || (provider.is_chunked() && model.trim() != model)
+        {
             self.status = Status::Error(Failure::Model);
             return;
         }
         let aws = provider == Provider::AwsTranscribe;
         let settings = match self.region {
             Region::AwsTranscribe(region) => {
-                let code = panel.aws_speech_language();
+                let code = panel.speech_route_detail();
                 if !valid_aws_transcribe_language(&code) {
                     self.status = Status::Error(Failure::AwsLanguage);
                     return;
                 }
                 CloudSpeechSettings::new_aws(region, code, model)
             }
+            Region::CustomEndpoint => {
+                let Some(endpoint) = CompatibleSpeechEndpoint::new(
+                    &panel.speech_route_detail(),
+                    self.authentication,
+                ) else {
+                    self.status = Status::Error(Failure::Endpoint);
+                    return;
+                };
+                CloudSpeechSettings::new_openai_compatible(endpoint, model)
+            }
             region => CloudSpeechSettings::new(provider, region, model),
         };
+        let entered = Zeroizing::new(panel.read_and_clear_speech_key());
         let key_error = if aws {
             Failure::AwsCredential
         } else {
             Failure::Key
         };
-        let credential = if entered.is_empty() {
-            let Some(saved) = self.saved_for_selection().cloned() else {
+        let credential = if saved_authentication(Some(&settings)) == Authentication::NoAuth {
+            ProbeCredential::NoAuth
+        } else if entered.is_empty() {
+            let Some(saved) = self
+                .saved_for_selection()
+                .filter(|saved| can_reuse_credential(saved, &settings))
+                .cloned()
+            else {
                 self.status = Status::Error(key_error);
                 return;
             };
@@ -338,10 +419,41 @@ impl CloudSpeechPanel {
                 }
             }
         };
-        panel.set_speech_model(&settings.model, language, aws);
-        if let Some(code) = &settings.aws_language_code {
-            panel.set_aws_speech_language(code, language);
+        if provider.is_chunked() {
+            match chunked_speech_details(&settings) {
+                Ok(details) => {
+                    self.revision = self.revision.wrapping_add(1);
+                    self.status = Status::ConfirmingChunked(Box::new(PendingChunkedProbe {
+                        settings,
+                        credential,
+                        details,
+                    }));
+                }
+                Err(error) => self.status = Status::Error(Failure::Connection(error)),
+            }
+        } else {
+            set_candidate_fields(panel, &settings, language);
+            self.start_probe(settings, credential, send);
         }
+    }
+
+    fn take_chunked_probe(&mut self, revision: u64) -> Option<PendingChunkedProbe> {
+        if revision != self.revision || !matches!(self.status, Status::ConfirmingChunked(_)) {
+            return None;
+        }
+        let Status::ConfirmingChunked(probe) = std::mem::replace(&mut self.status, Status::Idle)
+        else {
+            unreachable!();
+        };
+        Some(*probe)
+    }
+
+    fn start_probe(
+        &mut self,
+        settings: CloudSpeechSettings,
+        credential: ProbeCredential,
+        send: UnboundedSender<Message>,
+    ) {
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         let (cancel, cancelled) = oneshot::channel();
@@ -385,9 +497,16 @@ impl CloudSpeechPanel {
         }
         self.cancel = None;
         let event = match outcome.0 {
-            Ok((settings, credentials)) => {
-                let staged =
-                    speech_vault(&settings).is_ok_and(|vault| vault.save(&credentials).is_ok());
+            Ok(VerifiedConnection {
+                settings,
+                credential,
+            }) => {
+                let staged = match credential {
+                    Some(key) => {
+                        speech_vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())
+                    }
+                    None => saved_authentication(Some(&settings)) == Authentication::NoAuth,
+                };
                 if staged {
                     self.status = Status::Saving(Some(settings.clone()));
                     Some(PanelEvent::SetCloudSpeechSettings(Some(settings)))
@@ -427,6 +546,7 @@ impl CloudSpeechPanel {
                         self.saved.as_ref().is_none_or(|current| {
                             current.provider != retired.provider
                                 || current.credential_id != retired.credential_id
+                                || current.compatible_endpoint != retired.compatible_endpoint
                         })
                     })
                     .is_some_and(|retired| !delete_credential(retired))
@@ -460,6 +580,57 @@ fn allowed(provider: Provider, region: Region) -> bool {
     provider.regions().contains(&region)
 }
 
+fn saved_authentication(settings: Option<&CloudSpeechSettings>) -> Authentication {
+    settings
+        .and_then(|settings| settings.compatible_endpoint.as_ref())
+        .map_or(Authentication::ApiKey, |endpoint| endpoint.authentication)
+}
+
+fn can_reuse_credential(saved: &CloudSpeechSettings, candidate: &CloudSpeechSettings) -> bool {
+    saved.provider == candidate.provider
+        && saved.region == candidate.region
+        && saved.compatible_endpoint == candidate.compatible_endpoint
+        && saved_authentication(Some(candidate)) == Authentication::ApiKey
+}
+
+fn set_candidate_fields(
+    panel: &NativePanel,
+    settings: &CloudSpeechSettings,
+    language: MeetingLanguage,
+) {
+    panel.set_speech_model(
+        &settings.model,
+        language,
+        settings.provider == Provider::AwsTranscribe,
+    );
+    set_route_field(panel, Some(settings.provider), Some(settings), language);
+}
+
+fn set_route_field(
+    panel: &NativePanel,
+    provider: Option<Provider>,
+    saved: Option<&CloudSpeechSettings>,
+    language: MeetingLanguage,
+) {
+    match provider {
+        Some(Provider::AwsTranscribe) => panel.set_speech_route_detail(
+            saved
+                .and_then(|saved| saved.aws_language_code.as_deref())
+                .unwrap_or(""),
+            text(language, "AWS speech language code", "Код языка речи AWS"),
+            text(language, "Example: en-US", "Например: ru-RU"),
+        ),
+        Some(Provider::OpenAiCompatibleTranscription) => panel.set_speech_route_detail(
+            saved
+                .and_then(|saved| saved.compatible_endpoint.as_ref())
+                .map_or("", CompatibleSpeechEndpoint::url),
+            text(language, "Transcription URL", "Адрес распознавания"),
+            "https://server.example/v1/audio/transcriptions",
+        ),
+        _ => {}
+    }
+}
+
 fn speech_vault(settings: &CloudSpeechSettings) -> Result<KeychainCredentialStore, Failure> {
     static UI: OnceLock<Arc<KeychainInteraction>> = OnceLock::new();
     let interaction = UI.get_or_init(Arc::default).clone();
@@ -471,24 +642,28 @@ fn speech_vault(settings: &CloudSpeechSettings) -> Result<KeychainCredentialStor
 }
 
 fn delete_credential(settings: &CloudSpeechSettings) -> bool {
-    speech_vault(settings).is_ok_and(|vault| vault.delete().is_ok())
+    saved_authentication(Some(settings)) == Authentication::NoAuth
+        || speech_vault(settings).is_ok_and(|vault| vault.delete().is_ok())
 }
 
 async fn probe(
     settings: CloudSpeechSettings,
     credential: ProbeCredential,
-) -> Result<(CloudSpeechSettings, Zeroizing<String>), Failure> {
-    let credentials = match credential {
-        ProbeCredential::Entered(key) => key,
-        ProbeCredential::Saved(saved) => speech_vault(&saved)?
-            .load()
-            .map_err(|_| Failure::Vault)?
-            .map(Zeroizing::new)
-            .ok_or(if saved.provider == Provider::AwsTranscribe {
-                Failure::AwsCredential
-            } else {
-                Failure::Key
-            })?,
+) -> Result<VerifiedConnection, Failure> {
+    let credential = match credential {
+        ProbeCredential::Entered(key) => Some(key),
+        ProbeCredential::Saved(saved) => Some(
+            speech_vault(&saved)?
+                .load()
+                .map_err(|_| Failure::Vault)?
+                .map(Zeroizing::new)
+                .ok_or(if saved.provider == Provider::AwsTranscribe {
+                    Failure::AwsCredential
+                } else {
+                    Failure::Key
+                })?,
+        ),
+        ProbeCredential::NoAuth => None,
     };
     let language = if settings.provider == Provider::AwsTranscribe {
         settings
@@ -504,16 +679,23 @@ async fn probe(
             .audio
             .speech_language
     };
-    verify_connection_with_credential(&settings, &language, &credentials)
-        .await
-        .map_err(Failure::Connection)?;
-    Ok((settings, credentials))
+    let raw = credential.as_deref().map(String::as_str);
+    let result = if settings.provider.is_chunked() {
+        verify_chunked_connection_with_synthetic_audio(&settings, &language, raw).await
+    } else {
+        verify_connection_with_credential(&settings, &language, raw.ok_or(Failure::Key)?).await
+    };
+    result.map_err(Failure::Connection)?;
+    Ok(VerifiedConnection {
+        settings,
+        credential,
+    })
 }
 
 pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) -> String {
     let mut summary = format!(
         "{} · {} · {}",
-        saved.provider.label(),
+        provider_label(saved.provider, language),
         region_label(saved.region, language),
         saved.model
     );
@@ -521,7 +703,21 @@ pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) ->
         summary.push_str(" · ");
         summary.push_str(code);
     }
+    if saved.provider == Provider::OpenAiCompatibleTranscription {
+        if let Ok(details) = chunked_speech_details(saved) {
+            summary.push_str(" · ");
+            summary.push_str(&details.origin);
+        }
+    }
     summary
+}
+
+fn provider_label(provider: Provider, language: MeetingLanguage) -> &'static str {
+    if provider == Provider::OpenAiCompatibleTranscription {
+        text(language, "Compatible server", "Совместимый сервер")
+    } else {
+        provider.label()
+    }
 }
 
 fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
@@ -591,6 +787,9 @@ pub(super) fn render(
     language: MeetingLanguage,
     cx: &Context<PanelView>,
 ) -> Div {
+    if let Status::ConfirmingChunked(probe) = &view.status {
+        return render_probe_consent(view.revision, probe, language, cx);
+    }
     let tr = |english, russian| text(language, english, russian);
     let options = std::iter::once((
         "speech-local",
@@ -600,9 +799,17 @@ pub(super) fn render(
     .chain(
         Provider::ALL
             .into_iter()
-            .map(|provider| (provider.label(), provider.label(), Some(provider))),
+            .chain(Provider::CHUNKED_PROVIDERS)
+            .map(|provider| {
+                (
+                    provider.label(),
+                    provider_label(provider, language),
+                    Some(provider),
+                )
+            }),
     );
     let aws = view.provider == Some(Provider::AwsTranscribe);
+    let custom = view.provider == Some(Provider::OpenAiCompatibleTranscription);
     // Keep the AppKit field frames in NativePanel aligned with these rows.
     keyboard_panel()
         .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
@@ -612,18 +819,24 @@ pub(super) fn render(
         ))
         .when(view.provider.is_some(), |body| {
             body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx))
-                .child(native_row("speech-key-focus", if aws { tr("IAM credentials JSON", "Данные IAM в JSON") } else { tr("API key", "Ключ API") }, Action::FocusKey, cx))
+                .when(!custom, |body| body.child(native_row("speech-key-focus", if aws { tr("IAM credentials JSON", "Данные IAM в JSON") } else { tr("API key", "Ключ API") }, Action::FocusKey, cx)))
+                .when(custom, |body| body.child(authentication_row(view.authentication, language, cx)))
         })
         .when(aws, |body| {
-            body.child(native_row("speech-aws-language-focus", tr("AWS speech language", "Язык речи AWS"), Action::FocusAwsLanguage, cx))
+            body.child(native_row("speech-aws-language-focus", tr("AWS speech language", "Язык речи AWS"), Action::FocusRouteDetail, cx))
+        })
+        .when(custom, |body| {
+            body.child(native_row("speech-url-focus", tr("Transcription URL", "Адрес распознавания"), Action::FocusRouteDetail, cx))
         })
         .child(div().id("speech-settings-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
             .when_some(view.provider, |details, provider| {
-                details.child(div().flex().flex_wrap().items_center().gap_2().child(tr("Region", "Регион")).children(
-                        provider.regions().iter().copied().map(|region| {
+                details.when(!custom, |details| {
+                        details.child(div().flex().flex_wrap().items_center().gap_2().child(tr("Region", "Регион")).children(
+                            provider.regions().iter().copied().map(|region| {
                                 control(region.label(), region_label(region, language), view.region == region, Action::Region(region), cx)
                             }),
-                    ))
+                        ))
+                    })
                     .when(aws, |details| {
                         details.child(div().text_sm().child(tr(
                             "Choose an AWS Region and enter a speech language code such as en-US. Use (standard) or enter the exact custom language model name in that region.",
@@ -638,10 +851,16 @@ pub(super) fn render(
                             "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS. С вашего разрешения аудио встречи отправляется в выбранный регион AWS.",
                         )))
                     })
-                    .child(div().text_sm().child(tr(
-                        "Verify opens a connection without sending audio. A successful check saves the connection.",
-                        "Проверка открывает подключение без отправки аудио. После успешной проверки подключение сохраняется.",
-                    )))
+                    .when(provider.is_chunked(), |details| {
+                        let profile = if custom { ChunkedSpeechProfile::OpenAiCompatible } else { ChunkedSpeechProfile::Groq };
+                        details.child(div().text_sm().child(timing_note(profile.timing(), language)))
+                    })
+                    .when(!provider.is_chunked(), |details| {
+                        details.child(div().text_sm().child(tr(
+                            "Verify opens a connection without sending audio. A successful check saves the connection.",
+                            "Проверка открывает подключение без отправки аудио. После успешной проверки подключение сохраняется.",
+                        )))
+                    })
             })
             .when_some(status_label(&view.status, language), |details, notice| {
                 details.child(div().text_sm().text_color(rgb(0xc4cedd)).child(notice))
@@ -651,7 +870,12 @@ pub(super) fn render(
             .when(!view.busy() && !view.needs_reload(), |actions| {
                 if let Some(provider) = view.provider {
                     actions.when(allowed(provider, view.region), |actions| {
-                        actions.child(control("speech-verify", tr("Verify and save", "Проверить и сохранить"), true, Action::Verify, cx))
+                        let label = if provider.is_chunked() {
+                            tr("Review test", "Перейти к проверке")
+                        } else {
+                            tr("Verify and save", "Проверить и сохранить")
+                        };
+                        actions.child(control("speech-verify", label, true, Action::Verify, cx))
                     })
                 } else if view.saved.is_some() {
                     actions.child(control("speech-use-local", tr("Use local speech", "Перейти на локальное распознавание"), true, Action::UseLocal, cx))
@@ -661,6 +885,94 @@ pub(super) fn render(
             })
             .child(control("speech-close", tr("Back", "Назад"), false, Action::Close, cx)),
         )
+}
+
+fn authentication_row(
+    selected: Authentication,
+    language: MeetingLanguage,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |english, russian| text(language, english, russian);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(ENDPOINT_FIELD_HEIGHT))
+        .gap_1()
+        .text_sm()
+        .child(control(
+            "speech-auth-api-key",
+            tr("API key", "Ключ"),
+            selected == Authentication::ApiKey,
+            Action::SetAuthentication(Authentication::ApiKey),
+            cx,
+        ))
+        .child(control(
+            "speech-auth-none",
+            tr("No key", "Без ключа"),
+            selected == Authentication::NoAuth,
+            Action::SetAuthentication(Authentication::NoAuth),
+            cx,
+        ))
+}
+
+fn timing_note(timing: ChunkedSpeechTiming, language: MeetingLanguage) -> String {
+    let quiet = timing.quiet_period.as_millis();
+    let duration = timing.max_utterance.as_secs();
+    match language {
+        MeetingLanguage::English => format!(
+            "Text arrives after each chunk is sent and processed. Freely sends after about {quiet} ms of silence or at {duration} s of audio."
+        ),
+        MeetingLanguage::Russian => format!(
+            "Текст появляется после обработки фрагмента. Freely отправляет его после паузы примерно в {quiet} мс или по достижении {duration} с аудио."
+        ),
+    }
+}
+
+fn billing_note(details: &ChunkedSpeechDetails, language: MeetingLanguage) -> String {
+    if let Some(minimum) = details.minimum_billed_audio_per_request {
+        let seconds = minimum.as_secs();
+        match language {
+            MeetingLanguage::English => {
+                format!("Groq bills at least {seconds} seconds of audio per request.")
+            }
+            MeetingLanguage::Russian => {
+                format!("Groq тарифицирует не менее {seconds} с аудио за запрос.")
+            }
+        }
+    } else {
+        text(
+            language,
+            "Your server may charge for requests.",
+            "Сервер может взимать плату за запросы.",
+        )
+        .into()
+    }
+}
+
+fn render_probe_consent(
+    revision: u64,
+    probe: &PendingChunkedProbe,
+    language: MeetingLanguage,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |english, russian| text(language, english, russian);
+    keyboard_panel()
+        .child(div().id("speech-test-consent").flex().flex_col().min_h_0().flex_1().gap_2().overflow_y_scroll()
+            .child(div().text_xl().child(tr("Send a test file?", "Отправить пробный файл?")))
+            .child(div().child(format!("{} · {}", tr("Provider", "Поставщик"), provider_label(probe.settings.provider, language))))
+            .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(probe.settings.region, language))))
+            .child(div().child(format!("{} · {}", tr("Model", "Модель"), probe.details.recipient.model_id)))
+            .child(div().id("speech-test-url").overflow_x_scroll().min_w_0().child(probe.details.recipient.endpoint.clone()))
+            .child(div().text_sm().child(tr(
+                "Freely sends half a second of generated silence. It saves the connection if the check succeeds.",
+                "Freely отправит полсекунды синтетической тишины и сохранит подключение после успешной проверки.",
+            )))
+            .child(div().text_sm().child(billing_note(&probe.details, language)))
+        )
+        .child(div().flex().flex_none().flex_wrap().gap_2()
+            .child(control("speech-send-test", tr("Send test and save", "Отправить тест и сохранить"), true, Action::ConfirmChunkedProbe(revision), cx))
+            .child(control("speech-edit-test", tr("Edit connection", "Изменить подключение"), false, Action::CancelChunkedProbe(revision), cx)))
 }
 
 fn native_row(
@@ -693,7 +1005,7 @@ pub(super) fn render_consent(
     };
     body.child(div().id("speech-consent-details").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap_2()
             .child(div().text_xl().child(tr("Send audio for this meeting?", "Передавать аудио этой встречи?")))
-            .child(div().child(format!("{} · {}", tr("Recipient", "Получатель"), consent.connection.provider.label())))
+            .child(div().child(format!("{} · {}", tr("Recipient", "Получатель"), provider_label(consent.connection.provider, language))))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(consent.connection.region, language))))
             .child(div().child(format!("{} · {}", tr("Model", "Модель"), consent.connection.model)))
             .when_some(consent.connection.aws_language_code.as_ref(), |details, code| {
@@ -702,6 +1014,12 @@ pub(super) fn render_consent(
                         "Amazon Transcribe bills the AWS account for transcription.",
                         "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS.",
                     )))
+            })
+            .when_some(chunked_speech_details(&consent.connection).ok(), |details, route| {
+                details
+                    .child(div().id("speech-consent-url").overflow_x_scroll().min_w_0().child(route.recipient.endpoint.clone()))
+                    .child(div().text_sm().child(timing_note(route.timing, language)))
+                    .child(div().text_sm().child(billing_note(&route, language)))
             })
             .children(consent.source_labels.iter().cloned().map(|source| div().child(source)))
             .child(div().text_sm().child(tr(
@@ -716,7 +1034,7 @@ pub(super) fn render_consent(
 fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static str> {
     let tr = |english, russian| text(language, english, russian);
     Some(match status {
-        Status::Idle => return None,
+        Status::Idle | Status::ConfirmingChunked(_) => return None,
         Status::Verifying => tr("Checking connection…", "Проверяем подключение…"),
         Status::Saving(_) => tr("Saving…", "Сохраняем…"),
         Status::Saved => tr("Speech settings saved.", "Настройки речи сохранены."),
@@ -729,6 +1047,10 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
             Failure::Key => tr(
                 "Enter the provider API key.",
                 "Введите ключ API поставщика.",
+            ),
+            Failure::Endpoint => tr(
+                "Enter the full /audio/transcriptions URL. Use HTTPS or a local loopback HTTP address.",
+                "Введите полный адрес /audio/transcriptions. Используйте HTTPS или локальный адрес HTTP.",
             ),
             Failure::AwsCredential => tr(
                 "Enter an IAM credential JSON with accessKeyId and secretAccessKey. Include sessionToken for temporary credentials.",
@@ -784,6 +1106,13 @@ mod tests {
     use super::*;
     use freely_mac_host::protocol::{MeetingMicrophone, MeetingSystemAudio};
 
+    fn compatible(url: &str, authentication: Authentication) -> CloudSpeechSettings {
+        CloudSpeechSettings::new_openai_compatible(
+            CompatibleSpeechEndpoint::new(url, authentication).unwrap(),
+            "Provider/ExactModel".into(),
+        )
+    }
+
     fn choices() -> MeetingPreparation {
         MeetingPreparation {
             onboarding_completed: true,
@@ -819,6 +1148,78 @@ mod tests {
             if preparation == choices && confirmed == connection)
         );
         assert!(panel.confirm_start(&choices).is_none());
+    }
+
+    #[test]
+    fn a_saved_key_can_be_reused_only_for_the_same_canonical_url_and_authentication() {
+        let saved = compatible(
+            "http://localhost:8080/Team/audio/transcriptions",
+            Authentication::ApiKey,
+        );
+        let mut same = compatible(
+            "http://127.0.0.1:8080/Team/audio/transcriptions",
+            Authentication::ApiKey,
+        );
+        // The model may change on the same endpoint with a new authenticated check.
+        same.model = "NewExactModel".into();
+        assert!(can_reuse_credential(&saved, &same));
+        assert!(!can_reuse_credential(
+            &saved,
+            &compatible(
+                "http://127.0.0.1:8080/team/audio/transcriptions",
+                Authentication::ApiKey,
+            )
+        ));
+        assert!(!can_reuse_credential(
+            &saved,
+            &compatible(
+                "http://127.0.0.1:8080/Team/audio/transcriptions",
+                Authentication::NoAuth,
+            )
+        ));
+    }
+
+    #[test]
+    fn a_probe_confirmation_consumes_only_its_own_exact_route_once() {
+        let settings = compatible(
+            "https://server.example/stt/audio/transcriptions",
+            Authentication::NoAuth,
+        );
+        let details = chunked_speech_details(&settings).unwrap();
+        let mut panel = CloudSpeechPanel::new(None);
+        panel.revision = 12;
+        panel.status = Status::ConfirmingChunked(Box::new(PendingChunkedProbe {
+            settings: settings.clone(),
+            credential: ProbeCredential::NoAuth,
+            details: details.clone(),
+        }));
+        assert!(panel.take_chunked_probe(11).is_none());
+        let confirmed = panel.take_chunked_probe(12).unwrap();
+        assert_eq!(confirmed.settings, settings);
+        assert_eq!(confirmed.details.recipient, details.recipient);
+        assert!(matches!(confirmed.credential, ProbeCredential::NoAuth));
+        assert!(panel.take_chunked_probe(12).is_none());
+    }
+
+    #[test]
+    fn changed_chunked_recipient_invalidates_pending_meeting_consent() {
+        let settings = compatible(
+            "https://server.example/stt/audio/transcriptions",
+            Authentication::NoAuth,
+        );
+        let mut panel = CloudSpeechPanel::new(Some(settings.clone()));
+        let choices = choices();
+        assert!(panel
+            .prepare_start(choices.clone(), ["Microphone".into(), "Video call".into()])
+            .is_none());
+        let mut changed = compatible(
+            "https://new.example/stt/audio/transcriptions",
+            Authentication::NoAuth,
+        );
+        changed.credential_id = settings.credential_id;
+        panel.saved = Some(changed);
+        assert!(panel.confirm_start(&choices).is_none());
+        assert!(!panel.awaiting_consent());
     }
 
     #[test]

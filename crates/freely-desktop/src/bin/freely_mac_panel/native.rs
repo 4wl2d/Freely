@@ -28,7 +28,7 @@ const MARGIN: f64 = 16.0;
 const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
 const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
 const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
-const AWS_SPEECH_LANGUAGE_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
+const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -37,7 +37,7 @@ pub struct NativePanel {
     api_key: Option<ApiKeyField>,
     speech_model: Option<Retained<NSTextField>>,
     speech_key: Option<ApiKeyField>,
-    aws_speech_language: Option<Retained<NSTextField>>,
+    speech_route_detail: Option<Retained<NSTextField>>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -104,8 +104,8 @@ impl NativePanel {
                 ENDPOINT_FIELD_HEIGHT as f64,
             )
         });
-        let aws_speech_language = desktop.then(|| {
-            let field = install_text_field(&content, view, mtm, AWS_SPEECH_LANGUAGE_TOP);
+        let speech_route_detail = desktop.then(|| {
+            let field = install_text_field(&content, view, mtm, SPEECH_ROUTE_DETAIL_TOP);
             field.setUsesSingleLineMode(true);
             field
         });
@@ -121,7 +121,7 @@ impl NativePanel {
                 (api_key.as_ref().map(ApiKeyField::control), true),
                 (speech_model.as_deref(), false),
                 (speech_key.as_ref().map(ApiKeyField::control), true),
-                (aws_speech_language.as_deref(), false),
+                (speech_route_detail.as_deref(), false),
             ],
             mtm,
             previous_frontmost.clone(),
@@ -136,7 +136,7 @@ impl NativePanel {
             api_key,
             speech_model,
             speech_key,
-            aws_speech_language,
+            speech_route_detail,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -279,33 +279,31 @@ impl NativePanel {
         }
     }
 
-    pub fn show_speech_fields(&self, visible: bool, editable: bool) {
+    pub fn show_speech_fields(&self, visible: bool, editable: bool, show_key: bool) {
         if let Some(field) = &self.speech_model {
             show_text_field(field, visible, editable);
         }
         if let Some(field) = &self.speech_key {
-            field.set_visible(visible && editable);
+            field.set_visible(visible && editable && show_key);
         }
     }
 
-    pub fn set_aws_speech_language(&self, value: &str, language: MeetingLanguage) {
-        if let Some(field) = &self.aws_speech_language {
-            let label = text(language, "AWS speech language code", "Код языка речи AWS");
-            let placeholder = text(language, "Example: en-US", "Например: ru-RU");
+    pub fn set_speech_route_detail(&self, value: &str, label: &str, placeholder: &str) {
+        if let Some(field) = &self.speech_route_detail {
             set_text_field(field, value, label, placeholder);
         }
     }
 
-    pub fn aws_speech_language(&self) -> String {
-        text_field_value(self.aws_speech_language.as_deref())
+    pub fn speech_route_detail(&self) -> String {
+        text_field_value(self.speech_route_detail.as_deref())
     }
 
-    pub fn focus_aws_speech_language(&self) {
-        self.focus_speech_field(self.aws_speech_language.as_deref());
+    pub fn focus_speech_route_detail(&self) {
+        self.focus_speech_field(self.speech_route_detail.as_deref());
     }
 
-    pub fn show_aws_speech_language(&self, visible: bool, editable: bool) {
-        if let Some(field) = &self.aws_speech_language {
+    pub fn show_speech_route_detail(&self, visible: bool, editable: bool) {
+        if let Some(field) = &self.speech_route_detail {
             show_text_field(field, visible, editable);
         }
     }
@@ -319,8 +317,8 @@ impl NativePanel {
 
     pub fn hide(&self) -> anyhow::Result<()> {
         self.show_api_key(false);
-        self.show_speech_fields(false, false);
-        self.show_aws_speech_language(false, false);
+        self.show_speech_fields(false, false, false);
+        self.show_speech_route_detail(false, false);
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
