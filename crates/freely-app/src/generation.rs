@@ -2,10 +2,10 @@ use crate::slices::{AnswerSlice, AppStateSlices, GenerationDiagnostics, Speculat
 use freely_audio::monotonic_uptime_seconds;
 use freely_core::{
     AnswerLifecycle, AnswerPresentation, AnswerStyle, AppError, AppErrorCategory, AppErrorDomain,
-    AudioSource, ContextConfiguration, ConversationEngine, ConversationUpdate, GenerationFence,
-    GenerationIdentity, IntentHeuristics, QuestionId, QuestionState, QuestionTrigger,
-    ScreenContextMode, SessionEpoch, SessionId, SpeculationGate, SummaryRequest, TokenUsage,
-    TurnId,
+    AudioSource, ContextConfiguration, ContextTask, ConversationEngine, ConversationUpdate,
+    GenerationFence, GenerationIdentity, IntentHeuristics, QuestionId, QuestionState,
+    QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate, SummaryRequest,
+    TokenUsage, TurnId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -84,6 +84,7 @@ impl ScreenCapturing for DisabledScreenCapture {
 #[derive(Clone)]
 struct PendingIntent {
     question: QuestionState,
+    task: ContextTask,
     manual: bool,
     visual: VisualIntent,
     detailed: bool,
@@ -307,6 +308,7 @@ impl GenerationCoordinator {
             maximum_input_tokens: 16_000,
             model_context_limit: st.options.model_context_limit,
             output_reserve: st.options.normal_output_tokens,
+            task: ContextTask::Answer,
         };
         self.publish_answer(&st);
     }
@@ -414,6 +416,7 @@ impl GenerationCoordinator {
         st.speculation_diag.requests += 1;
         st.pending = Some(PendingIntent {
             question,
+            task: ContextTask::Answer,
             manual: false,
             visual: VisualIntent::None,
             detailed: false,
@@ -553,6 +556,31 @@ impl GenerationCoordinator {
         capture_visual: bool,
         detailed: bool,
     ) {
+        self.request_with_task(
+            question,
+            manual,
+            capture_visual,
+            detailed,
+            ContextTask::Answer,
+        );
+    }
+
+    pub(crate) fn request_quick_action(
+        self: &Arc<Self>,
+        question: QuestionState,
+        task: ContextTask,
+    ) {
+        self.request_with_task(question, true, false, false, task);
+    }
+
+    fn request_with_task(
+        self: &Arc<Self>,
+        question: QuestionState,
+        manual: bool,
+        capture_visual: bool,
+        detailed: bool,
+        task: ContextTask,
+    ) {
         {
             let mut st = self.state.lock();
             if !st.active || (!manual && !st.options.automatic_answers) {
@@ -588,7 +616,9 @@ impl GenerationCoordinator {
             }
             let consent_committed = st.screen_committed_revision == Some(st.screen_intent_revision);
             let automatic = consent_committed && st.screen_mode == ScreenContextMode::Automatic;
-            let visual = if capture_visual {
+            let visual = if task != ContextTask::Answer {
+                VisualIntent::None
+            } else if capture_visual {
                 if manual
                     && consent_committed
                     && (automatic || std::mem::take(&mut st.manual_frame_available))
@@ -603,6 +633,7 @@ impl GenerationCoordinator {
                 VisualIntent::None
             };
             let intent = PendingIntent {
+                task,
                 visual,
                 detailed: detailed || st.context_config.answer_style == AnswerStyle::Code,
                 question,
@@ -764,6 +795,7 @@ impl GenerationCoordinator {
             let (mut config, profile) = {
                 let st = self.state.lock();
                 let mut cfg = st.context_config.clone();
+                cfg.task = intent.task;
                 cfg.output_reserve = if intent.detailed {
                     st.options.detailed_output_tokens
                 } else {

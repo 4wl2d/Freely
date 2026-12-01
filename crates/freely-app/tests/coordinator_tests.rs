@@ -395,6 +395,91 @@ fn final_segment(
 }
 
 #[tokio::test]
+async fn quick_actions_require_observed_conversation_and_use_distinct_trusted_directions() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let slices = Arc::new(AppStateSlices::new());
+    let screen_capture = Arc::new(MockScreen::default());
+    let coordinator = SessionCoordinator::new(
+        slices.clone(),
+        MockCapture::new(false, false),
+        screen_capture,
+        Arc::new(SharedRequestBudget::default()),
+        silent_model(),
+        Arc::new(move |_, _, _| provider.clone()),
+    );
+    let mut prefs = microphone_only();
+    prefs.ai.automatic_answers = false;
+    prefs.ai.answer_language = "Russian".into();
+    coordinator.start(
+        prefs,
+        "Do not include this private planning note in summaries.".into(),
+        "Private fact outside the observed conversation.".into(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    coordinator.quick_action(QuickAction::Summary);
+    assert!(requests.try_recv().is_err());
+    assert_eq!(
+        slices.session_status.borrow().error.as_deref(),
+        Some("There is not enough finalized conversation for this action yet."),
+    );
+
+    let source = AudioSource::LocalUser;
+    let stream = coordinator.current_source_epoch(source);
+    let mut segment = final_segment(
+        source,
+        stream,
+        1,
+        "We decided to review the dashboard first.",
+    );
+    segment.start_time = 0.0;
+    segment.end_time = 0.000_001;
+    coordinator.receive_event(
+        TranscriptEvent::Insert(segment),
+        source,
+        coordinator.active_epoch(),
+        stream,
+    );
+    let selection = coordinator.prepare_screen_selection(screen("fixture"));
+    assert!(coordinator.commit_screen_intent(selection));
+    let mode = coordinator.prepare_screen_consent(ScreenContextMode::Automatic);
+    assert!(coordinator.commit_screen_intent(mode));
+
+    for (action, directions) in [
+        (
+            QuickAction::Hint,
+            "Answer the current conversation question directly",
+        ),
+        (
+            QuickAction::Say,
+            "reply the user can say in the first person",
+        ),
+        (QuickAction::Clarify, "Suggest up to three short"),
+        (
+            QuickAction::Summary,
+            "Decisions, Open questions, and Next steps",
+        ),
+    ] {
+        coordinator.quick_action(action);
+        let (request, events) = next_request(&mut requests).await;
+        assert!(request.trusted_instructions.contains(directions));
+        assert!(request
+            .selected_context
+            .contains("Answer language: Russian"));
+        assert!(request.selected_context.contains("review the dashboard"));
+        assert!(request.image.is_none());
+        if action == QuickAction::Summary {
+            assert!(request.trusted_instructions.contains("00:00–"));
+            assert!(!request.selected_context.contains("private planning note"));
+            assert!(!request.selected_context.contains("Private fact"));
+        }
+        events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    }
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn generation_coordinator_streams_and_respects_context_privacy_and_invalidation() {
     let slices = Arc::new(AppStateSlices::new());
     let conv = Arc::new(Mutex::new(ConversationEngine::default()));

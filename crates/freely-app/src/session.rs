@@ -8,9 +8,9 @@ use freely_audio::{
 };
 use freely_core::{
     AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
-    ConversationEngine, ConversationUpdate, DiscontinuityCause, QuestionState, QuestionTrigger,
-    ReconciliationResult, ScreenContextMode, SessionEpoch, SessionLifecycle, SessionPhase,
-    SourceEpoch, SourceStatus, TranscriptEvent, TranscriptFinality,
+    ContextTask, ConversationEngine, ConversationUpdate, DiscontinuityCause, MeetingPeriod,
+    QuestionState, QuestionTrigger, ReconciliationResult, ScreenContextMode, SessionEpoch,
+    SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus, TranscriptEvent, TranscriptFinality,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -33,6 +33,14 @@ use tokio::task::JoinHandle;
 pub enum SystemAudioSelection {
     Application { bundle_id: String },
     AllSystemAudio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAction {
+    Hint,
+    Say,
+    Clarify,
+    Summary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -947,16 +955,7 @@ impl SessionCoordinator {
 
     pub fn answer_now(&self, text: &str, capture_visual: bool, detailed: bool) {
         let st = self.inner.lock();
-        if !matches!(
-            st.lifecycle.phase(),
-            SessionPhase::Running | SessionPhase::Recovering
-        ) {
-            self.slices.session_status.send_modify(|s| {
-                s.error = Some(
-                    "Wait for session preparation, or start/resume a session before asking for an answer."
-                        .to_string(),
-                );
-            });
+        if !self.can_request_answer(&st) {
             return;
         }
         let trimmed = text.trim();
@@ -993,6 +992,75 @@ impl SessionCoordinator {
         if let Some(g) = &st.generation {
             g.request(question, true, capture_visual, detailed);
         }
+    }
+
+    pub fn quick_action(&self, action: QuickAction) {
+        let st = self.inner.lock();
+        if !self.can_request_answer(&st) {
+            return;
+        }
+        let has_finalized_turn = self
+            .slices
+            .transcript
+            .borrow()
+            .turns
+            .iter()
+            .any(|turn| turn.is_final && !turn.text.trim().is_empty());
+        if !has_finalized_turn {
+            self.slices.session_status.send_modify(|status| {
+                status.error = Some(freely_core::insufficient_conversation_context().user_action);
+            });
+            return;
+        }
+        let (task, fallback) = match action {
+            QuickAction::Hint => (
+                ContextTask::Hint,
+                "Answer the current conversation question.",
+            ),
+            QuickAction::Say => (ContextTask::Say, "Suggest what I can say next."),
+            QuickAction::Clarify => (
+                ContextTask::Clarify,
+                "Suggest questions I can ask to clarify.",
+            ),
+            QuickAction::Summary => {
+                let elapsed = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+                let period = MeetingPeriod::trailing(
+                    Duration::from_secs_f64(elapsed),
+                    Duration::from_secs(300),
+                );
+                (
+                    ContextTask::Summary(period),
+                    "Summarize the selected meeting period.",
+                )
+            }
+        };
+        let question = match task {
+            ContextTask::Summary(_) => QuestionState::manual(fallback),
+            _ => st
+                .last_question
+                .clone()
+                .unwrap_or_else(|| QuestionState::manual(fallback)),
+        };
+        if let Some(generator) = &st.generation {
+            self.publish_status_locked(&st, None, self.source_error(&st));
+            generator.request_quick_action(question, task);
+        }
+    }
+
+    fn can_request_answer(&self, st: &CoordinatorInner) -> bool {
+        if matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) {
+            return true;
+        }
+        self.slices.session_status.send_modify(|status| {
+            status.error = Some(
+                "Wait for session preparation, or start/resume a session before asking for an answer."
+                    .to_string(),
+            );
+        });
+        false
     }
 
     pub fn update_context(
