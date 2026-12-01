@@ -1,8 +1,10 @@
 use super::{Message, EDITOR_HEIGHT};
+use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
+use crate::preparation::text;
 use anyhow::{bail, ensure, Context as _};
 use block2::RcBlock;
 use freely_desktop::macos_question_input::QuestionInput;
-use freely_mac_host::protocol::{PanelSnapshot, ShellAction};
+use freely_mac_host::protocol::{MeetingLanguage, PanelSnapshot, ShellAction};
 use freely_platform_mac::panel::{
     configure_floating_panel, frontmost_app_pid, restore_frontmost_app, show_passive, PhysicalKey,
 };
@@ -10,10 +12,11 @@ use gpui::Window;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSTextInputClient, NSView, NSWindow,
-    NSWindowAnimationBehavior,
+    NSAccessibility, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
+    NSWindowAnimationBehavior, NSWindowOrderingMode,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSSize};
+use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -22,10 +25,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const MARGIN: f64 = 16.0;
 const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
+const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
     pub question: QuestionInput,
+    local_answer_endpoint: Option<Retained<NSTextField>>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -36,6 +41,7 @@ impl NativePanel {
         window: &Window,
         mtm: MainThreadMarker,
         snapshot: &PanelSnapshot,
+        desktop: bool,
         send: UnboundedSender<Message>,
     ) -> anyhow::Result<Self> {
         let handle = HasWindowHandle::window_handle(window)
@@ -64,14 +70,15 @@ impl NativePanel {
             },
         );
         question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
+        let local_answer_endpoint = desktop.then(|| install_endpoint(&content, view, mtm));
 
         let previous_frontmost = Rc::new(Cell::new(None));
         let editor_visible = Rc::new(Cell::new(true));
         remember_frontmost(&previous_frontmost);
         let local_monitor = install_local_monitor(
             &window,
-            &question,
             view,
+            local_answer_endpoint.as_deref(),
             mtm,
             previous_frontmost.clone(),
             editor_visible.clone(),
@@ -81,6 +88,7 @@ impl NativePanel {
         Ok(Self {
             window,
             question,
+            local_answer_endpoint,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -103,6 +111,50 @@ impl NativePanel {
         self.editor_visible.set(visible);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
             scroll.setHidden(!visible);
+        }
+    }
+
+    pub fn show_local_answer_endpoint(&self, visible: bool) {
+        if let Some(field) = self.local_answer_endpoint.as_ref() {
+            field.setHidden(!visible);
+        }
+    }
+
+    pub fn local_answer_endpoint(&self) -> String {
+        self.local_answer_endpoint
+            .as_ref()
+            .map(|field| {
+                field.currentEditor().map_or_else(
+                    || field.stringValue().to_string(),
+                    |editor| editor.string().to_string(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn focus_local_answer_endpoint(&self) {
+        if let Some(field) = self.local_answer_endpoint.as_ref() {
+            self.window.makeKeyWindow();
+            self.window.makeFirstResponder(Some(field));
+        }
+    }
+
+    pub fn set_local_answer_endpoint(&self, endpoint: &str, language: MeetingLanguage) {
+        if let Some(field) = self.local_answer_endpoint.as_ref() {
+            let label = NSString::from_str(text(
+                language,
+                "Local server address",
+                "Адрес локального сервера",
+            ));
+            field.setAccessibilityLabel(Some(&label));
+            field.setPlaceholderString(Some(&label));
+            field.setStringValue(&NSString::from_str(endpoint));
+        }
+    }
+
+    pub fn set_local_answer_editable(&self, editable: bool) {
+        if let Some(field) = self.local_answer_endpoint.as_ref() {
+            field.setEditable(editable);
         }
     }
 
@@ -144,18 +196,43 @@ fn remember_frontmost(previous: &Cell<Option<i32>>) {
     }
 }
 
+fn install_endpoint(
+    content: &NSView,
+    gpui_view: &NSView,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let endpoint = NSTextField::textFieldWithString(ns_string!(""), mtm);
+    let bounds = content.bounds();
+    let height = ENDPOINT_FIELD_HEIGHT as f64;
+    let x = MARGIN + ENDPOINT_LABEL_WIDTH as f64;
+    endpoint.setFrame(NSRect::new(
+        NSPoint::new(x, bounds.size.height - ENDPOINT_TOP - height),
+        NSSize::new((bounds.size.width - x - MARGIN).max(0.0), height),
+    ));
+    endpoint.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
+    endpoint.setHidden(true);
+    content.addSubview_positioned_relativeTo(
+        &endpoint,
+        NSWindowOrderingMode::Above,
+        Some(gpui_view),
+    );
+    endpoint
+}
+
 fn install_local_monitor(
     window: &NSWindow,
-    question: &QuestionInput,
     gpui_view: &NSView,
+    endpoint: Option<&NSTextField>,
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,
     send: UnboundedSender<Message>,
 ) -> Option<Retained<AnyObject>> {
     let window = Weak::new(window);
-    let editor = Weak::new(&*question.editor);
     let gpui_view = Weak::new(gpui_view);
+    let endpoint = endpoint.map(Weak::new);
     let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
         // AppKit delivers a live NSEvent on the main thread.
         let native = unsafe { event.as_ref() };
@@ -169,8 +246,21 @@ fn install_local_monitor(
         if native.r#type() == NSEventType::LeftMouseDown {
             remember_frontmost(&previous_frontmost);
             if !editor_visible.get() {
-                if let Some(gpui_view) = gpui_view.load() {
-                    window.makeKeyWindow();
+                let field = endpoint.as_ref().and_then(Weak::load).filter(|field| {
+                    if field.isHidden() || !field.isEditable() {
+                        return false;
+                    }
+                    let point = field.convertPoint_fromView(native.locationInWindow(), None);
+                    let size = field.bounds().size;
+                    point.x >= 0.0
+                        && point.x < size.width
+                        && point.y >= 0.0
+                        && point.y < size.height
+                });
+                window.makeKeyWindow();
+                if let Some(field) = field {
+                    window.makeFirstResponder(Some(&field));
+                } else if let Some(gpui_view) = gpui_view.load() {
                     window.makeFirstResponder(Some(&gpui_view));
                 }
             }
@@ -181,8 +271,11 @@ fn install_local_monitor(
                 | NSEventModifierFlags::Control
                 | NSEventModifierFlags::Option
                 | NSEventModifierFlags::Shift);
-        let escape_for_panel =
-            modifiers.is_empty() && !editor.load().is_some_and(|editor| editor.hasMarkedText());
+        let escape_for_panel = modifiers.is_empty()
+            && !window
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<NSTextView>().ok())
+                .is_some_and(|editor| editor.hasMarkedText());
         match PhysicalKey::from_macos_keycode(native.keyCode()) {
             Some(PhysicalKey::W) if modifiers == NSEventModifierFlags::Command => {}
             Some(PhysicalKey::Escape) if escape_for_panel => {}

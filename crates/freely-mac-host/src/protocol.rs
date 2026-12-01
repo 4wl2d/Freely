@@ -1,3 +1,4 @@
+use freely_storage::LocalAnswerSettings;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
@@ -70,6 +71,12 @@ pub struct MeetingPreparation {
     pub system_audio: MeetingSystemAudio,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAnswerSettingsUpdate {
+    pub saved: Option<LocalAnswerSettings>,
+    pub durability_warning: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellAction {
@@ -99,6 +106,8 @@ pub enum PanelCommand {
         probe_passive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_answer: Option<LocalAnswerSettings>,
     },
     Hide {
         revision: u64,
@@ -108,6 +117,7 @@ pub enum PanelCommand {
         running: bool,
         snapshot: SessionSnapshot,
     },
+    LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ProbePassive,
 }
 
@@ -123,6 +133,7 @@ pub enum PanelEvent {
     },
     Action(ShellAction),
     StartPrepared(MeetingPreparation),
+    SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     PassiveResult(PassiveFocusReport),
 }
 

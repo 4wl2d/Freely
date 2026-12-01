@@ -10,13 +10,13 @@ use freely_mac_host::local::{
     DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
-    MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    read_message, write_message, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
+    MeetingPreparation, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
+    PassiveFocusReport, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
 };
 use freely_storage::{
-    DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, PreferencesError,
-    ShortcutBinding, SystemAudioScope,
+    DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings,
+    PreferencesError, ShortcutBinding, SystemAudioScope,
 };
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
@@ -85,6 +85,7 @@ struct Host {
     hotkeys: Hotkeys,
     shell: ShellState,
     desktop_settings: Option<DesktopSettingsStore>,
+    local_answer_result: Option<Result<LocalAnswerSettingsUpdate, String>>,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
@@ -120,6 +121,7 @@ impl Host {
             hotkeys,
             shell,
             desktop_settings,
+            local_answer_result: None,
             ui_revision: 0,
             share_replies: Vec::new(),
             revision: 0,
@@ -462,6 +464,20 @@ impl Host {
         self.start_session = true;
     }
 
+    fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
+        let result = if let Some(store) = self.desktop_settings.as_ref().filter(|_| {
+            !self.quitting
+                && !self.start_session
+                && self.session.is_none()
+                && self.shell.display_share() == DisplayShare::Inactive
+        }) {
+            save_local_answer(store, connection).map_err(|error| error.to_string())
+        } else {
+            Err("Return to meeting preparation before changing the answer model.".into())
+        };
+        self.local_answer_result = Some(result);
+    }
+
     fn end(&mut self) {
         self.start_session = false;
         if let Some(session) = &mut self.session {
@@ -512,6 +528,7 @@ impl Host {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
             PanelEvent::Action(action) => self.action(action),
             PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
+            PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -622,6 +639,15 @@ impl Host {
                 {
                     self.session_changed = false;
                 }
+                if let Some(result) = &self.local_answer_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::LocalAnswerSettingsResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        self.local_answer_result = None;
+                    }
+                }
             }
         }
         self.reply_to_display_share();
@@ -629,16 +655,20 @@ impl Host {
     }
 
     fn launch_panel(&mut self) -> io::Result<()> {
-        let preparation = self.desktop_settings.as_ref().map(|store| {
-            let settings = match store.read_existing() {
+        let settings = self
+            .desktop_settings
+            .as_ref()
+            .map(|store| match store.read_existing() {
                 Ok(settings) => settings,
                 Err(error) => {
                     self.session_snapshot.error = Some(error.to_string());
                     DesktopSettings::default()
                 }
-            };
-            meeting_preparation(settings)
-        });
+            });
+        let local_answer = settings
+            .as_ref()
+            .and_then(|settings| settings.local_answer.clone());
+        let preparation = settings.map(meeting_preparation);
         let Some(process) = Helper::spawn(
             &self
                 .helpers
@@ -668,8 +698,10 @@ impl Host {
             focus_question: false,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
+            local_answer,
         })?;
         self.session_changed = false;
+        self.local_answer_result = None;
         Ok(())
     }
 
@@ -893,6 +925,33 @@ fn save_meeting_preparation(
     };
     settings.preferences.onboarding_completed = true;
     writer.save(&settings)
+}
+
+fn save_local_answer(
+    store: &DesktopSettingsStore,
+    connection: Option<LocalAnswerSettings>,
+) -> Result<LocalAnswerSettingsUpdate, PreferencesError> {
+    let mut writer = store.open_writer()?;
+    let mut settings = store.read_existing()?;
+    settings.local_answer = connection.clone();
+    let durability_warning = match writer.save(&settings) {
+        Ok(()) => false,
+        Err(error) => {
+            // Directory sync can fail after publication. Report whichever
+            // value the next session will actually read.
+            if !store
+                .read_existing()
+                .is_ok_and(|current| current.local_answer == connection)
+            {
+                return Err(error);
+            }
+            true
+        }
+    };
+    Ok(LocalAnswerSettingsUpdate {
+        saved: connection,
+        durability_warning,
+    })
 }
 
 pub fn run() -> io::Result<()> {

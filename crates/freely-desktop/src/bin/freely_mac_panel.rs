@@ -4,6 +4,9 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/local_answers.rs"]
+mod local_answers;
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/model.rs"]
 mod model;
 #[cfg(target_os = "macos")]

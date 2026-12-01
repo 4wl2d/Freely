@@ -1,8 +1,10 @@
+use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_mac_host::protocol::{
     MeetingLanguage, PanelSnapshot, Route, SessionSnapshot, ShellAction,
 };
+use freely_storage::LocalAnswerSettings;
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
     Stateful, Window,
@@ -15,6 +17,7 @@ pub struct PanelView {
     pub session_running: bool,
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
+    pub(super) local_answers: Option<LocalAnswers>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
 }
@@ -25,6 +28,7 @@ impl PanelView {
         session: SessionSnapshot,
         session_running: bool,
         preparation: Option<Preparation>,
+        local_answer: Option<LocalAnswerSettings>,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -34,6 +38,9 @@ impl PanelView {
             session,
             session_running,
             probe_tick: None,
+            local_answers: preparation
+                .as_ref()
+                .map(|_| LocalAnswers::new(local_answer)),
             preparation,
             scroll,
             send,
@@ -104,7 +111,10 @@ impl Render for PanelView {
                 prep.choices.interface_language
             });
         let tr = |english, russian| text(language, english, russian);
-        let status = if let Some(update) = self.probe_tick {
+        let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
+        let status = if answer_settings.is_some() {
+            tr("Local answer models", "Локальные модели ответов").into()
+        } else if let Some(update) = self.probe_tick {
             format!("Passive update {update}/100")
         } else if self.session.status.is_empty() {
             tr("Idle", "Ожидание").to_string()
@@ -132,6 +142,9 @@ impl Render for PanelView {
             .text_color(rgb(0xf2f4f8))
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if let Some(local) = answer_settings {
+                return panel.child(local_answers::render(local, language, cx));
+            }
             return panel.child(preparation::render(prep, self, cx));
         }
 

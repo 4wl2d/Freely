@@ -1,3 +1,4 @@
+use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
@@ -11,6 +12,7 @@ use freely_mac_host::protocol::{
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
+use freely_storage::LocalAnswerSettings;
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -51,6 +53,8 @@ pub enum Message {
     CancelModel,
     ModelProgress(ModelInstallProgress),
     ModelFinished(ModelState),
+    LocalAnswer(LocalAnswerAction),
+    LocalAnswerFinished(u64, LocalAnswerFinished),
     ProbeFinished,
     ParentClosed,
 }
@@ -61,6 +65,7 @@ struct InitialPanel {
     session: SessionSnapshot,
     session_running: bool,
     preparation: Option<MeetingPreparation>,
+    local_answer: Option<LocalAnswerSettings>,
     focus_question: bool,
     passive_probe: Option<PassiveProbe>,
 }
@@ -75,6 +80,7 @@ pub fn run() -> anyhow::Result<()> {
         focus_question,
         probe_passive,
         preparation,
+        local_answer,
     }) = read_message(&mut input)?
     else {
         bail!("panel helper expects Show as its first command");
@@ -85,6 +91,7 @@ pub fn run() -> anyhow::Result<()> {
         session,
         session_running,
         preparation,
+        local_answer,
         focus_question,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
@@ -166,6 +173,7 @@ async fn serve(
                             initial.session,
                             initial.session_running,
                             preparation,
+                            initial.local_answer,
                             send.clone(),
                         )
                     })
@@ -173,7 +181,7 @@ async fn serve(
             )
         })??;
         let panel = window.update(cx, |_, window, _| {
-            NativePanel::new(window, mtm, &initial.snapshot, send.clone())
+            NativePanel::new(window, mtm, &initial.snapshot, desktop, send.clone())
         })??;
         panel.set_editor_visible(!desktop || initial.session_running);
         panel.show()?;
@@ -200,12 +208,17 @@ async fn serve(
                 if let Some(model) = &model {
                     model.cancel();
                 }
-                let snapshot = window.update(cx, |view, _, _| PanelSnapshot {
-                    route: view.route,
-                    scroll: view.scroll_offset(),
-                    draft: panel.question.editor.string().to_string(),
-                    selection: panel.question.selection(),
-                    draft_scroll: panel.question.scroll_offset(),
+                let snapshot = window.update(cx, |view, _, _| {
+                    if let Some(local) = view.local_answers.as_mut() {
+                        local.close(&panel);
+                    }
+                    PanelSnapshot {
+                        route: view.route,
+                        scroll: view.scroll_offset(),
+                        draft: panel.question.editor.string().to_string(),
+                        selection: panel.question.selection(),
+                        draft_scroll: panel.question.scroll_offset(),
+                    }
                 })?;
                 panel.hide()?;
                 drop(status_item);
@@ -222,6 +235,11 @@ async fn serve(
                 let mut language = None;
                 window.update(cx, |view, _, cx| {
                     view.update_session(running, snapshot);
+                    if running && !session_running {
+                        if let Some(local) = view.local_answers.as_mut() {
+                            local.close(&panel);
+                        }
+                    }
                     if let Some(prep) = &view.preparation {
                         language = Some(prep.choices.interface_language);
                     }
@@ -253,6 +271,14 @@ async fn serve(
                     PassiveProbe::start(),
                     send.clone(),
                 );
+            }
+            Message::Command(PanelCommand::LocalAnswerSettingsResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    if let Some(local) = view.local_answers.as_mut() {
+                        local.saved(result, &panel);
+                        cx.notify();
+                    }
+                })?;
             }
             Message::Command(_) => {}
             Message::Action(ShellAction::Ask { question }) if session_running => {
@@ -335,6 +361,39 @@ async fn serve(
                         cx.notify();
                     }
                 })?;
+            }
+            Message::LocalAnswer(action) if !session_running => {
+                let event = window.update(cx, |view, _, cx| {
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    let event = view
+                        .local_answers
+                        .as_mut()
+                        .and_then(|local| local.action(action, &panel, language, send.clone()));
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::LocalAnswer(_) => {}
+            Message::LocalAnswerFinished(revision, finished) => {
+                let event = window.update(cx, |view, _, cx| {
+                    let event = view
+                        .local_answers
+                        .as_mut()
+                        .and_then(|local| local.finished(revision, finished, &panel));
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
             }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText() {

@@ -1,3 +1,4 @@
+use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
 use crate::run::Message;
 use freely_mac_host::protocol::{
@@ -165,6 +166,14 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
             "Freely transcribes the sources you select on this Mac. Capture starts when you start the meeting. macOS may ask for permission.",
             "Freely расшифровывает выбранные источники на этом Mac. Захват начнётся после запуска встречи. macOS может запросить разрешения.",
         )))
+        .when_some(view.local_answers.as_ref().and_then(|local| local.saved.as_ref()), |body, selected| {
+            body.child(div().text_sm().child(format!(
+                "{} · {} · {}",
+                tr("Answer model", "Модель ответов"),
+                profile_name(selected.profile),
+                selected.model,
+            )))
+        })
         .child(
             div()
                 .flex()
@@ -218,6 +227,19 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                     }),
                 ))
                 .child(div().flex_1())
+                .child(option(
+                    "open-local-answers",
+                    if view.local_answers.as_ref().is_some_and(|local| local.saved.is_some()) {
+                        tr("Answer model", "Модель ответов")
+                    } else {
+                        tr("Connect AI", "Подключить ИИ")
+                    },
+                    false,
+                ).on_click(
+                    cx.listener(|view, _, _, _| {
+                        let _ = view.send.send(Message::LocalAnswer(LocalAnswerAction::Open));
+                    }),
+                ))
                 .child(if prep.can_start() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -513,7 +535,7 @@ fn system_option(
     }))
 }
 
-fn option(
+pub(super) fn option(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
