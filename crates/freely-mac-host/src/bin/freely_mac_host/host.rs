@@ -5,14 +5,15 @@ mod state;
 
 use child::{Helper, Role};
 use freely_mac_host::local::{
-    runtime_directory, DisplayShareStatus, HostStatus, LocalServer, PanelExit, ProcessExit,
-    Request, DISPLAY_SHARE_TIMEOUT,
+    application_directory, read_application_preferences, runtime_directory, DisplayShareStatus,
+    HostStatus, LocalServer, PanelExit, ProcessExit, Request, DESKTOP_RELEASE,
+    DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::protocol::{
     read_message, write_message, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
     SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
 };
-use freely_storage::{HotkeyAction, PreferencesStore, ShortcutBinding};
+use freely_storage::{HotkeyAction, ShortcutBinding};
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
@@ -772,10 +773,14 @@ pub fn run() -> io::Result<()> {
         .filter(|path| path.file_name().is_some_and(|name| name == "Helpers"))
         .ok_or_else(|| io::Error::other("missing Helpers directory"))?
         .to_owned();
-    let directory = PreferencesStore::default_directory();
-    let shell = ShellState::load(directory.join("Rust Preview"))?;
-    let store = PreferencesStore::new(directory);
-    let shortcuts = match store.read_existing() {
+    let directory = application_directory().map_err(io::Error::other)?;
+    let shell_directory = if DESKTOP_RELEASE {
+        directory.join("Shell")
+    } else {
+        directory.join("Rust Preview")
+    };
+    let shell = ShellState::load(shell_directory)?;
+    let shortcuts = match read_application_preferences(&directory) {
         Ok(preferences) => preferences.shortcuts,
         Err(error) => {
             eprintln!("Freely shortcuts use defaults: {error}");

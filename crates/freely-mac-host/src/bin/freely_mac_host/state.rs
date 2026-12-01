@@ -27,7 +27,11 @@ pub struct ShellState {
 
 impl ShellState {
     pub fn load(directory: PathBuf) -> io::Result<Self> {
-        fs::create_dir_all(directory.parent().expect("Preview settings have a parent"))?;
+        fs::create_dir_all(
+            directory
+                .parent()
+                .expect("shell state directory has a parent"),
+        )?;
         make_private_directory(&directory)?;
         let values = read_values(&directory.join("shell-state.json"))?;
         Ok(Self { directory, values })
@@ -84,7 +88,7 @@ fn read_values(path: &Path) -> io::Result<Values> {
         Err(error) => return Err(error),
     };
     if !metadata.is_file() || metadata.len() > 1024 {
-        return Err(io::Error::other("Invalid Freely Preview shell state"));
+        return Err(io::Error::other("Invalid Freely shell state"));
     }
     let file: File = OpenOptions::new()
         .read(true)

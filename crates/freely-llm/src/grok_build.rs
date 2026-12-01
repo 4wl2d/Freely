@@ -241,6 +241,10 @@ impl GrokBuildRuntime {
     }
 
     pub fn installed() -> Result<Self, GrokBuildError> {
+        Self::installed_in(PreferencesStore::default_directory().join("GrokRuns"))
+    }
+
+    pub fn installed_in(temporary_root: PathBuf) -> Result<Self, GrokBuildError> {
         let home = dirs::home_dir().ok_or(GrokBuildError::NotInstalled)?;
         #[cfg(target_os = "windows")]
         let candidates = [
@@ -263,7 +267,7 @@ impl GrokBuildRuntime {
         Ok(Self::new(
             resolved,
             home.join(".grok/auth.json"),
-            PreferencesStore::default_directory().join("GrokRuns"),
+            temporary_root,
         ))
     }
 
@@ -907,23 +911,37 @@ pub struct SelectedLlmProvider {
 }
 
 impl SelectedLlmProvider {
+    pub fn build_grok(
+        temporary_root: PathBuf,
+        configuration: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Result<Self, LlmError> {
+        let runtime = GrokBuildRuntime::installed_in(temporary_root)?;
+        Ok(Self {
+            inner: Arc::new(GrokBuildProvider::new(runtime, configuration, budget)),
+        })
+    }
+
     pub fn build(
         credentials: Arc<dyn CredentialStoring>,
         use_grok_build: bool,
         configuration: XaiConfiguration,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<Self, LlmError> {
-        let inner: Arc<dyn LlmProviding> = if use_grok_build {
-            let runtime = GrokBuildRuntime::installed()?;
-            Arc::new(GrokBuildProvider::new(runtime, configuration, budget))
-        } else {
-            Arc::new(XaiResponsesProvider::new(
+        if use_grok_build {
+            return Self::build_grok(
+                PreferencesStore::default_directory().join("GrokRuns"),
+                configuration,
+                budget,
+            );
+        }
+        Ok(Self {
+            inner: Arc::new(XaiResponsesProvider::new(
                 credentials,
                 configuration,
                 budget,
-            ))
-        };
-        Ok(Self { inner })
+            )),
+        })
     }
 
     pub fn build_subscription(

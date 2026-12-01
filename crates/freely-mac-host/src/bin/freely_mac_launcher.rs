@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 fn main() -> std::io::Result<()> {
-    use freely_mac_host::local::{runtime_directory, send_request, Request};
+    use freely_mac_host::local::{
+        runtime_directory, send_request, Request, APPLICATION_NAME, DESKTOP_RELEASE,
+    };
     use freely_mac_host::protocol::ShellAction;
     use std::ffi::OsString;
     use std::fs::OpenOptions;
@@ -14,7 +16,7 @@ fn main() -> std::io::Result<()> {
     let request = match flag.as_deref() {
         Some("--help") => {
             println!(
-                "Freely Preview\n\
+                "{APPLICATION_NAME}\n\
                  --enable-hotkeys     Request permission for global shortcuts\n\
                  --disable-hotkeys    Stop handling global shortcuts\n\
                  --begin-display-share  Wait for Freely's interface to close before sharing\n\
@@ -42,7 +44,7 @@ fn main() -> std::io::Result<()> {
         Some("--end-display-share") => Request::EndDisplayShare,
         Some("--probe-passive") => Request::ProbePassive,
         Some("--quit") => Request::Quit,
-        _ => return Err(io::Error::other("unknown Freely Preview command")),
+        _ => return Err(io::Error::other("unknown Freely command")),
     };
     if args.next().is_some() {
         return Err(io::Error::other("unexpected argument"));
@@ -68,7 +70,9 @@ fn main() -> std::io::Result<()> {
     {
         let executable = std::env::current_exe()?;
         let contents = executable.ancestors().nth(2).ok_or_else(|| {
-            io::Error::other("run the launcher from inside Freely Rust Preview.app")
+            io::Error::other(format!(
+                "run the launcher from inside {APPLICATION_NAME}.app"
+            ))
         })?;
         let log = directory.join("host.log");
         OpenOptions::new()
@@ -86,7 +90,10 @@ fn main() -> std::io::Result<()> {
             .arg("--stderr")
             .arg(&log)
             .stdin(Stdio::null());
-        if let Some(fixture) = std::env::var_os("FREELY_PREVIEW_FIXTURE") {
+        if let Some(fixture) = (!DESKTOP_RELEASE)
+            .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
+            .flatten()
+        {
             let mut environment = OsString::from("FREELY_PREVIEW_FIXTURE=");
             environment.push(fixture);
             launch.arg("--env").arg(environment);
@@ -135,7 +142,7 @@ fn main() -> std::io::Result<()> {
                 status
                     .error
                     .or(share.reason)
-                    .unwrap_or_else(|| "Freely Preview did not apply the requested change".into()),
+                    .unwrap_or_else(|| "Freely did not apply the requested change".into()),
             ));
         }
     }

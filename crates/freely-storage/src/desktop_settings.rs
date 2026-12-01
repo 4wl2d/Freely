@@ -44,6 +44,7 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         let mut preferences = AppPreferences::default();
+        preferences.audio.system_audio_enabled = false;
         preferences.ai.automatic_answers = false;
         preferences.overlay.width = 520.0;
         preferences.overlay.height = 360.0;

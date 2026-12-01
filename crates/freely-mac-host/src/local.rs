@@ -1,5 +1,7 @@
 use crate::protocol::{read_message, write_message, PassiveFocusReport, Route, ShellAction};
-use freely_storage::HotkeyAction;
+use freely_storage::{
+    AppPreferences, DesktopSettingsStore, HotkeyAction, PreferencesError, PreferencesStore,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader};
@@ -23,6 +25,31 @@ pub enum Request {
 }
 
 pub const DISPLAY_SHARE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub const DESKTOP_RELEASE: bool = cfg!(feature = "desktop-release");
+pub const APPLICATION_NAME: &str = if DESKTOP_RELEASE {
+    "Freely"
+} else {
+    "Freely Rust Preview"
+};
+
+pub fn application_directory() -> Result<PathBuf, PreferencesError> {
+    if DESKTOP_RELEASE {
+        DesktopSettingsStore::default_directory()
+    } else {
+        Ok(PreferencesStore::default_directory())
+    }
+}
+
+pub fn read_application_preferences(directory: &Path) -> Result<AppPreferences, PreferencesError> {
+    if DESKTOP_RELEASE {
+        Ok(DesktopSettingsStore::new(directory)
+            .read_existing()?
+            .preferences)
+    } else {
+        PreferencesStore::new(directory).read_existing()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HotkeyStatus {
@@ -95,7 +122,12 @@ pub struct HostStatus {
 pub fn runtime_directory() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     // Keep the socket address below sockaddr_un's path limit even with a long home directory.
-    let path = PathBuf::from(format!("/tmp/freely-rust-preview-{uid}"));
+    let name = if DESKTOP_RELEASE {
+        "freely-desktop"
+    } else {
+        "freely-rust-preview"
+    };
+    let path = PathBuf::from(format!("/tmp/{name}-{uid}"));
     make_private_directory(&path)?;
     Ok(path)
 }
@@ -110,7 +142,7 @@ pub fn make_private_directory(path: &Path) -> io::Result<()> {
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Freely Preview directory must be private to the current user",
+            "Freely directory must be private to the current user",
         ));
     }
     Ok(())

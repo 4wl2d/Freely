@@ -10,6 +10,7 @@ use freely_app::{
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionPhase};
+use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
@@ -17,14 +18,17 @@ use freely_llm::{
     OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
     XaiConfiguration,
 };
+use freely_mac_host::local::{
+    application_directory, read_application_preferences, DESKTOP_RELEASE,
+};
 use freely_mac_host::protocol::{
     read_message, write_message, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
     TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::CoreMlProcessEngine;
-use freely_storage::{AppPreferences, ConnectionMethod, PreferencesStore, SystemAudioScope};
-use freely_stt::{ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine};
+use freely_storage::{AppPreferences, ConnectionMethod, SystemAudioScope};
+use freely_stt::{ModelInstaller, SingleModelWorker, SpeechEngine};
 use native_capture::{AudioAuthorization, NativeCapture};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
@@ -193,49 +197,43 @@ struct PreparedSession {
 impl PreparedSession {
     fn open(ui: &SessionUi) -> Result<Self> {
         let executable = std::env::current_exe()?;
-        let (bundle, manifest_path) = executable
-            .ancestors()
-            .filter(|path| path.extension().is_some_and(|extension| extension == "app"))
-            .map(|bundle| {
-                (
-                    bundle,
-                    bundle.join("Contents/Resources/model-manifest.json"),
-                )
-            })
-            .find(|(_, resources)| resources.is_file())
-            .context("The Freely bundle is missing its Core ML model manifest")?;
-        let directory = PreferencesStore::default_directory();
-        let manifest = ModelManifest::from_json_bytes(&std::fs::read(manifest_path)?)?;
-        let installer = ModelInstaller::new(directory.join("Models"), manifest)?;
+        let (bundle, installer) = bundled_speech_model(&executable)?;
+        let directory = application_directory()?;
         let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
-        let (preferences, capture, provider, use_grok_build) =
-            if let Some(fixture) = std::env::var_os("FREELY_PREVIEW_FIXTURE") {
-                let mut preferences = AppPreferences::default();
-                preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
-                preferences.ai.automatic_answers = false;
-                preferences.ai.experimental_speculation = false;
-                (
-                    preferences,
-                    Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
-                        as Arc<dyn AudioCaptureBackend>,
-                    Arc::new(fixture_provider) as ProviderFactory,
-                    false,
-                )
-            } else {
-                let preferences = PreferencesStore::new(directory)
-                    .read_existing()
-                    .context("Could not load Freely preferences")?;
-                let (provider, use_grok_build) =
-                    live_provider(&preferences, bundle, ui.keychain_interaction.clone());
-                (
-                    preferences,
-                    Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
-                        as Arc<dyn AudioCaptureBackend>,
-                    provider,
-                    use_grok_build,
-                )
-            };
+        let (preferences, capture, provider, use_grok_build) = if let Some(fixture) =
+            (!DESKTOP_RELEASE)
+                .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
+                .flatten()
+        {
+            let mut preferences = AppPreferences::default();
+            preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+            preferences.ai.automatic_answers = false;
+            preferences.ai.experimental_speculation = false;
+            (
+                preferences,
+                Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
+                    as Arc<dyn AudioCaptureBackend>,
+                Arc::new(fixture_provider) as ProviderFactory,
+                false,
+            )
+        } else {
+            let preferences = read_application_preferences(&directory)
+                .context("Could not load Freely settings")?;
+            let (provider, use_grok_build) = live_provider(
+                &preferences,
+                &bundle,
+                &directory,
+                ui.keychain_interaction.clone(),
+            );
+            (
+                preferences,
+                Arc::new(NativeCapture::new(stopped, ui.audio_authorization.clone()))
+                    as Arc<dyn AudioCaptureBackend>,
+                provider,
+                use_grok_build,
+            )
+        };
 
         let coordinator = SessionCoordinator::new(
             Arc::new(AppStateSlices::new()),
@@ -322,11 +320,12 @@ fn fixture_provider(
 fn live_provider(
     preferences: &AppPreferences,
     bundle: &Path,
+    directory: &Path,
     keychain_interaction: Arc<KeychainInteraction>,
 ) -> (ProviderFactory, bool) {
     let method = preferences.connection_method;
     let grok_build_connected = preferences.grok_build_connected;
-    let client_id = if method == ConnectionMethod::Subscription {
+    let client_id = if !DESKTOP_RELEASE && method == ConnectionMethod::Subscription {
         if preferences.subscription_client_id.is_empty() {
             bundled_client_id(bundle)
         } else {
@@ -336,32 +335,38 @@ fn live_provider(
         String::new()
     };
     let use_grok_build = method == ConnectionMethod::Subscription && client_id.is_empty();
-    let credentials = Arc::new(
-        KeychainCredentialStore::default_xai().with_interaction(keychain_interaction.clone()),
-    );
+    let credentials = if DESKTOP_RELEASE {
+        KeychainCredentialStore::desktop_xai()
+    } else {
+        KeychainCredentialStore::default_xai()
+    };
+    let credentials = Arc::new(credentials.with_interaction(keychain_interaction.clone()));
+    let grok_workspace = directory.join("GrokRuns");
     let factory: ProviderFactory = Arc::new(move |ai, budget, grok_build| {
         let configuration = XaiConfiguration::from(ai);
-        let provider = match method {
-            ConnectionMethod::ApiKey => {
+        let provider = match (method, DESKTOP_RELEASE || grok_build, grok_build_connected) {
+            (ConnectionMethod::ApiKey, _, _) => {
                 SelectedLlmProvider::build(credentials.clone(), false, configuration, budget)
             }
-            ConnectionMethod::Subscription if grok_build && !grok_build_connected => {
+            (ConnectionMethod::Subscription, true, false) => {
                 Err(GrokBuildError::SignInRequired.into())
             }
-            ConnectionMethod::Subscription if grok_build => {
-                SelectedLlmProvider::build(credentials.clone(), true, configuration, budget)
+            (ConnectionMethod::Subscription, true, true) => {
+                SelectedLlmProvider::build_grok(grok_workspace.clone(), configuration, budget)
             }
-            ConnectionMethod::Subscription => OAuthTokenClient::with_keychain_interaction(
-                SubscriptionClientConfiguration {
-                    client_id: client_id.clone(),
-                    ..Default::default()
-                },
-                keychain_interaction.clone(),
-            )
-            .map(|client| {
-                SelectedLlmProvider::build_subscription(Arc::new(client), configuration, budget)
-            })
-            .map_err(LlmError::from),
+            (ConnectionMethod::Subscription, false, _) => {
+                OAuthTokenClient::with_keychain_interaction(
+                    SubscriptionClientConfiguration {
+                        client_id: client_id.clone(),
+                        ..Default::default()
+                    },
+                    keychain_interaction.clone(),
+                )
+                .map(|client| {
+                    SelectedLlmProvider::build_subscription(Arc::new(client), configuration, budget)
+                })
+                .map_err(LlmError::from)
+            }
         };
         match provider {
             Ok(provider) => Arc::new(provider),

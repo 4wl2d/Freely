@@ -166,6 +166,10 @@ pub mod macos_keychain {
             Self::new("com.freely.xai-api", "default")
         }
 
+        pub fn desktop_xai() -> Self {
+            Self::new("local.freely.desktop.xai-api", "default")
+        }
+
         pub fn with_interaction(mut self, interaction: Arc<KeychainInteraction>) -> Self {
             self.interaction = Some(interaction);
             self
@@ -411,6 +415,10 @@ pub mod windows_credman {
 
         pub fn default_xai() -> Self {
             Self::new("Freely/xai-api/default")
+        }
+
+        pub fn desktop_xai() -> Self {
+            Self::new("Freely/Desktop/xai-api/default")
         }
 
         fn wide_target(&self) -> Vec<u16> {
