@@ -1,12 +1,14 @@
 mod chatgpt_settings;
+mod grok_build_settings;
 mod presentation;
 mod screen_context;
 
 pub use chatgpt_settings::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
-    DesktopLocalSpeechModel, LocalAnswerSettings,
+    DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
 };
+pub use grok_build_settings::*;
 pub use presentation::*;
 pub use screen_context::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -244,6 +246,8 @@ pub enum PanelCommand {
         cloud_speech: Option<CloudSpeechSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grok_build_answer: Option<GrokBuildAnswerSettings>,
         #[serde(default)]
         local_speech: DesktopLocalSpeechModel,
     },
@@ -264,6 +268,10 @@ pub enum PanelCommand {
     ChatGptSettings {
         request_id: u64,
         event: ChatGptSettingsEvent,
+    },
+    GrokBuildSettings {
+        request_id: u64,
+        event: GrokBuildSettingsEvent,
     },
     ScreenContext(ScreenContextReply),
     Presentation(PresentationReply),
@@ -299,6 +307,11 @@ pub enum PanelEvent {
         command: ChatGptSettingsCommand,
     },
     CloseChatGptSettings,
+    GrokBuildSettings {
+        request_id: u64,
+        command: GrokBuildSettingsCommand,
+    },
+    CloseGrokBuildSettings,
     ScreenContext(ScreenContextRequest),
     Presentation(PresentationRequest),
     SaveTranscriptAndEnd(TranscriptExport),

@@ -1,6 +1,6 @@
 use super::{Event, EventSender};
 use freely_mac_host::local::{try_lock_file, ProcessExit};
-use freely_mac_host::protocol::{read_message, write_message};
+use freely_mac_host::protocol::{read_message, write_message, GROK_BUILD_SETTINGS_LOCK_FD_ENV};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
@@ -15,6 +15,7 @@ pub enum Role {
     Panel,
     Session,
     ChatGptSettings,
+    GrokBuildSettings,
 }
 
 impl Role {
@@ -23,6 +24,7 @@ impl Role {
             Self::Panel => "panel.lock",
             Self::Session => "session.lock",
             Self::ChatGptSettings => "chatgpt-settings.lock",
+            Self::GrokBuildSettings => "grok-build-settings.lock",
         })
     }
 
@@ -50,8 +52,16 @@ impl<C: Serialize + Send + 'static> Helper<C> {
         };
         let fd = lock.as_raw_fd();
         let mut command = Command::new(path);
-        if role == Role::ChatGptSettings {
-            command.arg("--chatgpt-settings");
+        match role {
+            Role::ChatGptSettings => {
+                command.arg("--chatgpt-settings");
+            }
+            Role::GrokBuildSettings => {
+                command
+                    .arg("--grok-build-settings")
+                    .env(GROK_BUILD_SETTINGS_LOCK_FD_ENV, fd.to_string());
+            }
+            Role::Panel | Role::Session => {}
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // The helper keeps the lock even if its host dies. A replacement host
@@ -96,8 +106,8 @@ impl<C: Serialize + Send + 'static> Helper<C> {
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        if role == Role::ChatGptSettings {
-                            eprintln!("ChatGPT settings reply could not be read");
+                        if matches!(role, Role::ChatGptSettings | Role::GrokBuildSettings) {
+                            eprintln!("{role:?} reply could not be read");
                         } else {
                             eprintln!("{role:?} IPC read failed: {error}");
                         }

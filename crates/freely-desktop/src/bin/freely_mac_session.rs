@@ -3,6 +3,10 @@
 mod chatgpt_settings;
 
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_session/grok_build_settings.rs"]
+mod grok_build_settings;
+
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_session/service.rs"]
 mod service;
 
@@ -17,6 +21,13 @@ fn main() -> anyhow::Result<()> {
                 "unexpected ChatGPT settings arguments"
             );
             chatgpt_settings::run()
+        }
+        Some(flag) if flag == "--grok-build-settings" => {
+            anyhow::ensure!(
+                args.next().is_none(),
+                "unexpected Grok Build settings arguments"
+            );
+            grok_build_settings::run()
         }
         Some(flag) if flag == "--coreml-worker" => {
             let model = args

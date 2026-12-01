@@ -1,5 +1,6 @@
 mod chatgpt_settings;
 mod child;
+mod grok_build_settings;
 mod quartz;
 mod run_loop;
 mod state;
@@ -13,18 +14,19 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
-    ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, LocalAnswerSettingsUpdate,
-    MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio,
-    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
-    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
-    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError,
+    ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, GrokBuildSettingsEvent,
+    GrokBuildSettingsOutput, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
+    MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent,
+    PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
+    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
     ShortcutBinding, SystemAudioScope,
 };
+use grok_build_settings::GrokBuildSetup;
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
@@ -50,6 +52,7 @@ enum Event {
     Panel(u32, PanelEvent),
     Session(u32, SessionEvent),
     ChatGptSettings(u32, ChatGptSettingsEvent),
+    GrokBuildSettings(u32, GrokBuildSettingsOutput),
     Drained(Role, u32),
 }
 
@@ -89,6 +92,8 @@ struct Panel {
     presentation_reply: Option<PresentationReply>,
     last_chatgpt_request: u64,
     chatgpt_replies: VecDeque<(u64, ChatGptSettingsEvent)>,
+    last_grok_build_request: u64,
+    grok_build_reply: Option<(u64, GrokBuildSettingsEvent)>,
 }
 
 struct Session {
@@ -129,6 +134,7 @@ struct Host {
     panel_exit: Option<PanelExit>,
     panel_snapshot: PanelSnapshot,
     chatgpt_setup: Option<ChatGptSetup>,
+    grok_build_setup: Option<GrokBuildSetup>,
     session: Option<Session>,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
@@ -172,6 +178,7 @@ impl Host {
             panel_exit: None,
             panel_snapshot: PanelSnapshot::default(),
             chatgpt_setup: None,
+            grok_build_setup: None,
             session: None,
             start_session: false,
             startup_speech: None,
@@ -253,6 +260,7 @@ impl Host {
             Event::Panel(pid, event) => self.panel_event(pid, event),
             Event::Session(pid, event) => self.session_event(pid, event),
             Event::ChatGptSettings(pid, event) => self.chatgpt_settings_event(pid, event),
+            Event::GrokBuildSettings(pid, event) => self.grok_build_settings_event(pid, event),
             Event::Drained(Role::Panel, pid) => {
                 if let Some(panel) = self
                     .panel
@@ -274,6 +282,7 @@ impl Host {
             Event::Drained(Role::ChatGptSettings, pid) => {
                 self.chatgpt_settings_drained(pid);
             }
+            Event::Drained(Role::GrokBuildSettings, pid) => self.grok_build_settings_drained(pid),
         }
         Ok(())
     }
@@ -358,6 +367,16 @@ impl Host {
     }
 
     fn display_share_pending_reason(&self) -> Option<&'static str> {
+        if DESKTOP_RELEASE {
+            if self.grok_build_setup.is_some() {
+                return Some("waiting_for_grok_build_settings_exit");
+            }
+            match Role::GrokBuildSettings.is_running(&self.runtime) {
+                Ok(true) => return Some("waiting_for_previous_grok_build_settings_exit"),
+                Err(_) => return Some("grok_build_settings_state_unavailable"),
+                Ok(false) => {}
+            }
+        }
         if self.chatgpt_setup.is_some() {
             return Some("waiting_for_chatgpt_settings_exit");
         }
@@ -551,6 +570,11 @@ impl Host {
             self.session_changed = true;
             return;
         }
+        if self.grok_build_settings_busy() {
+            self.session_snapshot.error = Some("Wait for Grok Build settings to finish.".into());
+            self.session_changed = true;
+            return;
+        }
         let Some(store) = self.desktop_settings.as_ref() else {
             return;
         };
@@ -571,6 +595,7 @@ impl Host {
                 && !self.start_session
                 && self.session.is_none()
                 && !self.connection_settings_unconfirmed
+                && !self.grok_build_settings_busy()
                 && self.shell.display_share() == DisplayShare::Inactive
         })
     }
@@ -780,6 +805,11 @@ impl Host {
                 self.chatgpt_settings_request(request_id, command);
             }
             PanelEvent::CloseChatGptSettings => self.close_chatgpt_settings(),
+            PanelEvent::GrokBuildSettings {
+                request_id,
+                command,
+            } if panel.visible => self.grok_build_settings_request(request_id, command),
+            PanelEvent::CloseGrokBuildSettings => self.close_grok_build_settings(),
             PanelEvent::ScreenContext(request) if panel.visible => {
                 let request_id = request.request_id;
                 let route = request.route.clone();
@@ -961,9 +991,11 @@ impl Host {
         self.hotkeys.refresh();
         self.reap()?;
         self.reconcile_chatgpt_settings();
+        self.reconcile_grok_build_settings();
         if self.start_session
             && self.session.is_none()
             && self.chatgpt_setup.is_none()
+            && self.grok_build_settings_exited()
             && Role::ChatGptSettings
                 .is_running(&self.runtime)
                 .is_ok_and(|running| !running)
@@ -1038,7 +1070,7 @@ impl Host {
             }
         }
 
-        if self.desired_visible && self.panel.is_none() {
+        if self.desired_visible && self.panel.is_none() && self.grok_build_settings_exited() {
             if let Err(error) = self.launch_panel() {
                 self.error = Some(format!("Freely panel launch: {error}"));
                 self.hide();
@@ -1237,6 +1269,9 @@ impl Host {
         let chatgpt_answer = settings
             .as_ref()
             .and_then(|settings| settings.chatgpt_answer.clone());
+        let grok_build_answer = settings
+            .as_ref()
+            .and_then(|settings| settings.grok_build_answer.clone());
         let local_speech = settings
             .as_ref()
             .map(|settings| settings.local_speech.clone())
@@ -1270,6 +1305,8 @@ impl Host {
             presentation_reply: None,
             last_chatgpt_request: 0,
             chatgpt_replies: VecDeque::new(),
+            last_grok_build_request: 0,
+            grok_build_reply: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -1283,6 +1320,7 @@ impl Host {
             api_answer,
             cloud_speech,
             chatgpt_answer,
+            grok_build_answer,
             local_speech,
         })?;
         self.session_changed = false;
@@ -1332,6 +1370,7 @@ impl Host {
 
     fn reap(&mut self) -> io::Result<()> {
         self.reap_chatgpt_settings()?;
+        self.reap_grok_build_settings()?;
         if let Some(panel) = &mut self.panel {
             if let Some(process) = panel.process.try_wait()? {
                 let closing = panel.closing.take();
@@ -1395,9 +1434,14 @@ impl Host {
             || self
                 .chatgpt_setup
                 .as_ref()
-                .is_some_and(ChatGptSetup::is_drained);
+                .is_some_and(ChatGptSetup::is_drained)
+            || self
+                .grok_build_setup
+                .as_ref()
+                .is_some_and(GrokBuildSetup::is_drained);
         let checking_previous_helper = (self.desired_visible && self.panel.is_none())
             || (self.start_session && self.session.is_none())
+            || self.quitting
             || (!self.share_replies.is_empty() && self.panel.is_none() && self.session.is_none());
         let panel_deadline = self.panel.as_ref().and_then(|panel| match &panel.closing {
             Some(closing) if !closing.forced => Some(closing.until),
@@ -1417,6 +1461,10 @@ impl Host {
             self.chatgpt_setup
                 .as_ref()
                 .and_then(ChatGptSetup::close_deadline)
+                .map(|until| until.saturating_duration_since(now)),
+            self.grok_build_setup
+                .as_ref()
+                .and_then(GrokBuildSetup::close_deadline)
                 .map(|until| until.saturating_duration_since(now)),
             share_deadline.map(|until| until.saturating_duration_since(now)),
             self.hotkeys
@@ -1615,6 +1663,7 @@ fn save_local_answer(
     let mut settings = store.read_existing()?;
     let retired_api_answer = if connection.is_some() {
         settings.chatgpt_answer = None;
+        settings.grok_build_answer = None;
         settings.api_answer.take()
     } else {
         None
@@ -1694,6 +1743,7 @@ fn save_api_answer(
     if connection.is_some() {
         settings.local_answer = None;
         settings.chatgpt_answer = None;
+        settings.grok_build_answer = None;
     }
     let durability_warning = match writer.save(&settings) {
         Ok(()) => false,
@@ -1727,6 +1777,7 @@ fn answer_selection_matches(current: &DesktopSettings, intended: &DesktopSetting
     current.api_answer == intended.api_answer
         && current.local_answer == intended.local_answer
         && current.chatgpt_answer == intended.chatgpt_answer
+        && current.grok_build_answer == intended.grok_build_answer
 }
 
 fn same_api_scope(current: &ApiAnswerSettings, other: &ApiAnswerSettings) -> bool {
@@ -1785,6 +1836,7 @@ pub fn run() -> io::Result<()> {
             && host.panel.is_none()
             && host.session.is_none()
             && host.chatgpt_setup.is_none()
+            && host.grok_build_settings_exited()
         {
             return Ok(());
         }
@@ -1796,7 +1848,8 @@ pub fn run() -> io::Result<()> {
 mod answer_settings_tests {
     use super::*;
     use freely_storage::{
-        ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, LocalAnswerProfile,
+        ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, GrokBuildAnswerSettings,
+        LocalAnswerProfile,
     };
     use std::fs;
 
@@ -1904,6 +1957,40 @@ mod answer_settings_tests {
             .retired_api_answer
             .is_none());
         assert_eq!(store.read_existing().unwrap().local_answer, Some(local));
+    }
+
+    #[test]
+    fn local_and_api_selections_can_replace_a_saved_grok_build_model() {
+        let api = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&api);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let local = LocalAnswerSettings {
+            profile: LocalAnswerProfile::LlamaServer,
+            endpoint: LocalAnswerProfile::LlamaServer.default_endpoint().into(),
+            model: "local-fixture".into(),
+        };
+        for select_local in [true, false] {
+            let mut settings = DesktopSettings::default();
+            let grok = GrokBuildAnswerSettings {
+                model: "grok-4.7".into(),
+            };
+            settings
+                .select_grok_build_answer(Some(grok.clone()))
+                .unwrap();
+            store.open_writer().unwrap().save(&settings).unwrap();
+            save_local_answer(&store, None).unwrap();
+            assert_eq!(store.read_existing().unwrap().grok_build_answer, Some(grok));
+
+            if select_local {
+                save_local_answer(&store, Some(local.clone())).unwrap();
+            } else {
+                save_api_answer(&store, ApiAnswerSelection::Replace(Some(api.clone()))).unwrap();
+            }
+            let saved = store.read_existing().unwrap();
+            assert_eq!(saved.local_answer, select_local.then(|| local.clone()));
+            assert_eq!(saved.api_answer, (!select_local).then(|| api.clone()));
+            assert!(saved.grok_build_answer.is_none());
+        }
     }
 
     #[test]

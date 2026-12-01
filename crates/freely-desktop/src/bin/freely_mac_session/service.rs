@@ -18,6 +18,7 @@ use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionEpoch, SessionPhase};
 use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
+use freely_desktop::grok_build::DesktopGrokBuild;
 use freely_desktop::local_speech::ResolvedLocalSpeech;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
@@ -347,7 +348,8 @@ impl PreparedSession {
                     });
                     let transcription_only = settings.local_answer.is_none()
                         && api.is_none()
-                        && settings.chatgpt_answer.is_none();
+                        && settings.chatgpt_answer.is_none()
+                        && settings.grok_build_answer.is_none();
                     let provider = if let Some(selected) = &settings.chatgpt_answer {
                         let vault_directory = directory.clone();
                         let interaction = ui.keychain_interaction.clone();
@@ -373,6 +375,28 @@ impl PreparedSession {
                                 && (cloud_speech.is_some()
                                     || current.local_speech == settings.local_speech)
                                 && current.preferences.audio == settings.preferences.audio,
+                            "Meeting settings changed. Review the sources and start again."
+                        );
+                        let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
+                        provider
+                    } else if let Some(selected) = &settings.grok_build_answer {
+                        let grok = DesktopGrokBuild::installed(directory.clone())?;
+                        let plan: Arc<dyn LlmProviding> = Arc::new(
+                            grok.bind_selected_provider_with_preferences(
+                                selected,
+                                &settings.preferences.ai,
+                                request_budget.clone(),
+                            )
+                            .await?,
+                        );
+                        let current = settings_store.read_existing()?;
+                        anyhow::ensure!(
+                            current.grok_build_answer.as_ref() == Some(selected)
+                                && current.cloud_speech == settings.cloud_speech
+                                && (cloud_speech.is_some()
+                                    || current.local_speech == settings.local_speech)
+                                && current.preferences.audio == settings.preferences.audio
+                                && current.preferences.ai == settings.preferences.ai,
                             "Meeting settings changed. Review the sources and start again."
                         );
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
