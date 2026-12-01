@@ -152,18 +152,53 @@ package on the matching architecture.
 
 ### ARM64 virtual machine
 
-Use UTM hardware virtualization on Apple Silicon with four vCPUs, 8 GiB of
-RAM, an 80 GiB sparse disk, NAT and one 1920 × 1080 display. Install the official
-ARM64 Windows 11 image and keep a clean guest snapshot. Start that snapshot for
-each run, copy in the exact CI or signed MSI and its receipts, and shut the
-guest down after collecting the evidence. [Windows ARM64 ISO](https://www.microsoft.com/en-us/software-download/windows11arm64)
-· [UTM Windows guest support](https://docs.getutm.app/guest-support/windows/)
+Use the Microsoft Arm64 ISO chooser and retain the edition, language and
+published SHA-256 with the QA evidence. The public chooser offered Windows 11
+26H2 on 2026-12-01. Its English Arm64 ISO had SHA-256
+`8992f2d2cfd2fa647e579e9eb31fc21f34da8333c29b6170fde17d2ed6623e9c`.
+Microsoft's generated download links expire after 24 hours. Use the published
+hash for the actual download if the release or language differs. A 26H2 guest
+covers build 26300. Use Windows 11 build 26200 for the 25H2 minimum-version
+check. [Microsoft Arm64 ISO and hashes](https://www.microsoft.com/en-us/software-download/windows11arm64) · [Windows release information](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information)
 
-Record the guest build and process architecture, adapter name, driver version
-and Direct3D feature level. Run the installed Release window through text
-entry and repaint. If the guest graphics driver cannot render the window,
-record the graphics failure and use the guest for installation, native process
-and worker IPC, credential storage and the
+On Apple Silicon, create the stopped QA guest from the verified ISO. The
+helper uses the UTM 5.0.9 QEMU scripting dictionary. It configures Arm64
+hardware virtualization, UEFI and TPM, four vCPUs, 8 GiB RAM, an 80 GiB sparse
+QCOW2 NVMe disk, shared NAT and one accelerated display. You can supply the
+official UTM Guest Tools ISO as the third argument. Otherwise, use the empty
+removable drive to mount it from UTM. [UTM scripting](https://docs.getutm.app/scripting/scripting/) · [UTM Windows guest tools](https://docs.getutm.app/guest-support/windows/)
+
+~~~sh
+bash script/windows/create_arm64_utm_guest.sh /absolute/path/to/WindowsArm64.iso \
+  8992f2d2cfd2fa647e579e9eb31fc21f34da8333c29b6170fde17d2ed6623e9c \
+  /absolute/path/to/utm-guest-tools.iso
+~~~
+
+The person setting up the guest completes Windows Setup, including license
+acceptance, account setup and any UTM automation prompt. Install the guest
+tools and select the experimental DirectX driver for graphics acceptance.
+Set the Windows desktop to 1920 × 1080. Record the UTM version, guest build and
+architecture, display resolution, adapter, driver and Direct3D feature levels.
+Save the DXDiag report alongside the launch and repaint evidence.
+[UTM accelerated Windows graphics](https://docs.getutm.app/guest-support/windows/#directx-graphics) · [Microsoft DXDiag](https://support.microsoft.com/en-us/windows/hardware/display-graphics/which-version-of-directx-is-on-your-pc)
+
+Eject the installer media and shut down Windows after setup. Create the clean
+disk snapshot before installing Freely. For each test, restore the snapshot
+while the guest is stopped, start it, copy in the exact MSI and its receipts,
+and shut down Windows after collecting the evidence. [UTM snapshots](https://docs.getutm.app/advanced/snapshots/)
+
+~~~sh
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+vm='Freely Windows 11 ARM64 QA'
+"$utmctl" snapshot create "$vm" --name 'Freely clean Windows'
+# For each subsequent test
+"$utmctl" snapshot restore "$vm" --snapshot 'Freely clean Windows'
+"$utmctl" start "$vm"
+~~~
+
+Run the installed Release window through text entry and repaint. If the guest
+graphics driver cannot render the window, record the graphics failure and use
+the guest for installation, native process and worker IPC, credential storage and the
 [headless speech replay](benchmarks.md#windows-onnx-memory-measurement).
 Verify rendering, physical-device capture and latency on a Windows 11 client
 with working Direct3D. Record x64 emulation on ARM separately from native x64.
