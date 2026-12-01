@@ -1,4 +1,5 @@
 use crate::anthropic::AnthropicError;
+use crate::chatgpt_subscription::ChatGptPlanError;
 use crate::gemini::GeminiError;
 use crate::local_answer::LocalAnswerError;
 use crate::oauth::OAuthError;
@@ -249,6 +250,8 @@ pub enum LlmError {
     #[error(transparent)]
     OpenAi(#[from] OpenAiError),
     #[error(transparent)]
+    ChatGptPlan(#[from] ChatGptPlanError),
+    #[error(transparent)]
     Anthropic(#[from] AnthropicError),
     #[error(transparent)]
     Gemini(#[from] GeminiError),
@@ -269,7 +272,7 @@ impl LlmError {
             Self::Cancelled => Cf::Cancelled,
             Self::NoAnswerConnection => Cf::AnswerConnectionRequired,
             Self::AnswerVerificationFailed => Cf::AnswerVerificationFailed,
-            Self::OpenAi(_) => Cf::OpenAiRequestFailed,
+            Self::OpenAi(_) | Self::ChatGptPlan(_) => Cf::OpenAiRequestFailed,
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
             Self::Gemini(_) => Cf::GeminiRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,

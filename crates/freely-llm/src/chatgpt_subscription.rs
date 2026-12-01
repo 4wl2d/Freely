@@ -1,7 +1,10 @@
 mod identity;
 mod loopback;
+mod plan;
 #[cfg(test)]
 mod tests;
+
+pub use plan::{ChatGptPlanError, ChatGptPlanProvider};
 
 use crate::oauth::{is_opaque, PkceChallenge};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -10,6 +13,7 @@ use loopback::Loopback;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use url::{form_urlencoded, Url};
@@ -178,7 +182,7 @@ pub struct ChatGptSignedInAccount {
     refresh_token: Option<String>,
     expires_at: Instant,
     scopes: HashSet<String>,
-    approved: bool,
+    approval: Option<Arc<plan::PlanApproval>>,
 }
 
 impl ChatGptSignedInAccount {
@@ -202,12 +206,19 @@ impl ChatGptSignedInAccount {
     /// The token response supplies the service permission for personal and workspace accounts.
     pub fn approve_plan_use(&mut self) -> Result<(), ChatGptAuthError> {
         self.check_grant()?;
-        self.approved = true;
+        self.approval.get_or_insert_with(|| {
+            Arc::new(plan::PlanApproval::new(
+                self.access_token.clone(),
+                self.expires_at,
+            ))
+        });
         Ok(())
     }
 
     pub fn withdraw_plan_approval(&mut self) {
-        self.approved = false;
+        if let Some(approval) = self.approval.take() {
+            approval.withdraw();
+        }
     }
 
     fn check_grant(&self) -> Result<(), ChatGptAuthError> {
@@ -220,12 +231,17 @@ impl ChatGptSignedInAccount {
         Ok(())
     }
 
-    fn approved_bearer(&self) -> Result<&str, ChatGptAuthError> {
+    fn approval(&self) -> Result<&Arc<plan::PlanApproval>, ChatGptAuthError> {
         self.check_grant()?;
-        if !self.approved {
-            return Err(ChatGptAuthError::PlanApprovalRequired);
-        }
-        Ok(&self.access_token)
+        self.approval
+            .as_ref()
+            .ok_or(ChatGptAuthError::PlanApprovalRequired)
+    }
+}
+
+impl Drop for ChatGptSignedInAccount {
+    fn drop(&mut self) {
+        self.withdraw_plan_approval();
     }
 }
 
@@ -434,7 +450,7 @@ impl ChatGptSubscriptionClient {
             refresh_token: grant.refresh_token,
             expires_at,
             scopes,
-            approved: false,
+            approval: None,
         })
     }
 
@@ -443,10 +459,11 @@ impl ChatGptSubscriptionClient {
         &self,
         account: &ChatGptSignedInAccount,
     ) -> Result<Vec<ChatGptModel>, ChatGptAuthError> {
+        let approval = account.approval()?;
         let response = receive(
             self.client
                 .get(self.endpoints.catalog.clone())
-                .bearer_auth(account.approved_bearer()?),
+                .bearer_auth(approval.catalog_bearer()?),
             MAX_CATALOG_BYTES,
             ChatGptAuthError::MalformedCatalog,
         )
@@ -469,7 +486,7 @@ impl ChatGptSubscriptionClient {
         }) {
             return Err(ChatGptAuthError::MalformedCatalog);
         }
-        Ok(catalog
+        let models: Vec<_> = catalog
             .models
             .into_iter()
             .filter(|model| model.visibility == "list")
@@ -477,40 +494,61 @@ impl ChatGptSubscriptionClient {
                 slug: model.slug,
                 display_name: model.display_name,
             })
-            .collect())
+            .collect();
+        approval.record_models(&models)?;
+        Ok(models)
     }
 
-    /// Clears the local grant by consuming it. The caller can separately retain the
-    /// registration so later sign-in reuses the same issued ID.
-    pub async fn disconnect(
+    /// Binds a text response provider to this account's current approval and an exact
+    /// visible model slug obtained through `models`. A new approval needs a fresh catalog.
+    pub fn answer_provider(
         &self,
-        account: ChatGptSignedInAccount,
-    ) -> Result<(), ChatGptAuthError> {
-        let Some(refresh_token) = account.refresh_token.as_deref() else {
-            return Ok(());
-        };
-        self.check_discovery()
+        account: &ChatGptSignedInAccount,
+        model_slug: &str,
+        budget: Arc<crate::SharedRequestBudget>,
+    ) -> Result<ChatGptPlanProvider, ChatGptPlanError> {
+        ChatGptPlanProvider::new(
+            account.approval()?.clone(),
+            model_slug,
+            self.endpoints.responses.as_str(),
+            budget,
+        )
+    }
+
+    /// Withdraws local authorization immediately and returns the remote revocation operation.
+    /// Retain the registration separately to reuse the same issued ID on sign-in.
+    pub fn disconnect(
+        &self,
+        mut account: ChatGptSignedInAccount,
+    ) -> impl std::future::Future<Output = Result<(), ChatGptAuthError>> + '_ {
+        account.withdraw_plan_approval();
+        async move {
+            let Some(refresh_token) = account.refresh_token.as_deref() else {
+                return Ok(());
+            };
+            self.check_discovery()
+                .await
+                .map_err(|_| ChatGptAuthError::RevocationUnconfirmed)?;
+            let response = receive(
+                post_form(
+                    &self.client,
+                    self.endpoints.revoke.clone(),
+                    &[
+                        ("token", refresh_token),
+                        ("token_type_hint", "refresh_token"),
+                        ("client_id", account.registration.client_id()),
+                    ],
+                ),
+                MAX_AUTH_BYTES,
+                ChatGptAuthError::RevocationUnconfirmed,
+            )
             .await
             .map_err(|_| ChatGptAuthError::RevocationUnconfirmed)?;
-        let response = receive(
-            post_form(
-                &self.client,
-                self.endpoints.revoke.clone(),
-                &[
-                    ("token", refresh_token),
-                    ("token_type_hint", "refresh_token"),
-                    ("client_id", account.registration.client_id()),
-                ],
-            ),
-            MAX_AUTH_BYTES,
-            ChatGptAuthError::RevocationUnconfirmed,
-        )
-        .await
-        .map_err(|_| ChatGptAuthError::RevocationUnconfirmed)?;
-        if response.status != StatusCode::OK || !response.bytes.is_empty() {
-            return Err(ChatGptAuthError::RevocationUnconfirmed);
+            if response.status != StatusCode::OK || !response.bytes.is_empty() {
+                return Err(ChatGptAuthError::RevocationUnconfirmed);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     async fn check_discovery(&self) -> Result<(), ChatGptAuthError> {
@@ -548,6 +586,7 @@ struct Endpoints {
     jwks: Url,
     revoke: Url,
     catalog: Url,
+    responses: Url,
 }
 
 impl Endpoints {
@@ -571,6 +610,7 @@ impl Endpoints {
                 .join("/api/accounts/oauth/revoke")
                 .expect("fixed revocation path"),
             catalog: api.join("/v1/models").expect("fixed model catalog path"),
+            responses: api.join("/v1/responses").expect("fixed plan response path"),
         }
     }
 }

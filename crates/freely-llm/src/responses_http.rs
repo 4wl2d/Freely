@@ -1,3 +1,4 @@
+use crate::chatgpt_subscription::ChatGptPlanError;
 use crate::credentials::{validate_credential, CredentialStoring};
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::openai::OpenAiError;
@@ -18,12 +19,16 @@ use tokio::time::{timeout_at, Instant};
 pub(crate) enum ResponsesProtocol {
     Xai,
     OpenAi,
+    ChatGptPlan,
 }
 
 impl ResponsesProtocol {
     fn scope_error(self, error: LlmError) -> LlmError {
         match (self, error) {
             (Self::OpenAi, LlmError::Xai(error)) => OpenAiError::from_transport(error).into(),
+            (Self::ChatGptPlan, LlmError::Xai(error)) => {
+                ChatGptPlanError::from_transport(error).into()
+            }
             (_, error) => error,
         }
     }
@@ -67,13 +72,15 @@ impl ResponsesHttp {
         budget: Arc<SharedRequestBudget>,
         protocol: ResponsesProtocol,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             // The request owns retry policy, including one-time screen consent.
             .retry(reqwest::retry::never())
-            .pool_max_idle_per_host(2)
-            .build()
-            .expect("build rustls http2 client");
+            .pool_max_idle_per_host(2);
+        if protocol == ResponsesProtocol::ChatGptPlan {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().expect("build rustls http2 client");
         Self {
             execution: ResponsesHttpExecution {
                 client,
@@ -99,6 +106,17 @@ impl ResponsesHttp {
         body: Vec<u8>,
         authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
     ) -> Result<LlmEventStream, LlmError> {
+        self.stream_until(epoch, request, body, authenticate, std::future::pending())
+    }
+
+    pub(crate) fn stream_until(
+        &self,
+        epoch: u64,
+        request: &LlmRequest,
+        body: Vec<u8>,
+        authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
+        authorization_ended: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<LlmEventStream, LlmError> {
         let execution = self.execution.clone();
         let detailed = request.detailed;
         let max_retries = if request.image.is_some() {
@@ -118,6 +136,7 @@ impl ResponsesHttp {
                 let result = tokio::select! {
                     biased;
                     _ = output.cancelled() => Err(LlmError::Cancelled),
+                    _ = authorization_ended => Err(LlmError::Cancelled),
                     result = async {
                         let bearer = authenticate.await?;
                         execution.perform(body, &bearer, detailed, max_retries, &scope, &output).await
@@ -430,7 +449,7 @@ impl ResponsesHttpExecution {
                 if let Some(event) = event {
                     for decoded in decoder.decode(&event)? {
                         if let LlmEvent::TextDelta(text) = &decoded {
-                            if self.protocol == ResponsesProtocol::OpenAi {
+                            if self.protocol != ResponsesProtocol::Xai {
                                 answer_bytes += text.len();
                                 if answer_bytes > 128 * 1_024 {
                                     return Err(XaiError::OutputBufferOverflow.into());

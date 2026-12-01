@@ -1,11 +1,12 @@
 use super::{
     identity::fixtures::signer, now_unix, ChatGptAuthError, ChatGptLoginAttempt, ChatGptModel,
-    ChatGptRegistration, ChatGptSignedInAccount, ChatGptSubscriptionClient,
+    ChatGptPlanError, ChatGptRegistration, ChatGptSignedInAccount, ChatGptSubscriptionClient,
 };
+use crate::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{collections::HashMap, future::Future, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -196,13 +197,24 @@ impl HttpRequest {
             .await;
     }
 
-    async fn send(mut self, status: &str, content_type: &str, body: &[u8]) {
+    async fn send(self, status: &str, content_type: &str, body: &[u8]) {
+        self.send_with_length(status, content_type, body, body.len())
+            .await;
+    }
+
+    async fn send_with_length(
+        mut self,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+        length: usize,
+    ) -> TcpStream {
         let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
         );
         self.socket.write_all(response.as_bytes()).await.unwrap();
         self.socket.write_all(body).await.unwrap();
+        self.socket
     }
 }
 
@@ -507,6 +519,282 @@ async fn dropping_or_aborting_sign_in_releases_its_loopback_listener() {
         active.abort();
         assert!(matches!(active.await, Err(error) if error.is_cancelled()));
         assert!(TcpStream::connect(browser.address()).await.is_err());
+    })
+    .await;
+}
+
+const PLAN_SLUG: &str = "plan:Model-Cafe\u{301}-v1";
+const HIDDEN_PLAN_SLUG: &str = "plan:Model-Café-v1";
+const PLAN_INSTRUCTIONS: &str = "Answer in one sentence.";
+const PLAN_CONTEXT: &str = "Текст текущей встречи";
+const PLAN_ANSWER: &str = "Ответ по плану";
+const PLAN_DELTA: &[u8] = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Ответ по плану\",\"sequence_number\":1}\r\n\r\n".as_bytes();
+const PLAN_COMPLETE: &[u8] = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"status\":\"completed\"}}\n\n";
+
+fn plan_request() -> LlmRequest {
+    LlmRequest::new(PLAN_INSTRUCTIONS, PLAN_CONTEXT, 50, "fixture-session")
+}
+
+async fn serve_plan_catalog(listener: &TcpListener) {
+    let request = HttpRequest::accept(listener, "GET /v1/models").await;
+    assert_eq!(request.headers["authorization"], format!("Bearer {ACCESS}"));
+    request
+        .json(json!({
+            "models": [
+                {"slug": PLAN_SLUG, "display_name": "Модель", "visibility": "list"},
+                {"slug": HIDDEN_PLAN_SLUG, "display_name": "Скрытая", "visibility": "hidden"},
+            ],
+        }))
+        .await;
+}
+
+async fn accept_plan_response_request(listener: &TcpListener) -> HttpRequest {
+    let request = HttpRequest::accept(listener, "POST /v1/responses").await;
+    assert_eq!(request.headers["authorization"], format!("Bearer {ACCESS}"));
+    assert_eq!(request.headers["content-type"], "application/json");
+    assert_eq!(request.headers["accept"], "text/event-stream");
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(
+        body["model"].as_str().unwrap().as_bytes(),
+        PLAN_SLUG.as_bytes()
+    );
+    assert_eq!(
+        body,
+        json!({
+            "model": PLAN_SLUG,
+            "instructions": PLAN_INSTRUCTIONS,
+            "input": [{
+                "role": "user",
+                "content": [{"type": "input_text", "text": PLAN_CONTEXT}],
+            }],
+            "store": false,
+            "stream": true,
+        }),
+    );
+    request
+}
+
+async fn serve_complete_plan_response(listener: &TcpListener) {
+    let body = [PLAN_DELTA, PLAN_COMPLETE].concat();
+    accept_plan_response_request(listener)
+        .await
+        .send("200 OK", "text/event-stream", &body)
+        .await;
+}
+
+async fn serve_plan_response_until_cancelled(listener: &TcpListener) {
+    let mut socket = accept_plan_response_request(listener)
+        .await
+        .send_with_length(
+            "200 OK",
+            "text/event-stream",
+            PLAN_DELTA,
+            PLAN_DELTA.len() + PLAN_COMPLETE.len(),
+        )
+        .await;
+    match socket.read(&mut [0; 1]).await {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) => {}
+        result => panic!("cancelled ChatGPT plan request retained its transport: {result:?}"),
+    }
+}
+
+async fn expect_plan_text(stream: &mut LlmEventStream) {
+    assert_eq!(
+        stream.recv().await,
+        Some(Ok(LlmEvent::TextDelta(PLAN_ANSWER.into())))
+    );
+}
+
+async fn expect_plan_answer(mut stream: LlmEventStream) {
+    expect_plan_text(&mut stream).await;
+    assert_eq!(stream.recv().await, Some(Ok(LlmEvent::Completed)));
+    assert_eq!(stream.recv().await, None);
+}
+
+#[tokio::test]
+async fn plan_inference_requires_current_catalog_and_sends_only_the_plan_payload() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let server = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            serve_plan_catalog(&listener).await;
+            serve_complete_plan_response(&listener).await;
+            accept_plan_response_request(&listener)
+                .await
+                .send("200 OK", "text/event-stream", PLAN_DELTA)
+                .await;
+        };
+        let workflow = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            let budget = Arc::new(SharedRequestBudget::default());
+            assert!(matches!(
+                client.answer_provider(&account, PLAN_SLUG, budget.clone()),
+                Err(ChatGptPlanError::Account(
+                    ChatGptAuthError::PlanApprovalRequired
+                ))
+            ));
+            account.approve_plan_use().unwrap();
+            assert!(matches!(
+                client.answer_provider(&account, PLAN_SLUG, budget.clone()),
+                Err(ChatGptPlanError::ModelUnavailable)
+            ));
+
+            let models = client.models(&account).await.unwrap();
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].slug.as_bytes(), PLAN_SLUG.as_bytes());
+            assert!(matches!(
+                client.answer_provider(&account, HIDDEN_PLAN_SLUG, budget.clone()),
+                Err(ChatGptPlanError::ModelUnavailable)
+            ));
+            let provider = client.answer_provider(&account, PLAN_SLUG, budget).unwrap();
+            expect_plan_answer(provider.stream(plan_request()).await.unwrap()).await;
+            let mut interrupted = provider.stream(plan_request()).await.unwrap();
+            expect_plan_text(&mut interrupted).await;
+            assert_eq!(
+                interrupted.recv().await,
+                Some(Err(LlmError::ChatGptPlan(ChatGptPlanError::Interrupted)))
+            );
+            assert_eq!(interrupted.recv().await, None);
+
+            drop(account);
+            assert!(matches!(
+                provider.stream(plan_request()).await,
+                Err(LlmError::ChatGptPlan(ChatGptPlanError::Account(
+                    ChatGptAuthError::PlanApprovalRequired
+                )))
+            ));
+        };
+        tokio::join!(server, workflow);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plan_inference_cancels_transport_and_withdrawal_requires_new_consent_and_catalog() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let server = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            serve_plan_catalog(&listener).await;
+            serve_plan_response_until_cancelled(&listener).await;
+            serve_complete_plan_response(&listener).await;
+            serve_plan_response_until_cancelled(&listener).await;
+            serve_plan_catalog(&listener).await;
+            serve_complete_plan_response(&listener).await;
+        };
+        let workflow = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            let budget = Arc::new(SharedRequestBudget::default());
+            account.approve_plan_use().unwrap();
+            client.models(&account).await.unwrap();
+            let provider = client
+                .answer_provider(&account, PLAN_SLUG, budget.clone())
+                .unwrap();
+
+            let mut active = provider.stream(plan_request()).await.unwrap();
+            expect_plan_text(&mut active).await;
+            provider.cancel_all().await;
+            assert_eq!(active.recv().await, Some(Err(LlmError::Cancelled)));
+            assert_eq!(active.recv().await, None);
+            expect_plan_answer(provider.stream(plan_request()).await.unwrap()).await;
+
+            let mut active = provider.stream(plan_request()).await.unwrap();
+            expect_plan_text(&mut active).await;
+            account.withdraw_plan_approval();
+            assert_eq!(active.recv().await, Some(Err(LlmError::Cancelled)));
+            assert_eq!(active.recv().await, None);
+            assert!(matches!(
+                provider.stream(plan_request()).await,
+                Err(LlmError::ChatGptPlan(ChatGptPlanError::Account(
+                    ChatGptAuthError::PlanApprovalRequired
+                )))
+            ));
+
+            account.approve_plan_use().unwrap();
+            assert!(matches!(
+                client.answer_provider(&account, PLAN_SLUG, budget.clone()),
+                Err(ChatGptPlanError::ModelUnavailable)
+            ));
+            client.models(&account).await.unwrap();
+            let replacement = client.answer_provider(&account, PLAN_SLUG, budget).unwrap();
+            expect_plan_answer(replacement.stream(plan_request()).await.unwrap()).await;
+        };
+        tokio::join!(server, workflow);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plan_inference_requires_fresh_catalog_for_a_new_grant_of_the_same_account() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let sign_in = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            account.approve_plan_use().unwrap();
+            client.models(&account).await.unwrap();
+            account
+        };
+        let initial = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            serve_plan_catalog(&listener).await;
+        };
+        let ((), previous) = tokio::join!(initial, sign_in);
+        let attempt = client
+            .begin(host_id, Some(previous.registration()))
+            .await
+            .unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, true);
+        let sign_in = async {
+            let mut account = finish_login(&client, attempt, &browser, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                previous.registration().subject(),
+                account.registration().subject()
+            );
+            let budget = Arc::new(SharedRequestBudget::default());
+            account.approve_plan_use().unwrap();
+            assert!(matches!(
+                client.answer_provider(&account, PLAN_SLUG, budget),
+                Err(ChatGptPlanError::ModelUnavailable)
+            ));
+        };
+        tokio::join!(
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT),
+            sign_in,
+        );
+        let provider = client
+            .answer_provider(&previous, PLAN_SLUG, Arc::default())
+            .unwrap();
+        // The local fence is installed before the asynchronous revocation is polled.
+        let remote_revocation = client.disconnect(previous);
+        assert!(matches!(
+            provider.stream(plan_request()).await,
+            Err(LlmError::ChatGptPlan(ChatGptPlanError::Account(
+                ChatGptAuthError::PlanApprovalRequired
+            )))
+        ));
+        drop(remote_revocation);
     })
     .await;
 }
