@@ -1,5 +1,5 @@
 use super::{mapped_layout, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, ScreenSize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::{Error, IInspectable, Interface, HRESULT};
@@ -29,13 +29,73 @@ use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 mod presentation;
-pub use presentation::{
-    presentation_windows, presentations_drained, PresentationWindow, WindowsPresentationCapture,
-};
+pub use presentation::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const CAPTURE_PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+
+const CAPTURES_BLOCKED: usize = 1 << (usize::BITS - 1);
+const WORKER_COUNT_MASK: usize = CAPTURES_BLOCKED - 1;
+static CAPTURE_ADMISSION: CaptureAdmission = CaptureAdmission::new();
+
+/// Whether all Presentation and still capture workers have released their
+/// native resources. Close admission before relying on this snapshot for readiness.
+pub fn screen_captures_drained() -> bool {
+    CAPTURE_ADMISSION.is_drained()
+}
+
+/// Prevent new capture workers from starting during display sharing without
+/// releasing any existing worker's reservation.
+pub fn set_screen_captures_blocked(blocked: bool) {
+    CAPTURE_ADMISSION.set_blocked(blocked);
+}
+
+// Count and admission share a word so a reservation cannot race past a closed gate.
+struct CaptureAdmission {
+    state: AtomicUsize,
+}
+
+impl CaptureAdmission {
+    const fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        self.state.load(Ordering::Acquire) & WORKER_COUNT_MASK == 0
+    }
+
+    fn set_blocked(&self, blocked: bool) {
+        if blocked {
+            self.state.fetch_or(CAPTURES_BLOCKED, Ordering::AcqRel);
+        } else {
+            self.state.fetch_and(WORKER_COUNT_MASK, Ordering::AcqRel);
+        }
+    }
+
+    fn reserve(&'static self) -> Result<WorkerLease, ScreenCaptureError> {
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state < WORKER_COUNT_MASK {
+                    Some(state + 1)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| ScreenCaptureError::Suspended)?;
+        Ok(WorkerLease(self))
+    }
+}
+
+struct WorkerLease(&'static CaptureAdmission);
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.0.state.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub fn graphics_capture_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
@@ -130,12 +190,19 @@ impl WindowsScreenSource {
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| ScreenCaptureError::Busy)?;
-        let retired = BusySelection(selection);
+        let busy = BusySelection(selection);
         let cancel = CancelCapture(Arc::new(AtomicBool::new(false)));
         let worker_cancel = cancel.0.clone();
-        tokio::task::spawn_blocking(move || capture(&retired.0, crop, &worker_cancel))
-            .await
-            .map_err(|_| ScreenCaptureError::WorkerStopped)?
+        let lease = CAPTURE_ADMISSION.reserve()?;
+        tokio::task::spawn_blocking(move || {
+            // The caller can stop awaiting while WGC still owns a session. Only
+            // the worker releases its reservation, after capture and selection cleanup.
+            let _lease = lease;
+            let selection = busy;
+            capture(&selection.0, crop, &worker_cancel)
+        })
+        .await
+        .map_err(|_| ScreenCaptureError::WorkerStopped)?
     }
 }
 
@@ -453,5 +520,77 @@ fn native_error(error: Error) -> ScreenCaptureError {
         ScreenCaptureError::AccessDenied
     } else {
         ScreenCaptureError::Native(error.code().0 as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_admission_keeps_running_and_queued_workers_counted() {
+        static ADMISSION: CaptureAdmission = CaptureAdmission::new();
+        let running = ADMISSION.reserve().unwrap();
+        let queued = ADMISSION.reserve().unwrap();
+        let launch = move || drop(queued);
+
+        ADMISSION.set_blocked(true);
+        assert!(matches!(
+            ADMISSION.reserve(),
+            Err(ScreenCaptureError::Suspended)
+        ));
+        assert!(!ADMISSION.is_drained());
+
+        // A failed submission drops the closure while an earlier worker can still run.
+        drop(launch);
+        assert!(!ADMISSION.is_drained());
+        drop(running);
+        assert!(ADMISSION.is_drained());
+        assert!(matches!(
+            ADMISSION.reserve(),
+            Err(ScreenCaptureError::Suspended)
+        ));
+
+        ADMISSION.set_blocked(false);
+        let reopened = ADMISSION.reserve().unwrap();
+        assert!(!ADMISSION.is_drained());
+        drop(reopened);
+        assert!(ADMISSION.is_drained());
+    }
+
+    #[test]
+    fn dropping_a_blocking_waiter_keeps_the_lease_through_resource_cleanup() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        static ADMISSION: CaptureAdmission = CaptureAdmission::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        let (cleaned, cleanup) = mpsc::channel();
+        struct Cleanup(mpsc::Sender<bool>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.0.send(!ADMISSION.is_drained());
+            }
+        }
+
+        let lease = ADMISSION.reserve().unwrap();
+        let job = runtime.spawn_blocking(move || {
+            let _lease = lease;
+            let _resources = Cleanup(cleaned);
+            started.send(()).unwrap();
+            finish.recv_timeout(TIMEOUT).unwrap();
+        });
+        running.recv_timeout(TIMEOUT).unwrap();
+
+        ADMISSION.set_blocked(true);
+        drop(job);
+        assert!(!ADMISSION.is_drained());
+
+        release.send(()).unwrap();
+        assert!(cleanup.recv_timeout(TIMEOUT).unwrap());
+        runtime.shutdown_timeout(TIMEOUT);
+        assert!(ADMISSION.is_drained());
     }
 }

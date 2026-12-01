@@ -4,11 +4,12 @@
 #[cfg(target_os = "windows")]
 mod native;
 #[cfg(target_os = "windows")]
-pub use native::{graphics_capture_supported, pick_screen_source, WindowsScreenSource};
-#[cfg(target_os = "windows")]
 pub use native::{
-    presentation_windows, presentations_drained, PresentationWindow, WindowsPresentationCapture,
+    graphics_capture_supported, pick_screen_source, screen_captures_drained,
+    set_screen_captures_blocked, WindowsScreenSource,
 };
+#[cfg(target_os = "windows")]
+pub use native::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
 
 const MAX_FRAME_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_FRAME_SIDE: u32 = 8192;
@@ -55,6 +56,8 @@ pub enum ScreenCaptureError {
     InvalidFrame,
     #[error("A capture is already running for the chosen screen source.")]
     Busy,
+    #[error("Screen capture is suspended while Freely is hidden for display sharing.")]
+    Suspended,
     #[error("Screen capture was cancelled.")]
     Cancelled,
     #[error("Windows did not return a screen frame in time.")]
