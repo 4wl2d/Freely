@@ -38,6 +38,13 @@ pub use freely_storage::GROK_RUN_PROFILE_HEADER as PROFILE_HEADER;
 
 pub const DISABLED_TOOLS: &str = "bash,run_terminal_cmd,run_terminal_command,read_file,search_replace,list_dir,grep,kill_command_or_subagent,todo_write,get_command_or_subagent_output,spawn_subagent,scheduler_create,scheduler_delete,scheduler_list,monitor,search_tool,use_tool,workflow,enter_plan_mode,exit_plan_mode,ask_user_question,image_gen,image_edit,image_to_video,reference_to_video,write,Agent";
 
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(5);
+#[cfg(target_os = "macos")]
+const FORCE_EXIT_CONFIRMATION: Duration = Duration::from_millis(250);
+
 /// Only public answer deltas are forwarded. Tools/MCPs must be empty in `system/init`.
 #[derive(Debug, Default)]
 pub struct GrokBuildStreamParser {
@@ -536,10 +543,8 @@ impl GrokBuildRuntime {
                 }
             }
 
-            let run_dir = self.create_temp_workspace()?;
-            let home = run_dir.0.join("home");
-            let work = run_dir.0.join("work");
-            let profile = run_dir.0.join("freely.md");
+            let mut run_dir = self.create_temp_workspace()?;
+            let profile = run_dir.path.join("freely.md");
             write_private_file(
                 &profile,
                 format!("{PROFILE_HEADER}{}", request.trusted_instructions).as_bytes(),
@@ -557,7 +562,7 @@ impl GrokBuildRuntime {
                     "mimeType": img.format.mime_type(),
                 }));
             }
-            let prompt_path = run_dir.0.join("prompt.json");
+            let prompt_path = run_dir.path.join("prompt.json");
             let prompt_bytes =
                 serde_json::to_vec(&blocks).map_err(|_| GrokBuildError::InvalidResponse)?;
             write_private_file(&prompt_path, &prompt_bytes)?;
@@ -588,7 +593,7 @@ impl GrokBuildRuntime {
             let mut parser = GrokBuildStreamParser::default();
             self.check_desktop_account(true)?;
             let code = self
-                .run_in_workspace(&home, &work, &args, deadline, output, |line| {
+                .run_in_workspace(&mut run_dir, &args, deadline, output, |line| {
                     let events = parser.consume(line)?;
                     for ev in events {
                         receive(ev)?;
@@ -680,10 +685,8 @@ impl GrokBuildRuntime {
     where
         F: FnMut(&[u8]) -> Result<(), LlmError>,
     {
-        let dir = self.create_temp_workspace()?;
-        let home = dir.0.join("home");
-        let work = dir.0.join("work");
-        self.run_in_workspace(&home, &work, args, deadline, output, on_line)
+        let mut dir = self.create_temp_workspace()?;
+        self.run_in_workspace(&mut dir, args, deadline, output, on_line)
             .await
     }
 
@@ -710,9 +713,12 @@ impl GrokBuildRuntime {
         #[cfg(not(target_os = "windows"))]
         create_subdirectory(&dir)?;
 
-        let dir = TempDirGuard(dir);
-        let home = dir.0.join("home");
-        let work = dir.0.join("work");
+        let dir = TempDirGuard {
+            path: dir,
+            removal_allowed: true,
+        };
+        let home = dir.path.join("home");
+        let work = dir.path.join("work");
         create_subdirectory(&home)?;
         create_subdirectory(&work)?;
         write_private_file(
@@ -724,8 +730,7 @@ impl GrokBuildRuntime {
 
     async fn run_in_workspace<F>(
         &self,
-        home: &Path,
-        work: &Path,
+        workspace: &mut TempDirGuard,
         args: &[String],
         deadline: Instant,
         output: Option<&RequestOutput>,
@@ -743,11 +748,12 @@ impl GrokBuildRuntime {
         let inherited = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect();
-        let env = Self::sanitized_environment(home, &self.auth_file, &inherited);
+        let env =
+            Self::sanitized_environment(&workspace.path.join("home"), &self.auth_file, &inherited);
         let mut command = Command::new(&self.executable);
         command
             .args(args)
-            .current_dir(work)
+            .current_dir(workspace.path.join("work"))
             .env_clear()
             .envs(env)
             .stdin(Stdio::null())
@@ -759,6 +765,18 @@ impl GrokBuildRuntime {
         #[cfg(target_os = "windows")]
         platform::prepare_command(&mut command);
 
+        #[cfg(target_os = "macos")]
+        let mut child = {
+            // Keep launch separate from async pipe registration so a launch
+            // failure cannot leave the staged request behind.
+            let child = command
+                .as_std_mut()
+                .spawn()
+                .map_err(|_| GrokBuildError::NotInstalled)?;
+            workspace.removal_allowed = false;
+            MacGrokChild(Some(child))
+        };
+        #[cfg(not(target_os = "macos"))]
         let mut child = command.spawn().map_err(|_| GrokBuildError::NotInstalled)?;
         #[cfg(unix)]
         let mut process_group = UnixProcessGroup(child.id().map(|pid| pid as libc::pid_t));
@@ -770,15 +788,27 @@ impl GrokBuildRuntime {
                 return Err(error.into());
             }
         };
+        #[cfg(target_os = "macos")]
+        let stdout = child.stdout();
+        #[cfg(not(target_os = "macos"))]
         let stdout = child.stdout.take().ok_or(GrokBuildError::InvalidResponse)?;
 
         let run = async {
+            #[cfg(target_os = "macos")]
+            let stdout = stdout?;
             read_bounded_output(BufReader::new(stdout), on_line).await?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|_| GrokBuildError::InvalidResponse)?;
-            Ok(status.code().unwrap_or(1))
+            #[cfg(target_os = "macos")]
+            {
+                process_group.wait_for_leader().await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|_| GrokBuildError::InvalidResponse)?;
+                Ok(status.code().unwrap_or(1))
+            }
         };
         let result = tokio::select! {
             biased;
@@ -788,7 +818,13 @@ impl GrokBuildRuntime {
             }
         };
 
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        let result = {
+            let (result, group_retired) = process_group.finish(&mut child, result, deadline).await;
+            workspace.removal_allowed = group_retired;
+            result
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
         if result.is_err() {
             process_group.terminate(&mut child).await;
         } else {
@@ -859,11 +895,82 @@ async fn read_bounded_output(
     }
 }
 
-struct TempDirGuard(PathBuf);
+struct TempDirGuard {
+    path: PathBuf,
+    removal_allowed: bool,
+}
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.removal_allowed {
+            let _ = fs::remove_dir_all(&self.path);
+        } else {
+            freely_diag::record(
+                DiagnosticName::GrokWorkspaceCleanupIncomplete,
+                DiagnosticLevel::Warning,
+                DiagnosticScope::default(),
+                &[],
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacGrokChild(Option<std::process::Child>);
+
+#[cfg(target_os = "macos")]
+impl MacGrokChild {
+    fn id(&self) -> Option<u32> {
+        self.0.as_ref().map(std::process::Child::id)
+    }
+
+    fn stdout(&mut self) -> Result<tokio::process::ChildStdout, GrokBuildError> {
+        let pipe = self
+            .0
+            .as_mut()
+            .and_then(|child| child.stdout.take())
+            .ok_or(GrokBuildError::InvalidResponse)?;
+        tokio::process::ChildStdout::from_std(pipe).map_err(|_| GrokBuildError::InvalidResponse)
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let child = self.0.as_mut().expect("the Grok child is owned until drop");
+        loop {
+            if let Some(status) = try_wait_macos_child(child)? {
+                return Ok(status);
+            }
+            tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacGrokChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if matches!(try_wait_macos_child(&mut child), Ok(None)) {
+            // The group guard signals first. Retain the direct child handle
+            // through reaping even when the request future is aborted.
+            let _ = child.kill();
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_wait_macos_child(
+    child: &mut std::process::Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    loop {
+        match child.try_wait() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
@@ -879,6 +986,76 @@ impl UnixProcessGroup {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn wait_for_leader(&self) -> Result<(), LlmError> {
+        let pid = self.0.ok_or(GrokBuildError::InvalidResponse)?;
+        while !macos_child_exited(pid).map_err(|_| GrokBuildError::InvalidResponse)? {
+            tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn finish(
+        &mut self,
+        child: &mut MacGrokChild,
+        request: Result<(), LlmError>,
+        deadline: Instant,
+    ) -> (Result<i32, LlmError>, bool) {
+        let Some(pid) = self.0 else {
+            return (
+                request.and(Err(GrokBuildError::InvalidResponse.into())),
+                false,
+            );
+        };
+        let cleanup_deadline = if request.is_err() {
+            let stop_deadline = Instant::now() + TERMINATE_GRACE;
+            if macos_child_exited(pid).is_ok_and(|exited| !exited) {
+                self.signal(libc::SIGTERM);
+                // Leave time to reap and confirm the group after a forced exit.
+                let term_deadline = stop_deadline - FORCE_EXIT_CONFIRMATION;
+                let _ = tokio::time::timeout_at(term_deadline.into(), self.wait_for_leader()).await;
+            }
+            stop_deadline
+        } else {
+            deadline.min(Instant::now() + TERMINATE_GRACE)
+        };
+        // The unreaped leader reserves this process-group ID for the final signal.
+        if macos_child_exited(pid).is_err() {
+            self.0 = None;
+            return (
+                request.and(Err(GrokBuildError::InvalidResponse.into())),
+                false,
+            );
+        }
+        self.signal(libc::SIGKILL);
+        self.0 = None;
+        let retire = async {
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| GrokBuildError::InvalidResponse)?;
+            loop {
+                // After reaping, probe only. A reused group can delay cleanup but
+                // cannot make a surviving member of our original group disappear.
+                if unsafe { libc::kill(-pid, 0) } == -1 {
+                    match std::io::Error::last_os_error().raw_os_error() {
+                        Some(libc::ESRCH) => return Ok(status.code().unwrap_or(1)),
+                        Some(libc::EPERM) => {}
+                        _ => return Err(GrokBuildError::InvalidResponse.into()),
+                    }
+                }
+                tokio::time::sleep(PROCESS_POLL_INTERVAL).await;
+            }
+        };
+        let retirement = tokio::time::timeout_at(cleanup_deadline.into(), retire)
+            .await
+            .unwrap_or_else(|_| Err(GrokBuildError::TimedOut.into()));
+        let group_retired = retirement.is_ok();
+        (request.and(retirement), group_retired)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     async fn terminate(&mut self, child: &mut tokio::process::Child) {
         let Some(pid) = self.0 else {
             let _ = child.kill().await;
@@ -888,7 +1065,7 @@ impl UnixProcessGroup {
         // Observe the leader's exit without reaping it. Its process-group ID stays
         // reserved until any remaining group members have been killed.
         let mut exit = tokio::task::spawn_blocking(move || observe_unix_exit(pid));
-        let grace = tokio::time::timeout(Duration::from_secs(2), &mut exit).await;
+        let grace = tokio::time::timeout(TERMINATE_GRACE, &mut exit).await;
         self.signal(libc::SIGKILL);
         if grace.is_err() {
             let _ = exit.await;
@@ -898,7 +1075,31 @@ impl UnixProcessGroup {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn macos_child_exited(pid: libc::pid_t) -> std::io::Result<bool> {
+    // waitid reports exit without releasing the leader PID. WNOHANG lets the
+    // request deadline and the cancellation path interrupt the wait.
+    let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut status,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { status.si_pid() } == pid);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn observe_unix_exit(pid: libc::pid_t) {
     let mut status = std::mem::MaybeUninit::uninit();
     loop {
@@ -1126,7 +1327,7 @@ mod desktop_account_tests {
         ]
         .into();
         let run = runtime.create_temp_workspace().unwrap();
-        let run_home = run.0.join("home");
+        let run_home = run.path.join("home");
         let env =
             GrokBuildRuntime::sanitized_environment(&run_home, &runtime.auth_file, &inherited);
         assert_eq!(

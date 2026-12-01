@@ -936,6 +936,140 @@ async fn grok_wait_deadline_covers_child_that_closed_stdout() {
     assert_eq!(fs::read_dir(&runtime.temporary_root).unwrap().count(), 0);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn grok_retires_descendant_after_the_leader_exits_successfully() {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("grok");
+    fs::write(
+        &script,
+        "#!/bin/sh\n/bin/sleep 10 <../home/config.toml >/dev/null 2>&1 &\nprintf '%s\\n' \"$$\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = GrokBuildRuntime::new(
+        script,
+        dir.path().join("auth.json"),
+        dir.path().join("runs"),
+    );
+    let mut group = None;
+    let status = runtime
+        .run_process(&[], Duration::from_secs(5), |line| {
+            group = Some(
+                std::str::from_utf8(line)
+                    .unwrap()
+                    .parse::<libc::pid_t>()
+                    .unwrap(),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let group = group.unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(fs::read_dir(&runtime.temporary_root).unwrap().count(), 0);
+    // Probe the fixture's process group without delivering a signal.
+    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn grok_discards_staged_request_when_the_cli_cannot_start() {
+    for retire_launcher in ["/bin/rm -f", "/bin/chmod 600"] {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("grok");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n{retire_launcher} \"$0\" || exit 1\nprintf 'You are logged in with grok.com.\\n * grok-4.6\\n'\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = GrokBuildRuntime::new(
+            script,
+            dir.path().join("auth.json"),
+            dir.path().join("runs"),
+        );
+        let result = runtime
+            .generate(
+                &LlmRequest::new("Synthetic instruction", "Synthetic context", 50, "session"),
+                &XaiConfiguration::default(),
+                |_| Ok(()),
+            )
+            .await;
+        assert_eq!(
+            result,
+            Err(LlmError::GrokBuild(GrokBuildError::NotInstalled))
+        );
+        assert_eq!(fs::read_dir(&runtime.temporary_root).unwrap().count(), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn grok_aborted_owner_reaps_the_child_and_retains_the_unconfirmed_workspace() {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("grok");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\"\nexec /bin/sleep 20\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let runs = dir.path().join("runs");
+    let runtime = GrokBuildRuntime::new(script, dir.path().join("auth.json"), runs.clone());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let request = tokio::spawn(async move {
+        let mut started = Some(started);
+        runtime
+            .run_process(&[], Duration::from_secs(10), |line| {
+                let pid = std::str::from_utf8(line)
+                    .unwrap()
+                    .parse::<libc::pid_t>()
+                    .unwrap();
+                started.take().unwrap().send(pid).unwrap();
+                Ok(())
+            })
+            .await
+    });
+    let pid = tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let mut status = std::mem::MaybeUninit::uninit();
+            // WNOWAIT observes exit but leaves reaping to the production owner.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    status.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the aborted request's child was not reaped");
+    assert_eq!(fs::read_dir(runs).unwrap().count(), 1);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn grok_cancel_all_waits_for_subprocess_and_removes_private_workspace() {
@@ -949,8 +1083,9 @@ async fn grok_cancel_all_waits_for_subprocess_and_removes_private_workspace() {
             "  printf 'You are logged in with grok.com.\\n * grok-4.6\\n'\n",
             "  exit 0\n",
             "fi\n",
+            "trap '' TERM\n",
             "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[]}'\n",
-            "exec /bin/sleep 60\n",
+            "while :; do /bin/sleep 20; done\n",
         ),
     ).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
@@ -981,11 +1116,13 @@ async fn grok_cancel_all_waits_for_subprocess_and_removes_private_workspace() {
         );
     }
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let started_cancelling = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), async {
         tokio::join!(provider.cancel_all(), provider.cancel_all());
     })
     .await
     .unwrap();
+    assert!(started_cancelling.elapsed() >= Duration::from_secs(1));
     assert_eq!(fs::read_dir(runs).unwrap().count(), 0);
     assert_eq!(stream.recv().await, Some(Err(LlmError::Cancelled)));
     assert!(stream.recv().await.is_none());

@@ -104,6 +104,8 @@ pub enum DiagnosticName {
     GenerationCancelled,
     #[serde(rename = "llm.generation_failed")]
     GenerationFailed,
+    #[serde(rename = "llm.grok_workspace_cleanup_incomplete")]
+    GrokWorkspaceCleanupIncomplete,
     #[serde(rename = "network.request_cancelled")]
     RequestCancelled,
     #[serde(rename = "network.request_started")]
@@ -180,6 +182,7 @@ impl DiagnosticName {
             Self::GenerationIncomplete => "llm.generation_incomplete",
             Self::GenerationCancelled => "llm.generation_cancelled",
             Self::GenerationFailed => "llm.generation_failed",
+            Self::GrokWorkspaceCleanupIncomplete => "llm.grok_workspace_cleanup_incomplete",
             Self::RequestCancelled => "network.request_cancelled",
             Self::RequestStarted => "network.request_started",
             Self::ResponseReceived => "network.response_received",
