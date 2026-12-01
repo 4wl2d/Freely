@@ -140,7 +140,7 @@ impl XaiResponsesProvider {
                 .map_err(catalog_transport_error)?;
             let mut response = client
                 .get(endpoint)
-                .bearer_auth(key)
+                .bearer_auth(&key)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CACHE_CONTROL, "no-store")
                 .send()
@@ -171,7 +171,11 @@ impl XaiResponsesProvider {
                 }
                 body.extend_from_slice(&chunk);
             }
-            decode_catalog(&body)
+            let models = decode_catalog(&body)?;
+            if models.iter().any(|id| id.contains(key.as_str())) {
+                return Err(XaiCatalogError::MalformedCatalog);
+            }
+            Ok(models)
         })
         .await
         .map_err(|_| XaiCatalogError::TimedOut)?

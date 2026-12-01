@@ -265,6 +265,8 @@ impl Connection {
                 if model.kind != "model"
                     || !valid_identifier(&model.id, 256)
                     || !valid_identifier(&model.display_name, 1_024)
+                    || model.id.contains(key.as_str())
+                    || model.display_name.contains(key.as_str())
                     || !seen.insert(model.id.clone())
                 {
                     return Err(AnthropicError::MalformedCatalog);

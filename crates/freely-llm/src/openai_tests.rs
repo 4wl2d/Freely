@@ -109,6 +109,10 @@ async fn openai_catalog_uses_the_selected_api_key_and_keeps_order_and_exact_ids(
                 json!({"object": "list", "data": [{"id": MODEL}, {"id": MODEL}]}),
                 Err(OpenAiError::MalformedCatalog),
             ),
+            (
+                json!({"object": "list", "data": [{"id": format!("reflected-{API_KEY}")}]}),
+                Err(OpenAiError::MalformedCatalog),
+            ),
         ];
         for (body, result) in data {
             let listener = listen().await;

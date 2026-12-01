@@ -141,7 +141,7 @@ impl OpenAiResponsesProvider {
                 .map_err(|_| OpenAiError::InvalidConfiguration)?;
             let mut response = client
                 .get(url)
-                .bearer_auth(key)
+                .bearer_auth(&key)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CACHE_CONTROL, "no-store")
                 .send()
@@ -178,7 +178,11 @@ impl OpenAiResponsesProvider {
                 }
                 body.extend_from_slice(&chunk);
             }
-            parse_catalog(&body)
+            let models = parse_catalog(&body)?;
+            if models.iter().any(|id| id.contains(key.as_str())) {
+                return Err(OpenAiError::MalformedCatalog);
+            }
+            Ok(models)
         })
         .await
         .map_err(|_| OpenAiError::TimedOut)?

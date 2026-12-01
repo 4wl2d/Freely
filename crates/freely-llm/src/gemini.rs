@@ -242,6 +242,12 @@ impl Connection {
 
     async fn models(&self) -> Result<Vec<GeminiModel>, GeminiError> {
         let key = self.key().await?;
+        let reflects_key = |value: &str| {
+            value
+                .as_bytes()
+                .windows(key.as_bytes().len())
+                .any(|part| part == key.as_bytes())
+        };
         let mut cursor = None::<String>;
         let mut seen_cursors = HashSet::new();
         let mut seen_ids = HashSet::new();
@@ -271,6 +277,7 @@ impl Connection {
             for model in page.models {
                 if !model.name.starts_with("models/")
                     || model_id(&model.name).is_none()
+                    || reflects_key(&model.name)
                     || !seen_ids.insert(model.name.clone())
                 {
                     return Err(GeminiError::MalformedCatalog);
@@ -282,7 +289,10 @@ impl Connection {
                         .display_name
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| model.name.clone());
-                    if display_name.len() > 512 || display_name.chars().any(char::is_control) {
+                    if display_name.len() > 512
+                        || display_name.chars().any(char::is_control)
+                        || reflects_key(&display_name)
+                    {
                         return Err(GeminiError::MalformedCatalog);
                     }
                     models.push(GeminiModel {
@@ -296,6 +306,7 @@ impl Connection {
             };
             if next.len() > 4_096
                 || next.chars().any(char::is_control)
+                || reflects_key(&next)
                 || !seen_cursors.insert(next.clone())
             {
                 return Err(GeminiError::MalformedCatalog);
