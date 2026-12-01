@@ -18,9 +18,10 @@ use freely_platform_win::{
 use freely_storage::{DesktopSettings, DesktopSettingsStore, SystemAudioScope};
 use freely_stt::ModelInstallError;
 use gpui::{
-    prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, Entity, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    point, prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, Entity, Pixels,
+    ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::{model_bytes, prepare_models, Meeting};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,15 @@ use text_field::{SubmitQuestion, TextField};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::{Builder, Handle};
 use windows::core::{w, PCWSTR};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, ShowWindowAsync, MB_ICONERROR, MB_OK, SW_RESTORE,
+};
+
+const PANEL_SIZE: Size<Pixels> = size(px(520.0), px(360.0));
+const COMPACT_SIZE: Size<Pixels> = size(px(480.0), px(108.0));
+const MIN_WIDTH: Pixels = px(360.0);
+const MIN_PANEL_HEIGHT: Pixels = px(280.0);
 
 pub fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -101,15 +110,13 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
     Application::new().run(move |cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(520.0), px(360.0)),
-                cx,
+                None, PANEL_SIZE, cx,
             ))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Freely".into()),
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(360.0), px(280.0))),
+            window_min_size: Some(size(MIN_WIDTH, COMPACT_SIZE.height)),
             ..Default::default()
         };
         let handle = match cx.open_window(options, |window, cx| {
@@ -172,14 +179,23 @@ enum UpdateCheck {
 struct LiveMeeting {
     meeting: Arc<Meeting>,
     status: SessionStatusSlice,
+    system_audio_name: Option<String>,
     transcript: TranscriptSlice,
     answer: AnswerSlice,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
     question: Option<QuestionComposer>,
     last_request: Option<AnswerRequest>,
+    expanded: bool,
+    panel_scroll: ScrollHandle,
     confirm_end: bool,
     saving: bool,
+}
+
+impl LiveMeeting {
+    fn is_compact(&self) -> bool {
+        !self.expanded && !self.confirm_end
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +292,7 @@ struct SetupWindow {
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
     smoke_color: Option<u32>,
+    expanded_size: Size<Pixels>,
 }
 
 impl SetupWindow {
@@ -286,6 +303,7 @@ impl SetupWindow {
             window,
             answer_setup: None,
             smoke_color,
+            expanded_size: PANEL_SIZE,
         };
         setup.prepare_model(false, cx);
         setup.reload_sources(cx);
@@ -318,13 +336,13 @@ impl SetupWindow {
         cx.notify();
     }
 
-    fn may_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(desktop) = self.desktop.as_mut() else {
             return true;
         };
         if desktop.stopping || desktop.meeting.is_some() {
             desktop.close_after_stop = Some(window.window_handle());
-            self.offer_end(cx);
+            self.offer_end(window, cx);
             return false;
         }
         true
@@ -467,7 +485,7 @@ impl SetupWindow {
         });
     }
 
-    fn start_meeting(&mut self, cx: &mut Context<Self>) {
+    fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.answer_setup.is_some() {
             return;
         }
@@ -491,6 +509,15 @@ impl SetupWindow {
         let local_answer = desktop.settings.local_answer.clone();
         let api_answer = desktop.settings.api_answer.clone();
         let has_answers = local_answer.is_some() || api_answer.is_some();
+        let audio = &desktop.settings.preferences.audio;
+        let system_audio_name = audio
+            .application_bundle_id
+            .as_deref()
+            .filter(|_| {
+                audio.system_audio_enabled && audio.system_scope == SystemAudioScope::Application
+            })
+            .and_then(|id| desktop.applications.iter().find(|app| app.id == id))
+            .map(|app| app.name.clone());
         let meeting = Meeting::start(
             Arc::new(NativeCapture::default()),
             engine,
@@ -528,35 +555,47 @@ impl SetupWindow {
         desktop.meeting = Some(LiveMeeting {
             meeting,
             status: status.borrow_and_update().clone(),
+            system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
             answer: answer.borrow_and_update().clone(),
             has_answers,
             hotkey,
             question,
             last_request: None,
+            expanded: false,
+            panel_scroll: ScrollHandle::new(),
             confirm_end: false,
             saving: false,
         });
+        self.remember_expanded_size(window);
+        resize_to_compact(window);
         if let Some(mut receiver) = receiver {
             let owner = owner.clone();
+            let window = self.window;
             cx.spawn(async move |this, cx| {
                 while receiver.recv().await.is_some() {
-                    let applied = this.update(cx, |this, cx| {
-                        let Some(active) = this
-                            .desktop
-                            .as_ref()
-                            .and_then(|desktop| desktop.meeting.as_ref())
-                        else {
-                            return None;
-                        };
-                        if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
-                            return None;
-                        }
-                        this.request_quick_action(QuickAction::Hint, cx);
-                        Some(this.window)
+                    let applied = window.update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            let Some(active) = this
+                                .desktop
+                                .as_ref()
+                                .and_then(|desktop| desktop.meeting.as_ref())
+                            else {
+                                return false;
+                            };
+                            if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
+                                return false;
+                            }
+                            if !active.confirm_end {
+                                this.show_hint(window, cx);
+                                window.activate_window();
+                            }
+                            true
+                        })
                     });
-                    let Ok(Some(window)) = applied else { break };
-                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                    if !matches!(applied, Ok(Ok(true))) {
+                        break;
+                    }
                 }
                 let _ = this.update(cx, |this, cx| {
                     let Some(active) = this
@@ -605,6 +644,55 @@ impl SetupWindow {
         })
         .detach();
         cx.notify();
+    }
+
+    fn remember_expanded_size(&mut self, window: &Window) {
+        let normal_size = window.window_bounds().get_bounds().size;
+        self.expanded_size = size(
+            normal_size.width.max(MIN_WIDTH),
+            normal_size.height.max(MIN_PANEL_HEIGHT),
+        );
+    }
+
+    fn expand_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .filter(|active| active.is_compact())
+        {
+            active.expanded = true;
+            window.resize(self.expanded_size);
+            cx.notify();
+        }
+    }
+
+    fn collapse_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .filter(|active| active.expanded && !active.confirm_end && !active.saving)
+        {
+            active.expanded = false;
+            self.remember_expanded_size(window);
+            resize_to_compact(window);
+            cx.notify();
+        }
+    }
+
+    fn show_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .filter(|active| active.has_answers && !active.confirm_end)
+        else {
+            return;
+        };
+        active.panel_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.expand_meeting(window, cx);
+        self.request_quick_action(QuickAction::Hint, cx);
     }
 
     fn end_meeting(&mut self, cx: &mut Context<Self>) {
@@ -730,22 +818,28 @@ impl SetupWindow {
         self.save_meeting_file(MeetingFile::Transcript, false, false, cx);
     }
 
-    fn offer_end(&mut self, cx: &mut Context<Self>) {
+    fn offer_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = self
             .desktop
             .as_mut()
             .and_then(|desktop| desktop.meeting.as_mut())
         {
+            if active.is_compact() {
+                window.resize(self.expanded_size);
+            }
             active.confirm_end = true;
             cx.notify();
         }
     }
 
-    fn continue_meeting(&mut self, cx: &mut Context<Self>) {
+    fn continue_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(desktop) = self.desktop.as_mut() {
             if let Some(active) = desktop.meeting.as_mut().filter(|meeting| !meeting.saving) {
                 active.confirm_end = false;
                 desktop.close_after_stop = None;
+                if active.is_compact() {
+                    resize_to_compact(window);
+                }
                 cx.notify();
             }
         }
@@ -866,6 +960,19 @@ impl SetupWindow {
         })
         .detach();
     }
+}
+
+fn resize_to_compact(window: &mut Window) {
+    if window.is_maximized() {
+        // GPUI's Windows zoom API only maximizes. Queue restore before the resize.
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                // The handle is borrowed from the live GPUI window for this call.
+                let _ = unsafe { ShowWindowAsync(HWND(handle.hwnd.get() as *mut _), SW_RESTORE) };
+            }
+        }
+    }
+    window.resize(COMPACT_SIZE);
 }
 
 fn format_summary(period: freely_core::MeetingPeriod, answer: &str, markdown: bool) -> String {

@@ -3,7 +3,7 @@ use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
 };
-use freely_app::QuickAction;
+use freely_app::{QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_storage::{InterfaceLanguage, SystemAudioScope};
@@ -76,6 +76,17 @@ impl Style {
         emphasis: bool,
         apply: impl Fn(&mut SetupWindow, &mut Context<SetupWindow>) + Clone + 'static,
     ) -> Stateful<Div> {
+        self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
+    }
+
+    fn window_control(
+        self,
+        cx: &Context<SetupWindow>,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        emphasis: bool,
+        apply: impl Fn(&mut SetupWindow, &mut Window, &mut Context<SetupWindow>) + Clone + 'static,
+    ) -> Stateful<Div> {
         let key = apply.clone();
         div()
             .id(id)
@@ -90,8 +101,8 @@ impl Style {
             .hover(move |style| style.bg(rgb(self.canvas)))
             .focus(move |style| style.border_color(rgb(self.accent)).bg(rgb(self.canvas)))
             .child(text.into())
-            .on_click(cx.listener(move |this, _, _, cx| apply(this, cx)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| apply(this, window, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let modifiers = event.keystroke.modifiers;
                 if !modifiers.control
                     && !modifiers.alt
@@ -100,7 +111,7 @@ impl Style {
                     && matches!(event.keystroke.key.as_str(), "enter" | "space")
                 {
                     cx.stop_propagation();
-                    key(this, cx);
+                    key(this, window, cx);
                 }
             }))
     }
@@ -121,6 +132,21 @@ impl Style {
             _ => self.t("Off", "Выкл."),
         }
     }
+
+    fn meeting_phase(self, status: &SessionStatusSlice) -> &'static str {
+        match status.phase {
+            SessionPhase::Preparing => self.t("Starting audio…", "Подключаем звук…"),
+            SessionPhase::Running
+                if status.sources.values().any(|s| *s == SourceStatus::Running) =>
+            {
+                self.t("Listening", "Слушаю")
+            }
+            SessionPhase::Recovering => self.t("Reconnecting audio…", "Восстанавливаем звук…"),
+            SessionPhase::Paused => self.t("Paused", "Пауза"),
+            SessionPhase::Stopping => self.t("Ending…", "Завершаем…"),
+            _ => self.t("No active sources", "Нет активных источников"),
+        }
+    }
 }
 
 impl Render for SetupWindow {
@@ -132,10 +158,17 @@ impl Render for SetupWindow {
                 d.settings.interface_language
             });
         let style = Style::new(window, language);
+        let live = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref());
+        let compact = live.is_some_and(LiveMeeting::is_compact);
+        let confirming_end = live.is_some_and(|live| live.confirm_end);
 
-        let screen = match self.desktop.as_ref() {
-            Some(desktop) => render_desktop(desktop, self.answer_setup.as_ref(), style, cx),
-            None => div()
+        let screen = match (self.desktop.as_ref(), live) {
+            (_, Some(live)) if compact => render_compact_meeting(live, style, cx),
+            (Some(desktop), _) => render_desktop(desktop, self.answer_setup.as_ref(), style, cx),
+            (None, _) => div()
                 .child(
                     div()
                         .text_xl()
@@ -152,11 +185,22 @@ impl Render for SetupWindow {
             .text_color(rgb(style.ink))
             .child(
                 div()
-                    .id("meeting-panel")
+                    .id(if compact {
+                        "meeting-bar"
+                    } else if confirming_end {
+                        "end-confirmation"
+                    } else {
+                        "meeting-panel"
+                    })
                     .tab_group()
                     .size_full()
                     .overflow_y_scroll()
-                    .p_6()
+                    .when(compact, |panel| panel.px_3().py_2())
+                    .when(!compact, |panel| panel.p_6())
+                    .when_some(
+                        live.filter(|_| !compact && !confirming_end),
+                        |panel, live| panel.track_scroll(&live.panel_scroll),
+                    )
                     .child(screen)
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "tab" {
@@ -331,7 +375,7 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
                 )),
         )
         .when(desktop.can_start(), |container| {
-            container.child(style.control(
+            container.child(style.window_control(
                 cx,
                 "start",
                 style.t("Start meeting", "Начать встречу"),
@@ -746,26 +790,100 @@ fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) ->
     card
 }
 
+fn elapsed_label(status: &SessionStatusSlice) -> String {
+    let elapsed = status.elapsed_seconds.max(0.0) as u64;
+    format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
+}
+
+fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let status = &live.status;
+    let mic_status = style.source_status(status.sources.get(&AudioSource::LocalUser));
+    let computer_status = style.source_status(status.sources.get(&AudioSource::SystemAudio));
+    let computer_label = live
+        .system_audio_name
+        .as_deref()
+        .unwrap_or_else(|| style.t("PC audio", "Звук ПК"));
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(style.meeting_phase(status)),
+                )
+                .child(elapsed_label(status)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    style
+                        .muted(format!(
+                            "{} · {mic_status}",
+                            style.source_name(AudioSource::LocalUser),
+                        ))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(style.muted(computer_label.to_owned()).min_w_0().truncate())
+                        .child(style.muted(format!("· {computer_status}")).flex_none()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .text_sm()
+                .when(
+                    live.has_answers
+                        && matches!(
+                            status.phase,
+                            SessionPhase::Running | SessionPhase::Recovering
+                        ),
+                    |actions| {
+                        actions.child(style.window_control(
+                            cx,
+                            "compact-hint",
+                            style.t("Hint", "Подсказать"),
+                            true,
+                            SetupWindow::show_hint,
+                        ))
+                    },
+                )
+                .child(style.window_control(
+                    cx,
+                    "expand-meeting",
+                    style.t("Expand", "Развернуть"),
+                    false,
+                    SetupWindow::expand_meeting,
+                ))
+                .child(style.window_control(
+                    cx,
+                    "compact-end",
+                    style.t("End", "Завершить"),
+                    false,
+                    SetupWindow::offer_end,
+                )),
+        )
+}
+
 fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
     if live.confirm_end {
         return render_end_confirmation(live, style, cx);
     }
     let status = &live.status;
-    let elapsed = status.elapsed_seconds.max(0.0) as u64;
-    let phase = match status.phase {
-        SessionPhase::Preparing => style.t("Starting audio…", "Подключаем звук…"),
-        SessionPhase::Running
-            if status
-                .sources
-                .values()
-                .any(|source| *source == SourceStatus::Running) =>
-        {
-            style.t("Listening", "Слушаю")
-        }
-        SessionPhase::Paused => style.t("Paused", "Пауза"),
-        SessionPhase::Stopping => style.t("Ending…", "Завершаем…"),
-        _ => style.t("No active sources", "Нет активных источников"),
-    };
     let pause_label = if status.phase == SessionPhase::Paused {
         style.t("Resume", "Продолжить")
     } else {
@@ -784,9 +902,24 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                     div()
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(phase),
+                        .child(style.meeting_phase(status)),
                 )
-                .child(format!("{:02}:{:02}", elapsed / 60, elapsed % 60)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(elapsed_label(status))
+                        .when(!live.saving, |actions| {
+                            actions.child(style.window_control(
+                                cx,
+                                "collapse-meeting",
+                                style.t("Collapse", "Свернуть"),
+                                false,
+                                SetupWindow::collapse_meeting,
+                            ))
+                        }),
+                ),
         )
         .child(render_answer(live, style, cx))
         .child(
@@ -839,7 +972,7 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                         ))
                     },
                 )
-                .child(style.control(
+                .child(style.window_control(
                     cx,
                     "end",
                     style.t("End meeting", "Завершить встречу"),
@@ -942,7 +1075,7 @@ fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupW
                 true,
                 SetupWindow::end_meeting,
             ))
-            .child(style.control(
+            .child(style.window_control(
                 cx,
                 "end-continue",
                 style.t("Continue meeting", "Продолжить встречу"),
