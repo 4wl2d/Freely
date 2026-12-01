@@ -324,8 +324,8 @@ fn render_display_share_confirmation(
             )))
         })
         .child(style.muted(style.t(
-            "You can also use End Freely Display Sharing and then Show Freely in the Start menu.",
-            "Также можно выбрать «End Freely Display Sharing», затем «Show Freely» в меню «Пуск».",
+            "You can also use Freely End Display Sharing and then Freely Show in the Start menu.",
+            "Также можно выбрать «Freely End Display Sharing», затем «Freely Show» в меню «Пуск».",
         )))
         .when_some(owner.notice, |card, notice| {
             card.child(style.muted(display_privacy_notice(style, notice)))

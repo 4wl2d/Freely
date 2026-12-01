@@ -627,6 +627,23 @@ impl Host {
             .as_ref()
             .filter(|session| !session.end_requested)
         {
+            let asks_for_answer = matches!(
+                &command,
+                SessionCommand::Ask { .. } | SessionCommand::QuickAction { .. }
+            );
+            if asks_for_answer
+                && (session.screen_revoke_pending
+                    || session.screen_owner.is_some_and(|owner| {
+                        self.shell.display_share() != DisplayShare::Inactive
+                            || self.panel.as_ref().is_none_or(|panel| {
+                                panel.revision != owner || !panel.visible || panel.closing.is_some()
+                            })
+                    }))
+            {
+                self.error =
+                    Some("Freely is revoking screen context. Try the question again.".into());
+                return;
+            }
             match session.process.send(command) {
                 Ok(true) => {}
                 Ok(false) => self.error = Some("Freely session is busy".into()),

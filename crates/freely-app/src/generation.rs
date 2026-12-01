@@ -1569,19 +1569,44 @@ impl GenerationCoordinator {
     }
 
     pub fn needs_screen(question: &str) -> bool {
-        let lower = question.to_ascii_lowercase();
-        [
-            "screen",
-            "diagram",
-            "this code",
-            "shown",
-            "chart",
-            "screenshot",
-            "slide",
-            "highlighted",
-        ]
-        .iter()
-        .any(|k| lower.contains(k))
+        let lower = question.to_lowercase();
+        lower
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "screen"
+                        | "screens"
+                        | "diagram"
+                        | "diagrams"
+                        | "chart"
+                        | "charts"
+                        | "screenshot"
+                        | "screenshots"
+                        | "slide"
+                        | "slides"
+                        | "shown"
+                        | "highlighted"
+                        | "экран"
+                        | "экрана"
+                        | "экране"
+                        | "экраном"
+                        | "экраны"
+                        | "экранах"
+                ) || ["скриншот", "слайд", "диаграмм"]
+                    .iter()
+                    .any(|stem| word.starts_with(stem))
+            })
+            || [
+                "this code",
+                "этот код",
+                "этом коде",
+                "этом графике",
+                "выделено здесь",
+                "показано здесь",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
     }
 
     fn core_usage(u: LlmUsage) -> Option<TokenUsage> {

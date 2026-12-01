@@ -22,6 +22,27 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore};
 
+#[test]
+fn automatic_screen_relevance_accepts_russian_and_english_visual_references() {
+    for question in [
+        "What does this diagram show?",
+        "Why does this code return null?",
+        "Что выделено на ЭКРАНЕ?",
+        "Что меняется на этом графике?",
+        "Поясни второй слайд",
+    ] {
+        assert!(GenerationCoordinator::needs_screen(question), "{question}");
+    }
+    for question in [
+        "What is the screening schedule?",
+        "What changed in the pipeline?",
+        "Уточни график встреч",
+        "Как настраивать распознавание?",
+    ] {
+        assert!(!GenerationCoordinator::needs_screen(question), "{question}");
+    }
+}
+
 struct MockProvider {
     requests: Mutex<Vec<LlmRequest>>,
     chunks: Vec<LlmEvent>,
