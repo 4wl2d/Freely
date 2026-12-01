@@ -19,7 +19,7 @@ PLATFORMS = {
 
 
 def output(*command, directory):
-    return subprocess.check_output(command, cwd=directory, text=True).strip()
+    return subprocess.check_output(command, cwd=directory, encoding="utf-8").strip()
 
 
 def digest(path):
