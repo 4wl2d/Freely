@@ -731,6 +731,22 @@ impl SetupWindow {
         let Some(session_id) = active.status.session_id else {
             return;
         };
+        let summary_id = match kind {
+            MeetingFile::Transcript => None,
+            MeetingFile::Summary => {
+                let answer = active.meeting.slices().answer.borrow();
+                let Some(summary) = answer
+                    .presentation
+                    .displayed()
+                    .filter(|_| answer.completed_summary().is_some())
+                else {
+                    desktop.error = Some("Run Summary again before saving".into());
+                    cx.notify();
+                    return;
+                };
+                Some(summary.id())
+            }
+        };
         active.saving = true;
         let stem = match kind {
             MeetingFile::Transcript => "Freely transcript",
@@ -762,6 +778,14 @@ impl SetupWindow {
                         }
                         MeetingFile::Summary => {
                             let answer = slices.answer.borrow();
+                            if answer
+                                .presentation
+                                .displayed()
+                                .map(freely_core::AnswerState::id)
+                                != summary_id
+                            {
+                                bail!("The selected summary changed. Choose one again.");
+                            }
                             let (period, text) = answer
                                 .completed_summary()
                                 .context("Run Summary again before saving")?;
