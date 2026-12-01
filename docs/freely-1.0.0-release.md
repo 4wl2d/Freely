@@ -19,7 +19,7 @@ Run `python3 script/release_sbom.py --target aarch64-apple-darwin` on macOS or `
 
 Check clean installation and upgrade on the minimum supported client OS for every architecture. Attach the resulting runtime, permissions, provider, accessibility, presentation, timing and memory evidence to the PR candidate identified by SHA-256. A hosted Windows Server x64 smoke complements the Windows 11 x64 client run. The unsigned CI packages support build and smoke testing.
 
-Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
+Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
 
 ## Restore a previous signed version
 
