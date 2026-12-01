@@ -1,4 +1,4 @@
-use freely_storage::LocalAnswerSettings;
+use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
@@ -111,6 +111,23 @@ pub struct MeetingPreparation {
 pub struct LocalAnswerSettingsUpdate {
     pub saved: Option<LocalAnswerSettings>,
     pub durability_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_api_answer: Option<ApiAnswerSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiAnswerSettingsUpdate {
+    pub saved: Option<ApiAnswerSettings>,
+    pub durability_warning: bool,
+    /// A formerly selected credential whose metadata was durably replaced.
+    pub retired_api_answer: Option<ApiAnswerSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiAnswerSettingsFailure {
+    Rejected(String),
+    PublicationUnknown(String),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -157,6 +174,8 @@ pub enum PanelCommand {
         preparation: Option<MeetingPreparation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         local_answer: Option<LocalAnswerSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_answer: Option<ApiAnswerSettings>,
     },
     Hide {
         revision: u64,
@@ -169,6 +188,7 @@ pub enum PanelCommand {
         snapshot: SessionSnapshot,
     },
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
+    ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     TranscriptExportFailed(TranscriptExportError),
     ProbePassive,
 }
@@ -186,6 +206,7 @@ pub enum PanelEvent {
     Action(ShellAction),
     StartPrepared(MeetingPreparation),
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
+    SetApiAnswerSettings(Option<ApiAnswerSettings>),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }
@@ -259,6 +280,7 @@ pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_storage::ApiAnswerProvider;
 
     #[test]
     fn preview_show_does_not_enter_desktop_preparation() {
@@ -278,6 +300,7 @@ mod tests {
             read_message::<PanelCommand>(&mut wire.as_slice()).unwrap(),
             Some(PanelCommand::Show {
                 preparation: None,
+                api_answer: None,
                 ..
             })
         ));
@@ -298,6 +321,27 @@ mod tests {
         assert!(matches!(
             read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
             Some(PanelEvent::StartPrepared(choices)) if choices == selection
+        ));
+    }
+
+    #[test]
+    fn api_selection_ipc_round_trips_only_connection_metadata() {
+        let selection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let mut wire = Vec::new();
+        write_message(
+            &mut wire,
+            &PanelEvent::SetApiAnswerSettings(Some(selection.clone())),
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        let selection_fields = document["set_api_answer_settings"].as_object().unwrap();
+        assert_eq!(selection_fields.len(), 3);
+        assert!(selection_fields.contains_key("provider"));
+        assert!(selection_fields.contains_key("credentialId"));
+        assert!(selection_fields.contains_key("model"));
+        assert!(matches!(
+            read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
+            Some(PanelEvent::SetApiAnswerSettings(Some(decoded))) if decoded == selection
         ));
     }
 }

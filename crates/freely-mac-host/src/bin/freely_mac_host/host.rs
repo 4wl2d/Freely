@@ -10,14 +10,15 @@ use freely_mac_host::local::{
     DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
-    MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent,
-    PanelSnapshot, PassiveFocusReport, Route, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError,
+    read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
+    LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot,
+    PassiveFocusReport, Route, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    TranscriptExportError,
 };
 use freely_storage::{
-    DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings,
-    PreferencesError, ShortcutBinding, SystemAudioScope,
+    ApiAnswerSettings, DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage,
+    LocalAnswerSettings, PreferencesError, ShortcutBinding, SystemAudioScope,
 };
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
@@ -32,6 +33,8 @@ use std::time::{Duration, Instant};
 const HIDE_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_RETRY: Duration = Duration::from_millis(50);
+const ANSWER_SETTINGS_UNAVAILABLE: &str =
+    "Return to meeting preparation before changing the answer model.";
 
 enum Event {
     Request(Request, UnixStream),
@@ -89,6 +92,7 @@ struct Host {
     shell: ShellState,
     desktop_settings: Option<DesktopSettingsStore>,
     local_answer_result: Option<Result<LocalAnswerSettingsUpdate, String>>,
+    api_answer_result: Option<Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
@@ -126,6 +130,7 @@ impl Host {
             shell,
             desktop_settings,
             local_answer_result: None,
+            api_answer_result: None,
             ui_revision: 0,
             share_replies: Vec::new(),
             revision: 0,
@@ -505,18 +510,33 @@ impl Host {
         self.start_session = true;
     }
 
-    fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
-        let result = if let Some(store) = self.desktop_settings.as_ref().filter(|_| {
+    fn answer_settings_store(&self) -> Option<&DesktopSettingsStore> {
+        self.desktop_settings.as_ref().filter(|_| {
             !self.quitting
                 && !self.start_session
                 && self.session.is_none()
                 && self.shell.display_share() == DisplayShare::Inactive
-        }) {
+        })
+    }
+
+    fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
+        let result = if let Some(store) = self.answer_settings_store() {
             save_local_answer(store, connection).map_err(|error| error.to_string())
         } else {
-            Err("Return to meeting preparation before changing the answer model.".into())
+            Err(ANSWER_SETTINGS_UNAVAILABLE.into())
         };
         self.local_answer_result = Some(result);
+    }
+
+    fn set_api_answer(&mut self, connection: Option<ApiAnswerSettings>) {
+        let result = if let Some(store) = self.answer_settings_store() {
+            save_api_answer(store, connection)
+        } else {
+            Err(ApiAnswerSettingsFailure::Rejected(
+                ANSWER_SETTINGS_UNAVAILABLE.into(),
+            ))
+        };
+        self.api_answer_result = Some(result);
     }
 
     fn end(&mut self) {
@@ -611,6 +631,7 @@ impl Host {
             PanelEvent::Action(action) => self.action(action),
             PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
             PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
+            PanelEvent::SetApiAnswerSettings(connection) => self.set_api_answer(connection),
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -754,6 +775,15 @@ impl Host {
                         self.local_answer_result = None;
                     }
                 }
+                if let Some(result) = &self.api_answer_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::ApiAnswerSettingsResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        self.api_answer_result = None;
+                    }
+                }
                 if let Some(error) = panel.export_failure {
                     if panel
                         .process
@@ -783,6 +813,9 @@ impl Host {
         let local_answer = settings
             .as_ref()
             .and_then(|settings| settings.local_answer.clone());
+        let api_answer = settings
+            .as_ref()
+            .and_then(|settings| settings.api_answer.clone());
         let preparation = settings.map(meeting_preparation);
         let Some(process) = Helper::spawn(
             &self
@@ -815,9 +848,11 @@ impl Host {
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             local_answer,
+            api_answer,
         })?;
         self.session_changed = false;
         self.local_answer_result = None;
+        self.api_answer_result = None;
         Ok(())
     }
 
@@ -1052,6 +1087,11 @@ fn save_local_answer(
 ) -> Result<LocalAnswerSettingsUpdate, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
+    let retired_api_answer = if connection.is_some() {
+        settings.api_answer.take()
+    } else {
+        None
+    };
     settings.local_answer = connection.clone();
     let durability_warning = match writer.save(&settings) {
         Ok(()) => false,
@@ -1060,7 +1100,7 @@ fn save_local_answer(
             // value the next session will actually read.
             if !store
                 .read_existing()
-                .is_ok_and(|current| current.local_answer == connection)
+                .is_ok_and(|current| answer_selection_matches(&current, &settings))
             {
                 return Err(error);
             }
@@ -1070,7 +1110,60 @@ fn save_local_answer(
     Ok(LocalAnswerSettingsUpdate {
         saved: connection,
         durability_warning,
+        retired_api_answer: retired_api_answer.filter(|_| !durability_warning),
     })
+}
+
+fn save_api_answer(
+    store: &DesktopSettingsStore,
+    connection: Option<ApiAnswerSettings>,
+) -> Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
+    let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
+    let mut writer = store.open_writer().map_err(rejected)?;
+    let mut settings = store.read_existing().map_err(rejected)?;
+    let retired_api_answer = settings.api_answer.take().filter(|previous| {
+        connection
+            .as_ref()
+            .is_none_or(|next| !same_api_scope(previous, next))
+    });
+    settings.api_answer = connection.clone();
+    if connection.is_some() {
+        settings.local_answer = None;
+    }
+    let durability_warning = match writer.save(&settings) {
+        Ok(()) => false,
+        Err(error) => match store.read_existing() {
+            Ok(current) if answer_selection_matches(&current, &settings) => true,
+            Ok(current)
+                if !current
+                    .api_answer
+                    .as_ref()
+                    .zip(connection.as_ref())
+                    .is_some_and(|(current, staged)| same_api_scope(current, staged)) =>
+            {
+                return Err(rejected(error));
+            }
+            _ => {
+                return Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                    error.to_string(),
+                ))
+            }
+        },
+    };
+    Ok(ApiAnswerSettingsUpdate {
+        saved: connection,
+        durability_warning,
+        // Failed directory sync can still leave the previous selection after recovery.
+        retired_api_answer: retired_api_answer.filter(|_| !durability_warning),
+    })
+}
+
+fn answer_selection_matches(current: &DesktopSettings, intended: &DesktopSettings) -> bool {
+    current.api_answer == intended.api_answer && current.local_answer == intended.local_answer
+}
+
+fn same_api_scope(current: &ApiAnswerSettings, other: &ApiAnswerSettings) -> bool {
+    current.provider == other.provider && current.credential_id == other.credential_id
 }
 
 pub fn run() -> io::Result<()> {
@@ -1125,5 +1218,98 @@ pub fn run() -> io::Result<()> {
             return Ok(());
         }
         run_loop::wait(host.wait_timeout());
+    }
+}
+
+#[cfg(test)]
+mod answer_settings_tests {
+    use super::*;
+    use freely_storage::{ApiAnswerProvider, LocalAnswerProfile};
+    use std::fs;
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn for_connection(connection: &ApiAnswerSettings) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("freely-host-settings-{}", connection.credential_id));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn switching_answer_routes_retires_only_superseded_api_scopes() {
+        let first = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&first);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let local = LocalAnswerSettings {
+            profile: LocalAnswerProfile::LlamaServer,
+            endpoint: LocalAnswerProfile::LlamaServer.default_endpoint().into(),
+            model: "local-fixture".into(),
+        };
+        save_local_answer(&store, Some(local.clone())).unwrap();
+        let update = save_api_answer(&store, Some(first.clone())).unwrap();
+        assert!(update.retired_api_answer.is_none());
+        assert!(store.read_existing().unwrap().local_answer.is_none());
+
+        let mut updated = first.clone();
+        updated.model = "other-fixture".into();
+        let update = save_api_answer(&store, Some(updated.clone())).unwrap();
+        assert!(update.retired_api_answer.is_none());
+
+        let second = ApiAnswerSettings::new(ApiAnswerProvider::Anthropic, "second-fixture".into());
+        let update = save_api_answer(&store, Some(second.clone())).unwrap();
+        assert_eq!(update.saved, Some(second.clone()));
+        assert_eq!(update.retired_api_answer, Some(updated));
+        assert!(save_local_answer(&store, None)
+            .unwrap()
+            .retired_api_answer
+            .is_none());
+        assert_eq!(
+            store.read_existing().unwrap().api_answer,
+            Some(second.clone())
+        );
+
+        let update = save_local_answer(&store, Some(local.clone())).unwrap();
+        assert_eq!(update.retired_api_answer, Some(second));
+        assert!(store.read_existing().unwrap().api_answer.is_none());
+        assert!(save_api_answer(&store, None)
+            .unwrap()
+            .retired_api_answer
+            .is_none());
+        assert_eq!(store.read_existing().unwrap().local_answer, Some(local));
+    }
+
+    #[test]
+    fn rejected_new_selection_preserves_the_previous_api_scope() {
+        let prior = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&prior);
+        let store = DesktopSettingsStore::new(&directory.0);
+        save_api_answer(&store, Some(prior.clone())).unwrap();
+
+        let candidate = ApiAnswerSettings::new(ApiAnswerProvider::Anthropic, "".into());
+        assert!(matches!(
+            save_api_answer(&store, Some(candidate)),
+            Err(ApiAnswerSettingsFailure::Rejected(_))
+        ));
+        assert_eq!(
+            store.read_existing().unwrap().api_answer,
+            Some(prior.clone())
+        );
+
+        let mut referenced_candidate = prior.clone();
+        referenced_candidate.model.clear();
+        assert!(matches!(
+            save_api_answer(&store, Some(referenced_candidate)),
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_))
+        ));
+        assert_eq!(store.read_existing().unwrap().api_answer, Some(prior));
     }
 }
