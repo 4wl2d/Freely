@@ -296,6 +296,11 @@ fn render_answer_setup(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let answering_in_russian = desktop.settings.preferences.ai.answer_language == "Russian";
+    let saved_key = desktop
+        .settings
+        .api_answer
+        .as_ref()
+        .is_some_and(|saved| editor.source == AnswerSource::Api(saved.provider));
     let setup = match editor.source {
         AnswerSource::Local(_) => div()
             .flex()
@@ -321,7 +326,15 @@ fn render_answer_setup(
                 "Провайдер получает короткий тестовый запрос при проверке и контекст разговора при запросе ответа. После проверки ключ сохраняется в диспетчере учётных данных Windows.",
             )))
             .when(!editor.has_pending_key(), |setup| {
-                setup.child(style.muted(style.t("API key", "Ключ API"))).child(editor.key.clone())
+                let label = if saved_key {
+                    style.t(
+                        "API key · Leave empty to use the saved key",
+                        "Ключ API · Оставьте пустым, чтобы использовать сохранённый ключ",
+                    )
+                } else {
+                    style.t("API key", "Ключ API")
+                };
+                setup.child(style.muted(label)).child(editor.key.clone())
             })
             .when(editor.has_pending_key(), |setup| {
                 setup.child(style.control(
@@ -332,6 +345,7 @@ fn render_answer_setup(
     };
     let can_load = matches!(editor.source, AnswerSource::Local(_))
         || editor.has_pending_key()
+        || saved_key
         || editor.key.read(cx).has_secret();
     let mut body = style.box_()
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Answer model", "Модель ответов")))

@@ -41,7 +41,7 @@ pub(super) struct AnswerSetup {
     pub(super) error: Option<String>,
     pub(super) cleanup_error: Option<CredentialStoreError>,
     pub(super) probing: Option<Probe>,
-    api_credentials: Option<Arc<InMemoryCredentialStore>>,
+    api_credentials: Option<ApiCredentials>,
     observed_address: String,
     revision: u64,
     job: Option<AbortHandle>,
@@ -62,18 +62,57 @@ enum ResultValue {
 
 enum ProbeConnection {
     Local(LocalAnswerProfile, String),
-    Api(ApiAnswerProvider, Arc<InMemoryCredentialStore>),
+    Api(ApiAnswerProvider, ApiCredentials),
+}
+
+#[derive(Clone)]
+enum ApiCredentials {
+    Fresh(Arc<InMemoryCredentialStore>),
+    Saved(ApiAnswerSettings),
 }
 
 enum AnswerSelection {
     Disconnected,
     Local(LocalAnswerSettings),
     Api(ApiAnswerSettings, Arc<InMemoryCredentialStore>),
+    SavedApiModel {
+        scope: ApiAnswerSettings,
+        model: String,
+    },
 }
 
 impl AnswerSetup {
     pub(super) fn has_pending_key(&self) -> bool {
         self.api_credentials.is_some()
+    }
+
+    fn api_credentials(
+        &self,
+        provider: ApiAnswerProvider,
+        store: &DesktopSettingsStore,
+        cx: &mut Context<SetupWindow>,
+    ) -> anyhow::Result<ApiCredentials> {
+        if let Some(key) = self.key.update(cx, |key, cx| key.take_secret(cx)) {
+            return Ok(ApiCredentials::Fresh(Arc::new(
+                InMemoryCredentialStore::new(Some(key)),
+            )));
+        }
+        if let Some(ApiCredentials::Fresh(credentials)) = &self.api_credentials {
+            return Ok(ApiCredentials::Fresh(credentials.clone()));
+        }
+        let committed = store.read_existing()?.api_answer;
+        if let Some(ApiCredentials::Saved(scope)) = &self.api_credentials {
+            if !committed
+                .as_ref()
+                .is_some_and(|selected| same_api_scope(selected, scope))
+            {
+                anyhow::bail!("The saved connection changed. Reload its model catalogue.");
+            }
+        }
+        let saved = committed
+            .filter(|saved| saved.provider == provider)
+            .ok_or_else(|| anyhow::anyhow!("Enter an API key for this provider."))?;
+        Ok(ApiCredentials::Saved(saved))
     }
 
     fn clear(&mut self) {
@@ -289,16 +328,17 @@ impl SetupWindow {
                 )
             }
             AnswerSource::Api(provider) => {
-                if editor.api_credentials.is_none() {
-                    let Some(key) = editor.key.update(cx, |input, cx| input.take_secret(cx)) else {
-                        return;
+                let credentials =
+                    match editor.api_credentials(provider, &desktop.settings_store, cx) {
+                        Ok(credentials) => credentials,
+                        Err(error) => {
+                            editor.clear();
+                            editor.error = Some(error.to_string());
+                            cx.notify();
+                            return;
+                        }
                     };
-                    editor.api_credentials =
-                        Some(Arc::new(InMemoryCredentialStore::new(Some(key))));
-                }
-                let Some(credentials) = editor.api_credentials.clone() else {
-                    return;
-                };
+                editor.api_credentials = Some(credentials.clone());
                 (ProbeConnection::Api(provider, credentials), None)
             }
         };
@@ -374,13 +414,20 @@ async fn probe(
             }
         }
         ProbeConnection::Api(provider, credentials) => {
-            let connection = DesktopApiAnswerConnection::new(provider, credentials.clone());
+            let store: Arc<dyn CredentialStoring> = match &credentials {
+                ApiCredentials::Fresh(credentials) => credentials.clone(),
+                ApiCredentials::Saved(scope) => desktop_api_credential_store(scope),
+            };
+            let connection = DesktopApiAnswerConnection::new(provider, store);
             if let Some(model) = model {
                 connection.verify(&model).await?;
-                Ok(ResultValue::Verified(AnswerSelection::Api(
-                    ApiAnswerSettings::new(provider, model),
-                    credentials,
-                )))
+                let selection = match credentials {
+                    ApiCredentials::Fresh(credentials) => {
+                        AnswerSelection::Api(ApiAnswerSettings::new(provider, model), credentials)
+                    }
+                    ApiCredentials::Saved(scope) => AnswerSelection::SavedApiModel { scope, model },
+                };
+                Ok(ResultValue::Verified(selection))
             } else {
                 Ok(ResultValue::Models(connection.models().await?))
             }
@@ -416,11 +463,15 @@ fn publish_answer_selection(
 ) -> anyhow::Result<Option<CredentialStoreError>> {
     let mut writer = store.open_writer()?;
     let mut next = store.read_existing()?;
-    let previous_api = next.api_answer.take();
-    next.local_answer = None;
+    let previous_api = next.api_answer.clone();
     let candidate_vault = match selection {
-        AnswerSelection::Disconnected => None,
+        AnswerSelection::Disconnected => {
+            next.api_answer = None;
+            next.local_answer = None;
+            None
+        }
         AnswerSelection::Local(settings) => {
+            next.api_answer = None;
             next.local_answer = Some(settings);
             None
         }
@@ -434,7 +485,20 @@ fn publish_answer_selection(
                 return Err(error.into());
             }
             next.api_answer = Some(settings);
+            next.local_answer = None;
             Some(stored)
+        }
+        AnswerSelection::SavedApiModel { scope, model } => {
+            let Some(selected) = next
+                .api_answer
+                .as_mut()
+                .filter(|selected| same_api_scope(selected, &scope))
+            else {
+                *current = next;
+                anyhow::bail!("The saved connection changed. Reload its model catalogue.");
+            };
+            selected.model = model;
+            None
         }
     };
 
@@ -443,16 +507,12 @@ fn publish_answer_selection(
         // committed settings do not reference it.
         if let Ok(committed) = store.read_existing() {
             if let Some(candidate) = candidate_vault {
-                let candidate_id = next
+                let still_referenced = next
                     .api_answer
                     .as_ref()
-                    .map(|settings| settings.credential_id);
-                if committed
-                    .api_answer
-                    .as_ref()
-                    .map(|settings| settings.credential_id)
-                    != candidate_id
-                {
+                    .zip(committed.api_answer.as_ref())
+                    .is_some_and(|(candidate, selected)| same_api_scope(candidate, selected));
+                if !still_referenced {
                     let _ = candidate.delete();
                 }
             }
@@ -461,9 +521,20 @@ fn publish_answer_selection(
         return Err(error.into());
     }
 
-    let cleanup_error = previous_api.and_then(|previous| vault(&previous).delete().err());
+    let cleanup_error = previous_api
+        .filter(|previous| {
+            !next
+                .api_answer
+                .as_ref()
+                .is_some_and(|selected| same_api_scope(selected, previous))
+        })
+        .and_then(|previous| vault(&previous).delete().err());
     *current = next;
     Ok(cleanup_error)
+}
+
+fn same_api_scope(left: &ApiAnswerSettings, right: &ApiAnswerSettings) -> bool {
+    left.provider == right.provider && left.credential_id == right.credential_id
 }
 
 #[cfg(test)]
@@ -589,5 +660,66 @@ mod tests {
         let committed = test.store.read_existing().unwrap();
         assert!(committed.local_answer.is_none() && committed.api_answer.is_none());
         assert!(vault.scope(&candidate).load().unwrap().is_none());
+    }
+
+    #[test]
+    fn updating_the_selected_api_model_keeps_its_existing_vault_scope() {
+        let previous = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "existing".into());
+        let test = TestSettings::with_api(&previous);
+        let mut current = test.store.read_existing().unwrap();
+        let expected = ApiAnswerSettings {
+            model: "exact/new-model".into(),
+            ..previous.clone()
+        };
+
+        let cleanup = publish_answer_selection(
+            &test.store,
+            &mut current,
+            AnswerSelection::SavedApiModel {
+                scope: previous,
+                model: expected.model.clone(),
+            },
+            |_| panic!("a model-only update must leave the vault alone"),
+        )
+        .unwrap();
+
+        assert!(cleanup.is_none());
+        assert_eq!(current.api_answer, Some(expected.clone()));
+        assert_eq!(
+            test.store.read_existing().unwrap().api_answer,
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_model_only_update_rejects_stale_provider_or_credential_id() {
+        let committed = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "committed".into());
+        let test = TestSettings::with_api(&committed);
+        for stale in [
+            ApiAnswerSettings {
+                provider: ApiAnswerProvider::Anthropic,
+                ..committed.clone()
+            },
+            ApiAnswerSettings::new(committed.provider, "older".into()),
+        ] {
+            let mut current = test.store.read_existing().unwrap();
+            current.api_answer = Some(stale.clone());
+
+            assert!(publish_answer_selection(
+                &test.store,
+                &mut current,
+                AnswerSelection::SavedApiModel {
+                    scope: stale,
+                    model: "unexpected".into()
+                },
+                |_| panic!("an obsolete update must leave the vault alone"),
+            )
+            .is_err());
+            assert_eq!(current.api_answer, Some(committed.clone()));
+            assert_eq!(
+                test.store.read_existing().unwrap().api_answer,
+                Some(committed.clone())
+            );
+        }
     }
 }
