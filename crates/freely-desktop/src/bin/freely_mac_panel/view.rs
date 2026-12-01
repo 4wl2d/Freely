@@ -17,6 +17,9 @@ pub(super) mod screen_context;
 
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
+use super::native::meeting_accessibility::{
+    Frame as AccessibilityFrame, MeetingAccessibility, Target,
+};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::colors;
@@ -42,6 +45,7 @@ use gpui::{
 use grok_build_settings::GrokBuildSettingsPanel;
 use hint_shortcut::HintShortcutPanel;
 use meeting_context::MeetingContextPanel;
+use objc2::rc::Weak;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -69,6 +73,7 @@ pub(super) struct SavedConnections {
 }
 
 pub struct PanelView {
+    pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
@@ -104,6 +109,7 @@ impl PanelView {
         let scroll = ScrollHandle::new();
         scroll.set_offset(point(px(0.0), px(snapshot.scroll.min(0.0))));
         Self {
+            accessibility: None,
             route: snapshot.route,
             session,
             session_running,
@@ -191,6 +197,13 @@ impl PanelView {
         } else {
             None
         }
+    }
+
+    pub(super) fn can_quick_actions(&self) -> bool {
+        self.session_running
+            && self.preparation.is_some()
+            && self.end_confirmation.is_none()
+            && !self.screen_picker.blocks_questions()
     }
 
     pub(super) fn presentation_status(&self) -> Option<&PresentationStatus> {
@@ -473,6 +486,7 @@ impl Render for PanelView {
                 prep.choices.interface_language
             });
         let tr = |english, russian| text(language, english, russian);
+        let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
         let screen_open = self.screen_picker.is_open();
         let presentation_status = self.presentation_status();
         let presentation_open = self.presentation_picker.is_open();
@@ -542,6 +556,14 @@ impl Render for PanelView {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(colors().muted))
+                    .relative()
+                    .when_some(accessibility.as_ref(), |status_view, accessibility| {
+                        status_view.child(accessibility.marker(
+                            Target::Status,
+                            tr("Meeting status", "Статус встречи").into(),
+                            Some(status.clone()),
+                        ))
+                    })
                     .child(status),
             )
             .when(
@@ -911,8 +933,29 @@ impl Render for PanelView {
             body.child(screen_context::render(&self.screen_picker, language, cx))
         } else {
             match self.route {
-                Route::Answer => body
-                    .when_some(
+                Route::Answer => {
+                    let answer = if self.session.answer.is_empty() {
+                        tr("Answers appear here.", "Здесь появятся ответы.").to_string()
+                    } else {
+                        self.session.answer.clone()
+                    };
+                    let accessible_answer = accessibility.as_ref().filter(|_| {
+                        self.session_running
+                            && self.session.generation_status == "Completed"
+                            && !self.session.answer.is_empty()
+                    });
+                    let answer_scene = self
+                        .session
+                        .answer_scene
+                        .as_ref()
+                        .filter(|_| !self.session.answer.is_empty())
+                        .and_then(|sample| {
+                            Some(TextScene::Answer {
+                                generation_id: Uuid::parse_str(&sample.generation_id).ok()?,
+                                completed: sample.completed,
+                            })
+                        });
+                    body.when_some(
                         presentation_status.filter(|_| presentation_open),
                         |body, status| {
                             body.child(presentation::render(
@@ -935,18 +978,17 @@ impl Render for PanelView {
                             )
                         },
                     )
-                    .when_else(
-                        self.session.answer.is_empty(),
-                        |body| body.child(tr("Answers appear here.", "Здесь появятся ответы.")),
-                        |body| {
-                            let scene = self.session.answer_scene.as_ref().and_then(|sample| {
-                                Some(TextScene::Answer {
-                                    generation_id: Uuid::parse_str(&sample.generation_id).ok()?,
-                                    completed: sample.completed,
-                                })
-                            });
-                            body.child(scene_trace::observe(self.session.answer.clone(), scene))
-                        },
+                    .child(
+                        div()
+                            .relative()
+                            .when_some(accessible_answer, |view, accessibility| {
+                                view.child(accessibility.marker(
+                                    Target::Answer,
+                                    tr("Answer", "Ответ").into(),
+                                    Some(answer.clone()),
+                                ))
+                            })
+                            .child(scene_trace::observe(answer, answer_scene)),
                     )
                     .when_some(
                         presentation::answer_control(
@@ -956,7 +998,8 @@ impl Render for PanelView {
                             cx,
                         ),
                         |body, approve| body.child(approve),
-                    ),
+                    )
+                }
                 Route::Transcript => {
                     if self.session.transcript.is_empty() {
                         body.child(tr(
@@ -1003,16 +1046,17 @@ impl Render for PanelView {
                 self.session_running && self.preparation.is_some() && !screen_open,
                 |panel| panel.child(audio_sources(&self.session, language)),
             )
-            .when(
-                self.session_running && self.preparation.is_some() && !screen_open,
-                |panel| {
-                    panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
-                        quick_actions.into_iter().map(|(id, label, action)| {
-                            self.action(id, label, ShellAction::QuickAction { action })
-                        }),
-                    ))
-                },
-            )
+            .when(self.can_quick_actions(), |panel| {
+                panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
+                    quick_actions.into_iter().map(|(id, label, action)| {
+                        self.action(id, label.clone(), ShellAction::QuickAction { action })
+                            .relative()
+                            .when_some(accessibility.as_ref(), |button, accessibility| {
+                                button.child(accessibility.marker(action.into(), label, None))
+                            })
+                    }),
+                ))
+            })
             .child(tabs)
             .when_some(self.session.error.as_deref(), |panel, error| {
                 panel.child(

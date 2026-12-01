@@ -269,7 +269,8 @@ async fn serve(
             NativePanel::new(window, mtm, &initial.snapshot, desktop, send.clone())
         })??;
         let watch_send = send.clone();
-        let window_appearance = window.update(cx, |_, window, cx| {
+        let window_appearance = window.update(cx, |view, window, cx| {
+            view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
             appearance::refresh(&panel.window, mtm);
             cx.notify();
             window.observe_window_appearance(move |_, _| {
@@ -705,7 +706,7 @@ async fn serve(
             }
             Message::Action(ShellAction::Ask { .. }) => {}
             Message::Action(action @ ShellAction::QuickAction { .. }) => {
-                if !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())? {
+                if window.update(cx, |view, _, _| view.can_quick_actions())? {
                     publish(&PanelEvent::Action(action))?;
                 }
             }

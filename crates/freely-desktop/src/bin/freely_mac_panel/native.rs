@@ -1,4 +1,6 @@
 use super::{Message, EDITOR_HEIGHT};
+#[path = "meeting_accessibility.rs"]
+pub(super) mod meeting_accessibility;
 #[path = "meeting_context_editor.rs"]
 pub(super) mod meeting_context_editor;
 
@@ -13,6 +15,7 @@ use freely_platform_mac::panel::{
     configure_floating_panel, frontmost_app_pid, restore_frontmost_app, show_passive, PhysicalKey,
 };
 use gpui::Window;
+use meeting_accessibility::MeetingAccessibility;
 use meeting_context_editor::{MeetingContextEditor, INSTRUCTIONS_LABEL_HEIGHT};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
@@ -40,6 +43,7 @@ const TAB_KEY: u16 = 48;
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
     pub question: QuestionInput,
+    pub(super) accessibility: Option<Retained<MeetingAccessibility>>,
     local_answer_endpoint: Option<Retained<NSTextField>>,
     api_key: Option<ApiKeyField>,
     speech_model: Option<Retained<NSTextField>>,
@@ -89,6 +93,8 @@ impl NativePanel {
         question.editor.setTextColor(Some(&text_color));
         question.editor.setInsertionPointColor(Some(&text_color));
         question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
+        let accessibility =
+            desktop.then(|| MeetingAccessibility::install(&content, view, mtm, send.clone()));
         let local_answer_endpoint =
             desktop.then(|| install_text_field(&content, view, mtm, ENDPOINT_TOP));
         let api_key = desktop.then(|| {
@@ -159,6 +165,7 @@ impl NativePanel {
         Ok(Self {
             window,
             question,
+            accessibility,
             local_answer_endpoint,
             api_key,
             speech_model,
@@ -412,6 +419,9 @@ impl NativePanel {
     }
 
     pub fn hide(&self) -> anyhow::Result<()> {
+        if let Some(accessibility) = &self.accessibility {
+            accessibility.clear();
+        }
         self.show_api_key(false);
         self.show_speech_fields(false, false, false);
         self.show_speech_route_detail(false, false);
