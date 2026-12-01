@@ -59,15 +59,30 @@ enum Status {
 
 pub(super) enum Finished {
     Catalog(Vec<String>),
-    Verified(ApiAnswerSettings),
+    Verified(String),
     Error(Failure),
+}
+
+#[derive(Clone)]
+enum DraftCredential {
+    Entered(Arc<InMemoryCredentialStore>),
+    Saved(ApiAnswerSettings, Arc<dyn CredentialStoring>),
+}
+
+impl DraftCredential {
+    fn store(&self) -> Arc<dyn CredentialStoring> {
+        match self {
+            Self::Entered(store) => store.clone(),
+            Self::Saved(_, store) => store.clone(),
+        }
+    }
 }
 
 pub(super) struct ApiAnswers {
     pub saved: Option<ApiAnswerSettings>,
     pub open: bool,
     provider: ApiAnswerProvider,
-    credentials: Option<Arc<InMemoryCredentialStore>>,
+    credentials: Option<DraftCredential>,
     models: Vec<String>,
     selected: Option<usize>,
     page: usize,
@@ -126,10 +141,39 @@ impl ApiAnswers {
     }
 
     fn refresh_field(&self, panel: &NativePanel, language: MeetingLanguage) {
-        panel.label_api_key(text(language, "API key", "Ключ API"));
+        let label = text(language, "API key", "Ключ API");
+        let placeholder = if self.saved_for_provider().is_some() {
+            text(
+                language,
+                "Leave blank to use saved key",
+                "Оставьте пустым для сохранённого ключа",
+            )
+        } else {
+            label
+        };
+        panel.label_api_key(label, placeholder);
         panel.show_api_key(
             self.open && !self.busy() && !self.requires_reload() && self.models.is_empty(),
         );
+    }
+
+    fn saved_for_provider(&self) -> Option<&ApiAnswerSettings> {
+        self.saved
+            .as_ref()
+            .filter(|saved| saved.provider == self.provider)
+    }
+
+    fn draft_for_key(&self, entered: &str) -> Result<DraftCredential, Failure> {
+        if entered.is_empty() {
+            let saved = self.saved_for_provider().ok_or(Failure::Key)?;
+            return Ok(DraftCredential::Saved(
+                saved.clone(),
+                Arc::new(vault(saved)?),
+            ));
+        }
+        let credentials = Arc::new(InMemoryCredentialStore::default());
+        credentials.save(entered).map_err(|_| Failure::Key)?;
+        Ok(DraftCredential::Entered(credentials))
     }
 
     pub fn action(
@@ -153,12 +197,12 @@ impl ApiAnswers {
             Action::LoadModels if self.models.is_empty() => {
                 self.reset_draft();
                 let key = panel.read_and_clear_api_key();
-                let credentials = Arc::new(InMemoryCredentialStore::default());
-                if credentials.save(&key).is_ok() {
-                    self.credentials = Some(credentials.clone());
-                    self.request(credentials, None, send);
-                } else {
-                    self.status = Status::Error(Failure::Key);
+                match self.draft_for_key(&key) {
+                    Ok(credentials) => {
+                        self.credentials = Some(credentials.clone());
+                        self.request(credentials, None, send);
+                    }
+                    Err(error) => self.status = Status::Error(error),
                 }
             }
             Action::UseAnotherKey => {
@@ -188,7 +232,7 @@ impl ApiAnswers {
 
     fn request(
         &mut self,
-        credentials: Arc<InMemoryCredentialStore>,
+        credentials: DraftCredential,
         model: Option<String>,
         send: UnboundedSender<Message>,
     ) {
@@ -258,23 +302,15 @@ impl ApiAnswers {
                     self.status = Status::Idle;
                 }
             }
-            Finished::Verified(settings) => {
-                // Verification can outlive a canceled draft, so it never writes Keychain.
-                let key = self
-                    .credentials
-                    .as_ref()
-                    .and_then(|credentials| credentials.load().ok().flatten());
-                let staged = key.is_some_and(|key| {
-                    vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())
-                });
+            Finished::Verified(model) => {
+                let credentials = self.credentials.take();
                 self.reset_draft();
-                if staged {
-                    self.status = Status::Saving(Some(settings.clone()));
+                if let Some(credentials) = credentials {
+                    let selection = self.select_verified_model(credentials, model);
                     self.refresh_field(panel, language);
-                    return Some(PanelEvent::SetApiAnswerSettings(Some(settings)));
+                    return selection;
                 }
-                let _ = retire(&settings);
-                self.status = Status::Error(Failure::Vault);
+                self.status = Status::Error(Failure::Worker);
             }
             Finished::Error(error) => {
                 if matches!(self.status, Status::Loading) {
@@ -285,6 +321,32 @@ impl ApiAnswers {
         }
         self.refresh_field(panel, language);
         None
+    }
+
+    fn select_verified_model(
+        &mut self,
+        credentials: DraftCredential,
+        model: String,
+    ) -> Option<PanelEvent> {
+        let credentials = match credentials {
+            DraftCredential::Saved(mut saved, _) => {
+                saved.model = model;
+                self.status = Status::Saving(None);
+                return Some(PanelEvent::ReuseApiAnswerSettings(saved));
+            }
+            DraftCredential::Entered(credentials) => credentials,
+        };
+        // Verification can outlive a canceled draft, so the worker never writes Keychain.
+        let settings = ApiAnswerSettings::new(self.provider, model);
+        let key = credentials.load().ok().flatten();
+        if key.is_some_and(|key| vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())) {
+            self.status = Status::Saving(Some(settings.clone()));
+            Some(PanelEvent::SetApiAnswerSettings(Some(settings)))
+        } else {
+            let _ = retire(&settings);
+            self.status = Status::Error(Failure::Vault);
+            None
+        }
     }
 
     pub fn saved(
@@ -318,7 +380,10 @@ impl ApiAnswers {
                 self.status = Status::Error(error);
                 false
             }
-            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)) => {
+            Err(
+                ApiAnswerSettingsFailure::PublicationUnknown(_)
+                | ApiAnswerSettingsFailure::SelectionChanged,
+            ) => {
                 self.status = Status::Error(Failure::PublicationUnknown);
                 false
             }
@@ -365,14 +430,16 @@ fn retire(settings: &ApiAnswerSettings) -> bool {
 
 async fn check_connection(
     provider: ApiAnswerProvider,
-    credentials: Arc<InMemoryCredentialStore>,
+    credentials: DraftCredential,
     model: Option<String>,
 ) -> Finished {
-    let connection = DesktopApiAnswerConnection::new(provider, credentials.clone());
+    let store = credentials.store();
+    let connection = DesktopApiAnswerConnection::new(provider, store.clone());
     let Some(model) = model else {
         return match tokio::time::timeout(Duration::from_secs(30), connection.models()).await {
             Ok(Ok(mut models)) => {
-                let Some(key) = credentials.load().ok().flatten() else {
+                // Redact credential echoes in this worker before model IDs reach the panel.
+                let Some(key) = store.load().ok().flatten() else {
                     return Finished::Error(Failure::Key);
                 };
                 models.retain(|model| !model.contains(key.as_str()));
@@ -387,7 +454,7 @@ async fn check_connection(
     ) {
         return Finished::Error(Failure::Verification);
     }
-    Finished::Verified(ApiAnswerSettings::new(provider, model))
+    Finished::Verified(model)
 }
 
 pub(super) fn render(
@@ -610,8 +677,8 @@ fn status_text(status: &Status, language: MeetingLanguage) -> Option<&'static st
             "Тестовый запрос не прошёл. Проверьте доступ к модели и оплату API.",
         ),
         Status::Error(Failure::Vault) => tr(
-            "The credential could not be saved. Unlock Keychain and retry.",
-            "Не удалось сохранить ключ. Разблокируйте Связку ключей и повторите попытку.",
+            "The credential could not be accessed. Unlock Keychain and retry.",
+            "Не удалось использовать ключ. Разблокируйте Связку ключей и повторите попытку.",
         ),
         Status::Error(Failure::Publication) => tr(
             "Settings could not be saved. Check local storage and retry.",
@@ -622,12 +689,58 @@ fn status_text(status: &Status, language: MeetingLanguage) -> Option<&'static st
             "Не удалось сохранить настройки. В Связке ключей остался неиспользуемый ключ.",
         ),
         Status::Error(Failure::PublicationUnknown) => tr(
-            "The save could not be confirmed. Hide and reopen Freely to refresh settings.",
-            "Запись не подтверждена. Скройте и снова откройте Freely, чтобы обновить настройки.",
+            "Hide and reopen Freely to confirm the saved answer connection.",
+            "Скройте и снова откройте Freely, чтобы подтвердить сохранённое подключение.",
         ),
         Status::Error(Failure::Worker) => tr(
             "The connection test could not start. Retry.",
             "Не удалось запустить проверку подключения. Повторите попытку.",
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_llm::CredentialStoreError;
+
+    struct UnusedVault;
+
+    impl CredentialStoring for UnusedVault {
+        fn load(&self) -> Result<Option<String>, CredentialStoreError> {
+            panic!("Publishing reused metadata must not load a key")
+        }
+
+        fn save(&self, _: &str) -> Result<(), CredentialStoreError> {
+            panic!("Publishing reused metadata must not write a key")
+        }
+
+        fn delete(&self) -> Result<(), CredentialStoreError> {
+            panic!("Publishing reused metadata must not remove a key")
+        }
+    }
+
+    #[test]
+    fn verified_reuse_emits_metadata_without_a_staged_credential() {
+        let saved = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "old-fixture".into());
+        let mut api = ApiAnswers::new(Some(saved.clone()));
+        let draft = DraftCredential::Saved(saved.clone(), Arc::new(UnusedVault));
+        let event = api.select_verified_model(draft, "new-fixture".into());
+        assert!(
+            matches!(event, Some(PanelEvent::ReuseApiAnswerSettings(updated))
+            if updated.credential_id == saved.credential_id && updated.provider == saved.provider
+                && updated.model == "new-fixture")
+        );
+        assert!(matches!(api.status, Status::Saving(None)));
+        assert_eq!(api.saved, Some(saved));
+    }
+
+    #[test]
+    fn blank_field_does_not_cross_provider_or_treat_whitespace_as_empty() {
+        let saved = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "old-fixture".into());
+        let mut api = ApiAnswers::new(Some(saved));
+        assert!(matches!(api.draft_for_key(" \t"), Err(Failure::Key)));
+        api.provider = ApiAnswerProvider::Anthropic;
+        assert!(matches!(api.draft_for_key(""), Err(Failure::Key)));
+    }
 }

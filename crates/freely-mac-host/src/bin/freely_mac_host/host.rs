@@ -538,9 +538,9 @@ impl Host {
         self.local_answer_result = Some(result);
     }
 
-    fn set_api_answer(&mut self, connection: Option<ApiAnswerSettings>) {
+    fn set_api_answer(&mut self, selection: ApiAnswerSelection) {
         let result = if let Some(store) = self.answer_settings_store() {
-            save_api_answer(store, connection)
+            save_api_answer(store, selection)
         } else {
             Err(ApiAnswerSettingsFailure::Rejected(
                 ANSWER_SETTINGS_UNAVAILABLE.into(),
@@ -548,7 +548,8 @@ impl Host {
         };
         if matches!(
             &result,
-            Err(ApiAnswerSettingsFailure::PublicationUnknown(_))
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)
+                | ApiAnswerSettingsFailure::SelectionChanged)
         ) {
             self.answer_settings_unconfirmed = true;
         }
@@ -647,7 +648,12 @@ impl Host {
             PanelEvent::Action(action) => self.action(action),
             PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
             PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
-            PanelEvent::SetApiAnswerSettings(connection) => self.set_api_answer(connection),
+            PanelEvent::SetApiAnswerSettings(connection) => {
+                self.set_api_answer(ApiAnswerSelection::Replace(connection))
+            }
+            PanelEvent::ReuseApiAnswerSettings(connection) => {
+                self.set_api_answer(ApiAnswerSelection::Reuse(connection))
+            }
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -1136,13 +1142,33 @@ fn save_local_answer(
     })
 }
 
+enum ApiAnswerSelection {
+    Replace(Option<ApiAnswerSettings>),
+    Reuse(ApiAnswerSettings),
+}
+
 fn save_api_answer(
     store: &DesktopSettingsStore,
-    connection: Option<ApiAnswerSettings>,
+    selection: ApiAnswerSelection,
 ) -> Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
     let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
     let mut writer = store.open_writer().map_err(rejected)?;
     let mut settings = store.read_existing().map_err(rejected)?;
+    let current_scope = |next: &ApiAnswerSettings| {
+        settings
+            .api_answer
+            .as_ref()
+            .is_some_and(|previous| same_api_scope(previous, next))
+    };
+    let connection = match selection {
+        ApiAnswerSelection::Reuse(connection) if current_scope(&connection) => Some(connection),
+        ApiAnswerSelection::Replace(connection)
+            if !connection.as_ref().is_some_and(current_scope) =>
+        {
+            connection
+        }
+        _ => return Err(ApiAnswerSettingsFailure::SelectionChanged),
+    };
     let retired_api_answer = settings.api_answer.take().filter(|previous| {
         connection
             .as_ref()
@@ -1277,17 +1303,19 @@ mod answer_settings_tests {
             model: "local-fixture".into(),
         };
         save_local_answer(&store, Some(local.clone())).unwrap();
-        let update = save_api_answer(&store, Some(first.clone())).unwrap();
+        let update =
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(first.clone()))).unwrap();
         assert!(update.retired_api_answer.is_none());
         assert!(store.read_existing().unwrap().local_answer.is_none());
 
         let mut updated = first.clone();
         updated.model = "other-fixture".into();
-        let update = save_api_answer(&store, Some(updated.clone())).unwrap();
+        let update = save_api_answer(&store, ApiAnswerSelection::Reuse(updated.clone())).unwrap();
         assert!(update.retired_api_answer.is_none());
 
         let second = ApiAnswerSettings::new(ApiAnswerProvider::Anthropic, "second-fixture".into());
-        let update = save_api_answer(&store, Some(second.clone())).unwrap();
+        let update =
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(second.clone()))).unwrap();
         assert_eq!(update.saved, Some(second.clone()));
         assert_eq!(update.retired_api_answer, Some(updated));
         assert!(save_local_answer(&store, None)
@@ -1302,7 +1330,7 @@ mod answer_settings_tests {
         let update = save_local_answer(&store, Some(local.clone())).unwrap();
         assert_eq!(update.retired_api_answer, Some(second));
         assert!(store.read_existing().unwrap().api_answer.is_none());
-        assert!(save_api_answer(&store, None)
+        assert!(save_api_answer(&store, ApiAnswerSelection::Replace(None))
             .unwrap()
             .retired_api_answer
             .is_none());
@@ -1314,11 +1342,11 @@ mod answer_settings_tests {
         let prior = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
         let directory = TestDirectory::for_connection(&prior);
         let store = DesktopSettingsStore::new(&directory.0);
-        save_api_answer(&store, Some(prior.clone())).unwrap();
+        save_api_answer(&store, ApiAnswerSelection::Replace(Some(prior.clone()))).unwrap();
 
         let candidate = ApiAnswerSettings::new(ApiAnswerProvider::Anthropic, "".into());
         assert!(matches!(
-            save_api_answer(&store, Some(candidate)),
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(candidate))),
             Err(ApiAnswerSettingsFailure::Rejected(_))
         ));
         assert_eq!(
@@ -1329,9 +1357,50 @@ mod answer_settings_tests {
         let mut referenced_candidate = prior.clone();
         referenced_candidate.model.clear();
         assert!(matches!(
-            save_api_answer(&store, Some(referenced_candidate)),
+            save_api_answer(&store, ApiAnswerSelection::Reuse(referenced_candidate)),
             Err(ApiAnswerSettingsFailure::PublicationUnknown(_))
         ));
         assert_eq!(store.read_existing().unwrap().api_answer, Some(prior));
+    }
+
+    #[test]
+    fn reuse_cannot_reinstate_a_retired_or_different_provider_scope() {
+        let previous = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let directory = TestDirectory::for_connection(&previous);
+        let store = DesktopSettingsStore::new(&directory.0);
+        save_api_answer(&store, ApiAnswerSelection::Replace(Some(previous.clone()))).unwrap();
+
+        let mut different_provider = previous.clone();
+        different_provider.provider = ApiAnswerProvider::Anthropic;
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::Reuse(different_provider)),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(previous.clone()))),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+
+        let replacement = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "new-scope".into());
+        save_api_answer(
+            &store,
+            ApiAnswerSelection::Replace(Some(replacement.clone())),
+        )
+        .unwrap();
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::Reuse(previous)),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+        assert_eq!(
+            store.read_existing().unwrap().api_answer,
+            Some(replacement.clone())
+        );
+
+        save_api_answer(&store, ApiAnswerSelection::Replace(None)).unwrap();
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::Reuse(replacement)),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+        assert!(store.read_existing().unwrap().api_answer.is_none());
     }
 }

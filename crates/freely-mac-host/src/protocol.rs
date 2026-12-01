@@ -162,6 +162,7 @@ pub struct ApiAnswerSettingsUpdate {
 pub enum ApiAnswerSettingsFailure {
     Rejected(String),
     PublicationUnknown(String),
+    SelectionChanged,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -241,6 +242,7 @@ pub enum PanelEvent {
     StartPrepared(MeetingPreparation),
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
+    ReuseApiAnswerSettings(ApiAnswerSettings),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }

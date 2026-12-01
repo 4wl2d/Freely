@@ -180,9 +180,9 @@ impl NativePanel {
         }
     }
 
-    pub fn label_api_key(&self, label: &str) {
+    pub fn label_api_key(&self, label: &str, placeholder: &str) {
         if let Some(field) = &self.api_key {
-            field.set_labels(label, label);
+            field.set_labels(label, placeholder);
         }
     }
 
