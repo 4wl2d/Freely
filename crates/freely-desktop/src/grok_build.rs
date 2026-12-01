@@ -3,7 +3,7 @@ use freely_llm::{
     LlmProviding, LlmRequest, SharedRequestBudget, XaiConfiguration,
 };
 use freely_storage::{
-    AiPreferences, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    AiPreferences, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore, DesktopSettingsWriter,
     GrokBuildAnswerSettings, PreferencesError, XaiReasoningEffort,
 };
 use std::path::PathBuf;
@@ -114,9 +114,8 @@ impl DesktopGrokBuild {
         }
         let retired_api = current.api_answer.clone();
         current.select_grok_build_answer(Some(proof.selection))?;
-        writer.save(&current)?;
         Ok(DesktopGrokBuildCommit {
-            settings: readback(&self.store, &current)?,
+            settings: save_and_readback(&mut writer, &self.store, &current)?,
             retired_api,
         })
     }
@@ -157,8 +156,7 @@ impl DesktopGrokBuild {
             return Err(DesktopGrokBuildError::SelectionChanged);
         }
         current.select_grok_build_answer(None)?;
-        writer.save(&current)?;
-        readback(store, &current)
+        save_and_readback(&mut writer, store, &current)
     }
 
     async fn require_available(&self, exact_model: &str) -> Result<(), DesktopGrokBuildError> {
@@ -194,17 +192,20 @@ impl DesktopGrokBuild {
     }
 }
 
-fn readback(
+fn save_and_readback(
+    writer: &mut DesktopSettingsWriter<'_>,
     store: &DesktopSettingsStore,
     expected: &DesktopSettings,
 ) -> Result<DesktopSettings, DesktopGrokBuildError> {
+    let save = writer.save(expected);
     let current = store
         .read_existing()
         .map_err(|_| DesktopGrokBuildError::ReloadRequired)?;
-    if !same_routes(expected, &current) {
-        return Err(DesktopGrokBuildError::ReloadRequired);
+    match (save, same_routes(expected, &current)) {
+        (Ok(()), true) => Ok(current),
+        (Err(error), false) => Err(error.into()),
+        _ => Err(DesktopGrokBuildError::ReloadRequired),
     }
-    Ok(current)
 }
 
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(25);
