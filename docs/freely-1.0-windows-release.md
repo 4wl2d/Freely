@@ -218,8 +218,9 @@ From a Windows QA profile with Freely closed, launch the installed executable
 with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
 works when launched with `--resident-panel`. Prepare Parakeet or an exact
 bundled multilingual Whisper model, choose the speech language, and select a
-meeting application for system audio. Leave answers disconnected or verify an
-exact model on an Ollama, LM Studio or llama-server loopback connection. Start
+meeting application or explicitly choose **All system audio**. Leave answers
+disconnected or verify an exact model on an Ollama, LM Studio or llama-server
+loopback connection. Start
 the meeting with empty temporary notes and pinned facts. These configurations
 use the separate session process. The other meeting routes keep their ordinary
 execution path.
@@ -232,6 +233,17 @@ clean End deadline, the panel disables Start until it confirms the old
 session and its Job have emptied. Repeat with the selected application
 closed to verify that its source fails independently. The session does not
 switch to all-system capture when application capture fails.
+
+For **All system audio**, the session excludes its authenticated, live parent
+panel and the panel's process tree. Verify this on native Windows with distinct
+render tones from a process in the panel tree and an independent application.
+Disable the microphone for this check. The independent tone should reach the
+capture stream, and the panel-tree tone should be absent. In the disposable
+test session, repeat with the panel process exiting during activation and during
+capture. Confirm that the session publishes no further system PCM after losing
+the exclusion root. To test the WASAPI guard independently of the session's
+Job cleanup, keep the capture test process alive while its verified parent
+exits.
 
 Run the capture and End checks with Parakeet and with the exact Whisper
 selection. Include End during Whisper model loading. Record the Whisper model,

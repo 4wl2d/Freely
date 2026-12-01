@@ -1,15 +1,17 @@
 use super::super::display_share_control::{private_panel_listener, random_nonce};
-use super::super::panel_host::{accept_child, child_arguments, connect_host};
+use super::super::panel_host::{accept_child, child_arguments, connect_host_process};
 use super::super::panel_process::PanelProcess;
 pub(in crate::windows_app) use super::super::panel_process::SESSION_CHILD_FLAG as CHILD_FLAG;
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::OwnedHandle;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use tokio::time::{sleep, timeout};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 
 const PIPE_PREFIX: &str = r"\\.\pipe\Freely.Desktop.Session.";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,11 +67,21 @@ pub(super) fn start() -> Result<(NamedPipeServer, SessionProcess)> {
     ))
 }
 
-pub(super) async fn connect_child(args: impl Iterator<Item = OsString>) -> Result<NamedPipeClient> {
-    let (nonce, owner) = child_arguments(args).context("invalid Windows session bootstrap")?;
-    timeout(CONNECT_TIMEOUT, connect_host(&pipe_name(&nonce), owner))
-        .await
-        .context("waiting for the Windows session owner")?
+pub(super) async fn connect_child(
+    args: impl Iterator<Item = OsString>,
+) -> Result<(NamedPipeClient, OwnedHandle, u32)> {
+    let (nonce, owner_pid) = child_arguments(args).context("invalid Windows session bootstrap")?;
+    let (pipe, owner) = timeout(
+        CONNECT_TIMEOUT,
+        connect_host_process(
+            &pipe_name(&nonce),
+            owner_pid,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        ),
+    )
+    .await
+    .context("waiting for the Windows session owner")??;
+    Ok((pipe, owner, owner_pid))
 }
 
 fn pipe_name(nonce: &str) -> String {

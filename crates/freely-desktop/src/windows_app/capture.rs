@@ -3,7 +3,7 @@ use freely_audio::{AudioCaptureError, AudioIngress};
 use freely_platform_win::wasapi_capture::{WasapiCaptureStream, WinAudioDevice};
 use freely_platform_win::wasapi_loopback::{
     all_system_excluding_self, native::enumerate_processes, resolve_process_tree_root,
-    WasapiLoopbackError,
+    ParentProcessExclusion, WasapiLoopbackError,
 };
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -40,7 +40,15 @@ type CaptureResult = Result<(), AudioCaptureError>;
 pub(super) struct NativeCapture {
     microphone: Mutex<Option<WasapiCaptureStream>>,
     system: Mutex<Option<WasapiCaptureStream>>,
-    selected_application: Option<String>,
+    system_authority: SystemCaptureAuthority,
+}
+
+#[derive(Default)]
+enum SystemCaptureAuthority {
+    #[default]
+    Direct,
+    Application(String),
+    ExcludingParent(ParentProcessExclusion),
 }
 
 impl NativeCapture {
@@ -54,20 +62,30 @@ impl NativeCapture {
             return Err(AudioCaptureError::NoApplication);
         }
         Ok(Self {
-            selected_application: Some(application_path),
+            system_authority: SystemCaptureAuthority::Application(application_path),
             ..Self::default()
         })
     }
 
-    fn validate_system_selection(&self, selection: &SystemAudioSelection) -> CaptureResult {
-        if let Some(expected) = &self.selected_application {
-            // A session child has authority only for the application selected at Start.
-            if !matches!(selection, SystemAudioSelection::Application { bundle_id } if bundle_id == expected)
-            {
-                return Err(AudioCaptureError::NoApplication);
-            }
+    pub(super) fn all_system_excluding_parent(parent: ParentProcessExclusion) -> Self {
+        Self {
+            system_authority: SystemCaptureAuthority::ExcludingParent(parent),
+            ..Self::default()
         }
-        Ok(())
+    }
+
+    fn validate_system_selection(&self, selection: &SystemAudioSelection) -> CaptureResult {
+        match (&self.system_authority, selection) {
+            (SystemCaptureAuthority::Direct, _)
+            | (SystemCaptureAuthority::ExcludingParent(_), SystemAudioSelection::AllSystemAudio) => {
+                Ok(())
+            }
+            (
+                SystemCaptureAuthority::Application(expected),
+                SystemAudioSelection::Application { bundle_id },
+            ) if expected == bundle_id => Ok(()),
+            _ => Err(AudioCaptureError::NoApplication),
+        }
     }
 }
 
@@ -93,6 +111,12 @@ impl AudioCaptureBackend for NativeCapture {
     ) -> Pin<Box<dyn Future<Output = CaptureResult> + Send + '_>> {
         if let Err(error) = self.validate_system_selection(&selection) {
             return Box::pin(std::future::ready(Err(error)));
+        }
+        if let SystemCaptureAuthority::ExcludingParent(parent) = &self.system_authority {
+            let parent = parent.clone();
+            return Box::pin(start_stream(&self.system, move || {
+                WasapiCaptureStream::start_all_system_excluding_parent(parent, ingress)
+            }));
         }
         Box::pin(start_stream(&self.system, move || {
             let own_pid = std::process::id();

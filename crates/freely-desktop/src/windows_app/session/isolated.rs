@@ -10,6 +10,7 @@ use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, T
 use freely_core::{GenerationId, SessionPhase};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
+use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
 use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, SystemAudioScope,
@@ -86,9 +87,15 @@ fn valid_question(question: &str) -> bool {
             .all(|character| !character.is_control() || character == '\n')
 }
 
-fn application_scope(settings: &DesktopSettings) -> Option<&str> {
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureScope<'a> {
+    Application(&'a str),
+    AllSystemAudio,
+}
+
+fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
     let audio = &settings.preferences.audio;
-    (settings.cloud_speech.is_none()
+    let local_session = settings.cloud_speech.is_none()
         && settings.local_answer.as_ref().is_none_or(|local| {
             local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
         })
@@ -96,11 +103,17 @@ fn application_scope(settings: &DesktopSettings) -> Option<&str> {
         && settings.custom_answer.is_none()
         && settings.chatgpt_answer.is_none()
         && settings.grok_build_answer.is_none()
-        && (WHISPER_ENGINE_LINKED || settings.local_speech == DesktopLocalSpeechModel::Parakeet)
-        && audio.system_audio_enabled
-        && audio.system_scope == SystemAudioScope::Application)
-        .then_some(audio.application_bundle_id.as_deref())
-        .flatten()
+        && (WHISPER_ENGINE_LINKED || settings.local_speech == DesktopLocalSpeechModel::Parakeet);
+    if !local_session || !audio.system_audio_enabled {
+        return None;
+    }
+    match audio.system_scope {
+        SystemAudioScope::Application => audio
+            .application_bundle_id
+            .as_deref()
+            .map(CaptureScope::Application),
+        SystemAudioScope::AllSystemAudio => Some(CaptureScope::AllSystemAudio),
+    }
 }
 
 pub(in crate::windows_app) fn requested() -> bool {
@@ -111,9 +124,7 @@ pub(in crate::windows_app) fn eligible(
     settings: &DesktopSettings,
     context: &MeetingContext,
 ) -> bool {
-    application_scope(settings).is_some()
-        && context.notes.is_empty()
-        && context.pinned_facts.is_empty()
+    capture_scope(settings).is_some() && context.notes.is_empty() && context.pinned_facts.is_empty()
 }
 
 pub(super) struct IsolatedMeeting {
@@ -369,7 +380,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let pipe = process::connect_child(args).await?;
+        let (pipe, owner, owner_pid) = process::connect_child(args).await?;
         let (mut reader, writer) = tokio::io::split(pipe);
         let Some(Command::Start { revision }) =
             timeout(CONNECT_GRACE, read_frame(&mut reader, COMMAND_BYTES)).await??
@@ -384,11 +395,18 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             actual_revision == Some(revision),
             "Windows meeting settings changed before start."
         );
-        let application =
-            application_scope(&settings).context("The Windows meeting scope is unsupported.")?;
-        let capture = Arc::new(NativeCapture::selected_application_only(
-            application.to_owned(),
-        )?);
+        let scope =
+            capture_scope(&settings).context("The Windows meeting scope is unsupported.")?;
+        let capture = Arc::new(match scope {
+            CaptureScope::Application(application) => {
+                NativeCapture::selected_application_only(application.to_owned())?
+            }
+            CaptureScope::AllSystemAudio => {
+                let parent = ParentProcessExclusion::from_authenticated_parent(owner, owner_pid)
+                    .context("Could not verify the Windows system audio exclusion.")?;
+                NativeCapture::all_system_excluding_parent(parent)
+            }
+        });
         let models_root = directory.join("Models");
         let installation =
             ResolvedLocalSpeech::resolve_windows(&settings.local_speech, &models_root)?;
@@ -528,25 +546,29 @@ mod tests {
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
 
     #[test]
-    fn the_child_requires_a_linked_local_speech_engine_and_selected_application_audio() {
+    fn the_child_requires_linked_local_speech_and_an_explicit_system_audio_scope() {
         let mut settings = DesktopSettings::default();
-        assert!(application_scope(&settings).is_none());
+        assert!(capture_scope(&settings).is_none());
 
         settings.preferences.audio.system_audio_enabled = true;
+        assert!(capture_scope(&settings).is_none());
         settings.preferences.audio.application_bundle_id = Some(r"C:\Apps\meeting.exe".into());
-        assert_eq!(application_scope(&settings), Some(r"C:\Apps\meeting.exe"));
+        assert_eq!(
+            capture_scope(&settings),
+            Some(CaptureScope::Application(r"C:\Apps\meeting.exe"))
+        );
 
         settings.preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
-        assert!(application_scope(&settings).is_none());
+        assert_eq!(capture_scope(&settings), Some(CaptureScope::AllSystemAudio));
+        settings.preferences.audio.system_audio_enabled = false;
+        assert!(capture_scope(&settings).is_none());
+        settings.preferences.audio.system_audio_enabled = true;
         settings.preferences.audio.system_scope = SystemAudioScope::Application;
 
         settings.local_speech = DesktopLocalSpeechModel::Whisper {
             model_id: "whisper-base-q5_1".into(),
         };
-        assert_eq!(
-            application_scope(&settings).is_some(),
-            WHISPER_ENGINE_LINKED
-        );
+        assert_eq!(capture_scope(&settings).is_some(), WHISPER_ENGINE_LINKED);
     }
 
     #[test]
@@ -566,7 +588,7 @@ mod tests {
             "http://127.0.0.1:9931",
         ] {
             settings.local_answer = Some(local(endpoint));
-            assert!(application_scope(&settings).is_some());
+            assert!(capture_scope(&settings).is_some());
         }
         for endpoint in [
             "http://192.0.2.1:9931",
@@ -575,7 +597,7 @@ mod tests {
             "http://127.0.0.1:9931/other",
         ] {
             settings.local_answer = Some(local(endpoint));
-            assert!(application_scope(&settings).is_none());
+            assert!(capture_scope(&settings).is_none());
         }
     }
 

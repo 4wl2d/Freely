@@ -9,7 +9,7 @@ use freely_storage::{DesktopSettingsStore, DisplayShareStore};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,7 +21,8 @@ use windows::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HAND
 use windows::Win32::Storage::FileSystem::{MoveFileExW, FILE_SHARE_READ, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 pub(super) const HOSTED_SMOKE_FLAG: &str = "--hosted-panel-smoke-test";
@@ -246,6 +247,16 @@ pub(super) async fn accept_child(pipe: &mut NamedPipeServer, child: &PanelProces
 }
 
 pub(super) async fn connect_host(name: &str, expected_pid: u32) -> Result<NamedPipeClient> {
+    connect_host_process(name, expected_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .await
+        .map(|(pipe, _owner)| pipe)
+}
+
+pub(super) async fn connect_host_process(
+    name: &str,
+    expected_pid: u32,
+    access: PROCESS_ACCESS_RIGHTS,
+) -> Result<(NamedPipeClient, OwnedHandle)> {
     let pipe = loop {
         match private_panel_client(name) {
             Ok(pipe) => break pipe,
@@ -261,8 +272,7 @@ pub(super) async fn connect_host(name: &str, expected_pid: u32) -> Result<NamedP
         actual_pid == expected_pid,
         "unexpected private Windows panel owner"
     );
-    let owner =
-        owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, actual_pid) }?);
+    let owner = owned(unsafe { OpenProcess(access, false, actual_pid) }?);
     let mut image = vec![0u16; MAX_PATH_UNITS];
     let mut units = image.len() as u32;
     unsafe {
@@ -279,7 +289,7 @@ pub(super) async fn connect_host(name: &str, expected_pid: u32) -> Result<NamedP
         image == std::env::current_exe()?.canonicalize()?,
         "the private panel owner has a different executable"
     );
-    Ok(pipe)
+    Ok((pipe, owner))
 }
 
 async fn host_roundtrip(
