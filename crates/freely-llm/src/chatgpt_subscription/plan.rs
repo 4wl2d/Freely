@@ -278,8 +278,7 @@ mod tests {
     fn remount_retains_the_transport_and_requires_the_same_registration_and_model() {
         let host = uuid::Uuid::new_v4();
         let registration =
-            ChatGptRegistration::restore(host, "fixture-client".into(), "fixture-subject".into())
-                .unwrap();
+            ChatGptRegistration::restore(host, "fixture-client", "fixture-subject").unwrap();
         let grant = |model: &str| {
             let approval = Arc::new(PlanApproval::new(
                 "fixture-token".into(),
@@ -310,9 +309,7 @@ mod tests {
             original.remount_approval(&registration, grant("other-model")),
             Err(ChatGptPlanError::ModelUnavailable)
         ));
-        let other =
-            ChatGptRegistration::restore(host, "other-client".into(), "fixture-subject".into())
-                .unwrap();
+        let other = ChatGptRegistration::restore(host, "other-client", "fixture-subject").unwrap();
         assert!(matches!(
             original.remount_approval(&other, grant("exact-model")),
             Err(ChatGptPlanError::Account(ChatGptAuthError::InvalidIdentity))
