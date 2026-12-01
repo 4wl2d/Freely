@@ -96,6 +96,18 @@ pub struct HiddenIdleProof {
     pub session_pid: u32,
     pub panel_pid: u32,
     pub hide_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_monotonic_ns: Option<u64>,
+}
+
+impl HiddenIdleProof {
+    pub fn matches_panel_exit(&self, exit: &PanelExit) -> bool {
+        exit.revision == self.hide_revision
+            && exit.process.pid == self.panel_pid
+            && exit.process.code == Some(0)
+            && exit.acknowledged
+            && !exit.forced
+    }
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]

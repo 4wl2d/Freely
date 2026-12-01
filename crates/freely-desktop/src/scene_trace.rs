@@ -307,7 +307,8 @@ fn clock_ns() -> Option<u64> {
 const CLOCK_NAME: &str = "windows_qpc";
 
 #[cfg(target_os = "windows")]
-fn clock_ns() -> Option<u64> {
+/// Nanoseconds on the system-wide Windows performance counter.
+pub fn clock_ns() -> Option<u64> {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
     static FREQUENCY: LazyLock<Option<u64>> = LazyLock::new(|| {

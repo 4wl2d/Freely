@@ -227,20 +227,18 @@ impl Host {
             session_pid: self.session.as_ref().map(|session| session.process.pid()),
             session_exit: self.session_exit.clone(),
             hidden_idle: self.hidden_idle_attempt.filter(|proof| {
-                !self.desired_visible
+                proof.acknowledged_monotonic_ns.is_some()
+                    && !self.desired_visible
                     && !self.quitting
                     && !self.start_session
                     && self.panel.is_none()
                     && self.session.is_none()
                     && self.revision == proof.hide_revision
                     && self.shell.display_share() == DisplayShare::Inactive
-                    && self.panel_exit.as_ref().is_some_and(|exit| {
-                        exit.revision == proof.hide_revision
-                            && exit.process.pid == proof.panel_pid
-                            && exit.process.code == Some(0)
-                            && exit.acknowledged
-                            && !exit.forced
-                    })
+                    && self
+                        .panel_exit
+                        .as_ref()
+                        .is_some_and(|exit| proof.matches_panel_exit(exit))
             }),
             hotkeys: self.hotkeys.status(),
             hotkey_tap: self.hotkeys.tap_status(),
@@ -601,6 +599,7 @@ impl Host {
                 session_pid,
                 panel_pid,
                 hide_revision: self.revision,
+                acknowledged_monotonic_ns: None,
             });
         }
     }
@@ -1670,14 +1669,23 @@ impl Host {
                     self.probe_passive = false;
                     self.error = Some("Freely panel exited unexpectedly".into());
                 }
-                self.panel_exit = Some(PanelExit {
+                let exit = PanelExit {
                     process,
                     revision: closing
                         .as_ref()
                         .map_or(panel.revision, |closing| closing.revision),
                     forced: closing.as_ref().is_some_and(|closing| closing.forced),
                     acknowledged: closing.is_some_and(|closing| closing.acknowledged),
-                });
+                };
+                let revision = self.revision;
+                if let Some(proof) = self.hidden_idle_attempt.as_mut().filter(|proof| {
+                    revision == proof.hide_revision && proof.matches_panel_exit(&exit)
+                }) {
+                    // The host establishes concealment when the matching panel has
+                    // acknowledged Hide and exited, independently of status polling.
+                    proof.acknowledged_monotonic_ns = hide_acknowledgment_time();
+                }
+                self.panel_exit = Some(exit);
                 self.panel = None;
             }
         }
@@ -1776,6 +1784,21 @@ impl Host {
         .flatten()
         .min()
     }
+}
+
+fn hide_acknowledgment_time() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // The observer reads this same Darwin clock through clock_gettime_ns.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 fn idle_snapshot(status: &str) -> SessionSnapshot {

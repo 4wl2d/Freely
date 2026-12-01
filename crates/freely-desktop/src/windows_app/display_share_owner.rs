@@ -12,6 +12,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -33,6 +34,7 @@ pub(super) struct DisplayShareOwner {
     hwnd: Option<HWND>,
     capture_end_tick: Option<u64>,
     hidden_capture_end_tick: Option<u64>,
+    hidden_verified_at_ns: Option<u64>,
     hide_generation: u64,
     pub(super) confirming: bool,
     pub(super) notice: Option<PrivacyNotice>,
@@ -62,6 +64,7 @@ impl DisplayShareOwner {
             hwnd,
             capture_end_tick: None,
             hidden_capture_end_tick: None,
+            hidden_verified_at_ns: None,
             hide_generation: 0,
             confirming: false,
             notice,
@@ -70,6 +73,13 @@ impl DisplayShareOwner {
 
     fn mode(&self) -> DisplayShareMode {
         self.control.borrow().store().mode()
+    }
+
+    fn awaits_hidden_idle_ack(&self, generation: u64) -> bool {
+        self.mode() == DisplayShareMode::Active
+            && self.hide_generation == generation
+            && self.hidden_capture_end_tick.is_some()
+            && self.hidden_verified_at_ns.is_none()
     }
 
     pub(super) fn shortcuts_available(&self) -> bool {
@@ -156,7 +166,10 @@ impl SetupWindow {
         guard.set_blocked(true);
         let end_tick = owner.capture_end_tick.take();
         owner.hidden_capture_end_tick = if meeting_stopped { end_tick } else { None };
+        owner.hidden_verified_at_ns = None;
         owner.hide_generation += 1;
+        let hide_generation = owner.hide_generation;
+        let measure_hide = owner.hidden_capture_end_tick.is_some();
         owner.notice = None;
         owner.confirming = false;
         if let Some(accessibility) = &self.accessibility {
@@ -184,17 +197,25 @@ impl SetupWindow {
             if let Some(preview) = preview {
                 let _ = window.update(cx, |_, window, _| window.drop_image(preview));
             }
-            if view
-                .update(cx, |view, _| view.display_ui_hidden())
+            if !view
+                .update(cx, |view, _| {
+                    view.display_share.as_ref().is_some_and(|owner| {
+                        owner.mode().is_hidden() && owner.hide_generation == hide_generation
+                    })
+                })
                 .unwrap_or(false)
-                && display_share::hide_owned_windows().is_err()
             {
+                return;
+            }
+            if display_share::hide_owned_windows().is_err() {
                 let _ = view.update(cx, |view, cx| {
                     if let Some(owner) = view.display_share.as_mut() {
                         owner.notice = Some(PrivacyNotice::NativeUnavailable);
                     }
                     cx.notify();
                 });
+            } else if measure_hide {
+                confirm_hidden_idle(&view, cx, hide_generation).await;
             }
         })
         .detach();
@@ -245,8 +266,49 @@ impl SetupWindow {
                 owner_pid: std::process::id(),
                 capture_end_tick: owner.hidden_capture_end_tick,
                 hide_generation: owner.hide_generation,
+                verified_at_ns: owner.hidden_verified_at_ns,
             }),
         })
+    }
+}
+
+async fn confirm_hidden_idle(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, generation: u64) {
+    // Start checking at native Hide, without waiting for an observer request. The
+    // capture gate is already blocked. Some owned windows hide asynchronously.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while view
+        .update(cx, |view, _| {
+            view.display_share
+                .as_ref()
+                .is_some_and(|owner| owner.awaits_hidden_idle_ack(generation))
+        })
+        .unwrap_or(false)
+    {
+        if screen_captures_drained() {
+            match display_share::verify_hidden() {
+                Ok(()) => {
+                    let verified_at_ns = freely_desktop::scene_trace::clock_ns();
+                    let _ = view.update(cx, |view, _| {
+                        if let Some(owner) = view
+                            .display_share
+                            .as_mut()
+                            .filter(|owner| owner.awaits_hidden_idle_ack(generation))
+                        {
+                            owner.hidden_verified_at_ns = verified_at_ns;
+                        }
+                    });
+                    return;
+                }
+                Err(display_share::DisplayShareError::WindowsStillVisible { .. }) => {}
+                Err(_) => return,
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
     }
 }
 

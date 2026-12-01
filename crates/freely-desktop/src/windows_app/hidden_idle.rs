@@ -3,6 +3,7 @@
 use super::display_share_control::{self, Command, ControlFailure, HiddenIdleStatus, Status};
 use super::panel_process::{handle, owned, PanelProcess};
 use anyhow::{bail, ensure, Context, Result};
+use freely_desktop::scene_trace::clock_ns;
 use freely_storage::{DesktopSettingsStore, DisplayShareMode, DisplayShareStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -13,7 +14,7 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::time::{sleep, sleep_until, Instant};
+use tokio::time::{sleep, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -32,6 +33,7 @@ const CYCLE_COUNT: usize = 10;
 const DELAYS_MS: [u64; 2] = [2_000, 30_000];
 const WORKING_SET_LIMIT_BYTES: u64 = 30 * 1024 * 1024;
 const MAX_LATE_MS: u64 = 125;
+const NS_PER_MS: u64 = 1_000_000;
 const READY_POLL: Duration = Duration::from_millis(80);
 const CYCLE_TIMEOUT: Duration = Duration::from_secs(600);
 const PID_CAPACITY: usize = 64;
@@ -39,6 +41,7 @@ const PID_CAPACITY: usize = 64;
 #[derive(Serialize)]
 struct Report {
     schema_version: u8,
+    clock: &'static str,
     architecture: &'static str,
     executable_sha256: String,
     owner_pid: u32,
@@ -53,14 +56,16 @@ struct Report {
 struct Cycle {
     capture_end_tick: u64,
     hide_generation: u64,
+    verified_at_ns: u64,
+    observed_at_ns: u64,
     samples: Vec<Sample>,
 }
 
 #[derive(Serialize)]
 struct Sample {
     target_delay_ms: u64,
-    started_ms: u128,
-    completed_ms: u128,
+    started_after_ack_ns: u64,
+    completed_after_ack_ns: u64,
     total_working_set_bytes: u64,
     processes: Vec<ProcessSample>,
 }
@@ -74,8 +79,9 @@ struct ProcessSample {
 impl Sample {
     fn passed(&self) -> bool {
         !self.processes.is_empty()
-            && self.started_ms >= u128::from(self.target_delay_ms)
-            && self.completed_ms <= u128::from(self.target_delay_ms + MAX_LATE_MS)
+            && self.started_after_ack_ns >= self.target_delay_ms * NS_PER_MS
+            && self.completed_after_ack_ns >= self.started_after_ack_ns
+            && self.completed_after_ack_ns <= (self.target_delay_ms + MAX_LATE_MS) * NS_PER_MS
             && self.total_working_set_bytes <= WORKING_SET_LIMIT_BYTES
     }
 }
@@ -119,7 +125,8 @@ pub(super) fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<
         .context("create the hidden-idle report")?;
     let mut file = io::BufWriter::new(file);
     let mut report = Report {
-        schema_version: 1,
+        schema_version: 2,
+        clock: "windows_qpc",
         architecture: std::env::consts::ARCH,
         executable_sha256,
         owner_pid: 0,
@@ -177,6 +184,7 @@ fn sha256(file: &mut File) -> Result<String> {
 
 async fn measure(directory: &Path, app: &PanelProcess, cycles: &mut Vec<Cycle>) -> Result<()> {
     let mut previous_end = 0;
+    let mut previous_timestamp = 0;
     for number in 1..=CYCLE_COUNT {
         println!("Cycle {number}/{CYCLE_COUNT}: start a meeting, End it, then Hide Freely.");
         let deadline = Instant::now() + CYCLE_TIMEOUT;
@@ -197,22 +205,43 @@ async fn measure(directory: &Path, app: &PanelProcess, cycles: &mut Vec<Cycle>) 
             }
             sleep(READY_POLL).await;
         };
-        // The clock starts at the first same-owner acknowledgment of verified concealment.
-        let hidden_at = Instant::now();
+        let observed_at_ns = clock_ns().context("read the observer performance counter")?;
+        let verified_at_ns = proof
+            .verified_at_ns
+            .context("missing the native Hide timestamp")?;
+        ensure!(
+            previous_timestamp < verified_at_ns && verified_at_ns <= observed_at_ns,
+            "the native Hide timestamp is inconsistent"
+        );
+        previous_timestamp = verified_at_ns;
         previous_end = proof
             .capture_end_tick
             .context("missing capture End proof")?;
         cycles.push(Cycle {
             capture_end_tick: previous_end,
             hide_generation: proof.hide_generation,
+            verified_at_ns,
+            observed_at_ns,
             samples: Vec::with_capacity(DELAYS_MS.len()),
         });
         let cycle = cycles.last_mut().context("missing hidden-idle cycle")?;
         for delay_ms in DELAYS_MS {
-            sleep_until(hidden_at + Duration::from_millis(delay_ms)).await;
-            let started_ms = hidden_at.elapsed().as_millis();
+            let checkpoint_ns = verified_at_ns
+                .checked_add(delay_ms * NS_PER_MS)
+                .context("compute the hidden-idle checkpoint")?;
+            let started_ns = loop {
+                let now_ns = clock_ns().context("read the sample start time")?;
+                if now_ns >= checkpoint_ns {
+                    break now_ns;
+                }
+                sleep(Duration::from_nanos(checkpoint_ns - now_ns)).await;
+            };
             let processes = app.sample()?;
-            let completed_ms = hidden_at.elapsed().as_millis();
+            let completed_ns = clock_ns().context("read the sample completion time")?;
+            ensure!(
+                completed_ns >= started_ns,
+                "the performance counter moved backwards"
+            );
             let total_working_set_bytes = processes.iter().try_fold(0u64, |total, process| {
                 total
                     .checked_add(process.working_set_bytes)
@@ -225,8 +254,8 @@ async fn measure(directory: &Path, app: &PanelProcess, cycles: &mut Vec<Cycle>) 
             );
             cycle.samples.push(Sample {
                 target_delay_ms: delay_ms,
-                started_ms,
-                completed_ms,
+                started_after_ack_ns: started_ns - verified_at_ns,
+                completed_after_ack_ns: completed_ns - verified_at_ns,
                 total_working_set_bytes,
                 processes,
             });
@@ -270,6 +299,7 @@ fn ready(status: &Status) -> Option<HiddenIdleStatus> {
             && status.visible_windows == 0
             && proof.hide_generation != 0
             && proof.capture_end_tick.is_some()
+            && proof.verified_at_ns.is_some()
     })
 }
 
@@ -403,6 +433,7 @@ mod tests {
             owner_pid: 42,
             capture_end_tick: Some(10),
             hide_generation: 1,
+            verified_at_ns: Some(50),
         };
         let mut status = Status {
             active: true,
@@ -416,6 +447,11 @@ mod tests {
         status.hidden_idle.as_mut().unwrap().capture_end_tick = None;
         assert_eq!(ready(&status), None);
         status.hidden_idle = Some(proof);
+        status.hidden_idle.as_mut().unwrap().verified_at_ns = None;
+        assert_eq!(ready(&status), None);
+        status.hidden_idle.as_mut().unwrap().verified_at_ns = Some(51);
+        assert_ne!(ready(&status), Some(proof));
+        status.hidden_idle = Some(proof);
         status.visible_windows = 1;
         assert_eq!(ready(&status), None);
         status.visible_windows = 0;
@@ -427,8 +463,8 @@ mod tests {
     fn threshold_and_sampling_window_are_both_required() {
         let mut sample = Sample {
             target_delay_ms: 2_000,
-            started_ms: 2_000,
-            completed_ms: 2_125,
+            started_after_ack_ns: 2_000 * NS_PER_MS,
+            completed_after_ack_ns: 2_125 * NS_PER_MS,
             total_working_set_bytes: WORKING_SET_LIMIT_BYTES,
             processes: vec![],
         };
@@ -441,10 +477,10 @@ mod tests {
         sample.total_working_set_bytes += 1;
         assert!(!sample.passed());
         sample.total_working_set_bytes -= 1;
-        sample.completed_ms += 1;
+        sample.completed_after_ack_ns += 1;
         assert!(!sample.passed());
-        sample.completed_ms = 2_000;
-        sample.started_ms -= 1;
+        sample.completed_after_ack_ns = 2_000 * NS_PER_MS;
+        sample.started_after_ack_ns -= 1;
         assert!(!sample.passed());
     }
 }

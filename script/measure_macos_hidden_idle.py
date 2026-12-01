@@ -205,6 +205,8 @@ def proof(snapshot, previous_generation):
     result = snapshot.get("hidden_idle")
     if result is None or result["end_generation"] <= previous_generation:
         return None
+    acknowledged = result.get("acknowledged_monotonic_ns")
+    require(type(acknowledged) is int and acknowledged > 0, "The host did not timestamp the clean Hide")
     panel = snapshot.get("panel_exit") or {}
     session = snapshot.get("session_exit") or {}
     require(not snapshot["desired_visible"] and not snapshot["visible"]
@@ -220,6 +222,11 @@ def proof(snapshot, previous_generation):
 
 def identity(readings):
     return {pid: (value["image"], value["start_abstime"]) for pid, value in readings.items()}
+
+
+def clock_ns():
+    # time.monotonic_ns can use a different Darwin clock and epoch.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
 def measure(app, report):
@@ -245,6 +252,7 @@ def measure(app, report):
         return reading
 
     previous_generation = 0
+    previous_anchor = 0
     for cycle_number in range(1, CYCLES + 1):
         print(f"Cycle {cycle_number}/{CYCLES}. Start a meeting, End it, then Hide Freely.", flush=True)
         deadline = time.monotonic() + 600
@@ -252,30 +260,35 @@ def measure(app, report):
             observed()
             acknowledged = proof(status(host_pid), previous_generation)
             if acknowledged is not None:
-                anchor = time.monotonic_ns()
+                observed_at = clock_ns()
+                anchor = acknowledged["acknowledged_monotonic_ns"]
+                require(previous_anchor < anchor <= observed_at, "The host's monotonic Hide timestamp is inconsistent")
                 break
             require(time.monotonic() < deadline, "Timed out before a clean local capture, End, and Hide")
             time.sleep(0.1)
-        cycle = {"proof": acknowledged, "samples": []}
+        cycle = {"proof": acknowledged, "observer_saw_ack_monotonic_ns": observed_at, "samples": []}
         report["cycles"].append(cycle)
         for seconds in OFFSETS:
             offset = seconds * 1_000_000_000
-            time.sleep(max(0, (anchor + offset - time.monotonic_ns()) / 1_000_000_000))
-            started = time.monotonic_ns() - anchor
+            target = anchor + offset
+            time.sleep(max(0, (target - clock_ns()) / 1_000_000_000))
+            started = clock_ns() - anchor
             readings = observed()
             require(identity(readings) == identity(observed()), "Owned process inventory changed during a sample")
-            completed = time.monotonic_ns() - anchor
+            completed = clock_ns() - anchor
             require(proof(status(host_pid), previous_generation) == acknowledged,
                     "The panel did not stay hidden across the sample")
             require(all(item["rss_bytes"] > 0 for item in readings.values()), "An owned process had no RSS reading")
             total = sum(item["rss_bytes"] for item in readings.values())
             cycle["samples"].append({
                 "target_seconds": seconds, "started_ns": started, "completed_ns": completed,
+                "target_monotonic_ns": target,
                 "processes": sorted(readings.values(), key=lambda item: item["pid"]),
                 "total_rss_bytes": total,
                 "passed": started >= offset and completed <= offset + LATENESS_NS and total <= LIMIT_BYTES,
             })
         previous_generation = acknowledged["end_generation"]
+        previous_anchor = anchor
         print(f"Cycle {cycle_number} recorded.", flush=True)
         if cycle_number < CYCLES:
             print("Show Freely again before the next meeting.", flush=True)
@@ -301,10 +314,11 @@ def main():
     require(bundle["CFBundleIdentifier"] == "local.freely.app" and bundle["CFBundleExecutable"] == "Freely",
             "Expected the Freely Desktop release bundle")
     report = {
-        "schema_version": 1, "started_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 2, "started_at": datetime.now(timezone.utc).isoformat(),
         "app": str(app), "expected_dmg_sha256": args.sha256.lower(),
         "developer_team": args.team, "rss_limit_bytes": LIMIT_BYTES,
-        "maximum_sample_lateness_ns": LATENESS_NS, "cycles": [], "passed": False,
+        "monotonic_clock": "CLOCK_MONOTONIC", "maximum_sample_lateness_ns": LATENESS_NS,
+        "cycles": [], "passed": False,
     }
     with args.output.open("x", encoding="utf-8") as output:
         try:

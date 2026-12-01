@@ -105,6 +105,8 @@ pub(super) struct HiddenIdleStatus {
     pub owner_pid: u32,
     pub capture_end_tick: Option<u64>,
     pub hide_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
