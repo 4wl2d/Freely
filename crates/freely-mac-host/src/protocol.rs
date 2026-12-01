@@ -1,4 +1,7 @@
+mod screen_context;
+
 use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
+pub use screen_context::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 
@@ -37,6 +40,8 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub elapsed_seconds: u64,
     pub generation_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_context: Option<ScreenContextRoute>,
 }
 
 impl SessionSnapshot {
@@ -224,6 +229,7 @@ pub enum PanelCommand {
     },
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
+    ScreenContext(ScreenContextReply),
     TranscriptExportFailed(TranscriptExportError),
     ProbePassive,
 }
@@ -244,6 +250,7 @@ pub enum PanelEvent {
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     ReuseApiAnswerSettings(ApiAnswerSettings),
     ConfirmApiImageInput(ApiAnswerSettings),
+    ScreenContext(ScreenContextRequest),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }
@@ -262,11 +269,25 @@ pub struct PassiveFocusReport {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionCommand {
-    SetDisplayShare { revision: u64, active: bool },
+    SetDisplayShare {
+        revision: u64,
+        active: bool,
+    },
+    ScreenContext {
+        panel_revision: u64,
+        request: ScreenContextRequest,
+    },
+    RevokeScreenContext {
+        panel_revision: u64,
+    },
     End,
     SaveTranscriptAndEnd(TranscriptExport),
-    Ask { question: String },
-    QuickAction { action: MeetingQuickAction },
+    Ask {
+        question: String,
+    },
+    QuickAction {
+        action: MeetingQuickAction,
+    },
     TogglePause,
     ToggleMicrophone,
     ToggleSystemAudio,
@@ -279,8 +300,15 @@ pub enum SessionCommand {
 pub enum SessionEvent {
     Snapshot(SessionSnapshot),
     Action(ShellAction),
-    DisplayShareApplied { revision: u64, active: bool },
+    DisplayShareApplied {
+        revision: u64,
+        active: bool,
+    },
     TranscriptExportResult(Result<(), TranscriptExportError>),
+    ScreenContext {
+        panel_revision: u64,
+        reply: ScreenContextReply,
+    },
 }
 
 pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> io::Result<Option<T>> {
