@@ -16,6 +16,7 @@ futures-util.workspace = true
 # Tungstenite logs serialized Authorization headers and raw audio/text frames at Trace.
 log = { version = "0.4", features = ["max_level_info"] }
 percent-encoding = "2.3"
+prost = "0.14"
 reqwest = { workspace = true, features = ["multipart"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -23,5 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tokio-tungstenite.workspace = true
+tonic = { version = "0.14", default-features = false, features = ["channel", "tls-aws-lc", "tls-native-roots"] }
+tonic-prost = "0.14"
 url.workspace = true
 zeroize = "1.9"
