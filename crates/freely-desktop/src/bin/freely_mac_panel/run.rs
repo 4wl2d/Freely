@@ -4,14 +4,15 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
+use crate::view::screen_context::Action as ScreenPickerAction;
 use crate::view::{PanelView, UpdateNotice};
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
     read_message, write_message, ExportDocument, MeetingLanguage, MeetingPreparation, PanelCommand,
-    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction,
-    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot,
+    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -68,6 +69,9 @@ const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
 pub enum Message {
     Command(PanelCommand),
     Action(ShellAction),
+    SelectRoute(Route),
+    ConfirmEnd,
+    ScreenContext(ScreenPickerAction),
     SubmitDraft,
     StartPrepared(MeetingPreparation),
     DownloadModel,
@@ -245,21 +249,24 @@ async fn serve(
                 if let Some(model) = &model {
                     model.cancel();
                 }
-                let snapshot = window.update(cx, |view, _, _| {
+                let (snapshot, revoke) = window.update(cx, |view, window, _| {
+                    let revoke = view.screen_picker.close(window);
                     if let Some(local) = view.local_answers.as_mut() {
                         local.close(&panel);
                     }
                     if let Some(api) = view.api_answers.as_mut() {
                         api.close(&panel);
                     }
-                    PanelSnapshot {
+                    let snapshot = PanelSnapshot {
                         route: view.route,
                         scroll: view.scroll_offset(),
                         draft: panel.question.editor.string().to_string(),
                         selection: panel.question.selection(),
                         draft_scroll: panel.question.scroll_offset(),
-                    }
+                    };
+                    (snapshot, revoke)
                 })?;
+                publish_screen_request(revoke)?;
                 panel.hide()?;
                 drop(status_item);
                 drop(panel);
@@ -270,22 +277,23 @@ async fn serve(
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
                 focus_question(cx, window, &panel)?;
             }
-            Message::Command(PanelCommand::ShowAnswer) => {
-                window.update(cx, |view, _, cx| {
-                    view.select_route(Route::Answer);
-                    cx.notify();
-                })?;
-            }
-            Message::Command(PanelCommand::ConfirmEnd) => {
-                window.update(cx, |view, _, cx| {
+            Message::Command(PanelCommand::ShowAnswer) => change_route(cx, window, Route::Answer)?,
+            Message::SelectRoute(route) => change_route(cx, window, route)?,
+            Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
+                let revoke = window.update(cx, |view, window, cx| {
+                    let revoke = view.screen_picker.close(window);
                     view.confirm_end();
                     cx.notify();
+                    revoke
                 })?;
+                publish_screen_request(revoke)?;
             }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;
-                window.update(cx, |view, _, cx| {
+                let revoke = window.update(cx, |view, window, cx| {
+                    let route = snapshot.screen_context.as_ref().filter(|_| running);
+                    let revoke = view.screen_picker.update_route(route, window);
                     if view.update_session(running, snapshot) {
                         export_dialog.cancel();
                     }
@@ -303,7 +311,9 @@ async fn serve(
                         language = Some(prep.choices.interface_language);
                     }
                     cx.notify();
+                    revoke
                 })?;
+                publish_screen_request(revoke)?;
                 if should_recheck_model {
                     panel.question.restore("", [0, 0], 0.0);
                     let (controller, model_view) = ModelController::open(send.clone());
@@ -374,6 +384,21 @@ async fn serve(
                     cx.notify();
                 })?;
             }
+            Message::Command(PanelCommand::ScreenContext(reply)) => {
+                let follow_up = window.update(cx, |view, window, cx| {
+                    let route = view.screen_context_route().cloned();
+                    let was_open = view.screen_picker.is_open();
+                    let request = view
+                        .screen_picker
+                        .received(reply, route.as_ref(), window, cx);
+                    if was_open && !view.screen_picker.is_open() {
+                        view.reset_scroll();
+                    }
+                    cx.notify();
+                    request
+                })?;
+                publish_screen_request(follow_up)?;
+            }
             Message::Command(_) => {}
             Message::IdleMenuLanguageChanged(language) if desktop && !session_running => {
                 drop(status_item.take());
@@ -405,9 +430,20 @@ async fn serve(
             }
             Message::UpdateChecked(_, _) => {}
             Message::Action(ShellAction::Ask { question }) if session_running => {
-                ask(question)?;
+                if !window.update(cx, |view, _, _| view.screen_picker.is_open())? {
+                    ask(question)?;
+                }
             }
             Message::Action(ShellAction::Ask { .. }) => {}
+            Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
+                let revoke = window.update(cx, |view, window, cx| {
+                    let revoke = view.screen_picker.close(window);
+                    cx.notify();
+                    revoke
+                })?;
+                publish_screen_request(revoke)?;
+                publish(&PanelEvent::Action(action))?;
+            }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::StartPrepared(choices) if !session_running => {
                 publish(&PanelEvent::StartPrepared(choices))?;
@@ -591,8 +627,27 @@ async fn serve(
                     publish(&PanelEvent::SaveTranscriptAndEnd(export))?;
                 }
             }
+            Message::ScreenContext(action) => {
+                let question = (matches!(&action, ScreenPickerAction::SendOnce(_))
+                    && !panel.question.editor.hasMarkedText())
+                .then(|| panel.question.editor.string().to_string());
+                let request = window.update(cx, |view, window, cx| {
+                    let route = view.screen_context_route().cloned();
+                    if matches!(&action, ScreenPickerAction::Open) && route.is_some() {
+                        view.select_route(Route::Answer);
+                    }
+                    let request =
+                        view.screen_picker
+                            .action(action, route.as_ref(), question, window);
+                    cx.notify();
+                    request
+                })?;
+                publish_screen_request(request)?;
+            }
             Message::SubmitDraft if session_running => {
-                if !panel.question.editor.hasMarkedText() {
+                if !panel.question.editor.hasMarkedText()
+                    && !window.update(cx, |view, _, _| view.screen_picker.is_open())?
+                {
                     ask(panel.question.editor.string().to_string())?;
                 }
             }
@@ -601,7 +656,8 @@ async fn serve(
             Message::ParentClosed => {
                 export_dialog.cancel();
                 drop(pending_update.take());
-                window.update(cx, |view, _, _| {
+                window.update(cx, |view, window, _| {
+                    let _ = view.screen_picker.close(window);
                     if let Some(api) = view.api_answers.as_mut() {
                         api.close(&panel);
                     }
@@ -668,6 +724,28 @@ fn publish(event: &PanelEvent) -> io::Result<()> {
     write_message(&mut io::stdout().lock(), event)
 }
 
+fn publish_screen_request(request: Option<ScreenContextRequest>) -> io::Result<()> {
+    if let Some(request) = request {
+        publish(&PanelEvent::ScreenContext(request))?;
+    }
+    Ok(())
+}
+
+fn change_route(
+    cx: &mut AsyncApp,
+    window: WindowHandle<PanelView>,
+    route: Route,
+) -> anyhow::Result<()> {
+    let revoke = window.update(cx, |view, window, cx| {
+        let revoke = view.screen_picker.close(window);
+        view.select_route(route);
+        cx.notify();
+        revoke
+    })?;
+    publish_screen_request(revoke)?;
+    Ok(())
+}
+
 fn ask(question: String) -> io::Result<()> {
     if !question.trim().is_empty() {
         publish(&PanelEvent::Action(ShellAction::Ask { question }))?;
@@ -680,10 +758,17 @@ fn focus_question(
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
 ) -> anyhow::Result<()> {
-    window.update(cx, |view, _, cx| {
+    let revoke = window.update(cx, |view, window, cx| {
+        let revoke = if matches!(view.route, Route::Transcript) {
+            view.screen_picker.close(window)
+        } else {
+            None
+        };
         view.select_route(Route::Answer);
         cx.notify();
+        revoke
     })?;
+    publish_screen_request(revoke)?;
     panel.focus_question();
     Ok(())
 }

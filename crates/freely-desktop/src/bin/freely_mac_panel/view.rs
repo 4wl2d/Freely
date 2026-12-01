@@ -1,17 +1,21 @@
+#[path = "screen_context.rs"]
+pub(super) mod screen_context;
+
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot,
-    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, ScreenContextRoute,
+    SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
     Stateful, Window,
 };
+use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
 
 enum EndConfirmation {
@@ -35,6 +39,7 @@ pub struct PanelView {
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
     pub(super) update_notice: Option<UpdateNotice>,
+    pub(super) screen_picker: ScreenPicker,
     end_confirmation: Option<EndConfirmation>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
@@ -62,6 +67,7 @@ impl PanelView {
                 .map(|_| LocalAnswers::new(local_answer)),
             api_answers: preparation.as_ref().map(|_| ApiAnswers::new(api_answer)),
             update_notice: None,
+            screen_picker: ScreenPicker::default(),
             preparation,
             end_confirmation: None,
             scroll,
@@ -76,7 +82,19 @@ impl PanelView {
     pub fn select_route(&mut self, route: Route) {
         if std::mem::discriminant(&self.route) != std::mem::discriminant(&route) {
             self.route = route;
-            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            self.reset_scroll();
+        }
+    }
+
+    pub(super) fn reset_scroll(&self) {
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn screen_context_route(&self) -> Option<&ScreenContextRoute> {
+        if self.session_running && self.end_confirmation.is_none() {
+            self.session.screen_context.as_ref()
+        } else {
+            None
         }
     }
 
@@ -334,6 +352,7 @@ impl Render for PanelView {
                 prep.choices.interface_language
             });
         let tr = |english, russian| text(language, english, russian);
+        let screen_open = self.screen_picker.is_open();
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
         let update = self
@@ -485,14 +504,14 @@ impl Render for PanelView {
         } else {
             div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
                 .gap_2()
                 .child(if self.session_running {
                     if self.preparation.is_some() {
                         button("end", tr("End meeting", "Завершить встречу"), false).on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.confirm_end();
-                                cx.notify();
+                            cx.listener(|view, _, _, _| {
+                                let _ = view.send.send(Message::ConfirmEnd);
                             }),
                         )
                     } else {
@@ -510,6 +529,18 @@ impl Render for PanelView {
                     tr("Focus question", "Поле вопроса"),
                     ShellAction::FocusQuestion,
                 ))
+                .when(
+                    !screen_open && self.screen_context_route().is_some(),
+                    |controls| {
+                        controls.child(screen_context::control(
+                            cx,
+                            "screen-context",
+                            tr("Screen context", "Контекст экрана"),
+                            false,
+                            screen_context::Action::Open,
+                        ))
+                    },
+                )
                 .when(self.session_running, |controls| {
                     let send = self.send.clone();
                     controls
@@ -522,11 +553,13 @@ impl Render for PanelView {
                             },
                             ShellAction::TogglePause,
                         ))
-                        .child(button("ask", tr("Ask", "Спросить"), false).on_click(
-                            move |_, _, _| {
-                                let _ = send.send(Message::SubmitDraft);
-                            },
-                        ))
+                        .when(!screen_open, |controls| {
+                            controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
+                                move |_, _, _| {
+                                    let _ = send.send(Message::SubmitDraft);
+                                },
+                            ))
+                        })
                 })
         };
 
@@ -540,9 +573,8 @@ impl Render for PanelView {
                     tr("Answer", "Ответ"),
                     matches!(self.route, Route::Answer),
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.select_route(Route::Answer);
-                    cx.notify();
+                .on_click(cx.listener(|view, _, _, _| {
+                    let _ = view.send.send(Message::SelectRoute(Route::Answer));
                 })),
             )
             .child(
@@ -551,9 +583,8 @@ impl Render for PanelView {
                     tr("Transcript", "Транскрипт"),
                     matches!(self.route, Route::Transcript),
                 )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.select_route(Route::Transcript);
-                    cx.notify();
+                .on_click(cx.listener(|view, _, _, _| {
+                    let _ = view.send.send(Message::SelectRoute(Route::Transcript));
                 })),
             );
 
@@ -580,7 +611,11 @@ impl Render for PanelView {
             ),
         ];
         let body = div()
-            .id("session-content")
+            .id(if screen_open {
+                "screen-context-content"
+            } else {
+                "session-content"
+            })
             .flex()
             .flex_col()
             .flex_1()
@@ -588,39 +623,47 @@ impl Render for PanelView {
             .gap_2()
             .p_2()
             .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        let body = match self.route {
-            Route::Answer => body
-                .when(
-                    !self.session.generation_status.is_empty()
-                        && self.session.generation_status != "Idle",
-                    |body| {
-                        body.child(
+            .track_scroll(if screen_open {
+                &self.screen_picker.scroll
+            } else {
+                &self.scroll
+            });
+        let body = if screen_open {
+            body.child(screen_context::render(&self.screen_picker, language, cx))
+        } else {
+            match self.route {
+                Route::Answer => body
+                    .when(
+                        !self.session.generation_status.is_empty()
+                            && self.session.generation_status != "Idle",
+                        |body| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(0xb9c5dc))
+                                    .child(self.session.generation_status.clone()),
+                            )
+                        },
+                    )
+                    .child(if self.session.answer.is_empty() {
+                        tr("Answers appear here.", "Здесь появятся ответы.").to_string()
+                    } else {
+                        self.session.answer.clone()
+                    }),
+                Route::Transcript => {
+                    if self.session.transcript.is_empty() {
+                        body.child(tr(
+                            "Transcript appears as people speak.",
+                            "Здесь появятся реплики участников.",
+                        ))
+                    } else {
+                        body.children(self.session.transcript.iter().map(|line| {
                             div()
                                 .flex_none()
-                                .text_color(rgb(0xb9c5dc))
-                                .child(self.session.generation_status.clone()),
-                        )
-                    },
-                )
-                .child(if self.session.answer.is_empty() {
-                    tr("Answers appear here.", "Здесь появятся ответы.").to_string()
-                } else {
-                    self.session.answer.clone()
-                }),
-            Route::Transcript => {
-                if self.session.transcript.is_empty() {
-                    body.child(tr(
-                        "Transcript appears as people speak.",
-                        "Здесь появятся реплики участников.",
-                    ))
-                } else {
-                    body.children(self.session.transcript.iter().map(|line| {
-                        div()
-                            .flex_none()
-                            .child(div().text_color(rgb(0xb9c5dc)).child(line.source.clone()))
-                            .child(line.text.clone())
-                    }))
+                                .child(div().text_color(rgb(0xb9c5dc)).child(line.source.clone()))
+                                .child(line.text.clone())
+                        }))
+                    }
                 }
             }
         };
@@ -635,7 +678,7 @@ impl Render for PanelView {
             )
             .child(controls)
             .when(
-                self.session_running && self.preparation.is_some(),
+                self.session_running && self.preparation.is_some() && !screen_open,
                 |panel| {
                     panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
                         quick_actions.into_iter().map(|(id, label, action)| {
