@@ -2,6 +2,8 @@
 pub(super) mod chatgpt_settings;
 #[path = "cloud_speech_ui.rs"]
 pub(super) mod cloud_speech_ui;
+#[path = "grok_build_settings.rs"]
+pub(super) mod grok_build_settings;
 #[path = "presentation.rs"]
 pub(super) mod presentation;
 #[path = "screen_context.rs"]
@@ -20,12 +22,14 @@ use freely_mac_host::protocol::{
     TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{
-    ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, LocalAnswerSettings,
+    ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, GrokBuildAnswerSettings,
+    LocalAnswerSettings,
 };
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
     ScrollHandle, Stateful, Window,
 };
+use grok_build_settings::GrokBuildSettingsPanel;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -46,6 +50,7 @@ pub(super) struct SavedConnections {
     pub local_answer: Option<LocalAnswerSettings>,
     pub api_answer: Option<ApiAnswerSettings>,
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
+    pub grok_build_answer: Option<GrokBuildAnswerSettings>,
     pub cloud_speech: Option<CloudSpeechSettings>,
 }
 
@@ -58,6 +63,7 @@ pub struct PanelView {
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
     pub(super) chatgpt_settings: ChatGptSettingsPanel,
+    pub(super) grok_build_settings: GrokBuildSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
@@ -90,6 +96,7 @@ impl PanelView {
                 .as_ref()
                 .map(|_| ApiAnswers::new(connections.api_answer)),
             chatgpt_settings: ChatGptSettingsPanel::new(connections.chatgpt_answer),
+            grok_build_settings: GrokBuildSettingsPanel::new(connections.grok_build_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
@@ -99,6 +106,22 @@ impl PanelView {
             scroll,
             send,
         }
+    }
+
+    pub(super) fn plan_settings_open(&self) -> bool {
+        self.chatgpt_settings.open || self.grok_build_settings.open
+    }
+
+    pub(super) fn can_open_plan_settings(&self) -> bool {
+        !self.plan_settings_open()
+            && self
+                .preparation
+                .as_ref()
+                .is_some_and(|prep| !prep.submitting)
+            && !self.cloud_speech.open
+            && !self.cloud_speech.awaiting_consent()
+            && !self.local_answers.as_ref().is_some_and(|local| local.open)
+            && !self.api_answers.as_ref().is_some_and(|api| api.open)
     }
 
     pub fn scroll_offset(&self) -> f32 {
@@ -411,7 +434,7 @@ impl Render for PanelView {
         let update = self
             .update_notice
             .as_ref()
-            .filter(|_| !self.session_running && !self.chatgpt_settings.open);
+            .filter(|_| !self.session_running && !self.plan_settings_open());
         let status = if let Some(update) = update {
             match update {
                 UpdateNotice::Checking => {
@@ -438,6 +461,8 @@ impl Render for PanelView {
             }
         } else if self.chatgpt_settings.open {
             tr("ChatGPT plan", "План ChatGPT").into()
+        } else if self.grok_build_settings.open {
+            "Grok Build".into()
         } else if self.cloud_speech.open {
             tr("Speech settings", "Настройки речи").into()
         } else if api_settings.is_some() {
@@ -526,7 +551,7 @@ impl Render for PanelView {
                     && update.is_none()
                     && answer_settings.is_none()
                     && api_settings.is_none()
-                    && !self.chatgpt_settings.open,
+                    && !self.plan_settings_open(),
                 |header| {
                     header.child(self.action(
                         "enable-shortcuts",
@@ -579,6 +604,13 @@ impl Render for PanelView {
             })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if self.grok_build_settings.open {
+                return panel.child(grok_build_settings::render(
+                    &self.grok_build_settings,
+                    language,
+                    cx,
+                ));
+            }
             if self.chatgpt_settings.open {
                 return panel.child(chatgpt_settings::render(
                     &self.chatgpt_settings,

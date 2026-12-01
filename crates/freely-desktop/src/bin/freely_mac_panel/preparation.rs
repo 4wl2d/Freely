@@ -3,6 +3,7 @@ use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
 use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
+use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use crate::run::Message;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
@@ -324,6 +325,11 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 "{} · ChatGPT · {}", tr("Answer model", "Модель ответов"), selected.model_slug
             )))
         })
+        .when_some(view.grok_build_settings.selected(), |body, selected| {
+            body.child(div().text_sm().child(format!(
+                "{} · Grok Build · {}", tr("Answer model", "Модель ответов"), selected.model
+            )))
+        })
         .child(
             div()
                 .flex()
@@ -406,6 +412,17 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                     tr("ChatGPT plan", "План ChatGPT"),
                     false,
                     ChatGptSettingsAction::Open,
+                )))
+                .when(!prep.submitting, |actions| actions.child(grok_build_settings::control(
+                    cx,
+                    "open-grok-build-settings",
+                    if view.grok_build_settings.selected().is_some() {
+                        "Grok Build"
+                    } else {
+                        tr("Connect Grok through Grok Build", "Подключить Grok через Grok Build")
+                    },
+                    false,
+                    GrokBuildSettingsAction::Open,
                 )))
                 .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
@@ -550,7 +567,7 @@ fn local_speech_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div 
         )
 }
 
-fn activates_model_control(event: &KeyDownEvent) -> bool {
+pub(super) fn activates_model_control(event: &KeyDownEvent) -> bool {
     let key = &event.keystroke;
     matches!(key.key.as_str(), "enter" | "space")
         && !key.modifiers.platform
@@ -882,14 +899,16 @@ pub(super) fn option(
 }
 
 impl PanelView {
-    fn answer_settings_require_reload(&self) -> bool {
-        self.api_answers
-            .as_ref()
-            .is_some_and(|api| api.requires_reload())
+    pub(super) fn answer_settings_require_reload(&self) -> bool {
+        self.grok_build_settings.needs_reload()
+            || self
+                .api_answers
+                .as_ref()
+                .is_some_and(|api| api.requires_reload())
     }
 
     fn start_prepared(&mut self) {
-        if self.chatgpt_settings.open
+        if self.plan_settings_open()
             || self.answer_settings_require_reload()
             || self.cloud_speech.blocks_start()
         {

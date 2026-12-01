@@ -10,7 +10,9 @@ use freely_llm::{
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate, MeetingLanguage, PanelEvent,
 };
-use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
+use freely_storage::{
+    ApiAnswerProvider, ApiAnswerSettings, DesktopSettingsStore, GrokBuildAnswerSettings,
+};
 use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -422,6 +424,34 @@ impl ApiAnswers {
         self.saved = None;
         self.status = retirement_status(retired, warning);
         matches!(self.status, Status::RetirementWarning)
+    }
+
+    pub fn replaced_by_grok_build(
+        &mut self,
+        selected: &GrokBuildAnswerSettings,
+        retired: Option<&ApiAnswerSettings>,
+    ) -> bool {
+        self.saved = None;
+        let cleared = retired.is_none_or(|retired| {
+            let Ok(directory) = DesktopSettingsStore::default_directory() else {
+                return false;
+            };
+            let store = DesktopSettingsStore::new(directory);
+            let Ok(_writer) = store.open_writer() else {
+                return false;
+            };
+            store.read_existing().is_ok_and(|settings| {
+                settings.grok_build_answer.as_ref() == Some(selected)
+                    && settings.api_answer.is_none()
+                    && retire(retired)
+            })
+        });
+        self.status = if cleared {
+            Status::Idle
+        } else {
+            Status::RetirementWarning
+        };
+        !cleared
     }
 }
 
