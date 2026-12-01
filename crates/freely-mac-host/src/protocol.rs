@@ -576,7 +576,7 @@ pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> io::Resul
     }
     serde_json::from_slice(&line)
         .map(Some)
-        .map_err(io::Error::other)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid IPC message"))
 }
 
 pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
@@ -596,6 +596,19 @@ pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Res
 mod tests {
     use super::*;
     use freely_storage::ApiAnswerProvider;
+
+    #[test]
+    fn malformed_message_does_not_report_received_text() {
+        let marker = "synthetic private transcript";
+        let frame = serde_json::json!({ "shown": { "revision": marker } });
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &frame).unwrap();
+
+        let error = read_message::<PanelEvent>(&mut bytes.as_slice()).unwrap_err();
+        assert!(!error.to_string().contains(marker));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid IPC message");
+    }
 
     #[test]
     fn export_defaults_to_transcript_and_fences_replaced_summaries() {
