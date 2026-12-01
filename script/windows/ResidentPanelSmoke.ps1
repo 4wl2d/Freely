@@ -44,14 +44,15 @@ function Wait-FreelyResidentPanel {
             try {
                 $panel = [Diagnostics.Process]::GetProcessById($childId)
                 [void]$panel.Handle
+                $window = $panel.MainWindowHandle
                 if ($panel.MainModule.FileName -eq $Executable -and $panel.MainWindowTitle -ceq 'Freely' -and
-                    $panel.MainWindowHandle -ne [IntPtr]::Zero) {
+                    $window -ne [IntPtr]::Zero) {
                     $status = Get-FreelyResidentStatus $Executable $Directory
                     if ($status -and $status['mode'] -ceq 'inactive' -and !$status['active'] -and
                         !$status['ready'] -and $status['visible_windows'] -ge 1 -and
                         !$panel.HasExited -and $Job.ProcessIds() -contains $childId) {
                         $keepPanel = $true
-                        return @{ Process = $panel; Status = $status }
+                        return @{ Process = $panel; Window = $window; Status = $status }
                     }
                 }
             }
@@ -188,8 +189,89 @@ function Get-FreelyResidentExitState {
     }
 }
 
+function Save-FreelyHostedSetupScreenshot {
+    param($Job, $Initial, [string]$Report, [string]$ProfileRoot)
+
+    $evidence = [ordered]@{ schemaVersion = 1; method = 'printWindowClient'; status = 'unavailable' }
+    try {
+        $settingsPaths = @(
+            (Join-Path $ProfileRoot 'Desktop/settings.json'),
+            (Join-Path $ProfileRoot 'Desktop/.settings.json.tmp')
+        )
+        if ((Test-Path -LiteralPath $settingsPaths) -contains $true) {
+            $evidence.status = 'skipped'
+            $evidence.reason = 'settingsPresent'
+            return
+        }
+        if (!('Freely.InstalledTests.HostedSetupScreenshot' -as [type])) {
+            $references = @(
+                'System.Runtime.dll', 'System.Runtime.InteropServices.dll', 'System.Diagnostics.Process.dll',
+                'System.Threading.dll', 'System.Threading.Thread.dll', 'System.Threading.Tasks.dll',
+                [Drawing.Bitmap].Assembly.Location, [Drawing.Rectangle].Assembly.Location
+            )
+            # Newer .NET versions expose GDI+ interfaces through these runtime assemblies.
+            $references += @(Get-ChildItem -LiteralPath $PSHOME -Filter 'System.Private.Windows.*.dll' -File |
+                ForEach-Object FullName)
+            Add-Type -Path (Join-Path $PSScriptRoot 'HostedSetupScreenshot.cs') -ReferencedAssemblies $references
+        }
+        $panel = $Initial.Process
+        if ($panel.HasExited -or $Job.ProcessIds() -notcontains $panel.Id) {
+            throw 'The installed panel exited before screenshot capture.'
+        }
+        $frame = [Freely.InstalledTests.HostedSetupScreenshot]::Capture($panel, $Initial.Window)
+        $panel.Refresh()
+        if ($panel.HasExited -or $panel.MainWindowHandle -ne $Initial.Window -or
+            $panel.MainWindowTitle -cne 'Freely' -or $Job.ProcessIds() -notcontains $panel.Id) {
+            throw 'The installed panel changed before publishing its screenshot.'
+        }
+        if ((Test-Path -LiteralPath $settingsPaths) -contains $true) {
+            $evidence.status = 'skipped'
+            $evidence.reason = 'settingsPresent'
+            return
+        }
+
+        $path = [IO.Path]::ChangeExtension($Report, 'png')
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($frame.Png)).ToLowerInvariant()
+        $staged = "$path.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::WriteAllBytes($staged, $frame.Png)
+            [IO.File]::Move($staged, $path)
+        }
+        finally {
+            [IO.File]::Delete($staged)
+        }
+        $evidence.status = 'captured'
+        $evidence.artifact = Split-Path -Leaf $path
+        $evidence.width = $frame.Width
+        $evidence.height = $frame.Height
+        $evidence.panelPid = $panel.Id
+        $evidence.sha256 = $hash
+    }
+    catch {
+        $failureCause = $_.Exception.GetBaseException()
+        $evidence.reason = switch ($failureCause) {
+            { $_ -is [IO.InvalidDataException] } { 'noRenderedClientImage'; break }
+            { $_ -is [TimeoutException] } { 'clientReadbackTimeout'; break }
+            default { 'captureFailed' }
+        }
+        $evidence.errorType = $failureCause.GetType().Name
+        Write-Warning "Hosted Freely setup screenshot unavailable ($($evidence.reason))."
+    }
+    finally {
+        try {
+            Write-FreelyResidentEvidence $Report $evidence
+        }
+        catch {
+            Write-Warning 'Could not save the hosted Freely setup screenshot receipt.'
+        }
+    }
+}
+
 function Invoke-FreelyResidentSmoke {
-    param([string]$Executable, [string]$Directory, [string]$Report, [string]$Mode)
+    param(
+        [string]$Executable, [string]$Directory, [string]$Report, [string]$Mode,
+        [string]$SetupCaptureReport, [string]$SetupProfileRoot
+    )
 
     if (!('Freely.InstalledTests.ResidentSmokeJob' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot 'ResidentSmokeJob.cs')
@@ -215,6 +297,9 @@ function Invoke-FreelyResidentSmoke {
                 ownerPid = $owner.Id
                 initialPanelPid = $panel.Id
                 initialVisibleWindows = $initial.Status['visible_windows']
+            }
+            if ($SetupCaptureReport -and $i -eq 0) {
+                Save-FreelyHostedSetupScreenshot $job $initial $SetupCaptureReport $SetupProfileRoot
             }
             if ($Mode -eq 'ManualHide') {
                 $hidden = Wait-FreelyResidentHide $job $owner $panel $Executable $Directory

@@ -181,6 +181,14 @@ new report path in an existing directory. Use the installed
 smoke and hidden-idle audit for the ordinary application path and its memory
 checks.
 
+To collect the first setup screen on a disposable GitHub-hosted Windows runner,
+add `-CaptureHostedSetup` to the installed test with `-VerifyHostedPanel` and
+`-ResidentPanelCheck Startup`. The test reads only the exact visible resident
+panel's native client before its first close. A clean Freely profile is
+required. The PNG and its SHA-256 receipt are saved in `install-smoke` when
+the client readback succeeds. An existing profile, blank readback or timeout
+produces a separate outcome receipt, and the ordinary smoke checks proceed.
+
 ### Resident panel preview
 
 With Freely closed, start the installed executable with `--resident-panel`.

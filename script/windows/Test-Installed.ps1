@@ -8,6 +8,7 @@ param(
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
     [switch]$VerifyHostedPanel,
     [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck,
+    [Parameter(ParameterSetName = 'CleanInstall')][switch]$CaptureHostedSetup,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')][string]$PreviousMsi,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$PreviousVersion,
@@ -26,6 +27,18 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+
+$setupCaptureReport = $null
+if ($CaptureHostedSetup) {
+    if (!$VerifyHostedPanel -or $ResidentPanelCheck -cne 'Startup' -or
+        $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+        throw 'Setup screenshots require explicit hosted Windows panel and resident Startup checks.'
+    }
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (!$localAppData) { throw 'The hosted Windows profile has no Local AppData known folder.' }
+    $setupProfileRoot = Join-Path $localAppData 'Freely'
+    $setupProfileExisted = Test-Path -LiteralPath $setupProfileRoot
+}
 
 function Invoke-Installer {
     param([string]$Operation, [string]$Package, [string]$Log)
@@ -185,8 +198,25 @@ try {
         }
         if ($ResidentPanelCheck) {
             . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
+            $setupArguments = @{}
+            if ($CaptureHostedSetup) {
+                $setupCaptureReport = Join-Path $evidence "freely-$Architecture-setup-$([guid]::NewGuid()).json"
+                if ($setupProfileExisted) {
+                    try {
+                        Write-FreelyResidentEvidence $setupCaptureReport @{
+                            schemaVersion = 1; method = 'printWindowClient'; status = 'skipped'; reason = 'profilePresent'
+                        }
+                    }
+                    catch {
+                        Write-Warning 'Could not save the hosted Freely setup screenshot skip receipt.'
+                    }
+                }
+                else {
+                    $setupArguments = @{ SetupCaptureReport = $setupCaptureReport; SetupProfileRoot = $setupProfileRoot }
+                }
+            }
             $residentReport = Join-Path $evidence "freely-$Architecture-resident-panel-$([guid]::NewGuid()).json"
-            Invoke-FreelyResidentSmoke -Executable $app -Directory $evidence -Report $residentReport -Mode $ResidentPanelCheck
+            Invoke-FreelyResidentSmoke -Executable $app -Directory $evidence -Report $residentReport -Mode $ResidentPanelCheck @setupArguments
         }
     }
     finally {
@@ -212,6 +242,9 @@ try {
         $receipt.residentPanelCheck = $ResidentPanelCheck
         $receipt.residentPanelReport = Split-Path -Leaf $residentReport
         Write-Host "Installed Freely resident panel proof: $residentReport"
+    }
+    if ($setupCaptureReport -and (Test-Path -LiteralPath $setupCaptureReport -PathType Leaf)) {
+        $receipt.hostedSetupCaptureReport = Split-Path -Leaf $setupCaptureReport
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }
