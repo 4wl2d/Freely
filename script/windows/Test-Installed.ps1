@@ -1,11 +1,26 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'CleanInstall')]
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
     [string]$PackageDirectory,
+    [Parameter(ParameterSetName = 'CleanInstall')]
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
     [switch]$VerifyHostedPanel,
-    [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck
+    [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')][string]$PreviousMsi,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$PreviousVersion,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$PreviousMsiSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$PreviousExeSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$PreviousSigningCertificateThumbprint,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^[A-Za-z0-9-]+$')][string]$UpgradeQaComputerName,
+    [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
+    [ValidatePattern('^S-1-5-21-(?:[0-9]+-){3}[0-9]+$')][string]$UpgradeQaAccountSid
 )
 
 Set-StrictMode -Version Latest
@@ -77,15 +92,41 @@ if ($ExpectedSigningCertificateThumbprint) {
     $expectedSigner = @{ ExpectedThumbprint = $ExpectedSigningCertificateThumbprint }
     $msiSignature = Get-FreelyAuthenticodeEvidence @expectedSigner -Path $package
 }
-$evidence = (New-Item -ItemType Directory -Force -Path (Join-Path $directory 'install-smoke')).FullName
-$report = Join-Path $evidence "freely-$Architecture-launch-$([guid]::NewGuid()).json"
 $installedPath = Join-Path $env:ProgramFiles 'Freely'
 if (Test-Path -LiteralPath $installedPath) {
     throw "Remove the existing installation from this test machine before running this smoke check: $installedPath"
 }
+$app = Join-Path $installedPath 'freely-desktop.exe'
+$upgrade = $null
+if ($PSCmdlet.ParameterSetName -eq 'Upgrade') {
+    . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
+    $candidateExe = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
+    if ($candidateExe.Count -ne 1 -or $candidateExe[0].sha256 -notmatch '^[0-9a-f]{64}$') {
+        throw 'Upgrade QA requires the exact candidate executable hash in the component inventory.'
+    }
+    $candidateExeSha256 = $candidateExe[0].sha256
+    $upgrade = New-FreelyUpgradeRun -ComputerName $UpgradeQaComputerName -Sid $UpgradeQaAccountSid `
+        -Architecture $Architecture -Version $Version -CandidateMsi $package -PreviousMsi $PreviousMsi `
+        -PreviousVersion $PreviousVersion -PreviousMsiSha256 $PreviousMsiSha256 -PreviousExeSha256 $PreviousExeSha256 `
+        -PreviousSigner $PreviousSigningCertificateThumbprint
+}
+$evidence = (New-Item -ItemType Directory -Force -Path (Join-Path $directory 'install-smoke')).FullName
+if ($upgrade) {
+    $evidence = (New-Item -ItemType Directory -Path (Join-Path $evidence "upgrade-$([guid]::NewGuid())")).FullName
+}
+$report = Join-Path $evidence "freely-$Architecture-launch-$([guid]::NewGuid()).json"
 
-Invoke-Installer -Operation /i -Package $package -Log (Join-Path $evidence 'install.log')
+if (!$upgrade) { Invoke-Installer -Operation /i -Package $package -Log (Join-Path $evidence 'install.log') }
+$upgradeFailure = $null
 try {
+    if ($upgrade) {
+        Invoke-Installer -Operation /i -Package $upgrade.previousMsi -Log (Join-Path $evidence 'install-prior.log')
+        Assert-FreelyUpgradeRegistration $upgrade.before.productCode
+        $fixtures = New-FreelyUpgradeFixtures $upgrade $app $candidateExeSha256
+        Invoke-Installer -Operation /i -Package $package -Log (Join-Path $evidence 'upgrade.log')
+        Assert-FreelyUpgradeRegistration $upgrade.after.productCode
+        Assert-FreelyUpgradeFixtures $fixtures
+    }
     Assert-FreelyPayload -Directory $installedPath -Architecture $Architecture
     $installed = @(Get-FreelyPayloadInventory -Directory $installedPath)
     $differences = Compare-Object -ReferenceObject $inventory.files -DifferenceObject $installed -Property path, sha256
@@ -93,7 +134,6 @@ try {
         $differences | Format-Table | Out-String | Write-Host
         throw 'Installed files did not match the packaged inventory'
     }
-    $app = Join-Path $installedPath 'freely-desktop.exe'
     Assert-DisplayShareShortcuts -Executable $app
     if ($ExpectedSigningCertificateThumbprint) {
         $exeSignature = Get-FreelyAuthenticodeEvidence @expectedSigner -Path $app
@@ -176,9 +216,57 @@ try {
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }
     }
+    if ($upgrade) {
+        Assert-FreelyUpgradeFixtures $fixtures
+        Invoke-Installer -Operation /x -Package $upgrade.after.productCode -Log (Join-Path $evidence 'ordinary-uninstall.log')
+        Assert-FreelyUpgradeRegistration
+        if (Test-Path -LiteralPath $installedPath) { throw 'Ordinary uninstall left the Freely installation directory.' }
+        Assert-FreelyUpgradeFixtures $fixtures
+        Invoke-Installer -Operation /i -Package $package -Log (Join-Path $evidence 'reinstall.log')
+        Assert-FreelyUpgradeRegistration $upgrade.after.productCode
+        Clear-FreelyUpgradeFixtures $upgrade $fixtures $app $candidateExeSha256 $evidence
+        Invoke-Installer -Operation /x -Package $upgrade.after.productCode -Log (Join-Path $evidence 'final-uninstall.log')
+        Assert-FreelyUpgradeRegistration
+        if (Test-Path -LiteralPath $installedPath) { throw 'Final uninstall left the Freely installation directory.' }
+        Assert-FreelyUpgradeFixtures $fixtures -AfterExplicitCleanup
+        $receipt.upgrade = [ordered]@{
+            prior = $upgrade.before
+            priorMsiSha256 = $upgrade.previousMsiSha256
+            priorExeSha256 = $upgrade.previousExeSha256
+            priorMsiAuthenticode = $upgrade.previousSigner
+            candidate = $upgrade.after
+            settingsSha256 = $fixtures.settingsHash
+            syntheticTranscriptSha256 = $fixtures.exportHash
+            legacyFixtureSha256 = $fixtures.legacyHash
+            retainedAfterUpgradeUninstallAndReinstall = $true
+            reinstalledSettingsUiConfirmedByOperator = $true
+            explicitCleanupRemovedSettingsAndRetainedFixtures = $true
+        }
+    }
     $receipt | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $evidence 'run.json')
     Write-Host "Installed Freely startup proof: $report"
 }
+catch {
+    if ($upgrade) { $upgradeFailure = $_ }
+    throw
+}
 finally {
-    Invoke-Installer -Operation /x -Package $package -Log (Join-Path $evidence 'uninstall.log')
+    if ($upgrade) {
+        try {
+            $products = @(Get-FreelyUpgradeRegistrations)
+            foreach ($product in @($upgrade.after.productCode, $upgrade.before.productCode)) {
+                if ($products -contains $product) {
+                    Invoke-Installer -Operation /x -Package $product -Log (Join-Path $evidence "uninstall-$product.log")
+                }
+            }
+            Assert-FreelyUpgradeRegistration
+        }
+        catch {
+            if (!$upgradeFailure) { throw }
+            Write-Warning "Upgrade test MSI cleanup also failed. $($_.Exception.Message)"
+        }
+    }
+    else {
+        Invoke-Installer -Operation /x -Package $package -Log (Join-Path $evidence 'uninstall.log')
+    }
 }

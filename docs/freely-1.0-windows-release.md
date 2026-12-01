@@ -121,6 +121,45 @@ test copy. Save the install, launch and uninstall logs and the run report with
 the release evidence. Use the signed candidate and exact recorded SHA-256 in
 the remaining acceptance scenarios.
 
+### Upgrade from a lower test build
+
+Use a disposable Windows 11 QA machine of the matching architecture with
+Freely uninstalled. Sign in with a fresh local administrator account named
+`FreelyUpgradeQA` and open elevated, native PowerShell in that account. Record
+the machine name and local account SID during provisioning. The check requires
+an empty Freely registration and profile. The final explicit cleanup uses the
+signed installed executable and runs under this same account.
+
+Build the prior native Release executable from an identified earlier
+test revision that writes Desktop settings v1. Package it with
+`Package.ps1 -Version 0.9.0` and the signed options above. Retain the source
+revision, package SHA-256, embedded executable SHA-256 from the component
+inventory, and expected signer thumbprint from the trusted build record.
+`-Version` sets the MSI ProductVersion. Use a distinct prior build for this
+check.
+
+~~~powershell
+$upgrade = @{
+    PreviousMsi = "C:/Freely-prior/Freely-0.9.0-windows-$($smoke.Architecture).msi"
+    PreviousVersion = '0.9.0'
+    PreviousMsiSha256 = $priorMsiSha256
+    PreviousExeSha256 = $priorExeSha256
+    PreviousSigningCertificateThumbprint = $priorSignerThumbprint
+    UpgradeQaComputerName = $expectedQaComputerName
+    UpgradeQaAccountSid = $expectedQaAccountSid
+}
+./script/windows/Test-Installed.ps1 @smoke @upgrade
+~~~
+
+When prompted, open the prior installed Freely, choose **Русский** in setup
+and close the app.
+After upgrade and reinstall, reopen Freely to confirm the Russian setup
+heading and **English** button, then close it for explicit cleanup.
+The upgrade report and logs are under `install-smoke/upgrade-*`. They record
+the MSI registrations, exact file preservation and removal of the v1 settings.
+The transcript and legacy settings files are synthetic fixtures. Keep any
+separate recording that verifies an actual meeting export with its own evidence.
+
 ### Hosted panel lifecycle smoke
 
 Run this optional check with Freely closed and the candidate installed. The
