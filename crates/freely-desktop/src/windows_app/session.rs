@@ -147,14 +147,16 @@ impl Meeting {
     }
 
     pub(super) fn quick_action(&self, action: QuickAction, runtime: &Handle) {
-        if let Some(meeting) = self.direct_meeting() {
-            meeting.quick_action(action, runtime);
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.quick_action(action, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.quick_action(action),
         }
     }
 
     pub(super) fn ask_question(&self, question: &str, runtime: &Handle) {
-        if let Some(meeting) = self.direct_meeting() {
-            meeting.ask_question(question, runtime);
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.ask_question(question, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.ask_question(question),
         }
     }
 
@@ -164,14 +166,16 @@ impl Meeting {
     }
 
     pub(super) fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) {
-        if let Some(meeting) = self.direct_meeting() {
-            meeting.retry_text_answer(generation, runtime);
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.retry_text_answer(generation, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.retry_answer(generation),
         }
     }
 
     pub(super) fn stop_answer(&self, generation: GenerationId, runtime: &Handle) {
-        if let Some(meeting) = self.direct_meeting() {
-            meeting.stop_answer(generation, runtime);
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.stop_answer(generation, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.stop_answer(generation),
         }
     }
 }

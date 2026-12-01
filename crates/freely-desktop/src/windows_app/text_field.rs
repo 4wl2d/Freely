@@ -31,7 +31,7 @@ enum FieldKind {
 
 // Windows Credential Manager accepts at most CRED_MAX_CREDENTIAL_BLOB_SIZE bytes.
 const MAX_SECRET_BYTES: usize = 5 * 512;
-const MAX_QUESTION_BYTES: usize = 8 * 1024;
+pub(super) const MAX_QUESTION_BYTES: usize = 8 * 1024;
 
 impl FieldKind {
     fn fits(self, text: &str, retained: usize) -> bool {

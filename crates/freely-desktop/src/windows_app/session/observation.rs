@@ -1,21 +1,29 @@
-use freely_app::{AppStateSlices, AudioInputLevel, SessionStatusSlice, TranscriptSlice};
+use freely_app::{
+    AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, AudioInputLevel, SessionStatusSlice,
+    TranscriptSlice,
+};
 use freely_core::{
-    AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource, SessionPhase,
-    SourceStatus, TranscriptFinality, TranscriptLimits, TranscriptSegment,
+    AnswerLifecycle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
+    GenerationId, GenerationIdentity, MeetingPeriod, QuestionId, QuestionState, QuestionTrigger,
+    SessionEpoch, SessionPhase, SourceStatus, TokenUsage, TranscriptFinality, TranscriptLimits,
+    TranscriptSegment,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_STATUS_TEXT_BYTES: usize = 4_096;
+const MAX_ANSWER_TEXT_BYTES: usize = 128 * 1_024;
 
 // A private feed for one authenticated session. Never include these messages in diagnostics.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Observation {
     Status(StatusObservation),
     Transcript(TranscriptObservation),
+    Answer(AnswerObservation),
     Ended(StatusObservation),
 }
 
@@ -200,6 +208,145 @@ impl TranscriptObservation {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct AnswerObservation {
+    displayed: Option<DisplayedAnswer>,
+    stop: Option<GenerationId>,
+    retry: Option<GenerationId>,
+    summary_period: Option<(Duration, Duration)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DisplayedAnswer {
+    #[serde(with = "WireGenerationIdentity")]
+    identity: GenerationIdentity,
+    lifecycle: AnswerLifecycle,
+    text: String,
+    error: Option<AnswerError>,
+    usage: Option<TokenUsage>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "GenerationIdentity")]
+struct WireGenerationIdentity {
+    session_epoch: SessionEpoch,
+    generation_id: GenerationId,
+    question_id: QuestionId,
+    question_revision: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnswerError(#[serde(with = "WireAppError")] AppError);
+
+impl From<&AnswerSlice> for AnswerObservation {
+    fn from(slice: &AnswerSlice) -> Self {
+        let displayed = slice
+            .presentation
+            .displayed()
+            .map(|answer| DisplayedAnswer {
+                identity: answer.identity,
+                lifecycle: answer.lifecycle,
+                text: answer.text.clone(),
+                error: answer.error.clone().map(AnswerError),
+                usage: answer.usage,
+            });
+        let retry = slice.controls.retry.and_then(|retry| match retry {
+            AnswerRetry::Text(id) => Some(id),
+            AnswerRetry::Screen(_) => None,
+        });
+        Self {
+            displayed,
+            stop: slice.controls.stop,
+            retry,
+            summary_period: slice.completed_summary().map(|(period, _)| period.bounds()),
+        }
+    }
+}
+
+impl AnswerObservation {
+    pub(super) fn apply(self, slices: &AppStateSlices) -> io::Result<()> {
+        let generation = self
+            .displayed
+            .as_ref()
+            .map(|answer| answer.identity.generation_id);
+        if self.stop.is_some_and(|id| {
+            !self.displayed.as_ref().is_some_and(|answer| {
+                generation == Some(id)
+                    && matches!(
+                        answer.lifecycle,
+                        AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
+                    )
+            })
+        }) || self.retry.is_some_and(|id| generation != Some(id))
+        {
+            return Err(invalid_observation());
+        }
+
+        let mut slice = AnswerSlice::default();
+        if let Some(answer) = self.displayed {
+            if answer.text.len() > MAX_ANSWER_TEXT_BYTES
+                || answer.error.as_ref().is_some_and(|error| {
+                    error.0.user_action.len() > MAX_STATUS_TEXT_BYTES
+                        || error.0.diagnostic_code.len() > MAX_STATUS_TEXT_BYTES
+                })
+            {
+                return Err(invalid_observation());
+            }
+            let identity = answer.identity;
+            // The panel needs the displayed identity, without the service's question context.
+            let question = QuestionState {
+                id: identity.question_id,
+                revision: identity.question_revision,
+                supporting_turn_ids: Vec::new(),
+                text: String::new(),
+                trigger_reason: QuestionTrigger::Manual,
+                related_prior_question: None,
+                antecedent: None,
+                source: None,
+            };
+            slice.presentation.begin(identity, question);
+            if !slice.presentation.append(&answer.text, identity) {
+                return Err(invalid_observation());
+            }
+            match answer.lifecycle {
+                AnswerLifecycle::Waiting if !answer.text.is_empty() => {
+                    return Err(invalid_observation());
+                }
+                AnswerLifecycle::Streaming if answer.text.is_empty() => {
+                    return Err(invalid_observation());
+                }
+                AnswerLifecycle::Waiting | AnswerLifecycle::Streaming => {
+                    if answer.error.is_some() || answer.usage.is_some() {
+                        return Err(invalid_observation());
+                    }
+                }
+                terminal => {
+                    if !slice.presentation.finish(
+                        identity,
+                        terminal,
+                        answer.usage,
+                        answer.error.map(|error| error.0),
+                    ) {
+                        return Err(invalid_observation());
+                    }
+                }
+            }
+        }
+        if let Some((start, end)) = self.summary_period {
+            let lookback = end.checked_sub(start).ok_or_else(invalid_observation)?;
+            slice = slice
+                .with_completed_summary_period(MeetingPeriod::trailing(end, lookback))
+                .ok_or_else(invalid_observation)?;
+        }
+        slice.controls = AnswerControls {
+            stop: self.stop,
+            retry: self.retry.map(AnswerRetry::Text),
+        };
+        slices.answer.send_replace(slice);
+        Ok(())
+    }
+}
+
 pub(super) fn mark_disconnected(slices: &AppStateSlices) {
     let error = AppError::new(
         AppErrorDomain::Session,
@@ -218,6 +365,10 @@ pub(super) fn mark_disconnected(slices: &AppStateSlices) {
         Arc::make_mut(&mut transcript.segments)
             .retain(|segment| segment.finality == TranscriptFinality::Final);
         true
+    });
+    slices.answer.send_modify(|answer| {
+        answer.controls = AnswerControls::default();
+        answer.presentation.invalidate();
     });
     slices.session_status.send_modify(|status| {
         status.phase = SessionPhase::Idle;
@@ -342,6 +493,122 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(slices.transcript.borrow().segments.is_empty());
+    }
+
+    #[test]
+    fn answer_round_trip_preserves_exact_generation_and_redacts_internal_context() {
+        let mut answer = AnswerSlice::default();
+        let question = QuestionState::manual("Synthetic private prompt");
+        let identity =
+            GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
+        answer.presentation.begin(identity, question);
+        assert!(answer.presentation.append("Panel answer", identity));
+        answer.controls.stop = Some(identity.generation_id);
+        answer.diagnostics.status = "Synthetic private diagnostic".to_string();
+        let slices = AppStateSlices::new();
+        let encode = |answer: &AnswerSlice| {
+            serde_json::to_string(&Observation::Answer(AnswerObservation::from(answer))).unwrap()
+        };
+        let restore = |json: &str| {
+            let Observation::Answer(observation) = serde_json::from_str(json).unwrap() else {
+                panic!("expected an answer observation");
+            };
+            observation.apply(&slices)
+        };
+        let frame = encode(&answer);
+        assert!(!frame.contains("Synthetic private"));
+        restore(&frame).unwrap();
+        {
+            let mirrored = slices.answer.borrow();
+            assert_eq!(mirrored.controls.stop, Some(identity.generation_id));
+            let displayed = mirrored.presentation.displayed().unwrap();
+            assert_eq!(displayed.identity, identity);
+            assert_eq!(displayed.lifecycle, AnswerLifecycle::Streaming);
+            assert_eq!(displayed.text, "Panel answer");
+        }
+        assert!(answer
+            .presentation
+            .finish(identity, AnswerLifecycle::Interrupted, None, None));
+        answer.controls = AnswerControls {
+            stop: None,
+            retry: Some(AnswerRetry::Text(identity.generation_id)),
+        };
+        restore(&encode(&answer)).unwrap();
+        assert_eq!(
+            slices.answer.borrow().controls.retry,
+            Some(AnswerRetry::Text(identity.generation_id))
+        );
+        answer.controls.retry = Some(AnswerRetry::Text(GenerationId::new()));
+        assert_eq!(
+            restore(&encode(&answer)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        answer.controls.retry = Some(AnswerRetry::Screen(identity.generation_id));
+        restore(&encode(&answer)).unwrap();
+        assert_eq!(slices.answer.borrow().controls.retry, None);
+        answer.controls.retry = Some(AnswerRetry::Text(identity.generation_id));
+        restore(&encode(&answer)).unwrap();
+        mark_disconnected(&slices);
+        assert_eq!(slices.answer.borrow().controls, AnswerControls::default());
+    }
+
+    #[test]
+    fn completed_summary_period_round_trips_exactly() {
+        let mut answer = AnswerSlice::default();
+        let question = QuestionState::manual("Synthetic summary request");
+        let identity =
+            GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
+        answer.presentation.begin(identity, question);
+        assert!(answer.presentation.append("Summary", identity));
+        assert!(answer
+            .presentation
+            .finish(identity, AnswerLifecycle::Completed, None, None));
+        let period = MeetingPeriod::trailing(Duration::new(480, 103), Duration::new(300, 1));
+        let frame = Observation::Answer(AnswerObservation::from(
+            &answer.with_completed_summary_period(period).unwrap(),
+        ));
+        let Observation::Answer(decoded) =
+            serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap()
+        else {
+            panic!("expected an answer observation");
+        };
+        let slices = AppStateSlices::new();
+        decoded.apply(&slices).unwrap();
+        assert_eq!(
+            slices.answer.borrow().completed_summary(),
+            Some((period, "Summary"))
+        );
+    }
+
+    #[test]
+    fn answer_text_limit_counts_utf8_bytes_and_keeps_the_last_good_frame() {
+        let mut answer = AnswerSlice::default();
+        let question = QuestionState::manual("Synthetic question");
+        let identity =
+            GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
+        answer.presentation.begin(identity, question);
+        assert!(answer
+            .presentation
+            .append(&"я".repeat(MAX_ANSWER_TEXT_BYTES / "я".len()), identity));
+        let slices = AppStateSlices::new();
+        AnswerObservation::from(&answer).apply(&slices).unwrap();
+        let mut overlong = AnswerObservation::from(&answer);
+        overlong.displayed.as_mut().unwrap().text.push('x');
+        assert_eq!(
+            overlong.apply(&slices).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            slices
+                .answer
+                .borrow()
+                .presentation
+                .displayed()
+                .unwrap()
+                .text
+                .len(),
+            MAX_ANSWER_TEXT_BYTES
+        );
     }
 
     #[test]

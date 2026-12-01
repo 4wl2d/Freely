@@ -1303,7 +1303,8 @@ impl SetupWindow {
                 return;
             }
         };
-        let read_settings = if session::isolated::requested() {
+        let isolated_requested = session::isolated::requested();
+        let read_settings = if isolated_requested {
             desktop.settings_store.read_with_revision()
         } else {
             desktop
@@ -1325,6 +1326,12 @@ impl SetupWindow {
         let unchanged_plan = same_chatgpt_selection(expected, &selected);
         let unchanged_grok = same_grok_build_selection(expected, &selected);
         let unchanged_custom = expected.custom_answer == selected.custom_answer;
+        let bound_isolated_answer = isolated_requested
+            && (session::isolated::eligible(expected, &context)
+                || session::isolated::eligible(&selected, &context));
+        let unchanged_isolated_answer = !bound_isolated_answer
+            || (expected.local_answer == selected.local_answer
+                && expected.api_answer == selected.api_answer);
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -1354,6 +1361,12 @@ impl SetupWindow {
         if !unchanged_custom {
             desktop.error =
                 Some("The custom answer connection changed. Review it and start again.".into());
+            cx.notify();
+            return;
+        }
+        if !unchanged_isolated_answer {
+            desktop.error =
+                Some("The answer connection changed. Review it and start again.".into());
             cx.notify();
             return;
         }

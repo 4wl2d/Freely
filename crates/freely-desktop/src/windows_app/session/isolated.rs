@@ -1,16 +1,17 @@
 use super::observation::{
-    mark_disconnected, Observation, StatusObservation, TranscriptObservation,
+    mark_disconnected, AnswerObservation, Observation, StatusObservation, TranscriptObservation,
 };
 use super::process;
 use super::wire::{read_frame, write_frame};
 use crate::windows_app::capture::NativeCapture;
 use anyhow::{anyhow, ensure, Context as _, Result};
-use freely_app::{AppStateSlices, SessionStatusSlice, TranscriptSlice};
-use freely_core::SessionPhase;
+use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice};
+use freely_core::{GenerationId, SessionPhase};
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
 use freely_platform_win::OrtProcessEngine;
 use freely_storage::{
-    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, SystemAudioScope,
+    local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
+    DesktopSettingsStore, SystemAudioScope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,10 @@ use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 pub(in crate::windows_app) use super::process::CHILD_FLAG;
 
-const COMMAND_BYTES: usize = 512;
+const QUESTION_BYTES: usize = crate::windows_app::text_field::MAX_QUESTION_BYTES;
+// A JSON string can encode an accepted question byte as two escaped bytes.
+const COMMAND_BYTES: usize = 2 * QUESTION_BYTES + 512;
+const COMMAND_QUEUE: usize = 4;
 // The retained transcript is 2 MiB of text plus 2,000 segment records.
 // JSON may encode one text byte as as many as six bytes.
 const OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
@@ -40,15 +44,49 @@ const REAP_RETRY: Duration = Duration::from_millis(100);
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Start { revision: [u8; 32] },
+    Start {
+        revision: [u8; 32],
+    },
     TogglePause,
+    QuickAction {
+        #[serde(with = "WireQuickAction")]
+        action: QuickAction,
+    },
+    Ask {
+        question: String,
+    },
+    StopAnswer {
+        generation: GenerationId,
+    },
+    RetryAnswer {
+        generation: GenerationId,
+    },
     End,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "QuickAction", rename_all = "snake_case")]
+enum WireQuickAction {
+    Hint,
+    Say,
+    Clarify,
+    Summary,
+}
+
+fn valid_question(question: &str) -> bool {
+    !question.trim().is_empty()
+        && question.len() <= QUESTION_BYTES
+        && question
+            .chars()
+            .all(|character| !character.is_control() || character == '\n')
 }
 
 fn application_scope(settings: &DesktopSettings) -> Option<&str> {
     let audio = &settings.preferences.audio;
     (settings.cloud_speech.is_none()
-        && settings.local_answer.is_none()
+        && settings.local_answer.as_ref().is_none_or(|local| {
+            local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
+        })
         && settings.api_answer.is_none()
         && settings.custom_answer.is_none()
         && settings.chatgpt_answer.is_none()
@@ -75,7 +113,8 @@ pub(in crate::windows_app) fn eligible(
 
 pub(super) struct IsolatedMeeting {
     slices: Arc<AppStateSlices>,
-    pause: mpsc::Sender<()>,
+    commands: mpsc::Sender<Command>,
+    answer_stop: watch::Sender<Option<GenerationId>>,
     end: watch::Sender<Option<Instant>>,
     owner: Mutex<Option<JoinHandle<Result<()>>>>,
 }
@@ -91,14 +130,17 @@ impl IsolatedMeeting {
             phase: SessionPhase::Preparing,
             ..SessionStatusSlice::default()
         });
-        let (pause, pauses) = mpsc::channel(1);
+        let (commands, incoming) = mpsc::channel(COMMAND_QUEUE);
+        let (answer_stop, stops) = watch::channel(None);
         let (end, ending) = watch::channel(None);
         let observations = Arc::clone(&slices);
-        let owner =
-            runtime.spawn(async move { supervise(revision, pauses, ending, &observations).await });
+        let owner = runtime.spawn(async move {
+            supervise(revision, incoming, stops, ending, &observations).await
+        });
         Self {
             slices,
-            pause,
+            commands,
+            answer_stop,
             end,
             owner: Mutex::new(Some(owner)),
         }
@@ -109,7 +151,38 @@ impl IsolatedMeeting {
     }
 
     pub(super) fn toggle_pause(&self) {
-        let _ = self.pause.try_send(());
+        self.queue(Command::TogglePause);
+    }
+
+    pub(super) fn quick_action(&self, action: QuickAction) {
+        self.queue(Command::QuickAction { action });
+    }
+
+    pub(super) fn ask_question(&self, question: &str) {
+        if valid_question(question) {
+            self.queue(Command::Ask {
+                question: question.to_owned(),
+            });
+        }
+    }
+
+    pub(super) fn stop_answer(&self, generation: GenerationId) {
+        self.answer_stop.send_replace(Some(generation));
+    }
+
+    pub(super) fn retry_answer(&self, generation: GenerationId) {
+        self.queue(Command::RetryAnswer { generation });
+    }
+
+    fn queue(&self, command: Command) {
+        if matches!(
+            self.commands.try_send(command),
+            Err(mpsc::error::TrySendError::Full(_))
+        ) {
+            self.slices.session_status.send_modify(|status| {
+                status.error = Some("The local meeting is busy. Try again.".into());
+            });
+        }
     }
 
     pub(super) async fn stop(&self) -> Result<()> {
@@ -124,7 +197,8 @@ impl IsolatedMeeting {
 
 async fn supervise(
     revision: [u8; 32],
-    pauses: mpsc::Receiver<()>,
+    incoming: mpsc::Receiver<Command>,
+    stops: watch::Receiver<Option<GenerationId>>,
     ending: watch::Receiver<Option<Instant>>,
     slices: &AppStateSlices,
 ) -> Result<()> {
@@ -137,7 +211,7 @@ async fn supervise(
     let (pipe, process) = process::start().inspect_err(|_| mark_disconnected(slices))?;
     let mut watchdog = ending.clone();
     let completion = tokio::select! {
-        result = run_owned(&process, pipe, revision, pauses, ending, slices) => result,
+        result = run_owned(&process, pipe, revision, incoming, stops, ending, slices) => result,
         result = async {
             sleep_until(end_deadline(&mut watchdog).await?).await;
             Result::<()>::Ok(())
@@ -150,6 +224,7 @@ async fn supervise(
                 .apply(slices)
                 .inspect_err(|_| mark_disconnected(slices))?;
             slices.transcript.send_replace(TranscriptSlice::default());
+            slices.answer.send_replace(AnswerSlice::default());
             Ok(())
         }
         Ok(SessionCompletion::CancelledBeforeStart(deadline)) => {
@@ -201,7 +276,8 @@ async fn run_owned(
     process: &process::SessionProcess,
     mut pipe: NamedPipeServer,
     revision: [u8; 32],
-    mut pauses: mpsc::Receiver<()>,
+    mut incoming: mpsc::Receiver<Command>,
+    mut stops: watch::Receiver<Option<GenerationId>>,
     mut ending: watch::Receiver<Option<Instant>>,
     slices: &AppStateSlices,
 ) -> Result<SessionCompletion> {
@@ -228,9 +304,16 @@ async fn run_owned(
                     send_command(&mut writer, Command::End).await?;
                     return Ok(deadline);
                 }
-                pause = pauses.recv() => {
-                    ensure!(pause.is_some(), "The local Windows meeting owner closed.");
-                    send_command(&mut writer, Command::TogglePause).await?;
+                changed = stops.changed() => {
+                    changed?;
+                    let generation = *stops.borrow_and_update();
+                    if let Some(generation) = generation {
+                        send_command(&mut writer, Command::StopAnswer { generation }).await?;
+                    }
+                }
+                command = incoming.recv() => {
+                    let command = command.context("The local Windows meeting owner closed.")?;
+                    send_command(&mut writer, command).await?;
                 }
             }
         }
@@ -240,6 +323,7 @@ async fn run_owned(
             match observation {
                 Observation::Status(status) => status.apply(slices)?,
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
+                Observation::Answer(answer) => answer.apply(slices)?,
                 Observation::Ended(status) => {
                     ensure!(
                         end_sent.load(Ordering::Acquire) && status.is_ended(),
@@ -298,24 +382,26 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             std::env::current_exe()?,
         ));
         let handle = Handle::current();
+        let has_answers = settings.local_answer.is_some();
         let meeting = Meeting::start(
             capture,
             engine,
             settings.preferences,
             MeetingAnswers::Desktop {
-                local: None,
+                local: settings.local_answer,
                 api: None,
             },
             MeetingContext::default(),
             &handle,
         );
-        run_meeting(meeting, &handle, reader, writer).await
+        run_meeting(meeting, &handle, has_answers, reader, writer).await
     })
 }
 
 async fn run_meeting(
     meeting: Arc<Meeting>,
     handle: &Handle,
+    has_answers: bool,
     mut reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<()> {
@@ -325,6 +411,18 @@ async fn run_meeting(
         loop {
             match read_frame(&mut reader, COMMAND_BYTES).await? {
                 Some(Command::TogglePause) => meeting.pause_or_resume(handle),
+                Some(Command::QuickAction { action }) if has_answers => {
+                    meeting.quick_action(action, handle);
+                }
+                Some(Command::Ask { question }) if has_answers && valid_question(&question) => {
+                    meeting.ask_question(&question, handle);
+                }
+                Some(Command::StopAnswer { generation }) if has_answers => {
+                    meeting.stop_answer(generation, handle);
+                }
+                Some(Command::RetryAnswer { generation }) if has_answers => {
+                    meeting.retry_text_answer(generation, handle);
+                }
                 Some(Command::End) => return Ok(()),
                 _ => {
                     return Err(anyhow!(
@@ -359,12 +457,15 @@ async fn publish(
 ) -> Result<()> {
     let mut status = meeting.slices().subscribe_session_status();
     let mut transcript = meeting.slices().subscribe_transcript();
+    let mut answer = meeting.slices().subscribe_answer();
     let initial = Observation::Status(StatusObservation::from(&*status.borrow_and_update()));
     write_frame(&mut writer, &initial, OBSERVATION_BYTES).await?;
     // Catch a native source update that arrived before subscriptions were installed.
     let initial = Observation::Transcript(TranscriptObservation::from(
         &*transcript.borrow_and_update(),
     ));
+    write_frame(&mut writer, &initial, OBSERVATION_BYTES).await?;
+    let initial = Observation::Answer(AnswerObservation::from(&*answer.borrow_and_update()));
     write_frame(&mut writer, &initial, OBSERVATION_BYTES).await?;
     loop {
         let observation = tokio::select! {
@@ -374,14 +475,25 @@ async fn publish(
                 write_frame(&mut writer, &final_frame, OBSERVATION_BYTES).await?;
                 return Ok(());
             }
-            changed = status.changed() => {
-                changed?;
-                Observation::Status(StatusObservation::from(&*status.borrow_and_update()))
-            }
-            changed = transcript.changed() => {
-                changed?;
-                Observation::Transcript(TranscriptObservation::from(&*transcript.borrow_and_update()))
-            }
+            ordinary = async {
+                // A busy answer stream should still leave room for source and transcript updates.
+                tokio::select! {
+                    changed = answer.changed() => {
+                        changed?;
+                        Ok::<_, anyhow::Error>(Observation::Answer(AnswerObservation::from(
+                            &*answer.borrow_and_update(),
+                        )))
+                    }
+                    changed = status.changed() => {
+                        changed?;
+                        Ok(Observation::Status(StatusObservation::from(&*status.borrow_and_update())))
+                    }
+                    changed = transcript.changed() => {
+                        changed?;
+                        Ok(Observation::Transcript(TranscriptObservation::from(&*transcript.borrow_and_update())))
+                    }
+                }
+            } => ordinary?,
         };
         write_frame(&mut writer, &observation, OBSERVATION_BYTES).await?;
     }
@@ -390,6 +502,7 @@ async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
 
     #[test]
     fn the_child_only_accepts_local_parakeet_and_selected_application_audio() {
@@ -408,5 +521,73 @@ mod tests {
             model_id: "whisper-base-q5_1".into(),
         };
         assert!(application_scope(&settings).is_none());
+    }
+
+    #[test]
+    fn the_child_admits_only_the_selected_loopback_answer_origin() {
+        let mut settings = DesktopSettings::default();
+        settings.preferences.audio.system_audio_enabled = true;
+        settings.preferences.audio.application_bundle_id = Some(r"C:\Apps\meeting.exe".into());
+        let local = |endpoint: &str| LocalAnswerSettings {
+            profile: LocalAnswerProfile::LlamaServer,
+            endpoint: endpoint.into(),
+            model: "selected-model:Q4".into(),
+        };
+
+        for endpoint in [
+            "http://localhost:9931/v1",
+            "http://[::1]:9931",
+            "http://127.0.0.1:9931",
+        ] {
+            settings.local_answer = Some(local(endpoint));
+            assert!(application_scope(&settings).is_some());
+        }
+        for endpoint in [
+            "http://192.0.2.1:9931",
+            "http://model.example.com:9931",
+            "http://user:password@127.0.0.1:9931",
+            "http://127.0.0.1:9931/other",
+        ] {
+            settings.local_answer = Some(local(endpoint));
+            assert!(application_scope(&settings).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_command_wire_preserves_questions_and_generation_ids() {
+        let (mut sender, mut receiver) = tokio::io::duplex(COMMAND_BYTES + 8);
+        let question = "\"".repeat(QUESTION_BYTES - 2) + "\na";
+        assert!(valid_question(&question));
+        assert!(!valid_question(&(question.clone() + "a")));
+        assert!(!valid_question("invalid\0control"));
+        send_command(
+            &mut sender,
+            Command::Ask {
+                question: question.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let sent = read_frame::<Command>(&mut receiver, COMMAND_BYTES)
+            .await
+            .unwrap();
+        assert!(matches!(sent, Some(Command::Ask { question: text }) if text == question));
+
+        let generation = GenerationId::new();
+        send_command(&mut sender, Command::StopAnswer { generation })
+            .await
+            .unwrap();
+        let stop = read_frame::<Command>(&mut receiver, COMMAND_BYTES)
+            .await
+            .unwrap();
+        assert!(matches!(stop, Some(Command::StopAnswer { generation: id }) if id == generation));
+
+        send_command(&mut sender, Command::RetryAnswer { generation })
+            .await
+            .unwrap();
+        let retry = read_frame::<Command>(&mut receiver, COMMAND_BYTES)
+            .await
+            .unwrap();
+        assert!(matches!(retry, Some(Command::RetryAnswer { generation: id }) if id == generation));
     }
 }

@@ -180,6 +180,10 @@ impl MeetingPeriod {
         }
     }
 
+    pub fn bounds(self) -> (Duration, Duration) {
+        (self.start, self.end)
+    }
+
     pub fn label(self) -> String {
         fn clock(seconds: u64) -> String {
             let minutes = seconds / 60;
