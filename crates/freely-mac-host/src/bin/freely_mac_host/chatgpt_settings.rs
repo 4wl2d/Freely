@@ -2,11 +2,12 @@ use super::{Event, Helper, Host, Role, HIDE_TIMEOUT};
 use freely_mac_host::local::DESKTOP_RELEASE;
 use freely_mac_host::protocol::{ChatGptSettingsCommand, ChatGptSettingsEvent, PanelCommand};
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const UNAVAILABLE: &str =
     "ChatGPT settings are unavailable. Reopen the settings page and try again.";
 const MAX_REPLIES: usize = 4;
+const SETTINGS_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct ChatGptSetup {
     helper: Helper<ChatGptSettingsCommand>,
@@ -198,16 +199,23 @@ impl Host {
         if let Some(panel) = &mut self.panel {
             panel.chatgpt_replies.clear();
         }
-        if let Some(setup) = self
-            .chatgpt_setup
-            .as_mut()
-            .filter(|setup| setup.closing.is_none())
-        {
-            setup.closing = Some(Closing {
-                until: Instant::now() + HIDE_TIMEOUT,
-                sent: false,
-                forced: false,
-            });
+        let timeout =
+            if self.quitting || self.shell.display_share() != super::DisplayShare::Inactive {
+                HIDE_TIMEOUT
+            } else {
+                SETTINGS_CLOSE_TIMEOUT
+            };
+        let until = Instant::now() + timeout;
+        if let Some(setup) = self.chatgpt_setup.as_mut() {
+            if let Some(closing) = &mut setup.closing {
+                closing.until = closing.until.min(until);
+            } else {
+                setup.closing = Some(Closing {
+                    until,
+                    sent: false,
+                    forced: false,
+                });
+            }
         }
     }
 

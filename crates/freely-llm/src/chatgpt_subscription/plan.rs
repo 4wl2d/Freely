@@ -296,6 +296,7 @@ mod tests {
         let original = ChatGptPlanProvider::new(
             registration.clone(),
             grant("exact-model"),
+            "exact-model",
             "http://127.0.0.1:9/v1/responses",
             Arc::default(),
         )

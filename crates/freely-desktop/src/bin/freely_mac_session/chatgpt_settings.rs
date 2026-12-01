@@ -184,11 +184,25 @@ async fn wait_for<T>(
     can_cancel_pending: bool,
 ) -> io::Result<Outcome<T>> {
     tokio::pin!(operation);
+    let started = std::cell::Cell::new(false);
+    let monitored = std::future::poll_fn(|cx| {
+        started.set(true);
+        operation.as_mut().poll(cx)
+    });
+    tokio::pin!(monitored);
     loop {
         tokio::select! {
             biased;
             input = commands.recv() => match input {
-                None | Some(Input::Command(Command::Close)) => return Ok(Outcome::Close),
+                Some(Input::Command(Command::Close)) => {
+                    // An in-flight credential rotation may have durably moved
+                    // the grant to Refreshing. Complete it quietly on UI close.
+                    if started.get() && !can_cancel_pending {
+                        let _ = (&mut monitored).await;
+                    }
+                    return Ok(Outcome::Close);
+                }
+                None => return Ok(Outcome::Close),
                 Some(Input::Command(Command::CancelPending)) if can_cancel_pending => {
                     return Ok(Outcome::CancelPending);
                 }
@@ -201,7 +215,7 @@ async fn wait_for<T>(
                     return Ok(Outcome::Close);
                 }
             },
-            result = &mut operation => return Ok(Outcome::Complete(result)),
+            result = &mut monitored => return Ok(Outcome::Complete(result)),
         }
     }
 }
