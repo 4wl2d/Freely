@@ -243,6 +243,7 @@ pub enum PanelEvent {
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     ReuseApiAnswerSettings(ApiAnswerSettings),
+    ConfirmApiImageInput(ApiAnswerSettings),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }

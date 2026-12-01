@@ -654,6 +654,9 @@ impl Host {
             PanelEvent::ReuseApiAnswerSettings(connection) => {
                 self.set_api_answer(ApiAnswerSelection::Reuse(connection))
             }
+            PanelEvent::ConfirmApiImageInput(connection) => {
+                self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
+            }
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -1145,6 +1148,7 @@ fn save_local_answer(
 enum ApiAnswerSelection {
     Replace(Option<ApiAnswerSettings>),
     Reuse(ApiAnswerSettings),
+    ConfirmImage(ApiAnswerSettings),
 }
 
 fn save_api_answer(
@@ -1158,12 +1162,28 @@ fn save_api_answer(
         settings
             .api_answer
             .as_ref()
-            .is_some_and(|previous| same_api_scope(previous, next))
+            .filter(|previous| same_api_scope(previous, next))
     };
     let connection = match selection {
-        ApiAnswerSelection::Reuse(connection) if current_scope(&connection) => Some(connection),
+        ApiAnswerSelection::Reuse(connection) => {
+            let mut current = current_scope(&connection)
+                .cloned()
+                .ok_or(ApiAnswerSettingsFailure::SelectionChanged)?;
+            current.set_model(connection.model);
+            Some(current)
+        }
+        ApiAnswerSelection::ConfirmImage(connection) => {
+            let mut current = current_scope(&connection)
+                .filter(|selected| selected.model == connection.model)
+                .cloned()
+                .ok_or(ApiAnswerSettingsFailure::SelectionChanged)?;
+            if !current.record_image_input_verification() {
+                return Err(ApiAnswerSettingsFailure::SelectionChanged);
+            }
+            Some(current)
+        }
         ApiAnswerSelection::Replace(connection)
-            if !connection.as_ref().is_some_and(current_scope) =>
+            if connection.as_ref().and_then(current_scope).is_none() =>
         {
             connection
         }
@@ -1309,7 +1329,7 @@ mod answer_settings_tests {
         assert!(store.read_existing().unwrap().local_answer.is_none());
 
         let mut updated = first.clone();
-        updated.model = "other-fixture".into();
+        updated.set_model("other-fixture".into());
         let update = save_api_answer(&store, ApiAnswerSelection::Reuse(updated.clone())).unwrap();
         assert!(update.retired_api_answer.is_none());
 
@@ -1335,6 +1355,32 @@ mod answer_settings_tests {
             .retired_api_answer
             .is_none());
         assert_eq!(store.read_existing().unwrap().local_answer, Some(local));
+    }
+
+    #[test]
+    fn image_confirmation_updates_only_the_exact_current_model_and_credential() {
+        let current = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "selected-image".into());
+        let directory = TestDirectory::for_connection(&current);
+        let store = DesktopSettingsStore::new(&directory.0);
+        save_api_answer(&store, ApiAnswerSelection::Replace(Some(current.clone()))).unwrap();
+
+        let mut other_model = current.clone();
+        other_model.set_model("stale-model".into());
+        let other_key = ApiAnswerSettings::new(current.provider, current.model.clone());
+        for stale in [other_model, other_key] {
+            assert!(matches!(
+                save_api_answer(&store, ApiAnswerSelection::ConfirmImage(stale)),
+                Err(ApiAnswerSettingsFailure::SelectionChanged)
+            ));
+        }
+        let update = save_api_answer(&store, ApiAnswerSelection::ConfirmImage(current)).unwrap();
+        assert!(update.retired_api_answer.is_none());
+        assert!(store
+            .read_existing()
+            .unwrap()
+            .api_answer
+            .unwrap()
+            .image_input_verified());
     }
 
     #[test]

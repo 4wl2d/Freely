@@ -50,6 +50,7 @@ fn provider_id(provider: ApiAnswerProvider) -> &'static str {
 pub struct DesktopApiAnswerConnection {
     provider: ApiAnswerProvider,
     credentials: Arc<dyn CredentialStoring>,
+    verified_image_model: Option<String>,
 }
 
 impl DesktopApiAnswerConnection {
@@ -57,6 +58,20 @@ impl DesktopApiAnswerConnection {
         Self {
             provider,
             credentials,
+            verified_image_model: None,
+        }
+    }
+
+    pub fn for_saved(
+        settings: &ApiAnswerSettings,
+        credentials: Arc<dyn CredentialStoring>,
+    ) -> Self {
+        Self {
+            provider: settings.provider,
+            credentials,
+            verified_image_model: settings
+                .image_input_verified()
+                .then(|| settings.model.clone()),
         }
     }
 
@@ -152,6 +167,7 @@ impl DesktopApiAnswerConnection {
         match self.provider {
             ApiAnswerProvider::OpenAi => {
                 let mut config = OpenAiConfiguration::new(model);
+                config.vision_supported = self.verified_image_model.as_deref() == Some(model);
                 if let Some(limit) = sample_limit {
                     config.normal_output_tokens = limit;
                     config.detailed_output_tokens = limit;

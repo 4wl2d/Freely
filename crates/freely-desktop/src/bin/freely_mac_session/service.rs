@@ -240,7 +240,7 @@ impl PreparedSession {
                         let store = desktop_api_keychain(&answer)
                             .with_interaction(ui.keychain_interaction.clone());
                         (
-                            DesktopApiAnswerConnection::new(answer.provider, Arc::new(store)),
+                            DesktopApiAnswerConnection::for_saved(&answer, Arc::new(store)),
                             answer.model,
                         )
                     });

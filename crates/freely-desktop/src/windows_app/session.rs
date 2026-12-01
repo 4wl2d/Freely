@@ -97,7 +97,7 @@ impl Meeting {
         let api = api_answer.map(|settings| {
             let store = desktop_api_credential_store(&settings);
             (
-                DesktopApiAnswerConnection::new(settings.provider, store),
+                DesktopApiAnswerConnection::for_saved(&settings, store),
                 settings.model,
             )
         });
