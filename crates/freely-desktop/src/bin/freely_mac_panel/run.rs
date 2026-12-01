@@ -18,14 +18,15 @@ use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
-    read_message, write_message, ExportDocument, MeetingLanguage, MeetingPreparation, PanelCommand,
-    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot,
-    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    read_message, write_message, ExportDocument, HintShortcutState, MeetingLanguage,
+    MeetingPreparation, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, Route,
+    ScreenContextRequest, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
+    TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
-use freely_storage::DesktopLocalSpeechModel;
+use freely_storage::{DesktopLocalSpeechModel, ShortcutChord};
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -85,6 +86,10 @@ pub enum Message {
     SubmitDraft,
     StartPrepared(MeetingPreparation),
     ChooseLocalSpeech(DesktopLocalSpeechModel),
+    SetHintShortcut {
+        expected: Option<ShortcutChord>,
+        selected: Option<ShortcutChord>,
+    },
     DownloadModel,
     CancelModel,
     ModelProgress(Arc<()>, ModelInstallProgress),
@@ -115,6 +120,7 @@ struct InitialPanel {
     local_speech: DesktopLocalSpeechModel,
     connections: SavedConnections,
     focus_question: bool,
+    hint_shortcut: Option<HintShortcutState>,
     passive_probe: Option<PassiveProbe>,
 }
 
@@ -126,6 +132,7 @@ pub fn run() -> anyhow::Result<()> {
         session,
         session_running,
         focus_question,
+        hint_shortcut,
         probe_passive,
         preparation,
         local_answer,
@@ -154,6 +161,7 @@ pub fn run() -> anyhow::Result<()> {
             cloud_speech,
         },
         focus_question,
+        hint_shortcut,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
     let (send, messages) = mpsc::unbounded_channel();
@@ -236,6 +244,7 @@ async fn serve(
                             initial.session_running,
                             preparation,
                             initial.connections,
+                            initial.hint_shortcut,
                             send.clone(),
                         )
                     })
@@ -309,6 +318,22 @@ async fn serve(
             }
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
                 focus_question(cx, window, &panel)?;
+            }
+            Message::Command(PanelCommand::HintShortcutStatus(status)) => {
+                window.update(cx, |view, _, cx| {
+                    view.hint_shortcut.state = Some(status);
+                    cx.notify();
+                })?;
+            }
+            Message::Command(PanelCommand::HintShortcutResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    view.hint_shortcut.saving = false;
+                    view.hint_shortcut.error = result.err();
+                    cx.notify();
+                })?;
+            }
+            Message::SetHintShortcut { expected, selected } => {
+                publish(&PanelEvent::SetHintShortcut { expected, selected })?;
             }
             Message::Command(PanelCommand::ShowAnswer) => change_route(cx, window, Route::Answer)?,
             Message::SelectRoute(route) => change_route(cx, window, route)?,

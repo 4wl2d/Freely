@@ -1,6 +1,7 @@
 mod chatgpt_settings;
 mod child;
 mod grok_build_settings;
+mod hint_shortcut;
 mod quartz;
 mod run_loop;
 mod state;
@@ -15,18 +16,20 @@ use freely_mac_host::local::{
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, GrokBuildSettingsEvent,
-    GrokBuildSettingsOutput, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
-    MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent,
-    PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
-    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
+    GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
+    MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio,
+    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
+    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
+    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
-    ShortcutBinding, SystemAudioScope,
+    ShortcutBinding, ShortcutChord, SystemAudioScope,
 };
 use grok_build_settings::GrokBuildSetup;
+use hint_shortcut::{desktop_shortcuts, save_hint_shortcut};
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
@@ -83,6 +86,7 @@ struct Panel {
     revision: u64,
     startup_until: Instant,
     visible: bool,
+    hint_shortcut_sent: Option<HintShortcutState>,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
     screen_request: Option<u64>,
@@ -121,6 +125,7 @@ struct Host {
     api_answer_result: Option<Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
     cloud_speech_result: Option<Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>>,
     local_speech_result: Option<Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>>,
+    hint_shortcut_result: Option<Result<(), HintShortcutError>>,
     connection_settings_unconfirmed: bool,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
@@ -165,6 +170,7 @@ impl Host {
             api_answer_result: None,
             cloud_speech_result: None,
             local_speech_result: None,
+            hint_shortcut_result: None,
             connection_settings_unconfirmed: false,
             ui_revision: 0,
             share_replies: Vec::new(),
@@ -660,6 +666,19 @@ impl Host {
         self.local_speech_result = Some(result);
     }
 
+    fn set_hint_shortcut(
+        &mut self,
+        expected: Option<ShortcutChord>,
+        selected: Option<ShortcutChord>,
+    ) {
+        let result = self
+            .connection_settings_store()
+            .ok_or(HintShortcutError::Busy)
+            .and_then(|store| save_hint_shortcut(store, expected, selected));
+        self.hint_shortcut_result =
+            Some(result.map(|shortcuts| self.hotkeys.replace_bindings(&shortcuts)));
+    }
+
     fn end(&mut self) {
         self.start_session = false;
         self.startup_speech = None;
@@ -778,6 +797,9 @@ impl Host {
             }
             PanelEvent::SetLocalSpeechModel(model) if panel.visible => {
                 self.set_local_speech_model(model)
+            }
+            PanelEvent::SetHintShortcut { expected, selected } if panel.visible => {
+                self.set_hint_shortcut(expected, selected)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1002,6 +1024,20 @@ impl Host {
         {
             self.start_session = !self.launch_session();
         }
+        if DESKTOP_RELEASE {
+            self.hotkeys.set_hint_available(
+                !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.end_requested)
+                    && matches!(
+                        self.session_snapshot.status.as_str(),
+                        "Running" | "Paused" | "Recovering"
+                    ),
+            );
+        }
         if let Some(session) = &mut self.session {
             if session.ui_sent != Some(self.ui_revision) {
                 let active = self.shell.display_share() != DisplayShare::Inactive;
@@ -1083,6 +1119,7 @@ impl Host {
             self.error = Some("Freely panel did not become visible".into());
             self.hide();
         }
+        let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         if let Some(panel) = &mut self.panel {
             if let Some(closing) = &mut panel.closing {
                 panel.screen_reply = None;
@@ -1176,6 +1213,26 @@ impl Host {
                         self.local_speech_result = None;
                     }
                 }
+                if let Some(status) =
+                    hint_shortcut.filter(|status| panel.hint_shortcut_sent != Some(*status))
+                {
+                    if panel
+                        .process
+                        .send(PanelCommand::HintShortcutStatus(status))
+                        .unwrap_or(true)
+                    {
+                        panel.hint_shortcut_sent = Some(status);
+                    }
+                }
+                if let Some(result) = self.hint_shortcut_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::HintShortcutResult(result))
+                        .unwrap_or(true)
+                    {
+                        self.hint_shortcut_result = None;
+                    }
+                }
                 if let Some(error) = panel.export_failure {
                     if panel
                         .process
@@ -1246,6 +1303,9 @@ impl Host {
             .as_ref()
             .map(|store| match store.read_existing() {
                 Ok(settings) => {
+                    self.hotkeys.replace_bindings(&desktop_shortcuts(
+                        settings.preferences.shortcuts.clone(),
+                    ));
                     if self.connection_settings_unconfirmed {
                         self.connection_settings_unconfirmed = false;
                         self.session_snapshot.error = None;
@@ -1277,6 +1337,7 @@ impl Host {
             .map(|settings| settings.local_speech.clone())
             .unwrap_or_default();
         let preparation = settings.map(meeting_preparation);
+        let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
             &self
                 .helpers
@@ -1296,6 +1357,7 @@ impl Host {
             revision,
             startup_until: Instant::now() + STARTUP_TIMEOUT,
             visible: false,
+            hint_shortcut_sent: hint_shortcut,
             closing: None,
             export_failure: None,
             screen_request: None,
@@ -1314,6 +1376,7 @@ impl Host {
             session: self.session_snapshot.clone(),
             session_running: self.session.is_some(),
             focus_question: false,
+            hint_shortcut,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             local_answer,
@@ -1328,6 +1391,7 @@ impl Host {
         self.api_answer_result = None;
         self.cloud_speech_result = None;
         self.local_speech_result = None;
+        self.hint_shortcut_result = None;
         Ok(())
     }
 
@@ -1810,6 +1874,11 @@ pub fn run() -> io::Result<()> {
             ShortcutBinding::defaults()
         }
     };
+    let shortcuts = if DESKTOP_RELEASE {
+        desktop_shortcuts(shortcuts)
+    } else {
+        shortcuts
+    };
     let (sender, events) = mpsc::channel();
     let sender = EventSender {
         events: sender,
@@ -1868,6 +1937,49 @@ mod answer_settings_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn rejects_conflicts_and_stale_choices_before_saving_a_new_chord() {
+        use freely_mac_host::protocol::{DEFAULT_HINT_SHORTCUT, HINT_SHORTCUT_CHOICES};
+
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let selected = HINT_SHORTCUT_CHOICES[1];
+        let mut settings = store.read_existing().unwrap();
+        let other = settings
+            .preferences
+            .shortcuts
+            .iter_mut()
+            .find(|binding| binding.action == HotkeyAction::FocusQuestion)
+            .unwrap();
+        other.chord = selected;
+        settings.preferences.audio.speech_language = "ru".into();
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        assert_eq!(
+            save_hint_shortcut(&store, Some(DEFAULT_HINT_SHORTCUT), selected),
+            Err(HintShortcutError::Conflict)
+        );
+        assert_eq!(
+            save_hint_shortcut(&store, None, HINT_SHORTCUT_CHOICES[2]),
+            Err(HintShortcutError::ReloadRequired)
+        );
+        assert_eq!(store.read_existing().unwrap(), settings);
+
+        let selected = HINT_SHORTCUT_CHOICES[2];
+        let effective = save_hint_shortcut(&store, Some(DEFAULT_HINT_SHORTCUT), selected).unwrap();
+        let reloaded = store.read_existing().unwrap();
+        assert_eq!(reloaded.preferences.audio.speech_language, "ru");
+        assert_eq!(desktop_shortcuts(reloaded.preferences.shortcuts), effective);
+        assert_eq!(
+            effective
+                .iter()
+                .find(|binding| binding.action == HotkeyAction::AnswerNow)
+                .and_then(|binding| binding.chord),
+            selected
+        );
     }
 
     #[test]

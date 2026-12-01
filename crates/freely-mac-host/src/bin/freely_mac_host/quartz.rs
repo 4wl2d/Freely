@@ -1,6 +1,6 @@
 use super::{Event, EventSender};
 use freely_mac_host::local::{HotkeyStatus, HotkeyTapStatus};
-use freely_mac_host::protocol::ShellAction;
+use freely_mac_host::protocol::{HintShortcutAvailability, HintShortcutState, ShellAction};
 use freely_storage::{HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutModifiers};
 use objc2_core_foundation::{
     kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
@@ -10,7 +10,7 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType, CGPreflightPostEventAccess,
     CGRequestPostEventAccess,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null_mut, NonNull};
 use std::rc::Rc;
@@ -28,13 +28,20 @@ struct Binding {
 }
 
 struct Keyboard {
-    bindings: Vec<Binding>,
+    bindings: RefCell<Vec<Binding>>,
     consumed: [Cell<bool>; 128],
 }
 
 impl Keyboard {
     fn new(bindings: &[ShortcutBinding]) -> Self {
-        let configured = bindings
+        Self {
+            bindings: RefCell::new(Self::registrations(bindings)),
+            consumed: [const { Cell::new(false) }; 128],
+        }
+    }
+
+    fn registrations(bindings: &[ShortcutBinding]) -> Vec<Binding> {
+        bindings
             .iter()
             .filter_map(|binding| {
                 let chord = binding.chord?;
@@ -54,15 +61,18 @@ impl Keyboard {
                     duplicate,
                 })
             })
-            .collect();
-        Self {
-            bindings: configured,
-            consumed: [const { Cell::new(false) }; 128],
-        }
+            .collect()
+    }
+
+    fn replace_bindings(&self, bindings: &[ShortcutBinding]) {
+        self.bindings.replace(Self::registrations(bindings));
     }
 
     fn has_bindings(&self) -> bool {
-        self.bindings.iter().any(|binding| !binding.duplicate)
+        self.bindings
+            .borrow()
+            .iter()
+            .any(|binding| !binding.duplicate)
     }
 
     fn clear(&self) {
@@ -87,6 +97,7 @@ impl Keyboard {
         let chord = ShortcutChord::new(key_code, modifiers);
         let matched = self
             .bindings
+            .borrow()
             .iter()
             .find(|binding| !binding.duplicate && binding.chord == chord)
             .is_some_and(|binding| dispatch(binding.action));
@@ -104,6 +115,7 @@ impl Keyboard {
 struct Context {
     events: EventSender,
     keyboard: Keyboard,
+    hint_available: Cell<bool>,
     disabled: Cell<Option<CGEventType>>,
 }
 
@@ -179,7 +191,8 @@ unsafe extern "C-unwind" fn input(
             context
                 .keyboard
                 .key_down(key_code, modifiers, repeat, |action| {
-                    context.events.send(Event::Hotkey(action)).is_ok()
+                    (action != HotkeyAction::AnswerNow || context.hint_available.get())
+                        && context.events.send(Event::Hotkey(action)).is_ok()
                 })
         }
         CGEventType::KeyUp => context.keyboard.key_up(key_code),
@@ -221,6 +234,7 @@ impl Hotkeys {
             context: Rc::new(Context {
                 events,
                 keyboard: Keyboard::new(bindings),
+                hint_available: Cell::new(!freely_mac_host::local::DESKTOP_RELEASE),
                 disabled: Cell::new(None),
             }),
             requested: enabled,
@@ -273,6 +287,7 @@ impl Hotkeys {
         self.context
             .keyboard
             .bindings
+            .borrow()
             .iter()
             .map(|binding| HotkeyStatus {
                 action: binding.action,
@@ -287,6 +302,39 @@ impl Hotkeys {
                 },
             })
             .collect()
+    }
+
+    pub fn hint_shortcut_status(&self) -> HintShortcutState {
+        let bindings = self.context.keyboard.bindings.borrow();
+        let hint = bindings
+            .iter()
+            .find(|binding| binding.action == HotkeyAction::AnswerNow);
+        let availability = match hint {
+            None => HintShortcutAvailability::Disabled,
+            Some(binding) if binding.duplicate => HintShortcutAvailability::Conflict,
+            Some(_) if self.tap.as_ref().is_some_and(Tap::enabled) => {
+                HintShortcutAvailability::Available
+            }
+            Some(_) => HintShortcutAvailability::Unavailable,
+        };
+        HintShortcutState {
+            chord: hint.map(|binding| binding.chord),
+            availability,
+        }
+    }
+
+    pub fn set_hint_available(&self, available: bool) {
+        self.context.hint_available.set(available);
+    }
+
+    pub fn replace_bindings(&mut self, bindings: &[ShortcutBinding]) {
+        // The callback and owner share the main run loop. Keep its key-up tracking
+        // and installed tap when only the configured chords change.
+        let had_bindings = self.context.keyboard.has_bindings();
+        self.context.keyboard.replace_bindings(bindings);
+        if self.requested && !had_bindings {
+            self.update_tap();
+        }
     }
 
     pub fn tap_status(&self) -> HotkeyTapStatus {
@@ -430,5 +478,33 @@ mod tests {
             })
         );
         assert!(!keyboard.key_up(CODE));
+    }
+
+    #[test]
+    fn remapping_preserves_in_flight_key_up_and_leaves_an_unavailable_hint_unconsumed() {
+        let previous = binding(HotkeyAction::AnswerNow);
+        let chord = previous.chord.unwrap();
+        let keyboard = Keyboard::new(&[previous]);
+        assert!(!keyboard.key_down(chord.key_code, chord.modifiers, false, |_| false));
+        assert!(!keyboard.key_up(chord.key_code));
+        assert!(keyboard.key_down(chord.key_code, chord.modifiers, false, |_| true));
+
+        let selected = freely_mac_host::protocol::DEFAULT_HINT_SHORTCUT;
+        keyboard.replace_bindings(&[ShortcutBinding {
+            action: HotkeyAction::AnswerNow,
+            chord: Some(selected),
+        }]);
+        assert!(
+            keyboard.key_down(chord.key_code, chord.modifiers, true, |_| {
+                panic!("held key dispatched a second action")
+            })
+        );
+        assert!(keyboard.key_up(chord.key_code));
+        assert!(!keyboard.key_down(chord.key_code, chord.modifiers, false, |_| true));
+        assert!(
+            keyboard.key_down(selected.key_code, selected.modifiers, false, |action| {
+                action == HotkeyAction::AnswerNow
+            })
+        );
     }
 }

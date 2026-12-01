@@ -4,6 +4,8 @@ pub(super) mod chatgpt_settings;
 pub(super) mod cloud_speech_ui;
 #[path = "grok_build_settings.rs"]
 pub(super) mod grok_build_settings;
+#[path = "hint_shortcut.rs"]
+mod hint_shortcut;
 #[path = "presentation.rs"]
 pub(super) mod presentation;
 #[path = "screen_context.rs"]
@@ -17,9 +19,10 @@ use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase,
-    PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
-    TranscriptExportError, TranscriptExportFormat,
+    ExportDocument, HintShortcutAvailability, HintShortcutState, MeetingLanguage,
+    MeetingQuickAction, PanelSnapshot, PresentationPhase, PresentationStatus, Route,
+    ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
+    TranscriptExportFormat,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, GrokBuildAnswerSettings,
@@ -27,9 +30,10 @@ use freely_storage::{
 };
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
-    ScrollHandle, Stateful, Window,
+    ScrollHandle, SharedString, Stateful, Window,
 };
 use grok_build_settings::GrokBuildSettingsPanel;
+use hint_shortcut::HintShortcutPanel;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -65,6 +69,7 @@ pub struct PanelView {
     pub(super) chatgpt_settings: ChatGptSettingsPanel,
     pub(super) grok_build_settings: GrokBuildSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
+    pub(super) hint_shortcut: HintShortcutPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
     pub(super) presentation_picker: PresentationPicker,
@@ -80,6 +85,7 @@ impl PanelView {
         session_running: bool,
         preparation: Option<Preparation>,
         connections: SavedConnections,
+        hint_shortcut: Option<HintShortcutState>,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -98,6 +104,7 @@ impl PanelView {
             chatgpt_settings: ChatGptSettingsPanel::new(connections.chatgpt_answer),
             grok_build_settings: GrokBuildSettingsPanel::new(connections.grok_build_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
+            hint_shortcut: HintShortcutPanel::new(hint_shortcut),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
             presentation_picker: PresentationPicker::default(),
@@ -167,7 +174,12 @@ impl PanelView {
             .and_then(|status| status.current_answer_id.as_deref())
     }
 
-    fn action(&self, id: &'static str, label: &'static str, action: ShellAction) -> Stateful<Div> {
+    fn action(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        action: ShellAction,
+    ) -> Stateful<Div> {
         let send = self.send.clone();
         button(id, label, false).on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
             let _ = send.send(Message::Action(action.clone()));
@@ -399,7 +411,7 @@ impl PanelView {
     }
 }
 
-fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
         .tab_index(0)
@@ -416,7 +428,7 @@ fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div
         })
         .hover(|style| style.bg(rgba(0xffffff28)))
         .focus(|style| style.bg(rgba(0x799fff72)))
-        .child(label)
+        .child(label.into())
 }
 
 impl Render for PanelView {
@@ -548,6 +560,36 @@ impl Render for PanelView {
                 header.child(timer)
             })
             .when(
+                self.hint_shortcut.state.is_some()
+                    && self.preparation.is_some()
+                    && !self.session_running
+                    && !self.hint_shortcut.open
+                    && !self.cloud_speech.open
+                    && !self.cloud_speech.awaiting_consent()
+                    && !self.plan_settings_open()
+                    && answer_settings.is_none()
+                    && api_settings.is_none(),
+                |header| {
+                    header.child(
+                        button(
+                            "hint-shortcut-settings",
+                            tr("Hint shortcut", "Клавиша подсказки"),
+                            false,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view
+                                .preparation
+                                .as_ref()
+                                .is_some_and(|prep| !prep.submitting)
+                            {
+                                view.hint_shortcut.open = true;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                },
+            )
+            .when(
                 self.preparation.is_some()
                     && !self.session_running
                     && update.is_none()
@@ -603,6 +645,14 @@ impl Render for PanelView {
             })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if let Some(state) = self.hint_shortcut.state.filter(|_| self.hint_shortcut.open) {
+                return panel.child(hint_shortcut::render(
+                    &self.hint_shortcut,
+                    state,
+                    language,
+                    cx,
+                ));
+            }
             if self.grok_build_settings.open {
                 return panel.child(grok_build_settings::render(
                     &self.grok_build_settings,
@@ -764,25 +814,31 @@ impl Render for PanelView {
                 ))
             });
 
+        let hint = tr("Hint", "Подсказать");
+        let hint_label = self
+            .hint_shortcut
+            .state
+            .filter(|state| state.availability == HintShortcutAvailability::Available)
+            .and_then(|state| state.chord)
+            .map_or_else(
+                || hint.to_owned(),
+                |chord| format!("{hint} · {}", chord.label()),
+            );
         let quick_actions = [
-            (
-                "quick-hint",
-                tr("Hint", "Подсказать"),
-                MeetingQuickAction::Hint,
-            ),
+            ("quick-hint", hint_label, MeetingQuickAction::Hint),
             (
                 "quick-say",
-                tr("What to say", "Что сказать"),
+                tr("What to say", "Что сказать").to_owned(),
                 MeetingQuickAction::Say,
             ),
             (
                 "quick-clarify",
-                tr("Clarify", "Уточнить"),
+                tr("Clarify", "Уточнить").to_owned(),
                 MeetingQuickAction::Clarify,
             ),
             (
                 "quick-summary",
-                tr("Summary · 5 min", "Итоги · 5 мин"),
+                tr("Summary · 5 min", "Итоги · 5 мин").to_owned(),
                 MeetingQuickAction::Summary,
             ),
         ];
