@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "cohort": "en-ami-scenario-questions-v1",
+  "language": "en",
+  "license": "CC-BY-4.0",
+  "attribution": "AMI Consortium, University of Edinburgh and partner institutions",
+  "licenseSource": "https://groups.inf.ed.ac.uk/ami/download/",
+  "labelSource": "https://groups.inf.ed.ac.uk/ami/corpus/Guidelines/dialogue_acts_manual_1.0.pdf",
+  "annotations": {
+    "file": "ami_public_manual_1.6.2.zip",
+    "bytes": 22887865,
+    "variants": [
+      {
+        "url": "https://groups.inf.ed.ac.uk/ami/AMICorpusAnnotations/ami_public_manual_1.6.2.zip",
+        "sha256": "b56e5babb2496b8795deeeda7e71178d7fbc9963f94276cf2a3f4b56ebbc9f9d"
+      },
+      {
+        "url": "https://huggingface.co/datasets/FluidInference/ami-corpus-mirror/resolve/722d8891643e1e4dc62cfd0d198fa05a1646c3cc/annotations/ami_public_manual_1.6.2.zip",
+        "sha256": "56e29112cd89cfba76fbf8f10215eb245cc89b0d3d27355ba14b406a7ea7776c"
+      }
+    ]
+  },
+  "recordings": [
+    {
+      "meeting": "ES2004d",
+      "file": "ES2004d.Mix-Headset.wav",
+      "url": "https://huggingface.co/datasets/FluidInference/ami-corpus-mirror/resolve/722d8891643e1e4dc62cfd0d198fa05a1646c3cc/sdm/ES2004d.Mix-Headset.wav",
+      "bytes": 71113346,
+      "sha256": "3cfce3297ebb7faeb53c02727eea5e9f2c76e9ed4b62db3b03d73e66836e91f3",
+      "questions": 51
+    },
+    {
+      "meeting": "IS1009d",
+      "file": "IS1009d.Mix-Headset.wav",
+      "url": "https://huggingface.co/datasets/FluidInference/ami-corpus-mirror/resolve/722d8891643e1e4dc62cfd0d198fa05a1646c3cc/sdm/IS1009d.Mix-Headset.wav",
+      "bytes": 62225427,
+      "sha256": "470440114ee2ed076cfc77c53136ad5d3af500d8a5a6ca36755e83534f5ca4ea",
+      "questions": 37
+    },
+    {
+      "meeting": "TS3003d",
+      "file": "TS3003d.Mix-Headset.wav",
+      "url": "https://huggingface.co/datasets/FluidInference/ami-corpus-mirror/resolve/722d8891643e1e4dc62cfd0d198fa05a1646c3cc/sdm/TS3003d.Mix-Headset.wav",
+      "bytes": 83782444,
+      "sha256": "ece4a41c37c1092c737d1dfe313afb18248364625991f745fed4b372c3c67eb3",
+      "questions": 45
+    }
+  ],
+  "minimumTimedWords": 3,
+  "minimumQuestions": 100,
+  "minimumQuestionSpeakers": 10,
+  "expectedQuestionSpeakers": 11,
+  "referenceSha256": "3e5fc2418377cc7a4fd93ce5ad1c59e62247beb67e3fb2d8e16dbbaf4f7d9d12"
+}

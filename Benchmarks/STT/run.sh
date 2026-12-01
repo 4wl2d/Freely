@@ -27,6 +27,10 @@ case "$mode" in
     python3 prepare_dual_corpus.py
     python3 prepare_questions.py
     ;;
+  release-ami)
+    shift
+    python3 prepare_release_ami.py "$@"
+    ;;
   synthetic) .cache/venv/bin/python prepare_synthetic.py ;;
   synthetic-test)
     .cache/venv/bin/python prepare_synthetic.py
@@ -66,5 +70,5 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
 esac
