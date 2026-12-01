@@ -18,6 +18,7 @@ mod panel_host;
 mod panel_process;
 mod pending_settings;
 mod presentation;
+mod resident_panel;
 mod screen_context;
 mod session;
 mod smoke;
@@ -28,7 +29,7 @@ mod view;
 use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
-use display_share_owner::{DisplayShareOwner, SharedControl};
+use display_share_owner::{DisplayShareOwner, PanelPrivacy};
 use freely_app::{AnswerRetry, AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, GenerationId, SessionPhase, TranscriptFinality, TranscriptSegment};
 use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
@@ -54,7 +55,7 @@ use pending_settings::PendingSettingsWork;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -88,6 +89,16 @@ pub fn main() -> ExitCode {
         })(),
         Some(flag) if flag == panel_host::HOSTED_SMOKE_FLAG => panel_host::run_host(args),
         Some(flag) if flag == panel_process::HOSTED_SMOKE_CHILD_FLAG => panel_host::run_child(args),
+        Some(flag) if flag == resident_panel::RESIDENT_FLAG => {
+            resident_panel::run_owner(args.next())
+        }
+        Some(flag) if flag == panel_process::RESIDENT_CHILD_FLAG => {
+            match resident_panel::run_child(args) {
+                Ok(true) => return ExitCode::from(resident_panel::RETIRED_EXIT_CODE),
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
         Some(flag) if flag == "--speech-soak" => crate::speech_soak::run(args),
         Some(flag) if flag == "--hidden-idle-audit" => hidden_idle::run(args),
         Some(flag) if flag == ORT_WORKER_FLAG => (|| {
@@ -164,7 +175,7 @@ fn launch(smoke_output: Option<PathBuf>) -> Result<()> {
     if smoke_output.is_some() && owner.mode().is_hidden() {
         bail!("Display sharing prevents the visible Windows smoke test");
     }
-    run(smoke_output, &directory, PanelOwner::Local(owner), false)
+    run(smoke_output, &directory, PanelOwner::Local(owner), false).map(|_| ())
 }
 
 fn headless_privacy_command(
@@ -185,7 +196,7 @@ fn headless_privacy_command(
                 }
                 // A new panel must be created under the persisted reveal guard.
                 // The normal Show transaction records Inactive after native reveal.
-                return run(None, &directory, PanelOwner::Local(owner), true);
+                return run(None, &directory, PanelOwner::Local(owner), true).map(|_| ());
             }
             display_share_owner::report_reply(display_share_owner::without_owner(
                 command, &mut owner,
@@ -203,6 +214,7 @@ fn headless_privacy_command(
 enum PanelOwner {
     Local(DisplayShareStore),
     HostedSmoke(panel_host::HostedSmokeControl),
+    Resident(resident_panel::PanelStartup),
 }
 
 fn run_hosted_smoke(output: PathBuf, host: panel_host::HostedSmokeControl) -> Result<()> {
@@ -213,6 +225,11 @@ fn run_hosted_smoke(output: PathBuf, host: panel_host::HostedSmokeControl) -> Re
         PanelOwner::HostedSmoke(host),
         false,
     )
+    .map(|_| ())
+}
+
+fn run_resident_panel(directory: &Path, startup: resident_panel::PanelStartup) -> Result<bool> {
+    run(None, directory, PanelOwner::Resident(startup), false)
 }
 
 fn run(
@@ -220,13 +237,15 @@ fn run(
     directory: &Path,
     owner: PanelOwner,
     requested_show: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let is_smoke = smoke_output.is_some();
+    let resident = matches!(&owner, PanelOwner::Resident(_));
     let visible = match &owner {
         PanelOwner::Local(owner) => !owner.mode().is_hidden(),
         PanelOwner::HostedSmoke(_) => true,
+        PanelOwner::Resident(startup) => !startup.state.mode().is_hidden(),
     };
-    freely_platform_win::screen_capture::set_screen_captures_blocked(!visible);
+    freely_platform_win::screen_capture::set_screen_captures_blocked(!visible || resident);
     let runtime = if is_smoke {
         None
     } else {
@@ -243,30 +262,48 @@ fn run(
         .map(|runtime| Desktop::load(runtime.handle().clone(), pending_settings.clone()))
         .transpose()
         .inspect_err(|error| {
-            if visible && !is_smoke {
+            if visible && !is_smoke && !resident {
                 show_startup_error(error);
             }
         })?;
     // Keep the owner lease alive through window and runtime teardown.
+    let retired = Rc::new(Cell::new(false));
+    let mut bootstrap = None;
+    let privacy;
     let (control, requests, smoke_owner, hosted_smoke) = match (owner, &runtime) {
         (PanelOwner::Local(owner), Some(runtime)) => {
             let (control, requests) =
                 DisplayShareControl::bind(directory, owner, runtime.handle())?;
-            (
-                Some(Rc::new(RefCell::new(control))),
-                Some(requests),
-                None,
-                None,
-            )
+            let control = Rc::new(RefCell::new(control));
+            privacy = Some(PanelPrivacy::Local(Rc::clone(&control)));
+            (Some(control), Some(requests), None, None)
         }
-        (PanelOwner::Local(owner), None) => (None, None, Some(owner), None),
-        (PanelOwner::HostedSmoke(host), None) => (None, None, None, Some(host)),
+        (PanelOwner::Local(owner), None) => {
+            privacy = None;
+            (None, None, Some(owner), None)
+        }
+        (PanelOwner::HostedSmoke(host), None) => {
+            privacy = None;
+            (None, None, None, Some(host))
+        }
+        (PanelOwner::Resident(startup), Some(_)) => {
+            privacy = Some(PanelPrivacy::Resident {
+                state: startup.state,
+                shortcuts_available: startup.shortcuts_available,
+                retired: Rc::clone(&retired),
+                owner_connected: startup.owner_connected,
+            });
+            bootstrap = Some((startup.ready, startup.permit));
+            (None, Some(startup.requests), None, None)
+        }
         (PanelOwner::HostedSmoke(_), Some(_)) => {
             bail!("hosted Windows smoke cannot start a Desktop session")
         }
+        (PanelOwner::Resident(_), None) => {
+            bail!("resident Windows panel requires Desktop settings")
+        }
     };
-    let launch_control = control.clone();
-    let (recovery, keys) = if is_smoke {
+    let (recovery, keys) = if is_smoke || resident {
         (None, None)
     } else {
         display_share_owner::recovery_hotkeys()
@@ -289,8 +326,8 @@ fn run(
         };
         let handle = match cx.open_window(options, |window, cx| {
             let handle = Window::window_handle(window);
-            let privacy = launch_control
-                .map(|control: SharedControl| DisplayShareOwner::attach(window, control, recovery));
+            let privacy =
+                privacy.map(|privacy| DisplayShareOwner::attach(window, privacy, recovery));
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
             view.update(cx, |view, cx| {
                 display_share_owner::listen(requests, keys, cx);
@@ -324,7 +361,7 @@ fn run(
             cx.quit();
             return;
         }
-        if !visible
+        if (!visible || resident)
             && !handle.read(cx).is_ok_and(|view| {
                 view.display_share
                     .as_ref()
@@ -338,7 +375,36 @@ fn run(
             cx.quit();
             return;
         }
-        if visible && !is_smoke {
+        if let Some((ready, permit)) = bootstrap {
+            if ready.send(()).is_err() {
+                *launch_outcome.borrow_mut() = Some(Err(anyhow::anyhow!(
+                    "The resident Windows owner closed before bootstrap"
+                )));
+                cx.quit();
+                return;
+            }
+            let launch_outcome = Rc::clone(&launch_outcome);
+            cx.spawn(async move |cx| {
+                if permit.await.is_err() {
+                    *launch_outcome.borrow_mut() = Some(Err(anyhow::anyhow!(
+                        "The resident Windows owner did not authorize the panel"
+                    )));
+                    let _ = cx.update(|cx| cx.quit());
+                    return;
+                }
+                if visible {
+                    let _ = handle.update(cx, |view, window, _| {
+                        if let Some(owner) = &view.display_share {
+                            owner.enable_bootstrap_visibility();
+                        }
+                        freely_platform_win::screen_capture::set_screen_captures_blocked(false);
+                        window.activate_window();
+                        window.refresh();
+                    });
+                }
+            })
+            .detach();
+        } else if visible && !is_smoke {
             let _ = handle.update(cx, |_, window, _| {
                 window.activate_window();
                 window.refresh();
@@ -401,7 +467,7 @@ fn run(
         }
     }
     drop(smoke_owner);
-    result
+    result.map(|()| retired.get())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

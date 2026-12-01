@@ -14,6 +14,10 @@ impl Default for PendingSettingsWork {
 pub(super) struct SettingsWorkLease(watch::Sender<usize>);
 
 impl PendingSettingsWork {
+    pub(super) fn is_idle(&self) -> bool {
+        *self.0.borrow() == 0
+    }
+
     pub(super) fn track(&self) -> SettingsWorkLease {
         self.0.send_modify(|pending| *pending += 1);
         SettingsWorkLease(self.0.clone())

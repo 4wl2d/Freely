@@ -38,19 +38,16 @@ struct StoredMode {
 /// One live owner reads its saved privacy mode before creating any windows.
 /// Native visibility and capture teardown are acknowledged separately.
 pub struct DisplayShareStore {
-    directory: PathBuf,
     owner_lock: File,
-    mode: DisplayShareMode,
+    state: DisplayShareState,
 }
 
 impl DisplayShareStore {
     pub fn open(directory: &Path) -> Result<Self, PreferencesError> {
         let owner_lock = Self::acquire_owner_lock(directory)?;
-        let mode = read_mode(&directory.join(STATE_FILE))?;
         Ok(Self {
-            directory: directory.to_owned(),
             owner_lock,
-            mode,
+            state: DisplayShareState::load(directory)?,
         })
     }
 
@@ -73,6 +70,44 @@ impl DisplayShareStore {
             Err(TryLockError::Error(_)) => return Err(PreferencesError::StorageUnavailable),
         }
         Ok(owner_lock)
+    }
+
+    /// Refresh after the exact delegated panel and its owned processes exit.
+    pub fn reload(&mut self) -> Result<(), PreferencesError> {
+        self.state.mode = read_mode(&self.state.directory.join(STATE_FILE))?;
+        Ok(())
+    }
+
+    pub fn mode(&self) -> DisplayShareMode {
+        self.state.mode()
+    }
+
+    pub fn begin(&mut self) -> Result<bool, PreferencesError> {
+        self.state.begin()
+    }
+
+    pub fn unlock(&mut self) -> Result<bool, PreferencesError> {
+        self.state.unlock()
+    }
+
+    pub fn show(&mut self) -> Result<bool, PreferencesError> {
+        self.state.show()
+    }
+}
+
+/// The display state used by the lease holder, or by its sole authenticated
+/// panel while the host retains the lease and delegates all mode writes.
+pub struct DisplayShareState {
+    directory: PathBuf,
+    mode: DisplayShareMode,
+}
+
+impl DisplayShareState {
+    pub fn load(directory: &Path) -> Result<Self, PreferencesError> {
+        Ok(Self {
+            directory: directory.to_owned(),
+            mode: read_mode(&directory.join(STATE_FILE))?,
+        })
     }
 
     pub fn mode(&self) -> DisplayShareMode {
@@ -187,6 +222,25 @@ mod tests {
         assert_eq!(third.mode(), DisplayShareMode::AwaitingShow);
         assert_eq!(third.show(), Ok(true));
         assert!(!third.mode().is_hidden());
+    }
+
+    #[test]
+    fn a_host_keeps_its_lease_while_the_delegated_panel_changes_mode() {
+        let directory = TempDir::new().unwrap();
+        let mut host = DisplayShareStore::open(directory.path()).unwrap();
+        {
+            let mut panel = DisplayShareState::load(directory.path()).unwrap();
+            assert_eq!(panel.begin(), Ok(true));
+            assert!(matches!(
+                DisplayShareStore::open(directory.path()),
+                Err(PreferencesError::SettingsInUse)
+            ));
+        }
+        host.reload().unwrap();
+        assert_eq!(host.mode(), DisplayShareMode::Active);
+        assert_eq!(host.unlock(), Ok(true));
+        let replacement = DisplayShareState::load(directory.path()).unwrap();
+        assert_eq!(replacement.mode(), DisplayShareMode::AwaitingShow);
     }
 
     #[test]

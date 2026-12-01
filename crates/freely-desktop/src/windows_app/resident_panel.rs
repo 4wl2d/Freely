@@ -1,0 +1,628 @@
+//! Opt-in profile owner that creates a GPUI panel only while it needs one.
+
+use super::display_share::RecoveryAction;
+use super::display_share_control::{
+    private_panel_listener, random_nonce, Command, ControlFailure, ControlRequest,
+    DisplayShareControl, Reply, Status, MAX_REPLY_BYTES,
+};
+use super::display_share_owner::{recovery_hotkeys, without_owner};
+use super::panel_host::{accept_child, child_arguments, connect_host, expect_frame, pipe_name};
+use super::panel_host::{HELLO, READY};
+use super::panel_process::PanelProcess;
+use anyhow::{ensure, Context, Result};
+use freely_storage::{
+    DesktopSettingsStore, DisplayShareMode, DisplayShareState, DisplayShareStore,
+};
+use std::ffi::OsString;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
+use tokio::runtime::Builder;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{interval, sleep, timeout};
+use windows::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+pub(super) const RESIDENT_FLAG: &str = "--resident-panel";
+pub(super) const RETIRED_EXIT_CODE: u8 = 44;
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(25);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(35);
+const BOOT: [u8; 5] = *b"FPB\x01B";
+const RUN: [u8; 5] = *b"FPB\x01G";
+const RECONNECT: [u8; 5] = *b"FPB\x01C";
+const RECONNECT_DELAY: Duration = Duration::from_millis(100);
+
+pub(super) struct PanelStartup {
+    pub state: DisplayShareState,
+    pub shortcuts_available: bool,
+    pub requests: mpsc::Receiver<ControlRequest>,
+    pub ready: oneshot::Sender<()>,
+    pub permit: oneshot::Receiver<()>,
+    pub owner_connected: Arc<AtomicBool>,
+}
+
+struct ResidentPanel {
+    process: Arc<PanelProcess>,
+    relay: Option<Relay>,
+}
+
+struct Relay {
+    control: mpsc::Sender<ControlRequest>,
+    task: JoinHandle<Result<()>>,
+}
+
+struct PreparedPanel {
+    process: Arc<PanelProcess>,
+    pipe: NamedPipeServer,
+    name: String,
+}
+
+enum RelayStart {
+    Authorize,
+    Ready,
+    Reconnect,
+}
+
+impl PreparedPanel {
+    async fn start(executable: &Path, shortcuts_available: bool) -> Result<Self> {
+        let nonce = random_nonce()?;
+        let name = pipe_name(&nonce);
+        let mut pipe = private_panel_listener(&name)?;
+        let process = Arc::new(PanelProcess::start_resident(
+            executable,
+            &nonce,
+            std::process::id(),
+        )?);
+        // The panel stays guarded and non-interactive until RUN is received.
+        let boot = timeout(BOOTSTRAP_TIMEOUT, async {
+            accept_child(&mut pipe, &process).await?;
+            expect_frame(&mut pipe, HELLO).await?;
+            pipe.write_all(&BOOT).await?;
+            pipe.write_u8(u8::from(shortcuts_available)).await?;
+            expect_frame(&mut pipe, READY).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("resident Windows panel bootstrap timed out")
+        .and_then(|result| result);
+        if let Err(error) = boot {
+            process
+                .stop_failed_bootstrap()
+                .with_context(|| format!("{error:#}"))?;
+            return Err(error);
+        }
+        Ok(Self {
+            process,
+            pipe,
+            name,
+        })
+    }
+
+    fn adopt(self, start: RelayStart) -> ResidentPanel {
+        let (control, requests) = mpsc::channel(1);
+        let task = tokio::spawn(serve_owner(
+            self.pipe,
+            self.name,
+            Arc::clone(&self.process),
+            requests,
+            start,
+        ));
+        ResidentPanel {
+            process: self.process,
+            relay: Some(Relay { control, task }),
+        }
+    }
+
+    fn cancel(self) -> ResidentPanel {
+        // No Show was dispatched, so a cold panel was still guarded.
+        // Retain the Job until the owner observes its exact exit.
+        drop(self.pipe);
+        let _ = self.process.stop_failed_bootstrap();
+        ResidentPanel {
+            process: self.process,
+            relay: None,
+        }
+    }
+}
+
+impl ResidentPanel {
+    fn finished(&self) -> Option<u32> {
+        // Keep the lease and Job if either kernel query fails or a descendant
+        // remains. The owner must not stop or replace work it cannot classify.
+        let code = self.process.wait_for_exit(Duration::ZERO).ok()?;
+        self.process.job_empty().ok()?.then_some(code)
+    }
+
+    async fn command(&self, command: Command, deadline_ns: Option<u64>) -> Reply {
+        let Some(relay) = self.relay.as_ref().filter(|_| self.process.is_alive()) else {
+            return Err(ControlFailure::Unavailable);
+        };
+        let Some(deadline_ns) = command_deadline(deadline_ns) else {
+            return Err(ControlFailure::Unavailable);
+        };
+        let (reply, wait) = oneshot::channel();
+        match relay.control.try_send(ControlRequest {
+            command,
+            reply,
+            deadline_ns: Some(deadline_ns),
+        }) {
+            Ok(()) => match timeout(COMMAND_TIMEOUT, wait).await {
+                Ok(Ok(reply)) => reply,
+                _ => Err(ControlFailure::Unavailable),
+            },
+            Err(mpsc::error::TrySendError::Full(_)) => Err(ControlFailure::Busy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ControlFailure::Unavailable),
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn command_deadline(published: Option<u64>) -> Option<u64> {
+    let (deadline, now) = published.zip(freely_desktop::scene_trace::clock_ns())?;
+    (deadline > now).then(|| deadline.min(now.saturating_add(COMMAND_TIMEOUT.as_nanos() as u64)))
+}
+
+async fn exchange(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    command: Command,
+    deadline: u64,
+) -> Result<Reply> {
+    pipe.write_all(&command.frame()).await?;
+    pipe.write_u64_le(deadline).await?;
+    let length = usize::from(pipe.read_u16_le().await?);
+    ensure!(
+        (1..=MAX_REPLY_BYTES).contains(&length),
+        "invalid panel reply"
+    );
+    let mut bytes = [0; MAX_REPLY_BYTES];
+    pipe.read_exact(&mut bytes[..length]).await?;
+    Ok(serde_json::from_slice(&bytes[..length])?)
+}
+
+async fn serve_owner(
+    mut pipe: NamedPipeServer,
+    name: String,
+    child: Arc<PanelProcess>,
+    mut requests: mpsc::Receiver<ControlRequest>,
+    start: RelayStart,
+) -> Result<()> {
+    let mut reconnect = matches!(start, RelayStart::Reconnect);
+    if matches!(start, RelayStart::Authorize) {
+        // Authorize interaction only after the owner adopts the panel.
+        pipe.write_all(&RUN).await?;
+    }
+    while child.is_alive() && !requests.is_closed() {
+        if reconnect {
+            if pipe
+                .disconnect()
+                .is_err_and(|error| error.raw_os_error() != Some(ERROR_PIPE_NOT_CONNECTED.0 as i32))
+            {
+                drop(pipe);
+                pipe = open_recovery_pipe(&name, &child).await?;
+            }
+            let accepted = timeout(BOOTSTRAP_TIMEOUT, async {
+                accept_child(&mut pipe, &child).await?;
+                expect_frame(&mut pipe, RECONNECT).await?;
+                pipe.write_all(&RUN).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            if !matches!(accepted, Ok(Ok(()))) {
+                sleep(RECONNECT_DELAY).await;
+                continue;
+            }
+        }
+        match relay_requests(&mut pipe, &mut requests).await {
+            Ok(()) => return Ok(()),
+            Err(_) => reconnect = true,
+        }
+    }
+    Ok(())
+}
+
+async fn open_recovery_pipe(name: &str, child: &PanelProcess) -> Result<NamedPipeServer> {
+    while child.is_alive() {
+        if let Ok(pipe) = private_panel_listener(name) {
+            return Ok(pipe);
+        }
+        sleep(RECONNECT_DELAY).await;
+    }
+    anyhow::bail!("the resident panel exited during recovery")
+}
+
+async fn relay_requests(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    requests: &mut mpsc::Receiver<ControlRequest>,
+) -> Result<()> {
+    loop {
+        let mut unexpected = [0];
+        let request = tokio::select! {
+            request = requests.recv() => request,
+            // At idle any byte (including EOF) means this connection can no
+            // longer be trusted. Active exchanges always drain their reply.
+            _ = pipe.read(&mut unexpected) => anyhow::bail!("private resident panel link closed"),
+        };
+        let Some(request) = request else {
+            return Ok(());
+        };
+        if request.pending() {
+            if let Some(deadline) = request.deadline_ns {
+                let reply = timeout(TRANSPORT_TIMEOUT, exchange(pipe, request.command, deadline))
+                    .await
+                    .context("private resident panel command timed out")??;
+                let _ = request.reply.send(reply);
+            }
+        }
+    }
+}
+
+pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
+    ensure!(extra.is_none(), "--resident-panel takes no arguments");
+    let directory = DesktopSettingsStore::default_directory()?;
+    let owner = DisplayShareStore::open(&directory)?;
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let _image = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&executable)?;
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let (mut control, mut requests) =
+        DisplayShareControl::bind(&directory, owner, runtime.handle())?;
+    let (hotkeys, keys) = recovery_hotkeys();
+    runtime.block_on(async {
+        let mut keys = keys;
+        let mut requests_open = true;
+        let mut retired = false;
+        let shortcuts_available = || hotkeys.as_ref().is_some_and(|hotkeys| hotkeys.is_active());
+        let mut panel = if control.store().mode() == DisplayShareMode::Inactive {
+            Some(
+                PreparedPanel::start(&executable, shortcuts_available())
+                    .await?
+                    .adopt(RelayStart::Authorize),
+            )
+        } else {
+            None
+        };
+        let mut reap = interval(Duration::from_millis(100));
+        loop {
+            ensure!(
+                requests_open || keys.is_some() || panel.is_some(),
+                "resident owner has no recovery channel"
+            );
+            let request = tokio::select! {
+                request = requests.recv(), if requests_open => {
+                    // Losing the endpoint must never stop a live child.
+                    requests_open = request.is_some();
+                    request
+                }
+                action = async {
+                    match keys.as_mut() {
+                        Some(keys) => keys.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if action.is_none() {
+                        keys = None;
+                    }
+                    if let Some(action) = action {
+                        let command = match action {
+                            RecoveryAction::Unlock => Command::Unlock,
+                            RecoveryAction::Show => Command::Show,
+                        };
+                        let _ = apply_command(&mut control, &mut panel, &executable,
+                            shortcuts_available(), retired, command, None).await;
+                    }
+                    None
+                }
+                _ = reap.tick(), if panel.is_some() => {
+                    if let Some(code) = panel.as_ref().and_then(ResidentPanel::finished) {
+                        let provisional = panel.as_ref().is_some_and(|panel| panel.relay.is_none());
+                        panel = None;
+                        control.store_mut().reload()?;
+                        if provisional {
+                            ensure!(control.store().mode() == DisplayShareMode::AwaitingShow,
+                                "the provisional panel changed display-sharing mode");
+                        } else if code == u32::from(RETIRED_EXIT_CODE) {
+                            ensure!(control.store().mode() == DisplayShareMode::Active,
+                                "the panel retired without an active display-sharing lock");
+                            retired = true;
+                        } else {
+                            ensure!(code == 0, "the resident panel exited with status {code}");
+                            return Ok(());
+                        }
+                    }
+                    None
+                }
+            };
+            if let Some(request) = request.filter(ControlRequest::pending) {
+                let reply = apply_command(
+                    &mut control,
+                    &mut panel,
+                    &executable,
+                    shortcuts_available(),
+                    retired,
+                    request.command,
+                    Some(&request),
+                )
+                .await;
+                let _ = request.reply.send(reply);
+            }
+        }
+    })
+}
+
+async fn apply_command(
+    control: &mut DisplayShareControl,
+    panel: &mut Option<ResidentPanel>,
+    executable: &Path,
+    shortcuts_available: bool,
+    retired: bool,
+    command: Command,
+    request: Option<&ControlRequest>,
+) -> Reply {
+    if command == Command::Show && panel.is_none() {
+        if control.store().mode() != DisplayShareMode::AwaitingShow {
+            return Err(ControlFailure::Rejected);
+        }
+        return show_cold_panel(panel, executable, shortcuts_available, request).await;
+    }
+    if let Some(panel) = panel {
+        if request.is_some_and(|request| !request.pending()) {
+            return Err(ControlFailure::Rejected);
+        }
+        let deadline = match request {
+            Some(request) => request.deadline_ns,
+            None => command.deadline(),
+        };
+        return panel.command(command, deadline).await;
+    }
+    if command == Command::Status && retired && control.store().mode() == DisplayShareMode::Active {
+        // Reaping the original panel and its entire Job is the evidence here.
+        return Ok(Status {
+            active: true,
+            ready: true,
+            mode: DisplayShareMode::Active,
+            reason: None,
+            visible_windows: 0,
+            hidden_idle: None,
+        });
+    }
+    without_owner(command, control.store_mut())
+}
+
+async fn show_cold_panel(
+    panel: &mut Option<ResidentPanel>,
+    executable: &Path,
+    shortcuts_available: bool,
+    request: Option<&ControlRequest>,
+) -> Reply {
+    let mut prepared = PreparedPanel::start(executable, shortcuts_available)
+        .await
+        .map_err(|_| ControlFailure::Unavailable)?;
+    if request.is_some_and(|request| !request.pending()) {
+        *panel = Some(prepared.cancel());
+        return Err(ControlFailure::Rejected);
+    }
+    let authorized = timeout(COMMAND_TIMEOUT, prepared.pipe.write_all(&RUN)).await;
+    if !matches!(authorized, Ok(Ok(()))) {
+        *panel = Some(prepared.cancel());
+        return Err(ControlFailure::Unavailable);
+    }
+    let published = match request {
+        Some(request) if request.pending() => request.deadline_ns,
+        Some(_) => None,
+        None => Command::Show.deadline(),
+    };
+    let Some(deadline) = command_deadline(published) else {
+        *panel = Some(prepared.cancel());
+        return Err(ControlFailure::Rejected);
+    };
+    // Once the Show write starts, do not kill the panel on an uncertain
+    // result. A transport reset discards any partial or late reply.
+    match timeout(
+        COMMAND_TIMEOUT,
+        exchange(&mut prepared.pipe, Command::Show, deadline),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => {
+            *panel = Some(prepared.adopt(RelayStart::Ready));
+            reply
+        }
+        _ => {
+            *panel = Some(prepared.adopt(RelayStart::Reconnect));
+            Err(ControlFailure::Unavailable)
+        }
+    }
+}
+
+pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
+    let (nonce, parent_pid) = child_arguments(args)?;
+    let name = pipe_name(&nonce);
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let (pipe, shortcuts_available) = runtime.block_on(async {
+        timeout(BOOTSTRAP_TIMEOUT, async {
+            let mut pipe = connect_host(&name, parent_pid).await?;
+            pipe.write_all(&HELLO).await?;
+            expect_frame(&mut pipe, BOOT).await?;
+            let shortcuts = pipe.read_u8().await?;
+            ensure!(shortcuts <= 1, "invalid recovery shortcut state");
+            Ok::<_, anyhow::Error>((pipe, shortcuts == 1))
+        })
+        .await
+        .context("waiting for the resident Windows owner")?
+    })?;
+    let directory = DesktopSettingsStore::default_directory()?;
+    let state = DisplayShareState::load(&directory)?;
+    let (commands, requests) = mpsc::channel(1);
+    let (ready, wait_ready) = oneshot::channel();
+    let (allow_run, permit) = oneshot::channel();
+    let owner_connected = Arc::new(AtomicBool::new(false));
+    let link = Arc::clone(&owner_connected);
+    let _relay = runtime.spawn(serve_panel(
+        pipe, name, parent_pid, commands, wait_ready, allow_run, link,
+    ));
+    super::run_resident_panel(
+        &directory,
+        PanelStartup {
+            state,
+            shortcuts_available,
+            requests,
+            ready,
+            permit,
+            owner_connected,
+        },
+    )
+}
+
+async fn serve_panel(
+    mut pipe: NamedPipeClient,
+    name: String,
+    parent_pid: u32,
+    commands: mpsc::Sender<ControlRequest>,
+    ready: oneshot::Receiver<()>,
+    allow_run: oneshot::Sender<()>,
+    owner_connected: Arc<AtomicBool>,
+) -> Result<()> {
+    ready.await?;
+    pipe.write_all(&READY).await?;
+    expect_frame(&mut pipe, RUN).await?;
+    owner_connected.store(true, Ordering::Release);
+    allow_run
+        .send(())
+        .map_err(|_| anyhow::anyhow!("the resident panel has already closed"))?;
+    loop {
+        let result =
+            serve_panel_commands(&mut pipe, &commands, freely_desktop::scene_trace::clock_ns).await;
+        owner_connected.store(false, Ordering::Release);
+        if result.is_ok() {
+            return Ok(());
+        }
+        drop(pipe);
+        let Some(recovered) = reconnect_panel(&name, parent_pid, &commands).await else {
+            return Ok(());
+        };
+        pipe = recovered;
+        owner_connected.store(true, Ordering::Release);
+    }
+}
+
+async fn reconnect_panel(
+    name: &str,
+    parent_pid: u32,
+    commands: &mpsc::Sender<ControlRequest>,
+) -> Option<NamedPipeClient> {
+    loop {
+        let result = tokio::select! {
+            _ = commands.closed() => return None,
+            result = timeout(BOOTSTRAP_TIMEOUT, async {
+                let mut pipe = connect_host(name, parent_pid).await?;
+                pipe.write_all(&RECONNECT).await?;
+                expect_frame(&mut pipe, RUN).await?;
+                Ok::<_, anyhow::Error>(pipe)
+            }) => result,
+        };
+        if let Ok(Ok(pipe)) = result {
+            return Some(pipe);
+        }
+        sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn serve_panel_commands(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    commands: &mpsc::Sender<ControlRequest>,
+    clock_ns: fn() -> Option<u64>,
+) -> Result<()> {
+    loop {
+        let mut frame = [0; 5];
+        tokio::select! {
+            _ = commands.closed() => return Ok(()),
+            result = pipe.read_exact(&mut frame) => result?,
+        };
+        let command = Command::from_frame(frame)?;
+        let deadline_ns = pipe.read_u64_le().await?;
+        let mut unexpected = [0];
+        let reply = tokio::select! {
+            _ = pipe.read(&mut unexpected) => anyhow::bail!("private resident owner link closed"),
+            reply = foreground_reply(commands, command, deadline_ns, clock_ns()) => reply,
+        };
+        let bytes = serde_json::to_vec(&reply)?;
+        ensure!(
+            bytes.len() <= MAX_REPLY_BYTES,
+            "resident panel response is too large"
+        );
+        pipe.write_u16_le(bytes.len() as u16).await?;
+        pipe.write_all(&bytes).await?;
+    }
+}
+
+async fn foreground_reply(
+    commands: &mpsc::Sender<ControlRequest>,
+    command: Command,
+    deadline_ns: u64,
+    now: Option<u64>,
+) -> Reply {
+    let Some(now) = now.filter(|now| *now < deadline_ns) else {
+        return Err(ControlFailure::Unavailable);
+    };
+    let (reply, response) = oneshot::channel();
+    match commands.try_send(ControlRequest {
+        command,
+        reply,
+        deadline_ns: Some(deadline_ns),
+    }) {
+        Ok(()) => match timeout(Duration::from_nanos(deadline_ns - now), response).await {
+            Ok(Ok(reply)) => reply,
+            _ => Err(ControlFailure::Unavailable),
+        },
+        Err(mpsc::error::TrySendError::Full(_)) => Err(ControlFailure::Busy),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(ControlFailure::Unavailable),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn a_delayed_window_does_not_block_the_next_framed_command() {
+        const NOW: u64 = 10_000;
+        let (mut host, mut panel) = duplex(1024);
+        let (commands, mut window) = mpsc::channel(1);
+        let panel = serve_panel_commands(&mut panel, &commands, || Some(NOW));
+        let host = async {
+            let first = exchange(&mut host, Command::Show, NOW + 1).await.unwrap();
+            assert_eq!(first, Err(ControlFailure::Unavailable));
+            let next = exchange(&mut host, Command::Status, NOW + 1_000_000_000)
+                .await
+                .unwrap();
+            assert_eq!(next, Err(ControlFailure::Rejected));
+            drop(host);
+        };
+        let window = async {
+            let delayed = window.recv().await.unwrap();
+            assert_eq!(delayed.command, Command::Show);
+            let next = window.recv().await.unwrap();
+            assert!(delayed.reply.is_closed());
+            assert_eq!(next.command, Command::Status);
+            next.reply.send(Err(ControlFailure::Rejected)).unwrap();
+        };
+        let _ = tokio::join!(panel, host, window);
+    }
+}

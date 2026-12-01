@@ -142,6 +142,22 @@ new report path in an existing directory. Use the installed
 smoke and hidden-idle audit for the ordinary application path and its memory
 checks.
 
+### Resident panel preview
+
+With Freely closed, start the installed executable with `--resident-panel`.
+The resident process holds the profile lease and the regular display-sharing
+commands and recovery shortcuts. The actual meeting and its interface run in
+the authenticated child. When you use **Hide Freely for full-display sharing**
+with an idle panel, the child exits after native concealment and durable work.
+Use the regular **End Display Sharing** and **Show** commands to reopen it.
+Closing a visible panel ends the resident process after its owned work exits.
+
+Use the opt-in preview to exercise live and idle behavior separately. Verify
+that hiding during a meeting keeps that meeting alive. End the meeting and hide
+again to check that the panel exits and Show starts a new one. If a process
+from that panel's Job still runs, the resident host keeps its lease and reports
+unavailable until ownership is clear.
+
 PR CI uses the unsigned Package.ps1 mode to exercise packaging on hosted
 runners. Keep those outputs in the hosted test artifacts. Publish the files
 that passed acceptance only after the release has approval and has been merged.

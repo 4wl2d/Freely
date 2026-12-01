@@ -8,9 +8,10 @@ use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
@@ -22,6 +23,7 @@ use windows::Win32::System::Threading::{
 };
 
 pub(super) const HOSTED_SMOKE_CHILD_FLAG: &str = "--internal-hosted-smoke-panel";
+pub(super) const RESIDENT_CHILD_FLAG: &str = "--internal-resident-panel";
 
 pub(super) struct PanelProcess {
     job: OwnedHandle,
@@ -39,11 +41,19 @@ impl PanelProcess {
         nonce: &str,
         parent_pid: u32,
     ) -> Result<Self> {
+        Self::start_private(executable, HOSTED_SMOKE_CHILD_FLAG, nonce, parent_pid)
+    }
+
+    pub(super) fn start_resident(executable: &Path, nonce: &str, parent_pid: u32) -> Result<Self> {
+        Self::start_private(executable, RESIDENT_CHILD_FLAG, nonce, parent_pid)
+    }
+
+    fn start_private(executable: &Path, flag: &str, nonce: &str, parent_pid: u32) -> Result<Self> {
         ensure!(
             super::display_share_control::valid_nonce(nonce.as_bytes()),
             "invalid private panel channel"
         );
-        let arguments = format!("{HOSTED_SMOKE_CHILD_FLAG} {nonce} {parent_pid}");
+        let arguments = format!("{flag} {nonce} {parent_pid}");
         Self::start_with_arguments(executable, Some(&arguments))
     }
 
@@ -138,6 +148,15 @@ impl PanelProcess {
     }
 
     pub(super) fn wait_for_success(&self, timeout: std::time::Duration) -> Result<()> {
+        let code = self.wait_for_exit(timeout)?;
+        ensure!(
+            code == 0,
+            "the hosted Windows panel exited with status {code}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn wait_for_exit(&self, timeout: std::time::Duration) -> Result<u32> {
         let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
         ensure!(
             unsafe { WaitForSingleObject(self.process_handle(), timeout_ms) } == WAIT_OBJECT_0,
@@ -145,11 +164,21 @@ impl PanelProcess {
         );
         let mut code = u32::MAX;
         unsafe { GetExitCodeProcess(self.process_handle(), &mut code) }?;
-        ensure!(
-            code == 0,
-            "the hosted Windows panel exited with status {code}"
-        );
-        Ok(())
+        Ok(code)
+    }
+
+    pub(super) fn job_empty(&self) -> Result<bool> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.job_handle()),
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(accounting).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        }?;
+        Ok(accounting.ActiveProcesses == 0)
     }
 
     pub(super) fn stop_failed_bootstrap(&self) -> Result<()> {

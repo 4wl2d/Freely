@@ -28,9 +28,9 @@ pub(super) const HOSTED_SMOKE_FLAG: &str = "--hosted-panel-smoke-test";
 const PREFIX: &str = r"\\.\pipe\Freely.Desktop.Panel.";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PATH_UNITS: usize = 32_767;
-const HELLO: [u8; 5] = *b"FPB\x01H";
+pub(super) const HELLO: [u8; 5] = *b"FPB\x01H";
 const START: [u8; 5] = *b"FPB\x01S";
-const READY: [u8; 5] = *b"FPB\x01R";
+pub(super) const READY: [u8; 5] = *b"FPB\x01R";
 const RETIRE: [u8; 5] = *b"FPB\x01T";
 const RETIRING: [u8; 5] = *b"FPB\x01D";
 const FINISH: [u8; 5] = *b"FPB\x01F";
@@ -145,23 +145,8 @@ impl Drop for StagedReport {
     }
 }
 
-pub(super) fn run_child(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    let nonce = args
-        .next()
-        .and_then(|arg| arg.into_string().ok())
-        .context("missing private panel channel")?;
-    let parent_pid = args
-        .next()
-        .and_then(|arg| arg.into_string().ok())
-        .and_then(|pid| pid.parse::<u32>().ok())
-        .context("missing private panel owner")?;
-    ensure!(
-        valid_nonce(nonce.as_bytes())
-            && parent_pid != 0
-            && parent_pid != std::process::id()
-            && args.next().is_none(),
-        "invalid hosted panel bootstrap"
-    );
+pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<()> {
+    let (nonce, parent_pid) = child_arguments(args)?;
     // The pipe remains registered to this runtime until the GPUI child exits.
     let runtime = Builder::new_multi_thread()
         .worker_threads(1)
@@ -188,6 +173,26 @@ pub(super) fn run_child(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     )
 }
 
+pub(super) fn child_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(String, u32)> {
+    let nonce = args
+        .next()
+        .and_then(|arg| arg.into_string().ok())
+        .context("missing private panel channel")?;
+    let parent_pid = args
+        .next()
+        .and_then(|arg| arg.into_string().ok())
+        .and_then(|pid| pid.parse::<u32>().ok())
+        .context("missing private panel owner")?;
+    ensure!(
+        valid_nonce(nonce.as_bytes())
+            && parent_pid != 0
+            && parent_pid != std::process::id()
+            && args.next().is_none(),
+        "invalid hosted panel bootstrap"
+    );
+    Ok((nonce, parent_pid))
+}
+
 pub(super) struct HostedSmokeControl {
     pipe: NamedPipeClient,
     deadline: Instant,
@@ -208,11 +213,11 @@ impl HostedSmokeControl {
     }
 }
 
-fn pipe_name(nonce: &str) -> String {
+pub(super) fn pipe_name(nonce: &str) -> String {
     format!("{PREFIX}{nonce}")
 }
 
-async fn accept_child(pipe: &mut NamedPipeServer, child: &PanelProcess) -> Result<()> {
+pub(super) async fn accept_child(pipe: &mut NamedPipeServer, child: &PanelProcess) -> Result<()> {
     let mut alive = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -240,7 +245,7 @@ async fn accept_child(pipe: &mut NamedPipeServer, child: &PanelProcess) -> Resul
     }
 }
 
-async fn connect_host(name: &str, expected_pid: u32) -> Result<NamedPipeClient> {
+pub(super) async fn connect_host(name: &str, expected_pid: u32) -> Result<NamedPipeClient> {
     let pipe = loop {
         match private_panel_client(name) {
             Ok(pipe) => break pipe,
@@ -324,7 +329,10 @@ async fn retire_after_render(stream: &mut (impl AsyncRead + AsyncWrite + Unpin))
     expect_frame(stream, FINISH).await
 }
 
-async fn expect_frame(stream: &mut (impl AsyncRead + Unpin), expected: [u8; 5]) -> Result<()> {
+pub(super) async fn expect_frame(
+    stream: &mut (impl AsyncRead + Unpin),
+    expected: [u8; 5],
+) -> Result<()> {
     let mut frame = [0u8; 5];
     stream.read_exact(&mut frame).await?;
     ensure!(frame == expected, "invalid private Windows panel handshake");

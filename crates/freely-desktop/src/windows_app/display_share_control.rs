@@ -44,8 +44,9 @@ const PIPE_NAME_PREFIX: &str = r"\\.\pipe\Freely.Desktop.DisplayShare.";
 const HEADER: [u8; 4] = *b"FDS\x01";
 const RECEIVED: u8 = 0x06;
 const NONCE_HEX_LEN: usize = 32;
-const MAX_REPLY_BYTES: usize = 512;
+pub(super) const MAX_REPLY_BYTES: usize = 512;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
+const COLD_SHOW_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Command {
@@ -56,7 +57,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    fn frame(self) -> [u8; 5] {
+    pub(super) fn frame(self) -> [u8; 5] {
         let mut frame = [0; 5];
         frame[..HEADER.len()].copy_from_slice(&HEADER);
         frame[4] = match self {
@@ -68,7 +69,7 @@ impl Command {
         frame
     }
 
-    fn from_frame(frame: [u8; 5]) -> io::Result<Self> {
+    pub(super) fn from_frame(frame: [u8; 5]) -> io::Result<Self> {
         match frame {
             [b'F', b'D', b'S', 1, 1] => Ok(Self::Status),
             [b'F', b'D', b'S', 1, 2] => Ok(Self::Unlock),
@@ -76,6 +77,19 @@ impl Command {
             [b'F', b'D', b'S', 1, 4] => Ok(Self::HiddenIdleStatus),
             _ => Err(invalid_frame()),
         }
+    }
+
+    fn exchange_timeout(self) -> Duration {
+        if self == Self::Show {
+            COLD_SHOW_TIMEOUT
+        } else {
+            EXCHANGE_TIMEOUT
+        }
+    }
+
+    pub(super) fn deadline(self) -> Option<u64> {
+        freely_desktop::scene_trace::clock_ns()
+            .map(|now| now.saturating_add(self.exchange_timeout().as_nanos() as u64))
     }
 }
 
@@ -124,6 +138,16 @@ pub(super) type Reply = Result<Status, ControlFailure>;
 pub(super) struct ControlRequest {
     pub command: Command,
     pub reply: oneshot::Sender<Reply>,
+    pub deadline_ns: Option<u64>,
+}
+
+impl ControlRequest {
+    pub(super) fn pending(&self) -> bool {
+        !self.reply.is_closed()
+            && self.deadline_ns.is_none_or(|deadline| {
+                freely_desktop::scene_trace::clock_ns().is_some_and(|now| now < deadline)
+            })
+    }
 }
 
 pub(super) struct DisplayShareControl {
@@ -220,8 +244,18 @@ async fn serve(mut pipe: NamedPipeServer, commands: mpsc::Sender<ControlRequest>
         };
         match connected {
             Ok(()) => {
-                let _ =
-                    tokio::time::timeout(EXCHANGE_TIMEOUT, dispatch(&mut pipe, &commands)).await;
+                let mut frame = [0; 5];
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(EXCHANGE_TIMEOUT, pipe.read_exact(&mut frame)).await
+                {
+                    if let Ok(command) = Command::from_frame(frame) {
+                        let _ = tokio::time::timeout(
+                            command.exchange_timeout(),
+                            dispatch(&mut pipe, &commands, command),
+                        )
+                        .await;
+                    }
+                }
             }
             Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) => {}
             Err(_) => break,
@@ -238,12 +272,14 @@ async fn serve(mut pipe: NamedPipeServer, commands: mpsc::Sender<ControlRequest>
 async fn dispatch(
     pipe: &mut NamedPipeServer,
     commands: &mpsc::Sender<ControlRequest>,
+    command: Command,
 ) -> io::Result<()> {
-    let mut frame = [0; 5];
-    pipe.read_exact(&mut frame).await?;
-    let command = Command::from_frame(frame)?;
     let (reply, replied) = oneshot::channel();
-    let reply = match commands.try_send(ControlRequest { command, reply }) {
+    let reply = match commands.try_send(ControlRequest {
+        command,
+        reply,
+        deadline_ns: command.deadline(),
+    }) {
         Ok(()) => {
             let mut extra = [0];
             tokio::select! {
@@ -289,7 +325,7 @@ pub(super) async fn request(directory: &Path, command: Command) -> io::Result<Re
             }
         })?;
     check_same_user_owner(HANDLE(pipe.as_raw_handle()), &sid)?;
-    tokio::time::timeout(EXCHANGE_TIMEOUT, async {
+    tokio::time::timeout(command.exchange_timeout(), async {
         pipe.write_all(&command.frame())
             .await
             .map_err(|_| unavailable())?;

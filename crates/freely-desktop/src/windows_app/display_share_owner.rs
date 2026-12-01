@@ -6,12 +6,14 @@ use super::display_share_control::{
 use super::SetupWindow;
 use anyhow::{bail, Result};
 use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
-use freely_storage::{DisplayShareMode, DisplayShareStore};
+use freely_storage::{DisplayShareMode, DisplayShareState, DisplayShareStore, PreferencesError};
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -27,8 +29,57 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub(super) type SharedControl = Rc<RefCell<DisplayShareControl>>;
 
+pub(super) enum PanelPrivacy {
+    Local(SharedControl),
+    Resident {
+        state: DisplayShareState,
+        shortcuts_available: bool,
+        retired: Rc<Cell<bool>>,
+        owner_connected: Arc<AtomicBool>,
+    },
+}
+
+impl PanelPrivacy {
+    fn has_owner_control(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Resident {
+                owner_connected, ..
+            } => owner_connected.load(Ordering::Acquire),
+        }
+    }
+
+    pub(super) fn mode(&self) -> DisplayShareMode {
+        match self {
+            Self::Local(control) => control.borrow().store().mode(),
+            Self::Resident { state, .. } => state.mode(),
+        }
+    }
+
+    fn begin(&mut self) -> Result<bool, PreferencesError> {
+        match self {
+            Self::Local(control) => control.borrow_mut().store_mut().begin(),
+            Self::Resident { state, .. } => state.begin(),
+        }
+    }
+
+    fn unlock(&mut self) -> Result<bool, PreferencesError> {
+        match self {
+            Self::Local(control) => control.borrow_mut().store_mut().unlock(),
+            Self::Resident { state, .. } => state.unlock(),
+        }
+    }
+
+    fn show(&mut self) -> Result<bool, PreferencesError> {
+        match self {
+            Self::Local(control) => control.borrow_mut().store_mut().show(),
+            Self::Resident { state, .. } => state.show(),
+        }
+    }
+}
+
 pub(super) struct DisplayShareOwner {
-    control: SharedControl,
+    privacy: PanelPrivacy,
     guard: Option<RevealGuard>,
     shortcuts: Option<RecoveryHotkeys>,
     hwnd: Option<HWND>,
@@ -50,15 +101,16 @@ pub(super) enum PrivacyNotice {
 impl DisplayShareOwner {
     pub(super) fn attach(
         window: &Window,
-        control: SharedControl,
+        privacy: PanelPrivacy,
         shortcuts: Option<RecoveryHotkeys>,
     ) -> Self {
-        let mode = control.borrow().store().mode();
+        let blocked =
+            privacy.mode().is_hidden() || matches!(&privacy, PanelPrivacy::Resident { .. });
         let hwnd = hwnd(window);
-        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, mode.is_hidden()).ok());
+        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked).ok());
         let notice = guard.is_none().then_some(PrivacyNotice::NativeUnavailable);
         Self {
-            control,
+            privacy,
             guard,
             shortcuts,
             hwnd,
@@ -72,20 +124,36 @@ impl DisplayShareOwner {
     }
 
     fn mode(&self) -> DisplayShareMode {
-        self.control.borrow().store().mode()
+        self.privacy.mode()
     }
 
     fn awaits_hidden_idle_ack(&self, generation: u64) -> bool {
         self.mode() == DisplayShareMode::Active
             && self.hide_generation == generation
-            && self.hidden_capture_end_tick.is_some()
+            && (self.hidden_capture_end_tick.is_some()
+                || matches!(&self.privacy, PanelPrivacy::Resident { .. }))
             && self.hidden_verified_at_ns.is_none()
     }
 
     pub(super) fn shortcuts_available(&self) -> bool {
-        self.shortcuts
-            .as_ref()
-            .is_some_and(RecoveryHotkeys::is_active)
+        match &self.privacy {
+            PanelPrivacy::Local(_) => self
+                .shortcuts
+                .as_ref()
+                .is_some_and(RecoveryHotkeys::is_active),
+            PanelPrivacy::Resident {
+                shortcuts_available,
+                ..
+            } => *shortcuts_available,
+        }
+    }
+
+    pub(super) fn enable_bootstrap_visibility(&self) {
+        if self.mode() == DisplayShareMode::Inactive {
+            if let Some(guard) = &self.guard {
+                guard.set_blocked(false);
+            }
+        }
     }
 
     pub(super) fn has_guard(&self) -> bool {
@@ -119,6 +187,8 @@ impl SetupWindow {
         {
             if dialog_open {
                 owner.notice = Some(PrivacyNotice::NativeDialogOpen);
+            } else if !owner.privacy.has_owner_control() {
+                owner.notice = Some(PrivacyNotice::NativeUnavailable);
             } else if owner.guard.is_some() {
                 owner.notice = None;
                 owner.confirming = true;
@@ -148,12 +218,17 @@ impl SetupWindow {
             cx.notify();
             return;
         }
+        if !owner.privacy.has_owner_control() {
+            owner.notice = Some(PrivacyNotice::NativeUnavailable);
+            cx.notify();
+            return;
+        }
         let Some(guard) = &owner.guard else {
             owner.notice = Some(PrivacyNotice::NativeUnavailable);
             cx.notify();
             return;
         };
-        match owner.control.borrow_mut().store_mut().begin() {
+        match owner.privacy.begin() {
             Ok(true) => {}
             Ok(false) => return,
             Err(_) => {
@@ -169,7 +244,8 @@ impl SetupWindow {
         owner.hidden_verified_at_ns = None;
         owner.hide_generation += 1;
         let hide_generation = owner.hide_generation;
-        let measure_hide = owner.hidden_capture_end_tick.is_some();
+        let measure_hide = owner.hidden_capture_end_tick.is_some()
+            || meeting_stopped && matches!(&owner.privacy, PanelPrivacy::Resident { .. });
         owner.notice = None;
         owner.confirming = false;
         if let Some(accessibility) = &self.accessibility {
@@ -245,7 +321,13 @@ impl SetupWindow {
         match command {
             Command::Status | Command::HiddenIdleStatus => {}
             Command::Unlock => {
-                unlock(owner.control.borrow_mut().store_mut())?;
+                if owner.mode() == DisplayShareMode::Inactive {
+                    return Err(ControlFailure::Rejected);
+                }
+                owner
+                    .privacy
+                    .unlock()
+                    .map_err(|_| ControlFailure::Unavailable)?;
                 cx.notify();
             }
             Command::Show => {
@@ -299,6 +381,7 @@ async fn confirm_hidden_idle(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, 
                             owner.hidden_verified_at_ns = verified_at_ns;
                         }
                     });
+                    retire_hidden_resident(view, cx, generation).await;
                     return;
                 }
                 Err(display_share::DisplayShareError::WindowsStillVisible { .. }) => {}
@@ -311,6 +394,50 @@ async fn confirm_hidden_idle(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, 
         cx.background_executor()
             .timer(Duration::from_millis(15))
             .await;
+    }
+}
+
+async fn retire_hidden_resident(
+    view: &WeakEntity<SetupWindow>,
+    cx: &mut AsyncApp,
+    generation: u64,
+) {
+    loop {
+        let pending = view.update(cx, |view, _| {
+            let owner = view.display_share.as_ref()?;
+            let PanelPrivacy::Resident { retired, .. } = &owner.privacy else {
+                return None;
+            };
+            if owner.mode() != DisplayShareMode::Active
+                || owner.hide_generation != generation
+                || owner.hidden_verified_at_ns.is_none()
+            {
+                return None;
+            }
+            let desktop = view.desktop.as_ref()?;
+            if desktop.meeting.is_some() || desktop.stopping || view.native_dialog_open() {
+                return None;
+            }
+            if desktop.local_model.cancel.is_some() || !desktop.pending_settings.is_idle() {
+                return Some(None);
+            }
+            Some(Some(Rc::clone(retired)))
+        });
+        match pending.ok().flatten() {
+            Some(Some(retired)) => {
+                if screen_captures_drained() && display_share::verify_hidden().is_ok() {
+                    retired.set(true);
+                    let _ = cx.update(|cx| cx.quit());
+                }
+                return;
+            }
+            Some(None) => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await
+            }
+            None => return,
+        }
     }
 }
 
@@ -364,7 +491,7 @@ pub(super) fn listen(
     if let Some(mut requests) = requests {
         cx.spawn(async move |view, cx| {
             while let Some(request) = requests.recv().await {
-                if !request.reply.is_closed() {
+                if request.pending() {
                     let result = complete_command(&view, cx, request.command);
                     let _ = request.reply.send(result);
                 }
@@ -415,9 +542,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
                     .as_mut()
                     .ok_or(ControlFailure::Unavailable)?;
                 if !owner
-                    .control
-                    .borrow_mut()
-                    .store_mut()
+                    .privacy
                     .show()
                     .map_err(|_| ControlFailure::Unavailable)?
                 {
