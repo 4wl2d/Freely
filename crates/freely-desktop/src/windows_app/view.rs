@@ -2,6 +2,7 @@ use super::accessibility::{Frame as AccessibilityFrame, Target as AccessibilityT
 use super::answer_setup::{
     AnswerSetup, AnswerSource, CustomAuthChoice, Probe, PAGE_SIZE, PROFILES,
 };
+use super::backdrop::{Backdrop, OPACITIES};
 use super::chatgpt_settings;
 use super::context_settings::{self, ContextSettings};
 use super::contrast::Palette;
@@ -256,6 +257,13 @@ impl Render for SetupWindow {
         let confirming_end = live.is_some_and(|live| live.confirm_end);
 
         let hidden = self.display_ui_hidden();
+        let backdrop = Backdrop::new(
+            style.canvas,
+            self.desktop
+                .as_ref()
+                .map_or(1.0, |desktop| desktop.settings.preferences.overlay.opacity),
+            self.translucent_backdrop && style.contrast.is_none() && !hidden,
+        );
         let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
@@ -294,7 +302,8 @@ impl Render for SetupWindow {
         div()
             .relative()
             .size_full()
-            .bg(rgb(style.canvas))
+            .bg(backdrop.fill)
+            .when(backdrop.inset_content, |root| root.p_2())
             .text_color(rgb(style.ink))
             .child(
                 div()
@@ -311,6 +320,7 @@ impl Render for SetupWindow {
                     })
                     .tab_group()
                     .size_full()
+                    .when(backdrop.inset_content, |panel| panel.bg(rgb(style.canvas)))
                     .overflow_y_scroll()
                     .when(compact, |panel| panel.px_3().py_2())
                     .when(!compact, |panel| panel.p_6())
@@ -462,7 +472,7 @@ fn render_desktop(
                 .is_none_or(|live| !live.confirm_end)
     });
     let content = if let Some(editor) = shortcut_editor {
-        render_hint_shortcut_editor(desktop, editor, style, cx)
+        render_hint_shortcut_editor(desktop, editor, view.translucent_backdrop, style, cx)
     } else {
         match desktop.meeting.as_ref() {
             Some(live) => render_meeting(
@@ -707,7 +717,11 @@ fn render_setup(
         .child(style.window_control(
             cx,
             "hint-shortcut-settings",
-            format!("{} · {}", style.t("Hint shortcut", "Клавиши подсказки"), configured_hint_label(desktop, style)),
+            format!(
+                "{} · {}",
+                style.t("Interface and shortcuts", "Интерфейс и клавиши"),
+                configured_hint_label(desktop, style),
+            ),
             false,
             SetupWindow::open_hint_shortcuts,
         ))
@@ -2035,6 +2049,7 @@ fn hint_issue_message(issue: HintShortcutIssue, style: Style) -> &'static str {
 fn render_hint_shortcut_editor(
     desktop: &Desktop,
     editor: &HintShortcutEditor,
+    translucent_backdrop: bool,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -2046,11 +2061,11 @@ fn render_hint_shortcut_editor(
             div()
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(style.t("Hint shortcut", "Клавиши подсказки")),
+                .child(style.t("Interface and shortcuts", "Интерфейс и клавиши")),
         )
         .child(style.muted(format!(
             "{} · {current}",
-            style.t("Current assignment", "Текущее сочетание")
+            style.t("Hint shortcut", "Клавиши подсказки")
         )))
         .when_some(editor.issue.or(active_issue), |card, issue| {
             card.child(style.muted(hint_issue_message(issue, style)))
@@ -2077,6 +2092,12 @@ fn render_hint_shortcut_editor(
             editor.choice.is_none(),
             |view, cx| view.choose_hint_shortcut(None, cx),
         ))
+        .child(render_backdrop_controls(
+            translucent_backdrop,
+            desktop.settings.preferences.overlay.opacity,
+            style,
+            cx,
+        ))
         .child(
             div()
                 .flex()
@@ -2096,6 +2117,52 @@ fn render_hint_shortcut_editor(
                     true,
                     SetupWindow::save_hint_shortcut,
                 )),
+        )
+}
+
+fn render_backdrop_controls(
+    available: bool,
+    opacity: f64,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let label = style.t("Panel background opacity", "Непрозрачность фона панели");
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(label));
+    if !available {
+        return section.child(style.muted(style.t(
+            "The current Windows renderer uses a solid background.",
+            "Текущий режим отрисовки Windows использует сплошной фон.",
+        )));
+    }
+    section
+        .child(style.muted(format!(
+            "{} · {:.0}%",
+            style.t("Saved opacity", "Сохранённая непрозрачность"),
+            opacity * 100.0,
+        )))
+        .when(style.contrast.is_some(), |section| {
+            section.child(style.muted(style.t(
+                "The current Windows contrast theme uses a solid background.",
+                "Текущая контрастная тема Windows использует сплошной фон.",
+            )))
+        })
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .children(OPACITIES.into_iter().map(|percent| {
+                    style.control(
+                        cx,
+                        ("backdrop-opacity", usize::from(percent)),
+                        format!("{percent}%"),
+                        opacity == f64::from(percent) / 100.0,
+                        move |view, cx| view.set_backdrop_opacity(percent, cx),
+                    )
+                })),
         )
 }
 
@@ -2548,7 +2615,7 @@ fn render_answer(
         .child(style.window_control(
             cx,
             "change-live-hint-shortcut",
-            style.t("Change Hint shortcut", "Изменить клавиши подсказки"),
+            style.t("Interface and shortcuts", "Интерфейс и клавиши"),
             false,
             SetupWindow::open_hint_shortcuts,
         ));

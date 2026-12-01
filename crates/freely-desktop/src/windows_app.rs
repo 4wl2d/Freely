@@ -1,5 +1,6 @@
 mod accessibility;
 mod answer_setup;
+mod backdrop;
 mod capture;
 mod chatgpt_settings;
 mod context_settings;
@@ -260,6 +261,7 @@ fn run(
             view.update(cx, |view, cx| {
                 display_share_owner::listen(requests, keys, cx);
                 contrast::observe(window, cx);
+                view.translucent_backdrop = backdrop::supports_translucency(window);
                 view.accessibility = accessibility::Bridge::attach(window, cx);
             });
             let weak = view.downgrade();
@@ -678,6 +680,7 @@ impl Desktop {
 
 struct SetupWindow {
     accessibility: Option<Rc<accessibility::Bridge>>,
+    translucent_backdrop: bool,
     desktop: Option<Desktop>,
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
@@ -705,6 +708,7 @@ impl SetupWindow {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
             accessibility: None,
+            translucent_backdrop: false,
             desktop,
             window,
             answer_setup: None,
