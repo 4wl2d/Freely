@@ -111,16 +111,80 @@ function Invoke-FreelyResidentJobCommand {
 }
 
 function Close-FreelyResidentPanel {
-    param($Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel)
+    param($Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel, [string]$FailureReport)
 
-    $Panel.Refresh()
-    if ($Owner.HasExited -or $Panel.HasExited -or $Job.ProcessIds() -notcontains $Panel.Id -or
-        !$Panel.CloseMainWindow()) {
-        throw 'Could not close the exact visible resident panel.'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $close = [ordered]@{ ownerPid = $Owner.Id; panelPid = $Panel.Id; stage = 'precondition' }
+    try {
+        $Panel.Refresh()
+        $close.jobPidsBeforeClose = @($Job.ProcessIds())
+        if ($Owner.HasExited -or $Panel.HasExited -or $close.jobPidsBeforeClose -notcontains $Owner.Id -or
+            $close.jobPidsBeforeClose -notcontains $Panel.Id) {
+            throw 'The exact resident panel was unavailable for ordinary close.'
+        }
+        $close.stage = 'postClose'
+        $close.closePosted = $Panel.CloseMainWindow()
+        if (!$close.closePosted) { throw 'Could not post ordinary close to the visible resident panel.' }
+
+        $close.stage = 'waitPanel'
+        if (!$Panel.WaitForExit(15000)) { throw 'Resident panel did not exit after ordinary close.' }
+        $close.panelExitCode = $Panel.ExitCode
+        if ($close.panelExitCode -ne 0) { throw "Resident panel exited with $($close.panelExitCode) after ordinary close." }
+
+        $close.stage = 'waitOwner'
+        if (!$Owner.WaitForExit(15000)) { throw 'Resident owner did not exit after its panel closed.' }
+        $close.ownerExitCode = $Owner.ExitCode
+        if ($close.ownerExitCode -ne 0) { throw "Resident owner exited with $($close.ownerExitCode) after its panel closed." }
+
+        $close.stage = 'waitJob'
+        $close.jobPidsAfterProcessExit = @($Job.ProcessIds())
+        $close.remainingJobPids = $close.jobPidsAfterProcessExit
+        $jobTimer = [Diagnostics.Stopwatch]::StartNew()
+        while ($close.remainingJobPids.Count -ne 0 -and $jobTimer.ElapsedMilliseconds -lt 2000) {
+            Start-Sleep -Milliseconds 20
+            $close.remainingJobPids = @($Job.ProcessIds())
+        }
+        if ($close.remainingJobPids.Count -ne 0) { throw 'Resident smoke Job did not empty after ordinary close.' }
+
+        $close.stage = 'finished'
+        $close.elapsedMs = $timer.ElapsedMilliseconds
+        return $close
     }
-    if (!$Panel.WaitForExit(15000) -or $Panel.ExitCode -ne 0 -or
-        !$Owner.WaitForExit(15000) -or $Owner.ExitCode -ne 0 -or $Job.ProcessIds().Length -ne 0) {
-        throw 'Ordinary panel close did not exit both resident processes and empty the test Job.'
+    catch {
+        $close.elapsedMs = $timer.ElapsedMilliseconds
+        $close.panelAtFailure = Get-FreelyResidentExitState $Panel
+        $close.ownerAtFailure = Get-FreelyResidentExitState $Owner
+        try {
+            $close.jobPidsAtFailure = @($Job.ProcessIds())
+        }
+        catch {
+            $close.jobQueryError = $_.Exception.GetType().Name
+        }
+        Write-Host "Resident close failed $($close | ConvertTo-Json -Depth 4 -Compress)"
+        try {
+            Write-FreelyResidentEvidence $FailureReport $close
+        }
+        catch {
+            Write-Warning "Could not save the resident close failure report. $($_.Exception.Message)"
+        }
+        throw
+    }
+}
+
+function Get-FreelyResidentExitState {
+    param([Diagnostics.Process]$Process)
+
+    try {
+        $exited = $Process.HasExited
+        $code = if ($exited) { $Process.ExitCode } else { $null }
+        @{
+            exited = $exited
+            exitCode = $code
+            exitCodeHex = if ($exited) { '0x{0:X8}' -f $code } else { $null }
+        }
+    }
+    catch {
+        @{ queryError = $_.Exception.GetType().Name }
     }
 }
 
@@ -178,8 +242,7 @@ function Invoke-FreelyResidentSmoke {
                 $round.recoveredPanelPid = $panel.Id
                 $round.recoveredVisibleWindows = $replacement.Status['visible_windows']
             }
-            Close-FreelyResidentPanel $job $owner $panel
-            $round.close = [ordered]@{ panelExitCode = 0; ownerExitCode = 0; remainingJobPids = @() }
+            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json"
             $rounds += $round
         }
         catch {
@@ -202,9 +265,15 @@ function Invoke-FreelyResidentSmoke {
             }
         }
     }
+    Write-FreelyResidentEvidence $Report ([ordered]@{ schemaVersion = 1; mode = $Mode; rounds = $rounds })
+}
+
+function Write-FreelyResidentEvidence {
+    param([string]$Report, $Evidence)
+
     $stream = [IO.File]::Open($Report, [IO.FileMode]::CreateNew)
     try {
-        $body = [ordered]@{ schemaVersion = 1; mode = $Mode; rounds = $rounds } | ConvertTo-Json -Depth 6
+        $body = $Evidence | ConvertTo-Json -Depth 6
         $bytes = [Text.Encoding]::UTF8.GetBytes($body)
         $stream.Write($bytes, 0, $bytes.Length)
     }
