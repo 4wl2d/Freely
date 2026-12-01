@@ -222,12 +222,14 @@ impl ScreenPicker {
                 _ => return None,
             };
             picker.clear_preview(window);
-            picker.pending = None;
-            picker.sources.clear();
-            picker.error = Some(error);
+            if picker.pending.is_none() {
+                picker.sources.clear();
+                picker.error = Some(error);
+            }
             return None;
         }
         let expected = picker.take_expected(&reply)?;
+        picker.error = None;
         match (expected, reply.result) {
             (_, Err(error)) => picker.error = Some(error),
             (Expected::Sources, Ok(ScreenContextData::Sources(sources))) => {
