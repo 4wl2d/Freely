@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::future::Future;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +13,9 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 const MAX_MANIFEST_BYTES: u64 = 4 * 1_024 * 1_024 * 1_024; // 4 GiB
 const HASH_CHUNK_BYTES: usize = 256 * 1_024; // 256 KiB
@@ -238,21 +241,30 @@ pub struct ModelInstaller {
 struct InstallProgress<'a> {
     installer: &'a ModelInstaller,
     phase: &'static str,
-    completed: u64,
 }
 
 impl Drop for InstallProgress<'_> {
     fn drop(&mut self) {
-        self.installer.set_progress(self.phase, self.completed);
+        let completed = if self.phase == "Verified" {
+            self.installer.manifest.bytes
+        } else {
+            self.installer.progress().completed_bytes
+        };
+        self.installer.set_progress(self.phase, completed);
     }
 }
 
-struct StagingDirectory(PathBuf);
+struct StagingDirectory {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
         // After a macOS swap this also deletes the replaced directory.
-        let _ = fs::remove_dir_all(&self.0);
+        if self.remove_on_drop {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -331,7 +343,16 @@ impl ModelInstaller {
     }
 
     /// Stages and verifies every model file before publishing under the cross-process lock.
+    /// Retains the pinned download on interruption so another attempt can continue.
     pub async fn install(&self, cancel: Arc<AtomicBool>) -> Result<PathBuf, ModelInstallError> {
+        self.install_with_url(cancel, |file| file.url.clone()).await
+    }
+
+    async fn install_with_url(
+        &self,
+        cancel: Arc<AtomicBool>,
+        download_url: impl Fn(&ModelManifestFile) -> String,
+    ) -> Result<PathBuf, ModelInstallError> {
         self.manifest.validate()?;
         if cancel.load(Ordering::Acquire) {
             return Err(ModelInstallError::Cancelled);
@@ -340,24 +361,25 @@ impl ModelInstaller {
             .operation
             .try_lock()
             .map_err(|_| ModelInstallError::Busy)?;
+        self.set_progress("Preparing model download", 0);
         let mut progress = InstallProgress {
             installer: self,
             phase: "Cancelled",
-            completed: 0,
         };
-        let result = self.install_inner(cancel).await;
-        match result {
-            Ok(_) => {
-                progress.phase = "Verified";
-                progress.completed = self.manifest.bytes;
-            }
-            Err(ModelInstallError::Cancelled) => {}
-            Err(_) => progress.phase = "Installation failed",
-        }
+        let result = self.install_inner(cancel, download_url).await;
+        progress.phase = match result {
+            Ok(_) => "Verified",
+            Err(ModelInstallError::Cancelled) => "Cancelled",
+            Err(_) => "Installation failed",
+        };
         result
     }
 
-    async fn install_inner(&self, cancel: Arc<AtomicBool>) -> Result<PathBuf, ModelInstallError> {
+    async fn install_inner(
+        &self,
+        cancel: Arc<AtomicBool>,
+        download_url: impl Fn(&ModelManifestFile) -> String,
+    ) -> Result<PathBuf, ModelInstallError> {
         fs::create_dir_all(&self.root).map_err(|_| ModelInstallError::StorageUnavailable)?;
         if !existing_directory(&self.root)? {
             return Err(ModelInstallError::StorageUnavailable);
@@ -367,50 +389,125 @@ impl ModelInstaller {
         recover_interrupted_publication(&target)?;
         Self::remove_interrupted_staging(&self.root)?;
 
+        let client = self
+            .fetch_file
+            .is_none()
+            .then(model_http_client)
+            .transpose()?;
+        let mut staging = if client.is_some() {
+            StagingDirectory {
+                path: self.resume_directory()?,
+                remove_on_drop: false,
+            }
+        } else {
+            StagingDirectory {
+                path: self.root.join(format!(".install-{}", Uuid::new_v4())),
+                remove_on_drop: true,
+            }
+        };
+        let mut retained = 0;
+        if existing_directory(&staging.path)? {
+            validate_resumable_stage(&staging.path, &self.manifest)?;
+            for file in &self.manifest.files {
+                let destination = staging.path.join(&file.path);
+                retained += resume_file_size(&destination, file.size)?;
+            }
+        }
         let capacity = (self.available_capacity)(&self.root)?;
         let required = self
             .manifest
             .bytes
             .saturating_mul(2)
-            .saturating_add(256 * 1_024 * 1_024);
+            .saturating_add(256 * 1_024 * 1_024)
+            .saturating_sub(retained);
         if capacity < required {
             return Err(ModelInstallError::InsufficientSpace { required });
         }
 
-        let staging = self.root.join(format!(".install-{}", Uuid::new_v4()));
-        fs::create_dir(&staging).map_err(|_| ModelInstallError::StorageUnavailable)?;
-        let staging = StagingDirectory(staging);
+        if !existing_directory(&staging.path)? {
+            fs::create_dir(&staging.path).map_err(|_| ModelInstallError::StorageUnavailable)?;
+        }
 
         let mut completed = 0;
         for file in &self.manifest.files {
             if cancel.load(Ordering::Acquire) {
                 return Err(ModelInstallError::Cancelled);
             }
-            let destination = staging.0.join(&file.path);
-            check_model_file_parents(&staging.0, &file.path, true)?;
-            self.set_progress("Downloading model", completed);
-            let download = async {
-                if let Some(ref custom_fetch) = self.fetch_file {
-                    custom_fetch(file.clone(), destination.clone(), Arc::clone(&cancel)).await
+            let destination = staging.path.join(&file.path);
+            check_model_file_parents(&staging.path, &file.path, true)?;
+            for attempt in 0..=1 {
+                let offset = if client.is_some() {
+                    resume_file_size(&destination, file.size)?
                 } else {
-                    download_file_https(file, &destination, &self.active_bytes, &cancel).await
+                    0
+                };
+                self.set_progress("Downloading model", completed);
+                self.active_bytes.store(offset, Ordering::Relaxed);
+                let download = async {
+                    match (&self.fetch_file, &client) {
+                        (Some(custom_fetch), _) => {
+                            custom_fetch(file.clone(), destination.clone(), Arc::clone(&cancel))
+                                .await
+                        }
+                        (_, Some(client)) if offset < file.size => {
+                            download_file(
+                                client,
+                                &download_url(file),
+                                file.size,
+                                offset,
+                                &destination,
+                                &self.active_bytes,
+                                &cancel,
+                            )
+                            .await
+                        }
+                        _ => Ok(()),
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = wait_for_cancellation(&cancel) => return Err(ModelInstallError::Cancelled),
+                    result = download => result?,
                 }
-            };
-            tokio::select! {
-                biased;
-                _ = wait_for_cancellation(&cancel) => return Err(ModelInstallError::Cancelled),
-                result = download => result?,
+                self.set_progress("Verifying model", completed + file.size);
+                check_model_file_parents(&staging.path, &file.path, false)?;
+                let verified = verify_staged_file(
+                    file.clone(),
+                    destination.clone(),
+                    Arc::clone(&cancel),
+                    client.is_some(),
+                )
+                .await;
+                if client.is_some() && matches!(verified, Err(ModelInstallError::ChecksumMismatch))
+                {
+                    fs::remove_file(&destination)
+                        .map_err(|_| ModelInstallError::StorageUnavailable)?;
+                    self.set_progress("Downloading model", completed);
+                    if attempt == 0 && offset > 0 {
+                        continue;
+                    }
+                }
+                verified?;
+                break;
             }
-            self.set_progress("Verifying model", completed);
-            check_model_file_parents(&staging.0, &file.path, false)?;
-            verify_staged_file(file.clone(), destination, Arc::clone(&cancel)).await?;
             completed += file.size;
         }
         if cancel.load(Ordering::Acquire) {
             return Err(ModelInstallError::Cancelled);
         }
-        publish_directory(&staging.0, &target)?;
+        if client.is_some() {
+            validate_resumable_stage(&staging.path, &self.manifest)?;
+        }
+        publish_directory(&staging.path, &target)?;
+        staging.remove_on_drop = true;
         Ok(target)
+    }
+
+    fn resume_directory(&self) -> Result<PathBuf, ModelInstallError> {
+        let manifest =
+            serde_json::to_vec(&self.manifest).map_err(|_| ModelInstallError::InvalidManifest)?;
+        let fingerprint = hex_lower(&Sha256::digest(manifest));
+        Ok(self.root.join(format!(".download-{fingerprint}")))
     }
 
     pub fn remove_installed_model(&self) -> Result<(), ModelInstallError> {
@@ -426,6 +523,10 @@ impl ModelInstaller {
         let target = self.installation_path();
         recover_interrupted_publication(&target)?;
         Self::remove_interrupted_staging(&self.root)?;
+        let resume = self.resume_directory()?;
+        if existing_directory(&resume)? {
+            fs::remove_dir_all(resume).map_err(|_| ModelInstallError::StorageUnavailable)?;
+        }
         if existing_directory(&target)? {
             fs::remove_dir_all(&target).map_err(|_| ModelInstallError::StorageUnavailable)?;
         }
@@ -463,12 +564,13 @@ impl ModelInstaller {
         path: &Path,
         cancel: &AtomicBool,
     ) -> Result<(), ModelInstallError> {
-        Self::verify_file_contents(file, path, || cancel.load(Ordering::Acquire))
+        Self::verify_file_contents(file, path, false, || cancel.load(Ordering::Acquire))
     }
 
     fn verify_file_contents(
         file: &ModelManifestFile,
         path: &Path,
+        sync_download: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<(), ModelInstallError> {
         if cancelled() {
@@ -476,9 +578,14 @@ impl ModelInstaller {
         }
         let mut handle = nofollow_options()
             .read(true)
+            .write(sync_download)
             .open(path)
             .map_err(|_| ModelInstallError::UnsafeFile)?;
-        let meta = regular_file_metadata(&handle)?;
+        let meta = if sync_download {
+            resume_file_metadata(&handle)?
+        } else {
+            regular_file_metadata(&handle)?
+        };
         if meta.len() != file.size {
             return Err(ModelInstallError::SizeMismatch);
         }
@@ -508,6 +615,11 @@ impl ModelInstaller {
         let digest = hex_lower(&hasher.finalize());
         if digest != file.sha256.to_ascii_lowercase() {
             return Err(ModelInstallError::ChecksumMismatch);
+        }
+        if sync_download {
+            handle
+                .sync_all()
+                .map_err(|_| ModelInstallError::StorageUnavailable)?;
         }
         Ok(())
     }
@@ -542,6 +654,7 @@ async fn verify_staged_file(
     file: ModelManifestFile,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
+    sync_download: bool,
 ) -> Result<(), ModelInstallError> {
     struct CancelOnDrop(Arc<AtomicBool>);
     impl Drop for CancelOnDrop {
@@ -552,7 +665,7 @@ async fn verify_staged_file(
     let guard = CancelOnDrop(Arc::new(AtomicBool::new(false)));
     let dropped = Arc::clone(&guard.0);
     tokio::task::spawn_blocking(move || {
-        ModelInstaller::verify_file_contents(&file, &path, || {
+        ModelInstaller::verify_file_contents(&file, &path, sync_download, || {
             dropped.load(Ordering::Acquire) || cancel.load(Ordering::Acquire)
         })
     })
@@ -601,6 +714,45 @@ fn regular_file_metadata(handle: &File) -> Result<Metadata, ModelInstallError> {
     Ok(metadata)
 }
 
+fn resume_file_metadata(handle: &File) -> Result<Metadata, ModelInstallError> {
+    let metadata = regular_file_metadata(handle)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(ModelInstallError::UnsafeFile);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let valid = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
+        if valid == 0 || info.nNumberOfLinks != 1 {
+            return Err(ModelInstallError::UnsafeFile);
+        }
+    }
+    Ok(metadata)
+}
+
+fn resume_file_size(path: &Path, expected_size: u64) -> Result<u64, ModelInstallError> {
+    let handle = match nofollow_options().read(true).open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(ModelInstallError::UnsafeFile),
+    };
+    let size = resume_file_metadata(&handle)?.len();
+    if size <= expected_size {
+        return Ok(size);
+    }
+    drop(handle);
+    fs::remove_file(path).map_err(|_| ModelInstallError::StorageUnavailable)?;
+    Ok(0)
+}
+
 fn existing_directory(path: &Path) -> Result<bool, ModelInstallError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Ok(true),
@@ -608,6 +760,39 @@ fn existing_directory(path: &Path) -> Result<bool, ModelInstallError> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(_) => Err(ModelInstallError::StorageUnavailable),
     }
+}
+
+fn validate_resumable_stage(
+    stage: &Path,
+    manifest: &ModelManifest,
+) -> Result<(), ModelInstallError> {
+    let files: HashSet<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|file| stage.join(&file.path))
+        .collect();
+    let directories: HashSet<&Path> = files
+        .iter()
+        .flat_map(|file| file.ancestors().skip(1).take_while(|path| *path != stage))
+        .collect();
+    let mut pending = vec![stage.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).map_err(|_| ModelInstallError::StorageUnavailable)? {
+            let entry = entry.map_err(|_| ModelInstallError::StorageUnavailable)?;
+            let path = entry.path();
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|_| ModelInstallError::StorageUnavailable)?;
+            if is_link(&metadata) {
+                return Err(ModelInstallError::UnsafeFile);
+            }
+            if metadata.is_dir() && directories.contains(path.as_path()) {
+                pending.push(path);
+            } else if !metadata.is_file() || !files.contains(&path) {
+                return Err(ModelInstallError::UnsafeFile);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_model_file_parents(
@@ -727,12 +912,7 @@ fn publish_directory(staging: &Path, target: &Path) -> Result<(), ModelInstallEr
     }
 }
 
-async fn download_file_https(
-    file: &ModelManifestFile,
-    target: &Path,
-    active_bytes: &AtomicU64,
-    cancel: &AtomicBool,
-) -> Result<(), ModelInstallError> {
+fn model_http_client() -> Result<reqwest::Client, ModelInstallError> {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 8 {
             return attempt.error("too many redirects");
@@ -742,33 +922,79 @@ async fn download_file_https(
         }
         attempt.follow()
     });
-
     let client = reqwest::Client::builder()
         .redirect(policy)
         .timeout(Duration::from_secs(1800))
         .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(30));
+    #[cfg(test)]
+    let client = client.no_proxy();
+    client
         .build()
-        .map_err(|_| ModelInstallError::DownloadFailed)?;
+        .map_err(|_| ModelInstallError::DownloadFailed)
+}
 
-    let mut resp = client
-        .get(&file.url)
+async fn download_file(
+    client: &reqwest::Client,
+    url: &str,
+    size: u64,
+    offset: u64,
+    target: &Path,
+    active_bytes: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<(), ModelInstallError> {
+    use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, RANGE};
+    let mut request = client.get(url).header(ACCEPT_ENCODING, "identity");
+    if offset > 0 {
+        request = request.header(RANGE, format!("bytes={offset}-"));
+    }
+    let mut resp = request
         .send()
         .await
         .map_err(|_| ModelInstallError::DownloadFailed)?;
-    if resp.status() != reqwest::StatusCode::OK {
+
+    if resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
         return Err(ModelInstallError::DownloadFailed);
     }
-
-    if resp.content_length().is_some_and(|size| size != file.size) {
+    let start = match resp.status() {
+        reqwest::StatusCode::OK => 0,
+        reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 => {
+            let expected = format!("bytes {offset}-{}/{size}", size - 1);
+            if !resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .is_some_and(|range| range.as_bytes() == expected.as_bytes())
+            {
+                return Err(ModelInstallError::DownloadFailed);
+            }
+            offset
+        }
+        _ => return Err(ModelInstallError::DownloadFailed),
+    };
+    if resp
+        .content_length()
+        .is_some_and(|length| length != size - start)
+    {
         return Err(ModelInstallError::SizeMismatch);
     }
     let mut out = nofollow_options()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(false)
         .open(target)
         .map_err(|_| ModelInstallError::StorageUnavailable)?;
-    let mut written: u64 = 0;
+    if resume_file_metadata(&out)?.len() != offset {
+        return Err(ModelInstallError::StorageUnavailable);
+    }
+    out.set_len(start)
+        .and_then(|()| out.seek(SeekFrom::Start(start)))
+        .map_err(|_| ModelInstallError::StorageUnavailable)?;
+    active_bytes.store(start, Ordering::Relaxed);
+    let mut written = start;
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -778,18 +1004,16 @@ async fn download_file_https(
             return Err(ModelInstallError::Cancelled);
         }
         written = written.saturating_add(chunk.len() as u64);
-        if written > file.size {
+        if written > size {
             return Err(ModelInstallError::SizeMismatch);
         }
         out.write_all(&chunk)
             .map_err(|_| ModelInstallError::StorageUnavailable)?;
         active_bytes.store(written, Ordering::Relaxed);
     }
-    if written != file.size {
+    if written != size {
         return Err(ModelInstallError::SizeMismatch);
     }
-    out.sync_all()
-        .map_err(|_| ModelInstallError::StorageUnavailable)?;
     Ok(())
 }
 
