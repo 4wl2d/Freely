@@ -3,14 +3,16 @@ use super::{Desktop, SetupWindow};
 use freely_llm::{
     desktop_api_credential_store, CredentialStoreError, CredentialStoring,
     DesktopApiAnswerConnection, InMemoryCredentialStore, LlmError, LocalAnswerConfiguration,
-    LocalAnswerConnection,
+    LocalAnswerConnection, OpenAiResponsesProvider,
 };
 use freely_storage::{
     ApiAnswerProvider, ApiAnswerSettings, DesktopSettings, DesktopSettingsStore,
     LocalAnswerProfile, LocalAnswerSettings,
 };
-use gpui::{AppContext, Context, Entity, Subscription};
+use gpui::{App, AppContext, Context, Entity, Subscription};
+use std::future::Future;
 use std::sync::Arc;
+use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
 pub(super) const PROFILES: [(LocalAnswerProfile, &str); 3] = [
@@ -47,6 +49,7 @@ pub(super) struct AnswerSetup {
 pub(super) enum Probe {
     Catalog,
     Model,
+    Image,
 }
 
 enum ResultValue {
@@ -73,11 +76,21 @@ enum AnswerSelection {
         scope: ApiAnswerSettings,
         model: String,
     },
+    VerifiedImage(ApiAnswerSettings),
 }
 
 impl AnswerSetup {
     pub(super) fn has_pending_key(&self) -> bool {
         self.api_credentials.is_some()
+    }
+
+    pub(super) fn can_verify_saved_image(&self, saved: &ApiAnswerSettings, cx: &App) -> bool {
+        self.source == AnswerSource::Api(ApiAnswerProvider::OpenAi)
+            && saved.provider == ApiAnswerProvider::OpenAi
+            && !saved.image_input_verified()
+            && self.probing.is_none()
+            && !matches!(&self.api_credentials, Some(ApiCredentials::Fresh(_)))
+            && !self.key.read(cx).has_secret()
     }
 
     fn api_credentials(
@@ -120,6 +133,55 @@ impl AnswerSetup {
         self.error = None;
         self.cleanup_error = None;
         self.api_credentials = None;
+    }
+
+    fn start_probe(
+        &mut self,
+        runtime: &Handle,
+        mode: Probe,
+        expected_address: Option<String>,
+        request: impl Future<Output = Result<ResultValue, LlmError>> + Send + 'static,
+        cx: &mut Context<SetupWindow>,
+    ) {
+        let input = self.address.entity_id();
+        self.probing = Some(mode);
+        self.error = None;
+        self.cleanup_error = None;
+        self.revision = self.revision.wrapping_add(1);
+        let revision = self.revision;
+        let job = runtime.spawn(request);
+        self.job = Some(job.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .map_err(|_| "The connection test stopped unexpectedly.".to_owned())
+                .and_then(|result| result.map_err(|error| error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                let Some(editor) = this.answer_setup.as_mut().filter(|editor| {
+                    editor.address.entity_id() == input
+                        && editor.revision == revision
+                        && expected_address
+                            .as_ref()
+                            .is_none_or(|address| editor.address.read(cx).value() == address)
+                }) else {
+                    return;
+                };
+                editor.job = None;
+                editor.probing = None;
+                match result {
+                    Ok(ResultValue::Models(models)) => editor.models = Some(models),
+                    Ok(ResultValue::Verified(selection)) => {
+                        if let Some(desktop) = this.desktop.as_mut() {
+                            apply_answer_selection(desktop, editor, selection);
+                        }
+                    }
+                    Err(error) => editor.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }
 
@@ -180,7 +242,9 @@ impl SetupWindow {
                 .as_mut()
                 .filter(|editor| editor.key.entity_id() == key.entity_id())
             {
-                if editor.has_pending_key() && key.read(cx).has_secret() {
+                if key.read(cx).has_secret()
+                    && (editor.has_pending_key() || matches!(editor.probing, Some(Probe::Image)))
+                {
                     editor.clear();
                 }
                 cx.notify();
@@ -256,6 +320,61 @@ impl SetupWindow {
 
     pub(super) fn verify_answer_model(&mut self, model: &str, cx: &mut Context<Self>) {
         self.probe_answer(Some(model.to_owned()), cx);
+    }
+
+    pub(super) fn verify_saved_answer_image(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(editor) = self.answer_setup.as_mut() else {
+            return;
+        };
+        let Some(desktop) = self
+            .desktop
+            .as_mut()
+            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
+        else {
+            return;
+        };
+        let Some(expected) = desktop
+            .settings
+            .api_answer
+            .as_ref()
+            .filter(|saved| editor.can_verify_saved_image(saved, cx))
+        else {
+            return;
+        };
+        let committed = match desktop.settings_store.read_existing() {
+            Ok(committed) => committed,
+            Err(error) => {
+                editor.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(saved) = committed
+            .api_answer
+            .as_ref()
+            .filter(|saved| same_api_model(saved, expected) && !saved.image_input_verified())
+        else {
+            desktop.settings = committed;
+            editor.clear();
+            editor.error = Some("Review the current connection before testing images.".into());
+            cx.notify();
+            return;
+        };
+        let saved = saved.clone();
+        editor.start_probe(
+            &desktop.runtime,
+            Probe::Image,
+            None,
+            async move {
+                let store = desktop_api_credential_store(&saved);
+                OpenAiResponsesProvider::verify_image_input(store, &saved.model).await?;
+                Ok(ResultValue::Verified(AnswerSelection::VerifiedImage(saved)))
+            },
+            cx,
+        );
     }
 
     pub(super) fn disconnect_answers(&mut self, cx: &mut Context<Self>) {
@@ -336,7 +455,6 @@ impl SetupWindow {
                 (ProbeConnection::Api(provider, credentials), None)
             }
         };
-        let input = editor.address.entity_id();
         let mode = if model.is_some() {
             Probe::Model
         } else {
@@ -344,44 +462,13 @@ impl SetupWindow {
             editor.page = 0;
             Probe::Catalog
         };
-        editor.probing = Some(mode);
-        editor.error = None;
-        editor.cleanup_error = None;
-        editor.revision = editor.revision.wrapping_add(1);
-        let revision = editor.revision;
-        let job = desktop.runtime.spawn(probe(connection, model));
-        editor.job = Some(job.abort_handle());
-        cx.spawn(async move |this, cx| {
-            let result = job
-                .await
-                .map_err(|_| "The connection test stopped unexpectedly.".to_owned())
-                .and_then(|result| result.map_err(|error| error.to_string()));
-            let _ = this.update(cx, |this, cx| {
-                let Some(editor) = this.answer_setup.as_mut().filter(|editor| {
-                    editor.address.entity_id() == input
-                        && editor.revision == revision
-                        && expected_address
-                            .as_ref()
-                            .is_none_or(|address| editor.address.read(cx).value() == address)
-                }) else {
-                    return;
-                };
-                editor.job = None;
-                editor.probing = None;
-                match result {
-                    Ok(ResultValue::Models(models)) => editor.models = Some(models),
-                    Ok(ResultValue::Verified(selection)) => {
-                        if let Some(desktop) = this.desktop.as_mut() {
-                            apply_answer_selection(desktop, editor, selection);
-                        }
-                    }
-                    Err(error) => editor.error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        editor.start_probe(
+            &desktop.runtime,
+            mode,
+            expected_address,
+            probe(connection, model),
+            cx,
+        );
     }
 }
 
@@ -497,6 +584,16 @@ fn publish_answer_selection(
             selected.set_model(model);
             None
         }
+        AnswerSelection::VerifiedImage(scope) => {
+            let Some(selected) = next.api_answer.as_mut().filter(|selected| {
+                selected.provider == ApiAnswerProvider::OpenAi && same_api_model(selected, &scope)
+            }) else {
+                *current = next;
+                anyhow::bail!("The saved OpenAI model changed. Review it before testing images.");
+            };
+            selected.record_image_input_verification();
+            None
+        }
     };
 
     if let Err(error) = writer.save(&next) {
@@ -532,6 +629,10 @@ fn publish_answer_selection(
 
 fn same_api_scope(left: &ApiAnswerSettings, right: &ApiAnswerSettings) -> bool {
     left.provider == right.provider && left.credential_id == right.credential_id
+}
+
+fn same_api_model(left: &ApiAnswerSettings, right: &ApiAnswerSettings) -> bool {
+    same_api_scope(left, right) && left.model == right.model
 }
 
 #[cfg(test)]
@@ -715,5 +816,46 @@ mod tests {
                 Some(committed.clone())
             );
         }
+    }
+
+    #[test]
+    fn image_proof_updates_only_the_exact_saved_openai_model() {
+        let saved = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "Exact/Model".into());
+        let test = TestSettings::with_api(&saved);
+        let mut current = test.store.read_existing().unwrap();
+
+        let mut wrong_case = saved.clone();
+        wrong_case.set_model("exact/model".into());
+        let mut wrong_provider = saved.clone();
+        wrong_provider.provider = ApiAnswerProvider::Anthropic;
+        let replaced_key = ApiAnswerSettings::new(saved.provider, saved.model.clone());
+        for stale in [wrong_case, wrong_provider, replaced_key] {
+            assert!(publish_answer_selection(
+                &test.store,
+                &mut current,
+                AnswerSelection::VerifiedImage(stale),
+                |_| panic!("image verification must leave the vault alone"),
+            )
+            .is_err());
+            assert_eq!(current.api_answer.as_ref(), Some(&saved));
+            assert_eq!(
+                test.store.read_existing().unwrap().api_answer,
+                Some(saved.clone())
+            );
+        }
+
+        let cleanup = publish_answer_selection(
+            &test.store,
+            &mut current,
+            AnswerSelection::VerifiedImage(saved.clone()),
+            |_| panic!("image verification must leave the vault alone"),
+        )
+        .unwrap();
+        assert!(cleanup.is_none());
+        let persisted = test.store.read_existing().unwrap();
+        assert_eq!(persisted, current);
+        let verified = persisted.api_answer.as_ref().unwrap();
+        assert!(same_api_model(verified, &saved));
+        assert!(verified.image_input_verified());
     }
 }

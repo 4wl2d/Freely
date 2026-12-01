@@ -819,6 +819,33 @@ fn render_answer_setup(
                     body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
                 })
         })
+        .when_some(
+            desktop.settings.api_answer.as_ref().filter(|saved| {
+                saved.provider == ApiAnswerProvider::OpenAi
+                    && editor.source == AnswerSource::Api(saved.provider)
+            }),
+            |body, saved| {
+                body.when(saved.image_input_verified(), |body| {
+                    body.child(style.muted(style.t(
+                        "Image input verified",
+                        "Приём изображений проверен",
+                    )))
+                })
+                .when(editor.can_verify_saved_image(saved, cx), |body| {
+                    body.child(style.muted(style.t(
+                        "This sends a synthetic image to the saved model and may incur API charges.",
+                        "Проверка отправляет искусственное изображение в сохранённую модель. За запрос может взиматься плата по API.",
+                    )))
+                    .child(style.control(
+                        cx,
+                        "verify-saved-answer-image",
+                        style.t("Test image input", "Проверить приём изображений"),
+                        false,
+                        SetupWindow::verify_saved_answer_image,
+                    ))
+                })
+            },
+        )
         .child(style.muted(style.t("Local servers", "Локальные серверы")))
         .child(div().flex().flex_wrap().gap_2().children(PROFILES.into_iter().enumerate().map(|(index, (profile, label))| {
             let source = AnswerSource::Local(profile);
@@ -863,6 +890,10 @@ fn render_answer_setup(
             Probe::Model => style.t(
                 "Testing streaming with a sample prompt…",
                 "Проверяем потоковый ответ на тестовый запрос…",
+            ),
+            Probe::Image => style.t(
+                "Testing image input for the saved model…",
+                "Проверяем приём изображений в сохранённой модели…",
             ),
         }));
     }
