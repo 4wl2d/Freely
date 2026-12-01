@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod chunked;
+mod regional;
 pub use chunked::{CompatibleSpeechAuthentication, CompatibleSpeechEndpoint};
+pub use regional::AZURE_FAST_TRANSCRIPTION_PROFILE_ID;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +17,9 @@ pub enum CloudSpeechProvider {
     AwsTranscribe,
     GroqWhisper,
     OpenAiCompatibleTranscription,
+    GoogleCloudSpeech,
+    AzureFast,
+    YandexSpeechKit,
 }
 
 impl CloudSpeechProvider {
@@ -39,10 +44,16 @@ impl CloudSpeechProvider {
     pub const CHUNKED_PROVIDERS: [Self; 2] =
         [Self::GroqWhisper, Self::OpenAiCompatibleTranscription];
 
+    pub const REGIONAL_PROVIDERS: [Self; 3] = [
+        Self::GoogleCloudSpeech,
+        Self::AzureFast,
+        Self::YandexSpeechKit,
+    ];
+
     pub const fn is_chunked(self) -> bool {
         matches!(
             self,
-            Self::GroqWhisper | Self::OpenAiCompatibleTranscription
+            Self::GroqWhisper | Self::OpenAiCompatibleTranscription | Self::AzureFast
         )
     }
 
@@ -56,6 +67,9 @@ impl CloudSpeechProvider {
             Self::AwsTranscribe => "Amazon Transcribe",
             Self::GroqWhisper => "Groq Whisper",
             Self::OpenAiCompatibleTranscription => "OpenAI-compatible transcription",
+            Self::GoogleCloudSpeech => "Google Cloud Speech-to-Text",
+            Self::AzureFast => "Azure Speech Fast Transcription",
+            Self::YandexSpeechKit => "Yandex SpeechKit",
         }
     }
 
@@ -69,6 +83,9 @@ impl CloudSpeechProvider {
             Self::AwsTranscribe => "aws-transcribe",
             Self::GroqWhisper => "groq-whisper",
             Self::OpenAiCompatibleTranscription => "openai-compatible-transcription",
+            Self::GoogleCloudSpeech => "google-cloud-speech",
+            Self::AzureFast => "azure-fast",
+            Self::YandexSpeechKit => "yandex-speechkit",
         }
     }
 
@@ -81,6 +98,9 @@ impl CloudSpeechProvider {
             Self::OpenAiRealtime | Self::MistralVoxtral | Self::GroqWhisper => &[Global],
             Self::AwsTranscribe => AWS_TRANSCRIBE_CLOUD_REGIONS,
             Self::OpenAiCompatibleTranscription => &[CloudSpeechRegion::CustomEndpoint],
+            Self::GoogleCloudSpeech => GOOGLE_CLOUD_SPEECH_REGIONS,
+            Self::AzureFast => AZURE_SPEECH_REGIONS,
+            Self::YandexSpeechKit => YANDEX_SPEECHKIT_REGIONS,
         }
     }
 }
@@ -95,6 +115,9 @@ pub enum CloudSpeechRegion {
     Singapore,
     AwsTranscribe(AwsTranscribeRegion),
     CustomEndpoint,
+    GoogleCloudSpeech(GoogleCloudSpeechRegion),
+    AzureSpeech(AzureSpeechRegion),
+    YandexSpeechKit(YandexSpeechKitRegion),
 }
 
 impl CloudSpeechRegion {
@@ -107,18 +130,21 @@ impl CloudSpeechRegion {
             Self::India => "India",
             Self::Singapore => "Singapore",
             Self::AwsTranscribe(region) => region.code(),
+            Self::GoogleCloudSpeech(region) => region.code(),
+            Self::AzureSpeech(region) => region.code(),
+            Self::YandexSpeechKit(region) => region.code(),
         }
     }
 }
 
-macro_rules! aws_transcribe_regions {
-    ($($variant:ident => $code:literal),+ $(,)?) => {
+macro_rules! speech_regions {
+    ($region:ident, $provider:ident, $regions:ident; $($variant:ident => $code:literal),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        pub enum AwsTranscribeRegion {
+        pub enum $region {
             $(#[serde(rename = $code)] $variant),+
         }
 
-        impl AwsTranscribeRegion {
+        impl $region {
             pub const fn code(self) -> &'static str {
                 match self {
                     $(Self::$variant => $code),+
@@ -126,13 +152,14 @@ macro_rules! aws_transcribe_regions {
             }
         }
 
-        const AWS_TRANSCRIBE_CLOUD_REGIONS: &[CloudSpeechRegion] = &[
-            $(CloudSpeechRegion::AwsTranscribe(AwsTranscribeRegion::$variant)),+
+        const $regions: &[CloudSpeechRegion] = &[
+            $(CloudSpeechRegion::$provider($region::$variant)),+
         ];
     };
 }
 
-aws_transcribe_regions! {
+speech_regions! {
+    AwsTranscribeRegion, AwsTranscribe, AWS_TRANSCRIBE_CLOUD_REGIONS;
     AfricaSouth1 => "af-south-1",
     AsiaPacificNortheast1 => "ap-northeast-1",
     AsiaPacificNortheast2 => "ap-northeast-2",
@@ -153,6 +180,47 @@ aws_transcribe_regions! {
     UsGovEast1 => "us-gov-east-1",
     UsGovWest1 => "us-gov-west-1",
     UsWest2 => "us-west-2",
+}
+
+speech_regions! {
+    GoogleCloudSpeechRegion, GoogleCloudSpeech, GOOGLE_CLOUD_SPEECH_REGIONS;
+    Global => "global",
+    Us => "us",
+    Eu => "eu",
+    AsiaSoutheast1 => "asia-southeast1",
+}
+
+// Keep the persisted choices aligned with the public Fast Transcription transport.
+speech_regions! {
+    AzureSpeechRegion, AzureSpeech, AZURE_SPEECH_REGIONS;
+    AustraliaEast => "australiaeast",
+    BrazilSouth => "brazilsouth",
+    CanadaCentral => "canadacentral",
+    CentralIndia => "centralindia",
+    EastUs => "eastus",
+    EastUs2 => "eastus2",
+    FranceCentral => "francecentral",
+    GermanyWestCentral => "germanywestcentral",
+    ItalyNorth => "italynorth",
+    JapanEast => "japaneast",
+    JapanWest => "japanwest",
+    KoreaCentral => "koreacentral",
+    NorthCentralUs => "northcentralus",
+    NorthEurope => "northeurope",
+    SouthCentralUs => "southcentralus",
+    SoutheastAsia => "southeastasia",
+    SwedenCentral => "swedencentral",
+    UkSouth => "uksouth",
+    WestEurope => "westeurope",
+    WestUs => "westus",
+    WestUs2 => "westus2",
+    WestUs3 => "westus3",
+}
+
+speech_regions! {
+    YandexSpeechKitRegion, YandexSpeechKit, YANDEX_SPEECHKIT_REGIONS;
+    Russia => "ru-central1",
+    Kazakhstan => "kz1",
 }
 
 /// Disjoint from AWS's custom language-model name syntax.
@@ -180,6 +248,10 @@ pub struct CloudSpeechSettings {
     pub aws_language_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatible_endpoint: Option<CompatibleSpeechEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_project: Option<String>,
 }
 
 impl CloudSpeechSettings {
@@ -191,6 +263,8 @@ impl CloudSpeechSettings {
             model,
             aws_language_code: None,
             compatible_endpoint: None,
+            locale: None,
+            google_project: None,
         }
     }
 
@@ -223,6 +297,7 @@ impl CloudSpeechSettings {
             && !self.model.chars().any(char::is_control)
             && (!self.provider.is_chunked() || self.model.trim() == self.model)
             && self.provider.regions().contains(&self.region)
+            && self.valid_regional_fields()
             && match self.provider {
                 CloudSpeechProvider::AwsTranscribe => self
                     .aws_language_code

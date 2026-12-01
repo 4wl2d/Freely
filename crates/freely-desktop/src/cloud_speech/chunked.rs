@@ -1,10 +1,13 @@
 use super::load_credential;
 use freely_app::{CloudSpeechRecipient, CloudSpeechRoute};
 use freely_cloud_stt::chunked::{
-    ChunkedSpeechProfile, ChunkedSpeechRecognizer, ChunkedSpeechTiming, GROQ_ENDPOINT,
+    azure_fast_endpoint, ChunkedSpeechProfile, ChunkedSpeechRecognizer, ChunkedSpeechTiming,
+    GROQ_ENDPOINT,
 };
 use freely_llm::CredentialStoring;
-use freely_storage::{CloudSpeechProvider, CloudSpeechSettings, CompatibleSpeechAuthentication};
+use freely_storage::{
+    CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, CompatibleSpeechAuthentication,
+};
 use freely_stt::CloudSpeechError;
 use reqwest::Url;
 use std::{sync::Arc, time::Duration};
@@ -30,20 +33,31 @@ pub fn chunked_speech_details(
         match (settings.provider, settings.compatible_endpoint.as_ref()) {
             (CloudSpeechProvider::GroqWhisper, None) => (
                 ChunkedSpeechProfile::Groq,
-                GROQ_ENDPOINT,
+                GROQ_ENDPOINT.to_owned(),
                 CompatibleSpeechAuthentication::ApiKey,
                 // Groq's file endpoint bills a minimum of ten seconds per request.
                 Some(Duration::from_secs(10)),
             ),
             (CloudSpeechProvider::OpenAiCompatibleTranscription, Some(compatible)) => (
                 ChunkedSpeechProfile::OpenAiCompatible,
-                compatible.url(),
+                compatible.url().to_owned(),
                 compatible.authentication,
                 None,
             ),
+            (CloudSpeechProvider::AzureFast, None) => {
+                let CloudSpeechRegion::AzureSpeech(region) = settings.region else {
+                    return Err(CloudSpeechError::Configuration);
+                };
+                (
+                    ChunkedSpeechProfile::AzureFast,
+                    azure_fast_endpoint(region.code())?.to_string(),
+                    CompatibleSpeechAuthentication::ApiKey,
+                    None,
+                )
+            }
             _ => return Err(CloudSpeechError::Configuration),
         };
-    let origin = Url::parse(endpoint)
+    let origin = Url::parse(&endpoint)
         .map_err(|_| CloudSpeechError::Configuration)?
         .origin()
         .ascii_serialization();
@@ -51,7 +65,7 @@ pub fn chunked_speech_details(
         recipient: CloudSpeechRecipient {
             provider: settings.provider.label().into(),
             region: settings.region.label().into(),
-            endpoint: endpoint.into(),
+            endpoint,
             model_id: settings.model.clone(),
         },
         origin,
@@ -72,7 +86,7 @@ pub(super) fn open_route(
         CompatibleSpeechAuthentication::NoAuth => None,
     };
     let recognizer = configure(
-        settings.provider,
+        settings,
         &details,
         speech_language,
         credential.as_deref().map(String::as_str),
@@ -91,13 +105,27 @@ pub async fn verify_chunked_connection_with_synthetic_audio(
     credential: Option<&str>,
 ) -> Result<(), CloudSpeechError> {
     let details = chunked_speech_details(settings)?;
-    configure(settings.provider, &details, speech_language, credential)?
+    configure(settings, &details, speech_language, credential)?
         .verify_with_synthetic_audio()
         .await
 }
 
+/// Confirms that Azure accepts the key in its selected region without sending
+/// audio. The separate synthetic transcription check exercises the actual API.
+pub async fn verify_azure_fast_credentials_with_key(
+    settings: &CloudSpeechSettings,
+    key: &str,
+) -> Result<(), CloudSpeechError> {
+    if settings.provider != CloudSpeechProvider::AzureFast || !settings.valid() {
+        return Err(CloudSpeechError::Configuration);
+    }
+    configure_azure(settings, key)?
+        .verify_azure_fast_credentials()
+        .await
+}
+
 fn configure(
-    provider: CloudSpeechProvider,
+    settings: &CloudSpeechSettings,
     details: &ChunkedSpeechDetails,
     speech_language: &str,
     credential: Option<&str>,
@@ -108,7 +136,7 @@ fn configure(
         _ => language.split('-').next().map(str::to_owned),
     };
     let model = details.recipient.model_id.clone();
-    match (provider, details.authentication, credential) {
+    match (settings.provider, details.authentication, credential) {
         (CloudSpeechProvider::GroqWhisper, CompatibleSpeechAuthentication::ApiKey, Some(key)) => {
             ChunkedSpeechRecognizer::groq(model, language, key)
         }
@@ -132,9 +160,26 @@ fn configure(
             language,
             None,
         ),
+        (CloudSpeechProvider::AzureFast, CompatibleSpeechAuthentication::ApiKey, Some(key)) => {
+            configure_azure(settings, key)
+        }
         (_, CompatibleSpeechAuthentication::ApiKey, None) => Err(CloudSpeechError::Authentication),
         _ => Err(CloudSpeechError::Configuration),
     }
+}
+
+fn configure_azure(
+    settings: &CloudSpeechSettings,
+    key: &str,
+) -> Result<ChunkedSpeechRecognizer, CloudSpeechError> {
+    let CloudSpeechRegion::AzureSpeech(region) = settings.region else {
+        return Err(CloudSpeechError::Configuration);
+    };
+    let locale = settings
+        .locale
+        .clone()
+        .ok_or(CloudSpeechError::Configuration)?;
+    ChunkedSpeechRecognizer::azure_fast(region.code(), locale, key)
 }
 
 #[cfg(test)]
@@ -145,7 +190,7 @@ mod tests {
     };
     use freely_cloud_stt::chunked::{ChunkedSpeechTimeOrigin, GROQ_DEFAULT_MODEL_ID};
     use freely_llm::InMemoryCredentialStore;
-    use freely_storage::{CloudSpeechRegion, CompatibleSpeechEndpoint};
+    use freely_storage::{AzureSpeechRegion, CompatibleSpeechEndpoint};
 
     const URL: &str = "https://speech.example.invalid:8181/Team/audio/transcriptions";
 
@@ -199,6 +244,59 @@ mod tests {
 
         assert_ne!(credential_account(&saved), credential_account(&retargeted));
         assert_eq!(saved.credential_id, retargeted.credential_id);
+    }
+
+    #[test]
+    fn azure_discloses_the_regional_completed_audio_route_and_requires_a_key() {
+        use freely_cloud_stt::chunked::{
+            ChunkedSpeechTimeOrigin, AZURE_FAST_TRANSCRIPTION_PROFILE_ID,
+            AZURE_FAST_TRANSCRIPTION_REGIONS,
+        };
+
+        let settings =
+            CloudSpeechSettings::new_azure_fast(AzureSpeechRegion::EastUs2, "ru-RU".into());
+        let configured_regions: Vec<_> = CloudSpeechProvider::AzureFast
+            .regions()
+            .iter()
+            .map(|region| region.label())
+            .collect();
+        assert_eq!(
+            configured_regions.as_slice(),
+            AZURE_FAST_TRANSCRIPTION_REGIONS
+        );
+        let details = chunked_speech_details(&settings).unwrap();
+        assert_eq!(
+            details.origin,
+            "https://eastus2.api.cognitive.microsoft.com"
+        );
+        assert_eq!(details.recipient.region, "eastus2");
+        assert_eq!(
+            details.recipient.model_id,
+            AZURE_FAST_TRANSCRIPTION_PROFILE_ID
+        );
+        assert_eq!(
+            details.authentication,
+            CompatibleSpeechAuthentication::ApiKey
+        );
+        assert_eq!(
+            details.timing.time_origin,
+            ChunkedSpeechTimeOrigin::ProviderSegments
+        );
+
+        let vault = InMemoryCredentialStore::default();
+        assert!(matches!(
+            open_desktop_route(&settings, "fr-FR", &vault),
+            Err(CloudSpeechError::Authentication),
+        ));
+        vault.save("fixture-azure-resource-key").unwrap();
+        assert_eq!(
+            open_desktop_route(&settings, "fr-FR", &vault)
+                .unwrap()
+                .recipient(),
+            &details.recipient,
+        );
+        let configured = configure_azure(&settings, "fixture-azure-resource-key").unwrap();
+        assert_eq!(configured.endpoint(), details.recipient.endpoint.as_str());
     }
 
     #[tokio::test]
