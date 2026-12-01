@@ -164,6 +164,24 @@ impl ApiAnswerSettings {
     }
 }
 
+/// The exact first-party model selected for the official Grok Build account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrokBuildAnswerSettings {
+    pub model: String,
+}
+
+impl GrokBuildAnswerSettings {
+    /// The vendor documents these models as first-party. Auto can route to other
+    /// billing pools, and third-party models can draw on separate prepaid credit.
+    pub const FIRST_PARTY_MODELS: [&'static str; 4] =
+        ["grok-4.7", "grok-4.6", "grok-4.5", "composer-2.5"];
+
+    pub fn supports_model(model: &str) -> bool {
+        Self::FIRST_PARTY_MODELS.contains(&model)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopSettings {
@@ -180,6 +198,8 @@ pub struct DesktopSettings {
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
     #[serde(default, skip_serializing_if = "DesktopLocalSpeechModel::is_parakeet")]
     pub local_speech: DesktopLocalSpeechModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_build_answer: Option<GrokBuildAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_speech: Option<CloudSpeechSettings>,
     #[serde(with = "DesktopPreferencesV1")]
@@ -202,6 +222,7 @@ impl Default for DesktopSettings {
             chatgpt: None,
             chatgpt_answer: None,
             local_speech: DesktopLocalSpeechModel::Parakeet,
+            grok_build_answer: None,
             cloud_speech: None,
             preferences,
         }
@@ -219,8 +240,27 @@ impl DesktopSettings {
             self.validate_chatgpt_choice(answer)?;
             self.local_answer = None;
             self.api_answer = None;
+            self.grok_build_answer = None;
         }
         self.chatgpt_answer = choice;
+        Ok(())
+    }
+
+    /// Explicitly selects or clears Freely's Grok Build connection. The
+    /// installed CLI remains the owner of its login.
+    pub fn select_grok_build_answer(
+        &mut self,
+        choice: Option<GrokBuildAnswerSettings>,
+    ) -> Result<(), PreferencesError> {
+        if let Some(answer) = &choice {
+            if !GrokBuildAnswerSettings::supports_model(&answer.model) {
+                return Err(PreferencesError::InvalidConfiguration);
+            }
+            self.local_answer = None;
+            self.api_answer = None;
+            self.chatgpt_answer = None;
+        }
+        self.grok_build_answer = choice;
         Ok(())
     }
 
@@ -264,6 +304,7 @@ impl DesktopSettings {
             self.local_answer.is_some(),
             self.api_answer.is_some(),
             self.chatgpt_answer.is_some(),
+            self.grok_build_answer.is_some(),
         ];
         if selected_routes
             .into_iter()
@@ -285,6 +326,13 @@ impl DesktopSettings {
             self.validate_chatgpt_choice(answer)?;
         } else if let Some(registrations) = self.chatgpt.as_ref() {
             registrations.validate()?;
+        }
+        if self
+            .grok_build_answer
+            .as_ref()
+            .is_some_and(|answer| !GrokBuildAnswerSettings::supports_model(&answer.model))
+        {
+            return Err(PreferencesError::InvalidConfiguration);
         }
         if self
             .cloud_speech

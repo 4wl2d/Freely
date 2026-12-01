@@ -204,6 +204,7 @@ fn require_selection(
     if current.local_answer != expected.local_answer
         || current.api_answer != expected.api_answer
         || current.chatgpt_answer != expected.chatgpt_answer
+        || current.grok_build_answer != expected.grok_build_answer
     {
         return Err(DesktopChatGptPlanError::SelectionChanged);
     }

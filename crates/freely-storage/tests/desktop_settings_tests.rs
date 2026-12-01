@@ -2,9 +2,9 @@ use freely_storage::{
     ApiAnswerProvider, ApiAnswerSettings, AppPreferences, ChatGptAccountRegistration,
     ChatGptPendingRegistration, ChatGptPlanAnswerSettings, ChatGptPlanMetadata,
     CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopLocalSpeechModel,
-    DesktopSettings, DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile,
-    LocalAnswerSettings, PreferencesError, SystemAudioScope, DESKTOP_SETTINGS_FORMAT,
-    DESKTOP_SETTINGS_SCHEMA_VERSION,
+    DesktopSettings, DesktopSettingsStore, GrokBuildAnswerSettings, InterfaceLanguage,
+    LocalAnswerProfile, LocalAnswerSettings, PreferencesError, SystemAudioScope,
+    DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -44,6 +44,46 @@ fn desktop_local_speech_defaults_to_parakeet_and_saves_an_exact_whisper_id() {
         Err(PreferencesError::InvalidConfiguration)
     ));
     assert_eq!(fs::read(store.file_path()).unwrap(), bytes);
+}
+
+#[test]
+fn desktop_grok_build_selection_is_exclusive_and_contains_only_the_exact_model() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = DesktopSettings::default();
+    let api = ApiAnswerSettings::new(ApiAnswerProvider::Xai, "api-model".into());
+    settings.api_answer = Some(api.clone());
+
+    for rejected in ["auto", "claude-opus-5", "grok-4.7 "] {
+        assert!(settings
+            .select_grok_build_answer(Some(GrokBuildAnswerSettings {
+                model: rejected.into(),
+            }))
+            .is_err());
+        assert_eq!(settings.api_answer.as_ref(), Some(&api));
+    }
+
+    let selected = GrokBuildAnswerSettings {
+        model: "grok-4.7".into(),
+    };
+    settings
+        .select_grok_build_answer(Some(selected.clone()))
+        .unwrap();
+    assert!(settings.api_answer.is_none());
+    writer.save(&settings).unwrap();
+    let document: Value = serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert_eq!(document["grokBuildAnswer"], json!({"model": "grok-4.7"}));
+    assert_eq!(
+        store.read_existing().unwrap().grok_build_answer,
+        Some(selected)
+    );
+
+    settings.api_answer = Some(api);
+    assert!(matches!(
+        writer.save(&settings),
+        Err(PreferencesError::InvalidConfiguration)
+    ));
 }
 
 #[test]

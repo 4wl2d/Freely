@@ -1,0 +1,224 @@
+use freely_llm::{
+    GrokBuildAccount, GrokBuildError, GrokBuildProvider, GrokBuildRuntime, LlmError, LlmEvent,
+    LlmProviding, LlmRequest, SharedRequestBudget, XaiConfiguration,
+};
+use freely_storage::{
+    AiPreferences, DesktopSettings, DesktopSettingsStore, GrokBuildAnswerSettings,
+    PreferencesError, XaiReasoningEffort,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DesktopGrokBuildError {
+    #[error(transparent)]
+    Settings(#[from] PreferencesError),
+    #[error(transparent)]
+    Connection(#[from] GrokBuildError),
+    #[error(transparent)]
+    Response(#[from] LlmError),
+    #[error("The selected answer connection changed. Review it and try again.")]
+    SelectionChanged,
+    #[error("Grok Build did not finish the fixed sample with the expected text.")]
+    VerificationFailed,
+}
+
+/// Uses the account signed in through the locally installed Grok Build CLI.
+/// A failure never changes the model, account, or billing route. Provider
+/// usage and any account-enabled additional charges apply to the sample.
+pub struct DesktopGrokBuild {
+    store: DesktopSettingsStore,
+    runtime: GrokBuildRuntime,
+}
+
+impl DesktopGrokBuild {
+    /// Find the default native install. This reads the installation path only.
+    pub fn installed(directory: PathBuf) -> Result<Self, DesktopGrokBuildError> {
+        let runtime = GrokBuildRuntime::desktop_installation(directory.join("GrokRuns"))?;
+        Ok(Self {
+            store: DesktopSettingsStore::new(directory),
+            runtime,
+        })
+    }
+
+    /// Invoke the official client's browser login only for an explicit sign-in
+    /// action. The CLI owns the credentials.
+    pub async fn sign_in(&self) -> Result<Vec<String>, DesktopGrokBuildError> {
+        Ok(plan_models(self.runtime.desktop_sign_in().await?))
+    }
+
+    /// Read the exact first-party IDs available to the signed-in account.
+    pub async fn models(&self) -> Result<Vec<String>, DesktopGrokBuildError> {
+        Ok(plan_models(self.runtime.account(true).await?))
+    }
+
+    /// Perform a short synthetic text request, as the user explicitly selected,
+    /// and persist the exact model after a writer-locked route recheck.
+    pub async fn verify_and_select_model(&self, model: &str) -> Result<(), DesktopGrokBuildError> {
+        let before = self.store.read_existing()?;
+        self.require_available(model).await?;
+
+        let mut config = configuration(model, &before.preferences.ai);
+        config.normal_deadline = SAMPLE_TIMEOUT;
+        config.normal_output_tokens = 32;
+        let provider = self.provider(config, Arc::default());
+        verify_sample(&provider).await?;
+
+        let mut writer = self.store.open_writer()?;
+        let mut current = self.store.read_existing()?;
+        if !same_routes(&before, &current) {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
+        current.select_grok_build_answer(Some(GrokBuildAnswerSettings {
+            model: model.to_owned(),
+        }))?;
+        writer.save(&current)?;
+        Ok(())
+    }
+
+    /// Resolve a meeting's explicitly selected route. The CLI must confirm that
+    /// its current subscription still offers the saved exact model.
+    pub async fn bind_selected_provider(
+        &self,
+        expected: &GrokBuildAnswerSettings,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Result<GrokBuildProvider, DesktopGrokBuildError> {
+        self.read_selected(expected)?;
+        self.require_available(&expected.model).await?;
+        let current = self.read_selected(expected)?;
+        Ok(self.provider(
+            configuration(&expected.model, &current.preferences.ai),
+            budget,
+        ))
+    }
+
+    /// Stop selecting the route in Freely. Other apps keep the CLI's login.
+    pub fn disconnect(
+        &self,
+        expected: &GrokBuildAnswerSettings,
+    ) -> Result<(), DesktopGrokBuildError> {
+        let mut writer = self.store.open_writer()?;
+        let mut current = self.read_selected(expected)?;
+        current.select_grok_build_answer(None)?;
+        writer.save(&current)?;
+        Ok(())
+    }
+
+    async fn require_available(&self, exact_model: &str) -> Result<(), DesktopGrokBuildError> {
+        if !GrokBuildAnswerSettings::supports_model(exact_model)
+            || !self
+                .models()
+                .await?
+                .iter()
+                .any(|model| model == exact_model)
+        {
+            return Err(GrokBuildError::ModelUnavailable.into());
+        }
+        Ok(())
+    }
+
+    fn read_selected(
+        &self,
+        expected: &GrokBuildAnswerSettings,
+    ) -> Result<DesktopSettings, DesktopGrokBuildError> {
+        let current = self.store.read_existing()?;
+        if current.grok_build_answer.as_ref() != Some(expected) {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
+        Ok(current)
+    }
+
+    fn provider(
+        &self,
+        config: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> GrokBuildProvider {
+        GrokBuildProvider::new(self.runtime.clone(), config, budget)
+    }
+}
+
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(25);
+const SAMPLE_MARKER: &str = "FREELY_READY";
+
+fn plan_models(account: GrokBuildAccount) -> Vec<String> {
+    let mut available = Vec::new();
+    for model in account.models {
+        if GrokBuildAnswerSettings::supports_model(&model) && !available.contains(&model) {
+            available.push(model);
+        }
+    }
+    available
+}
+
+fn configuration(model: &str, preferences: &AiPreferences) -> XaiConfiguration {
+    XaiConfiguration {
+        model: model.to_owned(),
+        // Some included plans fix these models to medium effort.
+        reasoning_effort: XaiReasoningEffort::Medium,
+        max_retries: 0,
+        ..XaiConfiguration::from(preferences)
+    }
+}
+
+fn same_routes(before: &DesktopSettings, current: &DesktopSettings) -> bool {
+    before.local_answer == current.local_answer
+        && before.api_answer == current.api_answer
+        && before.chatgpt_answer == current.chatgpt_answer
+        && before.grok_build_answer == current.grok_build_answer
+}
+
+async fn verify_sample(provider: &GrokBuildProvider) -> Result<(), DesktopGrokBuildError> {
+    let proof = tokio::time::timeout(SAMPLE_TIMEOUT, async {
+        let mut output = provider
+            .stream(LlmRequest::new(
+                "Reply with the specified marker only, without punctuation or explanation.",
+                "Reply with FREELY_READY.",
+                60,
+                "desktop-grok-build-test",
+            ))
+            .await?;
+        let mut answer = String::new();
+        while let Some(event) = output.recv().await {
+            match event? {
+                LlmEvent::TextDelta(text) if text.len() <= 256 - answer.len() => {
+                    answer.push_str(&text)
+                }
+                LlmEvent::Completed => return Ok(answer.trim() == SAMPLE_MARKER),
+                LlmEvent::TextDelta(_) | LlmEvent::Incomplete(_) => break,
+                _ => {}
+            }
+        }
+        Ok::<_, LlmError>(false)
+    })
+    .await;
+    provider.cancel_all().await;
+    match proof {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        _ => Err(DesktopGrokBuildError::VerificationFailed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_catalog_keeps_only_exact_listed_first_party_ids() {
+        let account = GrokBuildAccount::parse(
+            "You are logged in with grok.com.\nAvailable models:\n * claude-opus-5\n - auto\n - grok-4.7\n - GROK-4.6\n - composer-2.5\n - grok-4.7",
+        )
+        .unwrap();
+        assert_eq!(plan_models(account), ["grok-4.7", "composer-2.5"]);
+    }
+
+    #[test]
+    fn catalog_text_cannot_supply_the_subscription_status_line() {
+        let account = GrokBuildAccount::parse(
+            "You are logged in with an API key.\nAvailable models:\n * grok-4.7 (You are logged in with grok.com.)",
+        );
+        assert_eq!(account, Err(GrokBuildError::SignInRequired));
+    }
+}

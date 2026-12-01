@@ -195,7 +195,10 @@ pub struct GrokBuildAccount {
 
 impl GrokBuildAccount {
     pub fn parse(output: &str) -> Result<Self, GrokBuildError> {
-        if !output.contains("You are logged in with grok.com.") {
+        if !output
+            .lines()
+            .any(|line| line.trim() == "You are logged in with grok.com.")
+        {
             return Err(GrokBuildError::SignInRequired);
         }
         let models: Vec<String> = output
@@ -242,6 +245,28 @@ impl GrokBuildRuntime {
 
     pub fn installed() -> Result<Self, GrokBuildError> {
         Self::installed_in(PreferencesStore::default_directory().join("GrokRuns"))
+    }
+
+    /// Locate the default launcher placed by the official native installer.
+    /// Desktop setup never searches inherited PATH or launches an installer.
+    pub fn desktop_installation(temporary_root: PathBuf) -> Result<Self, GrokBuildError> {
+        let home = dirs::home_dir().ok_or(GrokBuildError::NotInstalled)?;
+        let config = home.join(".grok");
+        let filename = if cfg!(target_os = "windows") {
+            "grok.exe"
+        } else {
+            "grok"
+        };
+        let executable = config.join("bin").join(filename);
+        if !executable.is_file() {
+            return Err(GrokBuildError::NotInstalled);
+        }
+        let executable = fs::canonicalize(executable).map_err(|_| GrokBuildError::NotInstalled)?;
+        Ok(Self::new(
+            executable,
+            config.join("auth.json"),
+            temporary_root,
+        ))
     }
 
     pub fn installed_in(temporary_root: PathBuf) -> Result<Self, GrokBuildError> {
@@ -378,12 +403,17 @@ impl GrokBuildRuntime {
 
     /// Start the official client's subscription sign-in when the user selects Connect Grok.
     pub async fn sign_in(&self) -> Result<GrokBuildAccount, GrokBuildError> {
+        self.sign_in_with(&["login".into(), "--oauth".into()]).await
+    }
+
+    /// The current native CLI documents browser OAuth as the default for login.
+    pub async fn desktop_sign_in(&self) -> Result<GrokBuildAccount, GrokBuildError> {
+        self.sign_in_with(&["login".into()]).await
+    }
+
+    async fn sign_in_with(&self, args: &[String]) -> Result<GrokBuildAccount, GrokBuildError> {
         let code = self
-            .run_process(
-                &["login".into(), "--oauth".into()],
-                Duration::from_secs(600),
-                |_| Ok(()),
-            )
+            .run_process(args, Duration::from_secs(600), |_| Ok(()))
             .await?;
         self.invalidate_model_cache();
         if code != 0 {
