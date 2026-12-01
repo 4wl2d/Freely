@@ -496,6 +496,36 @@ async fn xai_transport_retries_temporaries_twice_and_rejects_unauthorized_immedi
 }
 
 #[tokio::test]
+async fn xai_does_not_retry_a_post_with_a_screen_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = local_provider(
+        &listener,
+        XaiConfiguration::default(),
+        Arc::new(SharedRequestBudget::default()),
+    );
+    let server = tokio::spawn(async move {
+        let mut socket = accept_responses_request(&listener).await;
+        write_http(&mut socket, 503, "", "", 0).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut request = LlmRequest::new("Instruction", "Context", 50, "fixture-session");
+        request.image = Some(LlmImage::new(
+            vec![137, 80, 78, 71, 13, 10, 26, 10],
+            LlmImageFormat::Png,
+        ));
+        let mut stream = provider.stream(request).await.unwrap();
+        assert_eq!(
+            stream.recv().await,
+            Some(Err(LlmError::Xai(XaiError::Server { status: 503 })))
+        );
+        assert_eq!(stream.recv().await, None);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn xai_cancel_all_stops_retry_backoff_and_active_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider = local_provider(

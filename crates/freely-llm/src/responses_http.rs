@@ -60,15 +60,16 @@ impl ResponsesHttp {
         budget: Arc<SharedRequestBudget>,
         protocol: ResponsesProtocol,
     ) -> Self {
-        let mut builder = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(2);
-        if protocol == ResponsesProtocol::OpenAi {
-            builder = builder.retry(reqwest::retry::never());
-        }
+            // The request owns retry policy, including one-time screen consent.
+            .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(2)
+            .build()
+            .expect("build rustls http2 client");
         Self {
             execution: ResponsesHttpExecution {
-                client: builder.build().expect("build rustls http2 client"),
+                client,
                 configuration,
                 budget,
                 starts: Arc::default(),
@@ -93,6 +94,11 @@ impl ResponsesHttp {
     ) -> Result<LlmEventStream, LlmError> {
         let execution = self.execution.clone();
         let detailed = request.detailed;
+        let max_retries = if request.image.is_some() {
+            0
+        } else {
+            execution.configuration.max_retries
+        };
         let scope = DiagnosticScope {
             session: request.diagnostic_session_id,
             request: Some(request.diagnostic_request_id),
@@ -107,7 +113,7 @@ impl ResponsesHttp {
                     _ = output.cancelled() => Err(LlmError::Cancelled),
                     result = async {
                         let bearer = authenticate.await?;
-                        execution.perform(body, &bearer, detailed, &scope, &output).await
+                        execution.perform(body, &bearer, detailed, max_retries, &scope, &output).await
                     } => result,
                 }
                 .map_err(|error| protocol.scope_error(error));
@@ -245,6 +251,7 @@ impl ResponsesHttpExecution {
         body: Vec<u8>,
         credential: &str,
         detailed: bool,
+        max_retries: usize,
         scope: &DiagnosticScope,
         output: &RequestOutput,
     ) -> Result<(), LlmError> {
@@ -266,7 +273,7 @@ impl ResponsesHttpExecution {
             .header("Cache-Control", "no-store")
             .body(body);
 
-        for attempt in 0..=config.max_retries {
+        for attempt in 0..=max_retries {
             output.check_cancelled()?;
             let now = Instant::now();
             if now >= deadline {
@@ -304,7 +311,7 @@ impl ResponsesHttpExecution {
             if let XaiError::RateLimited { retry_after } = err {
                 self.budget.backoff(retry_after.unwrap_or(2.0));
             }
-            if progress.emitted_text || attempt == config.max_retries || !is_retryable(&err) {
+            if progress.emitted_text || attempt == max_retries || !is_retryable(&err) {
                 return Err(err.into());
             }
             let jitter: f64 = rand::rng().random_range(0.8..=1.2);
