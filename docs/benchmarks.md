@@ -27,13 +27,17 @@ The clean raw result and minute log remain in `.cache/rust-migration/phase2/4h-c
 For the Mac headless growth gate, use the existing verified Parakeet model and two source fixtures with the release-profile benchmark.
 
 ```sh
-kb run project-cargo -- cargo-run --release --locked -p freely-desktop \
-  --features freely-mac-host/desktop-release --bin phase2_soak -- \
+MACOSX_DEPLOYMENT_TARGET=15.0 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+  cargo build --release --locked --target aarch64-apple-darwin -p freely-desktop \
+  --features freely-mac-host/desktop-release --bin phase2_soak
+
+caffeinate -i target/aarch64-apple-darwin/release/phase2_soak \
   --coreml-process --release-memory-gate \
   --corpus-dir .cache/redesign-soak-corpus \
   --output .cache/rust-migration/phase2/release-memory.json
 ```
 
+- Run the built binary directly so the four-hour measurement can outlast the build runner's one-hour timeout. Pass an absolute corpus path when running from a linked worktree.
 - The gate samples every 5 s over 14,490 s of paced audio. The two 60 s comparison windows start at 30 s and 14,430 s. Corresponding observations are four hours apart. The median summed RSS across the same host and worker must grow by less than 5%. Missing, zero or discontinuous process samples invalidate the gate.
 - The JSONL sidecar records fixture time and wall time, host RSS and physical footprint, available host allocator ledgers, worker PID, worker RSS and worker physical footprint. `--memory-trace` enables the same sidecar without the release growth gate. Legacy single-point summary fields remain available for comparison with old runs.
 - The Desktop profile verifies the same manifest and installed model path as Freely. The benchmark supplies fixture audio and launches its own Core ML worker using the production process implementation.
