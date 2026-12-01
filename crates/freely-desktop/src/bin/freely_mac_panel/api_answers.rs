@@ -433,18 +433,10 @@ async fn check_connection(
     credentials: DraftCredential,
     model: Option<String>,
 ) -> Finished {
-    let store = credentials.store();
-    let connection = DesktopApiAnswerConnection::new(provider, store.clone());
+    let connection = DesktopApiAnswerConnection::new(provider, credentials.store());
     let Some(model) = model else {
         return match tokio::time::timeout(Duration::from_secs(30), connection.models()).await {
-            Ok(Ok(mut models)) => {
-                // Redact credential echoes in this worker before model IDs reach the panel.
-                let Some(key) = store.load().ok().flatten() else {
-                    return Finished::Error(Failure::Key);
-                };
-                models.retain(|model| !model.contains(key.as_str()));
-                Finished::Catalog(models)
-            }
+            Ok(Ok(models)) => Finished::Catalog(models),
             _ => Finished::Error(Failure::Catalog),
         };
     };
