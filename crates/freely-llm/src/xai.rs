@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use crate::credentials::CredentialStoring;
 use crate::oauth::OAuthError;
 use crate::request::ResponsesRequest;
@@ -10,10 +13,30 @@ use crate::types::{
     XaiError, RESPONSES_ENDPOINT,
 };
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
 use url::{Host, Url};
+
+const LANGUAGE_MODELS_ENDPOINT: &str = "https://api.x.ai/v1/language-models";
+const MAX_CATALOG_BYTES: usize = 1_024 * 1_024;
+const MAX_CATALOG_MODELS: usize = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum XaiCatalogError {
+    #[error("The xAI model catalog requires an API-key connection.")]
+    ApiKeyRequired,
+    #[error("xAI returned an invalid language model catalog.")]
+    MalformedCatalog,
+    #[error("The xAI language model catalog request timed out.")]
+    TimedOut,
+    #[error(transparent)]
+    Provider(#[from] XaiError),
+}
 
 /// Persistent HTTP/2 TLS Responses API provider (`store: false`, zero cookies/caches/redirects).
 pub struct XaiResponsesProvider {
@@ -96,6 +119,64 @@ impl XaiResponsesProvider {
         }
     }
 
+    /// The selected API key's text-output language model IDs in provider order.
+    pub async fn models(&self) -> Result<Vec<String>, XaiCatalogError> {
+        let endpoint = Url::parse(LANGUAGE_MODELS_ENDPOINT).expect("fixed xAI catalog URL");
+        self.models_at(endpoint).await
+    }
+
+    async fn models_at(&self, endpoint: Url) -> Result<Vec<String>, XaiCatalogError> {
+        let CredentialSource::ApiKey(credentials) = &self.credentials else {
+            return Err(XaiCatalogError::ApiKeyRequired);
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let key = load_api_key(credentials.clone()).await?;
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .map_err(catalog_transport_error)?;
+            let mut response = client
+                .get(endpoint)
+                .bearer_auth(key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::CACHE_CONTROL, "no-store")
+                .send()
+                .await
+                .map_err(catalog_transport_error)?;
+            if response.status() != reqwest::StatusCode::OK {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok());
+                return Err(
+                    Self::http_error(response.status().as_u16(), retry_after, Utc::now()).into(),
+                );
+            }
+            if !response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+            {
+                return Err(XaiCatalogError::MalformedCatalog);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(catalog_transport_error)? {
+                if chunk.len() > MAX_CATALOG_BYTES - body.len() {
+                    return Err(XaiCatalogError::MalformedCatalog);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            decode_catalog(&body)
+        })
+        .await
+        .map_err(|_| XaiCatalogError::TimedOut)?
+    }
+
     pub fn http_error(status: u16, retry_after: Option<&str>, now: DateTime<Utc>) -> XaiError {
         responses_http::http_error(status, retry_after, now)
     }
@@ -132,6 +213,55 @@ impl XaiResponsesProvider {
             return Ok(());
         }
         Err(XaiError::InvalidConfiguration)
+    }
+}
+
+fn decode_catalog(body: &[u8]) -> Result<Vec<String>, XaiCatalogError> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<WireModel>,
+    }
+
+    #[derive(Deserialize)]
+    struct WireModel {
+        id: String,
+        output_modalities: Vec<String>,
+    }
+
+    let catalog: Catalog =
+        serde_json::from_slice(body).map_err(|_| XaiCatalogError::MalformedCatalog)?;
+    if catalog.models.len() > MAX_CATALOG_MODELS {
+        return Err(XaiCatalogError::MalformedCatalog);
+    }
+    let mut seen = HashSet::new();
+    if catalog.models.iter().any(|model| {
+        model.id.is_empty()
+            || model.id.len() > 128
+            || model.id.chars().any(char::is_control)
+            || !seen.insert(model.id.as_bytes())
+    }) {
+        return Err(XaiCatalogError::MalformedCatalog);
+    }
+    Ok(catalog
+        .models
+        .into_iter()
+        .filter(|model| {
+            model
+                .output_modalities
+                .iter()
+                .any(|modality| modality == "text")
+        })
+        .map(|model| model.id)
+        .collect())
+}
+
+fn catalog_transport_error(error: reqwest::Error) -> XaiCatalogError {
+    if error.is_timeout() {
+        XaiCatalogError::TimedOut
+    } else if error.is_connect() {
+        XaiError::Offline.into()
+    } else {
+        XaiError::Network.into()
     }
 }
 
