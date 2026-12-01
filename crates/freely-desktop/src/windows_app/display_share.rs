@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjectsEx,
     PeekMessageW, SetWindowPos, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_POSTMESSAGE,
     SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS, WM_HOTKEY,
-    WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
 };
 
 #[derive(Debug)]
@@ -274,6 +274,10 @@ unsafe extern "system" fn guard_reveal(
         return result;
     }
     if state.blocked.get() {
+        // GPUI's Windows monitor-disconnect handler can call ShowWindow directly.
+        if message == WM_DISPLAYCHANGE {
+            return LRESULT(0);
+        }
         if message == WM_SYSCOMMAND
             && matches!((wparam.0 & 0xfff0) as u32, SC_RESTORE | SC_MAXIMIZE)
         {

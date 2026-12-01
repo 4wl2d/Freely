@@ -71,6 +71,17 @@ impl Presentation {
         }
     }
 
+    pub(super) fn retire_for_display_share(&mut self, cx: &mut Context<SetupWindow>) {
+        self.picker = None;
+        if let Some(handle) = self.output.take() {
+            let _ = handle.update(cx, |output, window, _| {
+                // The owner hides all HWNDs after releasing its GPUI borrow.
+                output.clear_capture(window);
+                window.remove_window();
+            });
+        }
+    }
+
     pub(super) fn retain_approved_answer(
         &self,
         answer: &AnswerSlice,
@@ -102,6 +113,9 @@ pub(super) fn active_phase(phase: SessionPhase) -> bool {
 
 impl SetupWindow {
     fn presentation_meeting(&mut self) -> Option<&mut LiveMeeting> {
+        if self.display_ui_hidden() {
+            return None;
+        }
         self.desktop
             .as_mut()?
             .meeting
@@ -196,6 +210,19 @@ impl SetupWindow {
         live.presentation.output = Some(handle);
         cx.notify();
         cx.spawn(async move |parent, cx| {
+            let allowed = parent
+                .update(cx, |this, _| {
+                    this.presentation_meeting()
+                        .is_some_and(|meeting| meeting.presentation.output == Some(handle))
+                })
+                .unwrap_or(false);
+            if !allowed {
+                let _ = handle.update(cx, |output, window, _| {
+                    output.close(window);
+                    window.remove_window();
+                });
+                return;
+            }
             let native = handle
                 .update(cx, |_, window, _| {
                     hwnd(window).map(|hwnd| (hwnd, window.scale_factor()))
@@ -438,6 +465,10 @@ impl Output {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
+        self.clear_capture(window);
+    }
+
+    fn clear_capture(&mut self, window: &mut Window) {
         self.approved_answer = None;
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);

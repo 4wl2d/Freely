@@ -1,0 +1,411 @@
+use super::display_share::{self, RecoveryAction, RecoveryHotkeys, RevealGuard};
+use super::display_share_control::{
+    Command, ControlFailure, ControlRequest, DisplayShareControl, Reason, Reply, Status,
+};
+use super::SetupWindow;
+use anyhow::{bail, Result};
+use freely_platform_win::screen_capture::presentations_drained;
+use freely_storage::{DisplayShareMode, DisplayShareStore};
+use gpui::{AsyncApp, Context, WeakEntity, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+use tokio::sync::mpsc;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW,
+};
+
+pub(super) type SharedControl = Rc<RefCell<DisplayShareControl>>;
+
+pub(super) struct DisplayShareOwner {
+    control: SharedControl,
+    guard: Option<RevealGuard>,
+    shortcuts: Option<RecoveryHotkeys>,
+    hwnd: Option<HWND>,
+    pub(super) confirming: bool,
+    pub(super) notice: Option<PrivacyNotice>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PrivacyNotice {
+    SaveInProgress,
+    NativeUnavailable,
+    StorageUnavailable,
+}
+
+impl DisplayShareOwner {
+    pub(super) fn attach(
+        window: &Window,
+        control: SharedControl,
+        shortcuts: Option<RecoveryHotkeys>,
+    ) -> Self {
+        let mode = control.borrow().store().mode();
+        let hwnd = hwnd(window);
+        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, mode.is_hidden()).ok());
+        let notice = guard.is_none().then_some(PrivacyNotice::NativeUnavailable);
+        Self {
+            control,
+            guard,
+            shortcuts,
+            hwnd,
+            confirming: false,
+            notice,
+        }
+    }
+
+    fn mode(&self) -> DisplayShareMode {
+        self.control.borrow().store().mode()
+    }
+
+    pub(super) fn shortcuts_available(&self) -> bool {
+        self.shortcuts
+            .as_ref()
+            .is_some_and(RecoveryHotkeys::is_active)
+    }
+
+    pub(super) fn has_guard(&self) -> bool {
+        self.guard.is_some()
+    }
+}
+
+impl SetupWindow {
+    pub(super) fn display_ui_hidden(&self) -> bool {
+        self.display_share
+            .as_ref()
+            .is_some_and(|owner| owner.mode().is_hidden())
+    }
+
+    pub(super) fn confirm_display_privacy(&mut self, cx: &mut Context<Self>) {
+        let save_in_progress = self.save_in_progress();
+        if let Some(owner) = self
+            .display_share
+            .as_mut()
+            .filter(|owner| !owner.mode().is_hidden())
+        {
+            if save_in_progress {
+                owner.notice = Some(PrivacyNotice::SaveInProgress);
+            } else if owner.guard.is_some() {
+                owner.notice = None;
+                owner.confirming = true;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_display_privacy(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.display_share.as_mut() {
+            owner.confirming = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn begin_display_privacy(&mut self, cx: &mut Context<Self>) {
+        let save_in_progress = self.save_in_progress();
+        let Some(owner) = self.display_share.as_mut().filter(|owner| owner.confirming) else {
+            return;
+        };
+        if save_in_progress {
+            owner.notice = Some(PrivacyNotice::SaveInProgress);
+            cx.notify();
+            return;
+        }
+        let Some(guard) = &owner.guard else {
+            owner.notice = Some(PrivacyNotice::NativeUnavailable);
+            cx.notify();
+            return;
+        };
+        match owner.control.borrow_mut().store_mut().begin() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                owner.notice = Some(PrivacyNotice::StorageUnavailable);
+                cx.notify();
+                return;
+            }
+        }
+        guard.set_blocked(true);
+        owner.notice = None;
+        owner.confirming = false;
+        if let Some(live) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+        {
+            live.presentation.retire_for_display_share(cx);
+        }
+        // Native visibility changes can synchronously send window messages.
+        // Run them on the foreground after releasing GPUI's current App borrow.
+        cx.spawn(async move |view, cx| {
+            if view
+                .update(cx, |view, _| view.display_ui_hidden())
+                .unwrap_or(false)
+                && display_share::hide_owned_windows().is_err()
+            {
+                let _ = view.update(cx, |view, cx| {
+                    if let Some(owner) = view.display_share.as_mut() {
+                        owner.notice = Some(PrivacyNotice::NativeUnavailable);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_in_progress(&self) -> bool {
+        self.desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .is_some_and(|live| live.saving)
+    }
+
+    fn apply_privacy_command(
+        &mut self,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) -> Result<NativeStatus, ControlFailure> {
+        let dialog_open = self.save_in_progress();
+        let owner = self
+            .display_share
+            .as_mut()
+            .ok_or(ControlFailure::Unavailable)?;
+        let mut reveal = None;
+        match command {
+            Command::Status => {}
+            Command::Unlock => {
+                unlock(owner.control.borrow_mut().store_mut())?;
+                cx.notify();
+            }
+            Command::Show => {
+                let hwnd = owner.hwnd.ok_or(ControlFailure::Unavailable)?;
+                if owner.mode() != DisplayShareMode::AwaitingShow {
+                    return Err(ControlFailure::Rejected);
+                }
+                if let Some(guard) = &owner.guard {
+                    guard.set_blocked(false);
+                }
+                reveal = Some(hwnd);
+            }
+        }
+        Ok(NativeStatus {
+            mode: owner.mode(),
+            dialog_open,
+            guard_installed: owner.guard.is_some(),
+            reveal,
+        })
+    }
+}
+
+fn unlock(owner: &mut DisplayShareStore) -> Result<(), ControlFailure> {
+    if owner.mode() == DisplayShareMode::Inactive {
+        return Err(ControlFailure::Rejected);
+    }
+    owner.unlock().map_err(|_| ControlFailure::Unavailable)?;
+    Ok(())
+}
+
+pub(super) fn without_owner(command: Command, owner: &mut DisplayShareStore) -> Reply {
+    match command {
+        Command::Unlock => unlock(owner)?,
+        Command::Status => {}
+        Command::Show => return Err(ControlFailure::Rejected),
+    }
+    if owner.mode() == DisplayShareMode::Active {
+        // A stored mode alone cannot certify readiness.
+        return Err(ControlFailure::Unavailable);
+    }
+    Ok(status(owner.mode(), false, awaiting_show(owner.mode()), 0))
+}
+
+pub(super) fn report_reply(reply: Reply) -> Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &reply)?;
+    output.write_all(b"\n")?;
+    if let Err(failure) = reply {
+        bail!("Display sharing command failed ({failure:?})");
+    }
+    Ok(())
+}
+
+pub(super) fn recovery_hotkeys() -> (
+    Option<RecoveryHotkeys>,
+    Option<mpsc::Receiver<RecoveryAction>>,
+) {
+    match RecoveryHotkeys::register() {
+        Ok((hotkeys, keys)) => (Some(hotkeys), Some(keys)),
+        Err(_) => (None, None),
+    }
+}
+
+pub(super) fn listen(
+    requests: Option<mpsc::Receiver<ControlRequest>>,
+    keys: Option<mpsc::Receiver<RecoveryAction>>,
+    cx: &Context<SetupWindow>,
+) {
+    if let Some(mut requests) = requests {
+        cx.spawn(async move |view, cx| {
+            while let Some(request) = requests.recv().await {
+                if !request.reply.is_closed() {
+                    let result = complete_command(&view, cx, request.command);
+                    let _ = request.reply.send(result);
+                }
+            }
+        })
+        .detach();
+    }
+    if let Some(mut keys) = keys {
+        cx.spawn(async move |view, cx| {
+            while let Some(action) = keys.recv().await {
+                let command = match action {
+                    RecoveryAction::Unlock => Command::Unlock,
+                    RecoveryAction::Show => Command::Show,
+                };
+                let _ = complete_command(&view, cx, command);
+            }
+            let _ = view.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+}
+
+fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: Command) -> Reply {
+    let mut native = view
+        .update(cx, |view, cx| view.apply_privacy_command(command, cx))
+        .map_err(|_| ControlFailure::Unavailable)??;
+    if let Some(hwnd) = native.reveal {
+        let result = show_panel(hwnd).and_then(|()| {
+            view.update(cx, |view, cx| {
+                let owner = view
+                    .display_share
+                    .as_mut()
+                    .ok_or(ControlFailure::Unavailable)?;
+                if !owner
+                    .control
+                    .borrow_mut()
+                    .store_mut()
+                    .show()
+                    .map_err(|_| ControlFailure::Unavailable)?
+                {
+                    return Err(ControlFailure::Rejected);
+                }
+                owner.notice = None;
+                cx.notify();
+                Ok(())
+            })
+            .map_err(|_| ControlFailure::Unavailable)?
+        });
+        if let Err(error) = result {
+            let _ = view.update(cx, |view, _| {
+                if let Some(guard) = view
+                    .display_share
+                    .as_ref()
+                    .and_then(|owner| owner.guard.as_ref())
+                {
+                    guard.set_blocked(true);
+                }
+            });
+            let _ = display_share::hide_owned_windows();
+            return Err(error);
+        }
+        native.mode = DisplayShareMode::Inactive;
+    } else if command == Command::Unlock {
+        display_share::hide_owned_windows().map_err(|_| ControlFailure::Unavailable)?;
+    }
+    native.verify()
+}
+
+struct NativeStatus {
+    mode: DisplayShareMode,
+    dialog_open: bool,
+    guard_installed: bool,
+    reveal: Option<HWND>,
+}
+
+impl NativeStatus {
+    fn verify(&self) -> Reply {
+        if self.mode == DisplayShareMode::Active && !self.guard_installed {
+            return Err(ControlFailure::Unavailable);
+        }
+        let reason = if self.mode == DisplayShareMode::Active {
+            if self.dialog_open {
+                Some(Reason::DialogOpen)
+            } else if !presentations_drained() {
+                Some(Reason::PresentationDraining)
+            } else {
+                match display_share::verify_hidden() {
+                    Ok(()) => return Ok(status(self.mode, true, None, 0)),
+                    Err(display_share::DisplayShareError::WindowsStillVisible { count }) => {
+                        return Ok(status(self.mode, false, Some(Reason::WindowVisible), count));
+                    }
+                    Err(_) => return Err(ControlFailure::Unavailable),
+                }
+            }
+        } else {
+            awaiting_show(self.mode)
+        };
+        let count =
+            display_share::visible_owned_window_count().map_err(|_| ControlFailure::Unavailable)?;
+        Ok(status(self.mode, false, reason, count))
+    }
+}
+
+fn awaiting_show(mode: DisplayShareMode) -> Option<Reason> {
+    (mode == DisplayShareMode::AwaitingShow).then_some(Reason::AwaitingShow)
+}
+
+fn status(mode: DisplayShareMode, ready: bool, reason: Option<Reason>, count: usize) -> Status {
+    Status {
+        mode,
+        active: mode == DisplayShareMode::Active,
+        ready,
+        reason,
+        visible_windows: u32::try_from(count).unwrap_or(u32::MAX),
+    }
+}
+
+fn show_panel(hwnd: HWND) -> Result<(), ControlFailure> {
+    // Called on GPUI's foreground outside the App borrow.
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut bounds) }.map_err(|_| ControlFailure::Unavailable)?;
+    let mut flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+    let (x, y) = if unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) }
+        .0
+        .is_null()
+    {
+        // While locked we suppress the GPUI monitor-change handler that reveals
+        // hidden windows. Recover a usable location only on explicit Show.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.0.is_null() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err(ControlFailure::Unavailable);
+        }
+        (info.rcWork.left, info.rcWork.top)
+    } else {
+        flags |= SWP_NOMOVE;
+        (0, 0)
+    };
+    unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, flags) }
+        .map_err(|_| ControlFailure::Unavailable)?;
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return Err(ControlFailure::Unavailable);
+    }
+    Ok(())
+}
+
+fn hwnd(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}

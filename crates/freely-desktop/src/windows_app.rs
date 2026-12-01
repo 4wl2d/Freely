@@ -1,5 +1,8 @@
 mod answer_setup;
 mod capture;
+mod display_share;
+mod display_share_control;
+mod display_share_owner;
 mod hotkey;
 mod presentation;
 mod session;
@@ -10,6 +13,8 @@ mod view;
 
 use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
+use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
+use display_share_owner::{DisplayShareOwner, SharedControl};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
@@ -18,7 +23,9 @@ use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
     run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
 };
-use freely_storage::{DesktopSettings, DesktopSettingsStore, SystemAudioScope};
+use freely_storage::{
+    DesktopSettings, DesktopSettingsStore, DisplayShareStore, PreferencesError, SystemAudioScope,
+};
 use freely_stt::ModelInstallError;
 use gpui::{
     point, prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, Entity, Pixels,
@@ -51,14 +58,14 @@ const MIN_PANEL_HEIGHT: Pixels = px(280.0);
 pub fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let result = match args.next() {
-        None => run(None).inspect_err(show_startup_error),
+        None => launch(None),
         Some(flag) if flag == "--smoke-test" => (|| {
             let output = PathBuf::from(args.next().context("missing smoke result path")?);
             if args.next().is_some() || !output.is_absolute() || output.file_name().is_none() {
                 bail!("--smoke-test requires exactly one absolute result path");
             }
             let _deadline = smoke::start_deadline()?;
-            run(Some(output))
+            launch(Some(output))
         })(),
         Some(flag) if flag == ORT_WORKER_FLAG => (|| {
             let root = PathBuf::from(args.next().context("missing speech model path")?);
@@ -67,6 +74,15 @@ pub fn main() -> ExitCode {
             }
             run_ort_worker(root).context("running local speech worker")
         })(),
+        Some(flag) if flag == "--display-share-status" => {
+            headless_privacy_command(PrivacyCommand::Status, args.next())
+        }
+        Some(flag) if flag == "--end-display-share" => {
+            headless_privacy_command(PrivacyCommand::Unlock, args.next())
+        }
+        Some(flag) if flag == "--show" => {
+            headless_privacy_command(PrivacyCommand::Show, args.next())
+        }
         Some(_) => Err(anyhow::anyhow!("unrecognized startup argument")),
     };
     match result {
@@ -93,8 +109,53 @@ fn show_startup_error(error: &anyhow::Error) {
     }
 }
 
-fn run(smoke_output: Option<PathBuf>) -> Result<()> {
+fn launch(smoke_output: Option<PathBuf>) -> Result<()> {
+    let directory = DesktopSettingsStore::default_directory()?;
+    let owner = match DisplayShareStore::open(&directory) {
+        Ok(owner) => owner,
+        Err(PreferencesError::SettingsInUse) if smoke_output.is_none() => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if smoke_output.is_some() && owner.mode().is_hidden() {
+        bail!("Display sharing prevents the visible Windows smoke test");
+    }
+    run(smoke_output, &directory, owner)
+}
+
+fn headless_privacy_command(
+    command: PrivacyCommand,
+    extra: Option<std::ffi::OsString>,
+) -> Result<()> {
+    if extra.is_some() {
+        bail!("Unexpected display sharing command argument");
+    }
+    let directory = DesktopSettingsStore::default_directory()?;
+    match DisplayShareStore::open(&directory) {
+        Ok(mut owner) => {
+            if matches!(command, PrivacyCommand::Show) {
+                if !owner.show()? {
+                    return display_share_owner::report_reply(Err(
+                        display_share_control::ControlFailure::Rejected,
+                    ));
+                }
+                return run(None, &directory, owner);
+            }
+            display_share_owner::report_reply(display_share_owner::without_owner(
+                command, &mut owner,
+            ))
+        }
+        Err(PreferencesError::SettingsInUse) => {
+            let runtime = Builder::new_current_thread().enable_all().build()?;
+            let reply = runtime.block_on(display_share_control::request(&directory, command))?;
+            display_share_owner::report_reply(reply)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore) -> Result<()> {
     let is_smoke = smoke_output.is_some();
+    let visible = !owner.mode().is_hidden();
     let runtime = if is_smoke {
         None
     } else {
@@ -108,7 +169,27 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
     let desktop = runtime
         .as_ref()
         .map(|runtime| Desktop::load(runtime.handle().clone()))
-        .transpose()?;
+        .transpose()
+        .inspect_err(|error| {
+            if visible && !is_smoke {
+                show_startup_error(error);
+            }
+        })?;
+    // Keep the owner lease alive through window and runtime teardown.
+    let mut smoke_owner = None;
+    let (control, requests) = if let Some(runtime) = &runtime {
+        let (control, requests) = DisplayShareControl::bind(directory, owner, runtime.handle())?;
+        (Some(Rc::new(RefCell::new(control))), Some(requests))
+    } else {
+        smoke_owner = Some(owner);
+        (None, None)
+    };
+    let launch_control = control.clone();
+    let (recovery, keys) = if is_smoke {
+        (None, None)
+    } else {
+        display_share_owner::recovery_hotkeys()
+    };
     let outcome = Rc::new(RefCell::new(None));
     let launch_outcome = Rc::clone(&outcome);
     Application::new().run(move |cx| {
@@ -121,11 +202,16 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
                 ..Default::default()
             }),
             window_min_size: Some(size(MIN_WIDTH, COMPACT_SIZE.height)),
+            show: visible,
+            focus: visible,
             ..Default::default()
         };
         let handle = match cx.open_window(options, |window, cx| {
             let handle = Window::window_handle(window);
-            let view = cx.new(|cx| SetupWindow::new(desktop, handle, cx));
+            let privacy = launch_control
+                .map(|control: SharedControl| DisplayShareOwner::attach(window, control, recovery));
+            let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
+            view.update(cx, |_, cx| display_share_owner::listen(requests, keys, cx));
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 weak.update(cx, |view, cx| view.may_close(window, cx))
@@ -141,6 +227,20 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
                 return;
             }
         };
+        if !visible
+            && !handle.read(cx).is_ok_and(|view| {
+                view.display_share
+                    .as_ref()
+                    .is_some_and(DisplayShareOwner::has_guard)
+            })
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            *launch_outcome.borrow_mut() = Some(Err(anyhow::anyhow!(
+                "Could not install the hidden Windows reveal guard"
+            )));
+            cx.quit();
+            return;
+        }
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {
                 let result = smoke::run(handle, cx, &output).await;
@@ -153,11 +253,22 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
     if let Some(runtime) = runtime {
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
-    match outcome.take() {
+    let result = match outcome.take() {
         Some(result) => result,
         None if is_smoke => Err(anyhow::anyhow!("window closed before smoke verification")),
         None => Ok(()),
+    };
+    if !is_smoke
+        && control
+            .as_ref()
+            .is_some_and(|control| !control.borrow().store().mode().is_hidden())
+    {
+        if let Err(error) = &result {
+            show_startup_error(error);
+        }
     }
+    drop(smoke_owner);
+    result
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -315,12 +426,18 @@ struct SetupWindow {
     answer_setup: Option<answer_setup::AnswerSetup>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
+    display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
     expanded_size: Size<Pixels>,
 }
 
 impl SetupWindow {
-    fn new(desktop: Option<Desktop>, window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
+    fn new(
+        desktop: Option<Desktop>,
+        window: AnyWindowHandle,
+        display_share: Option<DisplayShareOwner>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
             desktop,
@@ -328,6 +445,7 @@ impl SetupWindow {
             answer_setup: None,
             speech_setup: None,
             speech_consent: None,
+            display_share,
             smoke_color,
             expanded_size: PANEL_SIZE,
         };
@@ -363,6 +481,9 @@ impl SetupWindow {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.display_ui_hidden() {
+            return false;
+        }
         let Some(desktop) = self.desktop.as_mut() else {
             return true;
         };
@@ -516,6 +637,9 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if self.speech_consent.is_none() {
             self.start_confirmed_meeting(None, window, cx);
         }
@@ -539,6 +663,9 @@ impl SetupWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if self.answer_setup.is_some() || self.speech_setup.is_some() {
             return;
         }
@@ -722,7 +849,7 @@ impl SetupWindow {
                             if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
                                 return false;
                             }
-                            if !active.confirm_end {
+                            if !active.confirm_end && !this.display_ui_hidden() {
                                 this.show_hint(window, cx);
                                 window.activate_window();
                             }
@@ -794,6 +921,9 @@ impl SetupWindow {
     }
 
     fn expand_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if let Some(active) = self
             .desktop
             .as_mut()
@@ -807,6 +937,9 @@ impl SetupWindow {
     }
 
     fn collapse_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if let Some(active) = self
             .desktop
             .as_mut()
@@ -821,6 +954,9 @@ impl SetupWindow {
     }
 
     fn show_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         let Some(active) = self
             .desktop
             .as_ref()
@@ -981,6 +1117,9 @@ impl SetupWindow {
     }
 
     fn offer_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if let Some(active) = self
             .desktop
             .as_mut()
@@ -995,6 +1134,9 @@ impl SetupWindow {
     }
 
     fn continue_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
         if let Some(desktop) = self.desktop.as_mut() {
             if let Some(active) = desktop.meeting.as_mut().filter(|meeting| !meeting.saving) {
                 active.confirm_end = false;
@@ -1014,6 +1156,9 @@ impl SetupWindow {
         end_after: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.display_ui_hidden() {
+            return;
+        }
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };

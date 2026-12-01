@@ -1,4 +1,5 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
+use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::presentation::{self, active_phase, completed_answer};
 use super::speech_setup::{SpeechConsent, SpeechSetup};
 use super::{
@@ -179,10 +180,14 @@ impl Render for SetupWindow {
         let compact = live.is_some_and(LiveMeeting::is_compact);
         let confirming_end = live.is_some_and(|live| live.confirm_end);
 
-        let screen = match (self.desktop.as_ref(), live) {
-            (_, Some(live)) if compact => render_compact_meeting(live, style, cx),
-            (Some(desktop), _) => render_desktop(desktop, self, style, cx),
-            (None, _) => div()
+        let hidden = self.display_ui_hidden();
+        let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
+        let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
+            (true, _, _, _) => div(),
+            (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
+            (_, _, _, Some(live)) if compact => render_compact_meeting(live, style, cx),
+            (_, _, Some(desktop), _) => render_desktop(desktop, self, style, cx),
+            _ => div()
                 .child(
                     div()
                         .text_xl()
@@ -191,6 +196,17 @@ impl Render for SetupWindow {
                 )
                 .child(style.muted("Speech is local by default. Capture is off.")),
         };
+        let privacy_action = !hidden
+            && !compact
+            && !confirming_end
+            && confirmation.is_none()
+            && self.answer_setup.is_none()
+            && self.speech_setup.is_none()
+            && self.speech_consent.is_none()
+            && self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| !desktop.stopping);
 
         div()
             .relative()
@@ -219,6 +235,30 @@ impl Render for SetupWindow {
                         live.filter(|_| !compact && !confirming_end),
                         |panel, live| panel.track_scroll(&live.panel_scroll),
                     )
+                    .when_some(
+                        self.display_share.as_ref().filter(|_| privacy_action),
+                        |panel, owner| {
+                            panel.child(
+                                div()
+                                    .mb_3()
+                                    .child(style.control(
+                                        cx,
+                                        "display-privacy-confirm",
+                                        style.t(
+                                            "Hide Freely for full-display sharing",
+                                            "Скрыть Freely для показа всего экрана",
+                                        ),
+                                        false,
+                                        SetupWindow::confirm_display_privacy,
+                                    ))
+                                    .when_some(owner.notice, |control, notice| {
+                                        control.child(
+                                            style.muted(display_privacy_notice(style, notice)),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                     .child(screen)
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "tab" {
@@ -243,6 +283,73 @@ impl Render for SetupWindow {
                 )
             })
     }
+}
+
+fn display_privacy_notice(style: Style, notice: PrivacyNotice) -> &'static str {
+    match notice {
+        PrivacyNotice::SaveInProgress => style.t(
+            "Finish saving before hiding Freely.",
+            "Завершите сохранение перед скрытием Freely.",
+        ),
+        PrivacyNotice::NativeUnavailable => style.t(
+            "Windows could not verify that Freely can stay hidden.",
+            "Windows не подтвердила, что Freely может оставаться скрытым.",
+        ),
+        PrivacyNotice::StorageUnavailable => style.t(
+            "Freely could not save the display sharing lock.",
+            "Не удалось сохранить блокировку показа экрана.",
+        ),
+    }
+}
+
+fn render_display_share_confirmation(
+    owner: &DisplayShareOwner,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    style
+        .box_()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(style.t(
+            "Hide Freely for full-display sharing?",
+            "Скрыть Freely для показа всего экрана?",
+        )))
+        .child(style.muted(style.t(
+            "Freely closes its Presentation window and hides this panel. Your meeting keeps running.",
+            "Freely закроет окно Presentation и скроет панель. Встреча продолжится.",
+        )))
+        .when(owner.shortcuts_available(), |card| {
+            card.child(style.muted(style.t(
+                "After sharing ends, press Ctrl+Alt+Shift+F8 to unlock, then Ctrl+Alt+Shift+F9 to show Freely.",
+                "После показа нажмите Ctrl+Alt+Shift+F8 для разблокировки, затем Ctrl+Alt+Shift+F9 для открытия Freely.",
+            )))
+        })
+        .child(style.muted(style.t(
+            "You can also use End Freely Display Sharing and then Show Freely in the Start menu.",
+            "Также можно выбрать «End Freely Display Sharing», затем «Show Freely» в меню «Пуск».",
+        )))
+        .when_some(owner.notice, |card, notice| {
+            card.child(style.muted(display_privacy_notice(style, notice)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(style.control(
+                    cx,
+                    "display-privacy-begin",
+                    style.t("Hide Freely", "Скрыть Freely"),
+                    true,
+                    SetupWindow::begin_display_privacy,
+                ))
+                .child(style.control(
+                    cx,
+                    "display-privacy-cancel",
+                    style.t("Cancel", "Отмена"),
+                    false,
+                    SetupWindow::cancel_display_privacy,
+                )),
+        )
 }
 
 fn render_desktop(
