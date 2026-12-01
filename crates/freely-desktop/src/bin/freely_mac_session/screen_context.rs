@@ -11,7 +11,7 @@ use freely_platform_mac::screen_capture::{
     screen_capture_authorized, shareable_screen_sources, ScreenCaptureError, ScreenSourceId,
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     future::{pending, Future},
     pin::Pin,
     sync::Arc,
@@ -22,16 +22,23 @@ use tokio::sync::oneshot;
 const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_SOURCES: usize = 96;
 const MAX_QUESTION_UTF16: usize = 32 * 1024;
+// Matches the minimum edge that ScreenCaptureKit's native geometry accepts.
+const MIN_REGION_EDGE_POINTS: u32 = 8;
 
 struct PreviewTicket {
     id: VisualSnapshotId,
     wire_id: String,
 }
 
+enum PreviewApproval {
+    OneFrame,
+    Automatic,
+}
+
 struct OwnedPanel {
     revision: u64,
     last_request: u64,
-    sources: HashSet<String>,
+    sources: HashMap<String, Option<[u32; 2]>>,
     preview: Option<PreviewTicket>,
     selected: bool,
 }
@@ -157,13 +164,17 @@ impl ScreenContextSession {
                 display_crop,
             } => {
                 self.revoke(coordinator);
-                if !self
+                let display_size_points = self
                     .panel
                     .as_ref()
                     .expect("claimed panel")
                     .sources
-                    .contains(&source_id)
-                {
+                    .get(&source_id)
+                    .copied();
+                let Some(display_size_points) = display_size_points else {
+                    return Some(target.reply(Err(ScreenContextFailure::SourceUnavailable)));
+                };
+                if !allows_crop(display_size_points, display_crop) {
                     return Some(target.reply(Err(ScreenContextFailure::SourceUnavailable)));
                 }
                 let intent = coordinator.prepare_screen_selection(Some(ScreenSelection {
@@ -187,6 +198,12 @@ impl ScreenContextSession {
                 question,
             } => {
                 let result = self.send_once(coordinator, &preview_id, &question);
+                return Some(target.reply(result));
+            }
+            ScreenContextAction::EnableAutomatic { preview_id } => {
+                let result = self
+                    .approve_preview(coordinator, &preview_id, PreviewApproval::Automatic)
+                    .map(|()| ScreenContextData::AutomaticEnabled);
                 return Some(target.reply(result));
             }
             ScreenContextAction::Revoke => {
@@ -230,7 +247,7 @@ impl ScreenContextSession {
         self.panel = Some(OwnedPanel {
             revision,
             last_request: request_id,
-            sources: HashSet::new(),
+            sources: HashMap::new(),
             preview: None,
             selected: false,
         });
@@ -247,6 +264,17 @@ impl ScreenContextSession {
         if question.is_empty() || question.encode_utf16().count() > MAX_QUESTION_UTF16 {
             return Err(ScreenContextFailure::EmptyQuestion);
         }
+        self.approve_preview(coordinator, preview_id, PreviewApproval::OneFrame)?;
+        coordinator.answer_now(question, true, false);
+        Ok(ScreenContextData::Sent)
+    }
+
+    fn approve_preview(
+        &mut self,
+        coordinator: &SessionCoordinator,
+        preview_id: &str,
+        approval: PreviewApproval,
+    ) -> Result<(), ScreenContextFailure> {
         let Some(panel) = self.panel.as_mut() else {
             return Err(ScreenContextFailure::Stale);
         };
@@ -267,11 +295,21 @@ impl ScreenContextSession {
             self.revoke(coordinator);
             return Err(ScreenContextFailure::PermissionRequired);
         }
-        if let Err(error) = self.capture.confirm_one_frame(ticket.id, recipient) {
+        let (confirmation, mode) = match approval {
+            PreviewApproval::OneFrame => (
+                self.capture.confirm_one_frame(ticket.id, recipient),
+                ScreenContextMode::Manual,
+            ),
+            PreviewApproval::Automatic => (
+                self.capture.confirm_automatic(ticket.id, recipient),
+                ScreenContextMode::Automatic,
+            ),
+        };
+        if let Err(error) = confirmation {
             self.revoke(coordinator);
             return Err(context_failure(error));
         }
-        let intent = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+        let intent = coordinator.prepare_screen_consent(mode);
         if !coordinator.commit_screen_intent(intent)
             || !matches!(
                 coordinator.phase(),
@@ -281,8 +319,7 @@ impl ScreenContextSession {
             self.revoke(coordinator);
             return Err(ScreenContextFailure::Stale);
         }
-        coordinator.answer_now(question, true, false);
-        Ok(ScreenContextData::Sent)
+        Ok(())
     }
 
     pub(super) async fn next_work(&mut self) -> Result<CompletedWork, ScreenContextFailure> {
@@ -314,7 +351,10 @@ impl ScreenContextSession {
             .filter(|panel| panel.revision == target.panel_revision)?;
         let result = result.and_then(|completed| match completed {
             CompletedWork::Sources(sources) => {
-                panel.sources = sources.iter().map(|source| source.id.clone()).collect();
+                panel.sources = sources
+                    .iter()
+                    .map(|source| (source.id.clone(), source.display_size_points))
+                    .collect();
                 Ok(ScreenContextData::Sources(sources))
             }
             CompletedWork::PermissionGranted => Ok(ScreenContextData::PermissionGranted),
@@ -433,23 +473,56 @@ async fn list_sources() -> Result<CompletedWork, ScreenContextFailure> {
     let sources = shareable_screen_sources().await.map_err(native_failure)?;
     let sources = sources
         .into_iter()
-        .take(MAX_SOURCES)
-        .map(|source| {
+        .filter_map(|source| {
             let is_display = matches!(source.id, ScreenSourceId::Display { .. });
+            let display_size_points = if is_display {
+                Some(whole_point_extents([
+                    source.width_points,
+                    source.height_points,
+                ])?)
+            } else {
+                None
+            };
             let mut label = source
                 .window_title
                 .filter(|title| !title.trim().is_empty())
                 .or(source.application_name)
                 .unwrap_or_else(|| format!("{} × {}", source.width_points, source.height_points));
             label.retain(|character| !character.is_control());
-            ScreenContextSource {
+            Some(ScreenContextSource {
                 id: source.id.to_string(),
                 label: label.chars().take(160).collect(),
                 is_display,
-            }
+                display_size_points,
+            })
         })
+        .take(MAX_SOURCES)
         .collect();
     Ok(CompletedWork::Sources(sources))
+}
+
+fn whole_point_extents(native_points: [f64; 2]) -> Option<[u32; 2]> {
+    let bounds = f64::from(MIN_REGION_EDGE_POINTS)..=f64::from(u32::MAX);
+    native_points
+        .iter()
+        .all(|points| bounds.contains(points))
+        .then(|| native_points.map(|points| points.floor() as u32))
+}
+
+fn allows_crop(display_size_points: Option<[u32; 2]>, crop: Option<[i32; 4]>) -> bool {
+    crop.is_none_or(|crop| {
+        let Some([display_width, display_height]) = display_size_points else {
+            return false;
+        };
+        // Widen first so rejected IPC coordinates cannot overflow their sums.
+        let [x, y, width, height] = crop.map(i64::from);
+        x >= 0
+            && y >= 0
+            && width >= i64::from(MIN_REGION_EDGE_POINTS)
+            && height >= i64::from(MIN_REGION_EDGE_POINTS)
+            && x + width <= i64::from(display_width)
+            && y + height <= i64::from(display_height)
+    })
 }
 
 fn context_failure(error: ScreenContextError) -> ScreenContextFailure {
@@ -468,5 +541,33 @@ pub(super) fn native_failure(error: ScreenCaptureError) -> ScreenContextFailure 
         | ScreenCaptureError::InvalidRegion
         | ScreenCaptureError::SourceUnavailable => ScreenContextFailure::SourceUnavailable,
         _ => ScreenContextFailure::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allows_crop, whole_point_extents};
+
+    #[test]
+    fn display_extents_stay_in_logical_points_and_round_inward() {
+        assert_eq!(whole_point_extents([1512.75, 982.5]), Some([1512, 982]));
+        assert_eq!(whole_point_extents([f64::NAN, 982.0]), None);
+        assert_eq!(whole_point_extents([1512.0, f64::INFINITY]), None);
+        assert_eq!(whole_point_extents([7.99, 982.0]), None);
+    }
+
+    #[test]
+    fn a_crop_requires_a_display_and_fits_entirely_inside_its_listed_extents() {
+        let display = Some([1512, 982]);
+        assert!(allows_crop(None, None));
+        assert!(allows_crop(display, None));
+        assert!(allows_crop(display, Some([1504, 974, 8, 8])));
+        assert!(allows_crop(display, Some([0, 0, 1512, 982])));
+        assert!(!allows_crop(None, Some([0, 0, 8, 8])));
+        assert!(!allows_crop(display, Some([-1, 0, 8, 8])));
+        assert!(!allows_crop(display, Some([0, 0, 7, 8])));
+        assert!(!allows_crop(display, Some([1505, 974, 8, 8])));
+        assert!(!allows_crop(display, Some([0, 975, 8, 8])));
+        assert!(!allows_crop(display, Some([i32::MAX, 0, i32::MAX, 8])));
     }
 }
