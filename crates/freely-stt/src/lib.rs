@@ -1,5 +1,7 @@
 pub mod installer;
 pub mod tdt;
+#[cfg(feature = "whisper")]
+pub mod whisper_cpp;
 pub mod whisper_models;
 pub mod worker;
 
