@@ -37,6 +37,7 @@ freely-storage = { path = "../freely-storage" }
 freely-llm = { path = "../freely-llm" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
 windows = { workspace = true, features = [
     "Win32_Devices_FunctionDiscovery",

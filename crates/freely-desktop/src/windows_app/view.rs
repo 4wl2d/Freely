@@ -6,6 +6,7 @@ use super::backdrop::{Backdrop, OPACITIES};
 use super::chatgpt_settings;
 use super::context_settings::{self, ContextSettings};
 use super::contrast::Palette;
+use super::diagnostics;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
 use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
@@ -541,6 +542,9 @@ fn render_desktop(
         .flex_col()
         .gap_3()
         .child(content)
+        .when(view.diagnostics_visible(), |column| {
+            column.child(diagnostics::render(view, style, cx))
+        })
         .when(
             desktop.meeting.is_none()
                 && !desktop.stopping

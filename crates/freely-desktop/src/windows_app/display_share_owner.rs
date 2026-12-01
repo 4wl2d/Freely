@@ -222,11 +222,13 @@ impl SetupWindow {
         cx.notify();
     }
 
-    fn native_dialog_open(&self) -> bool {
-        self.desktop
-            .as_ref()
-            .and_then(|desktop| desktop.meeting.as_ref())
-            .is_some_and(|live| live.saving || live.screen_control.picking())
+    pub(super) fn native_dialog_open(&self) -> bool {
+        self.diagnostic_export.busy()
+            || self
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.meeting.as_ref())
+                .is_some_and(|live| live.saving || live.screen_control.picking())
     }
 
     fn apply_privacy_command(

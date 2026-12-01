@@ -6,6 +6,7 @@ mod chatgpt_settings;
 mod context_settings;
 mod contrast;
 mod data_cleanup;
+mod diagnostics;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
@@ -680,6 +681,7 @@ impl Desktop {
 
 struct SetupWindow {
     accessibility: Option<Rc<accessibility::Bridge>>,
+    diagnostic_export: diagnostics::Export,
     translucent_backdrop: bool,
     desktop: Option<Desktop>,
     window: AnyWindowHandle,
@@ -708,6 +710,7 @@ impl SetupWindow {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
             accessibility: None,
+            diagnostic_export: diagnostics::Export::Idle,
             translucent_backdrop: false,
             desktop,
             window,
@@ -757,7 +760,7 @@ impl SetupWindow {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.diagnostic_export.busy() {
             return false;
         }
         let Some(desktop) = self.desktop.as_mut() else {
@@ -1005,7 +1008,7 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() || self.speech_consent.is_some() {
+        if self.display_ui_hidden() || self.speech_consent.is_some() || self.native_dialog_open() {
             return;
         }
         let Some(context) = self.meeting_context_draft.as_ref().map_or_else(
@@ -1035,6 +1038,9 @@ impl SetupWindow {
     }
 
     fn confirm_speech_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_dialog_open() {
+            return;
+        }
         if let Some(PendingSpeechStart { consent, context }) = self.speech_consent.take() {
             self.start_confirmed_meeting(Some(consent), None, context, window, cx);
             cx.notify();
@@ -1142,7 +1148,10 @@ impl SetupWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.display_ui_hidden() || self.hint_shortcut_editor.is_some() {
+        if self.display_ui_hidden()
+            || self.hint_shortcut_editor.is_some()
+            || self.native_dialog_open()
+        {
             return;
         }
         if self.answer_setup.is_some()
@@ -1750,7 +1759,7 @@ impl SetupWindow {
         end_after: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.native_dialog_open() {
             return;
         }
         let Some(desktop) = self.desktop.as_mut() else {

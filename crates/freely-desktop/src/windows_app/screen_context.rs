@@ -153,7 +153,7 @@ impl SetupWindow {
     }
 
     pub(super) fn choose_screen_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.native_dialog_open() {
             return;
         }
         let Some(hwnd) = screen_picker_owner(window) else {
