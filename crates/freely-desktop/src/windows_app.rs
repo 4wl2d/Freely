@@ -341,7 +341,11 @@ fn run(
                 view.accessibility = accessibility::Bridge::attach(window, cx);
             });
             let weak = view.downgrade();
+            // GPUI can release the root view during WM_DESTROY. Its native
+            // callback still owns the adapter when AccessKit receives WM_NCDESTROY.
+            let native_accessibility = view.read(cx).accessibility.clone();
             window.on_window_should_close(cx, move |window, cx| {
+                let _keep_accessibility = &native_accessibility;
                 close_trace::mark("gpui-close-decision-entered");
                 let allowed = weak
                     .update(cx, |view, cx| view.may_close(window, cx))
