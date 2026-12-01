@@ -70,6 +70,45 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(result['matchedWords'], 0)
         self.assertIsNone(result['firstCorrectWordLatencyP50Seconds'])
 
+    def test_release_latency_scores_cyrillic_and_keeps_missing_audio_in_denominator(self):
+        corpus = [
+            {'id': 'mixed', 'sourceStart': 100, 'duration': 1, 'words': [
+                {'text': 'Проверь', 'end': 100.2}, {'text': 'API', 'end': 100.4},
+                {'text': 'сегодня', 'end': 100.9}, {'text': 'обрезано', 'end': 101.1},
+            ]},
+            {'id': 'russian', 'sourceStart': 20, 'duration': 1, 'words': [
+                {'text': 'Когда', 'end': 20.2}, {'text': 'встреча', 'end': 20.4},
+            ]},
+        ]
+        rows = [
+            {'event': 'partial', 'source': 'systemAudio', 'fixture': 'mixed',
+             'sourceEnd': .2, 'fixtureEnd': .2, 'wallElapsed': .25, 'text': ''},
+            {'event': 'partial', 'source': 'systemAudio', 'fixture': 'mixed',
+             'sourceEnd': .6, 'fixtureEnd': .6, 'wallElapsed': .7, 'text': 'Проверь API'},
+        ]
+        expected = [{'source': 'systemAudio', 'fixture': 'mixed'},
+                    {'source': 'localUser', 'fixture': 'russian'}]
+        report = measure(rows, corpus, word_profile=UNICODE_WORD_PROFILE, expected_replays=expected)
+        self.assertEqual(report['referenceWords'], 5)
+        self.assertEqual(report['matchedWords'], 2)
+        self.assertEqual(report['coverage'], .4)
+        self.assertEqual(report['referenceWordsAfterLastPartial'], 3)
+        self.assertEqual(report['replaysWithoutPartials'], 1)
+        self.assertEqual(report['replaysWithoutMatchedWords'], 1)
+        self.assertEqual(report['emptyPartials'], 1)
+        self.assertAlmostEqual(report['firstCorrectWordLatencyP95Seconds'], .5)
+
+    def test_release_latency_rejects_inputs_outside_the_planned_replays(self):
+        corpus = [{'id': 'f', 'sourceStart': 0, 'duration': 1, 'words': []}]
+        plan = {'source': 'localUser', 'fixture': 'f'}
+        with self.assertRaisesRegex(ValueError, 'Duplicate planned'):
+            measure([], corpus, expected_replays=[plan, plan])
+        with self.assertRaisesRegex(ValueError, 'Unexpected partial'):
+            measure([{'event': 'partial', 'source': 'systemAudio', 'fixture': 'f'}],
+                    corpus, expected_replays=[plan])
+        with self.assertRaisesRegex(ValueError, 'must identify its source'):
+            measure([{'event': 'partial', 'fixture': 'f'}], corpus, expected_replays=[plan])
+
     def test_nearest_rank_small_sample(self):
         self.assertEqual(percentile([.1, .2, .9], .95), .9)
 

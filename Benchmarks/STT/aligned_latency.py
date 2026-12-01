@@ -9,37 +9,77 @@ import argparse
 from collections import defaultdict
 import difflib
 import json
+import math
 from pathlib import Path
 from analyze import words, percentile
+from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS
 
 def aligned_matches(reference, hypothesis, minimum_block=2):
     matcher = difflib.SequenceMatcher(a=reference, b=hypothesis, autojunk=False)
     return {i for block in matcher.get_matching_blocks() if block.size >= minimum_block
             for i in range(block.a, block.a + block.size)}
 
-def measure(rows, corpus):
+def planned_replays(manifest, fixtures, groups):
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError("Expected a nonempty list of planned replays")
+    replays = []
+    for item in manifest:
+        if not isinstance(item, dict):
+            raise ValueError("Each planned replay must specify a source and fixture")
+        source, fixture = item.get('source'), item.get('fixture')
+        if source not in ('localUser', 'systemAudio') or not isinstance(fixture, str) or fixture not in fixtures:
+            raise ValueError(f"Unknown planned source or fixture: {source!r}, {fixture!r}")
+        replays.append((source, fixture))
+    if len(set(replays)) != len(replays):
+        raise ValueError("Duplicate planned source and fixture")
+    if unexpected := set(groups).difference(replays):
+        raise ValueError(f"Unexpected partial sources or fixtures: {sorted(unexpected)}")
+    return replays
+
+
+def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=None):
     fixtures = {r['id']: r for r in corpus}
+    strict = expected_replays is not None
     groups = defaultdict(list)
     for row in rows:
         if row['event'] == 'partial':
+            if strict and 'source' not in row:
+                raise ValueError("A planned replay partial must identify its source")
             groups[(row.get('source', 'systemAudio'), row['fixture'])].append(row)
+    if strict and len(fixtures) != len(corpus):
+        raise ValueError("Duplicate corpus fixture IDs")
+    replays = planned_replays(expected_replays, fixtures, groups) if strict else groups
     first_latencies, stable_latencies = [], []
     eligible_count = 0
     negative_samples = 0
     per_fixture = []
-    for (source, identity), partials in groups.items():
+    for source, identity in replays:
         fixture = fixtures[identity]
         expanded = [(token, word['end'] - fixture['sourceStart'])
-                    for word in fixture['words'] for token in words(word['text'])]
+                    for word in fixture['words']
+                    for token in words(word['text'], word_profile=word_profile)]
+        partials = groups.get((source, identity), [])
         partials.sort(key=lambda r: r['fixtureEnd'])
+        end_of_last_partial = partials[-1]['fixtureEnd'] if partials else 0
+        if strict:
+            duration = fixture['duration']
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError(f"Invalid duration for fixture {identity!r}")
+            # Reference word ends beyond the fixture window are unavailable.
+            eligible = [(i, token, end) for i, (token, end) in enumerate(expanded)
+                        if 0 < end <= duration]
+        else:
+            eligible = [(i, token, end) for i, (token, end) in enumerate(expanded)
+                        if end <= end_of_last_partial]
         first, stable = {}, {}
-        audio_offset = partials[0]['sourceEnd'] - partials[0]['fixtureEnd']
-        eligible = [(i, token, end) for i, (token, end) in enumerate(expanded)
-                    if end <= partials[-1]['fixtureEnd']]
+        audio_offset = partials[0]['sourceEnd'] - partials[0]['fixtureEnd'] if partials else 0
         eligible_count += len(eligible)
+        empty_partials = 0
         for row in partials:
             available = [(i, token, end) for i, token, end in eligible if end <= row['fixtureEnd']]
-            matches = aligned_matches([token for _, token, _ in available], words(row['text']))
+            hypothesis = words(row['text'], word_profile=word_profile)
+            empty_partials += not hypothesis
+            matches = aligned_matches([token for _, token, _ in available], hypothesis)
             indices = {available[i][0] for i in matches}
             for index, token, end in available:
                 if index in indices:
@@ -53,9 +93,15 @@ def measure(rows, corpus):
                     stable.pop(index, None)
         first_latencies.extend(first.values())
         stable_latencies.extend(stable.values())
-        per_fixture.append({'source': source, 'fixture': identity, 'referenceWords': len(eligible),
-                            'firstMatchedWords': len(first), 'finalStableMatchedWords': len(stable)})
-    return {
+        fixture_report = {'source': source, 'fixture': identity, 'referenceWords': len(eligible),
+                          'firstMatchedWords': len(first), 'finalStableMatchedWords': len(stable)}
+        if strict:
+            fixture_report.update(
+                partials=len(partials), emptyPartials=empty_partials,
+                referenceWordsAfterLastPartial=sum(end > end_of_last_partial for _, _, end in eligible),
+            )
+        per_fixture.append(fixture_report)
+    result = {
         'method': 'AMI manual word-end timestamps; exact normalized matching blocks >=2 words within available audio; paced monotonic emission clock. Includes cadence and processing. Repeated words may align ambiguously.',
         'referenceWords': eligible_count, 'matchedWords': len(first_latencies),
         'coverage': len(first_latencies) / eligible_count if eligible_count else None,
@@ -67,16 +113,45 @@ def measure(rows, corpus):
         'notMeasured': 'Remote utterance-end to application final event. Fixed 15-second window flushes do not test the application VAD finalization policy.',
         'perFixture': per_fixture,
     }
+    if strict or word_profile != AMI_WORD_PROFILE:
+        result['method'] = (
+            'Reference word-end timestamps and exact normalized matching blocks >=2 words '
+            'within available audio. Uses the recorded paced emission clock. Repeated words '
+            'may align ambiguously.'
+        )
+        result['wordProfile'] = word_profile
+        result['normalization'] = WORD_NORMALIZATIONS[word_profile]
+    if strict:
+        result.update(
+            plannedReplays=len(per_fixture),
+            replaysWithoutPartials=sum(item['partials'] == 0 for item in per_fixture),
+            replaysWithoutMatchedWords=sum(item['firstMatchedWords'] == 0 for item in per_fixture),
+            emptyPartials=sum(item['emptyPartials'] for item in per_fixture),
+            referenceWordsAfterLastPartial=sum(item['referenceWordsAfterLastPartial'] for item in per_fixture),
+        )
+    return result
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('samples', type=Path)
     p.add_argument('corpus', type=Path)
+    p.add_argument('--word-profile', choices=WORD_NORMALIZATIONS, default=AMI_WORD_PROFILE)
+    p.add_argument('--expected-replays', type=Path,
+                   help='JSON list of planned source/fixture pairs. Count the full fixture even without partials.')
     p.add_argument('--output', type=Path)
     args = p.parse_args()
-    result = measure([json.loads(line) for line in args.samples.read_text().splitlines()], json.loads(args.corpus.read_text()))
+    try:
+        result = measure(
+            [json.loads(line) for line in args.samples.read_text(encoding='utf-8').splitlines() if line.strip()],
+            json.loads(args.corpus.read_text(encoding='utf-8')),
+            word_profile=args.word_profile,
+            expected_replays=json.loads(args.expected_replays.read_text(encoding='utf-8'))
+            if args.expected_replays else None,
+        )
+    except ValueError as error:
+        p.error(str(error))
     text = json.dumps(result, indent=2) + '\n'
-    if args.output: args.output.write_text(text)
+    if args.output: args.output.write_text(text, encoding='utf-8')
     else: print(text, end='')
 
 if __name__ == '__main__': main()
