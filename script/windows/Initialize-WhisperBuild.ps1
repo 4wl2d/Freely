@@ -134,19 +134,30 @@ $llvmDirectories = if ($LlvmBinDirectory) {
         (Join-Path $visualStudio 'VC/Tools/Llvm/bin')
     )
 }
-$clang = $null
 $libclang = $null
+$compiler = if ($Architecture -eq 'x64') {
+    # Visual Studio's C++ headers and native MSVC compiler ship together.
+    Get-NativeFile -Path (Join-Path $vcBin 'cl.exe')
+} else {
+    $null
+}
 foreach ($directory in $llvmDirectories) {
-    $clang = Get-NativeFile -Path (Join-Path $directory 'clang-cl.exe')
     $libclang = Get-NativeFile -Path (Join-Path $directory 'libclang.dll')
-    if ($clang -and $libclang) { break }
+    if (!$libclang) { continue }
+    if ($Architecture -eq 'arm64') {
+        $compiler = Get-NativeFile -Path (Join-Path $directory 'clang-cl.exe')
+    }
+    if ($compiler) { break }
 }
-if (!$clang -or !$libclang) {
-    throw "Cannot find a single installed LLVM bin directory with native $Architecture clang-cl.exe and libclang.dll. Use -LlvmBinDirectory for a custom official install."
+if (!$libclang -or !$compiler) {
+    $requiredLlvm = if ($Architecture -eq 'arm64') { 'clang-cl.exe and libclang.dll' } else { 'libclang.dll' }
+    throw "Cannot find an installed LLVM bin directory with native $Architecture $requiredLlvm. Use -LlvmBinDirectory for a custom official install."
 }
-$clangVersion = & $clang.FullName --version
-if ($LASTEXITCODE -ne 0 -or !($clangVersion -match ('^Target:\s+' + [regex]::Escape($target) + '(?:[0-9.]+)?\s*$'))) {
-    throw "clang-cl must target $target by default: $($clang.FullName)"
+if ($Architecture -eq 'arm64') {
+    $clangVersion = & $compiler.FullName --version
+    if ($LASTEXITCODE -ne 0 -or !($clangVersion -match ('^Target:\s+' + [regex]::Escape($target) + '(?:[0-9.]+)?\s*$'))) {
+        throw "clang-cl must target $target by default: $($compiler.FullName)"
+    }
 }
 
 $cmake = Find-NativeTool -Name 'cmake.exe' -Candidates @(
@@ -162,13 +173,16 @@ $configured = [ordered]@{}
 foreach ($name in $requiredEnvironment) { $configured[$name] = $developer[$name] }
 $configured['CMAKE'] = $cmake.FullName
 $configured['CMAKE_GENERATOR'] = 'Ninja'
-$configured['CMAKE_C_COMPILER'] = $clang.FullName.Replace('\', '/')
+$configured['CMAKE_C_COMPILER'] = $compiler.FullName.Replace('\', '/')
 $configured['CMAKE_CXX_COMPILER'] = $configured['CMAKE_C_COMPILER']
 $configured['CMAKE_MAKE_PROGRAM'] = $ninja.FullName.Replace('\', '/')
 $configured['CMAKE_RC_COMPILER'] = (Join-Path $sdkBin 'rc.exe').Replace('\', '/')
 $configured['CMAKE_MT'] = (Join-Path $sdkBin 'mt.exe').Replace('\', '/')
 $configured['LIBCLANG_PATH'] = $libclang.FullName
 $configured["BINDGEN_EXTRA_CLANG_ARGS_$target"] = "--target=$target"
+# cc passes this through to CMake along with the build script's existing flags.
+# GGUF uses try/catch and requires C++ stack unwinding on both compilers.
+$configured["CXXFLAGS_$target"] = '/EHsc'
 $configured['GGML_NATIVE'] = 'OFF'
 $configured['GGML_CPU_ALL_VARIANTS'] = 'OFF'
 if ($Architecture -eq 'x64') {
@@ -178,7 +192,7 @@ if ($Architecture -eq 'x64') {
         $configured["GGML_$feature"] = 'OFF'
     }
 }
-$toolPaths = @($vcBin, $sdkBin, $clang.DirectoryName, $cmake.DirectoryName, $ninja.DirectoryName) |
+$toolPaths = @($vcBin, $sdkBin, $libclang.DirectoryName, $cmake.DirectoryName, $ninja.DirectoryName) |
     Select-Object -Unique
 $entries = foreach ($name in $configured.Keys) {
     $value = $configured[$name]
@@ -202,6 +216,6 @@ if ($ExportToGitHub) {
 }
 
 Write-Host "Whisper toolchain: $target, Windows SDK $sdkVersion, $visualStudio"
-Write-Host "clang-cl: $($clang.FullName)"
+Write-Host "C/C++ compiler: $($compiler.FullName)"
 Write-Host "libclang: $($libclang.FullName)"
 Write-Host "CMake: $($cmake.FullName), Ninja: $($ninja.FullName)"

@@ -16,11 +16,12 @@ script downloads and checks pinned WiX and ONNX Runtime archives.
 
 Use native PowerShell with Visual Studio C++ desktop tools and an installed
 native LLVM, CMake and Ninja. The Whisper setup uses the registered Visual Studio
-installation to load the pinned SDK environment. It selects a matching
-`clang-cl.exe` and `libclang.dll` from the installed LLVM, verifies their PE
-architecture, and uses Ninja on both targets. On ARM64 the vendored ggml CPU
-backend requires Clang with the MSVC ABI. On x64 the build uses the portable
-instruction baseline.
+installation to load the pinned SDK environment. Both targets use native
+`libclang.dll` for bindgen and Ninja for the build. It uses Visual Studio's native
+`cl.exe` and the portable instruction baseline on x64. On ARM64 it selects
+native `clang-cl.exe` from the same LLVM installation as `libclang.dll`, as
+required by the vendored ggml CPU backend. Both C++ compilers enable stack
+unwinding for GGUF exception handling.
 [Windows ARM C++ support](https://learn.microsoft.com/en-us/windows/arm/add-arm-support)
 · [GitHub Windows ARM64 runner inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-VS2026-Arm64-Readme.md)
 
