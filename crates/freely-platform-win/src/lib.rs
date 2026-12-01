@@ -2,6 +2,8 @@
 mod ort_process;
 pub mod ort_tdt;
 pub mod panel_win;
+#[cfg(any(target_os = "windows", test))]
+pub mod screen_capture;
 pub mod wasapi_capture;
 pub mod wasapi_loopback;
 
