@@ -159,7 +159,7 @@ pub fn presentation_windows() -> Result<Vec<PresentationWindow>, ScreenCaptureEr
         BOOL(1)
     }
 
-    let mut windows = Vec::new();
+    let mut windows = Vec::<PresentationWindow>::new();
     unsafe {
         EnumWindows(
             Some(collect),
