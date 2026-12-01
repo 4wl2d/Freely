@@ -84,6 +84,32 @@ def package_entry(package, lock_checksums):
     return entry
 
 
+def whisper_native_entry(packages):
+    bindings = [package for package in packages if package["name"] == "whisper-rs-sys"]
+    if len(bindings) != 1:
+        raise ValueError("Expected one statically linked whisper-rs-sys dependency")
+    bindings = bindings[0]
+    project = Path(bindings["manifest_path"]).parent / "whisper.cpp" / "CMakeLists.txt"
+    version = re.search(
+        r'^project\("whisper\.cpp" VERSION ([0-9]+\.[0-9]+\.[0-9]+)\)',
+        project.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if version is None:
+        raise ValueError("Could not determine the vendored whisper.cpp version")
+    return spdx_id(bindings), {
+        "SPDXID": "SPDXRef-Native-whisper-cpp",
+        "name": "whisper.cpp with ggml",
+        "versionInfo": version[1],
+        "downloadLocation": package_entry(bindings, {})["downloadLocation"],
+        "sourceInfo": f"Vendored by whisper-rs-sys {bindings['version']}",
+        "filesAnalyzed": False,
+        "licenseDeclared": "MIT",
+        "licenseConcluded": "MIT",
+        "copyrightText": "Copyright (c) 2023-2024 The ggml authors",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=PLATFORMS, required=True)
@@ -142,6 +168,11 @@ def main():
         {"spdxElementId": ids[source], "relationshipType": kind, "relatedSpdxElement": ids[target]}
         for source, kind, target in edges
     )
+    whisper_bindings_id, whisper_native = whisper_native_entry(packages)
+    relationships.append(
+        {"spdxElementId": whisper_bindings_id, "relationshipType": "CONTAINS",
+         "relatedSpdxElement": whisper_native["SPDXID"]}
+    )
     document = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
@@ -153,10 +184,10 @@ def main():
             "created": datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
         "documentComment": (
-            "Cargo runtime and build dependencies for the declared target. "
+            "Cargo runtime and build dependencies and vendored whisper.cpp for the declared target. "
             "Native libraries, bundled resources and their file hashes are recorded by the packager."
         ),
-        "packages": [package_entry(package, checksums) for package in packages],
+        "packages": [package_entry(package, checksums) for package in packages] + [whisper_native],
         "relationships": relationships,
     }
     sbom = destination / f"{name}.spdx.json"
