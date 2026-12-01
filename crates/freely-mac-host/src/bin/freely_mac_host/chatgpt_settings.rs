@@ -192,6 +192,15 @@ impl Host {
             .filter(|setup| setup.helper.pid() == pid)
         {
             setup.helper.drained = true;
+            if let Some(panel) = self
+                .panel
+                .as_mut()
+                .filter(|panel| panel.revision == setup.panel_revision)
+            {
+                panel.chatgpt_replies.retain(|(_, event)| {
+                    !matches!(event, ChatGptSettingsEvent::BrowserAuthorization { .. })
+                });
+            }
         }
     }
 

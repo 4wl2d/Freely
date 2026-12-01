@@ -96,7 +96,11 @@ impl<C: Serialize + Send + 'static> Helper<C> {
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        eprintln!("{role:?} IPC read failed: {error}");
+                        if role == Role::ChatGptSettings {
+                            eprintln!("ChatGPT settings reply could not be read");
+                        } else {
+                            eprintln!("{role:?} IPC read failed: {error}");
+                        }
                         break;
                     }
                 }

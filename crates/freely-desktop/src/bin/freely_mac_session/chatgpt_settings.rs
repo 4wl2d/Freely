@@ -455,4 +455,30 @@ mod tests {
         ));
         assert!(read_message::<Event>(&mut frame).unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn close_lets_a_started_non_browser_transaction_finish_without_a_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(directory.path());
+        let (sender, mut commands) = mpsc::channel(1);
+        let (start, started) = oneshot::channel();
+        let (finish, finished) = oneshot::channel();
+        let mut output = Vec::new();
+        let operation = async move {
+            start.send(()).unwrap();
+            finished.await.unwrap();
+        };
+        let control = async move {
+            started.await.unwrap();
+            assert!(sender.send(Input::Command(Command::Close)).await.is_ok());
+            tokio::task::yield_now().await;
+            assert!(finish.send(()).is_ok());
+        };
+        let (_, result) = tokio::join!(
+            control,
+            wait_for(operation, &mut commands, &store, &mut output, false)
+        );
+        assert!(matches!(result.unwrap(), Outcome::Close));
+        assert!(output.is_empty());
+    }
 }
