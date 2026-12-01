@@ -1,0 +1,45 @@
+use crate::ProviderFactory;
+use freely_llm::{
+    DesktopApiAnswerConnection, LlmError, LlmEventStream, LlmProviding, LlmRequest,
+    LocalAnswerConfiguration, LocalAnswerConnection,
+};
+use freely_storage::LocalAnswerSettings;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// Freeze the selected connection for a meeting. Connection failures stay on this route.
+pub fn desktop_answer_factory(
+    local: Option<LocalAnswerSettings>,
+    api: Option<(DesktopApiAnswerConnection, String)>,
+) -> ProviderFactory {
+    match (local, api) {
+        (Some(settings), None) => {
+            let connection = LocalAnswerConnection::new(settings.profile, &settings.endpoint, None);
+            let config = LocalAnswerConfiguration::new(settings.model);
+            Arc::new(move |_, budget, _| match &connection {
+                Ok(connection) => Arc::new(connection.provider(config.clone(), budget)),
+                Err(error) => Arc::new(UnavailableAnswer(error.clone().into())),
+            })
+        }
+        (None, Some((connection, model))) => {
+            Arc::new(move |_, budget, _| connection.answer_provider(&model, budget))
+        }
+        _ => Arc::new(|_, _, _| Arc::new(UnavailableAnswer(LlmError::NoAnswerConnection))),
+    }
+}
+
+struct UnavailableAnswer(LlmError);
+
+impl LlmProviding for UnavailableAnswer {
+    fn stream(
+        &self,
+        _: LlmRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        Box::pin(async { Err(self.0.clone()) })
+    }
+
+    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}

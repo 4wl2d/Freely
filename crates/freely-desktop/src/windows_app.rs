@@ -445,12 +445,14 @@ impl SetupWindow {
         desktop.chooser = None;
         let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
         let local_answer = desktop.settings.local_answer.clone();
-        let has_answers = local_answer.is_some();
+        let api_answer = desktop.settings.api_answer.clone();
+        let has_answers = local_answer.is_some() || api_answer.is_some();
         let meeting = Meeting::start(
             Arc::new(NativeCapture::default()),
             engine,
             desktop.settings.preferences.clone(),
             local_answer,
+            api_answer,
             &desktop.runtime,
         );
         let mut status = meeting.slices().subscribe_session_status();

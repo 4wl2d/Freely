@@ -20,6 +20,11 @@ pub fn desktop_api_keychain(
     )
 }
 
+#[cfg(target_os = "macos")]
+pub fn desktop_api_credential_store(settings: &ApiAnswerSettings) -> Arc<dyn CredentialStoring> {
+    Arc::new(desktop_api_keychain(settings))
+}
+
 #[cfg(target_os = "windows")]
 pub fn desktop_api_credential_store(settings: &ApiAnswerSettings) -> Arc<dyn CredentialStoring> {
     use crate::windows_credman::WindowsCredentialStore;

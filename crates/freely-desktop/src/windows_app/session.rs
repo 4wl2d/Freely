@@ -1,18 +1,13 @@
 use anyhow::{Context as _, Result};
 use freely_app::{
-    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, ProviderFactory, QuickAction,
-    SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, DisabledScreenCapture,
+    QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_llm::{
-    LlmError, LlmEventStream, LlmProviding, LlmRequest, LocalAnswerConfiguration,
-    LocalAnswerConnection, SharedRequestBudget,
-};
+use freely_llm::{desktop_api_credential_store, DesktopApiAnswerConnection, SharedRequestBudget};
 use freely_platform_win::OrtModelInstallation;
-use freely_storage::{AppPreferences, LocalAnswerSettings};
+use freely_storage::{ApiAnswerSettings, AppPreferences, LocalAnswerSettings};
 use freely_stt::{ModelInstallError, SingleModelWorker, SpeechEngine};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -63,6 +58,7 @@ impl Meeting {
         engine: Arc<dyn SpeechEngine>,
         preferences: AppPreferences,
         answer: Option<LocalAnswerSettings>,
+        api_answer: Option<ApiAnswerSettings>,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
@@ -98,7 +94,15 @@ impl Meeting {
             })
         };
 
-        let (provider, transcription_only) = answer_provider(answer);
+        let api = api_answer.map(|settings| {
+            let store = desktop_api_credential_store(&settings);
+            (
+                DesktopApiAnswerConnection::new(settings.provider, store),
+                settings.model,
+            )
+        });
+        let transcription_only = answer.is_none() && api.is_none();
+        let provider = desktop_answer_factory(answer, api);
         let coordinator = SessionCoordinator::new(
             Arc::default(),
             capture,
@@ -157,39 +161,6 @@ impl Meeting {
     }
 }
 
-fn answer_provider(answer: Option<LocalAnswerSettings>) -> (ProviderFactory, bool) {
-    let Some(answer) = answer else {
-        return (
-            Arc::new(|_, _, _| Arc::new(UnavailableAnswer(LlmError::NoAnswerConnection))),
-            true,
-        );
-    };
-    let connection = LocalAnswerConnection::new(answer.profile, &answer.endpoint, None);
-    let configuration = LocalAnswerConfiguration::new(answer.model);
-    (
-        Arc::new(move |_, budget, _| match &connection {
-            Ok(connection) => Arc::new(connection.provider(configuration.clone(), budget)),
-            Err(error) => Arc::new(UnavailableAnswer(error.clone().into())),
-        }),
-        false,
-    )
-}
-
-struct UnavailableAnswer(LlmError);
-
-impl LlmProviding for UnavailableAnswer {
-    fn stream(
-        &self,
-        _: LlmRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        Box::pin(async { Err(self.0.clone()) })
-    }
-
-    fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {})
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +169,8 @@ mod tests {
     use freely_core::{AudioSource, SessionPhase, SourceStatus};
     use freely_storage::DesktopSettings;
     use freely_stt::{SpeechHypothesis, SttError};
+    use std::future::Future;
+    use std::pin::Pin;
     use std::time::Duration;
 
     #[derive(Default)]
@@ -275,6 +248,7 @@ mod tests {
             engine.clone(),
             DesktopSettings::default().preferences,
             None,
+            None,
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -318,6 +292,7 @@ mod tests {
             capture.clone(),
             Arc::new(TestEngine::default()),
             preferences,
+            None,
             None,
             &tokio::runtime::Handle::current(),
         );
@@ -425,6 +400,7 @@ mod tests {
                 endpoint,
                 model: MODEL.into(),
             }),
+            None,
             &runtime,
         );
         let mut status = meeting.slices().subscribe_session_status();
