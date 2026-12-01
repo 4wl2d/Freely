@@ -1019,7 +1019,7 @@ pub(super) fn render(
                     })
             })
             .when_some(status_label(&view.status, language), |details, notice| {
-                details.child(div().text_sm().text_color(rgb(0xc4cedd)).child(notice))
+                details.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(notice))
             }),
         )
         .child(div().flex().flex_none().flex_wrap().gap_2()

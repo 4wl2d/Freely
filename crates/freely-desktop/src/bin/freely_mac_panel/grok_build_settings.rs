@@ -255,7 +255,7 @@ pub(super) fn render(
                 })
             })
             .when_some(settings.failure.as_ref(), |body, failure| {
-                body.child(div().text_sm().text_color(rgb(0xc4cedd)).child(failure_label(failure, language)))
+                body.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(failure_label(failure, language)))
             })
             .when(settings.retirement_warning, |body| body.child(div().text_sm().child(tr(
                 "The previous answer API key may still be stored in Keychain.",

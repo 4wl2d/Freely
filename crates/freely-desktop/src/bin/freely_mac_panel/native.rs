@@ -17,9 +17,9 @@ use meeting_context_editor::{MeetingContextEditor, INSTRUCTIONS_LABEL_HEIGHT};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
-    NSWindowAnimationBehavior, NSWindowOrderingMode,
+    NSAccessibility, NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSTextField, NSTextInputClient, NSTextView, NSView,
+    NSWindow, NSWindowAnimationBehavior, NSWindowOrderingMode,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -85,6 +85,9 @@ impl NativePanel {
                 let _ = submit.send(Message::Action(ShellAction::Ask { question }));
             },
         );
+        let text_color = NSColor::labelColor();
+        question.editor.setTextColor(Some(&text_color));
+        question.editor.setInsertionPointColor(Some(&text_color));
         question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
         let local_answer_endpoint =
             desktop.then(|| install_text_field(&content, view, mtm, ENDPOINT_TOP));

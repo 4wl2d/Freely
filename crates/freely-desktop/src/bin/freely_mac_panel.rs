@@ -10,6 +10,9 @@ mod api_answers;
 #[path = "freely_mac_panel/api_key_field.rs"]
 mod api_key_field;
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/appearance.rs"]
+mod appearance;
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/export_dialog.rs"]
 mod export_dialog;
 #[cfg(target_os = "macos")]

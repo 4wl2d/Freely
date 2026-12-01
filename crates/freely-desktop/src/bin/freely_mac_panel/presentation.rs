@@ -311,7 +311,7 @@ pub(super) fn render(
             })
         })
         .when_some(picker.error, |content, error| {
-            content.child(div().text_color(rgb(0xffbead)).child(error_label(error, language)))
+            content.child(div().text_color(rgb(crate::appearance::colors().danger)).child(error_label(error, language)))
         })
         .when(status.shows_answer, |content| content.child(tr("Answer layer is visible", "Слой ответа виден")))
         .when(ready && can_pick_source(status), |content| {

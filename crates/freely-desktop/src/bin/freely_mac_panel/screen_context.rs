@@ -1,4 +1,5 @@
 use super::PanelView;
+use crate::appearance::colors;
 use crate::preparation::{option, text};
 use crate::Message;
 use freely_mac_host::protocol::{
@@ -662,7 +663,7 @@ fn region_editor(preview: &Preview, region: &Region, cx: &Context<PanelView>) ->
         .w_full()
         .h(px(192.0))
         .tab_index(0)
-        .focus(|style| style.bg(rgb(0x263b61)))
+        .focus(|style| style.shadow(colors().focus_ring()))
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
             let key = &event.keystroke;
             if key.modifiers.platform || key.modifiers.alt || key.modifiers.control {
@@ -780,7 +781,7 @@ pub(super) fn render(
         .child(
             div()
                 .text_sm()
-                .text_color(rgb(0xb9c5dc))
+                .text_color(rgb(colors().muted))
                 .child(tr("Recipient of the image", "Получатель кадра")),
         )
         .child(format!(
@@ -838,7 +839,7 @@ pub(super) fn render(
         .when_some(picker.error, |content, error| {
             content.child(
                 div()
-                    .text_color(rgb(0xffbead))
+                    .text_color(rgb(colors().danger))
                     .child(error_label(error, language)),
             )
         })

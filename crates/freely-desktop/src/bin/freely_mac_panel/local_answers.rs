@@ -435,7 +435,7 @@ pub(super) fn render(
                         .on_click(message(Action::FocusEndpoint)),
                 ),
         )
-        .child(div().text_sm().text_color(rgb(0xb9c5dc)).child(match local.profile {
+        .child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(match local.profile {
             LocalAnswerProfile::LmStudio => tr(
                 "Freely connects to the local server. LM Studio may use LM Link. Check its routing for offline use.",
                 "Freely подключается к локальному серверу. LM Studio может использовать LM Link. Для работы без сети проверьте его настройки.",
@@ -449,7 +449,7 @@ pub(super) fn render(
                 "Freely подключается к локальному серверу. Работа без сети зависит от настроек его модели.",
             ),
         }))
-        .child(div().text_sm().text_color(rgb(0xb9c5dc)).child(tr(
+        .child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(tr(
             "Verification sends a short sample prompt.",
             "При проверке отправляется короткий тестовый запрос.",
         )))
@@ -462,7 +462,7 @@ pub(super) fn render(
             )))
         })
         .when_some(status, |body, status| {
-            body.child(div().text_sm().text_color(rgb(0xb9c5dc)).child(status.to_owned()))
+            body.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(status.to_owned()))
         })
         .child(models)
         .when(model_count > CATALOG_PAGE_SIZE, |body| {

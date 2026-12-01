@@ -5,6 +5,7 @@ use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
+use crate::appearance::colors;
 use crate::run::Message;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
@@ -18,8 +19,8 @@ use freely_platform_mac::audio_capture::{
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallError;
 use gpui::{
-    div, prelude::*, px, rgb, rgba, Context, Div, ElementId, FontWeight, KeyDownEvent,
-    SharedString, Stateful,
+    div, prelude::*, px, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
+    Stateful,
 };
 use std::collections::HashMap;
 
@@ -281,7 +282,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
         })
         .gap_3()
         .child(div().text_xl().child(title))
-        .child(div().text_sm().text_color(rgb(0xb9c5dc)).child(tr(
+        .child(div().text_sm().text_color(rgb(colors().muted)).child(tr(
             "Freely transcribes the sources you select on this Mac. Capture starts when you start the meeting. macOS may ask for permission.",
             "Freely расшифровывает выбранные источники на этом Mac. Захват начнётся после запуска встречи. macOS может запросить разрешения.",
         )))
@@ -372,7 +373,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .child(div().flex().gap_3().child(microphone_options(prep, cx)).child(system_options(prep, cx))),
         )
         .when_some(view.session.error.as_ref(), |body, error| {
-            body.child(div().text_sm().text_color(rgb(0xffbead)).child(error.clone()))
+            body.child(div().text_sm().text_color(rgb(colors().danger)).child(error.clone()))
         })
         .when(view.meeting_context.requires_reload(), |body| {
             body.child(div().text_sm().child(tr(
@@ -453,7 +454,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                         tr("Start meeting", "Начать встречу")
                     };
                     option("start-prepared-meeting", label, false)
-                        .text_color(rgb(0x9ca4b4))
+                        .text_color(rgb(colors().muted))
                         .cursor_default()
                         .tab_stop(false)
                 }),
@@ -684,7 +685,7 @@ fn model_options(
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0xb9c5dc))
+                        .text_color(rgb(colors().muted))
                         .child(info.location.display().to_string()),
                 )
         })
@@ -855,7 +856,10 @@ fn column(title: &'static str) -> Div {
 }
 
 fn unavailable(label: &'static str) -> Div {
-    div().text_sm().text_color(rgb(0xffbead)).child(label)
+    div()
+        .text_sm()
+        .text_color(rgb(colors().danger))
+        .child(label)
 }
 
 fn microphone_option(
@@ -895,23 +899,17 @@ pub(super) fn option(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    div()
+    let control = div()
         .id(id)
         .tab_index(0)
-        .focus(|style| style.bg(rgba(0x799fff72)))
         .flex()
         .items_center()
         .min_h(px(26.0))
         .px_2()
         .rounded(px(5.0))
-        .bg(if selected {
-            rgba(0x799fff42)
-        } else {
-            rgba(0xffffff12)
-        })
-        .hover(|style| style.bg(rgba(0xffffff2b)))
         .cursor_pointer()
-        .child(div().min_w_0().truncate().child(label.into()))
+        .child(div().min_w_0().truncate().child(label.into()));
+    colors().style_control(control, selected)
 }
 
 impl PanelView {

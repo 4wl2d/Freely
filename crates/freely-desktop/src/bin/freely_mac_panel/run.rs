@@ -1,4 +1,5 @@
 use crate::api_answers::{Action as ApiAnswerAction, Finished as ApiAnswerFinished};
+use crate::appearance::{self, DisplayOptionsWatch};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
@@ -79,6 +80,7 @@ const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
 
 pub enum Message {
     Command(PanelCommand),
+    RefreshAppearance,
     Action(ShellAction),
     SelectRoute(Route),
     ConfirmEnd,
@@ -227,7 +229,8 @@ async fn serve(
     let preparation = initial
         .preparation
         .map(|choices| Preparation::new(choices, initial.local_speech, model_view));
-    let (window, panel) = autoreleasepool(|_| -> anyhow::Result<_> {
+    let _display_options = DisplayOptionsWatch::start(send.clone());
+    let (window, panel, _window_appearance) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
             let frame = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
             cx.open_window(
@@ -260,9 +263,17 @@ async fn serve(
         let panel = window.update(cx, |_, window, _| {
             NativePanel::new(window, mtm, &initial.snapshot, desktop, send.clone())
         })??;
+        let watch_send = send.clone();
+        let window_appearance = window.update(cx, |_, window, cx| {
+            appearance::refresh(&panel.window, mtm);
+            cx.notify();
+            window.observe_window_appearance(move |_, _| {
+                let _ = watch_send.send(Message::RefreshAppearance);
+            })
+        })?;
         panel.set_editor_visible(!desktop || initial.session_running);
         panel.show()?;
-        Ok((window, panel))
+        Ok((window, panel, window_appearance))
     })?;
 
     let mut session_running = initial.session_running;
@@ -284,6 +295,11 @@ async fn serve(
 
     while let Some(message) = messages.recv().await {
         match message {
+            Message::RefreshAppearance => {
+                if appearance::refresh(&panel.window, mtm) {
+                    window.update(cx, |_, _, cx| cx.notify())?;
+                }
+            }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 export_dialog.cancel();
                 drop(pending_update.take());

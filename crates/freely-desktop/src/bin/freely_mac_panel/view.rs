@@ -17,6 +17,7 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
+use crate::appearance::colors;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
@@ -31,7 +32,7 @@ use freely_storage::{
     LocalAnswerSettings,
 };
 use gpui::{
-    div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
+    div, point, prelude::*, px, rgb, App, ClickEvent, Context, Div, KeyDownEvent, Render,
     ScrollHandle, SharedString, Stateful, Window,
 };
 use grok_build_settings::GrokBuildSettingsPanel;
@@ -397,7 +398,7 @@ impl PanelView {
                 )))
             })
             .when_some(message, |panel, message| {
-                panel.child(div().text_color(rgb(0xffbead)).child(message))
+                panel.child(div().text_color(rgb(colors().danger)).child(message))
             })
             .child(
                 actions
@@ -419,7 +420,7 @@ impl PanelView {
 }
 
 fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
-    div()
+    let control = div()
         .id(id)
         .tab_index(0)
         .h(px(28.0))
@@ -428,14 +429,8 @@ fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> S
         .px_3()
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(if selected {
-            rgba(0x799fff42)
-        } else {
-            rgba(0xffffff12)
-        })
-        .hover(|style| style.bg(rgba(0xffffff28)))
-        .focus(|style| style.bg(rgba(0x799fff72)))
-        .child(label.into())
+        .child(label.into());
+    colors().style_control(control, selected)
 }
 
 impl Render for PanelView {
@@ -510,7 +505,7 @@ impl Render for PanelView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(0xb9c5dc))
+                    .text_color(rgb(colors().muted))
                     .child(status),
             )
             .when(
@@ -631,11 +626,11 @@ impl Render for PanelView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgba(0x1c1d20d9))
+            .bg(colors().panel_fill())
             .rounded(px(12.0))
             .p_4()
             .gap_3()
-            .text_color(rgb(0xf2f4f8))
+            .text_color(rgb(colors().foreground))
             .tab_group()
             .on_key_down(|event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
@@ -895,7 +890,7 @@ impl Render for PanelView {
                             body.child(
                                 div()
                                     .flex_none()
-                                    .text_color(rgb(0xb9c5dc))
+                                    .text_color(rgb(colors().muted))
                                     .child(self.session.generation_status.clone()),
                             )
                         },
@@ -924,7 +919,11 @@ impl Render for PanelView {
                         body.children(self.session.transcript.iter().map(|line| {
                             div()
                                 .flex_none()
-                                .child(div().text_color(rgb(0xb9c5dc)).child(line.source.clone()))
+                                .child(
+                                    div()
+                                        .text_color(rgb(colors().muted))
+                                        .child(line.source.clone()),
+                                )
                                 .child(line.text.clone())
                         }))
                     }
@@ -938,7 +937,7 @@ impl Render for PanelView {
                     .flex_none()
                     .h(px(EDITOR_HEIGHT as f32))
                     .rounded(px(8.0))
-                    .bg(rgba(0xffffff0d)),
+                    .bg(rgb(colors().editor)),
             )
             .child(controls)
             .when(
@@ -956,7 +955,7 @@ impl Render for PanelView {
                 panel.child(
                     div()
                         .flex_none()
-                        .text_color(rgb(0xffbead))
+                        .text_color(rgb(colors().danger))
                         .child(error.to_string()),
                 )
             })

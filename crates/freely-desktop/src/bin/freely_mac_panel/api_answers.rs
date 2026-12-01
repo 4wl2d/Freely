@@ -613,7 +613,12 @@ pub(super) fn render(
             )))
         });
     if let Some(status) = status_text(&api.status, language) {
-        body = body.child(div().text_sm().text_color(rgb(0xb9c5dc)).child(status));
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(rgb(crate::appearance::colors().muted))
+                .child(status),
+        );
     }
     if !api.models.is_empty() {
         let start = api.page * PAGE_SIZE;

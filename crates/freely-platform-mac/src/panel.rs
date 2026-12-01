@@ -5,11 +5,12 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
-    NSColor, NSPanel, NSRunningApplication, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSColor, NSPanel, NSRunningApplication, NSUserInterfaceItemIdentification, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification, NSWindowStyleMask,
+    NSWorkspace,
 };
-use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter, NSRect};
+use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSRect};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -69,6 +70,7 @@ impl PhysicalKey {
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct AccessibilityDisplayPrefs {
+    pub increase_contrast: bool,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
 }
@@ -76,6 +78,7 @@ pub struct AccessibilityDisplayPrefs {
 pub fn query_accessibility_display_prefs() -> AccessibilityDisplayPrefs {
     let ws = NSWorkspace::sharedWorkspace();
     AccessibilityDisplayPrefs {
+        increase_contrast: ws.accessibilityDisplayShouldIncreaseContrast(),
         reduce_transparency: ws.accessibilityDisplayShouldReduceTransparency(),
         reduce_motion: ws.accessibilityDisplayShouldReduceMotion(),
     }
@@ -173,14 +176,13 @@ pub fn restore_frontmost_app(pid: i32) -> bool {
 /// - Does not activate the application on passive orderFrontRegardless
 /// - Becomes key only when clicked/needed (`becomesKeyOnlyIfNeeded = true` on NSPanel)
 /// - Optional sibling `NSVisualEffectView` (`.hudWindow`, behind-window active blur)
-///   respecting system Reduce Transparency.
+///   respecting system Increase Contrast and Reduce Transparency.
 pub fn configure_floating_panel(
     window: &NSWindow,
     translucent_background: bool,
     mtm: MainThreadMarker,
 ) {
     let prefs = query_accessibility_display_prefs();
-    let use_blur = translucent_background && !prefs.reduce_transparency;
 
     let mut mask = window.styleMask();
     mask |= NSWindowStyleMask::NonactivatingPanel;
@@ -191,19 +193,6 @@ pub fn configure_floating_panel(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
-    window.setOpaque(!use_blur);
-    if use_blur {
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
-    } else {
-        // Solid graphite #1C1D20
-        let graphite = NSColor::colorWithSRGBRed_green_blue_alpha(
-            0x1C as f64 / 255.0,
-            0x1D as f64 / 255.0,
-            0x20 as f64 / 255.0,
-            1.0,
-        );
-        window.setBackgroundColor(Some(&graphite));
-    }
 
     // If this NSWindow is actually an NSPanel (as GPUI WindowKind::PopUp creates),
     // enable becomesKeyOnlyIfNeeded and floatingPanel.
@@ -220,19 +209,56 @@ pub fn configure_floating_panel(
         window.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
     }
 
-    // Install or toggle sibling NSVisualEffectView behind content when translucent.
-    if let Some(content_view) = window.contentView() {
-        ensure_backdrop_effect(&content_view, use_blur, mtm);
-    }
+    let graphite = NSColor::colorWithSRGBRed_green_blue_alpha(
+        0x1C as f64 / 255.0,
+        0x1D as f64 / 255.0,
+        0x20 as f64 / 255.0,
+        1.0,
+    );
+    set_floating_panel_background(
+        window,
+        translucent_background && !prefs.reduce_transparency && !prefs.increase_contrast,
+        &graphite,
+        mtm,
+    );
 }
 
-fn ensure_backdrop_effect(content_view: &NSView, enabled: bool, mtm: MainThreadMarker) {
-    if !enabled {
+/// Updates the backdrop without changing the window's level, focus, or ordering.
+pub fn set_floating_panel_background(
+    window: &NSWindow,
+    translucent: bool,
+    solid_color: &NSColor,
+    mtm: MainThreadMarker,
+) {
+    window.setOpaque(!translucent);
+    if translucent {
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+    } else {
+        window.setBackgroundColor(Some(solid_color));
+    }
+
+    let Some(content_view) = window.contentView() else {
+        return;
+    };
+    let identifier = ns_string!("freely.panel.backdrop");
+    let subviews = content_view.subviews();
+    let current = subviews
+        .iter()
+        .find(|view| view.identifier().as_deref() == Some(identifier));
+    if !translucent {
+        if let Some(effect) = current {
+            effect.removeFromSuperview();
+        }
         return;
     }
+    if current.is_some() {
+        return;
+    }
+
     let bounds: NSRect = content_view.bounds();
     let effect: Retained<NSVisualEffectView> =
         NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
+    effect.setIdentifier(Some(identifier));
     effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect.setState(NSVisualEffectState::Active);
@@ -242,7 +268,6 @@ fn ensure_backdrop_effect(content_view: &NSView, enabled: bool, mtm: MainThreadM
     );
     // Insert at index 0 behind GPUI's Metal view as a sibling so Presentation capture
     // can snapshot content excluding the sibling blur.
-    let subviews = content_view.subviews();
     if let Some(first) = subviews.firstObject() {
         content_view.addSubview_positioned_relativeTo(
             &effect,

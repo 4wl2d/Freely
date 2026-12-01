@@ -653,7 +653,7 @@ pub(super) fn render(
             }
         })
         .when_some(settings.notice, |body, notice| {
-            body.child(div().text_sm().text_color(rgb(0xc4cedd)).child(notice_label(notice, language)))
+            body.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(notice_label(notice, language)))
         })
         .when(idle, |body| {
             body.child(div().flex().flex_wrap().gap_2()
