@@ -25,9 +25,10 @@ use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipi
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
-    desktop_api_keychain, CredentialStoreError, DesktopApiAnswerConnection, GrokBuildError,
-    LlmError, LlmEventStream, LlmProviding, LlmRequest, MacChatGptPlanVault, OAuthTokenClient,
-    SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
+    desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
+    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError, LlmError, LlmEventStream,
+    LlmProviding, LlmRequest, MacChatGptPlanVault, OAuthTokenClient, SelectedLlmProvider,
+    SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
@@ -332,7 +333,7 @@ impl PreparedSession {
                             &settings.preferences.audio.speech_language,
                         )?))
                     };
-                    let api = settings.api_answer.map(|answer| {
+                    let api = settings.api_answer.as_ref().map(|answer| {
                         if answer.image_input_verified() {
                             screen_recipient = Some(ScreenContextRecipient {
                                 connection_id: answer.credential_id.to_string(),
@@ -340,17 +341,18 @@ impl PreparedSession {
                                 model_id: answer.model.clone(),
                             });
                         }
-                        let store = desktop_api_keychain(&answer)
+                        let store = desktop_api_keychain(answer)
                             .with_interaction(ui.keychain_interaction.clone());
                         (
-                            DesktopApiAnswerConnection::for_saved(&answer, Arc::new(store)),
-                            answer.model,
+                            DesktopApiAnswerConnection::for_saved(answer, Arc::new(store)),
+                            answer.model.clone(),
                         )
                     });
                     let transcription_only = settings.local_answer.is_none()
                         && api.is_none()
                         && settings.chatgpt_answer.is_none()
-                        && settings.grok_build_answer.is_none();
+                        && settings.grok_build_answer.is_none()
+                        && settings.custom_answer.is_none();
                     let provider = if let Some(selected) = &settings.chatgpt_answer {
                         let vault_directory = directory.clone();
                         let interaction = ui.keychain_interaction.clone();
@@ -401,6 +403,29 @@ impl PreparedSession {
                             "Meeting settings changed. Review the sources and start again."
                         );
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
+                        provider
+                    } else if let Some(selected) = &settings.custom_answer {
+                        let credentials = desktop_custom_answer_keychain(
+                            &selected.endpoint,
+                            Some(ui.keychain_interaction.clone()),
+                        );
+                        let connection =
+                            CustomAnswerConnection::new(&selected.endpoint, credentials)?;
+                        let answer =
+                            connection.answer_provider(selected, request_budget.clone())?;
+                        let current = settings_store.read_existing()?;
+                        anyhow::ensure!(
+                            current.same_answer_routes(&settings)
+                                && current.cloud_speech == settings.cloud_speech
+                                && (cloud_speech.is_some()
+                                    || current.local_speech == settings.local_speech)
+                                && current.preferences.audio == settings.preferences.audio
+                                && current.preferences.ai == settings.preferences.ai
+                                && current.preferences.selected_profile()
+                                    == settings.preferences.selected_profile(),
+                            "Meeting settings changed. Review the sources and start again."
+                        );
+                        let provider: ProviderFactory = Arc::new(move |_, _, _| answer.clone());
                         provider
                     } else {
                         desktop_answer_factory(settings.local_answer, api)
