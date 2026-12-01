@@ -1,5 +1,6 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::presentation::{self, active_phase, completed_answer};
+use super::speech_setup::{SpeechConsent, SpeechSetup};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
@@ -7,7 +8,9 @@ use super::{
 use freely_app::{QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
-use freely_storage::{ApiAnswerProvider, InterfaceLanguage, SystemAudioScope};
+use freely_storage::{
+    ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, InterfaceLanguage, SystemAudioScope,
+};
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
     Stateful, Window, WindowAppearance,
@@ -134,6 +137,13 @@ impl Style {
         }
     }
 
+    fn speech_region(self, region: CloudSpeechRegion) -> &'static str {
+        match region {
+            CloudSpeechRegion::Global => self.t("Global", "Весь мир"),
+            CloudSpeechRegion::EuropeanUnion => self.t("European Union", "Европейский союз"),
+        }
+    }
+
     fn meeting_phase(self, status: &SessionStatusSlice) -> &'static str {
         match status.phase {
             SessionPhase::Preparing => self.t("Starting audio…", "Подключаем звук…"),
@@ -168,7 +178,7 @@ impl Render for SetupWindow {
 
         let screen = match (self.desktop.as_ref(), live) {
             (_, Some(live)) if compact => render_compact_meeting(live, style, cx),
-            (Some(desktop), _) => render_desktop(desktop, self.answer_setup.as_ref(), style, cx),
+            (Some(desktop), _) => render_desktop(desktop, self, style, cx),
             (None, _) => div()
                 .child(
                     div()
@@ -190,6 +200,10 @@ impl Render for SetupWindow {
                         "meeting-bar"
                     } else if confirming_end {
                         "end-confirmation"
+                    } else if self.speech_consent.is_some() {
+                        "cloud-speech-consent"
+                    } else if self.speech_setup.is_some() {
+                        "cloud-speech-setup"
                     } else {
                         "meeting-panel"
                     })
@@ -230,16 +244,18 @@ impl Render for SetupWindow {
 
 fn render_desktop(
     desktop: &Desktop,
-    answer_setup: Option<&AnswerSetup>,
+    view: &SetupWindow,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
     let content = match desktop.meeting.as_ref() {
         Some(live) => render_meeting(live, style, cx),
         None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
-        None => match answer_setup {
-            Some(editor) => render_answer_setup(desktop, editor, style, cx),
-            None => render_setup(desktop, style, cx),
+        None => match (&view.speech_consent, &view.speech_setup, &view.answer_setup) {
+            (Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
+            (_, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
+            (_, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
+            _ => render_setup(desktop, style, cx),
         },
     };
     div()
@@ -247,9 +263,10 @@ fn render_desktop(
         .flex_col()
         .gap_3()
         .child(content)
-        .when(desktop.meeting.is_none() && !desktop.stopping, |element| {
-            element.child(render_updates(&desktop.update_check, style, cx))
-        })
+        .when(
+            desktop.meeting.is_none() && !desktop.stopping && view.speech_consent.is_none(),
+            |element| element.child(render_updates(&desktop.update_check, style, cx)),
+        )
         .when_some(desktop.error.as_ref(), |element, error| {
             element.child(style.muted(error.clone()))
         })
@@ -346,11 +363,41 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
                     }),
                 ),
         )
-        .child(style.muted(style.t(
-            "Freely transcribes on your PC. Capture is off until you start the meeting.",
-            "Freely расшифровывает речь на вашем компьютере. Захват выключен до начала встречи.",
-        )))
-        .child(render_model(desktop, style, cx))
+        .child(style.muted(if desktop.settings.cloud_speech.is_some() {
+            style.t(
+                "Confirm which audio to share with the transcription provider before you start.",
+                "Перед началом подтвердите, какие источники звука получит провайдер расшифровки.",
+            )
+        } else {
+            style.t(
+                "Freely transcribes on your PC. Capture is off until you start the meeting.",
+                "Freely расшифровывает речь на вашем компьютере. Захват выключен до начала встречи.",
+            )
+        }))
+        .when(
+            desktop.settings.cloud_speech.is_none()
+                || matches!(desktop.model_state, ModelState::Downloading),
+            |panel| panel.child(render_model(desktop, style, cx)),
+        )
+        .child(
+            style
+                .box_()
+                .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
+                    card.child(style.muted(format!(
+                        "{} · {} · {}",
+                        saved.provider.label(),
+                        style.speech_region(saved.region),
+                        saved.model,
+                    )))
+                })
+                .child(style.control(
+                    cx,
+                    "configure-cloud-speech",
+                    style.t("Cloud transcription settings", "Настройки облачной расшифровки"),
+                    false,
+                    SetupWindow::open_speech_setup,
+                )),
+        )
         .child(render_sources(desktop, style, cx))
         .child(
             style
@@ -384,6 +431,199 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
                 SetupWindow::start_meeting,
             ))
         })
+}
+
+fn render_speech_setup(
+    desktop: &Desktop,
+    editor: &SpeechSetup,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let card = style
+        .box_()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(style.t("Cloud transcription", "Облачная расшифровка")),
+        )
+        .child(style.control(
+            cx,
+            "speech-back",
+            style.t("Back to preparation", "К подготовке встречи"),
+            false,
+            SetupWindow::close_speech_setup,
+        ))
+        .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
+            card.child(style.muted(format!(
+                "{} · {} · {} · {}",
+                style.t("Selected", "Выбрано"),
+                saved.provider.label(),
+                style.speech_region(saved.region),
+                saved.model,
+            )))
+            .when(!editor.verifying, |card| {
+                card.child(style.control(
+                    cx,
+                    "use-local-speech",
+                    style.t(
+                        "Use local transcription",
+                        "Использовать локальную расшифровку",
+                    ),
+                    false,
+                    SetupWindow::use_local_speech,
+                ))
+            })
+        })
+        .when_some(editor.error.as_ref(), |card, error| {
+            card.child(style.muted(error.clone()))
+        });
+    if editor.verifying {
+        return card.child(style.muted(style.t("Checking connection…", "Проверяем подключение…")));
+    }
+
+    card.child(style.muted(style.t(
+        "Verification sends only connection details. Freely saves a verified key in Windows Credential Manager.",
+        "Для проверки отправляются только данные подключения. После проверки Freely сохраняет ключ в диспетчере учётных данных Windows.",
+    )))
+    .child(
+        div().flex().flex_wrap().gap_2().children(
+            [CloudSpeechProvider::Deepgram, CloudSpeechProvider::OpenAiRealtime]
+                .into_iter()
+                .enumerate()
+                .map(|(index, provider)| {
+                    style.control(
+                        cx,
+                        ("speech-provider", index),
+                        provider.label(),
+                        editor.provider == provider,
+                        move |view, cx| view.choose_speech_provider(provider, cx),
+                    )
+                }),
+        ),
+    )
+    .child(style.muted(style.t("Service region", "Регион сервиса")))
+    .when(editor.provider == CloudSpeechProvider::Deepgram, |card| {
+        card.child(
+            div().flex().flex_wrap().gap_2().children(
+                [CloudSpeechRegion::Global, CloudSpeechRegion::EuropeanUnion]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, region)| {
+                        style.control(
+                            cx,
+                            ("speech-region", index),
+                            style.speech_region(region),
+                            editor.region == region,
+                            move |view, cx| view.choose_speech_region(region, cx),
+                        )
+                    }),
+            ),
+        )
+    })
+    .when(editor.provider == CloudSpeechProvider::OpenAiRealtime, |card| {
+        card.child(style.muted(style.speech_region(editor.region)))
+    })
+    .child(style.muted(style.t("Model ID", "Идентификатор модели")))
+    .child(editor.model.clone())
+    .child(style.muted(style.t(
+        "API key · Enter a new key to verify and save",
+        "Ключ API · Для проверки и сохранения введите новый ключ",
+    )))
+    .child(editor.key.clone())
+    .when(
+        !editor.model.read(cx).value().trim().is_empty() && editor.key.read(cx).has_secret(),
+        |card| {
+            card.child(style.control(
+                cx,
+                "verify-cloud-speech",
+                style.t("Verify and save", "Проверить и сохранить"),
+                true,
+                SetupWindow::verify_speech_setup,
+            ))
+        },
+    )
+}
+
+fn render_speech_consent(
+    desktop: &Desktop,
+    consent: &SpeechConsent,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let audio = &consent.audio;
+    let mic = audio.microphone_device_uid.as_deref().map_or_else(
+        || {
+            style
+                .t("Windows default", "По умолчанию в Windows")
+                .to_owned()
+        },
+        |id| {
+            desktop
+                .microphones
+                .iter()
+                .find(|device| device.id == id)
+                .map_or_else(|| id.to_owned(), |device| format!("{} · {id}", device.name))
+        },
+    );
+    let system = match audio.system_scope {
+        SystemAudioScope::AllSystemAudio => style
+            .t("All system audio", "Весь системный звук")
+            .to_owned(),
+        SystemAudioScope::Application => audio.application_bundle_id.as_deref().map_or_else(
+            || {
+                style
+                    .t("No application selected", "Приложение не выбрано")
+                    .to_owned()
+            },
+            |id| {
+                desktop
+                    .applications
+                    .iter()
+                    .find(|app| app.id == id)
+                    .map_or_else(|| id.to_owned(), |app| format!("{} · {id}", app.name))
+            },
+        ),
+    };
+    style
+        .box_()
+        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t(
+            "Share audio for transcription?",
+            "Отправлять звук на расшифровку?",
+        )))
+        .child(style.muted(style.t(
+            "During this meeting, Freely will send live audio from these sources to the provider below. API charges may apply.",
+            "Во время этой встречи Freely будет отправлять звук из указанных источников выбранному провайдеру. За использование API может взиматься плата.",
+        )))
+        .child(format!("{} · {}", style.t("Provider", "Провайдер"), consent.settings.provider.label()))
+        .child(format!("{} · {}", style.t("Region", "Регион"), style.speech_region(consent.settings.region)))
+        .child(format!("{} · {}", style.t("Model", "Модель"), consent.settings.model))
+        .when(audio.microphone_enabled, |card| {
+            card.child(format!("{} · {mic}", style.source_name(AudioSource::LocalUser)))
+        })
+        .when(audio.system_audio_enabled, |card| {
+            card.child(format!("{} · {system}", style.source_name(AudioSource::SystemAudio)))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(style.control(
+                    cx,
+                    "cancel-cloud-speech-consent",
+                    style.t("Cancel", "Отмена"),
+                    false,
+                    SetupWindow::cancel_speech_consent,
+                ))
+                .child(style.window_control(
+                    cx,
+                    "confirm-cloud-speech-consent",
+                    style.t("Agree and start meeting", "Согласиться и начать встречу"),
+                    true,
+                    SetupWindow::confirm_speech_start,
+                )),
+        )
 }
 
 fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
@@ -798,6 +1038,19 @@ fn elapsed_label(status: &SessionStatusSlice) -> String {
 
 fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
     let status = &live.status;
+    let phase = if live.cloud_speech_revoked {
+        style
+            .t("Cloud audio stopped", "Отправка звука остановлена")
+            .to_owned()
+    } else if live.cloud_speech_active {
+        format!(
+            "{} · {}",
+            style.t("Cloud transcription", "Облачная расшифровка"),
+            style.meeting_phase(status),
+        )
+    } else {
+        style.meeting_phase(status).to_owned()
+    };
     let mic_status = style.source_status(status.sources.get(&AudioSource::LocalUser));
     let computer_status = style.source_status(status.sources.get(&AudioSource::SystemAudio));
     let computer_label = live
@@ -815,10 +1068,12 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                 .justify_between()
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(style.meeting_phase(status)),
+                        .child(phase),
                 )
-                .child(elapsed_label(status)),
+                .child(div().flex_none().child(elapsed_label(status))),
         )
         .child(
             div()
@@ -870,6 +1125,18 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                     false,
                     SetupWindow::expand_meeting,
                 ))
+                .when(
+                    live.cloud_speech_active && !live.cloud_speech_revoked,
+                    |actions| {
+                        actions.child(style.control(
+                            cx,
+                            "compact-revoke-cloud-speech",
+                            style.t("Stop cloud audio", "Отключить облако"),
+                            false,
+                            SetupWindow::revoke_cloud_speech,
+                        ))
+                    },
+                )
                 .child(style.window_control(
                     cx,
                     "compact-end",
@@ -925,6 +1192,32 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
         .when(active_phase(status.phase), |panel| {
             panel.child(presentation::render_controls(live, style, cx))
         })
+        .when(live.cloud_speech_revoked, |panel| {
+            panel.child(style.muted(style.t(
+                "Cloud audio stopped. Start a new meeting to share audio again.",
+                "Отправка звука остановлена. Чтобы снова отправлять звук, начните новую встречу.",
+            )))
+        })
+        .when(
+            live.cloud_speech_active && !live.cloud_speech_revoked,
+            |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(style.muted(style.t("Cloud transcription", "Облачная расшифровка")))
+                        .child(style.control(
+                            cx,
+                            "revoke-cloud-speech",
+                            style.t("Stop sending audio", "Остановить отправку звука"),
+                            false,
+                            SetupWindow::revoke_cloud_speech,
+                        )),
+                )
+            },
+        )
         .child(render_answer(live, style, cx))
         .child(
             div()
@@ -948,7 +1241,8 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                 .flex_wrap()
                 .gap_2()
                 .when(
-                    matches!(status.phase, SessionPhase::Running | SessionPhase::Paused),
+                    !live.cloud_speech_revoked
+                        && matches!(status.phase, SessionPhase::Running | SessionPhase::Paused),
                     |actions| {
                         actions.child(style.control(
                             cx,

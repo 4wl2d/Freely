@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, DisabledScreenCapture,
-    QuickAction, SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant,
+    DisabledScreenCapture, QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_llm::{desktop_api_credential_store, DesktopApiAnswerConnection, SharedRequestBudget};
@@ -48,6 +48,10 @@ pub(super) fn model_bytes(installation: &OrtModelInstallation) -> (u64, u64) {
 
 pub(super) struct Meeting {
     coordinator: Arc<SessionCoordinator>,
+    local_speech: Option<LocalSpeech>,
+}
+
+struct LocalSpeech {
     worker: Arc<SingleModelWorker>,
     cancel_startup: Arc<AtomicBool>,
 }
@@ -94,6 +98,59 @@ impl Meeting {
             })
         };
 
+        let (coordinator, transcription_only) =
+            Self::make_coordinator(capture, transcriber, answer, api_answer);
+        let _runtime = runtime.enter();
+        coordinator.start(
+            preferences,
+            String::new(),
+            String::new(),
+            transcription_only,
+            false,
+        );
+        Arc::new(Self {
+            coordinator,
+            local_speech: Some(LocalSpeech {
+                worker,
+                cancel_startup,
+            }),
+        })
+    }
+
+    pub(super) fn start_cloud(
+        capture: Arc<dyn AudioCaptureBackend>,
+        preferences: AppPreferences,
+        answer: Option<LocalAnswerSettings>,
+        api_answer: Option<ApiAnswerSettings>,
+        grant: CloudSpeechGrant,
+        runtime: &tokio::runtime::Handle,
+    ) -> Arc<Self> {
+        let transcriber: TranscriberFactory = Arc::new(|_, _, _| {
+            Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
+        });
+        let (coordinator, transcription_only) =
+            Self::make_coordinator(capture, transcriber, answer, api_answer);
+        let _runtime = runtime.enter();
+        coordinator.start_with_cloud_speech(
+            preferences,
+            String::new(),
+            String::new(),
+            transcription_only,
+            false,
+            grant,
+        );
+        Arc::new(Self {
+            coordinator,
+            local_speech: None,
+        })
+    }
+
+    fn make_coordinator(
+        capture: Arc<dyn AudioCaptureBackend>,
+        transcriber: TranscriberFactory,
+        answer: Option<LocalAnswerSettings>,
+        api_answer: Option<ApiAnswerSettings>,
+    ) -> (Arc<SessionCoordinator>, bool) {
         let api = api_answer.map(|settings| {
             let store = desktop_api_credential_store(&settings);
             (
@@ -111,21 +168,7 @@ impl Meeting {
             transcriber,
             provider,
         );
-        {
-            let _runtime = runtime.enter();
-            coordinator.start(
-                preferences,
-                String::new(),
-                String::new(),
-                transcription_only,
-                false,
-            );
-        }
-        Arc::new(Self {
-            coordinator,
-            worker,
-            cancel_startup,
-        })
+        (coordinator, transcription_only)
     }
 
     pub(super) fn slices(&self) -> &AppStateSlices {
@@ -135,6 +178,11 @@ impl Meeting {
     pub(super) fn pause_or_resume(&self, runtime: &tokio::runtime::Handle) {
         let _runtime = runtime.enter();
         self.coordinator.pause_or_resume();
+    }
+
+    pub(super) fn revoke_cloud_speech(&self, runtime: &tokio::runtime::Handle) -> bool {
+        let _runtime = runtime.enter();
+        self.coordinator.revoke_cloud_speech()
     }
 
     pub(super) fn quick_action(&self, action: QuickAction, runtime: &tokio::runtime::Handle) {
@@ -153,11 +201,17 @@ impl Meeting {
     }
 
     pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
-        self.cancel_startup.store(true, Ordering::Release);
+        let worker = self.local_speech.as_ref().map(|speech| {
+            speech.cancel_startup.store(true, Ordering::Release);
+            speech.worker.clone()
+        });
         self.coordinator.stop().await;
-        tokio::task::spawn_blocking(move || self.worker.shutdown())
-            .await
-            .context("stopping the local speech worker")
+        if let Some(worker) = worker {
+            tokio::task::spawn_blocking(move || worker.shutdown())
+                .await
+                .context("stopping the local speech worker")?;
+        }
+        Ok(())
     }
 }
 
@@ -280,6 +334,88 @@ mod tests {
             .borrow()
             .segments
             .is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cloud_meeting_owns_no_local_worker_and_revokes_the_running_stream() {
+        use freely_app::{CloudSpeechRecipient, CloudSpeechRoute};
+        use freely_audio::{
+            SpeechStreamFuture, StreamingSpeechIo, StreamingSpeechSource,
+            StreamingSpeechTranscribing,
+        };
+        use tokio::sync::Semaphore;
+
+        struct CloudFixture {
+            opened: Semaphore,
+            closed: Semaphore,
+        }
+
+        impl StreamingSpeechTranscribing for CloudFixture {
+            fn open(
+                &self,
+                source: StreamingSpeechSource,
+                _io: StreamingSpeechIo,
+            ) -> SpeechStreamFuture<'_> {
+                Box::pin(async move {
+                    assert_eq!(source.source, AudioSource::LocalUser);
+                    struct CloseNotice<'a>(&'a Semaphore);
+                    impl Drop for CloseNotice<'_> {
+                        fn drop(&mut self) {
+                            self.0.add_permits(1);
+                        }
+                    }
+
+                    let _notice = CloseNotice(&self.closed);
+                    self.opened.add_permits(1);
+                    std::future::pending().await
+                })
+            }
+        }
+
+        let capture = Arc::new(TestCapture::default());
+        let stream = Arc::new(CloudFixture {
+            opened: Semaphore::new(0),
+            closed: Semaphore::new(0),
+        });
+        let route = CloudSpeechRoute::new(
+            CloudSpeechRecipient {
+                provider: "Synthetic speech fixture".into(),
+                region: "Test".into(),
+                endpoint: "wss://fixture.invalid/listen".into(),
+                model_id: "fixture-model".into(),
+            },
+            stream.clone(),
+        );
+        let preferences = DesktopSettings::default().preferences;
+        let grant = route.confirm(preferences.audio.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let meeting =
+            Meeting::start_cloud(capture.clone(), preferences, None, None, grant, &runtime);
+
+        assert!(meeting.local_speech.is_none());
+        let deadline = Duration::from_secs(3);
+        tokio::time::timeout(deadline, stream.opened.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(capture.microphone_running.load(Ordering::Acquire));
+        assert!(!capture.system_requested.load(Ordering::Acquire));
+
+        assert!(meeting.revoke_cloud_speech(&runtime));
+        tokio::time::timeout(deadline, stream.closed.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(!meeting.revoke_cloud_speech(&runtime));
+        assert!(meeting.coordinator.cloud_speech_recipient().is_none());
+
+        tokio::time::timeout(deadline, meeting.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!capture.microphone_running.load(Ordering::Acquire));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

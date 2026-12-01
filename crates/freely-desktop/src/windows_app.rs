@@ -4,6 +4,7 @@ mod hotkey;
 mod presentation;
 mod session;
 mod smoke;
+mod speech_setup;
 mod text_field;
 mod view;
 
@@ -11,6 +12,7 @@ use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
+use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
@@ -24,6 +26,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::{model_bytes, prepare_models, Meeting};
+use speech_setup::{SpeechConsent, SpeechSetup};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -186,6 +189,8 @@ struct LiveMeeting {
     answer: AnswerSlice,
     answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
+    cloud_speech_active: bool,
+    cloud_speech_revoked: bool,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
     question: Option<QuestionComposer>,
@@ -288,7 +293,7 @@ impl Desktop {
     }
 
     fn can_start(&self) -> bool {
-        matches!(self.model_state, ModelState::Ready)
+        (self.settings.cloud_speech.is_some() || matches!(self.model_state, ModelState::Ready))
             && self.meeting.is_none()
             && !self.stopping
             && (self.settings.preferences.audio.microphone_enabled
@@ -308,6 +313,8 @@ struct SetupWindow {
     desktop: Option<Desktop>,
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
+    speech_setup: Option<SpeechSetup>,
+    speech_consent: Option<SpeechConsent>,
     smoke_color: Option<u32>,
     expanded_size: Size<Pixels>,
 }
@@ -319,6 +326,8 @@ impl SetupWindow {
             desktop,
             window,
             answer_setup: None,
+            speech_setup: None,
+            speech_consent: None,
             smoke_color,
             expanded_size: PANEL_SIZE,
         };
@@ -369,7 +378,11 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        if desktop.prepare_cancel.is_some() || desktop.meeting.is_some() || desktop.stopping {
+        if desktop.settings.cloud_speech.is_some()
+            || desktop.prepare_cancel.is_some()
+            || desktop.meeting.is_some()
+            || desktop.stopping
+        {
             return;
         }
         desktop.model_state = if download {
@@ -503,30 +516,100 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.answer_setup.is_some() {
+        if self.speech_consent.is_none() {
+            self.start_confirmed_meeting(None, window, cx);
+        }
+    }
+
+    fn cancel_speech_consent(&mut self, cx: &mut Context<Self>) {
+        self.speech_consent = None;
+        cx.notify();
+    }
+
+    fn confirm_speech_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(consent) = self.speech_consent.take() {
+            self.start_confirmed_meeting(Some(consent), window, cx);
+            cx.notify();
+        }
+    }
+
+    fn start_confirmed_meeting(
+        &mut self,
+        consent: Option<SpeechConsent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.answer_setup.is_some() || self.speech_setup.is_some() {
             return;
         }
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        if !desktop.can_start() {
+        if desktop.meeting.is_some() || desktop.stopping {
             return;
         }
-        let executable = match std::env::current_exe() {
-            Ok(path) => path,
+        // Hold the settings owner lock while comparing the displayed scope and loading
+        // the exact credential. A concurrent key rotation cannot replace this choice.
+        let settings_lock = match desktop.settings_store.open_writer() {
+            Ok(lock) => lock,
             Err(error) => {
                 desktop.error = Some(error.to_string());
                 cx.notify();
                 return;
             }
         };
+        let selected = match desktop.settings_store.read_existing() {
+            Ok(selected) => selected,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let unchanged = selected.preferences.audio == desktop.settings.preferences.audio
+            && selected.cloud_speech == desktop.settings.cloud_speech
+            && consent
+                .as_ref()
+                .is_none_or(|consent| consent.matches(&selected));
+        desktop.settings = selected;
+        if !unchanged {
+            desktop.error =
+                Some("Speech settings changed. Review the sources and start again.".into());
+            cx.notify();
+            return;
+        }
+        if !desktop.can_start() {
+            return;
+        }
         desktop.error = None;
         desktop.chooser = None;
-        let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
+        let audio = &desktop.settings.preferences.audio;
+        let grant = match (desktop.settings.cloud_speech.as_ref(), consent) {
+            (Some(settings), None) => {
+                self.speech_consent = Some(SpeechConsent {
+                    settings: settings.clone(),
+                    audio: audio.clone(),
+                });
+                cx.notify();
+                return;
+            }
+            (Some(settings), Some(approved)) => {
+                let vault = cloud_speech_credential_store(settings);
+                match open_route(settings, &audio.speech_language, &vault) {
+                    Ok(route) => Some(route.confirm(approved.audio)),
+                    Err(error) => {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            (None, None) => None,
+            (None, Some(_)) => return,
+        };
         let local_answer = desktop.settings.local_answer.clone();
         let api_answer = desktop.settings.api_answer.clone();
         let has_answers = local_answer.is_some() || api_answer.is_some();
-        let audio = &desktop.settings.preferences.audio;
         let system_audio_name = audio
             .application_bundle_id
             .as_deref()
@@ -535,14 +618,38 @@ impl SetupWindow {
             })
             .and_then(|id| desktop.applications.iter().find(|app| app.id == id))
             .map(|app| app.name.clone());
-        let meeting = Meeting::start(
-            Arc::new(NativeCapture::default()),
-            engine,
-            desktop.settings.preferences.clone(),
-            local_answer,
-            api_answer,
-            &desktop.runtime,
-        );
+        let cloud_speech_active = grant.is_some();
+        let capture = Arc::new(NativeCapture::default());
+        let preferences = desktop.settings.preferences.clone();
+        let meeting = if let Some(grant) = grant {
+            Meeting::start_cloud(
+                capture,
+                preferences,
+                local_answer,
+                api_answer,
+                grant,
+                &desktop.runtime,
+            )
+        } else {
+            let executable = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(error) => {
+                    desktop.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
+            Meeting::start(
+                capture,
+                engine,
+                preferences,
+                local_answer,
+                api_answer,
+                &desktop.runtime,
+            )
+        };
+        drop(settings_lock);
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();
         let mut answer = meeting.slices().subscribe_answer();
@@ -579,6 +686,8 @@ impl SetupWindow {
         });
         desktop.meeting = Some(LiveMeeting {
             meeting,
+            cloud_speech_active,
+            cloud_speech_revoked: false,
             status: status.borrow_and_update().clone(),
             system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
@@ -764,9 +873,31 @@ impl SetupWindow {
 
     fn toggle_pause(&mut self, _: &mut Context<Self>) {
         if let Some(desktop) = self.desktop.as_ref() {
-            if let Some(active) = desktop.meeting.as_ref() {
+            if let Some(active) = desktop
+                .meeting
+                .as_ref()
+                .filter(|active| !active.cloud_speech_revoked)
+            {
                 active.meeting.pause_or_resume(&desktop.runtime);
             }
+        }
+    }
+
+    fn revoke_cloud_speech(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(active) = desktop
+            .meeting
+            .as_mut()
+            .filter(|active| active.cloud_speech_active)
+        else {
+            return;
+        };
+        if active.meeting.revoke_cloud_speech(&desktop.runtime) {
+            active.cloud_speech_active = false;
+            active.cloud_speech_revoked = true;
+            cx.notify();
         }
     }
 
