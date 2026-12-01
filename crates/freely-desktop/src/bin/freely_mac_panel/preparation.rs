@@ -71,9 +71,9 @@ impl Preparation {
                 .map_or(uid.as_str(), |microphone| microphone.name.as_str()),
         };
         let system_audio = match &self.choices.system_audio {
-            MeetingSystemAudio::Off => off,
+            MeetingSystemAudio::Off => off.to_owned(),
             MeetingSystemAudio::AllSystemAudio => {
-                text(language, "All system audio", "Весь системный звук")
+                text(language, "All system audio", "Весь системный звук").to_owned()
             }
             MeetingSystemAudio::Application { bundle_id } => self
                 .inventory
