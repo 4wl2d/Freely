@@ -1,0 +1,26 @@
+# Build and verify Freely 1.0.0 packages
+
+Use the same clean Git tree to build and accept the three installers. Archive the Git revision and tree, the Rust toolchain, the installer SHA-256 receipts, native payload inventories, Cargo SBOMs, and the acceptance results.
+
+## Build signed candidates
+
+- For macOS ARM64, run `script/package_rust_macos.sh --notarize --output-dir dist` from the approved checkout with a Developer ID Application identity and the notarization keychain profile configured. The script signs the helpers and app, submits the disk image, staples it, verifies the mounted app and stable identifiers, and checks Gatekeeper.
+- For native Windows x64 and ARM64, build `freely-desktop` in Release with the pinned Windows SDK and run the [Windows package and signature procedure](freely-1.0-windows-release.md) on each architecture.
+
+| Platform | Installer |
+| --- | --- |
+| macOS ARM64 | `Freely-1.0.0-macos-arm64.dmg` |
+| Windows x64 | `Freely-1.0.0-windows-x64.msi` |
+| Windows ARM64 | `Freely-1.0.0-windows-arm64.msi` |
+
+Run `python3 script/release_sbom.py --target aarch64-apple-darwin` on macOS or `python script/release_sbom.py --target <windows-target>` in PowerShell. Use `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` for the corresponding installer. This step records the Cargo runtime and build graph and binds it to the installer receipt and native component inventory. Run it in the checkout that built the package.
+
+## Accept and publish the same bytes
+
+Check clean installation and upgrade on the minimum supported client OS for every architecture. Attach the resulting runtime, permissions, provider, accessibility, presentation, timing and memory evidence to the PR candidate identified by SHA-256. A hosted Windows Server x64 smoke complements the Windows 11 x64 client run. The unsigned CI packages support build and smoke testing.
+
+Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
+
+## Restore a previous signed version
+
+Verify the previous installer's archived SHA-256 and signature before reinstalling. Exit Freely and retain its application data. On macOS, replace the app from the previous signed DMG and check the installed copy with Gatekeeper. On Windows, use the previous signed MSI on the matching architecture. If Windows Installer blocks the downgrade, uninstall the current application before installing the older package. Inspect the startup result and preserved data before resuming capture.
