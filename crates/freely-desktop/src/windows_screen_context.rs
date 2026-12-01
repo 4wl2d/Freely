@@ -1,0 +1,750 @@
+//! Owns picker-granted pixels and revocable screen consent for one meeting.
+
+mod png;
+
+use freely_app::{CapturedVisualFrame, ScreenCapturing, ScreenSelection};
+use freely_core::{ScreenContextMode, VisualSnapshotId};
+pub use freely_platform_win::screen_capture::{
+    pick_screen_source, ScreenCrop, ScreenSize, WindowsScreenSource,
+};
+use freely_platform_win::screen_capture::{ScreenCaptureError, ScreenFrame};
+use freely_storage::ApiAnswerSettings;
+use parking_lot::Mutex;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+const PREVIEW_LIFETIME: Duration = Duration::from_secs(30);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScreenContextRecipient {
+    connection_id: String,
+    pub provider_label: String,
+    pub model_id: String,
+}
+
+#[derive(Clone)]
+pub struct ScreenPreview {
+    pub id: VisualSnapshotId,
+    pub recipient: ScreenContextRecipient,
+    pub selection: ScreenSelection,
+    /// Original full-source extent in physical pixels, including for a crop.
+    pub source_size: ScreenSize,
+    pub width: usize,
+    pub height: usize,
+    pub png: Arc<[u8]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScreenContextError {
+    RecipientUnavailable,
+    RecipientChanged,
+    SelectionRequired,
+    ContextStillEnabled,
+    ContextOff,
+    Stale,
+    PreviewInProgress,
+    ConfirmationRequired,
+    Encoding,
+    Native(ScreenCaptureError),
+}
+
+impl fmt::Display for ScreenContextError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::RecipientUnavailable => {
+                "Select an answer connection with confirmed image support."
+            }
+            Self::RecipientChanged => "The answer recipient has changed. Review a new preview.",
+            Self::SelectionRequired => "Choose a screen source to preview.",
+            Self::ContextStillEnabled => "Turn off Screen Context before preparing a new preview.",
+            Self::ContextOff => "Screen Context is off.",
+            Self::Stale => "The screen selection or consent has changed.",
+            Self::PreviewInProgress => "A preview is already being prepared.",
+            Self::ConfirmationRequired => {
+                "Review a current preview and confirm sharing with the selected model."
+            }
+            Self::Encoding => "Could not prepare a bounded screen image.",
+            Self::Native(error) => return fmt::Display::fmt(error, formatter),
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for ScreenContextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Native(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<ScreenCaptureError> for ScreenContextError {
+    fn from(error: ScreenCaptureError) -> Self {
+        Self::Native(error)
+    }
+}
+
+type CaptureFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ScreenFrame, ScreenCaptureError>> + Send + 'a>>;
+
+trait ScreenSource: Send + Sync {
+    fn is_available(&self) -> bool;
+    fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_>;
+}
+
+impl ScreenSource for WindowsScreenSource {
+    fn is_available(&self) -> bool {
+        WindowsScreenSource::is_available(self)
+    }
+
+    fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
+        Box::pin(self.capture_still(crop))
+    }
+}
+
+#[derive(Clone)]
+struct Selection {
+    source: Arc<dyn ScreenSource>,
+    scope: ScreenSelection,
+    crop: Option<ScreenCrop>,
+}
+
+impl Selection {
+    async fn capture(&self) -> Result<(ScreenSize, png::EncodedFrame), ScreenContextError> {
+        let frame = self.source.capture(self.crop).await?;
+        if self
+            .crop
+            .is_some_and(|crop| frame.size.width != crop.width || frame.size.height != crop.height)
+        {
+            return Err(ScreenCaptureError::InvalidFrame.into());
+        }
+        let source_size = self.crop.map_or(frame.size, |crop| crop.preview_size);
+        Ok((source_size, png::encode(frame).await?))
+    }
+}
+
+struct StagedPreview {
+    frame: ScreenPreview,
+    expires_at: Instant,
+}
+
+enum Approval {
+    OneFrame(StagedPreview),
+    Automatic,
+}
+
+impl Approval {
+    fn mode(&self) -> ScreenContextMode {
+        match self {
+            Self::OneFrame(_) => ScreenContextMode::Manual,
+            Self::Automatic => ScreenContextMode::Automatic,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    mode: ScreenContextMode,
+    selected: Option<Selection>,
+    committed: bool,
+    source_lost: bool,
+    revision: u64,
+    preparing: Option<VisualSnapshotId>,
+    preview: Option<StagedPreview>,
+    approval: Option<Approval>,
+}
+
+impl State {
+    fn selection(&self) -> Result<&Selection, ScreenContextError> {
+        self.selected
+            .as_ref()
+            .filter(|_| self.committed)
+            .ok_or(ScreenContextError::SelectionRequired)
+    }
+}
+
+pub struct WindowsScreenContext {
+    recipient: Option<ScreenContextRecipient>,
+    state: Mutex<State>,
+    revisions: watch::Sender<u64>,
+}
+
+impl WindowsScreenContext {
+    /// Build with the same frozen settings used by the meeting's answer provider.
+    pub fn new(settings: Option<&ApiAnswerSettings>) -> Self {
+        let recipient = settings
+            .filter(|settings| settings.image_input_verified() && !settings.model.trim().is_empty())
+            .map(|settings| ScreenContextRecipient {
+                connection_id: settings.credential_id.to_string(),
+                provider_label: settings.provider.label().into(),
+                model_id: settings.model.clone(),
+            });
+        Self {
+            recipient,
+            state: Mutex::default(),
+            revisions: watch::channel(0).0,
+        }
+    }
+
+    pub fn recipient(&self) -> Option<&ScreenContextRecipient> {
+        self.recipient.as_ref()
+    }
+
+    /// Stages a picker-granted source and revokes any earlier scope. Commit the
+    /// returned scope through the meeting coordinator before requesting a preview.
+    pub fn select_source(
+        &self,
+        source: WindowsScreenSource,
+        crop: Option<ScreenCrop>,
+    ) -> Result<ScreenSelection, ScreenContextError> {
+        self.stage_source(Arc::new(source), crop)
+    }
+
+    fn stage_source(
+        &self,
+        source: Arc<dyn ScreenSource>,
+        crop: Option<ScreenCrop>,
+    ) -> Result<ScreenSelection, ScreenContextError> {
+        let mut state = self.state.lock();
+        self.reset(&mut state);
+        self.recipient()
+            .ok_or(ScreenContextError::RecipientUnavailable)?;
+        if !source.is_available() {
+            return Err(ScreenCaptureError::SourceUnavailable.into());
+        }
+        let scope = ScreenSelection {
+            source_id: VisualSnapshotId::new().raw_value().to_string(),
+            display_crop: crop.map(crop_coordinates).transpose()?,
+        };
+        state.selected = Some(Selection {
+            source,
+            scope: scope.clone(),
+            crop,
+        });
+        Ok(scope)
+    }
+
+    pub async fn preview(&self) -> Result<ScreenPreview, ScreenContextError> {
+        let recipient = self
+            .recipient()
+            .cloned()
+            .ok_or(ScreenContextError::RecipientUnavailable)?;
+        let id = VisualSnapshotId::new();
+        let (selection, revision) = {
+            let mut state = self.state.lock();
+            if state.mode != ScreenContextMode::Off {
+                return Err(ScreenContextError::ContextStillEnabled);
+            }
+            if state.preparing.is_some() {
+                return Err(ScreenContextError::PreviewInProgress);
+            }
+            let selection = self.current_selection(&mut state)?.clone();
+            state.preview = None;
+            state.approval = None;
+            state.preparing = Some(id);
+            (selection, state.revision)
+        };
+        let _lease = PreviewLease { context: self, id };
+        let (source_size, encoded) = self.await_current(revision, selection.capture()).await?;
+        let frame = ScreenPreview {
+            id,
+            recipient,
+            selection: selection.scope,
+            source_size,
+            width: encoded.width,
+            height: encoded.height,
+            png: encoded.png.into(),
+        };
+        let mut state = self.state.lock();
+        if state.revision != revision || state.preparing != Some(id) {
+            return Err(ScreenContextError::Stale);
+        }
+        self.current_selection(&mut state)?;
+        state.preview = Some(StagedPreview {
+            frame: frame.clone(),
+            expires_at: Instant::now() + PREVIEW_LIFETIME,
+        });
+        Ok(frame)
+    }
+
+    pub fn is_preview_current(&self, id: VisualSnapshotId) -> bool {
+        let state = self.state.lock();
+        state.mode == ScreenContextMode::Off
+            && state
+                .selection()
+                .is_ok_and(|source| source.source.is_available())
+            && state.preview.as_ref().is_some_and(|preview| {
+                preview.frame.id == id && Instant::now() < preview.expires_at
+            })
+    }
+
+    pub fn expire_preview(&self) -> bool {
+        let mut state = self.state.lock();
+        if state
+            .preview
+            .as_ref()
+            .is_some_and(|preview| Instant::now() >= preview.expires_at)
+        {
+            self.advance_revision(&mut state);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn discard_preview(&self) {
+        let mut state = self.state.lock();
+        if state.mode == ScreenContextMode::Off {
+            state.approval = None;
+            self.advance_revision(&mut state);
+        }
+    }
+
+    /// Serialize confirmation, committing Manual, and submitting the question.
+    pub fn confirm_one_frame(
+        &self,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+    ) -> Result<(), ScreenContextError> {
+        self.confirm(id, recipient, Approval::OneFrame)
+    }
+
+    /// Explicitly approve fresh automatic captures of this exact scope and route.
+    pub fn confirm_automatic(
+        &self,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+    ) -> Result<(), ScreenContextError> {
+        self.confirm(id, recipient, |_| Approval::Automatic)
+    }
+
+    fn confirm(
+        &self,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+        approve: impl FnOnce(StagedPreview) -> Approval,
+    ) -> Result<(), ScreenContextError> {
+        let current = self
+            .recipient()
+            .ok_or(ScreenContextError::RecipientUnavailable)?;
+        if current != recipient {
+            return Err(ScreenContextError::RecipientChanged);
+        }
+        let mut state = self.state.lock();
+        if state.mode != ScreenContextMode::Off {
+            return Err(ScreenContextError::ContextStillEnabled);
+        }
+        self.current_selection(&mut state)?;
+        let preview = state
+            .preview
+            .as_ref()
+            .filter(|preview| preview.frame.id == id)
+            .ok_or(ScreenContextError::ConfirmationRequired)?;
+        if Instant::now() >= preview.expires_at {
+            self.advance_revision(&mut state);
+            return Err(ScreenContextError::ConfirmationRequired);
+        }
+        let preview = state.preview.take().expect("validated preview");
+        state.approval = Some(approve(preview));
+        Ok(())
+    }
+
+    /// Check the native closure flag without grabbing pixels. If this reports
+    /// source loss, clear the corresponding coordinator selection.
+    pub fn refresh_source_availability(&self) -> Result<(), ScreenContextError> {
+        let mut state = self.state.lock();
+        self.check_source(&mut state)
+    }
+
+    async fn capture_approved(
+        &self,
+        manual: bool,
+    ) -> Result<CapturedVisualFrame, ScreenContextError> {
+        let (selection, revision, preview) = {
+            let mut state = self.state.lock();
+            if state.mode == ScreenContextMode::Off {
+                return Err(ScreenContextError::ContextOff);
+            }
+            let selection = self.current_selection(&mut state)?.clone();
+            let preview = match state.mode {
+                ScreenContextMode::Manual if manual => match state.approval.take() {
+                    Some(Approval::OneFrame(preview)) if Instant::now() < preview.expires_at => {
+                        Some(preview)
+                    }
+                    _ => return Err(ScreenContextError::ConfirmationRequired),
+                },
+                ScreenContextMode::Automatic
+                    if matches!(state.approval, Some(Approval::Automatic)) =>
+                {
+                    None
+                }
+                _ => return Err(ScreenContextError::ConfirmationRequired),
+            };
+            (selection, state.revision, preview)
+        };
+        let (png, width, height) = if let Some(preview) = preview {
+            let frame = preview.frame;
+            (frame.png.to_vec(), frame.width, frame.height)
+        } else {
+            let (_, encoded) = self.await_current(revision, selection.capture()).await?;
+            (encoded.png, encoded.width, encoded.height)
+        };
+        let captured = CapturedVisualFrame {
+            png,
+            width,
+            height,
+            selection_revision: revision,
+        };
+        if !self.is_current(&captured) {
+            return Err(ScreenContextError::Stale);
+        }
+        Ok(captured)
+    }
+
+    async fn await_current<T>(
+        &self,
+        revision: u64,
+        operation: impl Future<Output = Result<T, ScreenContextError>>,
+    ) -> Result<T, ScreenContextError> {
+        let mut revisions = self.revisions.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = revisions.wait_for(|current| *current != revision) => {
+                return Err(ScreenContextError::Stale);
+            }
+            result = operation => result,
+        };
+        let mut state = self.state.lock();
+        if state.revision != revision {
+            return Err(ScreenContextError::Stale);
+        }
+        if matches!(
+            &result,
+            Err(ScreenContextError::Native(
+                ScreenCaptureError::SourceUnavailable
+                    | ScreenCaptureError::SourceResized
+                    | ScreenCaptureError::InvalidCrop
+                    | ScreenCaptureError::AccessDenied
+            ))
+        ) {
+            self.lose_source(&mut state);
+        } else {
+            self.current_selection(&mut state)?;
+        }
+        result
+    }
+
+    fn check_source(&self, state: &mut State) -> Result<(), ScreenContextError> {
+        if state
+            .selected
+            .as_ref()
+            .is_some_and(|selected| !selected.source.is_available())
+        {
+            self.lose_source(state);
+        }
+        if state.source_lost {
+            return Err(ScreenCaptureError::SourceUnavailable.into());
+        }
+        Ok(())
+    }
+
+    fn current_selection<'a>(
+        &self,
+        state: &'a mut State,
+    ) -> Result<&'a Selection, ScreenContextError> {
+        self.check_source(state)?;
+        state.selection()
+    }
+
+    fn reset(&self, state: &mut State) {
+        state.mode = ScreenContextMode::Off;
+        state.selected = None;
+        state.committed = false;
+        state.source_lost = false;
+        state.approval = None;
+        self.advance_revision(state);
+    }
+
+    fn lose_source(&self, state: &mut State) {
+        self.reset(state);
+        state.source_lost = true;
+    }
+
+    fn advance_revision(&self, state: &mut State) {
+        state.preparing = None;
+        state.preview = None;
+        state.revision = state.revision.wrapping_add(1);
+        self.revisions.send_replace(state.revision);
+    }
+}
+
+impl ScreenCapturing for WindowsScreenContext {
+    fn configure(&self, mode: ScreenContextMode, selection: Option<ScreenSelection>) {
+        let mut state = self.state.lock();
+        match state.selected.as_ref() {
+            Some(selected) if selection.as_ref() == Some(&selected.scope) => {}
+            Some(_) => {
+                self.reset(&mut state);
+                return;
+            }
+            None => {
+                if selection.is_none() && state.source_lost {
+                    self.reset(&mut state);
+                }
+                return;
+            }
+        }
+        if self.check_source(&mut state).is_err() {
+            return;
+        }
+        if !state.committed {
+            state.committed = true;
+            self.advance_revision(&mut state);
+        } else if state.mode != mode {
+            state.mode = mode;
+            state.approval = state
+                .approval
+                .take()
+                .filter(|approval| approval.mode() == mode);
+            self.advance_revision(&mut state);
+        }
+    }
+
+    fn capture(
+        &self,
+        manual: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>> {
+        Box::pin(async move {
+            self.capture_approved(manual)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn is_current(&self, frame: &CapturedVisualFrame) -> bool {
+        let state = self.state.lock();
+        state.mode != ScreenContextMode::Off
+            && state.revision == frame.selection_revision
+            && state
+                .selection()
+                .is_ok_and(|selection| selection.source.is_available())
+    }
+
+    fn clear(&self) {
+        self.reset(&mut self.state.lock());
+    }
+}
+
+struct PreviewLease<'a> {
+    context: &'a WindowsScreenContext,
+    id: VisualSnapshotId,
+}
+
+impl Drop for PreviewLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.context.state.lock();
+        if state.preparing == Some(self.id) {
+            state.preparing = None;
+        }
+    }
+}
+
+fn crop_coordinates(crop: ScreenCrop) -> Result<[i32; 4], ScreenCaptureError> {
+    let [Ok(x), Ok(y), Ok(width), Ok(height)] =
+        [crop.x, crop.y, crop.width, crop.height].map(i32::try_from)
+    else {
+        return Err(ScreenCaptureError::InvalidCrop);
+    };
+    if width == 0
+        || height == 0
+        || crop
+            .x
+            .checked_add(crop.width)
+            .is_none_or(|right| right > crop.preview_size.width)
+        || crop
+            .y
+            .checked_add(crop.height)
+            .is_none_or(|bottom| bottom > crop.preview_size.height)
+    {
+        return Err(ScreenCaptureError::InvalidCrop);
+    }
+    Ok([x, y, width, height])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_storage::ApiAnswerProvider;
+    use std::future;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct FixtureSource {
+        calls: AtomicUsize,
+        closed: AtomicBool,
+        stalled: AtomicBool,
+    }
+
+    impl ScreenSource for FixtureSource {
+        fn is_available(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+        }
+
+        fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
+            Box::pin(async move {
+                let marker = self.calls.fetch_add(1, Ordering::AcqRel) as u8;
+                if self.stalled.load(Ordering::Acquire) {
+                    return future::pending().await;
+                }
+                let size = crop.map_or(
+                    ScreenSize {
+                        width: 2,
+                        height: 1,
+                    },
+                    |crop| ScreenSize {
+                        width: crop.width,
+                        height: crop.height,
+                    },
+                );
+                let bgra = [marker, 32, 64, 255].repeat((size.width * size.height) as usize);
+                Ok(ScreenFrame { size, bgra })
+            })
+        }
+    }
+
+    fn verified_settings() -> ApiAnswerSettings {
+        let mut settings =
+            ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        assert!(settings.record_image_input_verification());
+        settings
+    }
+
+    fn select_fixture(
+        context: &WindowsScreenContext,
+        crop: Option<ScreenCrop>,
+    ) -> (Arc<FixtureSource>, ScreenSelection) {
+        let source = Arc::<FixtureSource>::default();
+        let scope = context.stage_source(source.clone(), crop).unwrap();
+        context.configure(ScreenContextMode::Off, Some(scope.clone()));
+        (source, scope)
+    }
+
+    #[test]
+    fn only_the_exact_verified_openai_route_can_receive_screen_frames() {
+        let mut settings = verified_settings();
+        assert!(WindowsScreenContext::new(None).recipient().is_none());
+        let context = WindowsScreenContext::new(Some(&settings));
+        assert_eq!(context.recipient().unwrap().model_id, "fixture-model");
+        settings.credential_id = verified_settings().credential_id;
+        assert!(WindowsScreenContext::new(Some(&settings))
+            .recipient()
+            .is_none());
+        let mut settings = verified_settings();
+        settings.set_model("other-model".into());
+        assert!(WindowsScreenContext::new(Some(&settings))
+            .recipient()
+            .is_none());
+        let mut settings = verified_settings();
+        settings.provider = ApiAnswerProvider::Anthropic;
+        assert!(WindowsScreenContext::new(Some(&settings))
+            .recipient()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_consent_uses_the_reviewed_crop_bytes_exactly_once() {
+        let context = WindowsScreenContext::new(Some(&verified_settings()));
+        let source_size = ScreenSize {
+            width: 10,
+            height: 3,
+        };
+        let (source, scope) = select_fixture(
+            &context,
+            Some(ScreenCrop {
+                preview_size: source_size,
+                x: 5,
+                y: 2,
+                width: 2,
+                height: 1,
+            }),
+        );
+        let preview = context.preview().await.unwrap();
+        assert_eq!(preview.source_size, source_size);
+        assert_eq!(preview.selection.display_crop, Some([5, 2, 2, 1]));
+        assert!(context.is_preview_current(preview.id));
+        let other_account = WindowsScreenContext::new(Some(&verified_settings()));
+        assert_eq!(
+            context.confirm_one_frame(preview.id, other_account.recipient().unwrap()),
+            Err(ScreenContextError::RecipientChanged),
+        );
+        context
+            .confirm_one_frame(preview.id, &preview.recipient)
+            .unwrap();
+        assert!(!context.is_preview_current(preview.id));
+        context.configure(ScreenContextMode::Manual, Some(scope));
+        assert!(matches!(
+            context.capture_approved(false).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        let frame = context.capture_approved(true).await.unwrap();
+        assert_eq!(frame.png, preview.png.as_ref());
+        assert_eq!(source.calls.load(Ordering::Acquire), 1);
+        assert!(context.is_current(&frame));
+        assert!(matches!(
+            context.capture_approved(true).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        source.closed.store(true, Ordering::Release);
+        assert!(!context.is_current(&frame));
+        assert_eq!(
+            context.refresh_source_availability(),
+            Err(ScreenCaptureError::SourceUnavailable.into())
+        );
+        assert_eq!(
+            context.refresh_source_availability(),
+            Err(ScreenCaptureError::SourceUnavailable.into())
+        );
+        context.configure(ScreenContextMode::Off, None);
+        assert_eq!(context.refresh_source_availability(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn automatic_captures_need_their_own_confirmation_and_revoke_in_flight() {
+        let context = WindowsScreenContext::new(Some(&verified_settings()));
+        let (source, scope) = select_fixture(&context, None);
+        let preview = context.preview().await.unwrap();
+        context
+            .confirm_one_frame(preview.id, &preview.recipient)
+            .unwrap();
+        context.configure(ScreenContextMode::Automatic, Some(scope.clone()));
+        assert!(matches!(
+            context.capture_approved(false).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        context.configure(ScreenContextMode::Off, Some(scope.clone()));
+        let preview = context.preview().await.unwrap();
+        context
+            .confirm_automatic(preview.id, &preview.recipient)
+            .unwrap();
+        context.configure(ScreenContextMode::Automatic, Some(scope));
+        let fresh = context.capture_approved(false).await.unwrap();
+        assert_ne!(fresh.png, preview.png.as_ref());
+
+        source.stalled.store(true, Ordering::Release);
+        let pending = context.capture_approved(false);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("fixture should wait for revocation"),
+            _ = future::ready(()) => {}
+        }
+        context.clear();
+        assert_eq!(pending.await.unwrap_err(), ScreenContextError::Stale);
+        assert!(!context.is_current(&fresh));
+    }
+}
