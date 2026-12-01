@@ -28,7 +28,8 @@ mod macos {
         monotonic_uptime_seconds, AudioIngress, SourcePipeline, WorkerTranscriberAdapter,
     };
     use freely_core::{
-        AudioSource, ConversationEngine, SessionEpoch, SessionId, SourceEpoch, TranscriptEvent,
+        AudioDiscontinuity, AudioSource, ConversationEngine, SessionEpoch, SessionId, SourceEpoch,
+        TranscriptEvent,
     };
     use freely_mac_host::local::application_directory;
     use freely_platform_mac::{
@@ -37,11 +38,11 @@ mod macos {
     use freely_stt::{ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine};
     use parking_lot::Mutex;
     use serde::Serialize;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{File, OpenOptions};
     use std::io::{BufReader, BufWriter, Read, Seek, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -50,6 +51,31 @@ mod macos {
     const BYTES_PER_MIB: f64 = 1_048_576.0;
     const SAMPLES_PER_FRAME: usize = 320;
     const FRAMES_PER_SECOND: usize = 50;
+    const MAX_GAP_SAMPLES: usize = 16;
+
+    #[derive(Default)]
+    struct GapLog {
+        count: u64,
+        samples: Vec<AudioDiscontinuity>,
+    }
+
+    fn record_gap(events: &Mutex<GapLog>, event: &TranscriptEvent) {
+        let TranscriptEvent::Gap(gap) = event else {
+            return;
+        };
+        let mut log = events.lock();
+        log.count += 1;
+        if log.samples.len() < MAX_GAP_SAMPLES {
+            eprintln!(
+                "audio gap · {:?} · {} · {:.3}–{:.3} s",
+                gap.source,
+                gap.cause.raw_value(),
+                gap.start_time,
+                gap.end_time
+            );
+            log.samples.push(gap.clone());
+        }
+    }
 
     #[derive(Clone, Copy, Serialize)]
     struct WorkerMemory {
@@ -87,6 +113,7 @@ mod macos {
         footprint: f64,
         worker_rss: f64,
         worker_samples: u64,
+        observed_worker_pids: BTreeSet<u32>,
     }
 
     impl MemoryPeaks {
@@ -98,6 +125,9 @@ mod macos {
         ) -> MemorySample {
             let host = current_process_memory();
             let worker_pid = worker.and_then(CoreMlProcessEngine::worker_pid);
+            if let Some(pid) = worker_pid {
+                self.observed_worker_pids.insert(pid);
+            }
             let child = worker_pid.and_then(child_memory);
             let mut footprint = host.phys_footprint_mib;
             if let Some(memory) = child {
@@ -277,7 +307,7 @@ mod macos {
         let worker = Arc::new(SingleModelWorker::new(engine));
 
         let conv = Arc::new(Mutex::new(ConversationEngine::default()));
-        let gap_events = Arc::new(AtomicU64::new(0));
+        let gap_events = Arc::new(Mutex::new(GapLog::default()));
         let session_id = SessionId::new();
         let epoch = SessionEpoch::new(1);
         {
@@ -321,9 +351,7 @@ mod macos {
         let local_gaps = Arc::clone(&gap_events);
         let local_task = tokio::spawn(async move {
             lp.run(move |ev| {
-                if matches!(ev, TranscriptEvent::Gap(_)) {
-                    local_gaps.fetch_add(1, Ordering::Relaxed);
-                }
+                record_gap(&local_gaps, &ev);
                 let now = monotonic_uptime_seconds() - origin;
                 let _ = conv_l.lock().apply(ev, epoch, now);
             })
@@ -335,9 +363,7 @@ mod macos {
         let remote_gaps = Arc::clone(&gap_events);
         let remote_task = tokio::spawn(async move {
             rp.run(move |ev| {
-                if matches!(ev, TranscriptEvent::Gap(_)) {
-                    remote_gaps.fetch_add(1, Ordering::Relaxed);
-                }
+                record_gap(&remote_gaps, &ev);
                 let now = monotonic_uptime_seconds() - origin;
                 let _ = conv_r.lock().apply(ev, epoch, now);
             })
@@ -398,7 +424,7 @@ mod macos {
                         "{} s of audio, RSS {:.2} MiB, gaps {}, dropped seconds {:.3}/{:.3}",
                         frame_idx / 50,
                         rss,
-                        gap_events.load(Ordering::Relaxed),
+                        gap_events.lock().count,
                         local_ingress.snapshot().dropped_seconds,
                         remote_ingress.snapshot().dropped_seconds,
                     );
@@ -447,7 +473,10 @@ mod macos {
         remote_join.context("remote audio worker panicked")?;
         conv.lock().stop(SessionEpoch::new(2));
         let worker_stats = worker.stats();
-        let gap_events = gap_events.load(Ordering::Relaxed);
+        let (gap_events, gap_samples) = {
+            let mut log = gap_events.lock();
+            (log.count, std::mem::take(&mut log.samples))
+        };
         drop((
             worker,
             local_pipeline,
@@ -521,7 +550,10 @@ mod macos {
             "retained_segments": retained_segments,
             "retained_gaps": retained_gaps,
             "gap_events": gap_events,
+            "gap_samples": gap_samples,
             "worker_stats": worker_stats,
+            "worker_incidents": helper.as_ref().map(|engine| engine.incidents()),
+            "observed_worker_pids": memory_peaks.observed_worker_pids,
             "memory_trace": trace_path,
             "release_memory_growth": growth.map(|growth| serde_json::json!({
                 "elapsed_axis": "paced_audio_seconds",

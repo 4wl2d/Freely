@@ -321,6 +321,20 @@ pub struct CoreMlProcessEngine {
     worker: Mutex<Option<WorkerProcess>>,
     pid: AtomicU32,
     unloads: AtomicUsize,
+    incidents: Mutex<CoreMlWorkerIncidents>,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct CoreMlWorkerIncidents {
+    pub unexpected_exit: u64,
+    pub wait_status_failed: u64,
+    pub spawn_failed: u64,
+    pub readiness_failed: u64,
+    pub cancelled_ipc: u64,
+    pub timed_out_ipc: u64,
+    pub disconnected_ipc: u64,
+    pub invalid_ipc: u64,
+    pub other_ipc: u64,
 }
 
 impl CoreMlProcessEngine {
@@ -331,6 +345,7 @@ impl CoreMlProcessEngine {
             worker: Mutex::new(None),
             pid: AtomicU32::new(0),
             unloads: AtomicUsize::new(0),
+            incidents: Mutex::default(),
         }
     }
 
@@ -338,6 +353,11 @@ impl CoreMlProcessEngine {
     pub fn worker_pid(&self) -> Option<u32> {
         let pid = self.pid.load(Ordering::Acquire);
         (pid != 0).then_some(pid)
+    }
+
+    /// Typed worker failures only, with no PCM, transcript or path data.
+    pub fn incidents(&self) -> CoreMlWorkerIncidents {
+        *self.incidents.lock()
     }
 
     fn unloading(&self) -> bool {
@@ -358,15 +378,23 @@ impl CoreMlProcessEngine {
             return Err(SttError::Cancelled);
         }
         if let Some(active) = worker.as_mut() {
-            if matches!(active.child.try_wait(), Ok(None)) {
-                return Ok(());
+            match active.child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => self.incidents.lock().unexpected_exit += 1,
+                Err(_) => self.incidents.lock().wait_status_failed += 1,
             }
             self.remove_worker(worker);
         }
-        let mut active = WorkerProcess::spawn(&self.executable, &self.model_dir)
-            .map_err(|error| SttError::LoadFailed(error.to_string()))?;
+        let mut active =
+            WorkerProcess::spawn(&self.executable, &self.model_dir).map_err(|error| {
+                self.incidents.lock().spawn_failed += 1;
+                SttError::LoadFailed(error.to_string())
+            })?;
         self.pid.store(active.child.id(), Ordering::Release);
         if let Err(error) = active.wait_until_ready(&aborted) {
+            if !aborted() {
+                self.incidents.lock().readiness_failed += 1;
+            }
             drop(active);
             self.pid.store(0, Ordering::Release);
             return if aborted() {
@@ -441,8 +469,20 @@ impl SpeechEngine for CoreMlProcessEngine {
             Err(error) => {
                 self.remove_worker(&mut worker);
                 if cancelled() {
+                    self.incidents.lock().cancelled_ipc += 1;
                     Err(SttError::Cancelled)
                 } else {
+                    let mut incidents = self.incidents.lock();
+                    match error.kind() {
+                        io::ErrorKind::TimedOut => incidents.timed_out_ipc += 1,
+                        io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected => incidents.disconnected_ipc += 1,
+                        io::ErrorKind::InvalidData => incidents.invalid_ipc += 1,
+                        _ => incidents.other_ipc += 1,
+                    }
                     Err(SttError::InferenceFailed(error.to_string()))
                 }
             }

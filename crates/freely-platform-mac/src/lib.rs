@@ -18,7 +18,7 @@ pub mod presentation_window;
 pub mod screen_capture;
 
 #[cfg(target_os = "macos")]
-pub use coreml_process::{run_coreml_worker, CoreMlProcessEngine};
+pub use coreml_process::{run_coreml_worker, CoreMlProcessEngine, CoreMlWorkerIncidents};
 #[cfg(target_os = "macos")]
 pub use coreml_tdt::CoreMlTdtEngine;
 #[cfg(target_os = "macos")]
