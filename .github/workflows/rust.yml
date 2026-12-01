@@ -265,9 +265,13 @@ jobs:
         if: runner.os == 'Windows'
         id: windows-smoke
         shell: pwsh
-        run: >-
-          ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE
-          -VerifyHostedPanel -ResidentPanelCheck Startup
+        run: |
+          $setupCapture = @{}
+          if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
+              $setupCapture.CaptureHostedSetup = $true
+          }
+          ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
+              -VerifyHostedPanel -ResidentPanelCheck Startup @setupCapture
 
       - name: Store Windows install and launch evidence
         if: >-

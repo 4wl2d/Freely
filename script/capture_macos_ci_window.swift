@@ -15,6 +15,7 @@ private enum Unavailable: String, Error {
     case identity = "The mounted Freely panel process could not be identified."
     case window = "ScreenCaptureKit did not report a unique on-screen Freely panel window."
     case geometry = "ScreenCaptureKit did not report usable Freely window dimensions."
+    case content = "The captured Freely client has no visible interior detail."
     case changed = "The Freely panel process or window changed during capture."
     case encode = "The Freely window image could not be encoded as PNG."
 }
@@ -43,6 +44,36 @@ private func panelWindow(_ pid: pid_t) async throws -> SCWindow {
     return window
 }
 
+private func hasInteriorDetail(_ image: CGImage) -> Bool {
+    let size = 64
+    let rowBytes = size * 4
+    var pixels = [UInt8](repeating: 0, count: rowBytes * size)
+    return pixels.withUnsafeMutableBytes { buffer in
+        guard let context = CGContext(
+            data: buffer.baseAddress, width: size, height: size,
+            bitsPerComponent: 8, bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+        let bytes = buffer.bindMemory(to: UInt8.self)
+        var rowsWithDetail = 0
+        for y in 6..<(size - 6) {
+            for x in 6..<(size - 7) {
+                let index = y * rowBytes + x * 4
+                let difference = (0..<3).reduce(0) {
+                    $0 + abs(Int(bytes[index + $1]) - Int(bytes[index + 4 + $1]))
+                }
+                if difference >= 64 {
+                    rowsWithDetail += 1
+                    break
+                }
+            }
+            if rowsWithDetail >= 4 { return true }
+        }
+        return false
+    }
+}
+
 @MainActor
 private func capturePanel(pid: pid_t, executable: URL, destination: URL) async throws {
     // This process checks its own existing grant. It never asks macOS for permission.
@@ -69,6 +100,7 @@ private func capturePanel(pid: pid_t, executable: URL, destination: URL) async t
     let image = try await SCScreenshotManager.captureImage(
         contentFilter: filter, configuration: configuration
     )
+    guard hasInteriorDetail(image) else { throw Unavailable.content }
 
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
     let currentWindow = try await panelWindow(pid)
