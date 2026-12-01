@@ -661,8 +661,8 @@ fn render_setup(
             )
         } else {
             style.t(
-                "Freely transcribes on your PC. Capture is off until you start the meeting.",
-                "Freely расшифровывает речь на вашем компьютере. Захват выключен до начала встречи.",
+                "Transcription is local by default. Cloud transcription requires your approval before audio is sent. Capture starts when you start the meeting.",
+                "По умолчанию расшифровка локальная. Для отправки звука в облачный сервис нужно ваше согласие. Захват начнётся после запуска встречи.",
             )
         }))
         .when(

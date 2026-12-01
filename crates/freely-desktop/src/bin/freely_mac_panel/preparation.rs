@@ -284,8 +284,8 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
         .gap_3()
         .child(div().text_xl().child(title))
         .child(div().text_sm().text_color(rgb(colors().muted)).child(tr(
-            "Freely transcribes the sources you select on this Mac. Capture starts when you start the meeting. macOS may ask for permission.",
-            "Freely расшифровывает выбранные источники на этом Mac. Захват начнётся после запуска встречи. macOS может запросить разрешения.",
+            "Transcription is local by default. Cloud transcription requires your approval before audio is sent. Capture starts when you start the meeting.",
+            "По умолчанию расшифровка локальная. Для отправки звука в облачный сервис нужно ваше согласие. Захват начнётся после запуска встречи.",
         )))
         .when(view.answer_settings_require_reload(), |body| body.child(div().text_sm().child(tr(
             "Hide and reopen Freely to confirm the saved answer connection before starting.",
