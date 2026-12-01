@@ -1,3 +1,5 @@
+use crate::chat_completions::NamedChatProfile;
+use crate::compatible_chat::CompatibleChatProvider;
 use crate::{
     AnthropicConfiguration, AnthropicMessagesProvider, CredentialStoring, GeminiConfiguration,
     GeminiProvider, LlmError, LlmEvent, LlmIncompleteReason, LlmProviding, LlmRequest,
@@ -43,6 +45,10 @@ fn provider_id(provider: ApiAnswerProvider) -> &'static str {
         ApiAnswerProvider::Anthropic => "anthropic",
         ApiAnswerProvider::Gemini => "gemini",
         ApiAnswerProvider::Xai => "xai",
+        ApiAnswerProvider::DeepSeek => "deepseek",
+        ApiAnswerProvider::Mistral => "mistral",
+        ApiAnswerProvider::Groq => "groq",
+        ApiAnswerProvider::OpenRouter => "openrouter",
     }
 }
 
@@ -113,6 +119,26 @@ impl DesktopApiAnswerConnection {
             )
             .models()
             .await?),
+            ApiAnswerProvider::DeepSeek => {
+                self.named_chat(NamedChatProfile::DeepSeek, "", budget, None)
+                    .models()
+                    .await
+            }
+            ApiAnswerProvider::Mistral => {
+                self.named_chat(NamedChatProfile::Mistral, "", budget, None)
+                    .models()
+                    .await
+            }
+            ApiAnswerProvider::Groq => {
+                self.named_chat(NamedChatProfile::Groq, "", budget, None)
+                    .models()
+                    .await
+            }
+            ApiAnswerProvider::OpenRouter => {
+                self.named_chat(NamedChatProfile::OpenRouter, "", budget, None)
+                    .models()
+                    .await
+            }
         }
     }
 
@@ -218,6 +244,34 @@ impl DesktopApiAnswerConnection {
                     budget,
                 ))
             }
+            ApiAnswerProvider::DeepSeek => {
+                Arc::new(self.named_chat(NamedChatProfile::DeepSeek, model, budget, sample_limit))
+            }
+            ApiAnswerProvider::Mistral => {
+                Arc::new(self.named_chat(NamedChatProfile::Mistral, model, budget, sample_limit))
+            }
+            ApiAnswerProvider::Groq => {
+                Arc::new(self.named_chat(NamedChatProfile::Groq, model, budget, sample_limit))
+            }
+            ApiAnswerProvider::OpenRouter => {
+                Arc::new(self.named_chat(NamedChatProfile::OpenRouter, model, budget, sample_limit))
+            }
         }
+    }
+
+    fn named_chat(
+        &self,
+        profile: NamedChatProfile,
+        model: &str,
+        budget: Arc<SharedRequestBudget>,
+        sample_limit: Option<usize>,
+    ) -> CompatibleChatProvider {
+        CompatibleChatProvider::new(
+            profile,
+            self.credentials.clone(),
+            model,
+            budget,
+            sample_limit,
+        )
     }
 }

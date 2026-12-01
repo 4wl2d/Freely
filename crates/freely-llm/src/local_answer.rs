@@ -1,5 +1,4 @@
-mod stream;
-
+use crate::chat_completions::{self, ChatError, ChatWire, CompatibleModels};
 use crate::credentials::CredentialStoring;
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::responses_http::load_api_key;
@@ -9,8 +8,8 @@ use crate::types::{
 };
 pub use freely_storage::LocalAnswerProfile;
 use freely_storage::{local_answer_origin, valid_local_model_id};
-use reqwest::{Method, Response, StatusCode};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use reqwest::Method;
+use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -21,9 +20,7 @@ use tokio::time::timeout;
 use url::Url;
 
 const CHAT: &str = "/v1/chat/completions";
-const MAX_METADATA_BYTES: usize = 1_024 * 1_024;
 const MAX_MODELS: usize = 2_000;
-const MAX_TEXT_BYTES: usize = 128 * 1_024;
 
 #[derive(Clone, Debug)]
 pub struct LocalAnswerConfiguration {
@@ -89,6 +86,25 @@ impl LocalAnswerError {
             Self::TimedOut
         } else {
             Self::Network
+        }
+    }
+
+    fn from_chat_error(error: ChatError) -> Self {
+        match error {
+            ChatError::InvalidConfiguration => Self::InvalidConfiguration,
+            ChatError::UnsupportedImage => Self::UnsupportedImage,
+            ChatError::ContextTooLarge => Self::ContextTooLarge,
+            ChatError::TimedOut => Self::TimedOut,
+            ChatError::Network => Self::Network,
+            ChatError::HttpStatus(status @ (401 | 403)) => Self::Unauthorized { status },
+            ChatError::HttpStatus(429) => Self::RateLimited,
+            ChatError::HttpStatus(status) => Self::Rejected { status },
+            ChatError::MalformedResponse => Self::MalformedResponse,
+            ChatError::MalformedStream | ChatError::ReflectedCredential | ChatError::Job(_) => {
+                Self::MalformedStream
+            }
+            ChatError::Interrupted => Self::Interrupted,
+            ChatError::OutputTooLarge => Self::OutputTooLarge,
         }
     }
 
@@ -241,31 +257,14 @@ impl LocalAnswerConnection {
         path: &str,
         credential: Option<&str>,
     ) -> Result<T, LocalAnswerError> {
-        timeout(Duration::from_secs(10), async {
-            let mut response = self
-                .request(Method::GET, path, credential, "application/json")
-                .send()
-                .await
-                .map_err(LocalAnswerError::from_request_error)?;
-            check_status(&response)?;
-            if !has_content_type(&response, "application/json") {
-                return Err(LocalAnswerError::MalformedResponse);
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(LocalAnswerError::from_request_error)?
-            {
-                if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
-                    return Err(LocalAnswerError::MalformedResponse);
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            serde_json::from_slice(&bytes).map_err(|_| LocalAnswerError::MalformedResponse)
-        })
+        chat_completions::bounded_json(self.request(
+            Method::GET,
+            path,
+            credential,
+            "application/json",
+        ))
         .await
-        .map_err(|_| LocalAnswerError::TimedOut)?
+        .map_err(LocalAnswerError::from_chat_error)
     }
 }
 
@@ -313,7 +312,28 @@ impl LocalAnswerProvider {
             .jobs
             .admission_epoch()
             .map_err(LocalAnswerError::from_job_error)?;
-        let body = ChatRequest::build(&self.configuration, &request, output_override)?;
+        if request.image.is_some() {
+            return Err(LocalAnswerError::UnsupportedImage.into());
+        }
+        let config = &self.configuration;
+        if !(1..=32_768).contains(&config.normal_output_tokens)
+            || !(1..=32_768).contains(&config.detailed_output_tokens)
+        {
+            return Err(LocalAnswerError::InvalidConfiguration.into());
+        }
+        let output_limit = output_override.unwrap_or(if request.detailed {
+            config.detailed_output_tokens
+        } else {
+            config.normal_output_tokens
+        });
+        let body = chat_completions::encode(
+            ChatWire::Loopback,
+            &config.model,
+            &request,
+            output_limit,
+            config.context_limit,
+        )
+        .map_err(LocalAnswerError::from_chat_error)?;
         if self.connection.profile == LocalAnswerProfile::Ollama
             && cloud_model_name(&self.configuration.model)
         {
@@ -372,30 +392,12 @@ async fn generate(
         )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
-    stream::receive(http, output).await
-}
-
-fn check_status(response: &Response) -> Result<(), LocalAnswerError> {
-    let status = response.status();
-    match status {
-        StatusCode::OK => Ok(()),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(LocalAnswerError::Unauthorized {
-            status: status.as_u16(),
-        }),
-        StatusCode::TOO_MANY_REQUESTS => Err(LocalAnswerError::RateLimited),
-        _ => Err(LocalAnswerError::Rejected {
-            status: status.as_u16(),
-        }),
-    }
-}
-
-fn has_content_type(response: &Response, expected: &str) -> bool {
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
+    chat_completions::receive(ChatWire::Loopback, http, output, None)
+        .await
+        .map_err(|error| match error {
+            ChatError::Job(error) => LocalAnswerError::from_job_error(error),
+            other => LocalAnswerError::from_chat_error(other).into(),
+        })
 }
 
 fn cloud_model_name(value: &str) -> bool {
@@ -424,81 +426,4 @@ struct OllamaStatus {
 #[derive(Deserialize)]
 struct OllamaCloudStatus {
     disabled: bool,
-}
-
-#[derive(Deserialize)]
-struct CompatibleModels {
-    data: Vec<CompatibleModel>,
-}
-
-#[derive(Deserialize)]
-struct CompatibleModel {
-    id: String,
-}
-
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    model: &'a str,
-    messages: [ChatMessage<'a>; 2],
-    max_tokens: usize,
-    stream: bool,
-}
-
-#[derive(Serialize)]
-struct ChatMessage<'a> {
-    role: &'static str,
-    content: &'a str,
-}
-
-impl ChatRequest<'_> {
-    fn build(
-        configuration: &LocalAnswerConfiguration,
-        request: &LlmRequest,
-        output_override: Option<usize>,
-    ) -> Result<Vec<u8>, LocalAnswerError> {
-        if request.image.is_some() {
-            return Err(LocalAnswerError::UnsupportedImage);
-        }
-        if !valid_local_model_id(&configuration.model)
-            || !(1..=32_768).contains(&configuration.normal_output_tokens)
-            || !(1..=32_768).contains(&configuration.detailed_output_tokens)
-            || configuration.context_limit == 0
-        {
-            return Err(LocalAnswerError::InvalidConfiguration);
-        }
-        let max_tokens = output_override.unwrap_or(if request.detailed {
-            configuration.detailed_output_tokens
-        } else {
-            configuration.normal_output_tokens
-        });
-        let text_bytes = request
-            .trusted_instructions
-            .len()
-            .saturating_add(request.selected_context.len());
-        let input_tokens = request.estimated_input_tokens.max(text_bytes.div_ceil(4));
-        if request.estimated_input_tokens == 0
-            || request.selected_context.trim().is_empty()
-            || text_bytes > MAX_TEXT_BYTES
-            || input_tokens > 16_000
-            || input_tokens + max_tokens + 1_024 > configuration.context_limit
-        {
-            return Err(LocalAnswerError::ContextTooLarge);
-        }
-        let wire = ChatRequest {
-            model: &configuration.model,
-            messages: [
-                ChatMessage {
-                    role: "system",
-                    content: &request.trusted_instructions,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &request.selected_context,
-                },
-            ],
-            max_tokens,
-            stream: true,
-        };
-        serde_json::to_vec(&wire).map_err(|_| LocalAnswerError::InvalidConfiguration)
-    }
 }

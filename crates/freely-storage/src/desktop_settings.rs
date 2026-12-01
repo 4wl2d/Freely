@@ -39,6 +39,10 @@ pub enum ApiAnswerProvider {
     Anthropic,
     Gemini,
     Xai,
+    DeepSeek,
+    Mistral,
+    Groq,
+    OpenRouter,
 }
 
 impl ApiAnswerProvider {
@@ -48,6 +52,10 @@ impl ApiAnswerProvider {
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Google Gemini",
             Self::Xai => "xAI Grok",
+            Self::DeepSeek => "DeepSeek",
+            Self::Mistral => "Mistral",
+            Self::Groq => "Groq",
+            Self::OpenRouter => "OpenRouter",
         }
     }
 }

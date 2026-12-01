@@ -1,5 +1,7 @@
 pub mod anthropic;
+mod chat_completions;
 pub mod chatgpt_subscription;
+mod compatible_chat;
 pub mod credentials;
 mod desktop_api_answer;
 pub mod gemini;
@@ -21,6 +23,7 @@ pub mod xai;
 
 pub use anthropic::*;
 pub use chatgpt_subscription::*;
+pub use compatible_chat::CompatibleChatError;
 pub use credentials::*;
 pub use desktop_api_answer::*;
 pub use gemini::*;

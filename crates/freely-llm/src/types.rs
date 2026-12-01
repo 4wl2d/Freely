@@ -1,11 +1,12 @@
 use crate::anthropic::AnthropicError;
 use crate::chatgpt_subscription::ChatGptPlanError;
+use crate::compatible_chat::CompatibleChatError;
 use crate::gemini::GeminiError;
 use crate::local_answer::LocalAnswerError;
 use crate::oauth::OAuthError;
 use crate::openai::OpenAiError;
 use crate::xai::XaiCatalogError;
-use freely_storage::XaiReasoningEffort;
+use freely_storage::{ApiAnswerProvider, XaiReasoningEffort};
 use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
@@ -255,6 +256,12 @@ pub enum LlmError {
     Anthropic(#[from] AnthropicError),
     #[error(transparent)]
     Gemini(#[from] GeminiError),
+    #[error("{label}: {error}", label = .provider.label())]
+    CompatibleChat {
+        provider: ApiAnswerProvider,
+        #[source]
+        error: CompatibleChatError,
+    },
     #[error(transparent)]
     LocalAnswer(#[from] LocalAnswerError),
     #[error(transparent)]
@@ -275,6 +282,7 @@ impl LlmError {
             Self::OpenAi(_) | Self::ChatGptPlan(_) => Cf::OpenAiRequestFailed,
             Self::Anthropic(_) => Cf::AnthropicRequestFailed,
             Self::Gemini(_) => Cf::GeminiRequestFailed,
+            Self::CompatibleChat { .. } => Cf::CompatibleChatRequestFailed,
             Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
             Self::XaiCatalog(_) => Cf::XaiCatalogFailed,
             Self::Xai(e) => match e {
