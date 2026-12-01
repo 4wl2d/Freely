@@ -12,7 +12,7 @@ Press **Start meeting** when you are ready to capture. Use **Hint** or the confi
 
 ## Choose where data goes
 
-Local speech works without a Freely account. For offline answers, connect a local server such as Ollama, LM Studio or llama-server. You can also choose a direct model API, authorize your ChatGPT plan, or sign in to Grok Build through Freely. Freely uses a dedicated Grok Build sign-in.
+Local speech works without a Freely account. For offline answers, connect a local server such as Ollama, LM Studio or llama-server. You can connect your own OpenAI-compatible server by selecting its exact address and model. You can also choose a direct model API, authorize your ChatGPT plan, or sign in to Grok Build through Freely. Freely uses a dedicated Grok Build sign-in.
 
 Cloud speech setup shows the destination and model before the meeting. Freely asks separately before sending meeting audio. Screen context has its own approval and preview. Use the separate **Freely Presentation** window to show a selected source to the audience, and approve any answer you want to add to it.
 
