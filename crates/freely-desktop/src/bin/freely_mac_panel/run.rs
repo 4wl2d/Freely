@@ -1,14 +1,17 @@
+use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
+use crate::preparation::Preparation;
 use crate::view::PanelView;
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_mac_host::protocol::{
-    read_message, write_message, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
-    Route, SessionSnapshot, ShellAction,
+    read_message, write_message, MeetingLanguage, MeetingPreparation, PanelCommand, PanelEvent,
+    PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
+use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions,
@@ -30,11 +33,24 @@ const IDLE_MENU: &[(&str, ShellAction)] = &[
     ("Start session", ShellAction::Start),
     ("Hide Freely", ShellAction::Hide),
 ];
+const DESKTOP_IDLE_MENU_EN: &[(&str, ShellAction)] = &[
+    ("Prepare meeting", ShellAction::Show),
+    ("Hide Freely", ShellAction::Hide),
+];
+const DESKTOP_IDLE_MENU_RU: &[(&str, ShellAction)] = &[
+    ("Подготовка к встрече", ShellAction::Show),
+    ("Скрыть Freely", ShellAction::Hide),
+];
 
 pub enum Message {
     Command(PanelCommand),
     Action(ShellAction),
     SubmitDraft,
+    StartPrepared(MeetingPreparation),
+    DownloadModel,
+    CancelModel,
+    ModelProgress(ModelInstallProgress),
+    ModelFinished(ModelState),
     ProbeFinished,
     ParentClosed,
 }
@@ -44,6 +60,7 @@ struct InitialPanel {
     snapshot: PanelSnapshot,
     session: SessionSnapshot,
     session_running: bool,
+    preparation: Option<MeetingPreparation>,
     focus_question: bool,
     passive_probe: Option<PassiveProbe>,
 }
@@ -57,6 +74,7 @@ pub fn run() -> anyhow::Result<()> {
         session_running,
         focus_question,
         probe_passive,
+        preparation,
     }) = read_message(&mut input)?
     else {
         bail!("panel helper expects Show as its first command");
@@ -66,6 +84,7 @@ pub fn run() -> anyhow::Result<()> {
         snapshot,
         session,
         session_running,
+        preparation,
         focus_question,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
@@ -112,6 +131,20 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("GPUI must run on the main thread")?;
     set_accessory_activation_policy(mtm);
+    let desktop = initial.preparation.is_some();
+    let initial_language = initial
+        .preparation
+        .as_ref()
+        .map(|choices| choices.interface_language);
+    let (mut model, model_view) = if desktop && !initial.session_running {
+        let (model, view) = ModelController::open(send.clone());
+        (model, Some(view))
+    } else {
+        (None, None)
+    };
+    let preparation = initial
+        .preparation
+        .map(|choices| Preparation::new(choices, model_view));
     let (window, panel) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
             let frame = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
@@ -132,6 +165,7 @@ async fn serve(
                             &initial.snapshot,
                             initial.session,
                             initial.session_running,
+                            preparation,
                             send.clone(),
                         )
                     })
@@ -141,17 +175,19 @@ async fn serve(
         let panel = window.update(cx, |_, window, _| {
             NativePanel::new(window, mtm, &initial.snapshot, send.clone())
         })??;
+        panel.set_editor_visible(!desktop || initial.session_running);
         panel.show()?;
         Ok((window, panel))
     })?;
 
     let mut session_running = initial.session_running;
-    let mut status_item = (!session_running).then(|| idle_status_item(mtm, send.clone()));
+    let mut status_item =
+        (!session_running).then(|| idle_status_item(mtm, send.clone(), initial_language));
     let mut probing = initial.passive_probe.is_some();
     if let Some(probe) = initial.passive_probe {
         run_probe(cx, window, &panel.window, probe, send.clone());
     }
-    if initial.focus_question {
+    if initial.focus_question && (!desktop || session_running) {
         focus_question(cx, window, &panel)?;
     }
     publish(&PanelEvent::Shown {
@@ -161,6 +197,9 @@ async fn serve(
     while let Some(message) = messages.recv().await {
         match message {
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
+                if let Some(model) = &model {
+                    model.cancel();
+                }
                 let snapshot = window.update(cx, |view, _, _| PanelSnapshot {
                     route: view.route,
                     scroll: view.scroll_offset(),
@@ -175,15 +214,33 @@ async fn serve(
                 publish(&PanelEvent::Hidden { revision, snapshot })?;
                 return Ok(());
             }
-            Message::Command(PanelCommand::FocusQuestion) => focus_question(cx, window, &panel)?,
+            Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
+                focus_question(cx, window, &panel)?;
+            }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
+                let should_recheck_model = desktop && !running && session_running;
+                let mut language = None;
                 window.update(cx, |view, _, cx| {
-                    view.session = snapshot;
-                    view.session_running = running;
+                    view.update_session(running, snapshot);
+                    if let Some(prep) = &view.preparation {
+                        language = Some(prep.choices.interface_language);
+                    }
                     cx.notify();
                 })?;
+                if should_recheck_model {
+                    panel.question.restore("", [0, 0], 0.0);
+                    let (controller, model_view) = ModelController::open(send.clone());
+                    model = controller;
+                    window.update(cx, |view, _, cx| {
+                        if let Some(prep) = &mut view.preparation {
+                            prep.model = Some(model_view);
+                            cx.notify();
+                        }
+                    })?;
+                }
                 if running != session_running {
-                    status_item = (!running).then(|| idle_status_item(mtm, send.clone()));
+                    panel.set_editor_visible(!desktop || running);
+                    status_item = (!running).then(|| idle_status_item(mtm, send.clone(), language));
                     session_running = running;
                 }
             }
@@ -203,6 +260,82 @@ async fn serve(
             }
             Message::Action(ShellAction::Ask { .. }) => {}
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
+            Message::StartPrepared(choices) if !session_running => {
+                publish(&PanelEvent::StartPrepared(choices))?;
+            }
+            Message::StartPrepared(_) => {}
+            Message::DownloadModel if !session_running => {
+                if let Some(controller) = &mut model {
+                    window.update(cx, |view, _, cx| {
+                        if let Some(model) = view
+                            .preparation
+                            .as_mut()
+                            .and_then(|prep| prep.model.as_mut())
+                        {
+                            if matches!(
+                                model.state,
+                                ModelState::Missing | ModelState::Failed(_) | ModelState::Cancelled
+                            ) {
+                                model.state = controller.download();
+                                cx.notify();
+                            }
+                        }
+                    })?;
+                }
+            }
+            Message::DownloadModel => {}
+            Message::CancelModel => {
+                window.update(cx, |view, _, cx| {
+                    if let Some(view_model) = view
+                        .preparation
+                        .as_mut()
+                        .and_then(|prep| prep.model.as_mut())
+                    {
+                        if matches!(
+                            view_model.state,
+                            ModelState::Downloading | ModelState::Progress(_)
+                        ) {
+                            if let Some(model) = &model {
+                                model.cancel();
+                                view_model.state = ModelState::Cancelling;
+                                cx.notify();
+                            }
+                        }
+                    }
+                })?;
+            }
+            Message::ModelProgress(progress) => {
+                window.update(cx, |view, _, cx| {
+                    if let Some(model) = view
+                        .preparation
+                        .as_mut()
+                        .and_then(|prep| prep.model.as_mut())
+                    {
+                        if matches!(
+                            model.state,
+                            ModelState::Downloading | ModelState::Progress(_)
+                        ) {
+                            model.state = ModelState::Progress(progress);
+                            cx.notify();
+                        }
+                    }
+                })?;
+            }
+            Message::ModelFinished(state) => {
+                if let Some(model) = &mut model {
+                    model.finished();
+                }
+                window.update(cx, |view, _, cx| {
+                    if let Some(model) = view
+                        .preparation
+                        .as_mut()
+                        .and_then(|prep| prep.model.as_mut())
+                    {
+                        model.state = state;
+                        cx.notify();
+                    }
+                })?;
+            }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText() {
                     ask(panel.question.editor.string().to_string())?;
@@ -211,6 +344,9 @@ async fn serve(
             Message::SubmitDraft => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
+                if let Some(model) = &model {
+                    model.cancel();
+                }
                 panel.hide()?;
                 window.update(cx, |_, window, _| window.remove_window())?;
                 return Ok(());
@@ -220,8 +356,17 @@ async fn serve(
     Ok(())
 }
 
-fn idle_status_item(mtm: MainThreadMarker, send: UnboundedSender<Message>) -> StatusItem {
-    StatusItem::new(mtm, "Freely", IDLE_MENU, move |action| {
+fn idle_status_item(
+    mtm: MainThreadMarker,
+    send: UnboundedSender<Message>,
+    language: Option<MeetingLanguage>,
+) -> StatusItem {
+    let menu = match language {
+        Some(MeetingLanguage::English) => DESKTOP_IDLE_MENU_EN,
+        Some(MeetingLanguage::Russian) => DESKTOP_IDLE_MENU_RU,
+        None => IDLE_MENU,
+    };
+    StatusItem::new(mtm, "Freely", menu, move |action| {
         let _ = send.send(Message::Action(action));
     })
 }

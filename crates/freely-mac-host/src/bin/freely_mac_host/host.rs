@@ -10,10 +10,14 @@ use freely_mac_host::local::{
     DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
+    read_message, write_message, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingSystemAudio, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport,
     SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
 };
-use freely_storage::{HotkeyAction, ShortcutBinding};
+use freely_storage::{
+    DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, PreferencesError,
+    ShortcutBinding, SystemAudioScope,
+};
 use quartz::Hotkeys;
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
@@ -80,6 +84,7 @@ struct Host {
     events: EventSender,
     hotkeys: Hotkeys,
     shell: ShellState,
+    desktop_settings: Option<DesktopSettingsStore>,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
@@ -106,6 +111,7 @@ impl Host {
         events: EventSender,
         hotkeys: Hotkeys,
         shell: ShellState,
+        desktop_settings: Option<DesktopSettingsStore>,
     ) -> Self {
         Self {
             helpers,
@@ -113,6 +119,7 @@ impl Host {
             events,
             hotkeys,
             shell,
+            desktop_settings,
             ui_revision: 0,
             share_replies: Vec::new(),
             revision: 0,
@@ -421,6 +428,12 @@ impl Host {
     }
 
     fn start(&mut self) {
+        if self.desktop_settings.is_some() {
+            if self.session.is_none() {
+                self.show(false);
+            }
+            return;
+        }
         if self
             .session
             .as_ref()
@@ -428,6 +441,25 @@ impl Host {
         {
             self.start_session = true;
         }
+    }
+
+    fn start_prepared(&mut self, preparation: MeetingPreparation) {
+        if self.quitting
+            || self.start_session
+            || self.session.is_some()
+            || self.shell.display_share() != DisplayShare::Inactive
+        {
+            return;
+        }
+        let Some(store) = self.desktop_settings.as_ref() else {
+            return;
+        };
+        if let Err(error) = save_meeting_preparation(store, preparation) {
+            self.session_snapshot.error = Some(error.to_string());
+            self.session_changed = true;
+            return;
+        }
+        self.start_session = true;
     }
 
     fn end(&mut self) {
@@ -464,7 +496,14 @@ impl Host {
                 if revision == closing.revision && !closing.acknowledged && !closing.forced {
                     closing.acknowledged = true;
                     panel.visible = false;
-                    self.panel_snapshot = snapshot;
+                    if self.desktop_settings.is_none()
+                        || self
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| !session.end_requested)
+                    {
+                        self.panel_snapshot = snapshot;
+                    }
                 }
             }
             return;
@@ -472,6 +511,7 @@ impl Host {
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
             PanelEvent::Action(action) => self.action(action),
+            PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
             _ => {}
         }
@@ -589,6 +629,16 @@ impl Host {
     }
 
     fn launch_panel(&mut self) -> io::Result<()> {
+        let preparation = self.desktop_settings.as_ref().map(|store| {
+            let settings = match store.read_existing() {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.session_snapshot.error = Some(error.to_string());
+                    DesktopSettings::default()
+                }
+            };
+            meeting_preparation(settings)
+        });
         let Some(process) = Helper::spawn(
             &self
                 .helpers
@@ -617,6 +667,7 @@ impl Host {
             session_running: self.session.is_some(),
             focus_question: false,
             probe_passive: std::mem::take(&mut self.probe_passive),
+            preparation,
         })?;
         self.session_changed = false;
         Ok(())
@@ -681,6 +732,19 @@ impl Host {
                     self.session_snapshot
                         .error
                         .get_or_insert_with(|| "Freely session exited unexpectedly".into());
+                }
+                if self.desktop_settings.is_some() {
+                    self.panel_snapshot = PanelSnapshot::default();
+                    self.session_snapshot = SessionSnapshot {
+                        status: if process.code == Some(0) {
+                            "Stopped"
+                        } else {
+                            "Failed"
+                        }
+                        .into(),
+                        error: self.session_snapshot.error.take(),
+                        ..Default::default()
+                    };
                 }
                 self.session_exit = Some(process);
                 self.session = None;
@@ -761,6 +825,76 @@ fn serve_one(stream: UnixStream, events: &EventSender) -> io::Result<()> {
     Ok(())
 }
 
+fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
+    let audio = settings.preferences.audio;
+    let microphone = if audio.microphone_enabled {
+        match audio.microphone_device_uid {
+            Some(uid) => MeetingMicrophone::Device { uid },
+            None => MeetingMicrophone::SystemDefault,
+        }
+    } else {
+        MeetingMicrophone::Off
+    };
+    let system_audio =
+        if audio.system_audio_enabled && audio.system_scope == SystemAudioScope::Application {
+            match audio.application_bundle_id {
+                Some(bundle_id) => MeetingSystemAudio::Application { bundle_id },
+                None => MeetingSystemAudio::Off,
+            }
+        } else {
+            MeetingSystemAudio::Off
+        };
+    let interface_language = match settings.interface_language {
+        InterfaceLanguage::English => MeetingLanguage::English,
+        InterfaceLanguage::Russian => MeetingLanguage::Russian,
+    };
+    MeetingPreparation {
+        onboarding_completed: settings.preferences.onboarding_completed,
+        interface_language,
+        microphone,
+        system_audio,
+    }
+}
+
+fn save_meeting_preparation(
+    store: &DesktopSettingsStore,
+    preparation: MeetingPreparation,
+) -> Result<(), PreferencesError> {
+    let mut writer = store.open_writer()?;
+    let mut settings = store.read_existing()?;
+    let audio = &mut settings.preferences.audio;
+    audio.microphone_enabled = preparation.microphone != MeetingMicrophone::Off;
+    audio.microphone_device_uid = match preparation.microphone {
+        MeetingMicrophone::Device { uid } if !uid.trim().is_empty() => Some(uid),
+        MeetingMicrophone::Device { .. } => return Err(PreferencesError::InvalidConfiguration),
+        MeetingMicrophone::Off | MeetingMicrophone::SystemDefault => None,
+    };
+    audio.system_audio_enabled = preparation.system_audio != MeetingSystemAudio::Off;
+    audio.system_scope = SystemAudioScope::Application;
+    audio.application_bundle_id = match preparation.system_audio {
+        MeetingSystemAudio::Application { bundle_id } if !bundle_id.trim().is_empty() => {
+            Some(bundle_id)
+        }
+        MeetingSystemAudio::Application { .. } => {
+            return Err(PreferencesError::InvalidConfiguration)
+        }
+        MeetingSystemAudio::AllSystemAudio => {
+            audio.system_scope = SystemAudioScope::AllSystemAudio;
+            None
+        }
+        MeetingSystemAudio::Off => None,
+    };
+    if !audio.microphone_enabled && !audio.system_audio_enabled {
+        return Err(PreferencesError::InvalidConfiguration);
+    }
+    settings.interface_language = match preparation.interface_language {
+        MeetingLanguage::English => InterfaceLanguage::English,
+        MeetingLanguage::Russian => InterfaceLanguage::Russian,
+    };
+    settings.preferences.onboarding_completed = true;
+    writer.save(&settings)
+}
+
 pub fn run() -> io::Result<()> {
     let runtime = runtime_directory()?;
     let Some(server) = LocalServer::bind(&runtime)? else {
@@ -794,7 +928,15 @@ pub fn run() -> io::Result<()> {
     };
     let listener = server.listener()?;
     let hotkeys = Hotkeys::new(&shortcuts, shell.hotkeys_enabled(), sender.clone());
-    let mut host = Host::new(helpers, runtime, sender.clone(), hotkeys, shell);
+    let desktop_settings = DESKTOP_RELEASE.then(|| DesktopSettingsStore::new(directory));
+    let mut host = Host::new(
+        helpers,
+        runtime,
+        sender.clone(),
+        hotkeys,
+        shell,
+        desktop_settings,
+    );
     thread::spawn(move || serve(listener, sender));
     loop {
         for event in events.try_iter() {

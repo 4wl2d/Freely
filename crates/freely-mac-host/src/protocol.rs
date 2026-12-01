@@ -38,6 +38,38 @@ pub struct TranscriptLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingLanguage {
+    #[default]
+    English,
+    Russian,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingMicrophone {
+    Off,
+    SystemDefault,
+    Device { uid: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingSystemAudio {
+    Off,
+    Application { bundle_id: String },
+    AllSystemAudio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingPreparation {
+    pub onboarding_completed: bool,
+    pub interface_language: MeetingLanguage,
+    pub microphone: MeetingMicrophone,
+    pub system_audio: MeetingSystemAudio,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellAction {
@@ -65,6 +97,8 @@ pub enum PanelCommand {
         session_running: bool,
         focus_question: bool,
         probe_passive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preparation: Option<MeetingPreparation>,
     },
     Hide {
         revision: u64,
@@ -88,6 +122,7 @@ pub enum PanelEvent {
         snapshot: PanelSnapshot,
     },
     Action(ShellAction),
+    StartPrepared(MeetingPreparation),
     PassiveResult(PassiveFocusReport),
 }
 
@@ -151,4 +186,50 @@ pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Res
     frame.push(b'\n');
     writer.write_all(&frame)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_show_does_not_enter_desktop_preparation() {
+        let mut wire = serde_json::to_vec(&serde_json::json!({
+            "show": {
+                "revision": 3,
+                "snapshot": PanelSnapshot::default(),
+                "session": SessionSnapshot::default(),
+                "session_running": false,
+                "focus_question": false,
+                "probe_passive": false
+            }
+        }))
+        .unwrap();
+        wire.push(b'\n');
+        assert!(matches!(
+            read_message::<PanelCommand>(&mut wire.as_slice()).unwrap(),
+            Some(PanelCommand::Show {
+                preparation: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn preparation_preserves_the_explicit_source() {
+        let selection = MeetingPreparation {
+            onboarding_completed: false,
+            interface_language: MeetingLanguage::Russian,
+            microphone: MeetingMicrophone::SystemDefault,
+            system_audio: MeetingSystemAudio::Application {
+                bundle_id: "org.example.Meeting".into(),
+            },
+        };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &PanelEvent::StartPrepared(selection.clone())).unwrap();
+        assert!(matches!(
+            read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
+            Some(PanelEvent::StartPrepared(choices)) if choices == selection
+        ));
+    }
 }

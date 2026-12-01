@@ -1,5 +1,8 @@
+use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
-use freely_mac_host::protocol::{PanelSnapshot, Route, SessionSnapshot, ShellAction};
+use freely_mac_host::protocol::{
+    MeetingLanguage, PanelSnapshot, Route, SessionSnapshot, ShellAction,
+};
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
     Stateful, Window,
@@ -11,8 +14,9 @@ pub struct PanelView {
     pub session: SessionSnapshot,
     pub session_running: bool,
     pub probe_tick: Option<usize>,
+    pub preparation: Option<Preparation>,
     scroll: ScrollHandle,
-    send: UnboundedSender<Message>,
+    pub(super) send: UnboundedSender<Message>,
 }
 
 impl PanelView {
@@ -20,6 +24,7 @@ impl PanelView {
         snapshot: &PanelSnapshot,
         session: SessionSnapshot,
         session_running: bool,
+        preparation: Option<Preparation>,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -29,6 +34,7 @@ impl PanelView {
             session,
             session_running,
             probe_tick: None,
+            preparation,
             scroll,
             send,
         }
@@ -50,6 +56,24 @@ impl PanelView {
         button(id, label, false).on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
             let _ = send.send(Message::Action(action.clone()));
         })
+    }
+
+    pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) {
+        if let Some(prep) = &mut self.preparation {
+            if running && !self.session_running {
+                prep.session_started();
+            } else if !running && self.session_running {
+                prep.session_ended();
+            }
+            if !running {
+                prep.submitting = false;
+            }
+        }
+        if !running && self.session_running && self.preparation.is_some() {
+            self.select_route(Route::Answer);
+        }
+        self.session = snapshot;
+        self.session_running = running;
     }
 }
 
@@ -73,12 +97,19 @@ fn button(id: &'static str, label: &'static str, selected: bool) -> Stateful<Div
 
 impl Render for PanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self
+            .preparation
+            .as_ref()
+            .map_or(MeetingLanguage::English, |prep| {
+                prep.choices.interface_language
+            });
+        let tr = |english, russian| text(language, english, russian);
         let status = if let Some(update) = self.probe_tick {
             format!("Passive update {update}/100")
         } else if self.session.status.is_empty() {
-            "Idle".to_string()
+            tr("Idle", "Ожидание").to_string()
         } else {
-            self.session.status.clone()
+            session_status(&self.session.status, language)
         };
         let header = div()
             .flex()
@@ -88,27 +119,47 @@ impl Render for PanelView {
             .h(px(26.0))
             .child(div().text_lg().child("Freely"))
             .child(div().flex_1().text_color(rgb(0xb9c5dc)).child(status))
-            .child(self.action("hide", "Hide", ShellAction::Hide));
+            .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
+
+        let panel = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgba(0x1c1d20d9))
+            .rounded(px(12.0))
+            .p_4()
+            .gap_3()
+            .text_color(rgb(0xf2f4f8))
+            .child(header);
+        if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            return panel.child(preparation::render(prep, self, cx));
+        }
 
         let controls = div()
             .flex()
             .flex_none()
             .gap_2()
             .child(if self.session_running {
-                self.action("end", "End", ShellAction::End)
+                self.action(
+                    "end",
+                    tr("End meeting", "Завершить встречу"),
+                    ShellAction::End,
+                )
             } else {
                 self.action("start", "Start", ShellAction::Start)
             })
             .child(self.action(
                 "focus-question",
-                "Focus question",
+                tr("Focus question", "Поле вопроса"),
                 ShellAction::FocusQuestion,
             ))
             .when(self.session_running, |controls| {
                 let send = self.send.clone();
-                controls.child(button("ask", "Ask", false).on_click(move |_, _, _| {
-                    let _ = send.send(Message::SubmitDraft);
-                }))
+                controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
+                    move |_, _, _| {
+                        let _ = send.send(Message::SubmitDraft);
+                    },
+                ))
             });
 
         let tabs = div()
@@ -116,17 +167,20 @@ impl Render for PanelView {
             .flex_none()
             .gap_2()
             .child(
-                button("answer-tab", "Answer", matches!(self.route, Route::Answer)).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        view.select_route(Route::Answer);
-                        cx.notify();
-                    }),
-                ),
+                button(
+                    "answer-tab",
+                    tr("Answer", "Ответ"),
+                    matches!(self.route, Route::Answer),
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.select_route(Route::Answer);
+                    cx.notify();
+                })),
             )
             .child(
                 button(
                     "transcript-tab",
-                    "Transcript",
+                    tr("Transcript", "Транскрипт"),
                     matches!(self.route, Route::Transcript),
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -160,13 +214,16 @@ impl Render for PanelView {
                     },
                 )
                 .child(if self.session.answer.is_empty() {
-                    "Answers appear here.".to_string()
+                    tr("Answers appear here.", "Здесь появятся ответы.").to_string()
                 } else {
                     self.session.answer.clone()
                 }),
             Route::Transcript => {
                 if self.session.transcript.is_empty() {
-                    body.child("Transcript appears as people speak.")
+                    body.child(tr(
+                        "Transcript appears as people speak.",
+                        "Здесь появятся реплики участников.",
+                    ))
                 } else {
                     body.children(self.session.transcript.iter().map(|line| {
                         div()
@@ -178,16 +235,7 @@ impl Render for PanelView {
             }
         };
 
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgba(0x1c1d20d9))
-            .rounded(px(12.0))
-            .p_4()
-            .gap_3()
-            .text_color(rgb(0xf2f4f8))
-            .child(header)
+        panel
             .child(
                 div()
                     .flex_none()
@@ -207,4 +255,19 @@ impl Render for PanelView {
             })
             .child(body)
     }
+}
+
+fn session_status(status: &str, language: MeetingLanguage) -> String {
+    let tr = |english, russian| text(language, english, russian);
+    match status {
+        "Idle" | "Stopped" => tr("Idle", "Ожидание"),
+        "Preparing" => tr("Preparing…", "Подготовка…"),
+        "Running" => tr("Listening", "Слушаю"),
+        "Paused" => tr("Paused", "Пауза"),
+        "Recovering" => tr("Recovering…", "Восстановление…"),
+        "Stopping" => tr("Ending…", "Завершение…"),
+        "Failed" => tr("Unable to start", "Не удалось запустить"),
+        _ => status,
+    }
+    .to_string()
 }

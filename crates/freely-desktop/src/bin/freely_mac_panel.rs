@@ -4,8 +4,14 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/model.rs"]
+mod model;
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/native.rs"]
 mod native;
+#[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/preparation.rs"]
+mod preparation;
 #[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/view.rs"]
 mod view;
