@@ -38,6 +38,9 @@ pub enum ScreenContextAction {
         preview_id: String,
         question: String,
     },
+    EnableAutomatic {
+        preview_id: String,
+    },
     Revoke,
 }
 
@@ -64,6 +67,7 @@ pub enum ScreenContextData {
     PermissionGranted,
     Preview(ScreenContextPreview),
     Sent,
+    AutomaticEnabled,
     Revoked,
 }
 
@@ -72,6 +76,8 @@ pub struct ScreenContextSource {
     pub id: String,
     pub label: String,
     pub is_display: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_size_points: Option<[u32; 2]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
