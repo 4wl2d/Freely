@@ -23,7 +23,10 @@ pub enum PhysicalKey {
     Comma,       // keyCode 43 (⌘, Settings)
     LeftBracket, // keyCode 33 (⌘[ Back)
     W,           // keyCode 13 (⌘W Hide)
+    A,           // keyCode 0  (⌘A Select All)
     C,           // keyCode 8  (⌘C / ⌘⇧C Copy)
+    V,           // keyCode 9  (⌘V Paste)
+    X,           // keyCode 7  (⌘X Cut)
     Space,       // keyCode 49
     Return,      // keyCode 36
     Escape,      // keyCode 53
@@ -36,7 +39,10 @@ impl PhysicalKey {
             43 => Some(Self::Comma),
             33 => Some(Self::LeftBracket),
             13 => Some(Self::W),
+            0 => Some(Self::A),
             8 => Some(Self::C),
+            9 => Some(Self::V),
+            7 => Some(Self::X),
             49 => Some(Self::Space),
             36 => Some(Self::Return),
             53 => Some(Self::Escape),
@@ -50,7 +56,10 @@ impl PhysicalKey {
             Self::Comma => 43,
             Self::LeftBracket => 33,
             Self::W => 13,
+            Self::A => 0,
             Self::C => 8,
+            Self::V => 9,
+            Self::X => 7,
             Self::Space => 49,
             Self::Return => 36,
             Self::Escape => 53,

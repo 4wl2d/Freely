@@ -271,12 +271,20 @@ fn install_local_monitor(
                 | NSEventModifierFlags::Control
                 | NSEventModifierFlags::Option
                 | NSEventModifierFlags::Shift);
-        let escape_for_panel = modifiers.is_empty()
-            && !window
-                .firstResponder()
-                .and_then(|responder| responder.downcast::<NSTextView>().ok())
-                .is_some_and(|editor| editor.hasMarkedText());
-        match PhysicalKey::from_macos_keycode(native.keyCode()) {
+        let key = PhysicalKey::from_macos_keycode(native.keyCode());
+        let editor = window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSTextView>().ok());
+        let composing = editor.as_ref().is_some_and(|editor| editor.hasMarkedText());
+        if modifiers == NSEventModifierFlags::Command && !composing {
+            if let Some(editor) = editor.as_ref() {
+                if edit_shortcut(editor, key) {
+                    return std::ptr::null_mut();
+                }
+            }
+        }
+        let escape_for_panel = modifiers.is_empty() && !composing;
+        match key {
             Some(PhysicalKey::W) if modifiers == NSEventModifierFlags::Command => {}
             Some(PhysicalKey::Escape) if escape_for_panel => {}
             _ => return event.as_ptr(),
@@ -293,4 +301,19 @@ fn install_local_monitor(
             &callback,
         )
     }
+}
+
+fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
+    // The floating panel never owns the app's Edit menu. Route the explicit
+    // shortcut directly to its current AppKit text responder.
+    unsafe {
+        match key {
+            Some(PhysicalKey::A) => editor.selectAll(None),
+            Some(PhysicalKey::C) => editor.copy(None),
+            Some(PhysicalKey::V) if editor.isEditable() => editor.paste(None),
+            Some(PhysicalKey::X) if editor.isEditable() => editor.cut(None),
+            _ => return false,
+        }
+    }
+    true
 }

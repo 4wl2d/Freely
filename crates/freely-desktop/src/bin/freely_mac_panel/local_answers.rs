@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 pub(super) const ENDPOINT_FIELD_HEIGHT: f32 = 30.0;
-pub(super) const ENDPOINT_LABEL_WIDTH: f32 = 112.0;
+pub(super) const ENDPOINT_LABEL_WIDTH: f32 = 142.0;
 pub(super) const PROFILE_ROW_HEIGHT: f32 = 28.0;
 const CATALOG_PAGE_SIZE: usize = 12;
 const PROFILES: [LocalAnswerProfile; 3] = [
