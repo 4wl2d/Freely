@@ -15,7 +15,7 @@ use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
 };
-use freely_app::{QuickAction, SessionStatusSlice};
+use freely_app::{AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::cloud_speech::{chunked_speech_details, ChunkedSpeechDetails};
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
@@ -157,6 +157,51 @@ impl Style {
             Some(SourceStatus::Paused) => self.t("Paused", "Пауза"),
             Some(SourceStatus::Failed(_)) => self.t("Unavailable", "Недоступен"),
             _ => self.t("Off", "Выкл."),
+        }
+    }
+
+    fn source_activity(
+        self,
+        status: &SessionStatusSlice,
+        source: AudioSource,
+    ) -> (&'static str, Option<&'static str>) {
+        let lifecycle_status = status.sources.get(&source);
+        let level = status
+            .input_levels
+            .get(&source)
+            .filter(|_| lifecycle_status == Some(&SourceStatus::Running));
+        match level {
+            Some(AudioInputLevel::Waiting) => (self.t("Awaiting audio", "Ждём звук"), None),
+            Some(AudioInputLevel::NoAudio) => {
+                let action = match source {
+                    AudioSource::LocalUser => self.t(
+                        "Check that the microphone is unmuted.",
+                        "Проверьте, включён ли микрофон.",
+                    ),
+                    AudioSource::SystemAudio => self.t(
+                        "Play sound in the meeting app.",
+                        "Включите звук в приложении встречи.",
+                    ),
+                };
+                (self.t("No audio", "Нет звука"), Some(action))
+            }
+            Some(AudioInputLevel::Quiet) => {
+                let action = match source {
+                    AudioSource::LocalUser => self.t(
+                        "Move closer or raise the microphone level.",
+                        "Подойдите ближе или увеличьте уровень микрофона.",
+                    ),
+                    AudioSource::SystemAudio => self.t(
+                        "Raise playback volume in the meeting app.",
+                        "Увеличьте громкость в приложении встречи.",
+                    ),
+                };
+                (self.t("Quiet", "Тихо"), Some(action))
+            }
+            Some(AudioInputLevel::Low) => (self.t("Low level", "Низкий уровень"), None),
+            Some(AudioInputLevel::Medium) => (self.t("Medium level", "Средний уровень"), None),
+            Some(AudioInputLevel::High) => (self.t("High level", "Высокий уровень"), None),
+            None => (self.source_status(lifecycle_status), None),
         }
     }
 
@@ -2062,8 +2107,8 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
     } else {
         style.meeting_phase(status).to_owned()
     };
-    let mic_status = style.source_status(status.sources.get(&AudioSource::LocalUser));
-    let computer_status = style.source_status(status.sources.get(&AudioSource::SystemAudio));
+    let (mic_status, _) = style.source_activity(status, AudioSource::LocalUser);
+    let (computer_status, _) = style.source_activity(status, AudioSource::SystemAudio);
     let computer_label = live
         .system_audio_name
         .as_deref()
@@ -2264,11 +2309,12 @@ fn render_meeting(
                 .flex_wrap()
                 .gap_3()
                 .children(AudioSource::ALL.into_iter().map(|source| {
-                    style.muted(format!(
-                        "{} · {}",
-                        style.source_name(source),
-                        style.source_status(status.sources.get(&source)),
-                    ))
+                    let (activity, action) = style.source_activity(status, source);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(style.muted(format!("{} · {activity}", style.source_name(source))))
+                        .when_some(action, |status, action| status.child(style.muted(action)))
                 })),
         )
         .when_some(status.error.clone(), |element, error| {

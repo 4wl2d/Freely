@@ -1,4 +1,5 @@
 use crate::generation::{GenerationCoordinator, ScreenCapturing, ScreenSelection};
+use crate::input_meter::{AudioInputLevel, InputMeter};
 use crate::slices::{
     AnswerSlice, AppStateSlices, SessionStatusSlice, SourceMetricsSlice, TranscriptSlice,
 };
@@ -151,6 +152,7 @@ struct CoordinatorInner {
     desired_running: HashMap<AudioSource, bool>,
     ingresses: HashMap<AudioSource, Arc<AudioIngress>>,
     pipelines: HashMap<AudioSource, Arc<SourcePipeline>>,
+    input_meters: HashMap<AudioSource, InputMeter>,
     workers: HashMap<AudioSource, JoinHandle<()>>,
     source_operations: HashMap<AudioSource, JoinHandle<()>>,
     monitor_task: Option<JoinHandle<()>>,
@@ -162,8 +164,20 @@ struct CoordinatorInner {
     last_question: Option<QuestionState>,
 }
 
+impl CoordinatorInner {
+    fn input_levels(&self) -> HashMap<AudioSource, AudioInputLevel> {
+        self.input_meters
+            .iter()
+            .filter(|(source, _)| {
+                self.lifecycle.sources().get(source) == Some(&SourceStatus::Running)
+            })
+            .map(|(&source, meter)| (source, meter.displayed()))
+            .collect()
+    }
+}
+
 /// Owns session lifecycle, per-source audio pipelines, and generation coordination.
-/// Publishes to narrow `AppStateSlices` so 100 ms metrics ticks never trigger answer relayouts!
+/// Publishes processing telemetry separately from changes to displayed input levels.
 pub struct SessionCoordinator {
     pub conversation: Arc<Mutex<ConversationEngine>>,
     pub slices: Arc<AppStateSlices>,
@@ -208,6 +222,7 @@ impl SessionCoordinator {
                 desired_running: HashMap::new(),
                 ingresses: HashMap::new(),
                 pipelines: HashMap::new(),
+                input_meters: HashMap::new(),
                 workers: HashMap::new(),
                 source_operations: HashMap::new(),
                 monitor_task: None,
@@ -330,6 +345,7 @@ impl SessionCoordinator {
         });
         st.transcription_only = transcription_only;
         st.session_origin = monotonic_uptime_seconds();
+        st.input_meters.clear();
         st.last_question = None;
         st.paused_at.clear();
         if st.shutdown.take().is_some() {
@@ -455,6 +471,7 @@ impl SessionCoordinator {
         source: AudioSource,
         epoch: SessionEpoch,
     ) {
+        st.input_meters.remove(&source);
         let raw = st
             .source_epochs
             .get_mut(&source)
@@ -637,6 +654,8 @@ impl SessionCoordinator {
                 st.pipelines.insert(source, Arc::clone(&pipeline));
                 st.lifecycle
                     .set_source(source, SourceStatus::Running, epoch);
+                let now = (monotonic_uptime_seconds() - origin).max(0.0);
+                st.input_meters.insert(source, InputMeter::new(now));
                 st.capture_started = true;
                 if let Some(paused_at) = st.paused_at.remove(&source) {
                     self.receive_event_locked(
@@ -908,18 +927,27 @@ impl SessionCoordinator {
                     })
                     .map(|(&source, pipeline)| (source, pipeline.snapshot()))
                     .collect::<HashMap<_, _>>();
+                let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+                for (source, capture) in &metrics {
+                    if let Some(meter) = st.input_meters.get_mut(source) {
+                        meter.observe(now, capture.received_frames, capture.peak);
+                    }
+                }
                 if !metrics.is_empty() || !me.slices.source_metrics.borrow().metrics.is_empty() {
                     me.slices
                         .source_metrics
                         .send_replace(SourceMetricsSlice { metrics });
                 }
 
-                let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
+                let input_levels = st.input_levels();
                 me.slices.session_status.send_if_modified(|status| {
-                    if status.elapsed_seconds as u64 == now as u64 {
+                    if status.elapsed_seconds as u64 == now as u64
+                        && status.input_levels == input_levels
+                    {
                         return false;
                     }
                     status.elapsed_seconds = now;
+                    status.input_levels = input_levels;
                     true
                 });
                 if !matches!(
@@ -1455,6 +1483,7 @@ impl SessionCoordinator {
         );
         st.lifecycle
             .set_source(source, SourceStatus::Failed(error), epoch);
+        st.input_meters.remove(&source);
         self.slices
             .push_error(format!("{}: {message}", source.label()));
     }
@@ -1525,6 +1554,7 @@ impl SessionCoordinator {
             capture_started: st.capture_started,
             preparation_stage: prep,
             sources: st.lifecycle.sources().clone(),
+            input_levels: st.input_levels(),
             error,
             elapsed_seconds: elapsed,
             teardown_seconds: None,

@@ -40,11 +40,32 @@ pub struct PanelSnapshot {
     pub draft_scroll: f64,
 }
 
+/// Coarse session-helper status for one source. No waveform data enters the panel IPC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSourceActivity {
+    #[default]
+    Off,
+    Starting,
+    Paused,
+    Unavailable,
+    Waiting,
+    NoAudio,
+    Quiet,
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub status: String,
     #[serde(default)]
     pub capture_ready: bool,
+    #[serde(default)]
+    pub microphone_activity: AudioSourceActivity,
+    #[serde(default)]
+    pub system_audio_activity: AudioSourceActivity,
     pub error: Option<String>,
     pub answer: String,
     pub transcript: Vec<TranscriptLine>,

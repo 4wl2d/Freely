@@ -25,10 +25,10 @@ use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    AnswerRouteSelection, ExportDocument, HintShortcutAvailability, HintShortcutState,
-    MeetingContextSettings, MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase,
-    PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
-    TranscriptExportError, TranscriptExportFormat,
+    AnswerRouteSelection, AudioSourceActivity, ExportDocument, HintShortcutAvailability,
+    HintShortcutState, MeetingContextSettings, MeetingLanguage, MeetingQuickAction, PanelSnapshot,
+    PresentationPhase, PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
@@ -980,6 +980,10 @@ impl Render for PanelView {
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,
+                |panel| panel.child(audio_sources(&self.session, language)),
+            )
+            .when(
+                self.session_running && self.preparation.is_some() && !screen_open,
                 |panel| {
                     panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
                         quick_actions.into_iter().map(|(id, label, action)| {
@@ -999,6 +1003,62 @@ impl Render for PanelView {
             })
             .child(body)
     }
+}
+
+fn audio_sources(session: &SessionSnapshot, language: MeetingLanguage) -> Div {
+    let tr = |english, russian| text(language, english, russian);
+    let activity_label = |activity| match activity {
+        AudioSourceActivity::Off => tr("Off", "Выкл."),
+        AudioSourceActivity::Starting => tr("Starting…", "Подключается…"),
+        AudioSourceActivity::Paused => tr("Paused", "Пауза"),
+        AudioSourceActivity::Unavailable => tr("Unavailable", "Недоступен"),
+        AudioSourceActivity::Waiting => tr("Waiting for audio…", "Ожидание звука…"),
+        AudioSourceActivity::NoAudio => tr("No audio arriving", "Звук не поступает"),
+        AudioSourceActivity::Quiet => tr("Quiet", "Тихо"),
+        AudioSourceActivity::Low => tr("Low level", "Низкий уровень"),
+        AudioSourceActivity::Medium => tr("Medium level", "Средний уровень"),
+        AudioSourceActivity::High => tr("High level", "Высокий уровень"),
+    };
+    let needs_input = |activity| {
+        matches!(
+            activity,
+            AudioSourceActivity::NoAudio | AudioSourceActivity::Quiet
+        )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .text_sm()
+        .text_color(rgb(colors().muted))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(format!(
+                    "{} · {}",
+                    tr("Microphone", "Микрофон"),
+                    activity_label(session.microphone_activity)
+                ))
+                .child(format!(
+                    "{} · {}",
+                    tr("Meeting audio", "Звук встречи"),
+                    activity_label(session.system_audio_activity)
+                )),
+        )
+        .when(needs_input(session.microphone_activity), |sources| {
+            sources.child(tr(
+                "Speak into the selected microphone and check its input level.",
+                "Скажите что-нибудь в выбранный микрофон и проверьте уровень входа.",
+            ))
+        })
+        .when(needs_input(session.system_audio_activity), |sources| {
+            sources.child(tr(
+                "Play audio in the selected source and check its volume.",
+                "Запустите звук в выбранном источнике и проверьте громкость.",
+            ))
+        })
 }
 
 fn session_status(status: &str, language: MeetingLanguage) -> String {

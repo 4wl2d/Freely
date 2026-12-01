@@ -1,3 +1,4 @@
+use crate::AudioInputLevel;
 use freely_audio::SourceProcessingMetrics;
 use freely_core::{
     AnswerLifecycle, AnswerPresentation, AudioDiscontinuity, AudioSource, ConversationTurn,
@@ -52,6 +53,7 @@ pub struct SessionStatusSlice {
     pub capture_started: bool,
     pub preparation_stage: Option<String>,
     pub sources: HashMap<AudioSource, SourceStatus>,
+    pub input_levels: HashMap<AudioSource, AudioInputLevel>,
     pub error: Option<String>,
     pub elapsed_seconds: f64,
     pub teardown_seconds: Option<f64>,
@@ -65,6 +67,7 @@ impl Default for SessionStatusSlice {
             capture_started: false,
             preparation_stage: None,
             sources: HashMap::new(),
+            input_levels: HashMap::new(),
             error: None,
             elapsed_seconds: 0.0,
             teardown_seconds: None,

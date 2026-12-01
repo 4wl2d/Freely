@@ -1738,6 +1738,59 @@ async fn latest_source_intent_waits_for_old_capture_then_uses_updated_device() {
 }
 
 #[tokio::test]
+async fn active_input_levels_follow_their_own_capture_and_clear_on_pause() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        MockProvider::new(vec![LlmEvent::Completed], 0),
+        silent_model(),
+    );
+    let status = &coordinator.slices.session_status;
+    assert!(status.borrow().input_levels.is_empty());
+    assert!(capture.mic_starts.lock().is_empty());
+    assert!(capture.sys_starts.lock().is_empty());
+
+    let mut preferences = microphone_only();
+    preferences.audio.system_audio_enabled = true;
+    preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
+    coordinator.start(preferences, String::new(), String::new(), true, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    assert!(status
+        .borrow()
+        .input_levels
+        .contains_key(&AudioSource::SystemAudio));
+    capture.mic_ingress.lock().as_ref().unwrap().offer(
+        &[0.1; 320],
+        16_000.0,
+        freely_audio::monotonic_uptime_seconds(),
+    );
+    eventually(|| {
+        status.borrow().input_levels.get(&AudioSource::LocalUser) == Some(&AudioInputLevel::Medium)
+    })
+    .await;
+    assert_ne!(
+        status.borrow().input_levels[&AudioSource::SystemAudio],
+        AudioInputLevel::Medium,
+    );
+
+    coordinator.toggle_source(AudioSource::LocalUser);
+    {
+        let snapshot = status.borrow();
+        assert_eq!(
+            snapshot.sources[&AudioSource::LocalUser],
+            SourceStatus::Paused
+        );
+        assert!(!snapshot.input_levels.contains_key(&AudioSource::LocalUser));
+        assert!(snapshot
+            .input_levels
+            .contains_key(&AudioSource::SystemAudio));
+    }
+    coordinator.stop().await;
+    assert!(status.borrow().input_levels.is_empty());
+}
+
+#[tokio::test]
 async fn successful_capture_acknowledgement_survives_end_and_resets_on_new_start() {
     let capture = MockCapture::new(false, false);
     let coordinator = session_fixture(

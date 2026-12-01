@@ -11,11 +11,11 @@ mod transcript_export;
 
 use anyhow::{Context, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, ProviderFactory,
-    QuickAction, SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, AudioInputLevel, CloudSpeechGrant,
+    ProviderFactory, QuickAction, SessionCoordinator, SessionStatusSlice, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{AudioSource, SessionEpoch, SessionPhase};
+use freely_core::{AudioSource, SessionEpoch, SessionPhase, SourceStatus};
 use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
@@ -34,9 +34,9 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, CloudSpeechStart, MeetingQuickAction, MeetingStartContext,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError,
-    TranscriptLine,
+    read_message, write_message, AudioSourceActivity, CloudSpeechStart, MeetingQuickAction,
+    MeetingStartContext, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    TranscriptExportError, TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
@@ -994,11 +994,36 @@ fn publish(output: &mut impl Write, snapshot: SessionSnapshot) -> io::Result<()>
     write_message(output, &SessionEvent::Snapshot(snapshot))
 }
 
+fn audio_activity(session: &SessionStatusSlice, source: AudioSource) -> AudioSourceActivity {
+    match session.sources.get(&source) {
+        Some(SourceStatus::Preparing) => AudioSourceActivity::Starting,
+        Some(SourceStatus::Paused) => AudioSourceActivity::Paused,
+        Some(SourceStatus::Failed(_)) => AudioSourceActivity::Unavailable,
+        Some(SourceStatus::Running) => match session.input_levels.get(&source) {
+            Some(AudioInputLevel::NoAudio) => AudioSourceActivity::NoAudio,
+            Some(AudioInputLevel::Quiet) => AudioSourceActivity::Quiet,
+            Some(AudioInputLevel::Low) => AudioSourceActivity::Low,
+            Some(AudioInputLevel::Medium) => AudioSourceActivity::Medium,
+            Some(AudioInputLevel::High) => AudioSourceActivity::High,
+            None | Some(AudioInputLevel::Waiting) => AudioSourceActivity::Waiting,
+        },
+        None | Some(SourceStatus::Stopped) => AudioSourceActivity::Off,
+    }
+}
+
 fn snapshot(
     slices: &AppStateSlices,
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
 ) -> SessionSnapshot {
-    let (status, session_error, elapsed_seconds, session_id, capture_ready) = {
+    let (
+        status,
+        session_error,
+        elapsed_seconds,
+        session_id,
+        capture_ready,
+        microphone_activity,
+        system_audio_activity,
+    ) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
             SessionPhase::Idle => "Stopped",
@@ -1017,6 +1042,8 @@ fn snapshot(
             session.elapsed_seconds as u64,
             session.session_id,
             session.capture_started,
+            audio_activity(&session, AudioSource::LocalUser),
+            audio_activity(&session, AudioSource::SystemAudio),
         )
     };
     let export_id = session_id
@@ -1073,6 +1100,8 @@ fn snapshot(
     SessionSnapshot {
         status,
         capture_ready,
+        microphone_activity,
+        system_audio_activity,
         error: session_error.or(answer_error),
         answer,
         transcript,
