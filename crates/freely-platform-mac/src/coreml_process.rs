@@ -2,6 +2,7 @@ use crate::CoreMlTdtEngine;
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
 use parking_lot::Mutex;
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
 use std::net::Shutdown;
@@ -251,10 +252,19 @@ impl WorkerProcess {
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(POLL_INTERVAL))?;
         parent.set_write_timeout(Some(POLL_INTERVAL))?;
-        let child = Command::new(executable)
-            .arg(WORKER_FLAG)
-            .arg(model_dir)
-            .env_clear()
+        let mut command = Command::new(executable);
+        command.env_clear();
+        let args = [OsStr::new(WORKER_FLAG), model_dir.as_os_str()];
+        // Re-enter the fixture through libtest on the same worker socket.
+        #[cfg(test)]
+        let args = if model_dir == Path::new(tests::WORKER_FIXTURE_TEST) {
+            command.env(tests::WORKER_FIXTURE_ENV, "1");
+            [OsStr::new("--exact"), model_dir.as_os_str()]
+        } else {
+            args
+        };
+        let child = command
+            .args(args)
             .stdin(Stdio::from(OwnedFd::from(child)))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -704,6 +714,11 @@ pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
+
+    pub(super) const WORKER_FIXTURE_TEST: &str =
+        "coreml_process::tests::worker_exit_during_decode_allows_fresh_audio";
+    pub(super) const WORKER_FIXTURE_ENV: &str = "FREELY_TEST_COREML_WORKER_FIXTURE";
 
     #[test]
     fn observed_worker_status_distinguishes_signal_exit_and_pid_still_running() {
@@ -756,8 +771,9 @@ mod tests {
         }
     }
 
-    struct TestEngine {
-        entered: mpsc::Sender<()>,
+    enum TestEngine {
+        AwaitCancellation(mpsc::Sender<()>),
+        ExitOnSentinelAudio,
     }
 
     impl SpeechEngine for TestEngine {
@@ -781,13 +797,18 @@ mod tests {
             cancel: &AtomicBool,
         ) -> Result<SpeechHypothesis, SttError> {
             if samples == [1.0] {
-                let _ = self.entered.send(());
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !cancel.load(Ordering::Acquire) {
-                    check_deadline(deadline)?;
-                    thread::park_timeout(Duration::from_millis(1));
+                match self {
+                    Self::ExitOnSentinelAudio => std::process::exit(7),
+                    Self::AwaitCancellation(entered) => {
+                        let _ = entered.send(());
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !cancel.load(Ordering::Acquire) {
+                            check_deadline(deadline)?;
+                            thread::park_timeout(Duration::from_millis(1));
+                        }
+                        return Err(SttError::Cancelled);
+                    }
                 }
-                return Err(SttError::Cancelled);
             }
             Ok(SpeechHypothesis {
                 text: "ready".into(),
@@ -822,11 +843,60 @@ mod tests {
         receive_frame(stream, MAX_RESPONSE_BYTES, |_| check_deadline(deadline)).unwrap()
     }
 
+    fn assert_worker_reaped(pid: u32) {
+        // The PID is from a child owned by this test. WNOHANG cannot block.
+        let result =
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn worker_exit_during_decode_allows_fresh_audio() {
+        if std::env::var_os(WORKER_FIXTURE_ENV).is_some() {
+            let socket = io::stdin().as_fd().try_clone_to_owned().unwrap();
+            serve(
+                UnixStream::from(socket),
+                &TestEngine::ExitOnSentinelAudio,
+                || {},
+            )
+            .unwrap();
+            return;
+        }
+
+        let engine =
+            CoreMlProcessEngine::new(WORKER_FIXTURE_TEST, std::env::current_exe().unwrap());
+        engine.ensure_loaded().unwrap();
+        let original_pid = engine.worker_pid().unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            engine.transcribe(&[1.0], &cancel),
+            Err(SttError::WorkerDisconnected)
+        ));
+        assert_eq!(engine.incidents().disconnected_ipc, 1);
+        assert_eq!(engine.worker_pid(), None);
+        assert_worker_reaped(original_pid);
+
+        assert_eq!(engine.transcribe(&[2.0], &cancel).unwrap().text, "ready");
+        let replacement_pid = engine.worker_pid().unwrap();
+        assert_ne!(replacement_pid, original_pid);
+        assert_eq!(engine.transcribe(&[3.0], &cancel).unwrap().text, "ready");
+        assert_eq!(engine.worker_pid(), Some(replacement_pid));
+        assert_eq!(engine.incidents().disconnected_ipc, 1);
+        engine.unload();
+        assert_eq!(engine.worker_pid(), None);
+        assert_worker_reaped(replacement_pid);
+    }
+
     #[test]
     fn active_cancellation_preserves_worker_for_next_request() {
         let (mut parent, child) = pair();
         let (entered, started) = mpsc::channel();
-        let serving = thread::spawn(move || serve(child, &TestEngine { entered }, || {}));
+        let serving =
+            thread::spawn(move || serve(child, &TestEngine::AwaitCancellation(entered), || {}));
         let ready = receive(&mut parent);
         assert_eq!((ready.kind, ready.id), (READY, 0));
 
@@ -887,7 +957,7 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (disconnect, disconnected) = mpsc::channel();
         let serving = thread::spawn(move || {
-            serve(child, &TestEngine { entered }, move || {
+            serve(child, &TestEngine::AwaitCancellation(entered), move || {
                 let _ = disconnect.send(());
             })
         });
