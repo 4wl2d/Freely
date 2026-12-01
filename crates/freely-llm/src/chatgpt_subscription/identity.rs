@@ -5,7 +5,7 @@ use aws_lc_rs::{
     signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{ChatGptAuthError, ISSUER};
 
@@ -22,6 +22,28 @@ pub(super) struct VerifiedIdentity {
     pub(super) subject: String,
     pub(super) display_name: Option<String>,
     pub(super) email: Option<String>,
+    pub(super) binding: IdentityBinding,
+}
+
+/// The account's original signed audience and authentication event.
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IdentityBinding {
+    audience: Audience,
+    authorized_party: Option<String>,
+    auth_time: Option<u64>,
+}
+
+impl IdentityBinding {
+    pub(super) fn valid_for(&self, client_id: &str, now_unix: u64) -> bool {
+        valid_identifier(client_id, 1_024)
+            && self
+                .audience
+                .includes(client_id, self.authorized_party.as_deref())
+            && self
+                .auth_time
+                .is_none_or(|time| time <= now_unix.min(MAX_UNIX_SECOND))
+    }
 }
 
 pub(super) fn verify_id_token(
@@ -31,21 +53,49 @@ pub(super) fn verify_id_token(
     nonce: &str,
     now_unix: u64,
 ) -> Result<VerifiedIdentity, ChatGptAuthError> {
-    check_id_token(jwt, jwks, client_id, nonce, now_unix).ok_or(ChatGptAuthError::InvalidIdentity)
+    let claims =
+        checked_claims(jwt, jwks, client_id, now_unix).ok_or(ChatGptAuthError::InvalidIdentity)?;
+    if !matches_nonce(claims.nonce.as_deref(), nonce, false) {
+        return Err(ChatGptAuthError::InvalidIdentity);
+    }
+    claims
+        .into_verified(None)
+        .ok_or(ChatGptAuthError::InvalidIdentity)
 }
 
-fn check_id_token(
+pub(super) fn verify_refreshed_id_token(
     jwt: &str,
     jwks: &[u8],
     client_id: &str,
-    nonce: &str,
+    expected_subject: &str,
+    original_nonce: &str,
+    original_binding: &IdentityBinding,
     now_unix: u64,
-) -> Option<VerifiedIdentity> {
-    if jwt.len() > TOKEN_BYTES
-        || jwks.len() > JWKS_BYTES
-        || !valid_identifier(client_id, 1_024)
-        || !valid_identifier(nonce, 256)
+) -> Result<VerifiedIdentity, ChatGptAuthError> {
+    if !original_binding.valid_for(client_id, now_unix) {
+        return Err(ChatGptAuthError::InvalidIdentity);
+    }
+    let claims =
+        checked_claims(jwt, jwks, client_id, now_unix).ok_or(ChatGptAuthError::InvalidIdentity)?;
+    if claims.sub != expected_subject
+        || claims.iat.is_none()
+        || !matches_nonce(claims.nonce.as_deref(), original_nonce, true)
+        || claims.aud != original_binding.audience
+        || claims.azp != original_binding.authorized_party
+        || claims
+            .auth_time
+            .is_some_and(|time| original_binding.auth_time != Some(time))
     {
+        return Err(ChatGptAuthError::InvalidIdentity);
+    }
+    // Optional refresh claims never replace the binding from the interactive sign-in.
+    claims
+        .into_verified(Some(original_binding))
+        .ok_or(ChatGptAuthError::InvalidIdentity)
+}
+
+fn checked_claims(jwt: &str, jwks: &[u8], client_id: &str, now_unix: u64) -> Option<Claims> {
+    if jwt.len() > TOKEN_BYTES || jwks.len() > JWKS_BYTES || !valid_identifier(client_id, 1_024) {
         return None;
     }
 
@@ -99,17 +149,26 @@ fn check_id_token(
         || !claims.aud.includes(client_id, claims.azp.as_deref())
         || !(now_unix < claims.exp && claims.exp <= MAX_UNIX_SECOND)
         || claims.nbf.is_some_and(|timestamp| timestamp > now_unix)
+        || claims.iat.is_some_and(|time| time > now_unix)
+        || claims
+            .auth_time
+            .is_some_and(|time| time > claims.iat.unwrap_or(now_unix))
         || !valid_identifier(&claims.sub, 1_024)
-        || !valid_identifier(&claims.nonce, 256)
-        || verify_slices_are_equal(claims.nonce.as_bytes(), nonce.as_bytes()).is_err()
     {
         return None;
     }
-    Some(VerifiedIdentity {
-        subject: claims.sub,
-        display_name: checked_display(claims.name)?,
-        email: checked_display(claims.email)?,
-    })
+    Some(claims)
+}
+
+fn matches_nonce(claim: Option<&str>, expected: &str, allow_missing: bool) -> bool {
+    valid_identifier(expected, 256)
+        && match claim {
+            None => allow_missing,
+            Some(nonce) => {
+                valid_identifier(nonce, 256)
+                    && verify_slices_are_equal(nonce.as_bytes(), expected.as_bytes()).is_ok()
+            }
+        }
 }
 
 fn decode(encoded: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -205,12 +264,35 @@ struct Claims {
     exp: u64,
     #[serde(default, deserialize_with = "present")]
     nbf: Option<u64>,
-    nonce: String,
+    #[serde(default, deserialize_with = "present")]
+    iat: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    auth_time: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    nonce: Option<String>,
     name: Option<String>,
     email: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl Claims {
+    fn into_verified(self, original_binding: Option<&IdentityBinding>) -> Option<VerifiedIdentity> {
+        let binding = original_binding
+            .cloned()
+            .unwrap_or_else(|| IdentityBinding {
+                audience: self.aud,
+                authorized_party: self.azp,
+                auth_time: self.auth_time,
+            });
+        Some(VerifiedIdentity {
+            subject: self.sub,
+            display_name: checked_display(self.name)?,
+            email: checked_display(self.email)?,
+            binding,
+        })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 enum Audience {
     One(String),
@@ -243,7 +325,8 @@ mod tests {
 
     use super::{
         fixtures::{claims, signer, HEADER},
-        verify_id_token, ChatGptAuthError, JWKS_BYTES, MAX_UNIX_SECOND, TOKEN_BYTES,
+        verify_id_token, verify_refreshed_id_token, ChatGptAuthError, IdentityBinding, JWKS_BYTES,
+        MAX_UNIX_SECOND, TOKEN_BYTES,
     };
 
     const CLIENT_ID: &str = "oaiapp_fixture";
@@ -348,6 +431,129 @@ mod tests {
         let token = signer().token(CLIENT_ID, NONCE, SUBJECT, NOW);
         assert_invalid(&"x".repeat(TOKEN_BYTES + 1), &signer().jwks());
         assert_invalid(&token, &vec![b' '; JWKS_BYTES + 1]);
+    }
+
+    #[test]
+    fn refreshed_id_token_reuses_the_original_binding_despite_optional_claims() {
+        let jwks = signer().jwks();
+        let mut initial = claims(CLIENT_ID, NONCE, SUBJECT, NOW);
+        initial["auth_time"] = json!(NOW - 5);
+        initial["aud"] = json!([CLIENT_ID, "original-audience"]);
+        initial["azp"] = json!(CLIENT_ID);
+        let initial_token = signer().sign(HEADER, &initial.to_string());
+        let initial_identity =
+            verify_id_token(&initial_token, &jwks, CLIENT_ID, NONCE, NOW).unwrap();
+        let saved_binding = serde_json::to_vec(&initial_identity.binding).unwrap();
+        let saved_binding: IdentityBinding = serde_json::from_slice(&saved_binding).unwrap();
+        assert!(saved_binding.valid_for(CLIENT_ID, NOW));
+        assert!(!saved_binding.valid_for("oaiapp_another", NOW));
+        assert!(!saved_binding.valid_for(CLIENT_ID, NOW - 6));
+
+        let refresh_time = NOW + 3_600;
+        let mut renewed = initial;
+        renewed["iat"] = json!(refresh_time);
+        renewed["exp"] = json!(refresh_time + 3_600);
+        for omit_optional_claims in [false, true] {
+            if omit_optional_claims {
+                let object = renewed.as_object_mut().unwrap();
+                object.remove("nonce");
+                object.remove("auth_time");
+            }
+            let renewed_token = signer().sign(HEADER, &renewed.to_string());
+            let identity = verify_refreshed_id_token(
+                &renewed_token,
+                &jwks,
+                CLIENT_ID,
+                SUBJECT,
+                NONCE,
+                &saved_binding,
+                refresh_time,
+            )
+            .unwrap();
+            assert_eq!(identity.subject, SUBJECT);
+            assert!(identity.binding == initial_identity.binding);
+        }
+    }
+
+    #[test]
+    fn refreshed_id_token_rejects_changed_identity_and_invalid_times() {
+        let jwks = signer().jwks();
+        let mut initial = claims(CLIENT_ID, NONCE, SUBJECT, NOW);
+        initial["auth_time"] = json!(NOW - 5);
+        initial["aud"] = json!([CLIENT_ID, "original-audience"]);
+        initial["azp"] = json!(CLIENT_ID);
+        let initial_token = signer().sign(HEADER, &initial.to_string());
+        let initial_identity =
+            verify_id_token(&initial_token, &jwks, CLIENT_ID, NONCE, NOW).unwrap();
+        let refresh_time = NOW + 3_600;
+        let mut renewed = initial;
+        renewed["iat"] = json!(refresh_time);
+        renewed["exp"] = json!(refresh_time + 3_600);
+
+        let verify = |claims: &Value| {
+            let token = signer().sign(HEADER, &claims.to_string());
+            verify_refreshed_id_token(
+                &token,
+                &jwks,
+                CLIENT_ID,
+                SUBJECT,
+                NONCE,
+                &initial_identity.binding,
+                refresh_time,
+            )
+        };
+        for (claim, value) in [
+            ("iss", json!("https://example.invalid")),
+            ("sub", json!("another-subject")),
+            ("aud", json!(CLIENT_ID)),
+            ("aud", json!([CLIENT_ID, "another-audience"])),
+            ("aud", json!(["original-audience", CLIENT_ID])),
+            ("azp", json!("oaiapp_another")),
+            ("iat", Value::Null),
+            ("iat", json!(refresh_time + 1)),
+            ("exp", json!(refresh_time)),
+            ("nbf", json!(refresh_time + 1)),
+            ("auth_time", json!(NOW - 1)),
+            ("nonce", json!("another-nonce")),
+            ("nonce", Value::Null),
+        ] {
+            let mut payload = renewed.clone();
+            payload[claim] = value;
+            assert!(
+                matches!(verify(&payload), Err(ChatGptAuthError::InvalidIdentity)),
+                "accepted {claim}"
+            );
+        }
+        let mut no_iat = renewed;
+        no_iat.as_object_mut().unwrap().remove("iat");
+        assert!(matches!(
+            verify(&no_iat),
+            Err(ChatGptAuthError::InvalidIdentity)
+        ));
+    }
+
+    #[test]
+    fn refreshed_id_token_cannot_add_unbound_authentication_time_or_authorized_party() {
+        let jwks = signer().jwks();
+        let initial_token = signer().token(CLIENT_ID, NONCE, SUBJECT, NOW);
+        let initial = verify_id_token(&initial_token, &jwks, CLIENT_ID, NONCE, NOW).unwrap();
+        for (claim, value) in [("auth_time", json!(NOW)), ("azp", json!(CLIENT_ID))] {
+            let mut payload = claims(CLIENT_ID, NONCE, SUBJECT, NOW);
+            payload[claim] = value;
+            let token = signer().sign(HEADER, &payload.to_string());
+            assert!(matches!(
+                verify_refreshed_id_token(
+                    &token,
+                    &jwks,
+                    CLIENT_ID,
+                    SUBJECT,
+                    NONCE,
+                    &initial.binding,
+                    NOW
+                ),
+                Err(ChatGptAuthError::InvalidIdentity)
+            ));
+        }
     }
 
     fn assert_invalid(token: &str, keys: &[u8]) {

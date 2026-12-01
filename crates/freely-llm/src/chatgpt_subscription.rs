@@ -1,9 +1,14 @@
+mod durable;
 mod identity;
 mod loopback;
 mod plan;
 #[cfg(test)]
 mod tests;
 
+pub use durable::{
+    ChatGptPlanSignOut, ChatGptPlanStateError, ChatGptPlanVault, ChatGptPlanVaultError,
+    ChatGptStoredPlan,
+};
 pub use plan::{ChatGptPlanError, ChatGptPlanProvider};
 
 use crate::oauth::{is_opaque, PkceChallenge};
@@ -72,7 +77,7 @@ pub enum ChatGptAuthError {
 
 /// Persist one random UUIDv4 per installation before beginning the first sign-in.
 /// This metadata identifies the account registration without carrying any credentials.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatGptRegistration {
     host_id: Uuid,
     client_id: String,
@@ -178,8 +183,11 @@ pub struct ChatGptSignedInAccount {
     display_name: Option<String>,
     email: Option<String>,
     id_token: String,
+    id_nonce: String,
+    identity_binding: identity::IdentityBinding,
     access_token: String,
     refresh_token: Option<String>,
+    lifetime: durable::GrantTimes,
     expires_at: Instant,
     scopes: HashSet<String>,
     approval: Option<Arc<plan::PlanApproval>>,
@@ -413,20 +421,18 @@ impl ChatGptSubscriptionClient {
             return Err(token_error(reply.status, &reply.bytes));
         }
         let grant: CodeGrant = reply.json(ChatGptAuthError::MalformedToken)?;
-        let expires_at = grant.validate_expiry()?;
-        let scopes = parse_scopes(&grant)?;
-        let jwks = receive(
-            self.client.get(self.endpoints.jwks.clone()),
-            MAX_AUTH_BYTES,
-            ChatGptAuthError::InvalidIdentity,
-        )
-        .await?;
-        if jwks.status != StatusCode::OK || !jwks.is_json {
-            return Err(ChatGptAuthError::InvalidIdentity);
-        }
+        let lifetime = validate_token_response(
+            &grant.access_token,
+            grant.refresh_token.as_deref(),
+            Some(&grant.id_token),
+            &grant.token_type,
+            grant.expires_in,
+        )?;
+        let scopes = parse_scopes(grant.scope.as_deref(), grant.refresh_token.as_deref())?;
+        let jwks = self.identity_keys().await?;
         let identity = identity::verify_id_token(
             &grant.id_token,
-            &jwks.bytes,
+            &jwks,
             &client_id,
             &pending.nonce,
             now_unix()?,
@@ -446,9 +452,12 @@ impl ChatGptSubscriptionClient {
             display_name: identity.display_name,
             email: identity.email,
             id_token: grant.id_token,
+            id_nonce: pending.nonce,
+            identity_binding: identity.binding,
             access_token: grant.access_token,
             refresh_token: grant.refresh_token,
-            expires_at,
+            expires_at: lifetime.runtime_expiry()?,
+            lifetime,
             scopes,
             approval: None,
         })
@@ -529,29 +538,70 @@ impl ChatGptSubscriptionClient {
             let Some(refresh_token) = account.refresh_token.as_deref() else {
                 return Ok(());
             };
-            self.check_discovery()
+            self.revoke_renewal_token(&account.registration, refresh_token, false)
                 .await
-                .map_err(|_| ChatGptAuthError::RevocationUnconfirmed)?;
-            let response = receive(
-                post_form(
-                    &self.client,
-                    self.endpoints.revoke.clone(),
-                    &[
-                        ("token", refresh_token),
-                        ("token_type_hint", "refresh_token"),
-                        ("client_id", account.registration.client_id()),
-                    ],
-                ),
-                MAX_AUTH_BYTES,
-                ChatGptAuthError::RevocationUnconfirmed,
-            )
-            .await
-            .map_err(|_| ChatGptAuthError::RevocationUnconfirmed)?;
-            if response.status != StatusCode::OK || !response.bytes.is_empty() {
-                return Err(ChatGptAuthError::RevocationUnconfirmed);
-            }
-            Ok(())
         }
+    }
+
+    async fn revoke_renewal_token(
+        &self,
+        registration: &ChatGptRegistration,
+        refresh_token: &str,
+        retry_transient: bool,
+    ) -> Result<(), ChatGptAuthError> {
+        let first = self.revoke_attempt(registration, refresh_token).await;
+        let result = if retry_transient && first == Err(RevokeFailure::Transient) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            self.revoke_attempt(registration, refresh_token).await
+        } else {
+            first
+        };
+        result.map_err(|_| ChatGptAuthError::RevocationUnconfirmed)
+    }
+
+    async fn revoke_attempt(
+        &self,
+        registration: &ChatGptRegistration,
+        refresh_token: &str,
+    ) -> Result<(), RevokeFailure> {
+        self.check_discovery()
+            .await
+            .map_err(RevokeFailure::from_auth)?;
+        let response = receive(
+            post_form(
+                &self.client,
+                self.endpoints.revoke.clone(),
+                &[
+                    ("token", refresh_token),
+                    ("token_type_hint", "refresh_token"),
+                    ("client_id", registration.client_id()),
+                ],
+            ),
+            MAX_AUTH_BYTES,
+            ChatGptAuthError::RevocationUnconfirmed,
+        )
+        .await
+        .map_err(RevokeFailure::from_auth)?;
+        if response.status.is_server_error() {
+            return Err(RevokeFailure::Transient);
+        }
+        if response.status != StatusCode::OK || !response.bytes.is_empty() {
+            return Err(RevokeFailure::Unconfirmed);
+        }
+        Ok(())
+    }
+
+    async fn identity_keys(&self) -> Result<Vec<u8>, ChatGptAuthError> {
+        let response = receive(
+            self.client.get(self.endpoints.jwks.clone()),
+            MAX_AUTH_BYTES,
+            ChatGptAuthError::InvalidIdentity,
+        )
+        .await?;
+        if response.status != StatusCode::OK || !response.is_json {
+            return Err(ChatGptAuthError::InvalidIdentity);
+        }
+        Ok(response.bytes)
     }
 
     async fn check_discovery(&self) -> Result<(), ChatGptAuthError> {
@@ -579,6 +629,21 @@ impl ChatGptSubscriptionClient {
             return Err(ChatGptAuthError::InvalidDiscovery);
         }
         Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum RevokeFailure {
+    Transient,
+    Unconfirmed,
+}
+
+impl RevokeFailure {
+    fn from_auth(error: ChatGptAuthError) -> Self {
+        match error {
+            ChatGptAuthError::Connection | ChatGptAuthError::TimedOut => Self::Transient,
+            _ => Self::Unconfirmed,
+        }
     }
 }
 
@@ -639,21 +704,21 @@ struct CodeGrant {
     scope: Option<String>,
 }
 
-impl CodeGrant {
-    fn validate_expiry(&self) -> Result<Instant, ChatGptAuthError> {
-        if !self.token_type.eq_ignore_ascii_case("Bearer")
-            || !is_opaque(&self.access_token, 16_384)
-            || !is_opaque(&self.id_token, 32_768)
-            || self
-                .refresh_token
-                .as_deref()
-                .is_some_and(|token| !is_opaque(token, 16_384))
-            || !(1..=86_400).contains(&self.expires_in)
-        {
-            return Err(ChatGptAuthError::MalformedToken);
-        }
-        Ok(Instant::now() + Duration::from_secs(self.expires_in))
+fn validate_token_response(
+    access_token: &str,
+    refresh_token: Option<&str>,
+    id_token: Option<&str>,
+    token_type: &str,
+    expires_in: u64,
+) -> Result<durable::GrantTimes, ChatGptAuthError> {
+    if !token_type.eq_ignore_ascii_case("Bearer")
+        || !is_opaque(access_token, 16_384)
+        || id_token.is_some_and(|token| !is_opaque(token, 32_768))
+        || refresh_token.is_some_and(|token| !is_opaque(token, 16_384))
+    {
+        return Err(ChatGptAuthError::MalformedToken);
     }
+    durable::GrantTimes::from_ttl(expires_in)
 }
 
 fn valid_client_id(client: &str) -> bool {
@@ -675,27 +740,31 @@ fn now_unix() -> Result<u64, ChatGptAuthError> {
         .map_err(|_| ChatGptAuthError::InvalidIdentity)
 }
 
-fn parse_scopes(grant: &CodeGrant) -> Result<HashSet<String>, ChatGptAuthError> {
-    let text = grant.scope.as_deref().unwrap_or_default();
+fn parse_scopes(
+    value: Option<&str>,
+    refresh_token: Option<&str>,
+) -> Result<HashSet<String>, ChatGptAuthError> {
+    let text = value.unwrap_or_default();
     if text.len() > 8_192 {
         return Err(ChatGptAuthError::MalformedToken);
     }
     let values: Vec<&str> = text.split(' ').filter(|scope| !scope.is_empty()).collect();
-    if values.len() > 128
-        || values.iter().any(|scope| {
-            scope.len() > 256
-                || !scope
-                    .bytes()
-                    .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
-        })
-    {
+    if values.len() > 128 || values.iter().any(|scope| !valid_scope(scope)) {
         return Err(ChatGptAuthError::MalformedToken);
     }
     let scopes: HashSet<String> = values.into_iter().map(str::to_owned).collect();
-    if scopes.contains("offline_access") && grant.refresh_token.is_none() {
+    if scopes.contains("offline_access") && refresh_token.is_none() {
         return Err(ChatGptAuthError::MalformedToken);
     }
     Ok(scopes)
+}
+
+fn valid_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 256
+        && scope
+            .bytes()
+            .all(|byte| matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
 }
 
 #[derive(Deserialize)]
