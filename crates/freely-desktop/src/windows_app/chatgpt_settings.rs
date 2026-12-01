@@ -306,8 +306,11 @@ impl SetupWindow {
         }
         let id = Uuid::new_v4();
         let abortable = matches!(command, Command::SignIn(_));
+        let durable_work =
+            (!matches!(command, Command::Inspect)).then(|| desktop.pending_settings.track());
         let (browser, handoff) = oneshot::channel();
         let task = desktop.runtime.spawn(async move {
+            let _durable_work = durable_work;
             let effect = execute(directory.clone(), command, browser).await;
             JobResult {
                 settings: DesktopSettingsStore::new(directory)

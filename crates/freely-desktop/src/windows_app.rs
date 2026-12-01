@@ -14,7 +14,9 @@ mod grok_build_settings;
 mod hidden_idle;
 mod hotkey;
 mod meeting_context;
+mod panel_host;
 mod panel_process;
+mod pending_settings;
 mod presentation;
 mod screen_context;
 mod session;
@@ -48,6 +50,7 @@ use gpui::{
     ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use meeting_context::{MeetingContext, MeetingContextDraft};
+use pending_settings::PendingSettingsWork;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
@@ -83,6 +86,8 @@ pub fn main() -> ExitCode {
             let _deadline = smoke::start_deadline()?;
             launch(Some(output))
         })(),
+        Some(flag) if flag == panel_host::HOSTED_SMOKE_FLAG => panel_host::run_host(args),
+        Some(flag) if flag == panel_process::HOSTED_SMOKE_CHILD_FLAG => panel_host::run_child(args),
         Some(flag) if flag == "--speech-soak" => crate::speech_soak::run(args),
         Some(flag) if flag == "--hidden-idle-audit" => hidden_idle::run(args),
         Some(flag) if flag == ORT_WORKER_FLAG => (|| {
@@ -159,7 +164,7 @@ fn launch(smoke_output: Option<PathBuf>) -> Result<()> {
     if smoke_output.is_some() && owner.mode().is_hidden() {
         bail!("Display sharing prevents the visible Windows smoke test");
     }
-    run(smoke_output, &directory, owner, false)
+    run(smoke_output, &directory, PanelOwner::Local(owner), false)
 }
 
 fn headless_privacy_command(
@@ -180,7 +185,7 @@ fn headless_privacy_command(
                 }
                 // A new panel must be created under the persisted reveal guard.
                 // The normal Show transaction records Inactive after native reveal.
-                return run(None, &directory, owner, true);
+                return run(None, &directory, PanelOwner::Local(owner), true);
             }
             display_share_owner::report_reply(display_share_owner::without_owner(
                 command, &mut owner,
@@ -195,14 +200,32 @@ fn headless_privacy_command(
     }
 }
 
+enum PanelOwner {
+    Local(DisplayShareStore),
+    HostedSmoke(panel_host::HostedSmokeControl),
+}
+
+fn run_hosted_smoke(output: PathBuf, host: panel_host::HostedSmokeControl) -> Result<()> {
+    let directory = DesktopSettingsStore::default_directory()?;
+    run(
+        Some(output),
+        &directory,
+        PanelOwner::HostedSmoke(host),
+        false,
+    )
+}
+
 fn run(
     smoke_output: Option<PathBuf>,
     directory: &Path,
-    owner: DisplayShareStore,
+    owner: PanelOwner,
     requested_show: bool,
 ) -> Result<()> {
     let is_smoke = smoke_output.is_some();
-    let visible = !owner.mode().is_hidden();
+    let visible = match &owner {
+        PanelOwner::Local(owner) => !owner.mode().is_hidden(),
+        PanelOwner::HostedSmoke(_) => true,
+    };
     freely_platform_win::screen_capture::set_screen_captures_blocked(!visible);
     let runtime = if is_smoke {
         None
@@ -214,9 +237,10 @@ fn run(
                 .build()?,
         )
     };
+    let pending_settings = PendingSettingsWork::default();
     let desktop = runtime
         .as_ref()
-        .map(|runtime| Desktop::load(runtime.handle().clone()))
+        .map(|runtime| Desktop::load(runtime.handle().clone(), pending_settings.clone()))
         .transpose()
         .inspect_err(|error| {
             if visible && !is_smoke {
@@ -224,13 +248,22 @@ fn run(
             }
         })?;
     // Keep the owner lease alive through window and runtime teardown.
-    let mut smoke_owner = None;
-    let (control, requests) = if let Some(runtime) = &runtime {
-        let (control, requests) = DisplayShareControl::bind(directory, owner, runtime.handle())?;
-        (Some(Rc::new(RefCell::new(control))), Some(requests))
-    } else {
-        smoke_owner = Some(owner);
-        (None, None)
+    let (control, requests, smoke_owner, hosted_smoke) = match (owner, &runtime) {
+        (PanelOwner::Local(owner), Some(runtime)) => {
+            let (control, requests) =
+                DisplayShareControl::bind(directory, owner, runtime.handle())?;
+            (
+                Some(Rc::new(RefCell::new(control))),
+                Some(requests),
+                None,
+                None,
+            )
+        }
+        (PanelOwner::Local(owner), None) => (None, None, Some(owner), None),
+        (PanelOwner::HostedSmoke(host), None) => (None, None, None, Some(host)),
+        (PanelOwner::HostedSmoke(_), Some(_)) => {
+            bail!("hosted Windows smoke cannot start a Desktop session")
+        }
     };
     let launch_control = control.clone();
     let (recovery, keys) = if is_smoke {
@@ -334,7 +367,13 @@ fn run(
         }
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {
-                let result = smoke::run(handle, cx, &output).await;
+                let result = match smoke::run(handle, cx, &output).await {
+                    Ok(()) => match hosted_smoke {
+                        Some(host) => host.authorize_retirement().await,
+                        None => Ok(()),
+                    },
+                    Err(error) => Err(error),
+                };
                 *launch_outcome.borrow_mut() = Some(result);
                 let _ = cx.update(|cx| cx.quit());
             })
@@ -342,6 +381,9 @@ fn run(
         }
     });
     if let Some(runtime) = runtime {
+        // Account operations may outlive the editor that initiated them.
+        // Keep the profile owner's lease until their durable work settles.
+        runtime.block_on(pending_settings.settle());
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
     let result = match outcome.take() {
@@ -615,6 +657,7 @@ struct Desktop {
     settings_store: DesktopSettingsStore,
     settings: DesktopSettings,
     runtime: Handle,
+    pending_settings: PendingSettingsWork,
     model_root: PathBuf,
     local_model: LocalModelPreparation,
     update_check: UpdateCheck,
@@ -629,7 +672,7 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn load(runtime: Handle) -> Result<Self> {
+    fn load(runtime: Handle, pending_settings: PendingSettingsWork) -> Result<Self> {
         let directory = DesktopSettingsStore::default_directory()?;
         let model_root = directory.join("Models");
         let settings_store = DesktopSettingsStore::new(directory);
@@ -639,6 +682,7 @@ impl Desktop {
             settings_store,
             settings,
             runtime,
+            pending_settings,
             model_root,
             local_model,
             update_check: UpdateCheck::Idle,
@@ -779,6 +823,8 @@ impl SetupWindow {
             return false;
         }
         self.close_speech_setup(cx);
+        // Cancel browser waiting before draining any in-flight durable save.
+        self.discard_chatgpt_settings(cx);
         true
     }
 
@@ -1065,8 +1111,14 @@ impl SetupWindow {
         // A ChatGPT renewal may be updating durable credentials. Grok's start
         // only checks the installed client's catalog and can be aborted.
         let abortable = expected.grok_build_answer.is_some();
+        let durable_work = self
+            .desktop
+            .as_ref()
+            .filter(|_| !abortable)
+            .map(|desktop| desktop.pending_settings.track());
         let pending = Arc::new(());
         let job = runtime.spawn(async move {
+            let _durable_work = durable_work;
             let budget = Arc::<SharedRequestBudget>::default();
             let answers = if let Some(selection) = expected.grok_build_answer.as_ref() {
                 let client = DesktopGrokBuild::installed(directory)?;

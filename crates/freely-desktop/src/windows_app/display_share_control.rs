@@ -13,7 +13,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 use std::{fs, mem::size_of};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::{
+    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -143,21 +145,8 @@ impl DisplayShareControl {
         let descriptor = UserOnlyDescriptor::new(&sid)?;
         let mut attributes = descriptor.attributes();
         let _entered = runtime.enter();
-        // The descriptor and non-inheritable SECURITY_ATTRIBUTES live through
-        // creation. Tokio registers the resulting overlapped handle with IOCP.
-        let pipe = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(true)
-                .max_instances(1)
-                .reject_remote_clients(true)
-                .in_buffer_size(1024)
-                .out_buffer_size(1024)
-                .create_with_security_attributes_raw(
-                    pipe_name(&nonce),
-                    (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-                )
-        }
-        .map_err(|_| unavailable())?;
+        let pipe = create_same_user_pipe(&pipe_name(&nonce), &mut attributes)
+            .map_err(|_| unavailable())?;
         let publication = PublishedEndpoint::publish(&directory, nonce, sid, &attributes)?;
         let (commands, receive) = mpsc::channel(1);
         let listener = runtime.spawn(serve(pipe, commands));
@@ -178,6 +167,43 @@ impl DisplayShareControl {
     pub(super) fn store_mut(&mut self) -> &mut DisplayShareStore {
         &mut self.owner
     }
+}
+
+// Private panel bootstrap shares the same SID-restricted kernel ACL as the
+// public control pipe. It has no published endpoint or public commands.
+pub(super) fn private_panel_listener(name: &str) -> io::Result<NamedPipeServer> {
+    let sid = current_user_sid()?;
+    let descriptor = UserOnlyDescriptor::new(&sid)?;
+    create_same_user_pipe(name, &mut descriptor.attributes())
+}
+
+fn create_same_user_pipe(
+    name: &str,
+    attributes: &mut SECURITY_ATTRIBUTES,
+) -> io::Result<NamedPipeServer> {
+    // The descriptor and non-inheritable SECURITY_ATTRIBUTES live through
+    // creation. Tokio registers the resulting overlapped handle with IOCP.
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .in_buffer_size(1024)
+            .out_buffer_size(1024)
+            .create_with_security_attributes_raw(
+                name,
+                (attributes as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+    }
+}
+
+pub(super) fn private_panel_client(name: &str) -> io::Result<NamedPipeClient> {
+    let sid = current_user_sid()?;
+    let pipe = ClientOptions::new()
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(name)?;
+    check_same_user_owner(HANDLE(pipe.as_raw_handle()), &sid)?;
+    Ok(pipe)
 }
 
 impl Drop for DisplayShareControl {
@@ -398,7 +424,7 @@ fn read_endpoint(path: &Path, sid: &str) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| unavailable())
 }
 
-fn valid_nonce(bytes: &[u8]) -> bool {
+pub(super) fn valid_nonce(bytes: &[u8]) -> bool {
     bytes.len() == NONCE_HEX_LEN
         && bytes
             .iter()
@@ -409,7 +435,7 @@ fn pipe_name(nonce: &str) -> String {
     format!("{PIPE_NAME_PREFIX}{nonce}")
 }
 
-fn random_nonce() -> io::Result<String> {
+pub(super) fn random_nonce() -> io::Result<String> {
     let mut entropy = [0_u8; NONCE_HEX_LEN / 2];
     // The system provider fills exactly the live byte buffer.
     let status = unsafe { BCryptGenRandom(None, &mut entropy, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };

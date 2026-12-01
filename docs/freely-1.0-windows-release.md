@@ -121,6 +121,25 @@ test copy. Save the install, launch and uninstall logs and the run report with
 the release evidence. Use the signed candidate and exact recorded SHA-256 in
 the remaining acceptance scenarios.
 
+### Hosted panel lifecycle smoke
+
+Run this optional check with Freely closed and the candidate installed. The
+test host holds the Desktop owner lease and starts a Job-contained panel
+through a private, local, same-user pipe. It verifies the panel's first paint
+and repaint, requests its retirement, and publishes the report only after
+the exact child process exits successfully.
+
+~~~powershell
+$exe = Join-Path $env:ProgramFiles 'Freely/freely-desktop.exe'
+$report = 'C:/Freely-candidate/hosted-panel-smoke.json'
+$process = Start-Process -FilePath $exe -ArgumentList "--hosted-panel-smoke-test `"$report`"" -Wait -PassThru
+if ($process.ExitCode -ne 0) { throw "Hosted panel smoke failed ($($process.ExitCode))" }
+~~~
+
+Give each run a new report path in an existing directory. Use the installed
+smoke and hidden-idle audit for the ordinary application path and its memory
+checks.
+
 PR CI uses the unsigned Package.ps1 mode to exercise packaging on hosted
 runners. Keep those outputs in the hosted test artifacts. Publish the files
 that passed acceptance only after the release has approval and has been merged.

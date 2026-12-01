@@ -6,10 +6,10 @@ use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::SystemInformation::{
@@ -17,9 +17,11 @@ use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, IsWow64Process2, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, IsWow64Process2, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
 };
+
+pub(super) const HOSTED_SMOKE_CHILD_FLAG: &str = "--internal-hosted-smoke-panel";
 
 pub(super) struct PanelProcess {
     job: OwnedHandle,
@@ -29,6 +31,23 @@ pub(super) struct PanelProcess {
 
 impl PanelProcess {
     pub(super) fn start(executable: &Path) -> Result<Self> {
+        Self::start_with_arguments(executable, None)
+    }
+
+    pub(super) fn start_hosted_smoke(
+        executable: &Path,
+        nonce: &str,
+        parent_pid: u32,
+    ) -> Result<Self> {
+        ensure!(
+            super::display_share_control::valid_nonce(nonce.as_bytes()),
+            "invalid private panel channel"
+        );
+        let arguments = format!("{HOSTED_SMOKE_CHILD_FLAG} {nonce} {parent_pid}");
+        Self::start_with_arguments(executable, Some(&arguments))
+    }
+
+    fn start_with_arguments(executable: &Path, arguments: Option<&str>) -> Result<Self> {
         let job = owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -44,6 +63,10 @@ impl PanelProcess {
         let mut argv0 = std::ffi::OsString::from("\"");
         argv0.push(executable);
         argv0.push("\"");
+        if let Some(arguments) = arguments {
+            argv0.push(" ");
+            argv0.push(arguments);
+        }
         let mut command = wide(&argv0);
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -108,6 +131,37 @@ impl PanelProcess {
 
     pub(super) fn process_handle(&self) -> HANDLE {
         handle(&self.process)
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        unsafe { WaitForSingleObject(self.process_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    pub(super) fn wait_for_success(&self, timeout: std::time::Duration) -> Result<()> {
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        ensure!(
+            unsafe { WaitForSingleObject(self.process_handle(), timeout_ms) } == WAIT_OBJECT_0,
+            "the hosted Windows panel did not exit before its retirement deadline"
+        );
+        let mut code = u32::MAX;
+        unsafe { GetExitCodeProcess(self.process_handle(), &mut code) }?;
+        ensure!(
+            code == 0,
+            "the hosted Windows panel exited with status {code}"
+        );
+        Ok(())
+    }
+
+    pub(super) fn stop_failed_bootstrap(&self) -> Result<()> {
+        if self.is_alive() {
+            // Only this launch's process tree is held by the private Job.
+            unsafe { TerminateJobObject(self.job_handle(), 1) }?;
+        }
+        ensure!(
+            unsafe { WaitForSingleObject(self.process_handle(), 2_000) } == WAIT_OBJECT_0,
+            "the failed hosted Windows panel could not be retired"
+        );
+        Ok(())
     }
 }
 
