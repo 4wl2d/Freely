@@ -2,17 +2,20 @@
 mod fixture;
 #[path = "native_capture.rs"]
 mod native_capture;
+#[path = "screen_context.rs"]
+mod screen_context;
 #[path = "transcript_export.rs"]
 mod transcript_export;
 
 use anyhow::{Context, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, DisabledScreenCapture,
-    ProviderFactory, QuickAction, SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, ProviderFactory, QuickAction,
+    SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionPhase};
 use freely_desktop::macos_model::bundled_speech_model;
+use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
@@ -28,6 +31,9 @@ use freely_mac_host::protocol::{
     ShellAction, TranscriptExportError, TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
+use freely_platform_mac::screen_capture::{
+    request_screen_capture_access, screen_capture_authorized,
+};
 use freely_platform_mac::CoreMlProcessEngine;
 use freely_storage::{AppPreferences, ConnectionMethod, DesktopSettingsStore, SystemAudioScope};
 use freely_stt::{ModelInstaller, SingleModelWorker, SpeechEngine};
@@ -35,6 +41,8 @@ use native_capture::{AudioAuthorization, NativeCapture};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSBundle, NSDate, NSDefaultRunLoopMode, NSString};
+use parking_lot::Mutex;
+use screen_context::ScreenContextSession;
 use std::future::Future;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
@@ -42,7 +50,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, OnceCell};
+use tokio::sync::{mpsc, oneshot, watch, OnceCell};
 
 const TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("Show Freely", ShellAction::Show),
@@ -71,6 +79,7 @@ struct SessionUi {
     keychain_interaction: Arc<KeychainInteraction>,
     requested: watch::Sender<Option<DisplayShare>>,
     applied: watch::Sender<Option<DisplayShare>>,
+    screen_permission: Mutex<Option<oneshot::Sender<bool>>>,
 }
 
 impl SessionUi {
@@ -80,6 +89,7 @@ impl SessionUi {
             keychain_interaction: Arc::default(),
             requested: watch::Sender::new(None),
             applied: watch::Sender::new(None),
+            screen_permission: Mutex::default(),
         }
     }
 
@@ -91,6 +101,21 @@ impl SessionUi {
 
     fn hidden_for_display_share(&self) -> bool {
         self.requested.borrow().is_some_and(|mode| mode.active)
+    }
+
+    fn request_screen_permission(&self) -> oneshot::Receiver<bool> {
+        let (reply, received) = oneshot::channel();
+        *self.screen_permission.lock() = Some(reply);
+        received
+    }
+
+    fn apply_screen_permission(&self, mtm: MainThreadMarker) {
+        let reply = self.screen_permission.lock().take();
+        if let Some(reply) = reply.filter(|reply| !reply.is_closed()) {
+            let allowed = !self.hidden_for_display_share()
+                && (screen_capture_authorized() || request_screen_capture_access(mtm));
+            let _ = reply.send(allowed);
+        }
     }
 
     fn apply(
@@ -165,6 +190,7 @@ pub(super) fn run() -> Result<()> {
                         failed = Some(mode);
                     }
                 }
+                ui.apply_screen_permission(mtm);
             }
             let deadline = NSDate::dateWithTimeIntervalSinceNow(0.05);
             if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -204,6 +230,7 @@ struct PreparedSession {
     stopping: watch::Sender<bool>,
     use_grok_build: bool,
     transcription_only: bool,
+    screen_capture: Arc<MacScreenContext>,
 }
 
 impl PreparedSession {
@@ -213,6 +240,7 @@ impl PreparedSession {
         let directory = application_directory()?;
         let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
+        let mut screen_recipient = None;
         let (preferences, capture, provider, use_grok_build, transcription_only) =
             if let Some(fixture) = (!DESKTOP_RELEASE)
                 .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
@@ -237,6 +265,13 @@ impl PreparedSession {
                         .read_existing()
                         .context("Could not load Freely settings")?;
                     let api = settings.api_answer.map(|answer| {
+                        if answer.image_input_verified() {
+                            screen_recipient = Some(ScreenContextRecipient {
+                                connection_id: answer.credential_id.to_string(),
+                                provider_label: answer.provider.label().into(),
+                                model_id: answer.model.clone(),
+                            });
+                        }
                         let store = desktop_api_keychain(&answer)
                             .with_interaction(ui.keychain_interaction.clone());
                         (
@@ -272,10 +307,11 @@ impl PreparedSession {
                 )
             };
 
+        let screen_capture = Arc::new(MacScreenContext::new(screen_recipient));
         let coordinator = SessionCoordinator::new(
             Arc::new(AppStateSlices::new()),
             capture,
-            Arc::new(DisabledScreenCapture::default()),
+            screen_capture.clone(),
             Arc::new(SharedRequestBudget::new(preferences.ai.requests_per_minute)),
             speech.factory(),
             provider,
@@ -287,6 +323,7 @@ impl PreparedSession {
             stopping,
             use_grok_build,
             transcription_only,
+            screen_capture,
         })
     }
 }
@@ -480,6 +517,7 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         stopping,
         use_grok_build,
         transcription_only,
+        screen_capture,
     } = prepared;
     coordinator.start(
         preferences,
@@ -488,20 +526,25 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         transcription_only,
         use_grok_build,
     );
+    let mut screen = ScreenContextSession::new(screen_capture);
     let mut latest = snapshot(&coordinator.slices);
+    latest.screen_context = screen.route(&coordinator, ui.hidden_for_display_share());
     let process = if coordinator.is_active() {
-        match drive(
+        let result = drive(
             &coordinator,
             &mut receive,
             &mut output,
             &mut latest,
             &ui,
             &mut applied,
+            &mut screen,
         )
-        .await
-        {
+        .await;
+        screen.revoke(&coordinator);
+        match result {
             Ok(()) => {
                 latest.status = "Stopping".into();
+                latest.screen_context = None;
                 publish(&mut output, latest)
             }
             Err(error) => Err(error),
@@ -546,12 +589,15 @@ async fn drive(
     latest: &mut SessionSnapshot,
     ui: &SessionUi,
     applied: &mut watch::Receiver<Option<DisplayShare>>,
+    screen: &mut ScreenContextSession,
 ) -> io::Result<()> {
     publish(output, latest.clone())?;
+    let mut source_losses = screen.capture.source_losses();
     let mut ticks = tokio::time::interval(SNAPSHOT_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
             input = receive.recv() => match input {
                 Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
                 Some(Input::Disconnected(result)) => return result,
@@ -561,7 +607,24 @@ async fn drive(
                     }
                 }
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
+                    if active {
+                        screen.revoke(coordinator);
+                    }
                     ui.request(revision, active);
+                }
+                Some(Input::Command(SessionCommand::ScreenContext { panel_revision, request })) => {
+                    if let Some(event) = screen.request(
+                        coordinator,
+                        panel_revision,
+                        request,
+                        ui.hidden_for_display_share(),
+                        || ui.request_screen_permission(),
+                    ) {
+                        write_message(output, &event)?;
+                    }
+                }
+                Some(Input::Command(SessionCommand::RevokeScreenContext { panel_revision, retire_panel })) => {
+                    screen.revoke_from_host(coordinator, panel_revision, retire_panel);
                 }
                 Some(Input::Command(SessionCommand::SaveTranscriptAndEnd(export))) => {
                     let result = if DESKTOP_RELEASE && !ui.hidden_for_display_share() {
@@ -576,13 +639,36 @@ async fn drive(
                 }
                 Some(Input::Command(command)) => handle(coordinator, command),
             },
+            result = screen.next_work() => {
+                if let Some(event) = screen.finish_work(coordinator, result, ui.hidden_for_display_share()) {
+                    write_message(output, &event)?;
+                }
+            }
+            changed = source_losses.changed() => {
+                if changed.is_ok() {
+                    let loss = source_losses.borrow_and_update().clone();
+                    if let Some(loss) = loss.filter(|loss| screen.capture.is_current_loss(loss)) {
+                        if let Some(route) = screen.route(coordinator, ui.hidden_for_display_share()) {
+                            if let Some(event) = screen.invalidate(coordinator, &route, screen_context::native_failure(loss.error)) {
+                                write_message(output, &event)?;
+                            }
+                        } else {
+                            screen.revoke(coordinator);
+                        }
+                    }
+                }
+            }
             _ = applied.changed() => {
                 if let Some(DisplayShare { revision, active }) = *applied.borrow_and_update() {
                     write_message(output, &SessionEvent::DisplayShareApplied { revision, active })?;
                 }
             }
             _ = ticks.tick() => {
-                let current = snapshot(&coordinator.slices);
+                let mut current = snapshot(&coordinator.slices);
+                current.screen_context = screen.route(coordinator, ui.hidden_for_display_share());
+                if let Some(event) = screen.tick(coordinator, current.screen_context.as_ref()) {
+                    write_message(output, &event)?;
+                }
                 if *latest != current {
                     *latest = current;
                     publish(output, latest.clone())?;
@@ -596,6 +682,8 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
     match command {
         SessionCommand::End
         | SessionCommand::SetDisplayShare { .. }
+        | SessionCommand::ScreenContext { .. }
+        | SessionCommand::RevokeScreenContext { .. }
         | SessionCommand::SaveTranscriptAndEnd(_) => {}
         SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
         SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
@@ -694,6 +782,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
         audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
         elapsed_seconds,
         generation_status,
+        screen_context: None,
     }
 }
 

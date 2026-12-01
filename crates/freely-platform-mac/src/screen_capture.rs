@@ -4,9 +4,11 @@
 use block2::RcBlock;
 use objc2::{rc::autoreleasepool, rc::Retained, AnyThread};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    kCGColorSpaceSRGB, CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+    CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPreflightScreenCaptureAccess,
+    CGRequestScreenCaptureAccess,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSDictionary, NSError};
 use objc2_screen_capture_kit::{
@@ -21,6 +23,7 @@ use tokio::sync::oneshot;
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FRAME_EDGE: usize = 2_048;
 const MAX_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
+const MIN_RESIZED_FRAME_EDGE: usize = 512;
 const MIN_CAPTURE_EDGE: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -158,6 +161,22 @@ pub async fn verify_screen_selection(
 pub async fn capture_still(
     selection: ScreenCaptureSelection,
 ) -> Result<ScreenFrame, ScreenCaptureError> {
+    capture_still_with_limit(selection, None).await
+}
+
+/// Keeps the selected pixels and crop, resizing that same image only if its PNG
+/// exceeds the caller's transport limit. It never captures a second frame.
+pub async fn capture_still_bounded(
+    selection: ScreenCaptureSelection,
+    max_png_bytes: usize,
+) -> Result<ScreenFrame, ScreenCaptureError> {
+    capture_still_with_limit(selection, Some(max_png_bytes.min(MAX_FRAME_BYTES))).await
+}
+
+async fn capture_still_with_limit(
+    selection: ScreenCaptureSelection,
+    resize_limit: Option<usize>,
+) -> Result<ScreenFrame, ScreenCaptureError> {
     let (send, receive) = oneshot::channel();
     let guard = CaptureAdmission::default();
     let retired = guard.retired.clone();
@@ -173,7 +192,7 @@ pub async fn capture_still(
                 let retired = retired.lock();
                 if !*retired && !send.is_closed() {
                     if screen_capture_authorized() {
-                        start_screenshot(&filter, &configuration, send);
+                        start_screenshot(&filter, &configuration, resize_limit, send);
                     } else {
                         let _ = send.send(Err(ScreenCaptureError::PermissionRequired));
                     }
@@ -240,6 +259,7 @@ fn request_shareable_content(
 fn start_screenshot(
     filter: &SCContentFilter,
     configuration: &SCStreamConfiguration,
+    resize_limit: Option<usize>,
     send: oneshot::Sender<Result<ScreenFrame, ScreenCaptureError>>,
 ) {
     let send = Mutex::new(Some(send));
@@ -253,7 +273,7 @@ fn start_screenshot(
             if !screen_capture_authorized() {
                 return Err(ScreenCaptureError::PermissionRequired);
             }
-            encode_frame(image)
+            encode_frame(image, resize_limit)
         });
         let _ = send.send(frame);
     });
@@ -470,28 +490,86 @@ fn render_geometry(
     Ok((region, width, height))
 }
 
-fn encode_frame(image: &CGImage) -> Result<ScreenFrame, ScreenCaptureError> {
+fn encode_frame(
+    image: &CGImage,
+    resize_limit: Option<usize>,
+) -> Result<ScreenFrame, ScreenCaptureError> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
-    if width == 0 || height == 0 || width.max(height) > MAX_FRAME_EDGE {
+    let edge = width.max(height);
+    if width == 0 || height == 0 || edge > MAX_FRAME_EDGE {
         return Err(ScreenCaptureError::FrameTooLarge);
     }
+    let byte_limit = resize_limit.unwrap_or(MAX_FRAME_BYTES);
+    if let Some(frame) = encode_png(image, width, height, byte_limit)? {
+        return Ok(frame);
+    }
+    if resize_limit.is_some() {
+        let mut target_edge = edge;
+        while target_edge > MIN_RESIZED_FRAME_EDGE {
+            target_edge = (target_edge * 3 / 4).max(MIN_RESIZED_FRAME_EDGE);
+            let target_width = (width * target_edge).div_ceil(edge);
+            let target_height = (height * target_edge).div_ceil(edge);
+            let resized = resize_image(image, target_width, target_height)?;
+            if let Some(frame) = encode_png(&resized, target_width, target_height, byte_limit)? {
+                return Ok(frame);
+            }
+        }
+    }
+    Err(ScreenCaptureError::FrameTooLarge)
+}
+
+fn encode_png(
+    image: &CGImage,
+    width: usize,
+    height: usize,
+    byte_limit: usize,
+) -> Result<Option<ScreenFrame>, ScreenCaptureError> {
     let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
     let data = unsafe {
         bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }
     .ok_or(ScreenCaptureError::Encoding)?;
-    if data.len() > MAX_FRAME_BYTES {
-        return Err(ScreenCaptureError::FrameTooLarge);
+    if data.len() > byte_limit {
+        return Ok(None);
     }
     if data.is_empty() {
         return Err(ScreenCaptureError::Encoding);
     }
-    Ok(ScreenFrame {
+    Ok(Some(ScreenFrame {
         width,
         height,
         png: data.to_vec(),
-    })
+    }))
+}
+
+fn resize_image(
+    image: &CGImage,
+    width: usize,
+    height: usize,
+) -> Result<CFRetained<CGImage>, ScreenCaptureError> {
+    // Core Graphics owns the bounded pixel buffer when data is null.
+    let context = unsafe {
+        let color_space =
+            CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).ok_or(ScreenCaptureError::Encoding)?;
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            0,
+            Some(&color_space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .ok_or(ScreenCaptureError::Encoding)?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64)),
+        Some(image),
+    );
+    CGBitmapContextCreateImage(Some(&context)).ok_or(ScreenCaptureError::Encoding)
 }
 
 #[cfg(test)]

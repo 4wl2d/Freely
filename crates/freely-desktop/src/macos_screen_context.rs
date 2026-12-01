@@ -4,7 +4,8 @@
 use freely_app::{CapturedVisualFrame, ScreenCapturing, ScreenSelection};
 use freely_core::{ScreenContextMode, VisualSnapshotId};
 use freely_platform_mac::screen_capture::{
-    capture_still, verify_screen_selection, ScreenCaptureError, ScreenCaptureSelection, ScreenFrame,
+    capture_still, capture_still_bounded, verify_screen_selection, ScreenCaptureError,
+    ScreenCaptureSelection, ScreenFrame,
 };
 use parking_lot::Mutex;
 use std::{
@@ -159,6 +160,28 @@ impl MacScreenContext {
     /// The returned pixels remain local until a matching approval is consumed.
     pub async fn preview(&self) -> Result<ScreenPreview, ScreenContextError> {
         self.preview_with(capture_still).await
+    }
+
+    pub async fn preview_bounded(
+        &self,
+        max_png_bytes: usize,
+    ) -> Result<ScreenPreview, ScreenContextError> {
+        self.preview_with(|selection| capture_still_bounded(selection, max_png_bytes))
+            .await
+    }
+
+    pub fn expire_preview(&self) -> bool {
+        let mut state = self.state.lock();
+        if state
+            .preview
+            .as_ref()
+            .is_some_and(|preview| Instant::now() >= preview.expires_at)
+        {
+            self.advance_revision_locked(&mut state);
+            true
+        } else {
+            false
+        }
     }
 
     async fn preview_with<F>(
