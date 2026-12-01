@@ -182,6 +182,7 @@ struct LiveMeeting {
     system_audio_name: Option<String>,
     transcript: TranscriptSlice,
     answer: AnswerSlice,
+    answer_text: Option<Entity<TextField>>,
     has_answers: bool,
     hotkey: Option<hotkey::HintHotkey>,
     question: Option<QuestionComposer>,
@@ -195,6 +196,18 @@ struct LiveMeeting {
 impl LiveMeeting {
     fn is_compact(&self) -> bool {
         !self.expanded && !self.confirm_end
+    }
+
+    fn update_answer(&mut self, answer: AnswerSlice, cx: &mut Context<SetupWindow>) {
+        if let Some(field) = &self.answer_text {
+            let previous = self.answer.presentation.displayed();
+            let current = answer.presentation.displayed();
+            let same_identity =
+                previous.map(|state| state.identity) == current.map(|state| state.identity);
+            let text = current.map_or("", |state| state.text.as_str());
+            field.update(cx, |field, cx| field.update_answer(text, same_identity, cx));
+        }
+        self.answer = answer;
     }
 }
 
@@ -529,6 +542,14 @@ impl SetupWindow {
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();
         let mut answer = meeting.slices().subscribe_answer();
+        let initial_answer = answer.borrow_and_update().clone();
+        let answer_text = has_answers.then(|| {
+            let text = initial_answer
+                .presentation
+                .displayed()
+                .map_or("", |state| state.text.as_str());
+            cx.new(|cx| TextField::answer(text, cx))
+        });
         let (hotkey, receiver) = match has_answers.then(hotkey::HintHotkey::register) {
             Some(Ok((hotkey, receiver))) => (Some(hotkey), Some(receiver)),
             _ => (None, None),
@@ -557,7 +578,8 @@ impl SetupWindow {
             status: status.borrow_and_update().clone(),
             system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
-            answer: answer.borrow_and_update().clone(),
+            answer: initial_answer,
+            answer_text,
             has_answers,
             hotkey,
             question,
@@ -634,7 +656,7 @@ impl SetupWindow {
                 }
                 live.status = status;
                 live.transcript = transcript;
-                live.answer = answer;
+                live.update_answer(answer, cx);
                 cx.notify();
                 true
             });

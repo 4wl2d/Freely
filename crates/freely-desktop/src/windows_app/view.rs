@@ -1180,9 +1180,12 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
         AnswerLifecycle::Failed => style.t("Connection failed", "Ошибка подключения"),
     };
     card.child(style.muted(state))
-        .when(!answer.text.is_empty(), |card| {
-            card.child(div().child(answer.text.clone()))
-        })
+        .when_some(
+            live.answer_text
+                .as_ref()
+                .filter(|_| !answer.text.is_empty()),
+            |card, field| card.child(field.clone()),
+        )
         .when_some(answer.error.as_ref(), |card, error| {
             card.child(style.muted(error.user_action.clone()))
         })

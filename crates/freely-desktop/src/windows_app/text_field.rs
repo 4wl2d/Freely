@@ -4,8 +4,8 @@ use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, ContentMask,
     Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, Pixels,
-    Point, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
-    WrappedLine,
+    Point, ScrollWheelEvent, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WindowAppearance, WrappedLine,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,7 @@ enum FieldKind {
     Endpoint,
     Question,
     Secret,
+    Answer,
 }
 
 // Windows Credential Manager accepts at most CRED_MAX_CREDENTIAL_BLOB_SIZE bytes.
@@ -24,6 +25,7 @@ impl FieldKind {
             Self::Endpoint => 1024,
             Self::Question => 8 * 1024,
             Self::Secret => MAX_SECRET_BYTES,
+            Self::Answer => return false,
         };
         if text.len() > limit.saturating_sub(retained) {
             return false;
@@ -34,6 +36,10 @@ impl FieldKind {
                 character.is_control() && !(self == Self::Question && character == '\n')
             }),
         }
+    }
+
+    fn multiline(self) -> bool {
+        matches!(self, Self::Question | Self::Answer)
     }
 
     fn displayed_text(self, text: &str) -> String {
@@ -62,6 +68,7 @@ pub(super) struct TextField {
     layout: Option<FieldLayout>,
     scroll: Pixels,
     dragging: bool,
+    reveal_caret: bool,
 }
 
 impl EventEmitter<SubmitQuestion> for TextField {}
@@ -77,6 +84,32 @@ impl TextField {
 
     pub(super) fn secret(cx: &mut Context<Self>) -> Self {
         Self::new(FieldKind::Secret, String::new(), cx)
+    }
+
+    pub(super) fn answer(value: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(FieldKind::Answer, String::new(), cx);
+        field.value = value.to_owned();
+        field
+    }
+
+    pub(super) fn update_answer(
+        &mut self,
+        value: &str,
+        same_identity: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kind != FieldKind::Answer {
+            return;
+        }
+        if let Some(suffix) = answer_suffix(&self.value, value, same_identity) {
+            if !suffix.is_empty() {
+                self.value.push_str(suffix);
+                cx.notify();
+            }
+            return;
+        }
+        self.value = value.to_owned();
+        self.reset_view(cx);
     }
 
     fn new(kind: FieldKind, value: String, cx: &mut Context<Self>) -> Self {
@@ -95,6 +128,7 @@ impl TextField {
             layout: None,
             scroll: px(0.),
             dragging: false,
+            reveal_caret: false,
         }
     }
 
@@ -133,12 +167,17 @@ impl TextField {
     }
 
     fn reset_view(&mut self, cx: &mut Context<Self>) {
-        self.caret = self.value.len();
+        self.caret = if self.kind == FieldKind::Answer {
+            0
+        } else {
+            self.value.len()
+        };
         self.anchor = self.caret;
         self.marked = None;
         self.layout = None;
         self.scroll = px(0.);
         self.dragging = false;
+        self.reveal_caret = false;
         cx.notify();
     }
 
@@ -167,7 +206,7 @@ impl TextField {
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
         self.layout.as_ref().map_or(self.caret, |layout| {
-            let position = if self.kind != FieldKind::Question {
+            let position = if !self.kind.multiline() {
                 point(position.x, layout.bounds.top())
             } else {
                 position
@@ -205,12 +244,19 @@ impl TextField {
                     .next()
                     .map_or(0, char::len_utf8)
         };
+        let answer = self.kind == FieldKind::Answer;
         if modifiers.control || modifiers.platform {
-            match key.key.as_str() {
+            let shortcut = if answer && key.key == "insert" {
+                "c"
+            } else {
+                key.key.as_str()
+            };
+            match shortcut {
                 "a" => {
                     self.anchor = 0;
                     self.caret = self.value.len();
                 }
+                "x" | "v" if answer => {}
                 "c" | "x" if !selected.is_empty() => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
                         self.value[selected.clone()].to_owned(),
@@ -242,7 +288,7 @@ impl TextField {
                         cx.emit(SubmitQuestion);
                     }
                 }
-                "up" | "down" if self.kind == FieldKind::Question => {
+                "up" | "down" if self.kind.multiline() => {
                     if let Some(layout) = &self.layout {
                         let position = layout.position(self.caret);
                         let dy = if key.key == "up" { -1. } else { 1. };
@@ -277,6 +323,14 @@ impl TextField {
                     self.edit(range, "");
                 }
                 _ => return,
+            }
+            if answer
+                && matches!(
+                    key.key.as_str(),
+                    "up" | "down" | "left" | "right" | "home" | "end"
+                )
+            {
+                self.reveal_caret = true;
             }
         }
         cx.stop_propagation();
@@ -409,6 +463,10 @@ impl EntityInputHandler for TextField {
     }
 }
 
+fn answer_suffix<'a>(current: &str, next: &'a str, same_identity: bool) -> Option<&'a str> {
+    same_identity.then(|| next.strip_prefix(current)).flatten()
+}
+
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = match window.appearance() {
@@ -420,6 +478,7 @@ impl Render for TextField {
                 FieldKind::Endpoint => "local-answer-address",
                 FieldKind::Question => "meeting-question",
                 FieldKind::Secret => "cloud-answer-key",
+                FieldKind::Answer => "meeting-answer-text",
             })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -439,12 +498,14 @@ impl Render for TextField {
                         field.anchor = field.caret;
                     }
                     field.dragging = true;
+                    field.reveal_caret = field.kind == FieldKind::Answer;
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
                 if field.dragging && event.pressed_button == Some(MouseButton::Left) {
                     field.caret = field.index_at(event.position);
+                    field.reveal_caret = field.kind == FieldKind::Answer;
                     cx.notify();
                 }
             }))
@@ -452,6 +513,21 @@ impl Render for TextField {
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),
             )
+            .when(self.kind == FieldKind::Answer, |field| {
+                field.on_scroll_wheel(cx.listener(|field, event: &ScrollWheelEvent, _, cx| {
+                    let Some(layout) = &field.layout else {
+                        return;
+                    };
+                    let dy = event.delta.pixel_delta(layout.line_height).y;
+                    let offset = (field.scroll - dy).clamp(px(0.), layout.max_scroll());
+                    if field.scroll != offset {
+                        field.scroll = offset;
+                        field.reveal_caret = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),
@@ -471,9 +547,14 @@ struct FieldLayout {
     origin: Point<Pixels>,
     lines: Vec<PaintedLine>,
     line_height: Pixels,
+    content_height: Pixels,
 }
 
 impl FieldLayout {
+    fn max_scroll(&self) -> Pixels {
+        (self.content_height - self.bounds.size.height).max(px(0.))
+    }
+
     fn position(&self, index: usize) -> Point<Pixels> {
         self.lines
             .iter()
@@ -574,10 +655,10 @@ impl Element for FieldText {
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        let rows = if self.0.read(cx).kind == FieldKind::Question {
-            4usize
-        } else {
-            1
+        let rows = match self.0.read(cx).kind {
+            FieldKind::Question => 4usize,
+            FieldKind::Answer => 6,
+            _ => 1,
         };
         style.size.height = (window.line_height() * rows).into();
         (window.request_layout(style, [], cx), ())
@@ -628,7 +709,10 @@ impl Element for FieldText {
             },
         );
         let line_height = window.line_height();
-        let wrap = (field.kind == FieldKind::Question).then_some(bounds.size.width.max(px(1.)));
+        let wrap = field
+            .kind
+            .multiline()
+            .then_some(bounds.size.width.max(px(1.)));
         let shaped = window
             .text_system()
             .shape_text(
@@ -655,16 +739,19 @@ impl Element for FieldText {
             origin: bounds.origin,
             line_height,
             lines,
+            content_height: top,
         };
         let cursor = layout.position(caret) - bounds.origin;
-        if field.kind == FieldKind::Question {
-            let max_scroll = (top - bounds.size.height).max(px(0.));
-            let scroll = field
-                .scroll
-                .max(cursor.y + line_height - bounds.size.height)
-                .min(cursor.y)
-                .clamp(px(0.), max_scroll);
-            layout.origin.y -= scroll;
+        if field.kind.multiline() {
+            let scroll = if field.kind == FieldKind::Question || field.reveal_caret {
+                field
+                    .scroll
+                    .max(cursor.y + line_height - bounds.size.height)
+                    .min(cursor.y)
+            } else {
+                field.scroll
+            };
+            layout.origin.y -= scroll.clamp(px(0.), layout.max_scroll());
         } else {
             layout.origin.x -= (cursor.x - bounds.size.width + px(4.)).max(px(0.));
         }
@@ -719,6 +806,7 @@ impl Element for FieldText {
         });
         self.0.update(cx, |field, _| {
             field.scroll = bounds.top() - layout.origin.y;
+            field.reveal_caret = false;
             field.layout = Some(layout);
         });
     }
@@ -772,5 +860,17 @@ mod tests {
         assert!(!FieldKind::Secret.fits("文", 0));
         assert!(FieldKind::Secret.fits("a", MAX_SECRET_BYTES - 1));
         assert!(!FieldKind::Secret.fits("ab", MAX_SECRET_BYTES - 1));
+    }
+
+    #[test]
+    fn answer_updates_keep_selection_only_for_the_same_append_only_stream() {
+        assert_eq!(
+            answer_suffix("Ответ", "Ответ готов.", true),
+            Some(" готов.")
+        );
+        assert_eq!(answer_suffix("Ответ", "Ответ", false), None);
+        assert_eq!(answer_suffix("Ответ", "От", true), None);
+        assert_eq!(answer_suffix("Ответ", "Новый ответ", true), None);
+        assert!(!FieldKind::Answer.fits("replacement", 0));
     }
 }
