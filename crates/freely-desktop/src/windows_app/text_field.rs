@@ -12,18 +12,37 @@ use gpui::{
 enum FieldKind {
     Endpoint,
     Question,
+    Secret,
 }
+
+// Windows Credential Manager accepts at most CRED_MAX_CREDENTIAL_BLOB_SIZE bytes.
+const MAX_SECRET_BYTES: usize = 5 * 512;
 
 impl FieldKind {
     fn fits(self, text: &str, retained: usize) -> bool {
         let limit: usize = match self {
             Self::Endpoint => 1024,
             Self::Question => 8 * 1024,
+            Self::Secret => MAX_SECRET_BYTES,
         };
-        text.len() <= limit.saturating_sub(retained)
-            && !text.chars().any(|character| {
+        if text.len() > limit.saturating_sub(retained) {
+            return false;
+        }
+        match self {
+            Self::Secret => text.bytes().all(|byte| byte.is_ascii_graphic()),
+            _ => !text.chars().any(|character| {
                 character.is_control() && !(self == Self::Question && character == '\n')
-            })
+            }),
+        }
+    }
+
+    fn displayed_text(self, text: &str) -> String {
+        if self == Self::Secret {
+            // One ASCII character per byte also preserves native UTF-16 offsets.
+            "*".repeat(text.len())
+        } else {
+            text.to_owned()
+        }
     }
 
     fn question_to_send(self, value: &str, composing: bool) -> Option<&str> {
@@ -56,6 +75,10 @@ impl TextField {
         Self::new(FieldKind::Question, String::new(), cx)
     }
 
+    pub(super) fn secret(cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::Secret, String::new(), cx)
+    }
+
     fn new(kind: FieldKind, value: String, cx: &mut Context<Self>) -> Self {
         let value = if kind.fits(&value, 0) {
             value
@@ -76,7 +99,25 @@ impl TextField {
     }
 
     pub(super) fn value(&self) -> &str {
-        &self.value
+        if self.kind == FieldKind::Secret {
+            ""
+        } else {
+            &self.value
+        }
+    }
+
+    pub(super) fn has_secret(&self) -> bool {
+        self.kind == FieldKind::Secret && !self.value.is_empty()
+    }
+
+    /// Transfer the pending key once, leaving the existing focused editor empty.
+    pub(super) fn take_secret(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if !self.has_secret() {
+            return None;
+        }
+        let secret = std::mem::take(&mut self.value);
+        self.reset_view(cx);
+        Some(secret)
     }
 
     pub(super) fn question_to_send(&self) -> Option<&str> {
@@ -85,16 +126,20 @@ impl TextField {
     }
 
     pub(super) fn set(&mut self, value: String, cx: &mut Context<Self>) {
-        if self.kind.fits(&value, 0) {
+        if (self.kind != FieldKind::Secret || value.is_empty()) && self.kind.fits(&value, 0) {
             self.value = value;
-            self.caret = self.value.len();
-            self.anchor = self.caret;
-            self.marked = None;
-            self.layout = None;
-            self.scroll = px(0.);
-            self.dragging = false;
-            cx.notify();
+            self.reset_view(cx);
         }
+    }
+
+    fn reset_view(&mut self, cx: &mut Context<Self>) {
+        self.caret = self.value.len();
+        self.anchor = self.caret;
+        self.marked = None;
+        self.layout = None;
+        self.scroll = px(0.);
+        self.dragging = false;
+        cx.notify();
     }
 
     fn selection(&self) -> Range<usize> {
@@ -122,7 +167,7 @@ impl TextField {
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
         self.layout.as_ref().map_or(self.caret, |layout| {
-            let position = if self.kind == FieldKind::Endpoint {
+            let position = if self.kind != FieldKind::Question {
                 point(position.x, layout.bounds.top())
             } else {
                 position
@@ -136,6 +181,14 @@ impl TextField {
         let modifiers = key.modifiers;
         // Let the platform input handler own keys while it is composing text.
         if self.marked.is_some() || modifiers.alt {
+            return;
+        }
+        if self.kind == FieldKind::Secret
+            && (((modifiers.control || modifiers.platform)
+                && matches!(key.key.as_str(), "c" | "x" | "insert"))
+                || (modifiers.shift && key.key == "delete"))
+        {
+            cx.stop_propagation();
             return;
         }
         let selected = self.selection();
@@ -261,7 +314,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<String> {
         let range = utf8_range(&self.value, range);
         *adjusted = Some(utf16_range(&self.value, range.clone()));
-        Some(self.value[range].to_owned())
+        Some(self.kind.displayed_text(&self.value[range]))
     }
 
     fn selected_text_range(
@@ -307,6 +360,9 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.kind == FieldKind::Secret {
+            return;
+        }
         let range = self.edit_range(range);
         let start = range.start;
         if self.edit(range, text) {
@@ -363,6 +419,7 @@ impl Render for TextField {
             .id(match self.kind {
                 FieldKind::Endpoint => "local-answer-address",
                 FieldKind::Question => "meeting-question",
+                FieldKind::Secret => "cloud-answer-key",
             })
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -575,7 +632,7 @@ impl Element for FieldText {
         let shaped = window
             .text_system()
             .shape_text(
-                field.value.clone().into(),
+                field.kind.displayed_text(&field.value).into(),
                 style.font_size.to_pixels(window.rem_size()),
                 &runs,
                 wrap,
@@ -700,5 +757,20 @@ mod tests {
             Some(draft)
         );
         assert_eq!(FieldKind::Endpoint.question_to_send(draft, false), None);
+    }
+
+    #[test]
+    fn secret_masks_preserve_indexing_for_every_accepted_byte() {
+        let value = "1a-!C";
+        assert!(FieldKind::Secret.fits(value, 0));
+        let mask = FieldKind::Secret.displayed_text(value);
+        assert_eq!(mask, "*****");
+        assert_eq!(mask.encode_utf16().count(), value.encode_utf16().count());
+        assert_eq!(FieldKind::Secret.displayed_text(&value[1..4]), "***");
+        assert!(!FieldKind::Secret.fits("a\nb", 0));
+        assert!(!FieldKind::Secret.fits("ab c", 0));
+        assert!(!FieldKind::Secret.fits("文", 0));
+        assert!(FieldKind::Secret.fits("a", MAX_SECRET_BYTES - 1));
+        assert!(!FieldKind::Secret.fits("ab", MAX_SECRET_BYTES - 1));
     }
 }
