@@ -1,6 +1,7 @@
 use super::api_answers::Action as ApiAnswerAction;
 use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
+use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use crate::run::Message;
 use freely_mac_host::protocol::{
@@ -239,6 +240,11 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 selected.model,
             )))
         })
+        .when_some(view.chatgpt_settings.selected(), |body, selected| {
+            body.child(div().text_sm().child(format!(
+                "{} · ChatGPT · {}", tr("Answer model", "Модель ответов"), selected.model_slug
+            )))
+        })
         .child(
             div()
                 .flex()
@@ -312,6 +318,13 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                         let _ = view.send.send(Message::ApiAnswer(ApiAnswerAction::Open));
                     }),
                 ))
+                .when(!prep.submitting, |actions| actions.child(chatgpt_settings::control(
+                    cx,
+                    "open-chatgpt-settings",
+                    tr("ChatGPT plan", "План ChatGPT"),
+                    false,
+                    ChatGptSettingsAction::Open,
+                )))
                 .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -639,7 +652,10 @@ impl PanelView {
     }
 
     fn start_prepared(&mut self) {
-        if self.answer_settings_require_reload() || self.cloud_speech.blocks_start() {
+        if self.chatgpt_settings.open
+            || self.answer_settings_require_reload()
+            || self.cloud_speech.blocks_start()
+        {
             return;
         }
         if let Some(prep) = &mut self.preparation {

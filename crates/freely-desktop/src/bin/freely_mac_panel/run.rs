@@ -4,6 +4,9 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
+use crate::view::chatgpt_settings::{
+    Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
+};
 use crate::view::cloud_speech_ui::{Action as CloudSpeechAction, Finished as CloudSpeechFinished};
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
@@ -84,6 +87,7 @@ pub enum Message {
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
     ApiAnswerFinished(u64, ApiAnswerFinished),
+    ChatGptSettings(ChatGptSettingsAction),
     CloudSpeech(CloudSpeechAction),
     CloudSpeechFinished(u64, CloudSpeechFinished),
     ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
@@ -118,8 +122,10 @@ pub fn run() -> anyhow::Result<()> {
         preparation,
         local_answer,
         api_answer,
+        chatgpt_answer,
         cloud_speech,
-    }) = read_message(&mut input)?
+    }) = read_message(&mut input)
+        .map_err(|_| anyhow::anyhow!("Could not read the first panel command"))?
     else {
         bail!("panel helper expects Show as its first command");
     };
@@ -132,6 +138,7 @@ pub fn run() -> anyhow::Result<()> {
         connections: SavedConnections {
             local_answer,
             api_answer,
+            chatgpt_answer,
             cloud_speech,
         },
         focus_question,
@@ -150,8 +157,8 @@ pub fn run() -> anyhow::Result<()> {
                         }
                     }
                     Ok(None) => break,
-                    Err(error) => {
-                        eprintln!("Panel IPC failed: {error}");
+                    Err(_) => {
+                        eprintln!("Panel IPC could not read a host command");
                         break;
                     }
                 }
@@ -255,7 +262,8 @@ async fn serve(
                 if let Some(model) = &model {
                     model.cancel();
                 }
-                let (snapshot, revoke) = window.update(cx, |view, window, _| {
+                let (snapshot, revoke, close_chatgpt) = window.update(cx, |view, window, _| {
+                    let close_chatgpt = view.chatgpt_settings.close();
                     view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
@@ -272,8 +280,9 @@ async fn serve(
                         selection: panel.question.selection(),
                         draft_scroll: panel.question.scroll_offset(),
                     };
-                    (snapshot, revoke)
+                    (snapshot, revoke, close_chatgpt)
                 })?;
+                close_chatgpt_settings(close_chatgpt)?;
                 publish_screen_request(revoke)?;
                 panel.hide()?;
                 drop(status_item);
@@ -300,12 +309,13 @@ async fn serve(
             Message::Command(PanelCommand::Session { running, snapshot }) => {
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;
-                let revoke = window.update(cx, |view, window, cx| {
+                let (revoke, close_chatgpt) = window.update(cx, |view, window, cx| {
                     let route = snapshot.screen_context.as_ref().filter(|_| running);
                     let revoke = view.screen_picker.update_route(route, window);
                     if view.update_session(running, snapshot) {
                         export_dialog.cancel();
                     }
+                    let close_chatgpt = running && view.chatgpt_settings.close();
                     if running && !session_running {
                         drop(pending_update.take());
                         view.update_notice = None;
@@ -321,8 +331,9 @@ async fn serve(
                         language = Some(prep.choices.interface_language);
                     }
                     cx.notify();
-                    revoke
+                    (revoke, close_chatgpt)
                 })?;
+                close_chatgpt_settings(close_chatgpt)?;
                 publish_screen_request(revoke)?;
                 if should_recheck_model {
                     panel.question.restore("", [0, 0], 0.0);
@@ -353,6 +364,9 @@ async fn serve(
             }
             Message::Command(PanelCommand::LocalAnswerSettingsResult(result)) => {
                 window.update(cx, |view, _, cx| {
+                    if result.as_ref().is_ok_and(|update| update.saved.is_some()) {
+                        view.chatgpt_settings.clear_selected();
+                    }
                     let retirement_failed = result
                         .as_ref()
                         .ok()
@@ -380,6 +394,7 @@ async fn serve(
                         });
                     if let Some(api) = view.api_answers.as_mut() {
                         if api.saved(result, &panel, language) {
+                            view.chatgpt_settings.clear_selected();
                             if let Some(local) = view.local_answers.as_mut() {
                                 local.saved = None;
                             }
@@ -399,6 +414,38 @@ async fn serve(
                     view.cloud_speech.saved(result, &panel, language);
                     cx.notify();
                 })?;
+            }
+            Message::Command(PanelCommand::ChatGptSettings { request_id, event })
+                if desktop && !session_running =>
+            {
+                let response = window.update(cx, |view, _, cx| {
+                    match view.chatgpt_settings.received(
+                        request_id,
+                        event,
+                        panel.window.isVisible(),
+                    ) {
+                        ChatGptSettingsReceived::Ignored => return None,
+                        ChatGptSettingsReceived::OpenBrowser(url) => cx.open_url(url.as_str()),
+                        ChatGptSettingsReceived::Selected => {
+                            if let Some(local) = &mut view.local_answers {
+                                local.saved = None;
+                            }
+                            if let Some(api) = &mut view.api_answers {
+                                api.saved = None;
+                            }
+                        }
+                        ChatGptSettingsReceived::Send(event) => {
+                            cx.notify();
+                            return Some(event);
+                        }
+                        ChatGptSettingsReceived::Updated => {}
+                    }
+                    cx.notify();
+                    None
+                })?;
+                if let Some(response) = response {
+                    publish(&response)?;
+                }
             }
             Message::Command(PanelCommand::TranscriptExportFailed(error)) => {
                 window.update(cx, |view, _, cx| {
@@ -474,19 +521,24 @@ async fn serve(
                 }
             }
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
-                let revoke = window.update(cx, |view, window, cx| {
+                let (revoke, close_chatgpt) = window.update(cx, |view, window, cx| {
+                    let close_chatgpt = view.chatgpt_settings.close();
                     view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     cx.notify();
-                    revoke
+                    (revoke, close_chatgpt)
                 })?;
+                close_chatgpt_settings(close_chatgpt)?;
                 publish_screen_request(revoke)?;
                 publish(&PanelEvent::Action(action))?;
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::StartPrepared(choices) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
+                    if view.chatgpt_settings.open {
+                        return None;
+                    }
                     let prep = view.preparation.as_mut()?;
                     if !prep.submitting || prep.choices != choices {
                         return None;
@@ -578,6 +630,9 @@ async fn serve(
             }
             Message::LocalAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
+                    if view.chatgpt_settings.open {
+                        return None;
+                    }
                     if matches!(action, LocalAnswerAction::Open) {
                         if view.cloud_speech.awaiting_consent()
                             || view
@@ -625,6 +680,9 @@ async fn serve(
             }
             Message::ApiAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
+                    if view.chatgpt_settings.open {
+                        return None;
+                    }
                     if matches!(action, ApiAnswerAction::Open) {
                         if view.cloud_speech.awaiting_consent()
                             || view
@@ -676,6 +734,27 @@ async fn serve(
                     publish(&event)?;
                 }
             }
+            Message::ChatGptSettings(action) if desktop && !session_running => {
+                let event = window.update(cx, |view, _, cx| {
+                    if matches!(action, ChatGptSettingsAction::Open)
+                        && (!panel.window.isVisible()
+                            || view.preparation.as_ref().is_none_or(|prep| prep.submitting)
+                            || view.cloud_speech.open
+                            || view.cloud_speech.awaiting_consent()
+                            || view.local_answers.as_ref().is_some_and(|local| local.open)
+                            || view.api_answers.as_ref().is_some_and(|api| api.open))
+                    {
+                        return None;
+                    }
+                    let event = view.chatgpt_settings.action(action);
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::ChatGptSettings(_) => {}
             Message::CloudSpeech(CloudSpeechAction::Revoke) if session_running => {
                 if window.update(cx, |view, _, _| view.session.cloud_speech_active)? {
                     publish(&PanelEvent::RevokeCloudSpeech)?;
@@ -683,6 +762,9 @@ async fn serve(
             }
             Message::CloudSpeech(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
+                    if view.chatgpt_settings.open {
+                        return None;
+                    }
                     let prep = view.preparation.as_mut()?;
                     let language = prep.choices.interface_language;
                     let event = match action {
@@ -819,6 +901,7 @@ async fn serve(
                 export_dialog.cancel();
                 drop(pending_update.take());
                 window.update(cx, |view, window, _| {
+                    view.chatgpt_settings.close();
                     view.cloud_speech.close(&panel);
                     view.presentation_picker.close();
                     let _ = view.screen_picker.close(window);
@@ -886,6 +969,13 @@ fn start_update_check(
 
 fn publish(event: &PanelEvent) -> io::Result<()> {
     write_message(&mut io::stdout().lock(), event)
+}
+
+fn close_chatgpt_settings(close: bool) -> io::Result<()> {
+    if close {
+        publish(&PanelEvent::CloseChatGptSettings)?;
+    }
+    Ok(())
 }
 
 fn publish_screen_request(request: Option<ScreenContextRequest>) -> io::Result<()> {

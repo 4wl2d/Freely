@@ -1,3 +1,5 @@
+#[path = "chatgpt_settings.rs"]
+pub(super) mod chatgpt_settings;
 #[path = "cloud_speech_ui.rs"]
 pub(super) mod cloud_speech_ui;
 #[path = "presentation.rs"]
@@ -9,6 +11,7 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
+use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
@@ -16,7 +19,9 @@ use freely_mac_host::protocol::{
     PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
-use freely_storage::{ApiAnswerSettings, CloudSpeechSettings, LocalAnswerSettings};
+use freely_storage::{
+    ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, LocalAnswerSettings,
+};
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
     ScrollHandle, Stateful, Window,
@@ -40,6 +45,7 @@ pub(super) enum UpdateNotice {
 pub(super) struct SavedConnections {
     pub local_answer: Option<LocalAnswerSettings>,
     pub api_answer: Option<ApiAnswerSettings>,
+    pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
     pub cloud_speech: Option<CloudSpeechSettings>,
 }
 
@@ -51,6 +57,7 @@ pub struct PanelView {
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
+    pub(super) chatgpt_settings: ChatGptSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
@@ -82,6 +89,7 @@ impl PanelView {
             api_answers: preparation
                 .as_ref()
                 .map(|_| ApiAnswers::new(connections.api_answer)),
+            chatgpt_settings: ChatGptSettingsPanel::new(connections.chatgpt_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
@@ -403,7 +411,7 @@ impl Render for PanelView {
         let update = self
             .update_notice
             .as_ref()
-            .filter(|_| !self.session_running);
+            .filter(|_| !self.session_running && !self.chatgpt_settings.open);
         let status = if let Some(update) = update {
             match update {
                 UpdateNotice::Checking => {
@@ -428,6 +436,8 @@ impl Render for PanelView {
                 )
                 .into(),
             }
+        } else if self.chatgpt_settings.open {
+            tr("ChatGPT plan", "План ChatGPT").into()
         } else if self.cloud_speech.open {
             tr("Speech settings", "Настройки речи").into()
         } else if api_settings.is_some() {
@@ -515,7 +525,8 @@ impl Render for PanelView {
                     && !self.session_running
                     && update.is_none()
                     && answer_settings.is_none()
-                    && api_settings.is_none(),
+                    && api_settings.is_none()
+                    && !self.chatgpt_settings.open,
                 |header| {
                     header.child(self.action(
                         "enable-shortcuts",
@@ -568,6 +579,13 @@ impl Render for PanelView {
             })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if self.chatgpt_settings.open {
+                return panel.child(chatgpt_settings::render(
+                    &self.chatgpt_settings,
+                    language,
+                    cx,
+                ));
+            }
             if self.cloud_speech.awaiting_consent() {
                 return panel.child(cloud_speech_ui::render_consent(
                     &self.cloud_speech,
