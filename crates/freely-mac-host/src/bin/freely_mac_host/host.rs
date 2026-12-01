@@ -2,6 +2,7 @@ mod chatgpt_settings;
 mod child;
 mod grok_build_settings;
 mod hint_shortcut;
+mod meeting_context;
 mod quartz;
 mod run_loop;
 mod state;
@@ -17,11 +18,12 @@ use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, GrokBuildSettingsEvent,
     GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
-    MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio,
-    PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction,
-    PresentationFailure, PresentationReply, PresentationRequest, Route, ScreenContextAction,
-    ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptExportError,
+    MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
+    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand,
+    PanelEvent, PanelSnapshot, PassiveFocusReport, PresentationAction, PresentationFailure,
+    PresentationReply, PresentationRequest, Route, ScreenContextAction, ScreenContextFailure,
+    ScreenContextReply, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
+    TranscriptExportError,
 };
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
@@ -98,6 +100,7 @@ struct Panel {
     chatgpt_replies: VecDeque<(u64, ChatGptSettingsEvent)>,
     last_grok_build_request: u64,
     grok_build_reply: Option<(u64, GrokBuildSettingsEvent)>,
+    meeting_context_result: Option<Result<MeetingContextSettings, MeetingContextSaveFailure>>,
 }
 
 struct Session {
@@ -679,6 +682,23 @@ impl Host {
             Some(result.map(|shortcuts| self.hotkeys.replace_bindings(&shortcuts)));
     }
 
+    fn set_meeting_context(&mut self, edit: MeetingContextSave) {
+        let result = self
+            .connection_settings_store()
+            .ok_or(MeetingContextSaveFailure::Unavailable)
+            .and_then(|store| meeting_context::save(store, edit));
+        if matches!(
+            &result,
+            Err(MeetingContextSaveFailure::SelectionChanged
+                | MeetingContextSaveFailure::PublicationUnknown)
+        ) {
+            self.connection_settings_unconfirmed = true;
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.meeting_context_result = Some(result);
+        }
+    }
+
     fn end(&mut self) {
         self.start_session = false;
         self.startup_speech = None;
@@ -820,6 +840,7 @@ impl Host {
             PanelEvent::ConfirmApiImageInput(connection) => {
                 self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
             }
+            PanelEvent::SaveMeetingContext(edit) if panel.visible => self.set_meeting_context(edit),
             PanelEvent::ChatGptSettings {
                 request_id,
                 command,
@@ -1233,6 +1254,15 @@ impl Host {
                         self.hint_shortcut_result = None;
                     }
                 }
+                if let Some(result) = &panel.meeting_context_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::MeetingContextResult(result.clone()))
+                        .unwrap_or(true)
+                    {
+                        panel.meeting_context_result = None;
+                    }
+                }
                 if let Some(error) = panel.export_failure {
                     if panel
                         .process
@@ -1336,6 +1366,9 @@ impl Host {
             .as_ref()
             .map(|settings| settings.local_speech.clone())
             .unwrap_or_default();
+        let meeting_context = settings
+            .as_ref()
+            .map(|settings| MeetingContextSettings::from_preferences(&settings.preferences));
         let preparation = settings.map(meeting_preparation);
         let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
@@ -1369,6 +1402,7 @@ impl Host {
             chatgpt_replies: VecDeque::new(),
             last_grok_build_request: 0,
             grok_build_reply: None,
+            meeting_context_result: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -1385,6 +1419,7 @@ impl Host {
             chatgpt_answer,
             grok_build_answer,
             local_speech,
+            meeting_context,
         })?;
         self.session_changed = false;
         self.local_answer_result = None;
@@ -1918,7 +1953,7 @@ mod answer_settings_tests {
     use super::*;
     use freely_storage::{
         ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, GrokBuildAnswerSettings,
-        LocalAnswerProfile,
+        LocalAnswerProfile, MeetingContextPreset,
     };
     use std::fs;
 
@@ -1980,6 +2015,58 @@ mod answer_settings_tests {
                 .and_then(|binding| binding.chord),
             selected
         );
+    }
+
+    #[test]
+    fn meeting_context_saves_only_against_current_presets_and_preserves_other_settings() {
+        let fixture = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&fixture);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut unrelated = store.read_existing().unwrap();
+        let expected = MeetingContextSettings::from_preferences(&unrelated.preferences);
+        unrelated.interface_language = InterfaceLanguage::Russian;
+        store.open_writer().unwrap().save(&unrelated).unwrap();
+
+        let preset = MeetingContextPreset::WorkMeeting;
+        let mut proposed = expected.clone();
+        proposed.selected = Some(preset);
+        proposed.replace_instructions(
+            preset,
+            "Prioritize decisions.\nRecord unresolved items.".into(),
+        );
+        let saved = meeting_context::save(
+            &store,
+            MeetingContextSave {
+                expected: expected.clone(),
+                proposed: proposed.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved, proposed);
+        let stored = store.read_existing().unwrap();
+        assert_eq!(stored.interface_language, InterfaceLanguage::Russian);
+        assert_eq!(
+            stored
+                .preferences
+                .selected_profile()
+                .unwrap()
+                .custom_instructions,
+            proposed.instructions(preset)
+        );
+
+        let mut stale_proposal = expected.clone();
+        stale_proposal.selected = Some(MeetingContextPreset::Interview);
+        assert_eq!(
+            meeting_context::save(
+                &store,
+                MeetingContextSave {
+                    expected,
+                    proposed: stale_proposal,
+                },
+            ),
+            Err(MeetingContextSaveFailure::SelectionChanged)
+        );
+        assert_eq!(store.read_existing().unwrap(), stored);
     }
 
     #[test]
