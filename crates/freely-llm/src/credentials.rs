@@ -569,17 +569,19 @@ pub mod windows_credman {
 
     struct CredAllocation(NonNull<CREDENTIALW>);
 
+    // The caller owns the native credential allocation until CredFree.
+    unsafe fn wipe_credential_blob(credential: &CREDENTIALW) {
+        let size = credential.CredentialBlobSize as usize;
+        if !credential.CredentialBlob.is_null() && size <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            unsafe { std::slice::from_raw_parts_mut(credential.CredentialBlob, size).zeroize() };
+        }
+    }
+
     impl Drop for CredAllocation {
         fn drop(&mut self) {
             // CredReadW returns a single allocation containing the credential blob.
             unsafe {
-                let credential = self.0.as_ref();
-                let size = credential.CredentialBlobSize as usize;
-                if !credential.CredentialBlob.is_null()
-                    && size <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
-                {
-                    std::slice::from_raw_parts_mut(credential.CredentialBlob, size).zeroize();
-                }
+                wipe_credential_blob(self.0.as_ref());
                 CredFree(self.0.as_ptr().cast());
             }
         }
