@@ -7,6 +7,9 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use uuid::Uuid;
 
+mod automatic_help;
+pub use automatic_help::AutomaticHelpTrace;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticLevel {

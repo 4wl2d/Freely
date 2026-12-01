@@ -7,9 +7,10 @@ use gpui::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashSet;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, LazyLock};
@@ -28,6 +29,68 @@ static RECORDER: LazyLock<Option<Recorder>> = LazyLock::new(Recorder::open);
 
 pub fn enabled() -> bool {
     DIRECTORY.is_some()
+}
+
+/// Write the ended session's admission evidence on a worker, outside GPUI.
+pub async fn export_automatic_help(session_id: Option<Uuid>) {
+    let (Some(session_id), Some(directory)) = (session_id, DIRECTORY.as_ref()) else {
+        return;
+    };
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let report = AutomaticHelpReport {
+            trace: freely_diag::FREELY_LOG.automatic_help_trace(session_id),
+            capture_clock_anchor: capture_clock_anchor(),
+        };
+        let mut bytes = serde_json::to_vec(&report)?;
+        bytes.push(b'\n');
+        let file_name = format!("automatic-help-{}-{session_id}.json", std::process::id());
+        create_trace_file(&directory.join(file_name))?.write_all(&bytes)?;
+        Ok(())
+    })
+    .await;
+    if !matches!(result, Ok(Ok(()))) {
+        tracing::warn!("Failed to write automatic-help benchmark evidence");
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomaticHelpReport {
+    #[serde(flatten)]
+    trace: freely_diag::AutomaticHelpTrace,
+    capture_clock_anchor: Option<CaptureClockAnchor>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureClockAnchor {
+    clock: &'static str,
+    host_before_ns: u64,
+    capture_clock_seconds: f64,
+    host_after_ns: u64,
+}
+
+fn capture_clock_anchor() -> Option<CaptureClockAnchor> {
+    let host_before_ns = clock_ns()?;
+    let capture_clock_seconds = freely_audio::monotonic_uptime_seconds();
+    let host_after_ns = clock_ns()?;
+    (host_before_ns <= host_after_ns).then_some(CaptureClockAnchor {
+        clock: CLOCK_NAME,
+        host_before_ns,
+        capture_clock_seconds,
+        host_after_ns,
+    })
+}
+
+fn create_trace_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -66,14 +129,7 @@ impl Recorder {
     fn open() -> Option<Self> {
         let directory = DIRECTORY.as_ref()?;
         let file_name = format!("scene-{}-{}.jsonl", std::process::id(), Uuid::new_v4());
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(directory.join(file_name)).ok()?;
+        let mut file = create_trace_file(&directory.join(file_name)).ok()?;
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
         let incomplete = Arc::new(AtomicBool::new(false));
         let lost = Arc::clone(&incomplete);

@@ -415,6 +415,9 @@ impl Meeting {
     }
 
     pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
+        let benchmark_session = freely_desktop::scene_trace::enabled()
+            .then(|| self.coordinator.slices.session_status.borrow().session_id)
+            .flatten();
         let worker = self.local_speech.as_ref().map(|speech| {
             speech.cancel_startup.store(true, Ordering::Release);
             speech.worker.clone()
@@ -425,6 +428,7 @@ impl Meeting {
                 .await
                 .context("stopping the local speech worker")?;
         }
+        freely_desktop::scene_trace::export_automatic_help(benchmark_session).await;
         Ok(())
     }
 }

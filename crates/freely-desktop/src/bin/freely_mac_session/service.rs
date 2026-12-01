@@ -800,10 +800,14 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
         speech.cancelled.store(true, Ordering::Release);
     }
     stopping.send_replace(true);
+    let benchmark_session = scene_trace::enabled()
+        .then(|| coordinator.slices.session_status.borrow().session_id)
+        .flatten();
     coordinator.stop().await;
     if let Some(speech) = speech {
         speech.worker.shutdown();
     }
+    scene_trace::export_automatic_help(benchmark_session).await;
     let terminal = snapshot(&coordinator.slices, None);
     let write = publish(&mut output, terminal);
     if write.as_ref().is_err_and(is_broken_pipe) {

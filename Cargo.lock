@@ -1998,6 +1998,7 @@ dependencies = [
  "freely-audio",
  "freely-cloud-stt",
  "freely-core",
+ "freely-diag",
  "freely-llm",
  "freely-mac-host",
  "freely-platform-mac",

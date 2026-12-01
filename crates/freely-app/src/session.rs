@@ -403,6 +403,10 @@ impl SessionCoordinator {
                     DiagnosticField::TranscriptionOnly,
                     DiagnosticValue::flag(transcription_only),
                 ),
+                (
+                    DiagnosticField::CaptureClockSeconds,
+                    DiagnosticValue::number(st.session_origin),
+                ),
             ],
             None,
         );
@@ -1407,7 +1411,8 @@ impl SessionCoordinator {
                     st.lifecycle.did_stop(epoch);
                     st.paused_at.clear();
                     st.last_question = None;
-                    let teardown = (monotonic_uptime_seconds() - stop_start).max(0.0);
+                    let stop_clock = monotonic_uptime_seconds();
+                    let teardown = (stop_clock - stop_start).max(0.0);
                     me.slices.session_status.send_replace(SessionStatusSlice {
                         capture_started: st.capture_started,
                         teardown_seconds: Some(teardown),
@@ -1427,7 +1432,10 @@ impl SessionCoordinator {
                             request: None,
                             source: None,
                         },
-                        &[],
+                        &[(
+                            DiagnosticField::CaptureClockSeconds,
+                            DiagnosticValue::number(stop_clock),
+                        )],
                         Some(teardown),
                     );
                     complete.send_replace(true);
