@@ -5,7 +5,7 @@ use freely_mac_host::protocol::{
     GrokBuildSettingsCommand as Command, GrokBuildSettingsEvent as Event,
     GrokBuildSettingsFailure as Failure, MeetingLanguage, PanelEvent,
 };
-use freely_storage::{ApiAnswerSettings, GrokBuildAnswerSettings};
+use freely_storage::{ApiAnswerSettings, CustomAnswerSettings, GrokBuildAnswerSettings};
 use gpui::{div, prelude::*, rgb, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful};
 
 #[derive(Clone)]
@@ -25,6 +25,7 @@ pub(crate) enum Received {
     Updated,
     Selected {
         retired_api_answer: Option<ApiAnswerSettings>,
+        retired_custom_answer: Option<CustomAnswerSettings>,
     },
 }
 
@@ -172,11 +173,15 @@ impl GrokBuildSettingsPanel {
                 Event::Selected {
                     saved,
                     retired_api_answer,
+                    retired_custom_answer,
                 },
             ) if saved.model == model => {
                 self.selected = Some(saved);
                 self.model = None;
-                return Received::Selected { retired_api_answer };
+                return Received::Selected {
+                    retired_api_answer,
+                    retired_custom_answer,
+                };
             }
             (Command::Disconnect { .. }, Event::Disconnected) => {
                 self.clear_selected();

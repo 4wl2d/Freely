@@ -2,6 +2,8 @@
 pub(super) mod chatgpt_settings;
 #[path = "cloud_speech_ui.rs"]
 pub(super) mod cloud_speech_ui;
+#[path = "custom_answers.rs"]
+pub(super) mod custom_answers;
 #[path = "grok_build_settings.rs"]
 pub(super) mod grok_build_settings;
 #[path = "hint_shortcut.rs"]
@@ -20,16 +22,17 @@ use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::colors;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
+use custom_answers::CustomAnswers;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    ExportDocument, HintShortcutAvailability, HintShortcutState, MeetingContextSettings,
-    MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase, PresentationStatus,
-    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
+    AnswerRouteSelection, ExportDocument, HintShortcutAvailability, HintShortcutState,
+    MeetingContextSettings, MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase,
+    PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{
-    ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, GrokBuildAnswerSettings,
-    LocalAnswerSettings,
+    ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
+    GrokBuildAnswerSettings, LocalAnswerSettings,
 };
 use gpui::{
     div, point, prelude::*, px, rgb, App, ClickEvent, Context, Div, KeyDownEvent, Render,
@@ -57,6 +60,7 @@ pub(super) enum UpdateNotice {
 pub(super) struct SavedConnections {
     pub local_answer: Option<LocalAnswerSettings>,
     pub api_answer: Option<ApiAnswerSettings>,
+    pub custom_answer: Option<CustomAnswerSettings>,
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
     pub grok_build_answer: Option<GrokBuildAnswerSettings>,
     pub cloud_speech: Option<CloudSpeechSettings>,
@@ -70,6 +74,7 @@ pub struct PanelView {
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
     pub(super) api_answers: Option<ApiAnswers>,
+    pub(super) custom_answers: CustomAnswers,
     pub(super) chatgpt_settings: ChatGptSettingsPanel,
     pub(super) grok_build_settings: GrokBuildSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
@@ -107,6 +112,7 @@ impl PanelView {
             api_answers: preparation
                 .as_ref()
                 .map(|_| ApiAnswers::new(connections.api_answer)),
+            custom_answers: CustomAnswers::new(connections.custom_answer),
             chatgpt_settings: ChatGptSettingsPanel::new(connections.chatgpt_answer),
             grok_build_settings: GrokBuildSettingsPanel::new(connections.grok_build_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
@@ -128,6 +134,8 @@ impl PanelView {
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
         !self.plan_settings_open()
+            && !self.custom_answers.open
+            && !self.custom_answers.busy()
             && !self.meeting_context.is_open()
             && self
                 .preparation
@@ -137,6 +145,27 @@ impl PanelView {
             && !self.cloud_speech.awaiting_consent()
             && !self.local_answers.as_ref().is_some_and(|local| local.open)
             && !self.api_answers.as_ref().is_some_and(|api| api.open)
+    }
+
+    pub(super) fn answer_route_selection(&self) -> AnswerRouteSelection {
+        AnswerRouteSelection {
+            local_answer: self
+                .local_answers
+                .as_ref()
+                .and_then(|pane| pane.saved.clone()),
+            api_answer: self
+                .api_answers
+                .as_ref()
+                .and_then(|pane| pane.saved.clone()),
+            custom_answer: self.custom_answers.saved.clone(),
+            chatgpt_answer: self.chatgpt_settings.selected().and_then(|saved| {
+                Some(ChatGptPlanAnswerSettings {
+                    account_id: saved.account_id.parse().ok()?,
+                    model_slug: saved.model_slug.clone(),
+                })
+            }),
+            grok_build_answer: self.grok_build_settings.selected().cloned(),
+        }
     }
 
     pub fn scroll_offset(&self) -> f32 {
@@ -448,7 +477,10 @@ impl Render for PanelView {
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
         let update = self.update_notice.as_ref().filter(|_| {
-            !self.session_running && !self.plan_settings_open() && !self.meeting_context.is_open()
+            !self.session_running
+                && !self.plan_settings_open()
+                && !self.meeting_context.is_open()
+                && !self.custom_answers.open
         });
         let status = if let Some(update) = update {
             match update {
@@ -482,6 +514,8 @@ impl Render for PanelView {
             tr("Speech settings", "Настройки речи").into()
         } else if self.meeting_context.is_open() {
             tr("Context and instructions", "Контекст и инструкции").into()
+        } else if self.custom_answers.open {
+            tr("Custom answer server", "Свой сервер ответов").into()
         } else if api_settings.is_some() {
             tr("API answer models", "Модели ответов через API").into()
         } else if answer_settings.is_some() {
@@ -570,6 +604,7 @@ impl Render for PanelView {
                     && !self.cloud_speech.open
                     && !self.cloud_speech.awaiting_consent()
                     && !self.plan_settings_open()
+                    && !self.custom_answers.open
                     && answer_settings.is_none()
                     && api_settings.is_none(),
                 |header| {
@@ -683,6 +718,9 @@ impl Render for PanelView {
             }
             if self.meeting_context.is_open() {
                 return panel.child(meeting_context::render(&self.meeting_context, language, cx));
+            }
+            if self.custom_answers.open {
+                return panel.child(custom_answers::render(&self.custom_answers, language, cx));
             }
             if let Some(api) = api_settings {
                 return panel.child(api_answers::render(api, language, cx));

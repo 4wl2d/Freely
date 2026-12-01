@@ -3,6 +3,7 @@ use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
 use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
+use super::view::custom_answers::{self, Action as CustomAnswerAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
 use crate::appearance::colors;
@@ -332,6 +333,13 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 "{} · Grok Build · {}", tr("Answer model", "Модель ответов"), selected.model
             )))
         })
+        .when_some(view.custom_answers.saved.as_ref().filter(|_| !view.custom_answers.needs_reload()), |body, selected| {
+            body.child(div().text_sm().child(format!(
+                "{} · {}",
+                tr("Custom answer model", "Модель своего сервера"),
+                selected.model,
+            )))
+        })
         .child(
             div()
                 .flex()
@@ -379,6 +387,12 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
             body.child(div().text_sm().child(tr(
                 "Hide and reopen Freely to confirm the meeting preset.",
                 "Скройте и снова откройте Freely, чтобы подтвердить пресет встречи.",
+            )))
+        })
+        .when(view.custom_answers.needs_reload(), |body| {
+            body.child(div().text_sm().child(tr(
+                "Hide and reopen Freely to confirm the saved answer route.",
+                "Скройте и снова откройте Freely, чтобы подтвердить подключение для ответов.",
             )))
         })
         .child(
@@ -430,6 +444,15 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                         let _ = view.send.send(Message::ApiAnswer(ApiAnswerAction::Open));
                     }),
                 ))
+                .when(!prep.submitting && !view.custom_answers.busy(), |actions| {
+                    actions.child(custom_answers::control(
+                        "open-custom-answer",
+                        tr("Custom answer server", "Свой сервер ответов"),
+                        false,
+                        CustomAnswerAction::Open,
+                        cx,
+                    ))
+                })
                 .when(!prep.submitting, |actions| actions.child(chatgpt_settings::control(
                     cx,
                     "open-chatgpt-settings",
@@ -922,6 +945,8 @@ pub(super) fn option(
 impl PanelView {
     pub(super) fn answer_settings_require_reload(&self) -> bool {
         self.grok_build_settings.needs_reload()
+            || self.custom_answers.needs_reload()
+            || self.custom_answers.busy()
             || self
                 .api_answers
                 .as_ref()
@@ -930,6 +955,7 @@ impl PanelView {
 
     fn start_prepared(&mut self) {
         if self.plan_settings_open()
+            || self.custom_answers.open
             || self.answer_settings_require_reload()
             || self.cloud_speech.blocks_start()
             || self.meeting_context.blocks_start()

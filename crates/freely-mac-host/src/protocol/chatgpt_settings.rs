@@ -1,3 +1,4 @@
+use freely_storage::CustomAnswerSettings;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -52,7 +53,11 @@ pub enum ChatGptSettingsEvent {
         account_id: String,
         models: Vec<ChatGptSettingsModel>,
     },
-    Selected(ChatGptSettingsSelection),
+    Selected {
+        saved: ChatGptSettingsSelection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retired_custom_answer: Option<CustomAnswerSettings>,
+    },
     Disconnected {
         account_id: String,
         remote_revoked: bool,

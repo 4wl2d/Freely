@@ -302,6 +302,17 @@ impl NativePanel {
             .unwrap_or_default()
     }
 
+    pub fn has_speech_key_input(&self) -> bool {
+        self.speech_key.as_ref().is_some_and(|key| {
+            let field = key.control();
+            !field.isHidden()
+                && field.currentEditor().map_or_else(
+                    || field.stringValue().length() > 0,
+                    |editor| editor.string().length() > 0,
+                )
+        })
+    }
+
     pub fn clear_speech_key(&self) {
         if let Some(field) = &self.speech_key {
             field.set_visible(false);

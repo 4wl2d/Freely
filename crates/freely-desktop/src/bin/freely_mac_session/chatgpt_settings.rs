@@ -268,11 +268,16 @@ async fn execute(
             model_slug,
         } => {
             let account = parse_account(&account_id)?;
-            owner.verify_and_select_model(account, &model_slug).await?;
-            Event::Selected(ChatGptSettingsSelection {
-                account_id: account.to_string(),
-                model_slug,
-            })
+            let retired_custom_answer = owner
+                .verify_and_select_model_with_retirement(account, &model_slug)
+                .await?;
+            Event::Selected {
+                saved: ChatGptSettingsSelection {
+                    account_id: account.to_string(),
+                    model_slug,
+                },
+                retired_custom_answer,
+            }
         }
         Command::Disconnect { account_id } => {
             let account = parse_account(&account_id)?;

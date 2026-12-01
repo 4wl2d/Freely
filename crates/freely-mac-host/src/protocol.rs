@@ -1,4 +1,5 @@
 mod chatgpt_settings;
+mod custom_answer_settings;
 mod grok_build_settings;
 mod hint_shortcut;
 mod meeting_context_settings;
@@ -6,9 +7,10 @@ mod presentation;
 mod screen_context;
 
 pub use chatgpt_settings::*;
+pub use custom_answer_settings::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
-    DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
+    CustomAnswerSettings, DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
 };
 pub use grok_build_settings::*;
 pub use hint_shortcut::*;
@@ -205,6 +207,8 @@ pub struct LocalAnswerSettingsUpdate {
     pub durability_warning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_api_answer: Option<ApiAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_custom_answer: Option<CustomAnswerSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +217,8 @@ pub struct ApiAnswerSettingsUpdate {
     pub durability_warning: bool,
     /// A formerly selected credential whose metadata was durably replaced.
     pub retired_api_answer: Option<ApiAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_custom_answer: Option<CustomAnswerSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +291,8 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_answer: Option<ApiAnswerSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_answer: Option<CustomAnswerSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cloud_speech: Option<CloudSpeechSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
@@ -308,6 +316,7 @@ pub enum PanelCommand {
     MeetingStarted(MeetingStartId),
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
+    CustomAnswerSettingsResult(Result<CustomAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
     LocalSpeechModelResult(Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>),
     HintShortcutStatus(HintShortcutState),
@@ -353,6 +362,7 @@ pub enum PanelEvent {
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
+    SetCustomAnswerSettings(CustomAnswerSettingsRequest),
     ReuseApiAnswerSettings(ApiAnswerSettings),
     ConfirmApiImageInput(ApiAnswerSettings),
     ChatGptSettings {

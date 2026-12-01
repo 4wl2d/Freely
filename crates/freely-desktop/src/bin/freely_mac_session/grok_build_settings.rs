@@ -130,6 +130,7 @@ impl Change {
                 Ok(Event::Selected {
                     saved,
                     retired_api_answer: committed.retired_api,
+                    retired_custom_answer: committed.retired_custom,
                 })
             }
             Self::Disconnect(expected) => {

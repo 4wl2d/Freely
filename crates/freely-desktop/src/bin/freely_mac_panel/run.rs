@@ -9,6 +9,7 @@ use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
 };
 use crate::view::cloud_speech_ui::{Action as CloudSpeechAction, Finished as CloudSpeechFinished};
+use crate::view::custom_answers::{Action as CustomAnswerAction, Finished as CustomAnswerFinished};
 use crate::view::grok_build_settings::{
     Action as GrokBuildSettingsAction, Received as GrokBuildSettingsReceived,
 };
@@ -102,6 +103,8 @@ pub enum Message {
     LocalAnswerFinished(u64, LocalAnswerFinished),
     ApiAnswer(ApiAnswerAction),
     ApiAnswerFinished(u64, ApiAnswerFinished),
+    CustomAnswer(CustomAnswerAction),
+    CustomAnswerFinished(u64, CustomAnswerFinished),
     ChatGptSettings(ChatGptSettingsAction),
     GrokBuildSettings(GrokBuildSettingsAction),
     CloudSpeech(CloudSpeechAction),
@@ -142,6 +145,7 @@ pub fn run() -> anyhow::Result<()> {
         preparation,
         local_answer,
         api_answer,
+        custom_answer,
         chatgpt_answer,
         grok_build_answer,
         cloud_speech,
@@ -163,6 +167,7 @@ pub fn run() -> anyhow::Result<()> {
         connections: SavedConnections {
             local_answer,
             api_answer,
+            custom_answer,
             chatgpt_answer,
             grok_build_answer,
             cloud_speech,
@@ -313,6 +318,7 @@ async fn serve(
                     );
                     view.cloud_speech.close(&panel);
                     view.meeting_context.close(&panel);
+                    view.custom_answers.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     if let Some(local) = view.local_answers.as_mut() {
@@ -394,6 +400,7 @@ async fn serve(
                         view.update_notice = None;
                         view.cloud_speech.close(&panel);
                         view.meeting_context.close(&panel);
+                        view.custom_answers.close(&panel);
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
@@ -446,14 +453,30 @@ async fn serve(
                                 update.durability_warning,
                             )
                         });
+                    let custom_cleanup_failed = result
+                        .as_ref()
+                        .ok()
+                        .filter(|update| update.saved.is_some())
+                        .is_some_and(|update| {
+                            view.custom_answers.replaced(
+                                update.retired_custom_answer.as_ref(),
+                                update.durability_warning,
+                            )
+                        });
                     if let Some(local) = view.local_answers.as_mut() {
-                        local.saved(result, &panel, retirement_failed);
+                        local.saved(result, &panel, retirement_failed || custom_cleanup_failed);
                         cx.notify();
                     }
                 })?;
             }
             Message::Command(PanelCommand::ApiAnswerSettingsResult(result)) => {
                 window.update(cx, |view, _, cx| {
+                    let retired = result.as_ref().ok().map(|update| {
+                        (
+                            update.retired_custom_answer.clone(),
+                            update.durability_warning,
+                        )
+                    });
                     let language = view
                         .preparation
                         .as_ref()
@@ -462,6 +485,10 @@ async fn serve(
                         });
                     if let Some(api) = view.api_answers.as_mut() {
                         if api.saved(result, &panel, language) {
+                            if let Some((retired, durability_warning)) = retired {
+                                view.custom_answers
+                                    .replaced(retired.as_ref(), durability_warning);
+                            }
                             view.chatgpt_settings.clear_selected();
                             view.grok_build_settings.clear_selected();
                             if let Some(local) = view.local_answers.as_mut() {
@@ -470,6 +497,34 @@ async fn serve(
                         }
                         cx.notify();
                     }
+                })?;
+            }
+            Message::Command(PanelCommand::CustomAnswerSettingsResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    let api_cleanup_failed = result
+                        .as_ref()
+                        .ok()
+                        .filter(|update| {
+                            update.saved.is_some() && view.custom_answers.acknowledges(update)
+                        })
+                        .zip(view.api_answers.as_mut())
+                        .is_some_and(|(update, api)| {
+                            api.replaced_by_local(
+                                update.retired_api_answer.as_ref(),
+                                update.durability_warning,
+                            )
+                        });
+                    if view
+                        .custom_answers
+                        .saved(result, &panel, api_cleanup_failed)
+                    {
+                        view.chatgpt_settings.clear_selected();
+                        view.grok_build_settings.clear_selected();
+                        if let Some(local) = &mut view.local_answers {
+                            local.saved = None;
+                        }
+                    }
+                    cx.notify();
                 })?;
             }
             Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
@@ -515,8 +570,12 @@ async fn serve(
                     ) {
                         ChatGptSettingsReceived::Ignored => return None,
                         ChatGptSettingsReceived::OpenBrowser(url) => cx.open_url(url.as_str()),
-                        ChatGptSettingsReceived::Selected => {
+                        ChatGptSettingsReceived::Selected {
+                            retired_custom_answer,
+                        } => {
                             view.grok_build_settings.clear_selected();
+                            view.custom_answers
+                                .replaced(retired_custom_answer.as_ref(), false);
                             if let Some(local) = &mut view.local_answers {
                                 local.saved = None;
                             }
@@ -544,8 +603,14 @@ async fn serve(
                     match view.grok_build_settings.received(request_id, event) {
                         GrokBuildSettingsReceived::Ignored => return,
                         GrokBuildSettingsReceived::Updated => {}
-                        GrokBuildSettingsReceived::Selected { retired_api_answer } => {
+                        GrokBuildSettingsReceived::Selected {
+                            retired_api_answer,
+                            retired_custom_answer,
+                        } => {
                             view.chatgpt_settings.clear_selected();
+                            let custom_cleanup_failed = view
+                                .custom_answers
+                                .replaced(retired_custom_answer.as_ref(), false);
                             if let Some(local) = &mut view.local_answers {
                                 local.saved = None;
                             }
@@ -558,7 +623,8 @@ async fn serve(
                                         selected,
                                         retired_api_answer.as_ref(),
                                     )
-                                });
+                                })
+                                || custom_cleanup_failed;
                         }
                     }
                     cx.notify();
@@ -651,6 +717,7 @@ async fn serve(
                     );
                     view.cloud_speech.close(&panel);
                     view.meeting_context.close(&panel);
+                    view.custom_answers.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     cx.notify();
@@ -666,6 +733,7 @@ async fn serve(
                     if view.plan_settings_open()
                         || view.answer_settings_require_reload()
                         || view.meeting_context.blocks_start()
+                        || view.custom_answers.open
                     {
                         return None;
                     }
@@ -727,6 +795,38 @@ async fn serve(
                 }
             }
             Message::MeetingContext(_) => {}
+            Message::CustomAnswer(action) if !session_running => {
+                let event = window.update(cx, |view, _, cx| {
+                    let language = view.preparation.as_ref()?.choices.interface_language;
+                    if matches!(action, CustomAnswerAction::Open) {
+                        if panel.window.isVisible() && view.can_open_plan_settings() {
+                            let expected = view.answer_route_selection();
+                            view.custom_answers.open(expected, &panel, language);
+                        }
+                        cx.notify();
+                        return None;
+                    }
+                    let event = view
+                        .custom_answers
+                        .action(action, &panel, language, send.clone());
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::CustomAnswer(_) => {}
+            Message::CustomAnswerFinished(revision, finished) => {
+                let event = window.update(cx, |view, _, cx| {
+                    let event = view.custom_answers.finished(revision, finished, &panel);
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
             Message::ChooseLocalSpeech(selection) if !session_running => {
                 let accepted = window.update(cx, |view, _, cx| {
                     if view.cloud_speech.saved.is_some()
@@ -834,7 +934,11 @@ async fn serve(
             }
             Message::LocalAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() || view.meeting_context.is_open() {
+                    if view.plan_settings_open()
+                        || view.meeting_context.is_open()
+                        || view.custom_answers.open
+                        || view.custom_answers.busy()
+                    {
                         return None;
                     }
                     if matches!(action, LocalAnswerAction::Open) {
@@ -884,7 +988,11 @@ async fn serve(
             }
             Message::ApiAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() || view.meeting_context.is_open() {
+                    if view.plan_settings_open()
+                        || view.meeting_context.is_open()
+                        || view.custom_answers.open
+                        || view.custom_answers.busy()
+                    {
                         return None;
                     }
                     if matches!(action, ApiAnswerAction::Open) {
@@ -977,7 +1085,11 @@ async fn serve(
             }
             Message::CloudSpeech(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() || view.meeting_context.is_open() {
+                    if view.plan_settings_open()
+                        || view.meeting_context.is_open()
+                        || view.custom_answers.open
+                        || view.custom_answers.busy()
+                    {
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
@@ -1125,6 +1237,7 @@ async fn serve(
                     view.grok_build_settings.close();
                     view.cloud_speech.close(&panel);
                     view.meeting_context.close(&panel);
+                    view.custom_answers.close(&panel);
                     view.presentation_picker.close();
                     let _ = view.screen_picker.close(window);
                     if let Some(api) = view.api_answers.as_mut() {

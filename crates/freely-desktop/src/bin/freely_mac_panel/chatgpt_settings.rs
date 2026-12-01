@@ -36,7 +36,9 @@ pub(crate) enum Received {
     Updated,
     OpenBrowser(Url),
     Send(PanelEvent),
-    Selected,
+    Selected {
+        retired_custom_answer: Option<freely_storage::CustomAnswerSettings>,
+    },
 }
 
 #[derive(Default)]
@@ -360,7 +362,9 @@ impl ChatGptSettingsPanel {
                     self.clear_catalog();
                 }
                 if self.selected.is_some() {
-                    Received::Selected
+                    Received::Selected {
+                        retired_custom_answer: None,
+                    }
                 } else {
                     Received::Updated
                 }
@@ -422,12 +426,18 @@ impl ChatGptSettingsPanel {
                 self.page = 0;
                 Received::Updated
             }
-            (Event::Selected(selected), Operation::Verify { account_id, slug })
-                if &selected.account_id == account_id && &selected.model_slug == slug =>
-            {
+            (
+                Event::Selected {
+                    saved: selected,
+                    retired_custom_answer,
+                },
+                Operation::Verify { account_id, slug },
+            ) if &selected.account_id == account_id && &selected.model_slug == slug => {
                 self.selected = Some(selected);
                 self.notice = Some(Notice::Selected);
-                Received::Selected
+                Received::Selected {
+                    retired_custom_answer,
+                }
             }
             (
                 Event::Disconnected {
@@ -926,10 +936,13 @@ mod tests {
         assert!(matches!(
             panel.received(
                 request_id,
-                Event::Selected(ChatGptSettingsSelection {
-                    account_id,
-                    model_slug: "other-model".into(),
-                }),
+                Event::Selected {
+                    saved: ChatGptSettingsSelection {
+                        account_id,
+                        model_slug: "other-model".into(),
+                    },
+                    retired_custom_answer: None,
+                },
                 true
             ),
             Received::Ignored
@@ -938,13 +951,16 @@ mod tests {
         assert!(matches!(
             panel.received(
                 request_id,
-                Event::Selected(ChatGptSettingsSelection {
-                    account_id: id.into(),
-                    model_slug,
-                }),
+                Event::Selected {
+                    saved: ChatGptSettingsSelection {
+                        account_id: id.into(),
+                        model_slug,
+                    },
+                    retired_custom_answer: None,
+                },
                 true
             ),
-            Received::Selected
+            Received::Selected { .. }
         ));
         assert_eq!(panel.selected().unwrap().model_slug, slug);
     }

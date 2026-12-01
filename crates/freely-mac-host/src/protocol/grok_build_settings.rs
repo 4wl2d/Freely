@@ -1,4 +1,4 @@
-use freely_storage::{ApiAnswerSettings, GrokBuildAnswerSettings};
+use freely_storage::{ApiAnswerSettings, CustomAnswerSettings, GrokBuildAnswerSettings};
 use serde::{Deserialize, Serialize};
 
 pub const GROK_BUILD_SETTINGS_LOCK_FD_ENV: &str = "FREELY_GROK_BUILD_SETTINGS_LOCK_FD";
@@ -22,6 +22,8 @@ pub enum GrokBuildSettingsEvent {
         saved: GrokBuildAnswerSettings,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retired_api_answer: Option<ApiAnswerSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retired_custom_answer: Option<CustomAnswerSettings>,
     },
     Disconnected,
     Failed(GrokBuildSettingsFailure),
