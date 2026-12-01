@@ -46,6 +46,17 @@ pub enum ApiAnswerProvider {
 }
 
 impl ApiAnswerProvider {
+    pub const ALL: [Self; 8] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::Xai,
+        Self::DeepSeek,
+        Self::Mistral,
+        Self::Groq,
+        Self::OpenRouter,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",

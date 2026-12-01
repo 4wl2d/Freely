@@ -18,12 +18,6 @@ pub(super) const PROFILES: [(LocalAnswerProfile, &str); 3] = [
     (LocalAnswerProfile::LmStudio, "LM Studio"),
     (LocalAnswerProfile::LlamaServer, "llama-server"),
 ];
-pub(super) const API_PROVIDERS: [ApiAnswerProvider; 4] = [
-    ApiAnswerProvider::OpenAi,
-    ApiAnswerProvider::Anthropic,
-    ApiAnswerProvider::Gemini,
-    ApiAnswerProvider::Xai,
-];
 pub(super) const PAGE_SIZE: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

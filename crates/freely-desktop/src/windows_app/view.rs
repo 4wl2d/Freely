@@ -1,4 +1,4 @@
-use super::answer_setup::{AnswerSetup, AnswerSource, Probe, API_PROVIDERS, PAGE_SIZE, PROFILES};
+use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
     UpdateCheck,
@@ -6,7 +6,7 @@ use super::{
 use freely_app::{QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
-use freely_storage::{InterfaceLanguage, SystemAudioScope};
+use freely_storage::{ApiAnswerProvider, InterfaceLanguage, SystemAudioScope};
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
     Stateful, Window, WindowAppearance,
@@ -476,7 +476,7 @@ fn render_answer_setup(
             })
         })))
         .child(style.muted(style.t("Cloud providers · API key", "Облачные провайдеры · ключ API")))
-        .child(div().flex().flex_wrap().gap_2().children(API_PROVIDERS.into_iter().enumerate().map(|(index, provider)| {
+        .child(div().flex().flex_wrap().gap_2().children(ApiAnswerProvider::ALL.into_iter().enumerate().map(|(index, provider)| {
             let source = AnswerSource::Api(provider);
             style.control(cx, ("answer-api-provider", index), provider.label(), editor.source == source, move |view, cx| {
                 view.choose_answer_source(source, cx);
