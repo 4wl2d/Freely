@@ -1,4 +1,8 @@
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_session/chatgpt_settings.rs"]
+mod chatgpt_settings;
+
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_session/service.rs"]
 mod service;
 
@@ -7,6 +11,13 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
         None => service::run(),
+        Some(flag) if flag == "--chatgpt-settings" => {
+            anyhow::ensure!(
+                args.next().is_none(),
+                "unexpected ChatGPT settings arguments"
+            );
+            chatgpt_settings::run()
+        }
         Some(flag) if flag == "--coreml-worker" => {
             let model = args
                 .next()
