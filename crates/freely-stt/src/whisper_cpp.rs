@@ -25,7 +25,7 @@ impl WhisperCppEngine {
         directory: impl Into<PathBuf>,
         language: Option<&str>,
     ) -> Result<Self, SttError> {
-        let language = normalize_language(language)?;
+        let language = normalize_whisper_language(language)?;
         Ok(Self {
             directory: directory.into(),
             manifest: model.manifest().clone(),
@@ -146,19 +146,36 @@ impl SpeechEngine for WhisperCppEngine {
     }
 }
 
-fn normalize_language(language: Option<&str>) -> Result<Option<&'static str>, SttError> {
-    let Some(language) = language.filter(|value| *value != "auto") else {
+/// Resolves a saved language code, name, or locale to the code understood by
+/// whisper.cpp. An omitted language or `auto` enables automatic detection.
+pub fn normalize_whisper_language(
+    language: Option<&str>,
+) -> Result<Option<&'static str>, SttError> {
+    let unsupported = || SttError::InvalidManifest("Unsupported Whisper language.".into());
+    let Some(language) = language.filter(|value| !value.eq_ignore_ascii_case("auto")) else {
         return Ok(None);
     };
     if language.is_empty() || language.contains('\0') {
-        return Err(SttError::InvalidManifest(
-            "Unsupported Whisper language.".into(),
-        ));
+        return Err(unsupported());
     }
-    whisper_rs::get_lang_id(language)
+    let primary = match language.split_once('-') {
+        Some((primary, subtags))
+            if (2..=3).contains(&primary.len())
+                && primary.bytes().all(|byte| byte.is_ascii_alphabetic())
+                && subtags.split('-').all(|subtag| {
+                    (1..=8).contains(&subtag.len())
+                        && subtag.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                }) =>
+        {
+            primary
+        }
+        Some(_) => return Err(unsupported()),
+        None => language,
+    };
+    whisper_rs::get_lang_id(&primary.to_ascii_lowercase())
         .and_then(whisper_rs::get_lang_str)
         .map(Some)
-        .ok_or_else(|| SttError::InvalidManifest("Unsupported Whisper language.".into()))
+        .ok_or_else(unsupported)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), SttError> {
@@ -183,13 +200,28 @@ mod tests {
     use crate::whisper_models::whisper_models;
 
     #[test]
-    fn validates_language_and_honors_cancellation_before_loading() {
-        assert_eq!(normalize_language(Some("russian")).unwrap(), Some("ru"));
-        assert_eq!(normalize_language(Some("en")).unwrap(), Some("en"));
-        assert_eq!(normalize_language(Some("auto")).unwrap(), None);
-        assert!(normalize_language(Some("not-a-language")).is_err());
-        assert!(normalize_language(Some("ru\0")).is_err());
+    fn resolves_saved_whisper_languages_without_changing_the_selected_language() {
+        for (input, expected) in [
+            (Some("russian"), Some("ru")),
+            (Some("en"), Some("en")),
+            (Some("en-US"), Some("en")),
+            (Some("ru-RU"), Some("ru")),
+            (Some("zh-Hant-TW"), Some("zh")),
+            (Some("auto"), None),
+            (None, None),
+        ] {
+            assert_eq!(normalize_whisper_language(input).unwrap(), expected);
+        }
+        for input in ["not-a-language", "zz-US", "en--US", "ru\0"] {
+            assert!(
+                normalize_whisper_language(Some(input)).is_err(),
+                "{input:?}"
+            );
+        }
+    }
 
+    #[test]
+    fn honors_cancellation_before_loading_whisper() {
         let directory = tempfile::tempdir().unwrap();
         let model = &whisper_models().unwrap()[0];
         let engine = WhisperCppEngine::new(model, directory.path(), Some("ru")).unwrap();

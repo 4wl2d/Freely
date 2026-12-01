@@ -212,7 +212,7 @@ enum WorkerBackend {
     #[cfg(feature = "whisper-local")]
     Whisper {
         model_id: String,
-        language: Option<String>,
+        language: Option<&'static str>,
     },
 }
 
@@ -224,7 +224,7 @@ impl WorkerBackend {
             #[cfg(feature = "whisper-local")]
             Self::Whisper { model_id, language } => {
                 let mut arguments = vec![model_id.as_str()];
-                arguments.extend(language.as_deref());
+                arguments.extend(*language);
                 JobChild::spawn(executable, model_root, WHISPER_WORKER_FLAG, &arguments)
             }
         }

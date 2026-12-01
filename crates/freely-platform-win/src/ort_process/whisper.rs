@@ -1,5 +1,5 @@
 use super::{serve, ProcessEngine, WorkerBackend, WHISPER_MAX_MODEL_SAMPLES};
-use freely_stt::whisper_cpp::WhisperCppEngine;
+use freely_stt::whisper_cpp::{normalize_whisper_language, WhisperCppEngine};
 use freely_stt::whisper_models::{whisper_models, WhisperModel};
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
 use std::io;
@@ -21,12 +21,13 @@ impl WhisperProcessEngine {
     ) -> Result<Self, SttError> {
         let root = model_root.as_ref();
         let model = resolve_model(root, model_id)?;
+        let language = normalize_whisper_language(language)?;
         Ok(Self(ProcessEngine::new(
             root,
             executable.as_ref(),
             WorkerBackend::Whisper {
                 model_id: model.manifest().id.clone(),
-                language: language.map(str::to_owned),
+                language,
             },
         )))
     }
