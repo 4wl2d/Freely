@@ -1,3 +1,4 @@
+use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
@@ -7,7 +8,8 @@ use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_mac_host::protocol::{
     read_message, write_message, MeetingLanguage, MeetingPreparation, PanelCommand, PanelEvent,
-    PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction,
+    PanelSnapshot, PassiveFocusReport, Route, SessionSnapshot, ShellAction, TranscriptExport,
+    TranscriptExportError, TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -55,6 +57,8 @@ pub enum Message {
     ModelFinished(ModelState),
     LocalAnswer(LocalAnswerAction),
     LocalAnswerFinished(u64, LocalAnswerFinished),
+    ChooseTranscriptExport(TranscriptExportFormat),
+    TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
     ProbeFinished,
     ParentClosed,
 }
@@ -189,6 +193,7 @@ async fn serve(
     })?;
 
     let mut session_running = initial.session_running;
+    let export_dialog = ExportDialog::default();
     let mut status_item =
         (!session_running).then(|| idle_status_item(mtm, send.clone(), initial_language));
     let mut probing = initial.passive_probe.is_some();
@@ -205,6 +210,7 @@ async fn serve(
     while let Some(message) = messages.recv().await {
         match message {
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
+                export_dialog.cancel();
                 if let Some(model) = &model {
                     model.cancel();
                 }
@@ -236,10 +242,21 @@ async fn serve(
                     cx.notify();
                 })?;
             }
+            Message::Command(PanelCommand::ConfirmEnd) => {
+                window.update(cx, |view, _, cx| {
+                    view.confirm_end();
+                    cx.notify();
+                })?;
+            }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;
                 window.update(cx, |view, _, cx| {
+                    if !running
+                        || view.session.transcript_export_id != snapshot.transcript_export_id
+                    {
+                        export_dialog.cancel();
+                    }
                     view.update_session(running, snapshot);
                     if running && !session_running {
                         if let Some(local) = view.local_answers.as_mut() {
@@ -284,6 +301,12 @@ async fn serve(
                         local.saved(result, &panel);
                         cx.notify();
                     }
+                })?;
+            }
+            Message::Command(PanelCommand::TranscriptExportFailed(error)) => {
+                window.update(cx, |view, _, cx| {
+                    view.export_failed(error);
+                    cx.notify();
                 })?;
             }
             Message::Command(_) => {}
@@ -401,6 +424,30 @@ async fn serve(
                     publish(&event)?;
                 }
             }
+            Message::ChooseTranscriptExport(format) => {
+                let export = window.update(cx, |view, _, cx| {
+                    let export = view.choose_export(format);
+                    cx.notify();
+                    export
+                })?;
+                if let Some(export) = export {
+                    if !export_dialog.show(&panel.window, mtm, export, send.clone()) {
+                        let _ = send.send(Message::TranscriptDestination(Err(
+                            TranscriptExportError::Unavailable,
+                        )));
+                    }
+                }
+            }
+            Message::TranscriptDestination(result) => {
+                let export = window.update(cx, |view, _, cx| {
+                    let export = view.received_destination(result);
+                    cx.notify();
+                    export
+                })?;
+                if let Some(export) = export {
+                    publish(&PanelEvent::SaveTranscriptAndEnd(export))?;
+                }
+            }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText() {
                     ask(panel.question.editor.string().to_string())?;
@@ -409,6 +456,7 @@ async fn serve(
             Message::SubmitDraft => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
+                export_dialog.cancel();
                 if let Some(model) = &model {
                     model.cancel();
                 }

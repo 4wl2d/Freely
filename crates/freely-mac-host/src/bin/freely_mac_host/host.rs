@@ -13,7 +13,7 @@ use freely_mac_host::protocol::{
     read_message, write_message, LocalAnswerSettingsUpdate, MeetingLanguage, MeetingMicrophone,
     MeetingPreparation, MeetingQuickAction, MeetingSystemAudio, PanelCommand, PanelEvent,
     PanelSnapshot, PassiveFocusReport, Route, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction,
+    ShellAction, TranscriptExportError,
 };
 use freely_storage::{
     DesktopSettings, DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings,
@@ -69,6 +69,7 @@ struct Panel {
     startup_until: Instant,
     visible: bool,
     closing: Option<ClosingPanel>,
+    export_failure: Option<TranscriptExportError>,
 }
 
 struct Session {
@@ -77,6 +78,7 @@ struct Session {
     end_sent: bool,
     ui_sent: Option<u64>,
     ui_applied: Option<u64>,
+    export_panel_revision: Option<u64>,
 }
 
 struct Host {
@@ -92,6 +94,7 @@ struct Host {
     revision: u64,
     desired_visible: bool,
     focus_question: bool,
+    confirm_end: bool,
     probe_passive: bool,
     passive: Option<PassiveFocusReport>,
     panel: Option<Panel>,
@@ -128,6 +131,7 @@ impl Host {
             revision: 0,
             desired_visible: false,
             focus_question: false,
+            confirm_end: false,
             probe_passive: false,
             passive: None,
             panel: None,
@@ -197,6 +201,12 @@ impl Host {
                             question: String::new(),
                         }
                     })
+                } else if DESKTOP_RELEASE
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && (action == HotkeyAction::EndSession
+                        || (action == HotkeyAction::StartStopSession && self.session.is_some()))
+                {
+                    Some(ShellAction::ConfirmEnd)
                 } else {
                     quartz::shell_action(action)
                 };
@@ -370,6 +380,17 @@ impl Host {
             }
             ShellAction::Start => self.start(),
             ShellAction::End => self.end(),
+            ShellAction::ConfirmEnd => {
+                if DESKTOP_RELEASE
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.end_requested)
+                    && self.show(false)
+                {
+                    self.confirm_end = true;
+                }
+            }
             ShellAction::ToggleSession => {
                 if self
                     .session
@@ -434,6 +455,7 @@ impl Host {
         self.revision += 1;
         self.desired_visible = false;
         self.focus_question = false;
+        self.confirm_end = false;
         self.probe_passive = false;
         if let Some(panel) = &mut self.panel {
             if panel.closing.is_none() {
@@ -499,6 +521,7 @@ impl Host {
 
     fn end(&mut self) {
         self.start_session = false;
+        self.confirm_end = false;
         if let Some(session) = &mut self.session {
             session.end_requested = true;
         }
@@ -561,6 +584,30 @@ impl Host {
         }
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::SaveTranscriptAndEnd(export) => {
+                let allowed = DESKTOP_RELEASE
+                    && panel.visible
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self.session_snapshot.transcript_export_id.as_deref()
+                        == Some(export.session_id.as_str());
+                let accepted = allowed
+                    && self.session.as_mut().is_some_and(|session| {
+                        if session.end_requested || session.export_panel_revision.is_some() {
+                            return false;
+                        }
+                        let accepted = session
+                            .process
+                            .send(SessionCommand::SaveTranscriptAndEnd(export))
+                            .unwrap_or(false);
+                        if accepted {
+                            session.export_panel_revision = Some(panel.revision);
+                        }
+                        accepted
+                    });
+                if !accepted {
+                    panel.export_failure = Some(TranscriptExportError::Unavailable);
+                }
+            }
             PanelEvent::Action(action) => self.action(action),
             PanelEvent::StartPrepared(preparation) => self.start_prepared(preparation),
             PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
@@ -583,6 +630,23 @@ impl Host {
                 self.session_changed = true;
             }
             SessionEvent::Action(action) => self.action(action),
+            SessionEvent::TranscriptExportResult(Ok(())) => {
+                self.start_session = false;
+                self.confirm_end = false;
+                session.end_requested = true;
+                session.end_sent = true;
+                session.export_panel_revision = None;
+            }
+            SessionEvent::TranscriptExportResult(Err(error)) => {
+                let owner = session.export_panel_revision.take();
+                if let Some(panel) = self
+                    .panel
+                    .as_mut()
+                    .filter(|panel| Some(panel.revision) == owner)
+                {
+                    panel.export_failure = Some(error);
+                }
+            }
             SessionEvent::DisplayShareApplied { revision, active } => {
                 if revision == self.ui_revision
                     && active == (self.shell.display_share() != DisplayShare::Inactive)
@@ -674,6 +738,13 @@ impl Host {
                 {
                     self.session_changed = false;
                 }
+                if self.confirm_end
+                    && panel.visible
+                    && !self.session_changed
+                    && panel.process.send(PanelCommand::ConfirmEnd).unwrap_or(true)
+                {
+                    self.confirm_end = false;
+                }
                 if let Some(result) = &self.local_answer_result {
                     if panel
                         .process
@@ -681,6 +752,15 @@ impl Host {
                         .unwrap_or(true)
                     {
                         self.local_answer_result = None;
+                    }
+                }
+                if let Some(error) = panel.export_failure {
+                    if panel
+                        .process
+                        .send(PanelCommand::TranscriptExportFailed(error))
+                        .unwrap_or(true)
+                    {
+                        panel.export_failure = None;
                     }
                 }
             }
@@ -724,6 +804,7 @@ impl Host {
             startup_until: Instant::now() + STARTUP_TIMEOUT,
             visible: false,
             closing: None,
+            export_failure: None,
         });
         panel.process.send(PanelCommand::Show {
             revision,
@@ -759,6 +840,7 @@ impl Host {
                     end_sent: false,
                     ui_sent: None,
                     ui_applied: None,
+                    export_panel_revision: None,
                 })
             }
             Ok(None) => return false,
@@ -778,6 +860,7 @@ impl Host {
                 if closing.is_none() {
                     self.desired_visible = false;
                     self.focus_question = false;
+                    self.confirm_end = false;
                     self.probe_passive = false;
                     self.error = Some("Freely panel exited unexpectedly".into());
                 }
@@ -815,6 +898,7 @@ impl Host {
                 }
                 self.session_exit = Some(process);
                 self.session = None;
+                self.confirm_end = false;
                 self.session_changed = true;
             }
         }

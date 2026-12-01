@@ -3,6 +3,7 @@ use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_mac_host::protocol::{
     MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot, ShellAction,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::LocalAnswerSettings;
 use gpui::{
@@ -11,6 +12,12 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+enum EndConfirmation {
+    Confirm(Option<TranscriptExportError>),
+    ChoosingDestination,
+    Saving,
+}
+
 pub struct PanelView {
     pub route: Route,
     pub session: SessionSnapshot,
@@ -18,6 +25,7 @@ pub struct PanelView {
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
+    end_confirmation: Option<EndConfirmation>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
 }
@@ -42,6 +50,7 @@ impl PanelView {
                 .as_ref()
                 .map(|_| LocalAnswers::new(local_answer)),
             preparation,
+            end_confirmation: None,
             scroll,
             send,
         }
@@ -66,6 +75,18 @@ impl PanelView {
     }
 
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) {
+        if !running {
+            self.end_confirmation = None;
+        } else if self.session.transcript_export_id != snapshot.transcript_export_id
+            && matches!(
+                self.end_confirmation,
+                Some(EndConfirmation::ChoosingDestination)
+            )
+        {
+            self.end_confirmation = Some(EndConfirmation::Confirm(Some(
+                TranscriptExportError::Unavailable,
+            )));
+        }
         if let Some(prep) = &mut self.preparation {
             if running && !self.session_running {
                 prep.session_started();
@@ -81,6 +102,166 @@ impl PanelView {
         }
         self.session = snapshot;
         self.session_running = running;
+    }
+
+    pub(super) fn choose_export(
+        &mut self,
+        format: TranscriptExportFormat,
+    ) -> Option<TranscriptExport> {
+        if !self.session_running
+            || !matches!(self.end_confirmation, Some(EndConfirmation::Confirm(_)))
+        {
+            return None;
+        }
+        let language = self.preparation.as_ref()?.choices.interface_language;
+        let session_id = self.session.transcript_export_id.clone()?;
+        self.end_confirmation = Some(EndConfirmation::ChoosingDestination);
+        Some(TranscriptExport {
+            session_id,
+            format,
+            language,
+            destination: String::new(),
+        })
+    }
+
+    pub(super) fn received_destination(
+        &mut self,
+        result: Result<Option<TranscriptExport>, TranscriptExportError>,
+    ) -> Option<TranscriptExport> {
+        if !matches!(
+            self.end_confirmation,
+            Some(EndConfirmation::ChoosingDestination)
+        ) {
+            return None;
+        }
+        match result {
+            Ok(Some(export))
+                if self.session_running
+                    && self.session.transcript_export_id.as_deref()
+                        == Some(export.session_id.as_str()) =>
+            {
+                self.end_confirmation = Some(EndConfirmation::Saving);
+                Some(export)
+            }
+            Ok(Some(_)) => {
+                self.end_confirmation = Some(EndConfirmation::Confirm(Some(
+                    TranscriptExportError::Unavailable,
+                )));
+                None
+            }
+            Ok(None) => {
+                self.end_confirmation = Some(EndConfirmation::Confirm(None));
+                None
+            }
+            Err(error) => {
+                self.end_confirmation = Some(EndConfirmation::Confirm(Some(error)));
+                None
+            }
+        }
+    }
+
+    pub(super) fn export_failed(&mut self, error: TranscriptExportError) {
+        if matches!(self.end_confirmation, Some(EndConfirmation::Saving)) {
+            self.end_confirmation = Some(EndConfirmation::Confirm(Some(error)));
+        }
+    }
+
+    pub(super) fn confirm_end(&mut self) {
+        if self.session_running && self.preparation.is_some() && self.end_confirmation.is_none() {
+            self.end_confirmation = Some(EndConfirmation::Confirm(None));
+        }
+    }
+
+    fn end_options(
+        &self,
+        state: &EndConfirmation,
+        language: MeetingLanguage,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tr = |english, russian| text(language, english, russian);
+        let panel = div().flex_none().flex().flex_col().gap_2();
+        let EndConfirmation::Confirm(error) = state else {
+            let status = match state {
+                EndConfirmation::ChoosingDestination => tr(
+                    "Choose where to save the transcript…",
+                    "Выберите место сохранения…",
+                ),
+                _ => tr("Saving transcript…", "Сохранение транскрипта…"),
+            };
+            return panel.child(status);
+        };
+        let exportable = self.session.transcript_export_id.is_some();
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if exportable {
+            let send = self.send.clone();
+            actions = actions.child(
+                button(
+                    "end-save-txt",
+                    tr("Save TXT and end", "Сохранить TXT и завершить"),
+                    false,
+                )
+                .on_click(move |_, _, _| {
+                    let _ = send.send(Message::ChooseTranscriptExport(
+                        TranscriptExportFormat::Text,
+                    ));
+                }),
+            );
+            let send = self.send.clone();
+            actions = actions.child(
+                button(
+                    "end-save-markdown",
+                    tr("Save Markdown and end", "Сохранить Markdown и завершить"),
+                    false,
+                )
+                .on_click(move |_, _, _| {
+                    let _ = send.send(Message::ChooseTranscriptExport(
+                        TranscriptExportFormat::Markdown,
+                    ));
+                }),
+            );
+        }
+        let message = error.map(|error| match error {
+            TranscriptExportError::Unavailable => tr(
+                "The transcript is unavailable. Check the meeting and try again.",
+                "Транскрипт недоступен. Проверьте состояние встречи и повторите попытку.",
+            ),
+            TranscriptExportError::Destination => tr(
+                "Choose a file with the selected extension.",
+                "Выберите файл с нужным расширением.",
+            ),
+            TranscriptExportError::WriteFailed => tr(
+                "The transcript could not be saved. Choose a writable location.",
+                "Не удалось сохранить транскрипт. Выберите папку с правом записи.",
+            ),
+        });
+        panel
+            .child(if exportable {
+                tr(
+                    "Save the retained transcript before ending?",
+                    "Сохранить доступный транскрипт перед завершением?",
+                )
+            } else {
+                tr("End this meeting?", "Завершить встречу?")
+            })
+            .when_some(message, |panel, message| {
+                panel.child(div().text_color(rgb(0xffbead)).child(message))
+            })
+            .child(
+                actions
+                    .child(self.action(
+                        "end-skip-save",
+                        tr("End without saving", "Завершить без сохранения"),
+                        ShellAction::End,
+                    ))
+                    .child(
+                        button("end-cancel", tr("Cancel", "Отмена"), false).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.end_confirmation = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
     }
 }
 
@@ -163,42 +344,55 @@ impl Render for PanelView {
             return panel.child(preparation::render(prep, self, cx));
         }
 
-        let controls = div()
-            .flex()
-            .flex_none()
-            .gap_2()
-            .child(if self.session_running {
-                self.action(
-                    "end",
-                    tr("End meeting", "Завершить встречу"),
-                    ShellAction::End,
-                )
-            } else {
-                self.action("start", "Start", ShellAction::Start)
-            })
-            .child(self.action(
-                "focus-question",
-                tr("Focus question", "Поле вопроса"),
-                ShellAction::FocusQuestion,
-            ))
-            .when(self.session_running, |controls| {
-                let send = self.send.clone();
-                controls
-                    .child(self.action(
-                        "pause",
-                        if self.session.status == "Paused" {
-                            tr("Resume", "Продолжить")
-                        } else {
-                            tr("Pause", "Пауза")
-                        },
-                        ShellAction::TogglePause,
-                    ))
-                    .child(
-                        button("ask", tr("Ask", "Спросить"), false).on_click(move |_, _, _| {
-                            let _ = send.send(Message::SubmitDraft);
-                        }),
-                    )
-            });
+        let controls = if let Some(state) = &self.end_confirmation {
+            self.end_options(state, language, cx)
+        } else {
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .child(if self.session_running {
+                    if self.preparation.is_some() {
+                        button("end", tr("End meeting", "Завершить встречу"), false).on_click(
+                            cx.listener(|view, _, _, cx| {
+                                view.confirm_end();
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        self.action(
+                            "end",
+                            tr("End meeting", "Завершить встречу"),
+                            ShellAction::End,
+                        )
+                    }
+                } else {
+                    self.action("start", "Start", ShellAction::Start)
+                })
+                .child(self.action(
+                    "focus-question",
+                    tr("Focus question", "Поле вопроса"),
+                    ShellAction::FocusQuestion,
+                ))
+                .when(self.session_running, |controls| {
+                    let send = self.send.clone();
+                    controls
+                        .child(self.action(
+                            "pause",
+                            if self.session.status == "Paused" {
+                                tr("Resume", "Продолжить")
+                            } else {
+                                tr("Pause", "Пауза")
+                            },
+                            ShellAction::TogglePause,
+                        ))
+                        .child(button("ask", tr("Ask", "Спросить"), false).on_click(
+                            move |_, _, _| {
+                                let _ = send.send(Message::SubmitDraft);
+                            },
+                        ))
+                })
+        };
 
         let tabs = div()
             .flex()

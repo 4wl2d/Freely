@@ -29,6 +29,8 @@ pub struct SessionSnapshot {
     pub answer: String,
     pub transcript: Vec<TranscriptLine>,
     pub transcript_segments: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_export_id: Option<String>,
     pub audio_seconds: f64,
     #[serde(default)]
     pub elapsed_seconds: u64,
@@ -47,6 +49,38 @@ pub enum MeetingLanguage {
     #[default]
     English,
     Russian,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptExportFormat {
+    Text,
+    Markdown,
+}
+
+impl TranscriptExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Markdown => "md",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptExport {
+    pub session_id: String,
+    pub format: TranscriptExportFormat,
+    pub language: MeetingLanguage,
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptExportError {
+    Unavailable,
+    Destination,
+    WriteFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +131,7 @@ pub enum ShellAction {
     FocusQuestion,
     Start,
     End,
+    ConfirmEnd,
     ToggleSession,
     EnableShortcuts,
     TogglePause,
@@ -128,11 +163,13 @@ pub enum PanelCommand {
     },
     FocusQuestion,
     ShowAnswer,
+    ConfirmEnd,
     Session {
         running: bool,
         snapshot: SessionSnapshot,
     },
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
+    TranscriptExportFailed(TranscriptExportError),
     ProbePassive,
 }
 
@@ -149,6 +186,7 @@ pub enum PanelEvent {
     Action(ShellAction),
     StartPrepared(MeetingPreparation),
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
+    SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }
 
@@ -168,6 +206,7 @@ pub struct PassiveFocusReport {
 pub enum SessionCommand {
     SetDisplayShare { revision: u64, active: bool },
     End,
+    SaveTranscriptAndEnd(TranscriptExport),
     Ask { question: String },
     QuickAction { action: MeetingQuickAction },
     TogglePause,
@@ -183,6 +222,7 @@ pub enum SessionEvent {
     Snapshot(SessionSnapshot),
     Action(ShellAction),
     DisplayShareApplied { revision: u64, active: bool },
+    TranscriptExportResult(Result<(), TranscriptExportError>),
 }
 
 pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> io::Result<Option<T>> {

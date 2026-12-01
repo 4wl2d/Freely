@@ -2,6 +2,8 @@
 mod fixture;
 #[path = "native_capture.rs"]
 mod native_capture;
+#[path = "transcript_export.rs"]
+mod transcript_export;
 
 use anyhow::{Context, Result};
 use freely_app::{
@@ -23,7 +25,7 @@ use freely_mac_host::local::{
 };
 use freely_mac_host::protocol::{
     read_message, write_message, MeetingQuickAction, SessionCommand, SessionEvent, SessionSnapshot,
-    ShellAction, TranscriptLine,
+    ShellAction, TranscriptExportError, TranscriptLine,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::CoreMlProcessEngine;
@@ -45,6 +47,10 @@ use tokio::sync::{mpsc, watch, OnceCell};
 const TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("Show Freely", ShellAction::Show),
     ("End session", ShellAction::End),
+];
+const DESKTOP_TRAY_ITEMS: &[(&str, ShellAction)] = &[
+    ("Show Freely", ShellAction::Show),
+    ("End meeting…", ShellAction::ConfirmEnd),
 ];
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -107,7 +113,12 @@ impl SessionUi {
             }
         } else if tray.is_none() {
             let send = send.clone();
-            *tray = Some(StatusItem::new(mtm, "Freely", TRAY_ITEMS, move |action| {
+            let actions = if DESKTOP_RELEASE {
+                DESKTOP_TRAY_ITEMS
+            } else {
+                TRAY_ITEMS
+            };
+            *tray = Some(StatusItem::new(mtm, "Freely", actions, move |action| {
                 let _ = send.try_send(Input::Tray(action));
             }));
         }
@@ -561,6 +572,17 @@ async fn drive(
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                     ui.request(revision, active);
                 }
+                Some(Input::Command(SessionCommand::SaveTranscriptAndEnd(export))) => {
+                    let result = if DESKTOP_RELEASE && !ui.hidden_for_display_share() {
+                        transcript_export::save(&coordinator.slices, &export)
+                    } else {
+                        Err(TranscriptExportError::Unavailable)
+                    };
+                    write_message(output, &SessionEvent::TranscriptExportResult(result))?;
+                    if result.is_ok() {
+                        return Ok(());
+                    }
+                }
                 Some(Input::Command(command)) => handle(coordinator, command),
             },
             _ = applied.changed() => {
@@ -581,7 +603,9 @@ async fn drive(
 
 fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
     match command {
-        SessionCommand::End | SessionCommand::SetDisplayShare { .. } => {}
+        SessionCommand::End
+        | SessionCommand::SetDisplayShare { .. }
+        | SessionCommand::SaveTranscriptAndEnd(_) => {}
         SessionCommand::Ask { question } => coordinator.answer_now(&question, false, false),
         SessionCommand::QuickAction { action } => coordinator.quick_action(match action {
             MeetingQuickAction::Hint => QuickAction::Hint,
@@ -605,7 +629,7 @@ fn publish(output: &mut impl Write, snapshot: SessionSnapshot) -> io::Result<()>
 }
 
 fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
-    let (status, session_error, elapsed_seconds) = {
+    let (status, session_error, elapsed_seconds, session_id) = {
         let session = slices.session_status.borrow();
         let status = match session.phase {
             SessionPhase::Idle => "Stopped",
@@ -622,6 +646,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
                 .as_deref()
                 .map(|error| limited(error, 2048).into()),
             session.elapsed_seconds as u64,
+            session.session_id,
         )
     };
     let (answer, generation_status, answer_error) = {
@@ -637,7 +662,14 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
                 .map(|error| limited(&error.user_action, 2048).into()),
         )
     };
-    let segments = slices.transcript.borrow().segments.clone();
+    let (segments, transcript_export_id) = {
+        let transcript = slices.transcript.borrow();
+        let exportable = DESKTOP_RELEASE
+            && matches!(status.as_str(), "Running" | "Paused" | "Recovering")
+            && (!transcript.segments.is_empty() || !transcript.gaps.is_empty());
+        let export_id = session_id.filter(|_| exportable).map(|id| id.to_string());
+        (transcript.segments.clone(), export_id)
+    };
     let transcript = segments[segments.len().saturating_sub(24)..]
         .iter()
         .map(|segment| TranscriptLine {
@@ -658,6 +690,7 @@ fn snapshot(slices: &AppStateSlices) -> SessionSnapshot {
         answer,
         transcript,
         transcript_segments: segments.len(),
+        transcript_export_id,
         audio_seconds: (audio_seconds * 10.0).floor() / 10.0,
         elapsed_seconds,
         generation_status,
