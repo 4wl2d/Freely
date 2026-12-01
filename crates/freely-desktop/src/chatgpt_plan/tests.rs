@@ -240,6 +240,17 @@ async fn runtime_opens_only_the_selected_plan_vault_and_locally_disconnects_a_fe
     settings
         .select_verified(&reviewed, host_id, &account, MODEL.into())
         .unwrap();
+    let stale_selection = freely_storage::ChatGptPlanAnswerSettings {
+        account_id: account.account_id,
+        model_slug: "different-model".into(),
+    };
+    assert!(matches!(
+        runtime
+            .resume_selected_provider(Some(&stale_selection), budget.clone())
+            .await,
+        Err(DesktopChatGptPlanError::SelectionChanged)
+    ));
+    assert!(requested_ids.lock().unwrap().is_empty());
     assert!(matches!(
         runtime.resume(account.account_id),
         Err(DesktopChatGptPlanError::SignInRequired)
