@@ -4,6 +4,12 @@ use freely_stt::{ModelInstaller, ModelManifest};
 use std::path::{Path, PathBuf};
 
 pub fn bundled_speech_model(executable: &Path) -> Result<(PathBuf, ModelInstaller)> {
+    let (bundle, manifest_path) = locate_speech_bundle(executable)?;
+    let installer = parakeet_installer(&manifest_path, &application_directory()?.join("Models"))?;
+    Ok((bundle, installer))
+}
+
+pub(crate) fn locate_speech_bundle(executable: &Path) -> Result<(PathBuf, PathBuf)> {
     let (bundle, manifest_path) = executable
         .ancestors()
         .filter(|path| path.extension().is_some_and(|extension| extension == "app"))
@@ -15,7 +21,13 @@ pub fn bundled_speech_model(executable: &Path) -> Result<(PathBuf, ModelInstalle
         })
         .find(|(_, resources)| resources.is_file())
         .context("The Freely bundle is missing its Core ML model manifest")?;
+    Ok((bundle.to_path_buf(), manifest_path))
+}
+
+pub(crate) fn parakeet_installer(
+    manifest_path: &Path,
+    models_root: &Path,
+) -> Result<ModelInstaller> {
     let manifest = ModelManifest::from_json_bytes(&std::fs::read(manifest_path)?)?;
-    let installer = ModelInstaller::new(application_directory()?.join("Models"), manifest)?;
-    Ok((bundle.to_path_buf(), installer))
+    Ok(ModelInstaller::new(models_root, manifest)?)
 }

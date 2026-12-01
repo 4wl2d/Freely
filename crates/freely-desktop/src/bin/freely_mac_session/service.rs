@@ -18,6 +18,7 @@ use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, SessionEpoch, SessionPhase};
 use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
+use freely_desktop::local_speech::ResolvedLocalSpeech;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
@@ -40,7 +41,7 @@ use freely_platform_mac::screen_capture::{
 };
 use freely_platform_mac::CoreMlProcessEngine;
 use freely_storage::{AppPreferences, ConnectionMethod, DesktopSettingsStore, SystemAudioScope};
-use freely_stt::{ModelInstaller, SingleModelWorker, SpeechEngine};
+use freely_stt::{ModelInstaller, SingleModelWorker, SpeechEngine, SttError};
 use native_capture::{AudioAuthorization, NativeCapture};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
@@ -253,7 +254,7 @@ fn read_commands(send: mpsc::Sender<Input>, authorization: Arc<AudioAuthorizatio
 struct PreparedSession {
     coordinator: Arc<SessionCoordinator>,
     preferences: AppPreferences,
-    speech: Arc<Speech>,
+    speech: Option<Arc<Speech>>,
     stopping: watch::Sender<bool>,
     use_grok_build: bool,
     transcription_only: bool,
@@ -268,13 +269,12 @@ impl PreparedSession {
             "Cloud speech requires Freely Desktop"
         );
         let executable = std::env::current_exe()?;
-        let (bundle, installer) = bundled_speech_model(&executable)?;
         let directory = application_directory()?;
-        let speech = Arc::new(Speech::new(installer, &executable));
         let (stopping, stopped) = watch::channel(false);
         let request_budget = Arc::<SharedRequestBudget>::default();
         let mut screen_recipient = None;
         let mut cloud_speech = None;
+        let speech;
         let (preferences, capture, provider, use_grok_build, transcription_only) =
             if let Some(fixture) = (!DESKTOP_RELEASE)
                 .then(|| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
@@ -284,6 +284,8 @@ impl PreparedSession {
                 preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
                 preferences.ai.automatic_answers = false;
                 preferences.ai.experimental_speculation = false;
+                let (_, installer) = bundled_speech_model(&executable)?;
+                speech = Some(Arc::new(Speech::parakeet(installer, &executable)));
                 (
                     preferences,
                     Arc::new(fixture::FixtureCapture::open(Path::new(&fixture))?)
@@ -315,6 +317,19 @@ impl PreparedSession {
                             open_route(&grant.connection, &grant.audio.speech_language, &keychain)?;
                         cloud_speech = Some(route.confirm(grant.audio));
                     }
+                    speech = if cloud_speech.is_some() {
+                        None
+                    } else {
+                        let (_, model) = ResolvedLocalSpeech::resolve_macos(
+                            &settings.local_speech,
+                            &executable,
+                        )?;
+                        Some(Arc::new(Speech::resolve(
+                            model,
+                            &executable,
+                            &settings.preferences.audio.speech_language,
+                        )?))
+                    };
                     let api = settings.api_answer.map(|answer| {
                         if answer.image_input_verified() {
                             screen_recipient = Some(ScreenContextRecipient {
@@ -355,6 +370,8 @@ impl PreparedSession {
                         anyhow::ensure!(
                             current.chatgpt_answer == settings.chatgpt_answer
                                 && current.cloud_speech == settings.cloud_speech
+                                && (cloud_speech.is_some()
+                                    || current.local_speech == settings.local_speech)
                                 && current.preferences.audio == settings.preferences.audio,
                             "Meeting settings changed. Review the sources and start again."
                         );
@@ -365,6 +382,8 @@ impl PreparedSession {
                     };
                     (settings.preferences, provider, false, transcription_only)
                 } else {
+                    let (bundle, installer) = bundled_speech_model(&executable)?;
+                    speech = Some(Arc::new(Speech::parakeet(installer, &executable)));
                     let preferences = read_application_preferences(&directory)
                         .context("Could not load Freely preferences")?;
                     let (provider, use_grok_build) = live_provider(
@@ -386,12 +405,18 @@ impl PreparedSession {
             };
 
         let screen_capture = Arc::new(MacScreenContext::new(screen_recipient));
+        let transcriber: TranscriberFactory = match &speech {
+            Some(speech) => speech.factory(),
+            None => Arc::new(|_, _, _| {
+                Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
+            }),
+        };
         let coordinator = SessionCoordinator::new(
             Arc::new(AppStateSlices::new()),
             capture,
             screen_capture.clone(),
             request_budget,
-            speech.factory(),
+            transcriber,
             provider,
         );
         Ok(Self {
@@ -408,23 +433,44 @@ impl PreparedSession {
 }
 
 struct Speech {
-    installer: ModelInstaller,
-    engine: Arc<CoreMlProcessEngine>,
+    parakeet_installer: Option<ModelInstaller>,
     worker: Arc<SingleModelWorker>,
     warmed: OnceCell<()>,
     cancelled: AtomicBool,
 }
 
 impl Speech {
-    fn new(installer: ModelInstaller, executable: &Path) -> Self {
+    fn parakeet(installer: ModelInstaller, executable: &Path) -> Self {
         let engine = Arc::new(CoreMlProcessEngine::new(
             installer.installation_path(),
             executable,
         ));
+        Self::new(engine, Some(installer))
+    }
+
+    fn resolve(model: ResolvedLocalSpeech, executable: &Path, language: &str) -> Result<Self> {
+        match model {
+            ResolvedLocalSpeech::Parakeet(installer) => Ok(Self::parakeet(installer, executable)),
+            #[cfg(feature = "whisper-local")]
+            whisper @ ResolvedLocalSpeech::Whisper { .. } => {
+                let engine = Arc::new(whisper.new_whisper_engine(Some(language))?);
+                Ok(Self::new(engine, None))
+            }
+            #[cfg(not(feature = "whisper-local"))]
+            ResolvedLocalSpeech::Whisper { model, .. } => {
+                let _ = language;
+                anyhow::bail!(
+                    "Whisper model {} needs a Freely build with Whisper support. Use that build or select Parakeet in Speech settings.",
+                    model.manifest().id
+                )
+            }
+        }
+    }
+
+    fn new(engine: Arc<dyn SpeechEngine>, parakeet_installer: Option<ModelInstaller>) -> Self {
         Self {
-            installer,
-            worker: Arc::new(SingleModelWorker::new(engine.clone())),
-            engine,
+            parakeet_installer,
+            worker: Arc::new(SingleModelWorker::new(engine)),
             warmed: OnceCell::new(),
             cancelled: AtomicBool::new(false),
         }
@@ -440,12 +486,21 @@ impl Speech {
                     .get_or_try_init(|| async {
                         let startup = speech.clone();
                         tokio::task::spawn_blocking(move || {
-                            startup
-                                .installer
-                                .verified_installation(&startup.cancelled)?;
-                            startup
-                                .engine
-                                .ensure_loaded_with_cancel(&startup.cancelled)?;
+                            let engine = startup.worker.engine();
+                            if let Some(installer) = &startup.parakeet_installer {
+                                installer.verified_installation(&startup.cancelled)?;
+                                engine.ensure_loaded_with_cancel(&startup.cancelled)?;
+                            } else {
+                                // Whisper verifies the exact manifest when loading. Do not hash the
+                                // weights twice before admitting either audio source.
+                                engine.ensure_loaded_with_cancel(&startup.cancelled)
+                                    .map_err(|error| match error {
+                                        SttError::Cancelled => anyhow::Error::from(error),
+                                        _ => anyhow::anyhow!(
+                                            "Could not load the selected Whisper model. Check or reinstall it in Speech settings."
+                                        ),
+                                    })?;
+                            }
                             Ok::<_, anyhow::Error>(())
                         })
                         .await
@@ -686,10 +741,14 @@ async fn serve(mut receive: mpsc::Receiver<Input>, ui: Arc<SessionUi>) -> Result
     }
 
     // End invalidates native/model acquisition before waiting for coordinator teardown.
-    speech.cancelled.store(true, Ordering::Release);
+    if let Some(speech) = &speech {
+        speech.cancelled.store(true, Ordering::Release);
+    }
     stopping.send_replace(true);
     coordinator.stop().await;
-    speech.worker.shutdown();
+    if let Some(speech) = speech {
+        speech.worker.shutdown();
+    }
     let terminal = snapshot(&coordinator.slices, None);
     let write = publish(&mut output, terminal);
     if write.as_ref().is_err_and(is_broken_pipe) {
@@ -977,4 +1036,22 @@ fn snapshot(
 
 fn limited(text: &str, maximum_bytes: usize) -> &str {
     &text[..text.floor_char_boundary(maximum_bytes)]
+}
+
+#[cfg(all(test, not(feature = "whisper-local")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_whisper_selection_requires_a_whisper_build() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "whisper-base-q5_1";
+        let selection = ResolvedLocalSpeech::resolve_whisper(id, root.path()).unwrap();
+        let error = Speech::resolve(selection, Path::new("FreelySession"), "ru")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&format!(
+            "Whisper model {id} needs a Freely build with Whisper support"
+        )));
+    }
 }

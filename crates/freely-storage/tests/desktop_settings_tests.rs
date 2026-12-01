@@ -1,15 +1,50 @@
 use freely_storage::{
     ApiAnswerProvider, ApiAnswerSettings, AppPreferences, ChatGptAccountRegistration,
     ChatGptPendingRegistration, ChatGptPlanAnswerSettings, ChatGptPlanMetadata,
-    CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopSettings,
-    DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile, LocalAnswerSettings,
-    PreferencesError, SystemAudioScope, DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
+    CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopLocalSpeechModel,
+    DesktopSettings, DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile,
+    LocalAnswerSettings, PreferencesError, SystemAudioScope, DESKTOP_SETTINGS_FORMAT,
+    DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 use uuid::Uuid;
+
+#[test]
+fn desktop_local_speech_defaults_to_parakeet_and_saves_an_exact_whisper_id() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    writer.save(&DesktopSettings::default()).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert!(original.get("localSpeech").is_none());
+    let mut settings = store.read_existing().unwrap();
+    assert_eq!(settings.local_speech, DesktopLocalSpeechModel::Parakeet);
+
+    settings.preferences.audio.speech_language = "ru".into();
+    settings.local_speech = DesktopLocalSpeechModel::Whisper {
+        model_id: "whisper-base-q5_1".into(),
+    };
+    writer.save(&settings).unwrap();
+    let bytes = fs::read(store.file_path()).unwrap();
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        document["localSpeech"],
+        json!({"kind": "whisper", "modelId": "whisper-base-q5_1"})
+    );
+    assert_eq!(store.read_existing().unwrap(), settings);
+
+    settings.local_speech = DesktopLocalSpeechModel::Whisper {
+        model_id: "whisper-../base.en".into(),
+    };
+    assert!(matches!(
+        writer.save(&settings),
+        Err(PreferencesError::InvalidConfiguration)
+    ));
+    assert_eq!(fs::read(store.file_path()).unwrap(), bytes);
+}
 
 #[test]
 fn desktop_api_choice_persists_only_an_exact_model_and_credential_reference() {

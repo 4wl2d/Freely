@@ -34,6 +34,41 @@ pub enum InterfaceLanguage {
     Russian,
 }
 
+/// The local speech profile is separate from the selected cloud connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DesktopLocalSpeechModel {
+    #[default]
+    Parakeet,
+    Whisper {
+        #[serde(rename = "modelId")]
+        model_id: String,
+    },
+}
+
+impl DesktopLocalSpeechModel {
+    fn is_parakeet(&self) -> bool {
+        matches!(self, Self::Parakeet)
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Parakeet => true,
+            Self::Whisper { model_id } => {
+                model_id.strip_prefix("whisper-").is_some_and(|variant| {
+                    !variant.is_empty()
+                        && variant.len() <= 64
+                        && variant.bytes().all(|byte| {
+                            byte.is_ascii_lowercase()
+                                || byte.is_ascii_digit()
+                                || matches!(byte, b'-' | b'_')
+                        })
+                })
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ApiAnswerProvider {
@@ -143,6 +178,8 @@ pub struct DesktopSettings {
     pub chatgpt: Option<ChatGptPlanMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
+    #[serde(default, skip_serializing_if = "DesktopLocalSpeechModel::is_parakeet")]
+    pub local_speech: DesktopLocalSpeechModel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_speech: Option<CloudSpeechSettings>,
     #[serde(with = "DesktopPreferencesV1")]
@@ -164,6 +201,7 @@ impl Default for DesktopSettings {
             api_answer: None,
             chatgpt: None,
             chatgpt_answer: None,
+            local_speech: DesktopLocalSpeechModel::Parakeet,
             cloud_speech: None,
             preferences,
         }
@@ -204,6 +242,9 @@ impl DesktopSettings {
     fn validate(&self) -> Result<(), PreferencesError> {
         validate_header(&self.format, self.schema_version)?;
         self.preferences.validate_fields()?;
+        if !self.local_speech.valid() {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
         let speech_language = &self.preferences.audio.speech_language;
         if speech_language.trim().is_empty()
             || speech_language.len() > 64
