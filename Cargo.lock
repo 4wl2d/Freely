@@ -1986,6 +1986,7 @@ dependencies = [
  "block2",
  "freely-app",
  "freely-audio",
+ "freely-cloud-stt",
  "freely-core",
  "freely-llm",
  "freely-mac-host",

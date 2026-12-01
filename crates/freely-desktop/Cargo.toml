@@ -23,6 +23,7 @@ semver = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 freely-app = { path = "../freely-app" }
+freely-cloud-stt = { path = "../freely-cloud-stt" }
 freely-storage = { path = "../freely-storage" }
 freely-llm = { path = "../freely-llm" }
 windows = { workspace = true, features = [
@@ -36,6 +37,7 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
 freely-app = { path = "../freely-app" }
+freely-cloud-stt = { path = "../freely-cloud-stt" }
 freely-storage = { path = "../freely-storage" }
 freely-llm = { path = "../freely-llm" }
 freely-mac-host = { path = "../freely-mac-host" }
