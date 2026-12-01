@@ -1,21 +1,9 @@
-name: Rust migration checks
+name: Rust desktop
 
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
-      - Benchmarks/STT/tdt-model-manifest.json
-      - .github/workflows/rust.yml
   pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
-      - Benchmarks/STT/tdt-model-manifest.json
-      - .github/workflows/rust.yml
   workflow_dispatch:
 
 permissions:
@@ -27,25 +15,190 @@ concurrency:
 
 jobs:
   verify:
-    name: Rust · ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    name: Rust desktop · ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-latest]
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            architecture: arm64
+            macos-major: 15
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            architecture: arm64
+            macos-major: 26
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            architecture: x64
+            windows-product-type: 3
+            windows-minimum-build: 26100
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            architecture: arm64
+            windows-product-type: 1
+            windows-minimum-build: 26200
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-${{ matrix.target }}
+      RUST_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      WINDOWS_ARCHITECTURE: ${{ matrix.architecture }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-      - name: Select macOS SDK
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+
+      - name: Verify macOS runner and select SDK
         if: runner.os == 'macOS'
+        env:
+          MACOS_MAJOR: ${{ matrix.macos-major }}
         run: |
+          test "$(uname -m)" = arm64
+          [[ "$(sw_vers -productVersion)" == "$MACOS_MAJOR".* ]]
+          sw_vers
+          rustc --version --verbose | grep -xF "host: $RUST_TARGET"
           printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
           printf '%s\n' 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+
+      - name: Verify Windows runner and select SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_PRODUCT_TYPE: ${{ matrix.windows-product-type }}
+          WINDOWS_MINIMUM_BUILD: ${{ matrix.windows-minimum-build }}
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $process = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+          $hostArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "Hosted runner: $($os.Caption) $($os.Version), host=$hostArchitecture, shell=$process"
+          if ($hostArchitecture -ne $env:WINDOWS_ARCHITECTURE -or
+              $process -ne $env:WINDOWS_ARCHITECTURE -or
+              $os.ProductType -ne [int]$env:WINDOWS_PRODUCT_TYPE -or
+              [int]$os.BuildNumber -lt [int]$env:WINDOWS_MINIMUM_BUILD) {
+              throw 'Hosted runner has an unexpected OS or architecture'
+          }
+          $rustHost = rustc --version --verbose | Select-String -SimpleMatch "host: $env:RUST_TARGET"
+          if ($LASTEXITCODE -ne 0 -or !$rustHost) { throw 'Rust host does not match the native runner' }
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0'
+          $fxc = Join-Path $sdkBin "$env:WINDOWS_ARCHITECTURE\fxc.exe"
+          if (!(Test-Path -LiteralPath $fxc)) {
+              # FXC emits architecture-independent shader bytecode. The SDK can ship it as x64
+              # on an ARM host, where only this build-time tool runs under emulation.
+              $fxc = Join-Path $sdkBin 'x64\fxc.exe'
+          }
+          if (!(Test-Path -LiteralPath $fxc)) { throw 'The pinned Windows SDK does not contain fxc.exe' }
+          Write-Host "GPUI shader compiler: $fxc"
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
       - name: Check formatting
-        run: cargo +1.100.0 fmt --all --check
-      - name: Test shared code and native adapters
-        run: cargo +1.100.0 test --workspace --locked --exclude freely-desktop
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Test complete Rust workspace
+        run: cargo test --workspace --locked
+
+      - name: Build and package macOS product
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --locked --release -p freely-mac-host -p freely-desktop \
+            --features freely-mac-host/desktop-release \
+            --bin freely_mac_launcher --bin freely_mac_host --bin freely_mac_panel --bin freely_mac_session
+          bash script/package_rust_macos.sh --ci-unsigned --bin-dir target/release --output-dir dist
+
+      - name: Build Windows product with embedded GPUI shaders
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p freely-desktop --bin freely-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $shaderBindings = Get-ChildItem target/release/build/gpui-*/out/shaders_bytes.rs
+          if (!$shaderBindings) { throw 'GPUI Release generated no shader bytecode bindings' }
+
+      - name: Build Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./script/windows/Package.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -ReleaseDirectory target/release
+
+      - name: Store unsigned hosted packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-package-${{ matrix.runner }}
+          path: |
+            dist/*.dmg
+            dist/*.msi
+            dist/*.sha256
+            dist/*-components.json
+          if-no-files-found: error
+
+      - name: Start macOS app from mounted package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mount="$(mktemp -d "$RUNNER_TEMP/freely-mounted.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" dist/Freely-1.0.0-macos-arm64.dmg
+          app="$mount/Freely.app"
+          launcher="$app/Contents/MacOS/Freely"
+          cleanup() {
+            "$launcher" --quit || true
+            for ((attempt=0; attempt < 5; attempt++)); do
+              if hdiutil detach "$mount"; then return 0; fi
+              sleep 1
+            done
+            echo "Could not detach the Freely disk image" >&2
+            return 1
+          }
+          trap cleanup EXIT
+          codesign --verify --deep --strict "$app"
+          open -n "$app"
+          for ((attempt=0; attempt < 20; attempt++)); do
+            if "$launcher" --status | jq -e '.visible == true and .panel_pid > 0'; then
+              trap - EXIT
+              cleanup
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Freely never reported a visible panel" >&2
+          exit 1
+
+      - name: Smoke test installed app and native runtime
+        if: runner.os == 'Windows'
+        id: windows-smoke
+        shell: pwsh
+        run: ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE
+
+      - name: Store Windows install and launch evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-install-log-${{ matrix.runner }}
+          path: dist/install-smoke/
+          if-no-files-found: warn
+
+  required:
+    name: Rust desktop required
+    runs-on: ubuntu-24.04
+    if: always()
+    needs: [verify]
+    steps:
+      - name: Require all four platform checks
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          if [ "$VERIFY_RESULT" != success ]; then
+            printf 'Rust matrix result: %s\n' "$VERIFY_RESULT" >&2
+            exit 1
+          fi
