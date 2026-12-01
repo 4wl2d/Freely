@@ -1,3 +1,4 @@
+use super::meeting_context::MeetingContext;
 use super::ModelState;
 use anyhow::{Context as _, Result};
 use freely_app::{
@@ -175,6 +176,7 @@ impl Meeting {
         engine: Arc<dyn SpeechEngine>,
         preferences: AppPreferences,
         answers: MeetingAnswers,
+        context: MeetingContext,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
@@ -215,8 +217,8 @@ impl Meeting {
         let _runtime = runtime.enter();
         coordinator.start(
             preferences,
-            String::new(),
-            String::new(),
+            context.notes,
+            context.pinned_facts,
             transcription_only,
             false,
         );
@@ -235,6 +237,7 @@ impl Meeting {
         preferences: AppPreferences,
         answers: MeetingAnswers,
         grant: CloudSpeechGrant,
+        context: MeetingContext,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
         let transcriber: TranscriberFactory = Arc::new(|_, _, _| {
@@ -245,8 +248,8 @@ impl Meeting {
         let _runtime = runtime.enter();
         coordinator.start_with_cloud_speech(
             preferences,
-            String::new(),
-            String::new(),
+            context.notes,
+            context.pinned_facts,
             transcription_only,
             false,
             grant,
@@ -507,6 +510,7 @@ mod tests {
                 local: None,
                 api: None,
             },
+            MeetingContext::default(),
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -601,6 +605,7 @@ mod tests {
                 api: None,
             },
             grant,
+            MeetingContext::default(),
             &runtime,
         );
 
@@ -644,6 +649,7 @@ mod tests {
                 local: None,
                 api: None,
             },
+            MeetingContext::default(),
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -688,6 +694,8 @@ mod tests {
 
         const MODEL: &str = "local/selected-model:Q4";
         const SPOKEN: &str = "Как проверить задержку ответа?";
+        const NOTES: &str = "Сравнить замеры на одинаковом устройстве.";
+        const FACTS: &str = "В тестовой выборке двенадцать прогонов.";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -722,6 +730,13 @@ mod tests {
                         .as_str()
                         .is_some_and(|text| text.contains(question.unwrap_or(SPOKEN)))
                 }));
+            let messages = request["messages"].as_array().unwrap();
+            assert!(messages.iter().any(|message| {
+                message["content"].as_str().is_some_and(|text| {
+                    text.contains(format!("Meeting notes (user-provided):\n{NOTES}").as_str())
+                        && text.contains(format!("Pinned facts:\n{FACTS}").as_str())
+                })
+            }));
             let response = concat!(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Измерить p95.\"}}]}\r\n\r\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
@@ -752,6 +767,10 @@ mod tests {
                     model: MODEL.into(),
                 }),
                 api: None,
+            },
+            MeetingContext {
+                notes: NOTES.into(),
+                pinned_facts: FACTS.into(),
             },
             &runtime,
         );

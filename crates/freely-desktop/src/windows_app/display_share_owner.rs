@@ -135,6 +135,8 @@ impl SetupWindow {
         owner.notice = None;
         owner.confirming = false;
         self.cancel_pending_plan_start(cx);
+        self.speech_consent = None;
+        self.meeting_context_draft = None;
         self.discard_chatgpt_settings(cx);
         self.close_grok_build_settings(cx);
         self.close_context_settings(cx);

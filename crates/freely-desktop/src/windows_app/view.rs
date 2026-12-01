@@ -5,6 +5,7 @@ use super::contrast::Palette;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
 use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
+use super::meeting_context::{self, MeetingContextDraft};
 use super::presentation::{self, active_phase, completed_answer};
 use super::screen_context;
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
@@ -446,10 +447,18 @@ fn render_desktop(
                 (_, Some(settings), _, _, _) => {
                     grok_build_settings::render(desktop, settings, style, cx)
                 }
-                (_, _, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
+                (_, _, Some(start), _, _) => {
+                    render_speech_consent(desktop, &start.consent, style, cx)
+                }
                 (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
                 (_, _, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
-                _ => render_setup(desktop, view.local_model_options_open, style, cx),
+                _ => render_setup(
+                    desktop,
+                    view.local_model_options_open,
+                    view.meeting_context_draft.as_ref(),
+                    style,
+                    cx,
+                ),
             },
         }
     };
@@ -536,6 +545,7 @@ fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) 
 fn render_setup(
     desktop: &Desktop,
     model_options_open: bool,
+    context_draft: Option<&MeetingContextDraft>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -606,7 +616,7 @@ fn render_setup(
                 )),
         )
         .child(render_sources(desktop, style, cx))
-        .child(context_settings::entry(style, cx))
+        .child(meeting_context::render(context_draft, style, cx))
         .child(
             style
                 .box_()

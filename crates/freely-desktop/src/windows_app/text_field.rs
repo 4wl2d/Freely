@@ -1,4 +1,5 @@
 use super::contrast::Palette;
+use super::meeting_context::MAX_CONTEXT_FIELD_BYTES;
 use freely_llm::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES;
 use freely_storage::MeetingContextPreset;
 use std::ops::Range;
@@ -18,6 +19,8 @@ enum FieldKind {
     SpeechEndpoint,
     Question,
     Instructions,
+    MeetingNotes,
+    PinnedFacts,
     Secret,
     AwsIamCredentials,
     Answer,
@@ -33,6 +36,7 @@ impl FieldKind {
             Self::SpeechEndpoint => 2048,
             Self::Question => 8 * 1024,
             Self::Instructions => MeetingContextPreset::MAX_INSTRUCTIONS_BYTES,
+            Self::MeetingNotes | Self::PinnedFacts => MAX_CONTEXT_FIELD_BYTES,
             Self::Secret => MAX_SECRET_BYTES,
             Self::AwsIamCredentials => AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
             Self::Answer => return false,
@@ -46,14 +50,24 @@ impl FieldKind {
                 .bytes()
                 .all(|byte| byte.is_ascii_graphic() || byte == b' '),
             _ => !text.chars().any(|character| {
-                character.is_control()
-                    && !(matches!(self, Self::Question | Self::Instructions) && character == '\n')
+                character.is_control() && !(self.multiline() && character == '\n')
             }),
         }
     }
 
     fn multiline(self) -> bool {
-        matches!(self, Self::Question | Self::Instructions | Self::Answer)
+        matches!(
+            self,
+            Self::Question
+                | Self::Instructions
+                | Self::MeetingNotes
+                | Self::PinnedFacts
+                | Self::Answer
+        )
+    }
+
+    fn scrollable(self) -> bool {
+        self.multiline() && self != Self::Question
     }
 
     fn is_secret(self) -> bool {
@@ -140,9 +154,16 @@ impl TextField {
         field
     }
 
-    pub(super) fn committed_instructions(&self) -> Option<&str> {
-        (self.kind == FieldKind::Instructions && self.marked.is_none())
-            .then_some(self.value.as_str())
+    pub(super) fn meeting_notes(cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::MeetingNotes, String::new(), cx)
+    }
+
+    pub(super) fn pinned_facts(cx: &mut Context<Self>) -> Self {
+        Self::new(FieldKind::PinnedFacts, String::new(), cx)
+    }
+
+    pub(super) fn committed_value(&self) -> Option<&str> {
+        (!self.kind.is_secret() && self.marked.is_none()).then_some(self.value.as_str())
     }
 
     pub(super) fn secret(cx: &mut Context<Self>) -> Self {
@@ -241,7 +262,7 @@ impl TextField {
     }
 
     fn reset_view(&mut self, cx: &mut Context<Self>) {
-        self.caret = if matches!(self.kind, FieldKind::Instructions | FieldKind::Answer) {
+        self.caret = if self.kind.scrollable() {
             0
         } else {
             self.value.len()
@@ -282,7 +303,7 @@ impl TextField {
         self.anchor = self.caret;
         self.marked = None;
         self.layout = None;
-        self.reveal_caret |= self.kind == FieldKind::Instructions;
+        self.reveal_caret |= self.kind.scrollable();
     }
 
     fn finish_composition(&mut self, text: &str) -> bool {
@@ -291,7 +312,7 @@ impl TextField {
         };
         [self.anchor, self.caret] = marked.finish(self.kind, &mut self.value, text);
         self.layout = None;
-        self.reveal_caret |= self.kind == FieldKind::Instructions;
+        self.reveal_caret |= self.kind.scrollable();
         true
     }
 
@@ -367,12 +388,11 @@ impl TextField {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         // Windows clipboard text represents line breaks with CRLF.
-                        let text =
-                            if matches!(self.kind, FieldKind::Question | FieldKind::Instructions) {
-                                text.replace("\r\n", "\n")
-                            } else {
-                                text
-                            };
+                        let text = if self.kind.multiline() {
+                            text.replace("\r\n", "\n")
+                        } else {
+                            text
+                        };
                         if self.kind.is_secret() {
                             self.edit(selected, &Zeroizing::new(text));
                         } else {
@@ -384,15 +404,15 @@ impl TextField {
             }
         } else {
             match key.key.as_str() {
-                "enter" if self.kind == FieldKind::Instructions => {
-                    self.edit(selected, "\n");
-                }
                 "enter" if self.kind == FieldKind::Question => {
                     if modifiers.shift {
                         self.edit(selected, "\n");
                     } else if !event.is_held && self.question_to_send().is_some() {
                         cx.emit(SubmitQuestion);
                     }
+                }
+                "enter" if self.kind.scrollable() && !answer => {
+                    self.edit(selected, "\n");
                 }
                 "up" | "down" if self.kind.multiline() => {
                     if let Some(layout) = &self.layout {
@@ -430,7 +450,7 @@ impl TextField {
                 }
                 _ => return,
             }
-            if (answer || self.kind == FieldKind::Instructions)
+            if self.kind.scrollable()
                 && matches!(
                     key.key.as_str(),
                     "up" | "down" | "left" | "right" | "home" | "end"
@@ -617,6 +637,8 @@ impl Render for TextField {
                 FieldKind::SpeechEndpoint => "cloud-speech-endpoint",
                 FieldKind::Question => "meeting-question",
                 FieldKind::Instructions => "meeting-context-instructions",
+                FieldKind::MeetingNotes => "meeting-context-notes",
+                FieldKind::PinnedFacts => "meeting-context-pinned-facts",
                 FieldKind::Secret => "cloud-answer-key",
                 FieldKind::AwsIamCredentials => "aws-speech-iam-credentials",
                 FieldKind::Answer => "meeting-answer-text",
@@ -643,16 +665,14 @@ impl Render for TextField {
                         field.anchor = field.caret;
                     }
                     field.dragging = true;
-                    field.reveal_caret =
-                        matches!(field.kind, FieldKind::Instructions | FieldKind::Answer);
+                    field.reveal_caret = field.kind.scrollable();
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|field, event: &gpui::MouseMoveEvent, _, cx| {
                 if field.dragging && event.pressed_button == Some(MouseButton::Left) {
                     field.caret = field.index_at(event.position);
-                    field.reveal_caret =
-                        matches!(field.kind, FieldKind::Instructions | FieldKind::Answer);
+                    field.reveal_caret = field.kind.scrollable();
                     cx.notify();
                 }
             }))
@@ -660,24 +680,21 @@ impl Render for TextField {
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),
             )
-            .when(
-                matches!(self.kind, FieldKind::Instructions | FieldKind::Answer),
-                |field| {
-                    field.on_scroll_wheel(cx.listener(|field, event: &ScrollWheelEvent, _, cx| {
-                        let Some(layout) = &field.layout else {
-                            return;
-                        };
-                        let dy = event.delta.pixel_delta(layout.line_height).y;
-                        let offset = (field.scroll - dy).clamp(px(0.), layout.max_scroll());
-                        if field.scroll != offset {
-                            field.scroll = offset;
-                            field.reveal_caret = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }))
-                },
-            )
+            .when(self.kind.scrollable(), |field| {
+                field.on_scroll_wheel(cx.listener(|field, event: &ScrollWheelEvent, _, cx| {
+                    let Some(layout) = &field.layout else {
+                        return;
+                    };
+                    let dy = event.delta.pixel_delta(layout.line_height).y;
+                    let offset = (field.scroll - dy).clamp(px(0.), layout.max_scroll());
+                    if field.scroll != offset {
+                        field.scroll = offset;
+                        field.reveal_caret = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|field, _, _, _| field.dragging = false),
@@ -847,6 +864,7 @@ impl Element for FieldText {
         style.size.width = relative(1.).into();
         let rows = match self.0.read(cx).kind {
             FieldKind::Question => 4usize,
+            FieldKind::MeetingNotes | FieldKind::PinnedFacts => 3,
             FieldKind::Instructions | FieldKind::Answer => 6,
             _ => 1,
         };
@@ -1034,6 +1052,10 @@ mod tests {
         );
         assert!(!FieldKind::Question.fits("No\0controls", 0));
         assert!(!FieldKind::Question.fits("12", 8191));
+        for field in [FieldKind::MeetingNotes, FieldKind::PinnedFacts] {
+            assert!(field.fits("Первая строка\nВторая строка", 0));
+            assert!(!field.fits("я", MAX_CONTEXT_FIELD_BYTES - 1));
+        }
     }
 
     #[test]

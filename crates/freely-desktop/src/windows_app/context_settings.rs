@@ -101,7 +101,7 @@ impl SetupWindow {
             return;
         }
         if let Some(settings) = self.context_settings.as_mut() {
-            if settings.field().read(cx).committed_instructions().is_none() {
+            if settings.field().read(cx).committed_value().is_none() {
                 settings.notice = Some(Notice::FinishTyping);
             } else {
                 settings.editing = preset;
@@ -118,7 +118,7 @@ impl SetupWindow {
         }
         if let Some(settings) = self.context_settings.as_mut() {
             let field = settings.field().clone();
-            if field.read(cx).committed_instructions().is_none() {
+            if field.read(cx).committed_value().is_none() {
                 settings.notice = Some(Notice::FinishTyping);
             } else {
                 let defaults = settings.editing.default_instructions().to_owned();
@@ -138,7 +138,7 @@ impl SetupWindow {
         };
         let mut edits = Vec::new();
         for editor in &settings.presets {
-            let Some(text) = editor.field.read(cx).committed_instructions() else {
+            let Some(text) = editor.field.read(cx).committed_value() else {
                 settings.notice = Some(Notice::FinishTyping);
                 cx.notify();
                 return;

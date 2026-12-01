@@ -8,6 +8,7 @@ mod display_share_control;
 mod display_share_owner;
 mod grok_build_settings;
 mod hotkey;
+mod meeting_context;
 mod presentation;
 mod screen_context;
 mod session;
@@ -33,13 +34,14 @@ use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
     DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareStore,
-    PreferencesError, SystemAudioScope,
+    InterfaceLanguage, PreferencesError, SystemAudioScope,
 };
 use freely_stt::ModelInstallError;
 use gpui::{
     point, prelude::*, px, size, AnyWindowHandle, Application, Bounds, Context, Entity, Pixels,
     ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use meeting_context::{MeetingContext, MeetingContextDraft};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
@@ -392,9 +394,15 @@ struct PreparedPlanStart {
     answers: MeetingAnswers,
 }
 
+struct PendingSpeechStart {
+    consent: SpeechConsent,
+    context: MeetingContext,
+}
+
 struct PendingPlanStart {
     token: Arc<()>,
     abort: Option<tokio::task::AbortHandle>,
+    context: MeetingContext,
 }
 
 impl Drop for PendingPlanStart {
@@ -624,8 +632,9 @@ struct SetupWindow {
     chatgpt_settings: Option<chatgpt_settings::ChatGptSettings>,
     grok_build_settings: Option<grok_build_settings::GrokBuildSettings>,
     context_settings: Option<context_settings::ContextSettings>,
+    meeting_context_draft: Option<MeetingContextDraft>,
     speech_setup: Option<SpeechSetup>,
-    speech_consent: Option<SpeechConsent>,
+    speech_consent: Option<PendingSpeechStart>,
     local_model_options_open: bool,
     pending_plan_start: Option<PendingPlanStart>,
     display_share: Option<DisplayShareOwner>,
@@ -649,6 +658,7 @@ impl SetupWindow {
             chatgpt_settings: None,
             grok_build_settings: None,
             context_settings: None,
+            meeting_context_draft: None,
             speech_setup: None,
             speech_consent: None,
             local_model_options_open: false,
@@ -938,12 +948,28 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() {
+        if self.display_ui_hidden() || self.speech_consent.is_some() {
             return;
         }
-        if self.speech_consent.is_none() {
-            self.start_confirmed_meeting(None, None, window, cx);
-        }
+        let Some(context) = self.meeting_context_draft.as_ref().map_or_else(
+            || Some(MeetingContext::default()),
+            |draft| draft.snapshot(cx),
+        ) else {
+            if let Some(desktop) = self.desktop.as_mut() {
+                let message = match desktop.settings.interface_language {
+                    InterfaceLanguage::English => {
+                        "Finish entering the meeting context before starting."
+                    }
+                    InterfaceLanguage::Russian => {
+                        "Завершите ввод контекста встречи перед запуском."
+                    }
+                };
+                desktop.error = Some(message.into());
+                cx.notify();
+            }
+            return;
+        };
+        self.start_confirmed_meeting(None, None, context, window, cx);
     }
 
     fn cancel_speech_consent(&mut self, cx: &mut Context<Self>) {
@@ -952,8 +978,8 @@ impl SetupWindow {
     }
 
     fn confirm_speech_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(consent) = self.speech_consent.take() {
-            self.start_confirmed_meeting(Some(consent), None, window, cx);
+        if let Some(PendingSpeechStart { consent, context }) = self.speech_consent.take() {
+            self.start_confirmed_meeting(Some(consent), None, context, window, cx);
             cx.notify();
         }
     }
@@ -970,6 +996,7 @@ impl SetupWindow {
         directory: PathBuf,
         expected: DesktopSettings,
         consent: Option<SpeechConsent>,
+        context: MeetingContext,
         cx: &mut Context<Self>,
     ) {
         // A ChatGPT renewal may be updating durable credentials. Grok's start
@@ -1012,6 +1039,7 @@ impl SetupWindow {
         self.pending_plan_start = Some(PendingPlanStart {
             token: pending.clone(),
             abort: abortable.then(|| job.abort_handle()),
+            context,
         });
         let window = self.window;
         cx.spawn(async move |this, cx| {
@@ -1021,18 +1049,20 @@ impl SetupWindow {
                 .and_then(|result| result);
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
-                    if !this
+                    let Some(mut active) = this
                         .pending_plan_start
-                        .as_ref()
-                        .is_some_and(|active| Arc::ptr_eq(&active.token, &pending))
-                    {
+                        .take_if(|active| Arc::ptr_eq(&active.token, &pending))
+                    else {
                         return;
-                    }
-                    this.pending_plan_start = None;
+                    };
                     match result {
-                        Ok(prepared) => {
-                            this.start_confirmed_meeting(consent, Some(prepared), window, cx)
-                        }
+                        Ok(prepared) => this.start_confirmed_meeting(
+                            consent,
+                            Some(prepared),
+                            std::mem::take(&mut active.context),
+                            window,
+                            cx,
+                        ),
                         Err(error) => {
                             if let Some(desktop) = this.desktop.as_mut() {
                                 desktop.error = Some(error.to_string());
@@ -1051,6 +1081,7 @@ impl SetupWindow {
         &mut self,
         consent: Option<SpeechConsent>,
         prepared_plan: Option<PreparedPlanStart>,
+        context: MeetingContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1140,9 +1171,12 @@ impl SetupWindow {
         let audio = &desktop.settings.preferences.audio;
         if consent.is_none() {
             if let Some(settings) = desktop.settings.cloud_speech.as_ref() {
-                self.speech_consent = Some(SpeechConsent {
-                    settings: settings.clone(),
-                    audio: audio.clone(),
+                self.speech_consent = Some(PendingSpeechStart {
+                    consent: SpeechConsent {
+                        settings: settings.clone(),
+                        audio: audio.clone(),
+                    },
+                    context,
                 });
                 cx.notify();
                 return;
@@ -1164,7 +1198,7 @@ impl SetupWindow {
                 let runtime = desktop.runtime.clone();
                 // The actor reads and verifies settings without holding the UI writer lock.
                 drop(settings_lock);
-                self.begin_plan_start(&runtime, directory, expected, consent, cx);
+                self.begin_plan_start(&runtime, directory, expected, consent, context, cx);
                 return;
             }
             None => MeetingAnswers::Desktop {
@@ -1203,7 +1237,14 @@ impl SetupWindow {
             preferences.ai.automatic_answers = false;
         }
         let meeting = if let Some(grant) = grant {
-            Meeting::start_cloud(capture, preferences, answers, grant, &desktop.runtime)
+            Meeting::start_cloud(
+                capture,
+                preferences,
+                answers,
+                grant,
+                context,
+                &desktop.runtime,
+            )
         } else {
             let executable = match std::env::current_exe() {
                 Ok(path) => path,
@@ -1226,13 +1267,24 @@ impl SetupWindow {
                     return;
                 }
             };
-            Meeting::start(capture, engine, preferences, answers, &desktop.runtime)
+            Meeting::start(
+                capture,
+                engine,
+                preferences,
+                answers,
+                context,
+                &desktop.runtime,
+            )
         };
         drop(settings_lock);
         self.local_model_options_open = false;
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();
         let mut answer = meeting.slices().subscribe_answer();
+        let initial_status = status.borrow_and_update().clone();
+        if initial_status.capture_started {
+            self.meeting_context_draft = None;
+        }
         let initial_answer = answer.borrow_and_update().clone();
         let answer_text = has_answers.then(|| {
             let text = initial_answer
@@ -1273,7 +1325,7 @@ impl SetupWindow {
             meeting,
             cloud_speech_active,
             cloud_speech_revoked: false,
-            status: status.borrow_and_update().clone(),
+            status: initial_status,
             system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
             answer: initial_answer,
@@ -1319,6 +1371,9 @@ impl SetupWindow {
                     };
                     if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
                         return false;
+                    }
+                    if status.capture_started {
+                        this.meeting_context_draft = None;
                     }
                     live.status = status;
                     if !presentation::active_phase(live.status.phase) {
@@ -1418,6 +1473,12 @@ impl SetupWindow {
         };
         self.context_settings = None;
         self.hint_shortcut_editor = None;
+        // A queued status update can lose its view owner when End removes the
+        // meeting. Read the source's sticky acknowledgment after stop as well.
+        let status = active.meeting.slices().subscribe_session_status();
+        if status.borrow().capture_started {
+            self.meeting_context_draft = None;
+        }
         active.presentation.close(cx);
         active.meeting.revoke_screen(&desktop.runtime);
         let image = active.screen_control.retire();
@@ -1434,6 +1495,9 @@ impl SetupWindow {
                 .and_then(|result| result);
             let close = this.update(cx, |this, cx| {
                 let desktop = this.desktop.as_mut()?;
+                if status.borrow().capture_started {
+                    this.meeting_context_draft = None;
+                }
                 desktop.stopping = false;
                 desktop.error = result.err().map(|error| error.to_string());
                 cx.notify();
