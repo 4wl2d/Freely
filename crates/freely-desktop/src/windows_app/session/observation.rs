@@ -32,6 +32,7 @@ pub(super) struct StatusObservation {
     session_id: Option<Uuid>,
     phase: SessionPhase,
     capture_started: bool,
+    system_paused: bool,
     preparation_stage: Option<String>,
     sources: HashMap<AudioSource, WireSource>,
     input_levels: HashMap<AudioSource, WireLevel>,
@@ -83,6 +84,7 @@ impl From<&SessionStatusSlice> for StatusObservation {
             session_id: status.session_id,
             phase: status.phase,
             capture_started: status.capture_started,
+            system_paused: status.system_paused,
             preparation_stage: status.preparation_stage.clone(),
             sources: status
                 .sources
@@ -130,6 +132,7 @@ impl StatusObservation {
             session_id: self.session_id,
             phase: self.phase,
             capture_started: self.capture_started,
+            system_paused: self.system_paused,
             preparation_stage: self.preparation_stage,
             sources: self
                 .sources
@@ -478,6 +481,18 @@ mod tests {
             ..SessionStatusSlice::default()
         })
         .is_ended());
+
+        let suspended = SessionStatusSlice {
+            phase: SessionPhase::Paused,
+            system_paused: true,
+            ..SessionStatusSlice::default()
+        };
+        let encoded = serde_json::to_vec(&StatusObservation::from(&suspended)).unwrap();
+        serde_json::from_slice::<StatusObservation>(&encoded)
+            .unwrap()
+            .apply(&slices)
+            .unwrap();
+        assert!(slices.session_status.borrow().system_paused);
     }
 
     #[test]

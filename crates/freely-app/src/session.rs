@@ -146,6 +146,7 @@ impl SourceRecognizer {
 struct CoordinatorInner {
     lifecycle: SessionLifecycle,
     capture_started: bool,
+    system_paused: bool,
     preferences: AppPreferences,
     speech: SessionSpeech,
     transcription_only: bool,
@@ -216,6 +217,7 @@ impl SessionCoordinator {
             inner: Mutex::new(CoordinatorInner {
                 lifecycle: SessionLifecycle::new(),
                 capture_started: false,
+                system_paused: false,
                 preferences: AppPreferences::default(),
                 speech: SessionSpeech::Local,
                 transcription_only: false,
@@ -336,6 +338,7 @@ impl SessionCoordinator {
             return false;
         };
         st.capture_started = false;
+        st.system_paused = false;
         let session_id = st
             .lifecycle
             .session_id()
@@ -1305,18 +1308,32 @@ impl SessionCoordinator {
     }
 
     pub fn pause_or_resume(self: &Arc<Self>) {
+        self.toggle_pause(None);
+    }
+
+    /// Apply a pause control only to the phase the user saw.
+    pub fn pause_or_resume_if(self: &Arc<Self>, was_paused: bool) {
+        self.toggle_pause(Some(was_paused));
+    }
+
+    fn toggle_pause(self: &Arc<Self>, was_paused: Option<bool>) {
         let mut st = self.inner.lock();
+        let paused = st.lifecycle.phase() == SessionPhase::Paused;
+        if was_paused.is_some_and(|expected| expected != paused) {
+            return;
+        }
         if matches!(
             st.lifecycle.phase(),
             SessionPhase::Idle | SessionPhase::Stopping
         ) {
             return;
         }
-        if st.lifecycle.phase() == SessionPhase::Paused {
+        if paused {
             if AudioSource::ALL
                 .iter()
                 .any(|&source| Self::source_enabled(&st, source))
             {
+                st.system_paused = false;
                 st.lifecycle.resume();
                 for source in AudioSource::ALL {
                     if Self::source_enabled(&st, source) {
@@ -1355,6 +1372,13 @@ impl SessionCoordinator {
         let mut status = self.slices.subscribe_session_status();
         let epoch = {
             let mut st = self.inner.lock();
+            if matches!(
+                st.lifecycle.phase(),
+                SessionPhase::Idle | SessionPhase::Stopping
+            ) {
+                return;
+            }
+            st.system_paused = true;
             self.pause_all_locked(&mut st);
             if st.lifecycle.phase() != SessionPhase::Paused {
                 return;
@@ -1616,6 +1640,7 @@ impl SessionCoordinator {
             session_id: st.lifecycle.session_id().map(|id| id.raw_value()),
             phase: st.lifecycle.phase(),
             capture_started: st.capture_started,
+            system_paused: st.system_paused,
             preparation_stage: prep,
             sources: st.lifecycle.sources().clone(),
             input_levels: st.input_levels(),

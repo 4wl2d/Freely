@@ -1,5 +1,7 @@
 //! Owns the active Windows meeting independently of GPUI window state.
 
+mod power;
+
 use crate::chatgpt_plan::DesktopChatGptSession;
 use crate::scene_trace;
 use crate::windows_screen_context::{
@@ -35,6 +37,7 @@ pub struct Meeting {
     coordinator: Arc<SessionCoordinator>,
     pub screen: Arc<WindowsScreenContext>,
     local_speech: Option<LocalSpeech>,
+    power: power::Observer,
 }
 
 #[derive(Clone, Copy)]
@@ -103,7 +106,8 @@ impl Meeting {
         answers: MeetingAnswers,
         context: MeetingContext,
         runtime: &tokio::runtime::Handle,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
+        let power_epoch = power::prepare()?;
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
         let cancel_startup = Arc::<AtomicBool>::default();
         let warmup = Arc::new(OnceCell::new());
@@ -147,14 +151,16 @@ impl Meeting {
             transcription_only,
             false,
         );
-        Arc::new(Self {
+        let observer = power::Observer::start(power_epoch, Arc::clone(&coordinator), runtime);
+        Ok(Arc::new(Self {
             coordinator,
             screen,
             local_speech: Some(LocalSpeech {
                 worker,
                 cancel_startup,
             }),
-        })
+            power: observer,
+        }))
     }
 
     pub fn start_cloud(
@@ -164,7 +170,8 @@ impl Meeting {
         grant: CloudSpeechGrant,
         context: MeetingContext,
         runtime: &tokio::runtime::Handle,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
+        let power_epoch = power::prepare()?;
         let transcriber: TranscriberFactory = Arc::new(|_, _, _| {
             Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
         });
@@ -179,11 +186,13 @@ impl Meeting {
             false,
             grant,
         );
-        Arc::new(Self {
+        let observer = power::Observer::start(power_epoch, Arc::clone(&coordinator), runtime);
+        Ok(Arc::new(Self {
             coordinator,
             screen,
             local_speech: None,
-        })
+            power: observer,
+        }))
     }
 
     fn make_coordinator(
@@ -236,6 +245,9 @@ impl Meeting {
         crop: Option<ScreenCrop>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
+        if !self.power.ready() {
+            return Err(ScreenContextError::Stale);
+        }
         let _runtime = runtime.enter();
         self.revoke_screen(runtime);
         let scope = self.screen.select_source(source, crop)?;
@@ -254,10 +266,12 @@ impl Meeting {
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
         let _runtime = runtime.enter();
-        if !matches!(
-            self.coordinator.phase(),
-            SessionPhase::Running | SessionPhase::Recovering
-        ) {
+        if !self.power.ready()
+            || !matches!(
+                self.coordinator.phase(),
+                SessionPhase::Running | SessionPhase::Recovering
+            )
+        {
             return Err(ScreenContextError::Stale);
         }
         if matches!(approval, ScreenApproval::Retry(generation) if !self.can_retry_screen(generation))
@@ -306,12 +320,23 @@ impl Meeting {
         &self.coordinator.slices
     }
 
-    pub fn pause_or_resume(&self, runtime: &tokio::runtime::Handle) {
+    pub fn pause_or_resume(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        was_paused: bool,
+        requested_at: Option<u64>,
+    ) {
+        if was_paused && !requested_at.is_some_and(|stamp| self.power.resume_allowed(stamp)) {
+            return;
+        }
         let _runtime = runtime.enter();
-        self.coordinator.pause_or_resume();
+        self.coordinator.pause_or_resume_if(was_paused);
     }
 
     pub fn resume_failed_microphone(&self, runtime: &tokio::runtime::Handle) {
+        if !self.power.ready() {
+            return;
+        }
         let _runtime = runtime.enter();
         self.coordinator
             .resume_failed_source(AudioSource::LocalUser);
@@ -323,21 +348,31 @@ impl Meeting {
     }
 
     pub fn quick_action(&self, action: QuickAction, runtime: &tokio::runtime::Handle) {
+        if !self.power.ready() {
+            return;
+        }
         let _runtime = runtime.enter();
         self.coordinator.quick_action(action);
     }
 
     pub fn ask_question(&self, question: &str, runtime: &tokio::runtime::Handle) {
+        if !self.power.ready() {
+            return;
+        }
         let _runtime = runtime.enter();
         self.coordinator.answer_now(question, false, false);
     }
 
     pub fn can_retry_screen(&self, generation: GenerationId) -> bool {
-        self.screen.recipient().is_some()
+        self.power.ready()
+            && self.screen.recipient().is_some()
             && self.coordinator.can_retry_answer_with_screen(generation)
     }
 
     pub fn retry_text_answer(&self, generation: GenerationId, runtime: &tokio::runtime::Handle) {
+        if !self.power.ready() {
+            return;
+        }
         let _runtime = runtime.enter();
         self.coordinator.retry_answer(generation, None);
     }
@@ -348,6 +383,7 @@ impl Meeting {
     }
 
     pub async fn stop(self: Arc<Self>) -> Result<()> {
+        self.power.stop();
         let benchmark_session = scene_trace::enabled()
             .then(|| self.coordinator.slices.session_status.borrow().session_id)
             .flatten();
@@ -458,7 +494,8 @@ mod tests {
             },
             MeetingContext::default(),
             &tokio::runtime::Handle::current(),
-        );
+        )
+        .unwrap();
         let mut status = meeting.slices().subscribe_session_status();
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -553,7 +590,8 @@ mod tests {
             grant,
             MeetingContext::default(),
             &runtime,
-        );
+        )
+        .unwrap();
 
         assert!(meeting.local_speech.is_none());
         let deadline = Duration::from_secs(3);
@@ -597,7 +635,8 @@ mod tests {
             },
             MeetingContext::default(),
             &tokio::runtime::Handle::current(),
-        );
+        )
+        .unwrap();
         let mut status = meeting.slices().subscribe_session_status();
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -719,7 +758,8 @@ mod tests {
                 pinned_facts: FACTS.into(),
             },
             &runtime,
-        );
+        )
+        .unwrap();
         let mut status = meeting.slices().subscribe_session_status();
         tokio::time::timeout(
             Duration::from_secs(5),

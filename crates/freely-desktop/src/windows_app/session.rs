@@ -56,15 +56,15 @@ impl Meeting {
         answers: MeetingAnswers,
         context: MeetingContext,
         runtime: &Handle,
-    ) -> Arc<Self> {
-        Self::direct(NativeMeeting::start(
+    ) -> Result<Arc<Self>> {
+        Ok(Self::direct(NativeMeeting::start(
             capture,
             engine,
             preferences,
             answers,
             context,
             runtime,
-        ))
+        )?))
     }
 
     pub(super) fn start_cloud(
@@ -74,15 +74,15 @@ impl Meeting {
         grant: CloudSpeechGrant,
         context: MeetingContext,
         runtime: &Handle,
-    ) -> Arc<Self> {
-        Self::direct(NativeMeeting::start_cloud(
+    ) -> Result<Arc<Self>> {
+        Ok(Self::direct(NativeMeeting::start_cloud(
             capture,
             preferences,
             answers,
             grant,
             context,
             runtime,
-        ))
+        )?))
     }
 
     pub(super) fn start_isolated(revision: [u8; 32], runtime: &Handle) -> Arc<Self> {
@@ -99,10 +99,13 @@ impl Meeting {
         }
     }
 
-    pub(super) fn pause_or_resume(&self, runtime: &Handle) {
+    pub(super) fn pause_or_resume(&self, runtime: &Handle, was_paused: bool) {
+        let requested_at = freely_desktop::scene_trace::clock_ns();
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.pause_or_resume(runtime),
-            MeetingBackend::Isolated(meeting) => meeting.toggle_pause(),
+            MeetingBackend::Direct(meeting) => {
+                meeting.pause_or_resume(runtime, was_paused, requested_at);
+            }
+            MeetingBackend::Isolated(meeting) => meeting.toggle_pause(was_paused, requested_at),
         }
     }
 

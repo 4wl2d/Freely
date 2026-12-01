@@ -48,7 +48,10 @@ enum Command {
     Start {
         revision: [u8; 32],
     },
-    TogglePause,
+    TogglePause {
+        was_paused: bool,
+        requested_at: Option<u64>,
+    },
     ResumeMicrophone,
     QuickAction {
         #[serde(with = "WireQuickAction")]
@@ -152,8 +155,11 @@ impl IsolatedMeeting {
         &self.slices
     }
 
-    pub(super) fn toggle_pause(&self) {
-        self.queue(Command::TogglePause);
+    pub(super) fn toggle_pause(&self, was_paused: bool, requested_at: Option<u64>) {
+        self.queue(Command::TogglePause {
+            was_paused,
+            requested_at,
+        });
     }
 
     pub(super) fn resume_failed_microphone(&self) {
@@ -404,7 +410,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             },
             MeetingContext::default(),
             &handle,
-        );
+        )?;
         run_meeting(meeting, &handle, has_answers, reader, writer).await
     })
 }
@@ -421,7 +427,12 @@ async fn run_meeting(
     let commands = async {
         loop {
             match read_frame(&mut reader, COMMAND_BYTES).await? {
-                Some(Command::TogglePause) => meeting.pause_or_resume(handle),
+                Some(Command::TogglePause {
+                    was_paused,
+                    requested_at,
+                }) => {
+                    meeting.pause_or_resume(handle, was_paused, requested_at);
+                }
                 Some(Command::ResumeMicrophone) => meeting.resume_failed_microphone(handle),
                 Some(Command::QuickAction { action }) if has_answers => {
                     meeting.quick_action(action, handle);

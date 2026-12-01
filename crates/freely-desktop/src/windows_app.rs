@@ -1501,7 +1501,7 @@ impl SetupWindow {
                 cx.notify();
                 return;
             }
-            Meeting::start_isolated(revision, &desktop.runtime)
+            Ok(Meeting::start_isolated(revision, &desktop.runtime))
         } else if let Some(grant) = grant {
             Meeting::start_cloud(
                 capture,
@@ -1541,6 +1541,14 @@ impl SetupWindow {
                 context,
                 &desktop.runtime,
             )
+        };
+        let meeting = match meeting {
+            Ok(meeting) => meeting,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
         };
         drop(settings_lock);
         self.local_model_options_open = false;
@@ -1643,8 +1651,13 @@ impl SetupWindow {
                     if status.capture_started {
                         this.meeting_context_draft = None;
                     }
+                    if status.system_paused && !live.status.system_paused {
+                        if let Some(preview) = live.screen_control.retire() {
+                            let _ = window.drop_image(preview);
+                        }
+                    }
                     live.status = status;
-                    if !presentation::active_phase(live.status.phase) {
+                    if !presentation::can_present(&live.status) {
                         live.presentation.close(cx);
                     }
                     live.screen_control.check_live(
@@ -1812,7 +1825,10 @@ impl SetupWindow {
                 .as_ref()
                 .filter(|active| !active.cloud_speech_revoked)
             {
-                active.meeting.pause_or_resume(&desktop.runtime);
+                active.meeting.pause_or_resume(
+                    &desktop.runtime,
+                    active.status.phase == SessionPhase::Paused,
+                );
             }
         }
     }

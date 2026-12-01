@@ -243,6 +243,18 @@ child connects only to the verified local endpoint and uses the exact model.
 Record network evidence separately when claiming that the full meeting stayed
 offline, since the selected server controls its own activity.
 
+### Sleep and wake
+
+On a Windows 11 QA machine, record the available sleep states and exercise
+sleep and wake during capture with an answer in flight. Run this once with
+the direct session and once with the separate session. After wake, verify
+that both sources remain paused, old responses and screen approvals do not
+return, and Presentation stays closed. Resume explicitly and verify the
+same selected sources come back. Repeat with a session still preparing, and
+confirm the display-sharing lock stays active if it was already set.
+[Windows power notifications](https://learn.microsoft.com/en-us/windows/win32/api/powerbase/nf-powerbase-powerregistersuspendresumenotification) ·
+[Modern Standby and S3](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/modern-standby-vs-s3)
+
 PR CI uses the unsigned Package.ps1 mode to exercise packaging on hosted
 runners. Keep those outputs in the hosted test artifacts. Publish the files
 that passed acceptance only after the release has approval and has been merged.

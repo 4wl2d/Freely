@@ -1,5 +1,5 @@
 use super::{view::Style, LiveMeeting, SetupWindow};
-use freely_app::AnswerSlice;
+use freely_app::{AnswerSlice, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AnswerState, GenerationIdentity, SessionPhase};
 use freely_platform_win::screen_capture::{
     presentation_windows, PresentationUpdate, PresentationWindow, ScreenFrame,
@@ -104,11 +104,12 @@ impl Presentation {
     }
 }
 
-pub(super) fn active_phase(phase: SessionPhase) -> bool {
-    matches!(
-        phase,
-        SessionPhase::Running | SessionPhase::Recovering | SessionPhase::Paused
-    )
+pub(super) fn can_present(status: &SessionStatusSlice) -> bool {
+    !status.system_paused
+        && matches!(
+            status.phase,
+            SessionPhase::Running | SessionPhase::Recovering | SessionPhase::Paused
+        )
 }
 
 impl SetupWindow {
@@ -116,20 +117,15 @@ impl SetupWindow {
         if self.display_ui_hidden() {
             return None;
         }
-        self.desktop
-            .as_mut()?
-            .meeting
-            .as_mut()
-            .filter(|meeting| !meeting.confirm_end && !meeting.saving)
+        self.desktop.as_mut()?.meeting.as_mut().filter(|meeting| {
+            can_present(&meeting.status) && !meeting.confirm_end && !meeting.saving
+        })
     }
 
     pub(super) fn open_presentation_picker(&mut self, cx: &mut Context<Self>) {
         let Some(live) = self.presentation_meeting() else {
             return;
         };
-        if !active_phase(live.status.phase) {
-            return;
-        }
         let state = &mut live.presentation;
         state.revision = state.revision.wrapping_add(1);
         let (sources, error) = match presentation_windows() {
@@ -177,7 +173,7 @@ impl SetupWindow {
             return;
         };
         let current = live.meeting.slices().session_status.borrow();
-        if !active_phase(current.phase)
+        if !can_present(&current)
             || current.session_id.is_none()
             || current.session_id != live.status.session_id
         {

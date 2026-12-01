@@ -11,7 +11,7 @@ use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
 use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
 use super::meeting_context::{self, MeetingContextDraft};
-use super::presentation::{self, active_phase, completed_answer};
+use super::presentation::{self, can_present, completed_answer};
 use super::screen_context;
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
@@ -2388,7 +2388,7 @@ fn render_meeting(
                         }),
                 ),
         )
-        .when(active_phase(status.phase), |panel| {
+        .when(can_present(status), |panel| {
             panel.child(presentation::render_controls(live, style, cx))
         })
         .when(screen_context::active(status.phase), |panel| {

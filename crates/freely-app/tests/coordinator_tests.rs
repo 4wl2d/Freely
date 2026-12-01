@@ -2014,14 +2014,19 @@ async fn system_pause_closes_the_current_input_and_answer_until_explicit_resume(
     coordinator.pause_for_system_event().await;
     coordinator.pause_for_system_event().await;
     assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    assert!(coordinator.slices.session_status.borrow().system_paused);
     assert!(!ingress.is_accepting());
     assert!(capture.mic_ingress.lock().is_none());
     eventually(|| answer.is_closed()).await;
     coordinator.answer_now("Do not send this while paused", false, false);
     assert!(requests.try_recv().is_err());
 
-    coordinator.pause_or_resume();
+    coordinator.pause_or_resume_if(false);
+    assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    assert!(capture.mic_ingress.lock().is_none());
+    coordinator.pause_or_resume_if(true);
     eventually(|| capture.mic_ingress.lock().is_some()).await;
+    assert!(!coordinator.slices.session_status.borrow().system_paused);
     assert!(requests.try_recv().is_err());
     coordinator.stop().await;
 }
