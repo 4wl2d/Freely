@@ -84,7 +84,7 @@ impl Style {
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
         emphasis: bool,
-        apply: impl Fn(&mut SetupWindow, &mut Context<SetupWindow>) + Clone + 'static,
+        apply: impl Fn(&mut SetupWindow, &mut Context<SetupWindow>) + 'static,
     ) -> Stateful<Div> {
         self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
     }
@@ -95,9 +95,8 @@ impl Style {
         id: impl Into<ElementId>,
         text: impl Into<SharedString>,
         emphasis: bool,
-        apply: impl Fn(&mut SetupWindow, &mut Window, &mut Context<SetupWindow>) + Clone + 'static,
+        apply: impl Fn(&mut SetupWindow, &mut Window, &mut Context<SetupWindow>) + 'static,
     ) -> Stateful<Div> {
-        let key = apply.clone();
         div()
             .id(id)
             .tab_index(0)
@@ -111,19 +110,8 @@ impl Style {
             .hover(move |style| style.bg(rgb(self.canvas)))
             .focus(move |style| style.border_color(rgb(self.accent)).bg(rgb(self.canvas)))
             .child(text.into())
+            // GPUI invokes the focused element's click handler on Enter or Space.
             .on_click(cx.listener(move |this, _, window, cx| apply(this, window, cx)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.platform
-                    && !modifiers.shift
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    cx.stop_propagation();
-                    key(this, window, cx);
-                }
-            }))
     }
 
     fn source_name(self, source: AudioSource) -> &'static str {
