@@ -186,7 +186,7 @@ async fn expect_command(socket: &mut ServerSocket, expected: &str) {
     );
 }
 
-async fn send_turn(socket: &mut ServerSocket, transcript: &str, final_turn: bool) {
+async fn send_turn(socket: &mut ServerSocket, transcript: &str, final_turn: bool, formatted: bool) {
     send(
         socket,
         json!({
@@ -195,7 +195,7 @@ async fn send_turn(socket: &mut ServerSocket, transcript: &str, final_turn: bool
             "transcript": transcript,
             "utterance": if final_turn { transcript } else { "" },
             "end_of_turn": final_turn,
-            "turn_is_formatted": true,
+            "turn_is_formatted": formatted,
             "end_of_turn_confidence": if final_turn { 1.0 } else { 0.1 },
             "words": [{
                 "start": DECODED_START_MS,
@@ -232,6 +232,7 @@ async fn closed(socket: &mut ServerSocket) {
 async fn stream_batches_real_pcm_and_revises_the_same_timed_turn() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
+    let (observed_unformatted, wait_unformatted) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener).await;
         begin(&mut socket, MODEL).await;
@@ -245,9 +246,11 @@ async fn stream_batches_real_pcm_and_revises_the_same_timed_turn() {
             }),
         )
         .await;
-        send_turn(&mut socket, "проверка", false).await;
+        send_turn(&mut socket, "проверка", false, true).await;
         expect_command(&mut socket, "ForceEndpoint").await;
-        send_turn(&mut socket, "Проверка.", true).await;
+        send_turn(&mut socket, "проверка текста", true, false).await;
+        within(wait_unformatted).await.unwrap();
+        send_turn(&mut socket, "Проверка текста.", true, true).await;
         closed(&mut socket).await;
     });
 
@@ -263,16 +266,23 @@ async fn stream_batches_real_pcm_and_revises_the_same_timed_turn() {
     assert!((partial.start_time - CAPTURE_OFFSET - DECODED_START_MS as f64 / 1_000.0).abs() < 1e-6);
     assert!((partial.end_time - CAPTURE_OFFSET - DECODED_END_MS as f64 / 1_000.0).abs() < 1e-6);
     assert!(fixture.pipeline.finalize_utterance());
+    let TranscriptEvent::Upsert(unformatted) = within(fixture.events.recv()).await.unwrap() else {
+        panic!("expected the pending unformatted turn");
+    };
+    assert_eq!(unformatted.id, partial.id);
+    assert_eq!(unformatted.finality, TranscriptFinality::Partial);
+    assert!(unformatted.revision > partial.revision);
+    observed_unformatted.send(()).unwrap();
     let TranscriptEvent::Finalize(final_turn) = within(fixture.events.recv()).await.unwrap() else {
         panic!("expected a completed turn");
     };
-    assert_eq!(final_turn.text, "Проверка.");
+    assert_eq!(final_turn.text, "Проверка текста.");
     assert_eq!(final_turn.finality, TranscriptFinality::Final);
     assert_eq!(final_turn.id, partial.id);
     assert_eq!(final_turn.sequence, partial.sequence);
     assert_eq!(final_turn.start_time, partial.start_time);
     assert_eq!(final_turn.end_time, partial.end_time);
-    assert!(final_turn.revision > partial.revision);
+    assert!(final_turn.revision > unformatted.revision);
 
     fixture.stop().await;
     within(server).await.unwrap();
@@ -286,14 +296,14 @@ async fn capture_gap_reopens_with_only_new_audio_and_a_fresh_clock_origin() {
         let mut first = accept(&listener).await;
         begin(&mut first, MODEL).await;
         audio_packet(&mut first, [8192; 5]).await;
-        send_turn(&mut first, "раньше", false).await;
+        send_turn(&mut first, "раньше", false, true).await;
         expect_command(&mut first, "Terminate").await;
         finish(&mut first, 0.1).await;
 
         let mut second = accept(&listener).await;
         begin(&mut second, MODEL).await;
         audio_packet(&mut second, [-16384; 5]).await;
-        send_turn(&mut second, "Дальше.", true).await;
+        send_turn(&mut second, "Дальше.", true, true).await;
         closed(&mut second).await;
     });
 
@@ -373,6 +383,10 @@ async fn an_unexpected_effective_model_receives_no_audio() {
     fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
     within(fixture.worker).await.unwrap();
     assert!(fixture.pipeline.snapshot().cloud_failure.is_some());
+    let TranscriptEvent::Gap(gap) = fixture.events.try_recv().unwrap() else {
+        panic!("expected a decoding gap after the rejected connection");
+    };
+    assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
     assert!(fixture.events.try_recv().is_err());
     within(server).await.unwrap();
 }

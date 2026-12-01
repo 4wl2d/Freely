@@ -36,6 +36,7 @@ pub(super) struct Configuration {
 pub(super) struct Turn {
     turn_order: u64,
     end_of_turn: bool,
+    turn_is_formatted: bool,
     transcript: String,
     #[serde(default)]
     words: Vec<Word>,
@@ -73,6 +74,7 @@ impl Results {
         next_sequence: &mut u64,
     ) -> Result<Vec<TranscriptEvent>, CloudSpeechError> {
         let order = turn.turn_order;
+        let complete = turn.end_of_turn && turn.turn_is_formatted;
         if self.completed_order.is_some_and(|done| order <= done)
             || self
                 .pending
@@ -85,7 +87,7 @@ impl Results {
             return Err(CloudSpeechError::Protocol);
         }
         let empty = turn.transcript.trim().is_empty();
-        if empty && !turn.end_of_turn {
+        if empty && !complete {
             return Ok(Vec::new());
         }
         let bounds = if empty {
@@ -102,7 +104,7 @@ impl Results {
         {
             events.extend(self.retract());
         }
-        if turn.end_of_turn {
+        if complete {
             self.completed_order = Some(order);
         }
         let Some((start, end, confidence)) = bounds else {
@@ -112,14 +114,14 @@ impl Results {
         let end_time = (self.origin + end).max(0.0);
         if start_time >= end_time {
             // The capture can contain a short pre-roll from before the meeting starts.
-            if turn.end_of_turn {
+            if complete {
                 events.extend(self.retract());
             }
             return Ok(events);
         }
         let (id, sequence, revision) = match &self.pending {
             Some((_, previous)) => {
-                if !turn.end_of_turn
+                if !complete
                     && previous.text == turn.transcript
                     && previous.start_time == start_time
                     && previous.end_time == end_time
@@ -144,7 +146,7 @@ impl Results {
             end_time,
             text: turn.transcript,
             confidence,
-            finality: if turn.end_of_turn {
+            finality: if complete {
                 TranscriptFinality::Final
             } else {
                 TranscriptFinality::Partial
@@ -152,8 +154,8 @@ impl Results {
             revision,
         };
         // The vendor's smaller `utterance` events can occur mid-turn. Preserve the
-        // cumulative transcript and commit only once, at `end_of_turn`.
-        if turn.end_of_turn {
+        // cumulative transcript and commit only the final formatted message.
+        if complete {
             self.pending = None;
             events.push(TranscriptEvent::Finalize(segment));
         } else {
