@@ -19,6 +19,9 @@ tracing.workspace = true
 gpui.workspace = true
 raw-window-handle = "0.6"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 freely-app = { path = "../freely-app" }
 freely-storage = { path = "../freely-storage" }

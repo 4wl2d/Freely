@@ -149,6 +149,12 @@ fn parse_tokens(text: &str, blank_id: i32) -> Result<TdtVocabulary, SttError> {
     Ok(TdtVocabulary::from_map(tokens))
 }
 
+/// Initializes the same native runtime that loads the speech models.
+/// This does not require any model weights or start a capture session.
+pub fn verify_runtime() -> Result<(), SttError> {
+    shared_environment().map(|_| ())
+}
+
 fn shared_environment() -> Result<Environment, SttError> {
     // ort permits one process-wide environment. Release model sessions on unload and reuse
     // the environment for retries and future sessions.
