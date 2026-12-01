@@ -22,7 +22,9 @@ use tokio::sync::mpsc;
 use url::{Host, Url};
 
 mod azure;
-pub use azure::{AZURE_FAST_TRANSCRIPTION_PROFILE_ID, AZURE_FAST_TRANSCRIPTION_REGIONS};
+pub use azure::{
+    azure_fast_endpoint, AZURE_FAST_TRANSCRIPTION_PROFILE_ID, AZURE_FAST_TRANSCRIPTION_REGIONS,
+};
 
 #[cfg(test)]
 mod tests;

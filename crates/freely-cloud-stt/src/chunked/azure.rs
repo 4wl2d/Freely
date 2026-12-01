@@ -47,6 +47,21 @@ pub const AZURE_FAST_TRANSCRIPTION_REGIONS: &[&str] = &[
     "westus3",
 ];
 
+/// The exact HTTPS audio recipient for a supported public Azure region.
+pub fn azure_fast_endpoint(region: &str) -> Result<Url, CloudSpeechError> {
+    if !AZURE_FAST_TRANSCRIPTION_REGIONS.contains(&region) {
+        return Err(CloudSpeechError::Configuration);
+    }
+    let mut endpoint = Url::parse(&format!(
+        "https://{region}.api.cognitive.microsoft.com{TRANSCRIPTION_PATH}"
+    ))
+    .map_err(|_| CloudSpeechError::Configuration)?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("api-version", API_VERSION);
+    Ok(endpoint)
+}
+
 impl ChunkedSpeechRecognizer {
     /// Uses the exact selected public Azure region and one explicit speech
     /// locale. Sends completed audio windows and receives final results.
@@ -55,19 +70,9 @@ impl ChunkedSpeechRecognizer {
         locale: String,
         api_key: &str,
     ) -> Result<Self, CloudSpeechError> {
-        if !AZURE_FAST_TRANSCRIPTION_REGIONS.contains(&region) {
-            return Err(CloudSpeechError::Configuration);
-        }
-        let mut endpoint = Url::parse(&format!(
-            "https://{region}.api.cognitive.microsoft.com{TRANSCRIPTION_PATH}"
-        ))
-        .map_err(|_| CloudSpeechError::Configuration)?;
-        endpoint
-            .query_pairs_mut()
-            .append_pair("api-version", API_VERSION);
         Self::new(
             ChunkedSpeechProfile::AzureFast,
-            endpoint,
+            azure_fast_endpoint(region)?,
             AZURE_FAST_TRANSCRIPTION_PROFILE_ID.to_owned(),
             Some(locale),
             Some(api_key),
