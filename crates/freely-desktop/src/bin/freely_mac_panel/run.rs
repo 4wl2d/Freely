@@ -728,7 +728,6 @@ async fn serve(
                     cx.notify();
                 })?;
             }
-            Message::Command(_) => {}
             Message::IdleMenuLanguageChanged(language) if desktop && !session_running => {
                 drop(status_item.take());
                 status_item = Some(idle_status_item(mtm, send.clone(), Some(language)));
@@ -1325,6 +1324,7 @@ async fn serve(
                     cx.notify();
                 })?;
             }
+            Message::Command(_) => {}
             Message::ScreenContext(action) => {
                 let request = window.update(cx, |view, window, cx| {
                     if let ScreenPickerAction::OpenForRetry(generation) = &action {
