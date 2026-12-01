@@ -1,0 +1,473 @@
+use crate::credentials::{validate_credential, CredentialStoring};
+use crate::jobs::{RequestJobs, RequestOutput};
+use crate::openai::OpenAiError;
+use crate::sse::{ResponsesStreamDecoder, SseParser};
+use crate::types::{LlmError, LlmEvent, LlmEventStream, LlmRequest, SharedRequestBudget, XaiError};
+use chrono::{DateTime, Utc};
+use freely_diag::{
+    DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
+};
+use parking_lot::Mutex;
+use rand::Rng;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponsesProtocol {
+    Xai,
+    OpenAi,
+}
+
+impl ResponsesProtocol {
+    fn scope_error(self, error: LlmError) -> LlmError {
+        match (self, error) {
+            (Self::OpenAi, LlmError::Xai(error)) => OpenAiError::from_transport(error).into(),
+            (_, error) => error,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ResponsesHttpConfiguration {
+    pub(crate) endpoint: String,
+    pub(crate) first_output_timeout: Duration,
+    pub(crate) inactivity_timeout: Duration,
+    pub(crate) normal_deadline: Duration,
+    pub(crate) detailed_deadline: Duration,
+    pub(crate) max_retries: usize,
+    pub(crate) request_starts_per_minute: usize,
+}
+
+pub(crate) struct ResponsesHttp {
+    execution: ResponsesHttpExecution,
+    jobs: RequestJobs,
+}
+
+#[derive(Clone)]
+struct ResponsesHttpExecution {
+    client: reqwest::Client,
+    configuration: ResponsesHttpConfiguration,
+    budget: Arc<SharedRequestBudget>,
+    starts: Arc<Mutex<Vec<Instant>>>,
+    protocol: ResponsesProtocol,
+}
+
+impl ResponsesHttp {
+    pub(crate) fn new(
+        configuration: ResponsesHttpConfiguration,
+        budget: Arc<SharedRequestBudget>,
+        protocol: ResponsesProtocol,
+    ) -> Self {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(2);
+        if protocol == ResponsesProtocol::OpenAi {
+            builder = builder.retry(reqwest::retry::never());
+        }
+        Self {
+            execution: ResponsesHttpExecution {
+                client: builder.build().expect("build rustls http2 client"),
+                configuration,
+                budget,
+                starts: Arc::default(),
+                protocol,
+            },
+            jobs: RequestJobs::default(),
+        }
+    }
+
+    pub(crate) fn admission_epoch(&self) -> Result<u64, LlmError> {
+        self.jobs
+            .admission_epoch()
+            .map_err(|error| self.execution.protocol.scope_error(error))
+    }
+
+    pub(crate) fn stream(
+        &self,
+        epoch: u64,
+        request: &LlmRequest,
+        body: Vec<u8>,
+        authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
+    ) -> Result<LlmEventStream, LlmError> {
+        let execution = self.execution.clone();
+        let detailed = request.detailed;
+        let scope = DiagnosticScope {
+            session: request.diagnostic_session_id,
+            request: Some(request.diagnostic_request_id),
+            source: None,
+        };
+        let protocol = execution.protocol;
+        self.jobs
+            .spawn(epoch, move |output| async move {
+                let started = Instant::now();
+                let result = tokio::select! {
+                    biased;
+                    _ = output.cancelled() => Err(LlmError::Cancelled),
+                    result = async {
+                        let bearer = authenticate.await?;
+                        execution.perform(body, &bearer, detailed, &scope, &output).await
+                    } => result,
+                }
+                .map_err(|error| protocol.scope_error(error));
+                execution.record_result(&scope, &result, started.elapsed());
+                result
+            })
+            .map_err(|error| protocol.scope_error(error))
+    }
+
+    pub(crate) async fn cancel_all(&self) {
+        self.jobs.cancel_all().await;
+    }
+}
+
+pub(crate) async fn load_api_key(store: Arc<dyn CredentialStoring>) -> Result<String, XaiError> {
+    let key = tokio::task::spawn_blocking(move || store.load())
+        .await
+        .map_err(|_| XaiError::MissingCredential)?
+        .map_err(|_| XaiError::MissingCredential)?
+        .ok_or(XaiError::MissingCredential)?;
+    validate_credential(&key)
+        .map(str::to_owned)
+        .map_err(|_| XaiError::MissingCredential)
+}
+
+struct StreamProgress {
+    began: Instant,
+    last_activity: Instant,
+    has_first_output: bool,
+    emitted_text: bool,
+}
+
+impl StreamProgress {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            began: now,
+            last_activity: now,
+            has_first_output: false,
+            emitted_text: false,
+        }
+    }
+
+    fn activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn text(&mut self, text: &str) {
+        self.emitted_text = true;
+        if !text.trim().is_empty() {
+            self.has_first_output = true;
+        }
+    }
+
+    fn watchdog(
+        &self,
+        deadline: Instant,
+        config: &ResponsesHttpConfiguration,
+    ) -> (Instant, XaiError) {
+        let mut result = (deadline, XaiError::DeadlineExceeded);
+        if let Some(inactive) = self.last_activity.checked_add(config.inactivity_timeout) {
+            if inactive < result.0 {
+                result = (inactive, XaiError::InactivityTimeout);
+            }
+        }
+        if !self.has_first_output {
+            if let Some(first) = self.began.checked_add(config.first_output_timeout) {
+                if first < result.0 {
+                    result = (first, XaiError::FirstOutputTimeout);
+                }
+            }
+        }
+        result
+    }
+}
+
+pub(crate) fn http_error(status: u16, retry_after: Option<&str>, now: DateTime<Utc>) -> XaiError {
+    match status {
+        401 | 403 => XaiError::Unauthorized { status },
+        429 => XaiError::RateLimited {
+            retry_after: parse_retry_after(retry_after, now),
+        },
+        500..=599 => XaiError::Server { status },
+        _ => XaiError::Rejected { status },
+    }
+}
+
+pub(crate) fn parse_retry_after(value: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
+    let value = value?.trim();
+    if let Ok(secs) = value.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(secs.min(86_400.0));
+        }
+        return None;
+    }
+    let parsed = DateTime::parse_from_rfc2822(value)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))?;
+    let diff = (parsed - now).num_milliseconds() as f64 / 1000.0;
+    Some(diff.clamp(0.0, 86_400.0))
+}
+
+pub(crate) fn is_retryable(error: &XaiError) -> bool {
+    matches!(
+        error,
+        XaiError::Server { .. }
+            | XaiError::Network
+            | XaiError::RateLimited { .. }
+            | XaiError::FirstOutputTimeout
+            | XaiError::InactivityTimeout
+    )
+}
+
+pub(crate) fn retry_delay(failure: &XaiError, attempt: usize, jitter: f64) -> f64 {
+    let base = 2.0_f64.powi(attempt as i32).min(4.0) * jitter.clamp(0.8, 1.2);
+    if let XaiError::RateLimited { retry_after } = failure {
+        return retry_after.unwrap_or(2.0).max(base);
+    }
+    base
+}
+
+fn redact_reqwest(err: reqwest::Error) -> XaiError {
+    if err.is_timeout() {
+        XaiError::InactivityTimeout
+    } else if err.is_connect() {
+        XaiError::Offline
+    } else {
+        XaiError::Network
+    }
+}
+
+impl ResponsesHttpExecution {
+    async fn perform(
+        &self,
+        body: Vec<u8>,
+        credential: &str,
+        detailed: bool,
+        scope: &DiagnosticScope,
+        output: &RequestOutput,
+    ) -> Result<(), LlmError> {
+        let config = &self.configuration;
+        let limit = if detailed {
+            config.detailed_deadline
+        } else {
+            config.normal_deadline
+        };
+        let deadline = Instant::now()
+            .checked_add(limit)
+            .ok_or(XaiError::InvalidConfiguration)?;
+        let template = self
+            .client
+            .post(&config.endpoint)
+            .bearer_auth(credential)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-store")
+            .body(body);
+
+        for attempt in 0..=config.max_retries {
+            output.check_cancelled()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(XaiError::DeadlineExceeded.into());
+            }
+            {
+                let mut starts = self.starts.lock();
+                starts
+                    .retain(|time| now.saturating_duration_since(*time) < Duration::from_secs(60));
+                if starts.len() >= config.request_starts_per_minute {
+                    return Err(XaiError::LocalRateLimited.into());
+                }
+                self.budget.acquire()?;
+                starts.push(now);
+            }
+
+            let mut progress = StreamProgress::new();
+            freely_diag::record(
+                DiagnosticName::RequestStarted,
+                DiagnosticLevel::Info,
+                scope.clone(),
+                &[(DiagnosticField::Attempt, DiagnosticValue::int(attempt + 1))],
+                None,
+            );
+
+            let request = template.try_clone().ok_or(XaiError::InvalidConfiguration)?;
+            let err = match self
+                .attempt(request, output, deadline, &mut progress, scope)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(LlmError::Xai(err)) => err,
+                Err(other) => return Err(other),
+            };
+            if let XaiError::RateLimited { retry_after } = err {
+                self.budget.backoff(retry_after.unwrap_or(2.0));
+            }
+            if progress.emitted_text || attempt == config.max_retries || !is_retryable(&err) {
+                return Err(err.into());
+            }
+            let jitter: f64 = rand::rng().random_range(0.8..=1.2);
+            let delay = retry_delay(&err, attempt, jitter);
+            let delay_duration = Duration::from_secs_f64(delay);
+            if delay_duration >= deadline.saturating_duration_since(Instant::now()) {
+                return Err(err.into());
+            }
+            freely_diag::record(
+                DiagnosticName::RequestRetry,
+                DiagnosticLevel::Warning,
+                scope.clone(),
+                &[
+                    (DiagnosticField::Attempt, DiagnosticValue::int(attempt + 1)),
+                    (
+                        DiagnosticField::DelaySeconds,
+                        DiagnosticValue::number(delay),
+                    ),
+                    (
+                        DiagnosticField::Failure,
+                        DiagnosticValue::failure(LlmError::Xai(err).classified_failure()),
+                    ),
+                ],
+                None,
+            );
+            output.emit(LlmEvent::RetryScheduled {
+                attempt: attempt + 1,
+                delay_seconds: delay,
+            })?;
+            tokio::time::sleep(delay_duration).await;
+        }
+        Ok(())
+    }
+
+    async fn attempt(
+        &self,
+        request: reqwest::RequestBuilder,
+        output: &RequestOutput,
+        deadline: Instant,
+        progress: &mut StreamProgress,
+        scope: &DiagnosticScope,
+    ) -> Result<(), LlmError> {
+        let config = &self.configuration;
+        let (limit, timeout) = progress.watchdog(deadline, config);
+        let mut response = timeout_at(limit, request.send())
+            .await
+            .map_err(|_| timeout)?
+            .map_err(redact_reqwest)?;
+        let status = response.status().as_u16();
+        freely_diag::record(
+            DiagnosticName::ResponseReceived,
+            DiagnosticLevel::Info,
+            scope.clone(),
+            &[(DiagnosticField::HttpStatus, DiagnosticValue::int(status))],
+            None,
+        );
+        if !response.status().is_success() {
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok());
+            return Err(http_error(status, retry_after, Utc::now()).into());
+        }
+        let valid_content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        if !valid_content_type {
+            return Err(XaiError::MalformedStream.into());
+        }
+        if self.protocol == ResponsesProtocol::Xai {
+            let zero_data_retention = response
+                .headers()
+                .get("x-zero-data-retention")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| match value.to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                });
+            output.emit(LlmEvent::ProviderPrivacy {
+                zero_data_retention,
+            })?;
+        }
+
+        let mut parser = SseParser::default();
+        let mut decoder = ResponsesStreamDecoder::default();
+        let mut total_bytes = 0;
+        let mut answer_bytes = 0;
+        loop {
+            let (limit, timeout) = progress.watchdog(deadline, config);
+            let chunk = timeout_at(limit, response.chunk())
+                .await
+                .map_err(|_| timeout)?
+                .map_err(redact_reqwest)?;
+            let Some(chunk) = chunk else { break };
+            output.check_cancelled()?;
+            for byte in chunk {
+                total_bytes += 1;
+                if total_bytes > 4 * 1_024 * 1_024 {
+                    return Err(XaiError::MalformedStream.into());
+                }
+                let event = parser.append_byte(byte)?;
+                if matches!(byte, b'\n' | b'\r') {
+                    progress.activity();
+                }
+                if let Some(event) = event {
+                    for decoded in decoder.decode(&event)? {
+                        if let LlmEvent::TextDelta(text) = &decoded {
+                            if self.protocol == ResponsesProtocol::OpenAi {
+                                answer_bytes += text.len();
+                                if answer_bytes > 128 * 1_024 {
+                                    return Err(XaiError::OutputBufferOverflow.into());
+                                }
+                            }
+                            progress.text(text);
+                        }
+                        output.emit(decoded)?;
+                    }
+                    if decoder.is_terminal() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        parser.finish()?;
+        Err(XaiError::EarlyEof.into())
+    }
+
+    fn record_result(
+        &self,
+        scope: &DiagnosticScope,
+        result: &Result<(), LlmError>,
+        elapsed: Duration,
+    ) {
+        let (name, level, fields) = match result {
+            Ok(()) => (
+                DiagnosticName::RequestFinished,
+                DiagnosticLevel::Info,
+                vec![],
+            ),
+            Err(LlmError::Cancelled) => (
+                DiagnosticName::RequestCancelled,
+                DiagnosticLevel::Info,
+                vec![],
+            ),
+            Err(error) => (
+                DiagnosticName::RequestFailed,
+                DiagnosticLevel::Error,
+                vec![(
+                    DiagnosticField::Failure,
+                    DiagnosticValue::failure(error.classified_failure()),
+                )],
+            ),
+        };
+        freely_diag::record(
+            name,
+            level,
+            scope.clone(),
+            &fields,
+            Some(elapsed.as_secs_f64()),
+        );
+    }
+}

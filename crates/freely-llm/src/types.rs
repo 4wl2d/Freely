@@ -1,4 +1,5 @@
 use crate::oauth::OAuthError;
+use crate::openai::OpenAiError;
 use freely_storage::XaiReasoningEffort;
 use parking_lot::Mutex;
 use std::future::Future;
@@ -236,6 +237,8 @@ pub enum LlmError {
     #[error(transparent)]
     Xai(#[from] XaiError),
     #[error(transparent)]
+    OpenAi(#[from] OpenAiError),
+    #[error(transparent)]
     GrokBuild(#[from] GrokBuildError),
     #[error(transparent)]
     OAuth(#[from] OAuthError),
@@ -248,6 +251,7 @@ impl LlmError {
         use freely_diag::ClassifiedFailure as Cf;
         match self {
             Self::Cancelled => Cf::Cancelled,
+            Self::OpenAi(_) => Cf::OpenAiRequestFailed,
             Self::Xai(e) => match e {
                 XaiError::Unauthorized { status } => Cf::XaiUnauthorized(*status),
                 XaiError::Server { status } => Cf::XaiServer(*status),

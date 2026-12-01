@@ -1,4 +1,4 @@
-use crate::types::{LlmImageFormat, LlmRequest, XaiConfiguration, XaiError};
+use crate::types::{LlmImage, LlmImageFormat, LlmRequest, XaiConfiguration, XaiError};
 use base64::Engine as _;
 use freely_storage::XaiReasoningEffort;
 use serde::Serialize;
@@ -44,6 +44,42 @@ pub struct InputPart {
     pub detail: Option<&'static str>,
 }
 
+impl InputMessage {
+    pub(crate) fn user(request: &LlmRequest, image_detail: &'static str) -> Self {
+        let mut parts = vec![InputPart {
+            kind: "input_text",
+            text: Some(request.selected_context.clone()),
+            image_url: None,
+            detail: None,
+        }];
+        if let Some(image) = &request.image {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+            parts.push(InputPart {
+                kind: "input_image",
+                text: None,
+                image_url: Some(format!("data:{};base64,{b64}", image.format.mime_type())),
+                detail: Some(image_detail),
+            });
+        }
+        Self {
+            role: "user",
+            content: InputContent::Parts(parts),
+        }
+    }
+}
+
+pub(crate) fn valid_inline_image(image: &LlmImage) -> bool {
+    const PNG_SIGNATURE: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+    const JPEG_SIGNATURE: &[u8] = &[255, 216, 255];
+    let signature = match image.format {
+        LlmImageFormat::Png => PNG_SIGNATURE,
+        LlmImageFormat::Jpeg => JPEG_SIGNATURE,
+    };
+    image.bytes.starts_with(signature)
+        && image.bytes.len() <= 5 * 1_024 * 1_024
+        && image.estimated_tokens > 0
+}
+
 impl ResponsesRequest {
     pub(crate) fn validate(
         request: &LlmRequest,
@@ -87,37 +123,18 @@ impl ResponsesRequest {
             return Err(XaiError::ContextTooLarge);
         }
 
-        if let Some(ref img) = request.image {
-            let sig_ok = match img.format {
-                LlmImageFormat::Png => img.bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]),
-                LlmImageFormat::Jpeg => img.bytes.starts_with(&[255, 216, 255]),
-            };
-            if !sig_ok || img.bytes.len() > 5 * 1_024 * 1_024 || img.estimated_tokens == 0 {
-                return Err(XaiError::InvalidImage);
-            }
+        if request
+            .image
+            .as_ref()
+            .is_some_and(|image| !valid_inline_image(image))
+        {
+            return Err(XaiError::InvalidImage);
         }
         Ok(output_tokens)
     }
 
     pub fn build(request: &LlmRequest, config: &XaiConfiguration) -> Result<Self, XaiError> {
         let output_tokens = Self::validate(request, config)?;
-        let mut parts = vec![InputPart {
-            kind: "input_text",
-            text: Some(request.selected_context.clone()),
-            image_url: None,
-            detail: None,
-        }];
-
-        if let Some(ref img) = request.image {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
-            parts.push(InputPart {
-                kind: "input_image",
-                text: None,
-                image_url: Some(format!("data:{};base64,{b64}", img.format.mime_type())),
-                detail: Some("high"),
-            });
-        }
-
         Ok(Self {
             model: config.model.clone(),
             stream: true,
@@ -132,10 +149,7 @@ impl ResponsesRequest {
                     role: "system",
                     content: InputContent::Text(request.trusted_instructions.clone()),
                 },
-                InputMessage {
-                    role: "user",
-                    content: InputContent::Parts(parts),
-                },
+                InputMessage::user(request, "high"),
             ],
         })
     }
