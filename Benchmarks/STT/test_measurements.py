@@ -4,12 +4,49 @@ import tempfile
 from pathlib import Path
 from analyze import edit_distance, words, percentile, summarize
 from aligned_latency import measure
-from text_metrics import technical_tokens, recognizes_tail
+from endpoint_analyze import score
+from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
 
 class MeasurementTests(unittest.TestCase):
     def test_word_error_rate_counts_insert_delete_and_substitute(self):
         self.assertEqual(edit_distance(['one', 'two', 'three'], ['one', 'four', 'five', 'six']), 3)
         self.assertEqual(words("API, don't pre-annotate."), ['api', "don't", 'pre', 'annotate'])
+
+    def test_unicode_word_profile_keeps_both_scripts_and_composes_cyrillic_marks(self):
+        self.assertEqual(
+            words("Проверьте е\u0308лку, май, маи\u0306 и API_v2—don’t.", word_profile=UNICODE_WORD_PROFILE),
+            ['проверьте', 'ёлку', 'май', 'май', 'и', 'api', 'v2', "don't"],
+        )
+        self.assertNotEqual(
+            words('ёлка', word_profile=UNICODE_WORD_PROFILE),
+            words('елка', word_profile=UNICODE_WORD_PROFILE),
+        )
+
+    def test_unicode_wer_counts_cyrillic_errors_and_detects_an_incorrect_mixed_question_tail(self):
+        reference = 'Кто обновит API сегодня?'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'run.jsonl'
+            rows = [
+                {'event': 'final', 'engine': 'test', 'source': 'localUser', 'completeFixture': True,
+                 'reference': reference, 'text': 'Кто обновит API завтра?', 'duration': 1,
+                 'sourceEnd': 1, 'windowStart': 0, 'reason': 'silence', 'decoded': True},
+                {'event': 'questionFinal', 'source': 'localUser', 'recognizedTail': True,
+                 'questionReference': reference, 'sourceEnd': 1, 'questionEnd': 1},
+                {'event': 'end', 'engine': 'test', 'source': 'localUser', 'reference': reference,
+                 'paced': False, 'audioSeconds': 1, 'frames20ms': 50, 'vadCPUSeconds': 0,
+                 'annotatedQuestionCount': 1},
+            ]
+            path.write_text('\n'.join(json.dumps(row, ensure_ascii=False) for row in rows), encoding='utf-8')
+            dense = summarize(path, word_profile=UNICODE_WORD_PROFILE)
+            endpoint, = score(path, word_profile=UNICODE_WORD_PROFILE)
+            for report in (dense, endpoint):
+                self.assertEqual(report['metricVersion'], 3)
+                self.assertEqual(report['referenceWords'], 4)
+                self.assertEqual(report['wordErrors'], 1)
+                self.assertEqual(report['WER'], .25)
+            self.assertEqual(endpoint['questionTailsRecognized'], 0)
+            self.assertEqual(summarize(path)['WER'], 0)
+            self.assertEqual(score(path)[0]['WER'], 0)
 
     def test_late_revision_does_not_rewrite_first_correct_latency(self):
         corpus = [{'id': 'f', 'sourceStart': 100, 'words': [
