@@ -209,7 +209,7 @@ fn print_window_pixel(window: HWND) -> Option<u32> {
             if previous.is_invalid() {
                 None
             } else {
-                let flags = PW_CLIENTONLY | PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT);
+                let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
                 let observed = PrintWindow(window, copy, flags)
                     .as_bool()
                     .then(|| read_pixel(copy, sample_point(client)))
