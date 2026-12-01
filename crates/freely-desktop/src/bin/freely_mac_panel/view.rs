@@ -1,3 +1,4 @@
+use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
@@ -5,7 +6,7 @@ use freely_mac_host::protocol::{
     MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, SessionSnapshot, ShellAction,
     TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
-use freely_storage::LocalAnswerSettings;
+use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
     Stateful, Window,
@@ -25,6 +26,7 @@ pub struct PanelView {
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
+    pub(super) api_answers: Option<ApiAnswers>,
     end_confirmation: Option<EndConfirmation>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
@@ -37,6 +39,7 @@ impl PanelView {
         session_running: bool,
         preparation: Option<Preparation>,
         local_answer: Option<LocalAnswerSettings>,
+        api_answer: Option<ApiAnswerSettings>,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -49,6 +52,7 @@ impl PanelView {
             local_answers: preparation
                 .as_ref()
                 .map(|_| LocalAnswers::new(local_answer)),
+            api_answers: preparation.as_ref().map(|_| ApiAnswers::new(api_answer)),
             preparation,
             end_confirmation: None,
             scroll,
@@ -293,7 +297,10 @@ impl Render for PanelView {
             });
         let tr = |english, russian| text(language, english, russian);
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
-        let status = if answer_settings.is_some() {
+        let api_settings = self.api_answers.as_ref().filter(|api| api.open);
+        let status = if api_settings.is_some() {
+            tr("API answer models", "Модели ответов через API").into()
+        } else if answer_settings.is_some() {
             tr("Local answer models", "Локальные модели ответов").into()
         } else if let Some(update) = self.probe_tick {
             format!("Passive update {update}/100")
@@ -316,7 +323,10 @@ impl Render for PanelView {
                 header.child(timer)
             })
             .when(
-                self.preparation.is_some() && !self.session_running && answer_settings.is_none(),
+                self.preparation.is_some()
+                    && !self.session_running
+                    && answer_settings.is_none()
+                    && api_settings.is_none(),
                 |header| {
                     header.child(self.action(
                         "enable-shortcuts",
@@ -338,6 +348,9 @@ impl Render for PanelView {
             .text_color(rgb(0xf2f4f8))
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
+            if let Some(api) = api_settings {
+                return panel.child(api_answers::render(api, language, cx));
+            }
             if let Some(local) = answer_settings {
                 return panel.child(local_answers::render(local, language, cx));
             }

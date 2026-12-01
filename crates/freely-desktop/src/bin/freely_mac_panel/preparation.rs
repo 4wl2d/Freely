@@ -1,3 +1,4 @@
+use super::api_answers::Action as ApiAnswerAction;
 use super::local_answers::{profile_name, Action as LocalAnswerAction};
 use super::model::{ModelPreparation, ModelState};
 use crate::run::Message;
@@ -166,11 +167,23 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
             "Freely transcribes the sources you select on this Mac. Capture starts when you start the meeting. macOS may ask for permission.",
             "Freely расшифровывает выбранные источники на этом Mac. Захват начнётся после запуска встречи. macOS может запросить разрешения.",
         )))
-        .when_some(view.local_answers.as_ref().and_then(|local| local.saved.as_ref()), |body, selected| {
+        .when(view.answer_settings_require_reload(), |body| body.child(div().text_sm().child(tr(
+            "Hide and reopen Freely to confirm the saved answer connection before starting.",
+            "Скройте и снова откройте Freely, чтобы подтвердить подключение перед встречей.",
+        ))))
+        .when_some(view.local_answers.as_ref().filter(|_| !view.answer_settings_require_reload()).and_then(|local| local.saved.as_ref()), |body, selected| {
             body.child(div().text_sm().child(format!(
                 "{} · {} · {}",
                 tr("Answer model", "Модель ответов"),
                 profile_name(selected.profile),
+                selected.model,
+            )))
+        })
+        .when_some(view.api_answers.as_ref().filter(|api| !api.requires_reload()).and_then(|api| api.saved.as_ref()), |body, selected| {
+            body.child(div().text_sm().child(format!(
+                "{} · {} · {}",
+                tr("Answer model", "Модель ответов"),
+                selected.provider.label(),
                 selected.model,
             )))
         })
@@ -216,6 +229,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
             div()
                 .flex()
                 .flex_none()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(option("refresh-sources", tr("Refresh sources", "Обновить источники"), false).on_click(
@@ -229,18 +243,19 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .child(div().flex_1())
                 .child(option(
                     "open-local-answers",
-                    if view.local_answers.as_ref().is_some_and(|local| local.saved.is_some()) {
-                        tr("Answer model", "Модель ответов")
-                    } else {
-                        tr("Connect AI", "Подключить ИИ")
-                    },
+                    tr("Local AI", "Локальный ИИ"),
                     false,
                 ).on_click(
                     cx.listener(|view, _, _, _| {
                         let _ = view.send.send(Message::LocalAnswer(LocalAnswerAction::Open));
                     }),
                 ))
-                .child(if prep.can_start() {
+                .child(option("open-api-answers", tr("API key", "Ключ API"), false).on_click(
+                    cx.listener(|view, _, _, _| {
+                        let _ = view.send.send(Message::ApiAnswer(ApiAnswerAction::Open));
+                    }),
+                ))
+                .child(if prep.can_start() && !view.answer_settings_require_reload() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.start_prepared();
@@ -560,7 +575,16 @@ pub(super) fn option(
 }
 
 impl PanelView {
+    fn answer_settings_require_reload(&self) -> bool {
+        self.api_answers
+            .as_ref()
+            .is_some_and(|api| api.requires_reload())
+    }
+
     fn start_prepared(&mut self) {
+        if self.answer_settings_require_reload() {
+            return;
+        }
         if let Some(prep) = &mut self.preparation {
             if prep.can_start() {
                 prep.submitting = true;

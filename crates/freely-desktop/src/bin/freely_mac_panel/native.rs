@@ -1,4 +1,5 @@
 use super::{Message, EDITOR_HEIGHT};
+use crate::api_key_field::ApiKeyField;
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::preparation::text;
 use anyhow::{bail, ensure, Context as _};
@@ -31,6 +32,7 @@ pub struct NativePanel {
     pub window: Retained<NSWindow>,
     pub question: QuestionInput,
     local_answer_endpoint: Option<Retained<NSTextField>>,
+    api_key: Option<ApiKeyField>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -71,6 +73,16 @@ impl NativePanel {
         );
         question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
         let local_answer_endpoint = desktop.then(|| install_endpoint(&content, view, mtm));
+        let api_key = desktop.then(|| {
+            ApiKeyField::install(
+                &content,
+                view,
+                mtm,
+                NSPoint::new(MARGIN + ENDPOINT_LABEL_WIDTH as f64, ENDPOINT_TOP),
+                MARGIN,
+                ENDPOINT_FIELD_HEIGHT as f64,
+            )
+        });
 
         let previous_frontmost = Rc::new(Cell::new(None));
         let editor_visible = Rc::new(Cell::new(true));
@@ -78,7 +90,10 @@ impl NativePanel {
         let local_monitor = install_local_monitor(
             &window,
             view,
-            local_answer_endpoint.as_deref(),
+            [
+                local_answer_endpoint.as_deref(),
+                api_key.as_ref().map(ApiKeyField::control),
+            ],
             mtm,
             previous_frontmost.clone(),
             editor_visible.clone(),
@@ -89,6 +104,7 @@ impl NativePanel {
             window,
             question,
             local_answer_endpoint,
+            api_key,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -158,7 +174,33 @@ impl NativePanel {
         }
     }
 
+    pub fn show_api_key(&self, visible: bool) {
+        if let Some(field) = &self.api_key {
+            field.set_visible(visible);
+        }
+    }
+
+    pub fn label_api_key(&self, label: &str) {
+        if let Some(field) = &self.api_key {
+            field.set_labels(label, label);
+        }
+    }
+
+    pub fn focus_api_key(&self) {
+        if let Some(field) = &self.api_key {
+            field.focus();
+        }
+    }
+
+    pub fn read_and_clear_api_key(&self) -> String {
+        self.api_key
+            .as_ref()
+            .map(ApiKeyField::read_and_clear)
+            .unwrap_or_default()
+    }
+
     pub fn hide(&self) -> anyhow::Result<()> {
+        self.show_api_key(false);
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
@@ -224,7 +266,7 @@ fn install_endpoint(
 fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
-    endpoint: Option<&NSTextField>,
+    fields: [Option<&NSTextField>; 2],
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,
@@ -232,7 +274,7 @@ fn install_local_monitor(
 ) -> Option<Retained<AnyObject>> {
     let window = Weak::new(window);
     let gpui_view = Weak::new(gpui_view);
-    let endpoint = endpoint.map(Weak::new);
+    let fields = fields.map(|field| field.map(Weak::new));
     let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
         // AppKit delivers a live NSEvent on the main thread.
         let native = unsafe { event.as_ref() };
@@ -246,17 +288,21 @@ fn install_local_monitor(
         if native.r#type() == NSEventType::LeftMouseDown {
             remember_frontmost(&previous_frontmost);
             if !editor_visible.get() {
-                let field = endpoint.as_ref().and_then(Weak::load).filter(|field| {
-                    if field.isHidden() || !field.isEditable() {
-                        return false;
-                    }
-                    let point = field.convertPoint_fromView(native.locationInWindow(), None);
-                    let size = field.bounds().size;
-                    point.x >= 0.0
-                        && point.x < size.width
-                        && point.y >= 0.0
-                        && point.y < size.height
-                });
+                let field = fields
+                    .iter()
+                    .flatten()
+                    .filter_map(Weak::load)
+                    .find(|field| {
+                        if field.isHidden() || !field.isEditable() {
+                            return false;
+                        }
+                        let point = field.convertPoint_fromView(native.locationInWindow(), None);
+                        let size = field.bounds().size;
+                        point.x >= 0.0
+                            && point.x < size.width
+                            && point.y >= 0.0
+                            && point.y < size.height
+                    });
                 window.makeKeyWindow();
                 if let Some(field) = field {
                     window.makeFirstResponder(Some(&field));

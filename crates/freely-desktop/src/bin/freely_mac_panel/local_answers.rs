@@ -37,6 +37,7 @@ enum Status {
     Verifying,
     Saving,
     DurabilityWarning,
+    CredentialRetirementWarning,
     Error(String),
 }
 
@@ -283,12 +284,15 @@ impl LocalAnswers {
         &mut self,
         result: Result<LocalAnswerSettingsUpdate, String>,
         panel: &NativePanel,
+        retirement_failed: bool,
     ) {
         match result {
             Ok(update) => {
                 self.saved = update.saved;
                 self.status = if update.durability_warning {
                     Status::DurabilityWarning
+                } else if retirement_failed {
+                    Status::CredentialRetirementWarning
                 } else {
                     Status::Idle
                 };
@@ -352,6 +356,10 @@ pub(super) fn render(
         Status::DurabilityWarning => Some(tr(
             "The selection changed, but the disk could not confirm the save.",
             "Выбор применён. Диск не подтвердил запись настроек.",
+        )),
+        Status::CredentialRetirementWarning => Some(tr(
+            "The local model was saved. The unused API key could not be removed from Keychain.",
+            "Локальная модель сохранена. Не удалось удалить отключённый ключ API из Связки ключей.",
         )),
         Status::Error(error) => Some(error.as_str()),
     };

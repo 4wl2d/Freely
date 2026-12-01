@@ -35,6 +35,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_RETRY: Duration = Duration::from_millis(50);
 const ANSWER_SETTINGS_UNAVAILABLE: &str =
     "Return to meeting preparation before changing the answer model.";
+const ANSWER_SETTINGS_UNCONFIRMED: &str =
+    "Hide and reopen Freely to confirm the saved answer connection before starting.";
 
 enum Event {
     Request(Request, UnixStream),
@@ -93,6 +95,7 @@ struct Host {
     desktop_settings: Option<DesktopSettingsStore>,
     local_answer_result: Option<Result<LocalAnswerSettingsUpdate, String>>,
     api_answer_result: Option<Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>>,
+    answer_settings_unconfirmed: bool,
     ui_revision: u64,
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
@@ -131,6 +134,7 @@ impl Host {
             desktop_settings,
             local_answer_result: None,
             api_answer_result: None,
+            answer_settings_unconfirmed: false,
             ui_revision: 0,
             share_replies: Vec::new(),
             revision: 0,
@@ -499,6 +503,11 @@ impl Host {
         {
             return;
         }
+        if self.answer_settings_unconfirmed {
+            self.session_snapshot.error = Some(ANSWER_SETTINGS_UNCONFIRMED.into());
+            self.session_changed = true;
+            return;
+        }
         let Some(store) = self.desktop_settings.as_ref() else {
             return;
         };
@@ -515,6 +524,7 @@ impl Host {
             !self.quitting
                 && !self.start_session
                 && self.session.is_none()
+                && !self.answer_settings_unconfirmed
                 && self.shell.display_share() == DisplayShare::Inactive
         })
     }
@@ -536,6 +546,12 @@ impl Host {
                 ANSWER_SETTINGS_UNAVAILABLE.into(),
             ))
         };
+        if matches!(
+            &result,
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_))
+        ) {
+            self.answer_settings_unconfirmed = true;
+        }
         self.api_answer_result = Some(result);
     }
 
@@ -804,7 +820,13 @@ impl Host {
             .desktop_settings
             .as_ref()
             .map(|store| match store.read_existing() {
-                Ok(settings) => settings,
+                Ok(settings) => {
+                    if self.answer_settings_unconfirmed {
+                        self.answer_settings_unconfirmed = false;
+                        self.session_snapshot.error = None;
+                    }
+                    settings
+                }
                 Err(error) => {
                     self.session_snapshot.error = Some(error.to_string());
                     DesktopSettings::default()

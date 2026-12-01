@@ -1,3 +1,4 @@
+use crate::api_answers::{Action as ApiAnswerAction, Finished as ApiAnswerFinished};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
@@ -14,7 +15,7 @@ use freely_mac_host::protocol::{
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
-use freely_storage::LocalAnswerSettings;
+use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -57,6 +58,8 @@ pub enum Message {
     ModelFinished(ModelState),
     LocalAnswer(LocalAnswerAction),
     LocalAnswerFinished(u64, LocalAnswerFinished),
+    ApiAnswer(ApiAnswerAction),
+    ApiAnswerFinished(u64, ApiAnswerFinished),
     ChooseTranscriptExport(TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
     ProbeFinished,
@@ -70,6 +73,7 @@ struct InitialPanel {
     session_running: bool,
     preparation: Option<MeetingPreparation>,
     local_answer: Option<LocalAnswerSettings>,
+    api_answer: Option<ApiAnswerSettings>,
     focus_question: bool,
     passive_probe: Option<PassiveProbe>,
 }
@@ -85,6 +89,7 @@ pub fn run() -> anyhow::Result<()> {
         probe_passive,
         preparation,
         local_answer,
+        api_answer,
     }) = read_message(&mut input)?
     else {
         bail!("panel helper expects Show as its first command");
@@ -96,6 +101,7 @@ pub fn run() -> anyhow::Result<()> {
         session_running,
         preparation,
         local_answer,
+        api_answer,
         focus_question,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
@@ -178,6 +184,7 @@ async fn serve(
                             initial.session_running,
                             preparation,
                             initial.local_answer,
+                            initial.api_answer,
                             send.clone(),
                         )
                     })
@@ -217,6 +224,9 @@ async fn serve(
                 let snapshot = window.update(cx, |view, _, _| {
                     if let Some(local) = view.local_answers.as_mut() {
                         local.close(&panel);
+                    }
+                    if let Some(api) = view.api_answers.as_mut() {
+                        api.close(&panel);
                     }
                     PanelSnapshot {
                         route: view.route,
@@ -262,6 +272,9 @@ async fn serve(
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
+                        if let Some(api) = view.api_answers.as_mut() {
+                            api.close(&panel);
+                        }
                     }
                     if let Some(prep) = &view.preparation {
                         language = Some(prep.choices.interface_language);
@@ -297,8 +310,37 @@ async fn serve(
             }
             Message::Command(PanelCommand::LocalAnswerSettingsResult(result)) => {
                 window.update(cx, |view, _, cx| {
+                    let retirement_failed = result
+                        .as_ref()
+                        .ok()
+                        .filter(|update| update.saved.is_some())
+                        .zip(view.api_answers.as_mut())
+                        .is_some_and(|(update, api)| {
+                            api.replaced_by_local(
+                                update.retired_api_answer.as_ref(),
+                                update.durability_warning,
+                            )
+                        });
                     if let Some(local) = view.local_answers.as_mut() {
-                        local.saved(result, &panel);
+                        local.saved(result, &panel, retirement_failed);
+                        cx.notify();
+                    }
+                })?;
+            }
+            Message::Command(PanelCommand::ApiAnswerSettingsResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    if let Some(api) = view.api_answers.as_mut() {
+                        if api.saved(result, &panel, language) {
+                            if let Some(local) = view.local_answers.as_mut() {
+                                local.saved = None;
+                            }
+                        }
                         cx.notify();
                     }
                 })?;
@@ -393,6 +435,11 @@ async fn serve(
             }
             Message::LocalAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
+                    if matches!(action, LocalAnswerAction::Open) {
+                        if let Some(api) = view.api_answers.as_mut() {
+                            api.close(&panel);
+                        }
+                    }
                     let language = view
                         .preparation
                         .as_ref()
@@ -417,6 +464,50 @@ async fn serve(
                         .local_answers
                         .as_mut()
                         .and_then(|local| local.finished(revision, finished, &panel));
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::ApiAnswer(action) if !session_running => {
+                let event = window.update(cx, |view, _, cx| {
+                    if matches!(action, ApiAnswerAction::Open) {
+                        if let Some(local) = view.local_answers.as_mut() {
+                            local.close(&panel);
+                        }
+                    }
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    let event = view
+                        .api_answers
+                        .as_mut()
+                        .and_then(|api| api.action(action, &panel, language, send.clone()));
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::ApiAnswer(_) => {}
+            Message::ApiAnswerFinished(revision, finished) => {
+                let event = window.update(cx, |view, _, cx| {
+                    let language = view
+                        .preparation
+                        .as_ref()
+                        .map_or(MeetingLanguage::English, |prep| {
+                            prep.choices.interface_language
+                        });
+                    let event = view
+                        .api_answers
+                        .as_mut()
+                        .and_then(|api| api.finished(revision, finished, &panel, language));
                     cx.notify();
                     event
                 })?;
@@ -457,6 +548,11 @@ async fn serve(
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
                 export_dialog.cancel();
+                window.update(cx, |view, _, _| {
+                    if let Some(api) = view.api_answers.as_mut() {
+                        api.close(&panel);
+                    }
+                })?;
                 if let Some(model) = &model {
                     model.cancel();
                 }
