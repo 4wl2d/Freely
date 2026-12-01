@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod chatgpt_plan;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod cloud_speech;
 #[cfg(target_os = "macos")]
 pub mod macos_model;
