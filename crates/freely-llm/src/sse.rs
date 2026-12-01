@@ -123,9 +123,17 @@ impl SseParser {
 pub struct ResponsesStreamDecoder {
     terminal: bool,
     sequence: Option<i64>,
+    reject_refusals: bool,
 }
 
 impl ResponsesStreamDecoder {
+    pub(crate) fn with_refusal_rejection(reject_refusals: bool) -> Self {
+        Self {
+            reject_refusals,
+            ..Self::default()
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.terminal
     }
@@ -151,6 +159,9 @@ impl ResponsesStreamDecoder {
             if name != "message" && name != &header.kind {
                 return Err(XaiError::MalformedStream);
             }
+        }
+        if self.reject_refusals && header.kind.starts_with("response.refusal.") {
+            return Err(XaiError::ProviderFailure);
         }
         if let Some(cur) = header.sequence_number {
             if let Some(prev) = self.sequence {

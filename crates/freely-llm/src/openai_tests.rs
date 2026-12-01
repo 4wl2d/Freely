@@ -1,8 +1,10 @@
+use crate::openai::image_probe;
 use crate::{
     CredentialStoreError, CredentialStoring, InMemoryCredentialStore, LlmError, LlmEvent,
     LlmEventStream, LlmImage, LlmImageFormat, LlmProviding, LlmRequest, LlmUsage,
     OpenAiConfiguration, OpenAiError, OpenAiResponsesProvider, SharedRequestBudget,
 };
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::future::Future;
 use std::io::ErrorKind;
@@ -247,6 +249,65 @@ async fn openai_requires_vision_before_reading_credentials_and_needs_an_api_key(
         assert_eq!(store.0.load(Ordering::Relaxed), 1);
     })
     .await;
+}
+
+#[tokio::test]
+async fn openai_image_check_requires_the_pixel_code_and_a_completed_response() {
+    const DIGITS: [u8; image_probe::DIGIT_COUNT] = [0, 7, 5, 8, 2, 4, 3, 1];
+    const INCOMPLETE: &[u8] = b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"sequence_number\":2,\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+    within(async {
+        let cases = [
+            ("response.output_text.delta", "  07582431\n", COMPLETED, Ok(())),
+            ("response.output_text.delta", "07582430", COMPLETED, Err(LlmError::AnswerVerificationFailed)),
+            ("response.output_text.delta", "07582431", INCOMPLETE, Err(LlmError::AnswerVerificationFailed)),
+            ("response.output_text.delta", "07582431", b"data: [DONE]\n\n" as &[u8], Err(LlmError::OpenAi(OpenAiError::Interrupted))),
+            ("response.refusal.delta", "07582431", COMPLETED, Err(LlmError::OpenAi(OpenAiError::ProviderFailure))),
+        ];
+        for (kind, answer, terminal, expected) in cases {
+            let listener = listen().await;
+            let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, body) = accept_request(&listener).await;
+                assert_eq!(body["model"].as_str().unwrap().as_bytes(), MODEL.as_bytes());
+                assert_eq!(body["instructions"], "Reply with the eight ASCII digits in the image, including any leading zeros. Return only those digits.");
+                assert_eq!(body["store"], false);
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["max_output_tokens"], 128);
+                let messages = body["input"].as_array().unwrap();
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0]["role"], "user");
+                let parts = messages[0]["content"].as_array().unwrap();
+                assert_eq!(parts.len(), 2);
+                assert_eq!(parts[0], json!({"type": "input_text", "text": "Read the code in the attached synthetic image."}));
+                assert_eq!(parts[1]["type"], "input_image");
+                assert_eq!(parts[1]["detail"], "auto");
+                let encoded = parts[1]["image_url"].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+                let png = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+                assert_eq!(png, image_probe::challenge_png(DIGITS).unwrap());
+
+                let delta = json!({"type": kind, "sequence_number": 1, "delta": answer});
+                let mut events = format!("event: {kind}\ndata: {delta}\n\n").into_bytes();
+                events.extend_from_slice(terminal);
+                respond_sse(&mut socket, &events, events.len()).await;
+            });
+            let credentials = Arc::new(InMemoryCredentialStore::new(Some(API_KEY.into())));
+            assert_eq!(image_probe::verify(credentials, MODEL, &endpoint, DIGITS).await, expected);
+            server.await.unwrap();
+        }
+    }).await;
+}
+
+#[test]
+fn ordinary_responses_still_surface_refusal_text() {
+    use crate::sse::{ResponsesStreamDecoder, SseEvent};
+    let event = SseEvent {
+        name: Some("response.refusal.delta".into()),
+        data: json!({"type": "response.refusal.delta", "sequence_number": 1, "delta": "Fixture refusal"}).to_string(),
+    };
+    assert_eq!(
+        ResponsesStreamDecoder::default().decode(&event).unwrap(),
+        vec![LlmEvent::TextDelta("Fixture refusal".into())],
+    );
 }
 
 #[tokio::test]

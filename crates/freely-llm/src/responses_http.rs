@@ -91,6 +91,7 @@ struct ResponsesHttpExecution {
     budget: Arc<SharedRequestBudget>,
     starts: Arc<Mutex<Vec<Instant>>>,
     protocol: ResponsesProtocol,
+    reject_refusals: bool,
 }
 
 impl ResponsesHttp {
@@ -122,9 +123,14 @@ impl ResponsesHttp {
                 budget,
                 starts: Arc::default(),
                 protocol,
+                reject_refusals: false,
             },
             jobs: RequestJobs::default(),
         }
+    }
+
+    pub(crate) fn reject_refusals(&mut self) {
+        self.execution.reject_refusals = true;
     }
 
     pub(crate) fn admission_epoch(&self) -> Result<u64, LlmError> {
@@ -474,7 +480,7 @@ impl ResponsesHttpExecution {
         }
 
         let mut parser = SseParser::default();
-        let mut decoder = ResponsesStreamDecoder::default();
+        let mut decoder = ResponsesStreamDecoder::with_refusal_rejection(self.reject_refusals);
         let mut total_bytes = 0;
         let mut answer_bytes = 0;
         loop {

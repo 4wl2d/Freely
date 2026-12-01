@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
+pub(crate) mod image_probe;
+
 const RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const MAX_REQUEST_BYTES: usize = 8 * 1_024 * 1_024;
 const MAX_TEXT_BYTES: usize = 128 * 1_024;
@@ -126,6 +128,22 @@ impl OpenAiResponsesProvider {
             budget,
             RESPONSES_ENDPOINT.to_owned(),
         )
+    }
+
+    /// Send one billable synthetic PNG to this exact API route and model.
+    /// Call only after a separate affirmative user action. A successful probe
+    /// does not grant consent to capture or send a meeting screenshot.
+    pub async fn verify_image_input(
+        credentials: Arc<dyn CredentialStoring>,
+        exact_model: &str,
+    ) -> Result<(), LlmError> {
+        image_probe::verify(
+            credentials,
+            exact_model,
+            RESPONSES_ENDPOINT,
+            std::array::from_fn(|_| rand::random_range(0..10)),
+        )
+        .await
     }
 
     /// Lists the exact model identifiers advertised to the credential for this connection.
