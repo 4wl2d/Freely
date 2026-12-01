@@ -1952,12 +1952,16 @@ dependencies = [
 name = "freely-cloud-stt"
 version = "1.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
+ "chrono",
+ "crc32fast",
  "freely-audio",
  "freely-core",
  "freely-stt",
  "futures-util",
  "log",
+ "percent-encoding",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -1966,6 +1970,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+ "zeroize",
 ]
 
 [[package]]
