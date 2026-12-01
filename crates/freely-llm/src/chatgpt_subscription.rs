@@ -251,6 +251,10 @@ impl ChatGptSignedInAccount {
         self.expires_at.saturating_duration_since(Instant::now())
     }
 
+    pub fn plan_use_approved(&self) -> bool {
+        self.approval.is_some() && self.check_grant().is_ok()
+    }
+
     /// Call only in response to the user's explicit decision to use this account's plan.
     /// The token response supplies the service permission for personal and workspace accounts.
     pub fn approve_plan_use(&mut self) -> Result<(), ChatGptAuthError> {

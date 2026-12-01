@@ -101,6 +101,15 @@ pub struct DesktopChatGptPlan {
     sign_in_generation: Option<Uuid>,
 }
 
+/// The verified account information for the local settings surface.
+pub struct DesktopChatGptAccount {
+    pub account_id: Uuid,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub plan_permission_granted: bool,
+    pub plan_use_approved: bool,
+}
+
 impl DesktopChatGptPlan {
     pub fn new(
         store: DesktopSettingsStore,
@@ -257,6 +266,21 @@ impl DesktopChatGptPlan {
     pub fn resume(&mut self, account_id: Uuid) -> Result<(), DesktopChatGptPlanError> {
         self.open_account(account_id)?;
         self.signed_in().map(|_| ())
+    }
+
+    pub fn account_profile(
+        &mut self,
+        account_id: Uuid,
+    ) -> Result<DesktopChatGptAccount, DesktopChatGptPlanError> {
+        self.resume(account_id)?;
+        let account = self.signed_in()?;
+        Ok(DesktopChatGptAccount {
+            account_id,
+            display_name: account.display_name().map(str::to_owned),
+            email: account.email().map(str::to_owned),
+            plan_permission_granted: account.plan_permission_granted(),
+            plan_use_approved: account.plan_use_approved(),
+        })
     }
 
     /// Call for the user's separate authorization to use this account's plan.

@@ -1,6 +1,8 @@
+mod chatgpt_settings;
 mod presentation;
 mod screen_context;
 
+pub use chatgpt_settings::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, CloudSpeechSettings, LocalAnswerSettings,
 };
