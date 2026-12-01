@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use windows::core::{IUnknown, Interface, Result};
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Input::Ime::{ImmGetIMEFileNameW, ImmGetVirtualKey};
@@ -20,14 +20,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_ThreadMgr, ITextStoreACP, ITfCompositionView, ITfContextOwnerCompositionServices,
-    ITfDocumentMgr, ITfKeystrokeMgr, ITfThreadMgr, GXFPF_NEAREST, TF_POPF_ALL, TS_E_INVALIDPOINT,
-    TS_E_NOLAYOUT,
+    CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITextStoreACP, ITfCompositionView,
+    ITfContextOwnerCompositionServices, ITfDocumentMgr, ITfInputProcessorProfileMgr,
+    ITfKeystrokeMgr, ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, GXFPF_NEAREST,
+    TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR, TF_POPF_ALL,
+    TF_PROFILETYPE_INPUTPROCESSOR, TS_E_INVALIDPOINT, TS_E_NOLAYOUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WM_APP, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SHOWWINDOW,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SHOWWINDOW, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_WINDOWPOSCHANGED,
 };
 
 const SUBCLASS_ID: usize = 0x46524654;
@@ -168,11 +170,11 @@ struct Bridge {
     document: ITfDocumentMgr,
     composition: ITfContextOwnerCompositionServices,
     keys: ITfKeystrokeMgr,
+    profiles: Option<ITfInputProcessorProfileMgr>,
     previous_focus: Option<ITfDocumentMgr>,
     active: Cell<bool>,
     retired: Cell<bool>,
     dispatching: Cell<bool>,
-    legacy_ime: Cell<bool>,
     draft_on_close: RefCell<Option<Snapshot>>,
 }
 
@@ -201,6 +203,14 @@ impl Document {
         let store: ITextStoreACP = store::TextStore(state.clone()).into();
         let manager = ActivatedManager::new()?;
         let keys = manager.manager.cast()?;
+        let profiles = unsafe {
+            CoCreateInstance(
+                &CLSID_TF_InputProcessorProfiles,
+                None::<&IUnknown>,
+                CLSCTX_INPROC_SERVER,
+            )
+            .ok()
+        };
         let document = unsafe { manager.manager.CreateDocumentMgr()? };
         let mut context = None;
         unsafe { document.CreateContext(manager.client_id, 0, &store, &mut context, &mut 0)? };
@@ -223,11 +233,11 @@ impl Document {
             document,
             composition,
             keys,
+            profiles,
             previous_focus,
             active: Cell::new(true),
             retired: Cell::new(false),
             dispatching: Cell::new(false),
-            legacy_ime: Cell::new(legacy_ime()),
             draft_on_close: RefCell::new(None),
         }));
         let bridge = &opened.0;
@@ -343,6 +353,14 @@ impl Bridge {
                 .is_ok_and(|focused| focused == self.document)
     }
 
+    fn uses_legacy_ime(&self) -> bool {
+        // IME profile changes are not guaranteed to produce WM_INPUTLANGCHANGE.
+        let profile = self.profiles.as_ref().and_then(active_keyboard_profile);
+        uses_legacy_imm(profile.as_ref(), || unsafe {
+            ImmGetIMEFileNameW(GetKeyboardLayout(0), None) != 0
+        })
+    }
+
     fn handle_key(&self, message: u32, key: WPARAM, data: LPARAM) -> bool {
         self.dispatching.set(true);
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -395,9 +413,32 @@ fn associate_focus(
     }
 }
 
-fn legacy_ime() -> bool {
-    // IMM-only input methods have a registered IME DLL for the active layout.
-    unsafe { ImmGetIMEFileNameW(GetKeyboardLayout(0), None) != 0 }
+fn active_keyboard_profile(
+    profiles: &ITfInputProcessorProfileMgr,
+) -> Option<TF_INPUTPROCESSORPROFILE> {
+    let mut profile = TF_INPUTPROCESSORPROFILE::default();
+    // GetActiveProfile can return S_FALSE with no active profile. The projected method loses
+    // this distinction because it converts all successful HRESULTs to ().
+    let status = unsafe {
+        (profiles.vtable().GetActiveProfile)(
+            profiles.as_raw(),
+            &GUID_TFCAT_TIP_KEYBOARD,
+            std::ptr::addr_of_mut!(profile).cast(),
+        )
+    };
+    (status == S_OK).then_some(profile)
+}
+
+fn uses_legacy_imm(
+    profile: Option<&TF_INPUTPROCESSORPROFILE>,
+    layout_has_ime_dll: impl FnOnce() -> bool,
+) -> bool {
+    // TSF text services can substitute an HKL that has an IMM implementation registered.
+    let uses_tsf = profile.is_some_and(|profile| {
+        profile.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+            || profile.dwFlags & TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR != 0
+    });
+    !uses_tsf && layout_has_ime_dll()
 }
 
 fn logical_enter(key: WPARAM, original_ime_key: impl FnOnce() -> u32) -> bool {
@@ -442,7 +483,6 @@ unsafe extern "system" fn subclass(
             }
             WM_SHOWWINDOW if key.0 == 0 => bridge.retire(),
             WM_WINDOWPOSCHANGED => bridge.state.notify_layout(),
-            WM_INPUTLANGCHANGE => bridge.legacy_ime.set(legacy_ime()),
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if bridge.focused() => {
                 if bridge.drain() == Some(true)
                     && bridge.active.get()
@@ -457,8 +497,8 @@ unsafe extern "system" fn subclass(
             // for ordinary text and leave all IMM handling intact outside the question scope.
             WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_CHAR
                 if bridge.focused()
-                    && (bridge.state.composing() || !bridge.legacy_ime.get())
-                    && bridge.drain() != Some(false) =>
+                    && bridge.drain() != Some(false)
+                    && (bridge.state.composing() || !bridge.uses_legacy_ime()) =>
             {
                 return LRESULT(0);
             }
@@ -472,6 +512,29 @@ unsafe extern "system" fn subclass(
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE;
+    use windows::Win32::UI::TextServices::TF_PROFILETYPE_KEYBOARDLAYOUT;
+
+    #[test]
+    fn active_tsf_profile_takes_precedence_over_an_imm_dll_registration() {
+        let service = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_INPUTPROCESSOR,
+            ..TF_INPUTPROCESSORPROFILE::default()
+        };
+        let substituted_layout = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_KEYBOARDLAYOUT,
+            dwFlags: TF_IPP_FLAG_SUBSTITUTEDBYINPUTPROCESSOR,
+            ..TF_INPUTPROCESSORPROFILE::default()
+        };
+        let layout = TF_INPUTPROCESSORPROFILE {
+            dwProfileType: TF_PROFILETYPE_KEYBOARDLAYOUT,
+            ..TF_INPUTPROCESSORPROFILE::default()
+        };
+        assert!(!uses_legacy_imm(Some(&service), || true));
+        assert!(!uses_legacy_imm(Some(&substituted_layout), || true));
+        assert!(uses_legacy_imm(Some(&layout), || true));
+        assert!(!uses_legacy_imm(Some(&layout), || false));
+        assert!(uses_legacy_imm(None, || true));
+    }
 
     #[test]
     fn enter_fence_recognizes_the_virtual_key_hidden_by_ime_processing() {
