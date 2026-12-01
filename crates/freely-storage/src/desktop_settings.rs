@@ -1,0 +1,230 @@
+use crate::preferences::{
+    AiPreferences, AppPreferences, AudioPreferences, ConnectionMethod, OverlayPreferences,
+    PanelPreferences, PreferencesError, UserProfile, CURRENT_SCHEMA_VERSION,
+};
+use crate::shortcuts::ShortcutBinding;
+use crate::store::{
+    create_private_dir, read_configuration, replace_private_file, MAXIMUM_CONFIG_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+pub const DESKTOP_SETTINGS_FORMAT: &str = "freely-desktop";
+pub const DESKTOP_SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+const SETTINGS_FILE: &str = "settings.json";
+const SETTINGS_STAGING_FILE: &str = ".settings.json.tmp";
+const SETTINGS_LOCK_FILE: &str = ".settings.lock";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterfaceLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "ru")]
+    Russian,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopSettings {
+    format: String,
+    schema_version: u32,
+    pub interface_language: InterfaceLanguage,
+    #[serde(with = "DesktopPreferencesV1")]
+    pub preferences: AppPreferences,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        let mut preferences = AppPreferences::default();
+        preferences.ai.automatic_answers = false;
+        preferences.overlay.width = 520.0;
+        preferences.overlay.height = 360.0;
+        Self {
+            format: DESKTOP_SETTINGS_FORMAT.to_owned(),
+            schema_version: DESKTOP_SETTINGS_SCHEMA_VERSION,
+            interface_language: InterfaceLanguage::default(),
+            preferences,
+        }
+    }
+}
+
+impl DesktopSettings {
+    fn validate(&self) -> Result<(), PreferencesError> {
+        validate_header(&self.format, self.schema_version)?;
+        self.preferences.validate_fields()?;
+        let speech_language = &self.preferences.audio.speech_language;
+        if speech_language.trim().is_empty()
+            || speech_language.len() > 64
+            || speech_language.chars().any(char::is_control)
+        {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+}
+
+// This is the explicit v1 disk shape for the runtime preferences. The legacy
+// store's schema version and migration rules do not enter this format.
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "AppPreferences",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+struct DesktopPreferencesV1 {
+    #[serde(skip, default = "runtime_schema_version")]
+    schema_version: u32,
+    ai: AiPreferences,
+    audio: AudioPreferences,
+    overlay: OverlayPreferences,
+    panel: PanelPreferences,
+    shortcuts: Vec<ShortcutBinding>,
+    profiles: Vec<UserProfile>,
+    #[serde(rename = "selectedProfileID", skip_serializing_if = "Option::is_none")]
+    selected_profile_id: Option<Uuid>,
+    onboarding_completed: bool,
+    connection_method: ConnectionMethod,
+    #[serde(rename = "subscriptionClientID")]
+    subscription_client_id: String,
+    grok_build_connected: bool,
+}
+
+fn runtime_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+pub struct DesktopSettingsStore {
+    directory: PathBuf,
+    file_path: PathBuf,
+}
+
+impl DesktopSettingsStore {
+    pub fn default_directory() -> Result<PathBuf, PreferencesError> {
+        dirs::data_local_dir()
+            .map(|directory| directory.join("Freely").join("Desktop"))
+            .ok_or(PreferencesError::StorageUnavailable)
+    }
+
+    /// Opens the Desktop settings path in the supplied data directory.
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        let file_path = directory.join(SETTINGS_FILE);
+        Self {
+            directory,
+            file_path,
+        }
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    /// Readers may inspect the last committed document while the host writes.
+    pub fn read_existing(&self) -> Result<DesktopSettings, PreferencesError> {
+        let Some(data) = read_configuration(&self.file_path)? else {
+            return Ok(DesktopSettings::default());
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Header {
+            format: String,
+            schema_version: u32,
+        }
+        let header: Header =
+            serde_json::from_slice(&data).map_err(|_| PreferencesError::CorruptConfiguration)?;
+        validate_header(&header.format, header.schema_version)?;
+        let settings: DesktopSettings =
+            serde_json::from_slice(&data).map_err(|_| PreferencesError::CorruptConfiguration)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Acquire the settings writer for the lifetime of its owning host.
+    pub fn open_writer(&self) -> Result<DesktopSettingsWriter<'_>, PreferencesError> {
+        create_private_dir(&self.directory)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let lock = options
+            .open(self.directory.join(SETTINGS_LOCK_FILE))
+            .map_err(|_| PreferencesError::StorageUnavailable)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(PreferencesError::SettingsInUse),
+            Err(TryLockError::Error(_)) => return Err(PreferencesError::StorageUnavailable),
+        }
+
+        let staging = self.directory.join(SETTINGS_STAGING_FILE);
+        // Any staged bytes remaining after the previous writer exited were
+        // never published. Keep the complete committed file and discard them.
+        remove_file_if_present(&staging)?;
+        Ok(DesktopSettingsWriter {
+            store: self,
+            staging,
+            _lock: lock,
+        })
+    }
+}
+
+pub struct DesktopSettingsWriter<'a> {
+    store: &'a DesktopSettingsStore,
+    staging: PathBuf,
+    _lock: File,
+}
+
+impl DesktopSettingsWriter<'_> {
+    pub fn save(&mut self, settings: &DesktopSettings) -> Result<(), PreferencesError> {
+        settings.validate()?;
+        // Check the current document before replacing it so a future version
+        // or a damaged configuration stays recoverable.
+        self.store.read_existing()?;
+        let data = serde_json::to_vec_pretty(settings)
+            .map_err(|_| PreferencesError::InvalidConfiguration)?;
+        if data.len() > MAXIMUM_CONFIG_BYTES {
+            return Err(PreferencesError::ProfileTooLarge);
+        }
+        replace_private_file(&self.store.file_path, &self.staging, &data)?;
+        self.sync_directory()
+    }
+
+    /// Clear the Desktop settings only after explicit user confirmation.
+    pub fn clear_configuration(&mut self) -> Result<(), PreferencesError> {
+        remove_file_if_present(&self.store.file_path)?;
+        self.sync_directory()
+    }
+
+    fn sync_directory(&self) -> Result<(), PreferencesError> {
+        #[cfg(unix)]
+        File::open(&self.store.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| PreferencesError::StorageUnavailable)?;
+        Ok(())
+    }
+}
+
+fn validate_header(format: &str, schema_version: u32) -> Result<(), PreferencesError> {
+    if format != DESKTOP_SETTINGS_FORMAT {
+        return Err(PreferencesError::CorruptConfiguration);
+    }
+    if schema_version != DESKTOP_SETTINGS_SCHEMA_VERSION {
+        return Err(PreferencesError::UnsupportedVersion(schema_version));
+    }
+    Ok(())
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), PreferencesError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PreferencesError::StorageUnavailable),
+    }
+}

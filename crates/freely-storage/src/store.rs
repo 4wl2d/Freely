@@ -8,7 +8,7 @@ use uuid::Uuid;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-const MAXIMUM_CONFIG_BYTES: usize = 4 * 1_024 * 1_024;
+pub(crate) const MAXIMUM_CONFIG_BYTES: usize = 4 * 1_024 * 1_024;
 const MAXIMUM_IMPORT_BYTES: usize = 131_072;
 
 pub struct LegacyDataMigration;
@@ -119,21 +119,9 @@ impl PreferencesStore {
 
     /// Read the current configuration without running migration or writing to the store.
     pub fn read_existing(&self) -> Result<AppPreferences, PreferencesError> {
-        let mut file = match File::open(&self.file_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(AppPreferences::default());
-            }
-            Err(_) => return Err(PreferencesError::StorageUnavailable),
+        let Some(data) = read_configuration(&self.file_path)? else {
+            return Ok(AppPreferences::default());
         };
-        let mut data = Vec::new();
-        Read::by_ref(&mut file)
-            .take((MAXIMUM_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut data)
-            .map_err(|_| PreferencesError::StorageUnavailable)?;
-        if data.len() > MAXIMUM_CONFIG_BYTES {
-            return Err(PreferencesError::CorruptConfiguration);
-        }
 
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -214,7 +202,24 @@ impl ProfileTextImporter {
     }
 }
 
-fn create_private_dir(dir: &Path) -> Result<(), PreferencesError> {
+pub(crate) fn read_configuration(path: &Path) -> Result<Option<Vec<u8>>, PreferencesError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(PreferencesError::StorageUnavailable),
+    };
+    let mut data = Vec::new();
+    Read::by_ref(&mut file)
+        .take((MAXIMUM_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| PreferencesError::StorageUnavailable)?;
+    if data.len() > MAXIMUM_CONFIG_BYTES {
+        return Err(PreferencesError::CorruptConfiguration);
+    }
+    Ok(Some(data))
+}
+
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PreferencesError> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -233,12 +238,20 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<(), PreferencesEr
         .parent()
         .ok_or(PreferencesError::StorageUnavailable)?;
     let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
+    replace_private_file(target, &tmp, bytes)
+}
+
+pub(crate) fn replace_private_file(
+    target: &Path,
+    staging: &Path,
+    bytes: &[u8],
+) -> Result<(), PreferencesError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options
-        .open(&tmp)
+        .open(staging)
         .map_err(|_| PreferencesError::StorageUnavailable)?;
     let result = (|| {
         #[cfg(unix)]
@@ -247,10 +260,12 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<(), PreferencesEr
         file.sync_all()
     })();
     drop(file);
-    result.and_then(|_| fs::rename(&tmp, target)).map_err(|_| {
-        let _ = fs::remove_file(&tmp);
-        PreferencesError::StorageUnavailable
-    })
+    result
+        .and_then(|_| fs::rename(staging, target))
+        .map_err(|_| {
+            let _ = fs::remove_file(staging);
+            PreferencesError::StorageUnavailable
+        })
 }
 
 fn publish_legacy_item(

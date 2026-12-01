@@ -134,6 +134,14 @@ impl AppPreferences {
     }
 
     pub fn validated(self) -> Result<Self, PreferencesError> {
+        self.validate_fields()?;
+        if self.audio.speech_language != "en" {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn validate_fields(&self) -> Result<(), PreferencesError> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(PreferencesError::UnsupportedVersion(self.schema_version));
         }
@@ -162,7 +170,6 @@ impl AppPreferences {
             || !(280.0..=1_400.0).contains(&self.overlay.width)
             || !self.overlay.height.is_finite()
             || !(120.0..=1_200.0).contains(&self.overlay.height)
-            || self.audio.speech_language != "en"
             || self
                 .audio
                 .microphone_device_uid
@@ -222,7 +229,7 @@ impl AppPreferences {
             return Err(PreferencesError::MissingSelectedProfile);
         }
 
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -658,6 +665,8 @@ pub enum PreferencesError {
         "Local settings could not be read or saved. Check storage access and available disk space."
     )]
     StorageUnavailable,
+    #[error("Freely Desktop settings already have an active writer.")]
+    SettingsInUse,
     #[error("Import a text or Markdown file no larger than 128 KiB.")]
     ImportTooLarge,
     #[error("Choose a local .txt, .md or .markdown file. PDF and scanned document import are not supported.")]
