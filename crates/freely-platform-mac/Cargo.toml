@@ -35,3 +35,4 @@ objc2-io-surface.workspace = true
 objc2-security.workspace = true
 block2.workspace = true
 libc = "0.2"
+tokio.workspace = true

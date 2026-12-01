@@ -10,6 +10,8 @@ pub mod coreml_tdt;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub mod panel;
+#[cfg(target_os = "macos")]
+pub mod screen_capture;
 
 #[cfg(target_os = "macos")]
 pub use coreml_process::{run_coreml_worker, CoreMlProcessEngine};
