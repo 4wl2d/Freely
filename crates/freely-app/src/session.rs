@@ -4,6 +4,7 @@ use crate::slices::{
 };
 use freely_audio::{
     monotonic_uptime_seconds, AudioCaptureError, AudioIngress, SourcePipeline, SpeechTranscribing,
+    StreamingSpeechTranscribing,
 };
 use freely_core::{
     AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
@@ -72,9 +73,70 @@ pub type ProviderFactory = Arc<
     dyn Fn(&AiPreferences, Arc<SharedRequestBudget>, bool) -> Arc<dyn LlmProviding> + Send + Sync,
 >;
 
+/// The recipient and model shown to the user before they confirm audio sharing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSpeechRecipient {
+    pub provider: String,
+    pub region: String,
+    pub endpoint: String,
+    pub model_id: String,
+}
+
+pub struct CloudSpeechRoute {
+    recipient: CloudSpeechRecipient,
+    recognizer: Arc<dyn StreamingSpeechTranscribing>,
+}
+
+impl CloudSpeechRoute {
+    pub fn new(
+        recipient: CloudSpeechRecipient,
+        recognizer: Arc<dyn StreamingSpeechTranscribing>,
+    ) -> Self {
+        Self {
+            recipient,
+            recognizer,
+        }
+    }
+
+    pub fn recipient(&self) -> &CloudSpeechRecipient {
+        &self.recipient
+    }
+
+    /// Call only after the user confirms this recipient and the exact audio selection.
+    /// The grant is consumed by starting one meeting.
+    pub fn confirm(self, audio: AudioPreferences) -> CloudSpeechGrant {
+        CloudSpeechGrant { route: self, audio }
+    }
+}
+
+pub struct CloudSpeechGrant {
+    route: CloudSpeechRoute,
+    audio: AudioPreferences,
+}
+
+enum SessionSpeech {
+    Local,
+    Cloud(CloudSpeechRoute),
+    Revoked,
+}
+
+enum SourceRecognizer {
+    Local(Arc<dyn SpeechTranscribing>),
+    Cloud(Arc<dyn StreamingSpeechTranscribing>),
+}
+
+impl SourceRecognizer {
+    fn retire(&self) {
+        if let Self::Local(transcriber) = self {
+            transcriber.stop();
+        }
+    }
+}
+
 struct CoordinatorInner {
     lifecycle: SessionLifecycle,
     preferences: AppPreferences,
+    speech: SessionSpeech,
     transcription_only: bool,
     source_epochs: HashMap<AudioSource, u64>,
     desired_running: HashMap<AudioSource, bool>,
@@ -130,6 +192,7 @@ impl SessionCoordinator {
             inner: Mutex::new(CoordinatorInner {
                 lifecycle: SessionLifecycle::new(),
                 preferences: AppPreferences::default(),
+                speech: SessionSpeech::Local,
                 transcription_only: false,
                 source_epochs,
                 desired_running: HashMap::new(),
@@ -182,25 +245,78 @@ impl SessionCoordinator {
         transcription_only: bool,
         use_grok_build: bool,
     ) {
+        self.start_with_speech(
+            preferences,
+            session_notes,
+            pinned_facts,
+            transcription_only,
+            use_grok_build,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_cloud_speech(
+        self: &Arc<Self>,
+        preferences: AppPreferences,
+        session_notes: String,
+        pinned_facts: String,
+        transcription_only: bool,
+        use_grok_build: bool,
+        grant: CloudSpeechGrant,
+    ) -> bool {
+        self.start_with_speech(
+            preferences,
+            session_notes,
+            pinned_facts,
+            transcription_only,
+            use_grok_build,
+            Some(grant),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_speech(
+        self: &Arc<Self>,
+        preferences: AppPreferences,
+        session_notes: String,
+        pinned_facts: String,
+        transcription_only: bool,
+        use_grok_build: bool,
+        grant: Option<CloudSpeechGrant>,
+    ) -> bool {
         let mut st = self.inner.lock();
         if st.lifecycle.phase() != SessionPhase::Idle {
-            return;
+            return false;
         }
         if !preferences.audio.microphone_enabled && !preferences.audio.system_audio_enabled {
             self.slices.session_status.send_modify(|status| {
                 status.error =
                     Some("Select at least one audio source before starting.".to_string());
             });
-            return;
+            return false;
+        }
+        if grant
+            .as_ref()
+            .is_some_and(|grant| grant.audio != preferences.audio)
+        {
+            self.slices.session_status.send_modify(|status| {
+                status.error =
+                    Some("Confirm cloud speech again for the current audio sources.".into());
+            });
+            return false;
         }
         let Some(epoch) = st.lifecycle.start() else {
-            return;
+            return false;
         };
         let session_id = st
             .lifecycle
             .session_id()
             .expect("started session has an ID");
         st.preferences = preferences;
+        st.speech = grant.map_or(SessionSpeech::Local, |grant| {
+            SessionSpeech::Cloud(grant.route)
+        });
         st.transcription_only = transcription_only;
         st.session_origin = monotonic_uptime_seconds();
         st.last_question = None;
@@ -273,6 +389,25 @@ impl SessionCoordinator {
         }
         self.start_monitoring_locked(&mut st, epoch);
         self.publish_status_locked(&st, Some("Preparing audio sources".to_string()), None);
+        true
+    }
+
+    pub fn cloud_speech_recipient(&self) -> Option<CloudSpeechRecipient> {
+        match &self.inner.lock().speech {
+            SessionSpeech::Cloud(route) => Some(route.recipient.clone()),
+            SessionSpeech::Local | SessionSpeech::Revoked => None,
+        }
+    }
+
+    pub fn revoke_cloud_speech(self: &Arc<Self>) -> bool {
+        let mut st = self.inner.lock();
+        if !matches!(st.speech, SessionSpeech::Cloud(_)) {
+            return false;
+        }
+        st.speech = SessionSpeech::Revoked;
+        self.pause_all_locked(&mut st);
+        self.publish_status_locked(&st, None, self.source_error(&st));
+        true
     }
 
     /// An operation owns the old capture until both native and inference work quiesce.
@@ -353,18 +488,9 @@ impl SessionCoordinator {
             };
             self.release_source(source).await;
             if running {
-                let transcriber = {
-                    // Both capture sources acquire adapters from one session-owned model.
-                    let _acquisition = self.transcriber_acquisition.lock().await;
-                    if self.accepts_source(epoch, source, source_epoch) {
-                        Some((self.make_transcriber)(source, epoch, source_epoch).await)
-                    } else {
-                        None
-                    }
-                };
-                match transcriber {
-                    Some(Ok(transcriber)) => {
-                        self.start_source(source, transcriber, epoch, source_epoch)
+                match self.acquire_recognizer(source, epoch, source_epoch).await {
+                    Some(Ok(recognizer)) => {
+                        self.start_source(source, recognizer, epoch, source_epoch)
                             .await
                     }
                     Some(Err(error)) => {
@@ -390,17 +516,50 @@ impl SessionCoordinator {
         }
     }
 
+    async fn acquire_recognizer(
+        &self,
+        source: AudioSource,
+        epoch: SessionEpoch,
+        source_epoch: SourceEpoch,
+    ) -> Option<Result<SourceRecognizer, String>> {
+        {
+            let st = self.inner.lock();
+            if !Self::accepts_source_locked(&st, epoch, source, source_epoch) {
+                return None;
+            }
+            match &st.speech {
+                SessionSpeech::Cloud(route) => {
+                    return Some(Ok(SourceRecognizer::Cloud(Arc::clone(&route.recognizer))));
+                }
+                SessionSpeech::Revoked => return None,
+                SessionSpeech::Local => {}
+            }
+        }
+
+        // Both capture sources acquire adapters from one session-owned local model.
+        let _acquisition = self.transcriber_acquisition.lock().await;
+        if self.accepts_source(epoch, source, source_epoch) {
+            Some(
+                (self.make_transcriber)(source, epoch, source_epoch)
+                    .await
+                    .map(SourceRecognizer::Local),
+            )
+        } else {
+            None
+        }
+    }
+
     async fn start_source(
         self: &Arc<Self>,
         source: AudioSource,
-        transcriber: Arc<dyn SpeechTranscribing>,
+        recognizer: SourceRecognizer,
         epoch: SessionEpoch,
         source_epoch: SourceEpoch,
     ) {
         let (ingress, mic_uid, system_selection, session_id, origin) = {
             let mut st = self.inner.lock();
             if !Self::accepts_source_locked(&st, epoch, source, source_epoch) {
-                transcriber.stop();
+                recognizer.retire();
                 return;
             }
             let ingress = Arc::new(AudioIngress::default());
@@ -446,14 +605,24 @@ impl SessionCoordinator {
         {
             let mut st = self.inner.lock();
             if result.is_ok() && Self::accepts_source_locked(&st, epoch, source, source_epoch) {
-                let pipeline = Arc::new(SourcePipeline::new(
-                    source,
-                    source_epoch,
-                    ingress,
-                    transcriber,
-                    origin,
-                    Some(session_id),
-                ));
+                let pipeline = Arc::new(match recognizer {
+                    SourceRecognizer::Local(transcriber) => SourcePipeline::new(
+                        source,
+                        source_epoch,
+                        ingress,
+                        transcriber,
+                        origin,
+                        Some(session_id),
+                    ),
+                    SourceRecognizer::Cloud(transcriber) => SourcePipeline::new_streaming(
+                        source,
+                        source_epoch,
+                        ingress,
+                        transcriber,
+                        origin,
+                        Some(session_id),
+                    ),
+                });
                 st.pipelines.insert(source, Arc::clone(&pipeline));
                 st.lifecycle
                     .set_source(source, SourceStatus::Running, epoch);
@@ -503,7 +672,7 @@ impl SessionCoordinator {
         // newer request starts on this backend.
         ingress.close();
         self.stop_native(source).await;
-        transcriber.stop();
+        recognizer.retire();
         let mut st = self.inner.lock();
         st.ingresses.remove(&source);
         if let Err(error) = result {
@@ -841,6 +1010,9 @@ impl SessionCoordinator {
 
     pub fn update_source_settings(&self, audio: &AudioPreferences) {
         let mut st = self.inner.lock();
+        if !matches!(st.speech, SessionSpeech::Local) {
+            return;
+        }
         let previous = st.preferences.audio.clone();
         let mic_status = st.lifecycle.sources().get(&AudioSource::LocalUser).cloned();
         if !matches!(
@@ -1076,6 +1248,7 @@ impl SessionCoordinator {
                 if let Some(generator) = &st.generation {
                     generator.invalidate_session();
                 }
+                st.speech = SessionSpeech::Local;
                 for source in AudioSource::ALL {
                     self.advance_source_locked(&mut st, source, epoch);
                 }
@@ -1152,6 +1325,9 @@ impl SessionCoordinator {
     }
 
     fn source_enabled(st: &CoordinatorInner, source: AudioSource) -> bool {
+        if matches!(st.speech, SessionSpeech::Revoked) {
+            return false;
+        }
         match source {
             AudioSource::LocalUser => st.preferences.audio.microphone_enabled,
             AudioSource::SystemAudio => st.preferences.audio.system_audio_enabled,

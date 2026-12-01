@@ -1,5 +1,8 @@
 use freely_app::*;
-use freely_audio::{AudioCaptureError, AudioIngress, SpeechTranscribing};
+use freely_audio::{
+    AudioCaptureError, AudioIngress, SpeechStreamFuture, SpeechTranscribing, StreamingSpeechIo,
+    StreamingSpeechSource, StreamingSpeechTranscribing,
+};
 use freely_core::{
     AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, QuestionState,
     ScreenContextMode, SegmentId, SessionEpoch, SessionId, SessionPhase, SourceEpoch, SourceStatus,
@@ -687,6 +690,112 @@ async fn session_coordinator_independent_source_failure_and_narrow_slice_isolati
     coordinator.stop().await;
     assert_eq!(coordinator.phase(), SessionPhase::Idle);
     assert_eq!(coordinator.owned_task_count(), 0);
+}
+
+#[tokio::test]
+async fn cloud_speech_grant_matches_sources_and_revocation_closes_transport_without_fallback() {
+    struct StreamingFixture {
+        opened: Semaphore,
+        closed: Semaphore,
+    }
+
+    impl StreamingSpeechTranscribing for StreamingFixture {
+        fn open(
+            &self,
+            source: StreamingSpeechSource,
+            _io: StreamingSpeechIo,
+        ) -> SpeechStreamFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(source.source, AudioSource::LocalUser);
+                struct NotifyOnDrop<'a>(&'a Semaphore);
+                impl Drop for NotifyOnDrop<'_> {
+                    fn drop(&mut self) {
+                        self.0.add_permits(1);
+                    }
+                }
+                let _notify_closed = NotifyOnDrop(&self.closed);
+                self.opened.add_permits(1);
+                std::future::pending().await
+            })
+        }
+    }
+
+    let capture = MockCapture::new(false, false);
+    let coordinator = SessionCoordinator::new(
+        Arc::new(AppStateSlices::new()),
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        Arc::new(SharedRequestBudget::default()),
+        Arc::new(|_, _, _| panic!("cloud speech must not fall back to a local model")),
+        Arc::new(|_, _, _| MockProvider::new(vec![LlmEvent::Completed], 0)),
+    );
+    let recognizer = Arc::new(StreamingFixture {
+        opened: Semaphore::new(0),
+        closed: Semaphore::new(0),
+    });
+    let recipient = CloudSpeechRecipient {
+        provider: "Synthetic speech fixture".into(),
+        region: "Test".into(),
+        endpoint: "wss://example.invalid/listen".into(),
+        model_id: "fixture-model".into(),
+    };
+    let mut prefs = AppPreferences::default();
+    prefs.audio.microphone_device_uid = Some("approved-mic".into());
+    prefs.audio.system_audio_enabled = false;
+    let mut changed = prefs.clone();
+    changed.audio.microphone_device_uid = Some("different-mic".into());
+    changed.audio.system_audio_enabled = true;
+    changed.audio.system_scope = SystemAudioScope::AllSystemAudio;
+    let unmodified_grant = || {
+        CloudSpeechRoute::new(recipient.clone(), recognizer.clone()).confirm(prefs.audio.clone())
+    };
+
+    assert!(!coordinator.start_with_cloud_speech(
+        changed.clone(),
+        String::new(),
+        String::new(),
+        true,
+        false,
+        unmodified_grant(),
+    ));
+    assert_eq!(coordinator.phase(), SessionPhase::Idle);
+    assert!(capture.mic_starts.lock().is_empty());
+
+    assert!(coordinator.start_with_cloud_speech(
+        prefs.clone(),
+        String::new(),
+        String::new(),
+        true,
+        false,
+        unmodified_grant(),
+    ));
+    tokio::time::timeout(Duration::from_secs(1), recognizer.opened.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    assert_eq!(coordinator.cloud_speech_recipient(), Some(recipient));
+    coordinator.update_source_settings(&changed.audio);
+    coordinator.toggle_source(AudioSource::SystemAudio);
+    assert!(capture.sys_starts.lock().is_empty());
+
+    let ingress = capture.mic_ingress.lock().clone().unwrap();
+    assert!(coordinator.revoke_cloud_speech());
+    assert!(!ingress.is_accepting());
+    assert_eq!(coordinator.cloud_speech_recipient(), None);
+    tokio::time::timeout(Duration::from_secs(1), recognizer.closed.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    coordinator.pause_or_resume();
+    assert_eq!(coordinator.phase(), SessionPhase::Paused);
+    coordinator.stop().await;
+    assert_eq!(
+        capture.mic_starts.lock().as_slice(),
+        &[Some("approved-mic".into())]
+    );
+    assert!(capture.sys_starts.lock().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
