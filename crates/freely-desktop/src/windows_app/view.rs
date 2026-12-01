@@ -1,3 +1,4 @@
+use super::accessibility::{Frame as AccessibilityFrame, Target as AccessibilityTarget};
 use super::answer_setup::{
     AnswerSetup, AnswerSource, CustomAuthChoice, Probe, PAGE_SIZE, PROFILES,
 };
@@ -246,6 +247,7 @@ impl Render for SetupWindow {
                 d.settings.interface_language
             });
         let style = Style::new(window, language, cx);
+        let accessibility = self.accessibility_frame();
         let live = self
             .desktop
             .as_ref()
@@ -258,8 +260,12 @@ impl Render for SetupWindow {
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
             (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
-            (_, _, _, Some(live)) if compact => render_compact_meeting(live, style, cx),
-            (_, _, Some(desktop), _) => render_desktop(desktop, self, style, cx),
+            (_, _, _, Some(live)) if compact => {
+                render_compact_meeting(live, accessibility.as_ref(), style, cx)
+            }
+            (_, _, Some(desktop), _) => {
+                render_desktop(desktop, self, accessibility.as_ref(), style, cx)
+            }
             _ => div()
                 .child(
                     div()
@@ -350,6 +356,9 @@ impl Render for SetupWindow {
                         }
                     }),
             )
+            .when_some(accessibility.as_ref(), |root, frame| {
+                root.child(frame.flush_marker())
+            })
             .when_some(self.smoke_color, |root, color| {
                 root.child(
                     div()
@@ -434,6 +443,7 @@ fn render_display_share_confirmation(
 fn render_desktop(
     desktop: &Desktop,
     view: &SetupWindow,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -455,7 +465,13 @@ fn render_desktop(
         render_hint_shortcut_editor(desktop, editor, style, cx)
     } else {
         match desktop.meeting.as_ref() {
-            Some(live) => render_meeting(live, view.context_settings.as_ref(), style, cx),
+            Some(live) => render_meeting(
+                live,
+                view.context_settings.as_ref(),
+                accessibility,
+                style,
+                cx,
+            ),
             None if desktop.stopping => {
                 div().child(style.t("Ending meeting…", "Завершаем встречу…"))
             }
@@ -2093,7 +2109,12 @@ fn hint_label(live: &LiveMeeting, style: Style) -> String {
     action.into()
 }
 
-fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_compact_meeting(
+    live: &LiveMeeting,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let status = &live.status;
     let phase = if live.cloud_speech_revoked {
         style
@@ -2128,6 +2149,14 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .relative()
+                        .when_some(accessibility, |status, frame| {
+                            status.child(frame.marker(
+                                AccessibilityTarget::Status,
+                                style.t("Meeting status", "Статус встречи").into(),
+                                Some(phase.clone()),
+                            ))
+                        })
                         .child(phase),
                 )
                 .child(div().flex_none().child(elapsed_label(status))),
@@ -2169,13 +2198,25 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
                             SessionPhase::Running | SessionPhase::Recovering
                         ),
                     |actions| {
-                        actions.child(style.window_control(
-                            cx,
-                            "compact-hint",
-                            hint_label(live, style),
-                            true,
-                            SetupWindow::show_hint,
-                        ))
+                        let label = hint_label(live, style);
+                        actions.child(
+                            style
+                                .window_control(
+                                    cx,
+                                    "compact-hint",
+                                    label.clone(),
+                                    true,
+                                    SetupWindow::show_hint,
+                                )
+                                .relative()
+                                .when_some(accessibility, |button, frame| {
+                                    button.child(frame.marker(
+                                        AccessibilityTarget::Hint,
+                                        label,
+                                        None,
+                                    ))
+                                }),
+                        )
                     },
                 )
                 .when_some(live.hotkey_issue, |actions, issue| {
@@ -2223,6 +2264,7 @@ fn render_compact_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWi
 fn render_meeting(
     live: &LiveMeeting,
     context: Option<&ContextSettings>,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -2248,6 +2290,14 @@ fn render_meeting(
                     div()
                         .text_xl()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .relative()
+                        .when_some(accessibility, |phase, frame| {
+                            phase.child(frame.marker(
+                                AccessibilityTarget::Status,
+                                style.t("Meeting status", "Статус встречи").into(),
+                                Some(style.meeting_phase(status).into()),
+                            ))
+                        })
                         .child(style.meeting_phase(status)),
                 )
                 .child(
@@ -2299,7 +2349,7 @@ fn render_meeting(
                 )
             },
         )
-        .child(render_answer(live, style, cx))
+        .child(render_answer(live, accessibility, style, cx))
         .when(!live.saving, |panel| match context {
             Some(settings) => panel.child(context_settings::render(settings, style, cx)),
             None => panel.child(context_settings::entry(style, cx)),
@@ -2474,7 +2524,12 @@ fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupW
     )
 }
 
-fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_answer(
+    live: &LiveMeeting,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let mut card = style.box_().child(
         div()
             .font_weight(FontWeight::SEMIBOLD)
@@ -2526,15 +2581,20 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                             } else {
                                 label.to_owned()
                             };
-                            style.control(
-                                cx,
-                                ("meeting-quick-action", index),
-                                label,
-                                action == QuickAction::Hint,
-                                move |view, cx| {
-                                    view.request_quick_action(action, cx);
-                                },
-                            )
+                            style
+                                .control(
+                                    cx,
+                                    ("meeting-quick-action", index),
+                                    label.clone(),
+                                    action == QuickAction::Hint,
+                                    move |view, cx| {
+                                        view.request_quick_action(action, cx);
+                                    },
+                                )
+                                .relative()
+                                .when_some(accessibility, |button, frame| {
+                                    button.child(frame.marker(action.into(), label, None))
+                                })
                         }),
                 ),
         );
@@ -2587,13 +2647,24 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
                 .as_ref()
                 .filter(|_| !answer.text.is_empty()),
             |card, field| {
-                card.child(scene_trace::observe(
+                let text = scene_trace::observe(
                     field.clone(),
                     Some(TextScene::Answer {
                         generation_id: answer_identity.generation_id.raw_value(),
                         completed: answer.lifecycle == AnswerLifecycle::Completed,
                     }),
-                ))
+                );
+                if let Some(frame) = accessibility.filter(|_| {
+                    answer.lifecycle == AnswerLifecycle::Completed && !answer.text.trim().is_empty()
+                }) {
+                    card.child(div().relative().child(text).child(frame.marker(
+                        AccessibilityTarget::Answer,
+                        style.t("Answer", "Ответ").into(),
+                        Some(answer.text.clone()),
+                    )))
+                } else {
+                    card.child(text)
+                }
             },
         )
         .when_some(answer.error.as_ref(), |card, error| {

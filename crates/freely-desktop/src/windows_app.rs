@@ -1,3 +1,4 @@
+mod accessibility;
 mod answer_setup;
 mod capture;
 mod chatgpt_settings;
@@ -240,8 +241,8 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
                 ..Default::default()
             }),
             window_min_size: Some(size(MIN_WIDTH, COMPACT_SIZE.height)),
-            show: visible,
-            focus: visible,
+            show: false,
+            focus: false,
             ..Default::default()
         };
         let handle = match cx.open_window(options, |window, cx| {
@@ -249,9 +250,10 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
             let privacy = launch_control
                 .map(|control: SharedControl| DisplayShareOwner::attach(window, control, recovery));
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
-            view.update(cx, |_, cx| {
+            view.update(cx, |view, cx| {
                 display_share_owner::listen(requests, keys, cx);
                 contrast::observe(window, cx);
+                view.accessibility = accessibility::Bridge::attach(window, cx);
             });
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
@@ -268,6 +270,17 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
                 return;
             }
         };
+        if !handle
+            .read(cx)
+            .is_ok_and(|view| view.accessibility.is_some())
+        {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            *launch_outcome.borrow_mut() = Some(Err(anyhow::anyhow!(
+                "Could not install Windows UI Automation"
+            )));
+            cx.quit();
+            return;
+        }
         if !visible
             && !handle.read(cx).is_ok_and(|view| {
                 view.display_share
@@ -281,6 +294,12 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
             )));
             cx.quit();
             return;
+        }
+        if visible && !is_smoke {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+                window.refresh();
+            });
         }
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {
@@ -630,6 +649,7 @@ impl Desktop {
 }
 
 struct SetupWindow {
+    accessibility: Option<Rc<accessibility::Bridge>>,
     desktop: Option<Desktop>,
     window: AnyWindowHandle,
     answer_setup: Option<answer_setup::AnswerSetup>,
@@ -656,6 +676,7 @@ impl SetupWindow {
     ) -> Self {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
+            accessibility: None,
             desktop,
             window,
             answer_setup: None,

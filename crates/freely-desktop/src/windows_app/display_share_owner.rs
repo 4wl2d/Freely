@@ -159,6 +159,9 @@ impl SetupWindow {
         owner.hide_generation += 1;
         owner.notice = None;
         owner.confirming = false;
+        if let Some(accessibility) = &self.accessibility {
+            accessibility.retire();
+        }
         self.cancel_pending_plan_start(cx);
         self.speech_consent = None;
         self.meeting_context_draft = None;

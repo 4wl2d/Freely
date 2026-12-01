@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPI_GETHIGHCONTRAST, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED,
+    SystemParametersInfoW, SIZE_MINIMIZED, SPI_GETHIGHCONTRAST, WM_NCDESTROY, WM_SETTINGCHANGE,
+    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,7 @@ fn rgb_from_colorref(color: u32) -> u32 {
 struct Observer {
     changed: mpsc::Sender<()>,
     installed: Cell<bool>,
+    minimized: Cell<bool>,
 }
 
 pub(super) fn observe(window: &Window, cx: &mut Context<SetupWindow>) {
@@ -88,6 +89,7 @@ pub(super) fn observe(window: &Window, cx: &mut Context<SetupWindow>) {
     let state = Rc::new(Observer {
         changed,
         installed: Cell::new(true),
+        minimized: Cell::new(false),
     });
     // The subclass retains its reference until the app window is destroyed.
     let native_ref = Rc::into_raw(Rc::clone(&state));
@@ -99,13 +101,20 @@ pub(super) fn observe(window: &Window, cx: &mut Context<SetupWindow>) {
         tracing::warn!("Could not watch Windows contrast settings");
         return;
     }
-    cx.spawn_in(window, async move |_, cx| {
+    cx.spawn_in(window, async move |view, cx| {
         while changes.recv().await.is_some() {
-            if cx
-                .update(|window, cx| {
+            if view
+                .update_in(cx, |view, window, cx| {
                     let current = Palette::read();
-                    if current != Palette::current(cx) {
+                    let palette_changed = current != Palette::current(cx);
+                    let visibility_changed = view
+                        .accessibility
+                        .as_ref()
+                        .is_some_and(|accessibility| accessibility.sync_visibility());
+                    if palette_changed {
                         cx.set_global(SystemContrast(current));
+                    }
+                    if palette_changed || visibility_changed {
                         window.refresh();
                     }
                 })
@@ -135,9 +144,16 @@ unsafe extern "system" fn on_message(
             drop(retained);
             return result;
         }
-        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SHOWWINDOW => {
             // Do not reenter GPUI from the window procedure. Coalesce concurrent broadcasts.
             let _ = unsafe { &*native_ref }.changed.try_send(());
+        }
+        WM_SIZE => {
+            let observer = unsafe { &*native_ref };
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            if observer.minimized.replace(minimized) != minimized {
+                let _ = observer.changed.try_send(());
+            }
         }
         _ => {}
     }
