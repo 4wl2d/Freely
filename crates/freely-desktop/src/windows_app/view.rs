@@ -204,6 +204,7 @@ impl Render for SetupWindow {
             && self.answer_setup.is_none()
             && self.speech_setup.is_none()
             && self.speech_consent.is_none()
+            && self.pending_plan_start.is_none()
             && self
                 .desktop
                 .as_ref()
@@ -362,6 +363,22 @@ fn render_desktop(
     let content = match desktop.meeting.as_ref() {
         Some(live) => render_meeting(live, style, cx),
         None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
+        None if view.pending_plan_start.is_some() => style
+            .box_()
+            .child(style.muted(style.t(
+                "Checking the selected ChatGPT account and model…",
+                "Проверяем выбранный аккаунт ChatGPT и модель…",
+            )))
+            .when_some(selected_answer(desktop, style), |panel, model| {
+                panel.child(style.muted(model))
+            })
+            .child(style.control(
+                cx,
+                "cancel-plan-start",
+                style.t("Cancel start", "Отменить запуск"),
+                false,
+                SetupWindow::cancel_pending_plan_start,
+            )),
         None => match (&view.speech_consent, &view.speech_setup, &view.answer_setup) {
             (Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
             (_, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
@@ -375,7 +392,10 @@ fn render_desktop(
         .gap_3()
         .child(content)
         .when(
-            desktop.meeting.is_none() && !desktop.stopping && view.speech_consent.is_none(),
+            desktop.meeting.is_none()
+                && !desktop.stopping
+                && view.speech_consent.is_none()
+                && view.pending_plan_start.is_none(),
             |element| element.child(render_updates(&desktop.update_check, style, cx)),
         )
         .when_some(desktop.error.as_ref(), |element, error| {
@@ -737,6 +757,13 @@ fn render_speech_consent(
 }
 
 fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
+    if let Some(plan) = &desktop.settings.chatgpt_answer {
+        return Some(format!(
+            "{} · {}",
+            style.t("ChatGPT plan", "Подписка ChatGPT"),
+            plan.model_slug,
+        ));
+    }
     if let Some(saved) = &desktop.settings.api_answer {
         return Some(format!(
             "{} · {} · {}",

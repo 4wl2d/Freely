@@ -1,10 +1,11 @@
 use anyhow::{Context as _, Result};
 use freely_app::{
-    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction,
-    SessionCoordinator, TranscriberFactory,
+    desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, ProviderFactory,
+    QuickAction, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{ScreenContextMode, SessionPhase};
+use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
 };
@@ -56,6 +57,26 @@ pub(super) struct Meeting {
     local_speech: Option<LocalSpeech>,
 }
 
+pub(super) enum MeetingAnswers {
+    Desktop {
+        local: Option<LocalAnswerSettings>,
+        api: Option<ApiAnswerSettings>,
+    },
+    ChatGpt {
+        session: DesktopChatGptSession,
+        budget: Arc<SharedRequestBudget>,
+    },
+}
+
+impl MeetingAnswers {
+    pub(super) fn has_answers(&self) -> bool {
+        match self {
+            Self::Desktop { local, api } => local.is_some() || api.is_some(),
+            Self::ChatGpt { .. } => true,
+        }
+    }
+}
+
 struct LocalSpeech {
     worker: Arc<SingleModelWorker>,
     cancel_startup: Arc<AtomicBool>,
@@ -66,8 +87,7 @@ impl Meeting {
         capture: Arc<dyn AudioCaptureBackend>,
         engine: Arc<dyn SpeechEngine>,
         preferences: AppPreferences,
-        answer: Option<LocalAnswerSettings>,
-        api_answer: Option<ApiAnswerSettings>,
+        answers: MeetingAnswers,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
@@ -104,7 +124,7 @@ impl Meeting {
         };
 
         let (coordinator, screen, transcription_only) =
-            Self::make_coordinator(capture, transcriber, answer, api_answer);
+            Self::make_coordinator(capture, transcriber, answers);
         let _runtime = runtime.enter();
         coordinator.start(
             preferences,
@@ -126,8 +146,7 @@ impl Meeting {
     pub(super) fn start_cloud(
         capture: Arc<dyn AudioCaptureBackend>,
         preferences: AppPreferences,
-        answer: Option<LocalAnswerSettings>,
-        api_answer: Option<ApiAnswerSettings>,
+        answers: MeetingAnswers,
         grant: CloudSpeechGrant,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
@@ -135,7 +154,7 @@ impl Meeting {
             Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
         });
         let (coordinator, screen, transcription_only) =
-            Self::make_coordinator(capture, transcriber, answer, api_answer);
+            Self::make_coordinator(capture, transcriber, answers);
         let _runtime = runtime.enter();
         coordinator.start_with_cloud_speech(
             preferences,
@@ -155,26 +174,33 @@ impl Meeting {
     fn make_coordinator(
         capture: Arc<dyn AudioCaptureBackend>,
         transcriber: TranscriberFactory,
-        answer: Option<LocalAnswerSettings>,
-        api_answer: Option<ApiAnswerSettings>,
+        answers: MeetingAnswers,
     ) -> (Arc<SessionCoordinator>, Arc<WindowsScreenContext>, bool) {
-        let screen = Arc::new(WindowsScreenContext::new(
-            api_answer.as_ref().filter(|_| answer.is_none()),
-        ));
-        let api = api_answer.map(|settings| {
-            let store = desktop_api_credential_store(&settings);
-            (
-                DesktopApiAnswerConnection::for_saved(&settings, store),
-                settings.model,
-            )
-        });
-        let transcription_only = answer.is_none() && api.is_none();
-        let provider = desktop_answer_factory(answer, api);
+        let transcription_only = !answers.has_answers();
+        let (provider, screen, budget) = match answers {
+            MeetingAnswers::Desktop { local, api } => {
+                let screen = WindowsScreenContext::new(api.as_ref().filter(|_| local.is_none()));
+                let api = api.map(|settings| {
+                    let store = desktop_api_credential_store(&settings);
+                    (
+                        DesktopApiAnswerConnection::for_saved(&settings, store),
+                        settings.model,
+                    )
+                });
+                (desktop_answer_factory(local, api), screen, Arc::default())
+            }
+            MeetingAnswers::ChatGpt { session, budget } => {
+                let session = Arc::new(session);
+                let provider: ProviderFactory = Arc::new(move |_, _, _| session.clone());
+                (provider, WindowsScreenContext::new(None), budget)
+            }
+        };
+        let screen = Arc::new(screen);
         let coordinator = SessionCoordinator::new(
             Arc::default(),
             capture,
             screen.clone(),
-            Arc::<SharedRequestBudget>::default(),
+            budget,
             transcriber,
             provider,
         );
@@ -367,8 +393,10 @@ mod tests {
             capture.clone(),
             engine.clone(),
             DesktopSettings::default().preferences,
-            None,
-            None,
+            MeetingAnswers::Desktop {
+                local: None,
+                api: None,
+            },
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -455,8 +483,16 @@ mod tests {
         let preferences = DesktopSettings::default().preferences;
         let grant = route.confirm(preferences.audio.clone());
         let runtime = tokio::runtime::Handle::current();
-        let meeting =
-            Meeting::start_cloud(capture.clone(), preferences, None, None, grant, &runtime);
+        let meeting = Meeting::start_cloud(
+            capture.clone(),
+            preferences,
+            MeetingAnswers::Desktop {
+                local: None,
+                api: None,
+            },
+            grant,
+            &runtime,
+        );
 
         assert!(meeting.local_speech.is_none());
         let deadline = Duration::from_secs(3);
@@ -494,8 +530,10 @@ mod tests {
             capture.clone(),
             Arc::new(TestEngine::default()),
             preferences,
-            None,
-            None,
+            MeetingAnswers::Desktop {
+                local: None,
+                api: None,
+            },
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -597,12 +635,14 @@ mod tests {
             Arc::new(TestCapture::default()),
             Arc::new(TestEngine::default()),
             preferences,
-            Some(LocalAnswerSettings {
-                profile: LocalAnswerProfile::LlamaServer,
-                endpoint,
-                model: MODEL.into(),
-            }),
-            None,
+            MeetingAnswers::Desktop {
+                local: Some(LocalAnswerSettings {
+                    profile: LocalAnswerProfile::LlamaServer,
+                    endpoint,
+                    model: MODEL.into(),
+                }),
+                api: None,
+            },
             &runtime,
         );
         let mut status = meeting.slices().subscribe_session_status();

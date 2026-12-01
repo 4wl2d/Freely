@@ -18,8 +18,10 @@ use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
 use display_share_owner::{DisplayShareOwner, SharedControl};
 use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, SessionPhase, TranscriptFinality, TranscriptSegment};
+use freely_desktop::chatgpt_plan::{DesktopChatGptPlan, DesktopChatGptSession};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::updates::{self, UpdateStatus};
+use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
     run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
@@ -33,7 +35,7 @@ use gpui::{
     ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use session::{model_bytes, prepare_models, Meeting};
+use session::{model_bytes, prepare_models, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -351,6 +353,93 @@ enum AnswerRequest {
     Question(String),
 }
 
+struct PreparedPlanStart {
+    expected: DesktopSettings,
+    session: DesktopChatGptSession,
+    budget: Arc<SharedRequestBudget>,
+}
+
+fn same_chatgpt_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
+    let Some(selection) = expected.chatgpt_answer.as_ref() else {
+        return committed.chatgpt_answer.is_none();
+    };
+    if committed.chatgpt_answer.as_ref() != Some(selection) {
+        return false;
+    }
+    expected
+        .chatgpt
+        .as_ref()
+        .zip(committed.chatgpt.as_ref())
+        .is_some_and(|(expected, committed)| {
+            expected.host_id() == committed.host_id()
+                && expected
+                    .account(selection.account_id)
+                    .is_some_and(|account| committed.account(selection.account_id) == Some(account))
+        })
+}
+
+#[cfg(test)]
+mod plan_start_tests {
+    use super::*;
+    use freely_storage::{
+        ChatGptPendingRegistration, ChatGptPlanAnswerSettings, ChatGptPlanMetadata,
+    };
+    use uuid::Uuid;
+
+    fn plan_settings(host: Uuid, account_id: Uuid, subject: &str) -> DesktopSettings {
+        let registration = ChatGptPendingRegistration {
+            account_id,
+            issued_client_id: "fixture-client".into(),
+        };
+        let mut metadata = ChatGptPlanMetadata::new(host).unwrap();
+        metadata
+            .set_pending_registration(registration.clone())
+            .unwrap();
+        metadata
+            .finish_pending_registration(&registration, subject.into())
+            .unwrap();
+        let mut settings = DesktopSettings::default();
+        settings.chatgpt = Some(metadata);
+        settings
+            .select_chatgpt_answer(Some(ChatGptPlanAnswerSettings {
+                account_id,
+                model_slug: "exact-plan-model".into(),
+            }))
+            .unwrap();
+        settings
+    }
+
+    #[test]
+    fn plan_start_rejects_model_identity_and_billing_route_changes() {
+        let host = Uuid::new_v4();
+        let account = Uuid::new_v4();
+        let expected = plan_settings(host, account, "fixture-subject");
+        assert!(same_chatgpt_selection(&expected, &expected.clone()));
+
+        let mut changed_model = expected.clone();
+        changed_model.chatgpt_answer.as_mut().unwrap().model_slug = "different".into();
+        let changed_subject = plan_settings(host, account, "different-subject");
+        let changed_installation = plan_settings(Uuid::new_v4(), account, "fixture-subject");
+        let changed_account = plan_settings(host, Uuid::new_v4(), "fixture-subject");
+        let mut api_route = expected.clone();
+        api_route.select_chatgpt_answer(None).unwrap();
+        api_route.api_answer = Some(freely_storage::ApiAnswerSettings::new(
+            freely_storage::ApiAnswerProvider::OpenAi,
+            "fallback-api-model".into(),
+        ));
+
+        for stale in [
+            changed_model,
+            changed_subject,
+            changed_installation,
+            changed_account,
+            api_route,
+        ] {
+            assert!(!same_chatgpt_selection(&expected, &stale));
+        }
+    }
+}
+
 struct Desktop {
     settings_store: DesktopSettingsStore,
     settings: DesktopSettings,
@@ -429,6 +518,7 @@ struct SetupWindow {
     answer_setup: Option<answer_setup::AnswerSetup>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
+    pending_plan_start: Option<Arc<()>>,
     display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
     expanded_size: Size<Pixels>,
@@ -448,6 +538,7 @@ impl SetupWindow {
             answer_setup: None,
             speech_setup: None,
             speech_consent: None,
+            pending_plan_start: None,
             display_share,
             smoke_color,
             expanded_size: PANEL_SIZE,
@@ -606,6 +697,7 @@ impl SetupWindow {
     }
 
     fn edit_settings(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut DesktopSettings)) {
+        self.cancel_pending_plan_start(cx);
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
@@ -651,7 +743,7 @@ impl SetupWindow {
             return;
         }
         if self.speech_consent.is_none() {
-            self.start_confirmed_meeting(None, window, cx);
+            self.start_confirmed_meeting(None, None, window, cx);
         }
     }
 
@@ -662,21 +754,96 @@ impl SetupWindow {
 
     fn confirm_speech_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(consent) = self.speech_consent.take() {
-            self.start_confirmed_meeting(Some(consent), window, cx);
+            self.start_confirmed_meeting(Some(consent), None, window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn cancel_pending_plan_start(&mut self, cx: &mut Context<Self>) {
+        // Invalidate launch while letting the account owner finish an in-flight renewal.
+        if self.pending_plan_start.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn begin_plan_start(
+        &mut self,
+        runtime: &Handle,
+        directory: PathBuf,
+        expected: DesktopSettings,
+        consent: Option<SpeechConsent>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = expected.chatgpt_answer.clone() else {
+            return;
+        };
+        let pending = Arc::new(());
+        self.pending_plan_start = Some(pending.clone());
+        let job = runtime.spawn(async move {
+            let store = DesktopSettingsStore::new(directory.clone());
+            let vault = Arc::new(move |account| {
+                WindowsChatGptPlanVault::open(&directory, account)
+                    .map(|vault| Box::new(vault) as Box<dyn ChatGptPlanVault>)
+            });
+            let actor = DesktopChatGptPlan::new(store, vault)?;
+            let budget = Arc::<SharedRequestBudget>::default();
+            let session = actor
+                .bind_selected_session(&selection, budget.clone())
+                .await?;
+            Ok::<_, anyhow::Error>(PreparedPlanStart {
+                expected,
+                session,
+                budget,
+            })
+        });
+        let window = self.window;
+        cx.spawn(async move |this, cx| {
+            let result = job
+                .await
+                .context("The ChatGPT plan check stopped unexpectedly.")
+                .and_then(|result| result);
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    if !this
+                        .pending_plan_start
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &pending))
+                    {
+                        return;
+                    }
+                    this.pending_plan_start = None;
+                    match result {
+                        Ok(prepared) => {
+                            this.start_confirmed_meeting(consent, Some(prepared), window, cx)
+                        }
+                        Err(error) => {
+                            if let Some(desktop) = this.desktop.as_mut() {
+                                desktop.error = Some(error.to_string());
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn start_confirmed_meeting(
         &mut self,
         consent: Option<SpeechConsent>,
+        prepared_plan: Option<PreparedPlanStart>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.display_ui_hidden() {
             return;
         }
-        if self.answer_setup.is_some() || self.speech_setup.is_some() {
+        if self.answer_setup.is_some()
+            || self.speech_setup.is_some()
+            || self.pending_plan_start.is_some()
+        {
             return;
         }
         let Some(desktop) = self.desktop.as_mut() else {
@@ -703,12 +870,22 @@ impl SetupWindow {
                 return;
             }
         };
-        let unchanged = selected.preferences.audio == desktop.settings.preferences.audio
-            && selected.cloud_speech == desktop.settings.cloud_speech
+        let expected = prepared_plan
+            .as_ref()
+            .map_or(&desktop.settings, |prepared| &prepared.expected);
+        let unchanged_plan = same_chatgpt_selection(expected, &selected);
+        let unchanged = selected.preferences.audio == expected.preferences.audio
+            && selected.cloud_speech == expected.cloud_speech
             && consent
                 .as_ref()
                 .is_none_or(|consent| consent.matches(&selected));
         desktop.settings = selected;
+        if !unchanged_plan {
+            desktop.error =
+                Some("The ChatGPT plan selection changed. Review it and start again.".into());
+            cx.notify();
+            return;
+        }
         if !unchanged {
             desktop.error =
                 Some("Speech settings changed. Review the sources and start again.".into());
@@ -716,13 +893,18 @@ impl SetupWindow {
             return;
         }
         if !desktop.can_start() {
+            if prepared_plan.is_some() {
+                desktop.error =
+                    Some("Audio sources are not ready. Review the sources before starting.".into());
+                cx.notify();
+            }
             return;
         }
         desktop.error = None;
         desktop.chooser = None;
         let audio = &desktop.settings.preferences.audio;
-        let grant = match (desktop.settings.cloud_speech.as_ref(), consent) {
-            (Some(settings), None) => {
+        if consent.is_none() {
+            if let Some(settings) = desktop.settings.cloud_speech.as_ref() {
                 self.speech_consent = Some(SpeechConsent {
                     settings: settings.clone(),
                     audio: audio.clone(),
@@ -730,6 +912,33 @@ impl SetupWindow {
                 cx.notify();
                 return;
             }
+        }
+        let answers = match prepared_plan {
+            Some(prepared) => MeetingAnswers::ChatGpt {
+                session: prepared.session,
+                budget: prepared.budget,
+            },
+            None if desktop.settings.chatgpt_answer.is_some() => {
+                let Some(directory) = desktop.settings_store.file_path().parent() else {
+                    desktop.error =
+                        Some("The ChatGPT plan settings location is unavailable.".into());
+                    cx.notify();
+                    return;
+                };
+                let directory = directory.to_owned();
+                let expected = desktop.settings.clone();
+                let runtime = desktop.runtime.clone();
+                // The actor reads and verifies settings without holding the UI writer lock.
+                drop(settings_lock);
+                self.begin_plan_start(&runtime, directory, expected, consent, cx);
+                return;
+            }
+            None => MeetingAnswers::Desktop {
+                local: desktop.settings.local_answer.clone(),
+                api: desktop.settings.api_answer.clone(),
+            },
+        };
+        let grant = match (desktop.settings.cloud_speech.as_ref(), consent) {
             (Some(settings), Some(approved)) => {
                 let vault = cloud_speech_credential_store(settings);
                 match open_route(settings, &audio.speech_language, &vault) {
@@ -742,11 +951,9 @@ impl SetupWindow {
                 }
             }
             (None, None) => None,
-            (None, Some(_)) => return,
+            _ => return,
         };
-        let local_answer = desktop.settings.local_answer.clone();
-        let api_answer = desktop.settings.api_answer.clone();
-        let has_answers = local_answer.is_some() || api_answer.is_some();
+        let has_answers = answers.has_answers();
         let system_audio_name = audio
             .application_bundle_id
             .as_deref()
@@ -759,14 +966,7 @@ impl SetupWindow {
         let capture = Arc::new(NativeCapture::default());
         let preferences = desktop.settings.preferences.clone();
         let meeting = if let Some(grant) = grant {
-            Meeting::start_cloud(
-                capture,
-                preferences,
-                local_answer,
-                api_answer,
-                grant,
-                &desktop.runtime,
-            )
+            Meeting::start_cloud(capture, preferences, answers, grant, &desktop.runtime)
         } else {
             let executable = match std::env::current_exe() {
                 Ok(path) => path,
@@ -777,14 +977,7 @@ impl SetupWindow {
                 }
             };
             let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
-            Meeting::start(
-                capture,
-                engine,
-                preferences,
-                local_answer,
-                api_answer,
-                &desktop.runtime,
-            )
+            Meeting::start(capture, engine, preferences, answers, &desktop.runtime)
         };
         drop(settings_lock);
         let mut status = meeting.slices().subscribe_session_status();
