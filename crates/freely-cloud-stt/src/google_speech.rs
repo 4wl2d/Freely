@@ -8,6 +8,7 @@ use freely_audio::{
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
+use futures_util::Stream;
 use protocol::{StreamingRequest, StreamingResponse, END_OF_SINGLE_UTTERANCE, SAMPLE_RATE};
 use reqwest::StatusCode;
 use results::Results;
@@ -16,10 +17,7 @@ use std::{
     collections::HashMap,
     future::{poll_fn, Future},
     str::FromStr,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     task::Poll,
     time::Duration,
 };
@@ -27,7 +25,7 @@ use tokio::{sync::mpsc, sync::Notify, time};
 use tonic::{
     client::Grpc,
     transport::{Channel, ClientTlsConfig, Endpoint},
-    Code, Request, Status,
+    CancellationHandle, Code, Request, Status,
 };
 use tonic_prost::ProstCodec;
 use zeroize::Zeroizing;
@@ -232,10 +230,8 @@ impl GoogleSpeechRecognizer {
     }
 
     async fn open_responses(
-        &self,
         channel: Channel,
-        requests: mpsc::Receiver<StreamingRequest>,
-        cancelled: Arc<AtomicBool>,
+        request: Request<impl Stream<Item = StreamingRequest> + Send + 'static>,
     ) -> Result<tonic::Streaming<StreamingResponse>, CloudSpeechError> {
         let mut grpc = Grpc::new(channel)
             .max_encoding_message_size(16 * 1024)
@@ -243,15 +239,6 @@ impl GoogleSpeechRecognizer {
         grpc.ready()
             .await
             .map_err(|_| CloudSpeechError::Unavailable)?;
-        let stream = futures_util::stream::unfold(
-            (requests, cancelled),
-            |(mut requests, cancelled)| async {
-                let request = requests.recv().await?;
-                (!cancelled.load(Ordering::Acquire)).then_some((request, (requests, cancelled)))
-            },
-        );
-        let mut request = Request::new(stream);
-        self.authorize(&mut request)?;
         let method = STREAMING_METHOD
             .parse()
             .map_err(|_| CloudSpeechError::Configuration)?;
@@ -337,19 +324,21 @@ impl GoogleSpeechRecognizer {
             ))
             .map_err(|_| CloudSpeechError::Disconnected)?;
         let progress = RpcProgress::default();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stream_cancelled = Arc::clone(&cancelled);
+        let stream = futures_util::stream::unfold(request_stream, |mut requests| async {
+            let request = requests.recv().await?;
+            Some((request, requests))
+        });
+        let mut request = Request::new(stream);
+        self.authorize(&mut request)?;
+        let cancellation = request.cancellation_handle();
         let send = send_audio(requests, first_pcm, normalizer, input, output, &progress);
         let receive = async {
-            let responses = self
-                .open_responses(channel, request_stream, stream_cancelled)
-                .await?;
+            let responses = Self::open_responses(channel, request).await?;
             read_results(responses, output, results, next_sequence, &progress).await
         };
         tokio::pin!(send, receive);
-        // Tonic can poll the request body on its channel task. Stop yielding any
-        // buffered PCM if the source supervisor drops this connection future.
-        let _stream = CancelRequestStream(cancelled);
+        // Reset any unfinished HTTP/2 stream if the source supervisor drops us.
+        let _stream = CancelRequestStream(Some(cancellation));
         tokio::select! {
             biased;
             received = &mut receive => {
@@ -483,11 +472,13 @@ struct RpcProgress {
     end_of_utterance: Notify,
 }
 
-struct CancelRequestStream(Arc<AtomicBool>);
+struct CancelRequestStream(Option<CancellationHandle>);
 
 impl Drop for CancelRequestStream {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        if let Some(handle) = self.0.take() {
+            handle.cancel();
+        }
     }
 }
 
