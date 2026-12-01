@@ -151,6 +151,7 @@ impl Style {
             CloudSpeechRegion::India => self.t("India", "Индия"),
             CloudSpeechRegion::Singapore => self.t("Singapore", "Сингапур"),
             CloudSpeechRegion::AwsTranscribe(region) => region.code(),
+            CloudSpeechRegion::CustomEndpoint => self.t("Configured server", "Настроенный сервер"),
         }
     }
 

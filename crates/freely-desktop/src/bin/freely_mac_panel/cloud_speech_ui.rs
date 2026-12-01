@@ -532,6 +532,7 @@ fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
         Region::India => text(language, "India", "Индия"),
         Region::Singapore => text(language, "Singapore", "Сингапур"),
         Region::AwsTranscribe(region) => region.code(),
+        Region::CustomEndpoint => text(language, "Configured server", "Настроенный сервер"),
     }
 }
 
