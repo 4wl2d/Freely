@@ -53,10 +53,9 @@ cd "$PROJECT_ROOT"
 source "$PROJECT_ROOT/script/rust_macos_bundle.sh"
 
 export MACOSX_DEPLOYMENT_TARGET=15.0
-version=1.0.0
-build_number=3
-identifier=local.freely.app
-rust_target=aarch64-apple-darwin
+version="$freely_macos_product_version"
+identifier="$freely_macos_product_identifier"
+rust_target="$freely_macos_target"
 dmg_name="Freely-$version-macos-arm64.dmg"
 inventory_name="$dmg_name.contents.sha256"
 notary_name="$dmg_name.notary.json"
@@ -89,12 +88,7 @@ verify_output_is_clear() {
 verify_output_is_clear
 
 if [[ -z "$bin_dir" ]]; then
-  export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
-  configure_rust_macos_whisper
-  cargo build --locked --release --target "$rust_target" \
-    --features freely-mac-host/desktop-release,freely-desktop/whisper-local \
-    -p freely-mac-host -p freely-desktop \
-    --bin freely_mac_launcher --bin freely_mac_host --bin freely_mac_panel --bin freely_mac_session
+  build_rust_macos_product release
   bin_dir="${CARGO_TARGET_DIR:-target}/$rust_target/release"
 fi
 
@@ -133,12 +127,8 @@ trap cleanup EXIT
 disk_root="$staging/disk"
 app="$disk_root/Freely.app"
 dmg="$staging/$dmg_name"
-model_manifest="$PROJECT_ROOT/Resources/Models/macos-parakeet-v3.json"
 mkdir -p "$disk_root" "$mount"
-stage_rust_macos_bundle "$app" "$bin_dir" Freely Freely "$identifier" "$version" "$build_number" "$model_manifest"
-for license in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
-  install -m 644 "$PROJECT_ROOT/$license" "$app/Contents/Resources/Licenses/$license"
-done
+stage_rust_macos_product "$app" "$bin_dir"
 sign_rust_macos_bundle "$app" "${signing[@]}"
 
 ln -s /Applications "$disk_root/Applications"
@@ -167,7 +157,7 @@ mounted=true
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 mounted_app="$mount/Freely.app"
 codesign --verify --deep --strict "$mounted_app"
-cmp "$model_manifest" "$mounted_app/Contents/Resources/model-manifest.json"
+cmp "$freely_macos_model_manifest" "$mounted_app/Contents/Resources/model-manifest.json"
 if [[ "$mode" == --notarize ]]; then
   spctl --assess --type execute --verbose=2 "$mounted_app"
 fi

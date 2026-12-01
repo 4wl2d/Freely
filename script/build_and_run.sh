@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${1:-}" != --legacy-swift ]]; then
+  exec bash "$TASK_ROOT/script/build_rust_macos.sh" "$@"
+fi
+shift
+
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
-TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$TASK_ROOT"
 MODE="${1:-run}"
 case "$MODE" in run|--verify|--build-only|--release|--logs|--telemetry|--debug|--diagnostics) ;; *) echo "Usage: $0 [--verify|--build-only|--release|--logs|--telemetry|--debug|--diagnostics]" >&2; exit 2;; esac

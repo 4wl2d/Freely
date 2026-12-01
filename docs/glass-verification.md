@@ -46,7 +46,7 @@ The packaged Release journey used individual keyboard events and accessibility t
 
 ## Original visual/regression reproduction
 
-For daily work use `./script/harness.py start`. The explicit visual commands below open test windows.
+Use `./script/harness.py start` for Swift preview checks. The explicit visual commands below open test windows.
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test --package-path Packages/FreelyCore -c debug

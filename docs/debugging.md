@@ -1,16 +1,20 @@
 # Debugging Freely
 
-Open **Actions → Diagnostics** or use Command–K to search for Diagnostics. Overview, Events, Timings and Environment live inside the same panel. Expand enlarges that panel. The Codex **Diagnostics** action builds and opens this page with detailed events enabled.
+For Rust Desktop on macOS, the Codex **Run and verify** action checks the development host and visible panel. Use **Save diagnostics** in Freely to export an application report. [Build and run commands](../CONTRIBUTING.md#build-and-test-on-macos)
+
+## Swift preview diagnostics
+
+In the Swift preview, open **Actions → Diagnostics** or use Command–K to search for Diagnostics. Overview, Events, Timings and Environment live inside the same panel. Expand enlarges that panel.
 
 ```bash
-./script/build_and_run.sh --diagnostics  # build, launch, open console, enable debug detail
-./script/build_and_run.sh --telemetry    # same, plus a live unified-log stream
-./script/build_and_run.sh --debug        # debug-only signature, launch under LLDB
+./script/build_and_run.sh --legacy-swift --diagnostics
+./script/build_and_run.sh --legacy-swift --telemetry
+./script/build_and_run.sh --legacy-swift --debug
 ./script/diagnose.sh                    # save the last 15 minutes of Freely unified logs
 ./script/diagnose.sh --sample           # also take a five-second stack sample of a running app
 ```
 
-The run script ends any existing Freely process before rebuilding. End a live meeting deliberately before running it. `diagnose.sh` leaves the app running. Captures go into unique, private directories under `dist/diagnostics/`; a failed capture returns a nonzero exit code.
+The Swift preview run mode ends existing processes named Freely before rebuilding. End a live meeting deliberately before using this mode. `diagnose.sh` leaves the app running. Captures go into unique, private directories under `dist/diagnostics/`; a failed capture returns a nonzero exit code.
 
 ## Reproduce and attach useful evidence
 
@@ -51,7 +55,7 @@ Structured events use subsystem `local.freely.app` and categories matching the e
 
 `diagnose.sh` uses Python 3 to keep only structured events from the Freely process and strip macOS path/backtrace metadata. It captures Freely's subsystem, not a whole-machine log archive. A stack sample is a separate developer artifact and can contain local binary/source paths; inspect it before sharing. macOS crash reports are available in Console under Crash Reports, or in `~/Library/Logs/DiagnosticReports/` for the Freely process. Crash reports may also contain machine/path information and are not included automatically in the safe JSON export.
 
-Use `--debug` for breakpoints and backtraces. At the LLDB prompt:
+Use `--legacy-swift --debug` for Swift preview breakpoints and backtraces. At the LLDB prompt:
 
 ```text
 process interrupt

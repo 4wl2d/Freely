@@ -4,12 +4,12 @@ The graphite glass and Actions update has a separate [verification ledger](glass
 
 The earlier installation, connection and first-meeting checks are documented in [first-meeting-ux.md](first-meeting-ux.md). It distinguishes automated regression checks, live subscription requests, native capture and remaining distribution/compatibility limits.
 
-## Current commands
+## Swift preview commands
 
 ```sh
-./script/test.sh --no-parallel
-FREELY_GROK_LIVE=1 ./script/test.sh --no-parallel --filter GrokBuildLiveTests
-./script/package.sh
+./script/test.sh --legacy-swift --no-parallel
+FREELY_GROK_LIVE=1 ./script/test.sh --legacy-swift --no-parallel --filter GrokBuildLiveTests
+./script/package.sh --legacy-swift
 ```
 
 The live Grok test uses subscription usage and is disabled in ordinary CI. Native fixtures and pure core tests do not prove microphone permissions, actual system audio, live vision or provider account access.

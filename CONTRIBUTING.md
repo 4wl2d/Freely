@@ -4,16 +4,19 @@ The Freely 1.0.0 candidate builds from the Rust workspace. The pinned Rust toolc
 
 ## Build and test on macOS
 
-Install full Xcode and CMake, then run the workspace checks.
+Install full Xcode and CMake. The run command builds and opens a native Rust Desktop app. Quit a running Freely before opening a new build. Use `--build-only` to keep the current desktop session undisturbed.
 
 ~~~sh
+./script/build_and_run.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local
-cargo test --workspace --locked --features freely-desktop/whisper-local
-bash script/package_rust_macos.sh --ci-unsigned --output-dir dist/rust-macos-ci
+./script/test.sh
+./script/package.sh --output-dir dist/rust-macos-ci
 ~~~
 
-The packaging command writes an ad hoc signed ARM64 DMG and its inventory. Mount the image and open the app in a test profile. The signed candidate procedure also verifies notarization and Gatekeeper. [Release procedure](docs/freely-1.0.0-release.md)
+Use `./script/build_and_run.sh --release --verify` to check the new host and visible panel. The packaging command writes an ad hoc signed ARM64 DMG and its inventory to a fresh destination. Mount the image and open the app in a test profile. The signed candidate procedure also verifies notarization and Gatekeeper. [Release procedure](docs/freely-1.0.0-release.md)
+
+The historical Swift workflows use `--legacy-swift` as the first argument to these three commands. [Swift verification](docs/verification.md)
 
 ## Build and test on Windows
 
