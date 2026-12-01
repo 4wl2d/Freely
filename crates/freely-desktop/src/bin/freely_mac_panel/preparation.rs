@@ -4,6 +4,7 @@ use super::model::{ModelPreparation, ModelState};
 use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
+use super::view::meeting_context::{self, Action as MeetingContextAction};
 use crate::run::Message;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
@@ -373,6 +374,12 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
         .when_some(view.session.error.as_ref(), |body, error| {
             body.child(div().text_sm().text_color(rgb(0xffbead)).child(error.clone()))
         })
+        .when(view.meeting_context.requires_reload(), |body| {
+            body.child(div().text_sm().child(tr(
+                "Hide and reopen Freely to confirm the meeting preset.",
+                "Скройте и снова откройте Freely, чтобы подтвердить пресет встречи.",
+            )))
+        })
         .child(
             div()
                 .flex()
@@ -392,6 +399,15 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .when(!prep.submitting, |actions| actions.child(cloud_speech_ui::control(
                     "open-cloud-speech", tr("Speech settings", "Настройки речи"), false, CloudSpeechAction::Open, cx,
                 )))
+                .when(!prep.submitting && view.meeting_context.available(), |actions| {
+                    actions.child(meeting_context::control(
+                        "open-meeting-context",
+                        tr("Context and instructions", "Контекст и инструкции"),
+                        false,
+                        MeetingContextAction::Open,
+                        cx,
+                    ))
+                })
                 .child(option(
                     "open-local-answers",
                     tr("Local AI", "Локальный ИИ"),
@@ -424,7 +440,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                     false,
                     GrokBuildSettingsAction::Open,
                 )))
-                .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() {
+                .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() && !view.meeting_context.blocks_start() {
                     option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.start_prepared();
@@ -911,6 +927,7 @@ impl PanelView {
         if self.plan_settings_open()
             || self.answer_settings_require_reload()
             || self.cloud_speech.blocks_start()
+            || self.meeting_context.blocks_start()
         {
             return;
         }

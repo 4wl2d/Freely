@@ -1,6 +1,7 @@
 mod chatgpt_settings;
 mod grok_build_settings;
 mod hint_shortcut;
+mod meeting_context_settings;
 mod presentation;
 mod screen_context;
 
@@ -11,6 +12,7 @@ use freely_storage::{
 };
 pub use grok_build_settings::*;
 pub use hint_shortcut::*;
+pub use meeting_context_settings::*;
 pub use presentation::*;
 pub use screen_context::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -254,6 +256,8 @@ pub enum PanelCommand {
         grok_build_answer: Option<GrokBuildAnswerSettings>,
         #[serde(default)]
         local_speech: DesktopLocalSpeechModel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meeting_context: Option<MeetingContextSettings>,
     },
     Hide {
         revision: u64,
@@ -271,6 +275,7 @@ pub enum PanelCommand {
     LocalSpeechModelResult(Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>),
     HintShortcutStatus(HintShortcutState),
     HintShortcutResult(Result<(), HintShortcutError>),
+    MeetingContextResult(Result<MeetingContextSettings, MeetingContextSaveFailure>),
     ChatGptSettings {
         request_id: u64,
         event: ChatGptSettingsEvent,
@@ -307,6 +312,7 @@ pub enum PanelEvent {
         expected: Option<freely_storage::ShortcutChord>,
         selected: Option<freely_storage::ShortcutChord>,
     },
+    SaveMeetingContext(MeetingContextSave),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),

@@ -1,4 +1,7 @@
 use super::{Message, EDITOR_HEIGHT};
+#[path = "meeting_context_editor.rs"]
+pub(super) mod meeting_context_editor;
+
 use crate::api_key_field::ApiKeyField;
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::preparation::text;
@@ -10,6 +13,7 @@ use freely_platform_mac::panel::{
     configure_floating_panel, frontmost_app_pid, restore_frontmost_app, show_passive, PhysicalKey,
 };
 use gpui::Window;
+use meeting_context_editor::{MeetingContextEditor, INSTRUCTIONS_LABEL_HEIGHT};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
@@ -30,6 +34,8 @@ const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
 const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
 const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
+const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT as f64 + 12.0;
+const TAB_KEY: u16 = 48;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -40,6 +46,7 @@ pub struct NativePanel {
     speech_key: Option<ApiKeyField>,
     speech_route_detail: Option<Retained<NSTextField>>,
     speech_project: Option<Retained<NSTextField>>,
+    meeting_context_editor: Option<MeetingContextEditor>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -116,6 +123,14 @@ impl NativePanel {
             field.setUsesSingleLineMode(true);
             field
         });
+        let meeting_context_editor = desktop.then(|| {
+            MeetingContextEditor::install(
+                &content,
+                view,
+                mtm,
+                NSSize::new(MARGIN, CONTEXT_INSTRUCTIONS_TOP),
+            )
+        });
 
         let previous_frontmost = Rc::new(Cell::new(None));
         let editor_visible = Rc::new(Cell::new(true));
@@ -131,6 +146,7 @@ impl NativePanel {
                 (speech_route_detail.as_deref(), false),
                 (speech_project.as_deref(), false),
             ],
+            meeting_context_editor.as_ref(),
             mtm,
             previous_frontmost.clone(),
             editor_visible.clone(),
@@ -146,6 +162,7 @@ impl NativePanel {
             speech_key,
             speech_route_detail,
             speech_project,
+            meeting_context_editor,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -337,6 +354,42 @@ impl NativePanel {
         }
     }
 
+    pub fn show_meeting_instructions(&self, instructions: &str, label: &str) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor
+                .text
+                .setTextColor(self.question.editor.textColor().as_deref());
+            editor
+                .text
+                .setInsertionPointColor(Some(&self.question.editor.insertionPointColor()));
+            editor.show(instructions, label);
+        }
+    }
+
+    pub fn hide_meeting_instructions(&self) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.hide();
+        }
+    }
+
+    pub fn meeting_instructions(&self) -> Option<String> {
+        let editor = self.meeting_context_editor.as_ref()?;
+        (!editor.scroll.isHidden() && !editor.text.hasMarkedText())
+            .then(|| editor.text.string().to_string())
+    }
+
+    pub fn set_meeting_instructions_editable(&self, editable: bool) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.text.setEditable(editable);
+        }
+    }
+
+    pub fn focus_meeting_instructions(&self) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.focus(&self.window);
+        }
+    }
+
     fn focus_speech_field(&self, field: Option<&NSTextField>) {
         if let Some(field) = field.filter(|field| !field.isHidden() && field.isEditable()) {
             self.window.makeKeyWindow();
@@ -349,6 +402,7 @@ impl NativePanel {
         self.show_speech_fields(false, false, false);
         self.show_speech_route_detail(false, false);
         self.show_speech_project(false, false);
+        self.hide_meeting_instructions();
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.previous_frontmost.get();
@@ -443,6 +497,7 @@ fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
     fields: [(Option<&NSTextField>, bool); 6],
+    meeting_context_editor: Option<&MeetingContextEditor>,
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     editor_visible: Rc<Cell<bool>>,
@@ -451,6 +506,8 @@ fn install_local_monitor(
     let window = Weak::new(window);
     let gpui_view = Weak::new(gpui_view);
     let fields = fields.map(|(field, secure)| (field.map(Weak::new), secure));
+    let meeting_context_editor =
+        meeting_context_editor.map(|editor| (Weak::new(&*editor.scroll), Weak::new(&*editor.text)));
     let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
         // AppKit delivers a live NSEvent on the main thread.
         let native = unsafe { event.as_ref() };
@@ -481,6 +538,23 @@ fn install_local_monitor(
                 window.makeKeyWindow();
                 if let Some(field) = field {
                     window.makeFirstResponder(Some(&field));
+                } else if let Some(editor) =
+                    meeting_context_editor.as_ref().and_then(|(scroll, text)| {
+                        let scroll = scroll.load().filter(|scroll| !scroll.isHidden())?;
+                        let clip = scroll.contentView();
+                        let point = clip.convertPoint_fromView(native.locationInWindow(), None);
+                        let bounds = clip.bounds();
+                        let within = point.x >= bounds.origin.x
+                            && point.x < bounds.origin.x + bounds.size.width
+                            && point.y >= bounds.origin.y
+                            && point.y < bounds.origin.y + bounds.size.height;
+                        within
+                            .then(|| text.load())
+                            .flatten()
+                            .filter(|text| text.isEditable())
+                    })
+                {
+                    window.makeFirstResponder(Some(&editor));
                 } else if let Some(gpui_view) = gpui_view.load() {
                     window.makeFirstResponder(Some(&gpui_view));
                 }
@@ -497,6 +571,28 @@ fn install_local_monitor(
             .firstResponder()
             .and_then(|responder| responder.downcast::<NSTextView>().ok());
         let composing = editor.as_ref().is_some_and(|editor| editor.hasMarkedText());
+        if !composing
+            && native.keyCode() == TAB_KEY
+            && (modifiers.is_empty() || modifiers == NSEventModifierFlags::Shift)
+            && editor.as_ref().is_some_and(|editor| {
+                meeting_context_editor
+                    .as_ref()
+                    .and_then(|(_, text)| text.load())
+                    .is_some_and(|text| Retained::as_ptr(&text) == Retained::as_ptr(editor))
+            })
+        {
+            if let Some(gpui_view) = gpui_view.load() {
+                window.makeFirstResponder(Some(&gpui_view));
+                if !native.isARepeat() {
+                    let _ = send.send(Message::MeetingContext(
+                        crate::view::meeting_context::Action::EditorTab {
+                            backwards: modifiers == NSEventModifierFlags::Shift,
+                        },
+                    ));
+                }
+                return std::ptr::null_mut();
+            }
+        }
         if modifiers == NSEventModifierFlags::Command && !composing {
             if let Some(editor) = editor.as_ref() {
                 if matches!(key, Some(PhysicalKey::C | PhysicalKey::X))

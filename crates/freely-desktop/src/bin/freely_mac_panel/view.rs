@@ -6,6 +6,8 @@ pub(super) mod cloud_speech_ui;
 pub(super) mod grok_build_settings;
 #[path = "hint_shortcut.rs"]
 mod hint_shortcut;
+#[path = "meeting_context.rs"]
+pub(super) mod meeting_context;
 #[path = "presentation.rs"]
 pub(super) mod presentation;
 #[path = "screen_context.rs"]
@@ -19,10 +21,10 @@ use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    ExportDocument, HintShortcutAvailability, HintShortcutState, MeetingLanguage,
-    MeetingQuickAction, PanelSnapshot, PresentationPhase, PresentationStatus, Route,
-    ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
-    TranscriptExportFormat,
+    ExportDocument, HintShortcutAvailability, HintShortcutState, MeetingContextSettings,
+    MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase, PresentationStatus,
+    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
+    TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, GrokBuildAnswerSettings,
@@ -34,6 +36,7 @@ use gpui::{
 };
 use grok_build_settings::GrokBuildSettingsPanel;
 use hint_shortcut::HintShortcutPanel;
+use meeting_context::MeetingContextPanel;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -70,6 +73,7 @@ pub struct PanelView {
     pub(super) grok_build_settings: GrokBuildSettingsPanel,
     pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) hint_shortcut: HintShortcutPanel,
+    pub(super) meeting_context: MeetingContextPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
     pub(super) presentation_picker: PresentationPicker,
@@ -86,6 +90,7 @@ impl PanelView {
         preparation: Option<Preparation>,
         connections: SavedConnections,
         hint_shortcut: Option<HintShortcutState>,
+        meeting_context: Option<MeetingContextSettings>,
         send: UnboundedSender<Message>,
     ) -> Self {
         let scroll = ScrollHandle::new();
@@ -105,6 +110,7 @@ impl PanelView {
             grok_build_settings: GrokBuildSettingsPanel::new(connections.grok_build_answer),
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             hint_shortcut: HintShortcutPanel::new(hint_shortcut),
+            meeting_context: MeetingContextPanel::new(meeting_context),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
             presentation_picker: PresentationPicker::default(),
@@ -121,6 +127,7 @@ impl PanelView {
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
         !self.plan_settings_open()
+            && !self.meeting_context.is_open()
             && self
                 .preparation
                 .as_ref()
@@ -445,10 +452,9 @@ impl Render for PanelView {
         let presentation_open = self.presentation_picker.is_open();
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
-        let update = self
-            .update_notice
-            .as_ref()
-            .filter(|_| !self.session_running && !self.plan_settings_open());
+        let update = self.update_notice.as_ref().filter(|_| {
+            !self.session_running && !self.plan_settings_open() && !self.meeting_context.is_open()
+        });
         let status = if let Some(update) = update {
             match update {
                 UpdateNotice::Checking => {
@@ -479,6 +485,8 @@ impl Render for PanelView {
             "Grok Build".into()
         } else if self.cloud_speech.open {
             tr("Speech settings", "Настройки речи").into()
+        } else if self.meeting_context.is_open() {
+            tr("Context and instructions", "Контекст и инструкции").into()
         } else if api_settings.is_some() {
             tr("API answer models", "Модели ответов через API").into()
         } else if answer_settings.is_some() {
@@ -595,7 +603,8 @@ impl Render for PanelView {
                     && update.is_none()
                     && answer_settings.is_none()
                     && api_settings.is_none()
-                    && !self.plan_settings_open(),
+                    && !self.plan_settings_open()
+                    && !self.meeting_context.is_open(),
                 |header| {
                     header.child(self.action(
                         "enable-shortcuts",
@@ -676,6 +685,9 @@ impl Render for PanelView {
             }
             if self.cloud_speech.open {
                 return panel.child(cloud_speech_ui::render(&self.cloud_speech, language, cx));
+            }
+            if self.meeting_context.is_open() {
+                return panel.child(meeting_context::render(&self.meeting_context, language, cx));
             }
             if let Some(api) = api_settings {
                 return panel.child(api_answers::render(api, language, cx));

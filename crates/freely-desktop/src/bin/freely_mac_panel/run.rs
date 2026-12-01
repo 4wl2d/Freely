@@ -11,6 +11,7 @@ use crate::view::cloud_speech_ui::{Action as CloudSpeechAction, Finished as Clou
 use crate::view::grok_build_settings::{
     Action as GrokBuildSettingsAction, Received as GrokBuildSettingsReceived,
 };
+use crate::view::meeting_context::Action as MeetingContextAction;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
 use crate::view::{PanelView, SavedConnections, UpdateNotice};
@@ -18,10 +19,10 @@ use anyhow::{bail, Context as _};
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_mac_host::protocol::{
-    read_message, write_message, ExportDocument, HintShortcutState, MeetingLanguage,
-    MeetingPreparation, PanelCommand, PanelEvent, PanelSnapshot, PassiveFocusReport, Route,
-    ScreenContextRequest, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
-    TranscriptExportFormat,
+    read_message, write_message, ExportDocument, HintShortcutState, MeetingContextSettings,
+    MeetingLanguage, MeetingPreparation, PanelCommand, PanelEvent, PanelSnapshot,
+    PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot, ShellAction,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -90,6 +91,7 @@ pub enum Message {
         expected: Option<ShortcutChord>,
         selected: Option<ShortcutChord>,
     },
+    MeetingContext(MeetingContextAction),
     DownloadModel,
     CancelModel,
     ModelProgress(Arc<()>, ModelInstallProgress),
@@ -118,6 +120,7 @@ struct InitialPanel {
     session_running: bool,
     preparation: Option<MeetingPreparation>,
     local_speech: DesktopLocalSpeechModel,
+    meeting_context: Option<MeetingContextSettings>,
     connections: SavedConnections,
     focus_question: bool,
     hint_shortcut: Option<HintShortcutState>,
@@ -141,6 +144,7 @@ pub fn run() -> anyhow::Result<()> {
         grok_build_answer,
         cloud_speech,
         local_speech,
+        meeting_context,
     }) = read_message(&mut input)
         .map_err(|_| anyhow::anyhow!("Could not read the first panel command"))?
     else {
@@ -153,6 +157,7 @@ pub fn run() -> anyhow::Result<()> {
         session_running,
         preparation,
         local_speech,
+        meeting_context,
         connections: SavedConnections {
             local_answer,
             api_answer,
@@ -245,6 +250,7 @@ async fn serve(
                             preparation,
                             initial.connections,
                             initial.hint_shortcut,
+                            initial.meeting_context,
                             send.clone(),
                         )
                     })
@@ -290,6 +296,7 @@ async fn serve(
                         view.grok_build_settings.close(),
                     );
                     view.cloud_speech.close(&panel);
+                    view.meeting_context.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     if let Some(local) = view.local_answers.as_mut() {
@@ -364,6 +371,7 @@ async fn serve(
                         drop(pending_update.take());
                         view.update_notice = None;
                         view.cloud_speech.close(&panel);
+                        view.meeting_context.close(&panel);
                         if let Some(local) = view.local_answers.as_mut() {
                             local.close(&panel);
                         }
@@ -566,6 +574,12 @@ async fn serve(
                     publish(&PanelEvent::Presentation(request))?;
                 }
             }
+            Message::Command(PanelCommand::MeetingContextResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    view.meeting_context.saved(result, &panel);
+                    cx.notify();
+                })?;
+            }
             Message::Command(_) => {}
             Message::IdleMenuLanguageChanged(language) if desktop && !session_running => {
                 drop(status_item.take());
@@ -614,6 +628,7 @@ async fn serve(
                         view.grok_build_settings.close(),
                     );
                     view.cloud_speech.close(&panel);
+                    view.meeting_context.close(&panel);
                     view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     cx.notify();
@@ -626,7 +641,10 @@ async fn serve(
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::StartPrepared(choices) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() || view.answer_settings_require_reload() {
+                    if view.plan_settings_open()
+                        || view.answer_settings_require_reload()
+                        || view.meeting_context.blocks_start()
+                    {
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
@@ -646,6 +664,33 @@ async fn serve(
                 }
             }
             Message::StartPrepared(_) => {}
+            Message::MeetingContext(action) if !session_running => {
+                let event = window.update(cx, |view, window, cx| {
+                    if matches!(action, MeetingContextAction::Open)
+                        && !(panel.window.isVisible() && view.can_open_plan_settings())
+                    {
+                        return None;
+                    }
+                    let language = view.preparation.as_ref()?.choices.interface_language;
+                    if let MeetingContextAction::EditorTab { backwards } = action {
+                        if view.meeting_context.is_open() {
+                            if backwards {
+                                window.focus_prev();
+                            } else {
+                                window.focus_next();
+                            }
+                        }
+                        return None;
+                    }
+                    let event = view.meeting_context.action(action, &panel, language);
+                    cx.notify();
+                    event
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::MeetingContext(_) => {}
             Message::ChooseLocalSpeech(selection) if !session_running => {
                 let accepted = window.update(cx, |view, _, cx| {
                     if view.cloud_speech.saved.is_some()
@@ -753,7 +798,7 @@ async fn serve(
             }
             Message::LocalAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() {
+                    if view.plan_settings_open() || view.meeting_context.is_open() {
                         return None;
                     }
                     if matches!(action, LocalAnswerAction::Open) {
@@ -803,7 +848,7 @@ async fn serve(
             }
             Message::ApiAnswer(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() {
+                    if view.plan_settings_open() || view.meeting_context.is_open() {
                         return None;
                     }
                     if matches!(action, ApiAnswerAction::Open) {
@@ -896,7 +941,7 @@ async fn serve(
             }
             Message::CloudSpeech(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open() {
+                    if view.plan_settings_open() || view.meeting_context.is_open() {
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
@@ -1038,6 +1083,7 @@ async fn serve(
                     view.chatgpt_settings.close();
                     view.grok_build_settings.close();
                     view.cloud_speech.close(&panel);
+                    view.meeting_context.close(&panel);
                     view.presentation_picker.close();
                     let _ = view.screen_picker.close(window);
                     if let Some(api) = view.api_answers.as_mut() {
