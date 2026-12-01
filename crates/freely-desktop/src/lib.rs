@@ -6,3 +6,4 @@ pub mod macos_question_input;
 pub mod macos_screen_context;
 #[cfg(target_os = "macos")]
 pub mod macos_status_item;
+pub mod updates;

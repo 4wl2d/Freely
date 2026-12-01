@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "freely-app"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "freely-audio",
  "freely-core",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "freely-audio"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "freely-core",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "freely-cloud-stt"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "freely-audio",
  "freely-core",
@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "freely-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "freely-desktop"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "block2",
@@ -1999,6 +1999,8 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "raw-window-handle",
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "tokio",
@@ -2008,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "freely-diag"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "freely-core",
@@ -2021,7 +2023,7 @@ dependencies = [
 
 [[package]]
 name = "freely-llm"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2050,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "freely-mac-host"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "freely-storage",
  "libc",
@@ -2062,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "freely-platform-mac"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "block2",
  "freely-audio",
@@ -2097,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "freely-platform-win"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "freely-audio",
  "freely-core",
@@ -2115,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "freely-storage"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "freely-core",
@@ -2129,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "freely-stt"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "libc",

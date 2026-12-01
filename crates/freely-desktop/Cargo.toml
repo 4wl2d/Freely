@@ -18,6 +18,8 @@ tokio.workspace = true
 tracing.workspace = true
 gpui.workspace = true
 raw-window-handle = "0.6"
+reqwest.workspace = true
+semver = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 freely-app = { path = "../freely-app" }
