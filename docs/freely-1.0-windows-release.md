@@ -129,6 +129,24 @@ export or back up any user data needed for the return, uninstall the current
 app, verify the older package's SHA-256 and signature, and install the older
 package on the matching architecture.
 
+### ARM64 virtual machine
+
+Use UTM hardware virtualization on Apple Silicon with four vCPUs, 8 GiB of
+RAM, an 80 GiB sparse disk, NAT and one 1920 × 1080 display. Install the official
+ARM64 Windows 11 image and keep a clean guest snapshot. Start that snapshot for
+each run, copy in the exact CI or signed MSI and its receipts, and shut the
+guest down after collecting the evidence. [Windows ARM64 ISO](https://www.microsoft.com/en-us/software-download/windows11arm64)
+· [UTM Windows guest support](https://docs.getutm.app/guest-support/windows/)
+
+Record the guest build and process architecture, adapter name, driver version
+and Direct3D feature level. Run the installed Release window through text
+entry and repaint. If the guest graphics driver cannot render the window,
+record the graphics failure and use the guest for installation, native process
+and worker IPC, credential storage and the
+[headless speech replay](benchmarks.md#windows-onnx-memory-measurement).
+Verify rendering, physical-device capture and latency on a Windows 11 client
+with working Direct3D. Record x64 emulation on ARM separately from native x64.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,
