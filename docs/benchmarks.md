@@ -59,6 +59,14 @@ All paths in the example are absolute. `--model-root` can be omitted to use the 
 
 The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
+## Desktop scene timing
+
+For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. Each recording process creates a separate `scene-<pid>-<run-id>.jsonl`. Keep the exact candidate hash and fixture metadata alongside the trace.
+
+The probe timestamps answer text and transcript revisions when their original GPUI elements have run their paint pass and their bounds overlap the content clip. The timestamps use macOS uptime raw or Windows QueryPerformanceCounter, expressed in nanoseconds on the local host. Each line records an opaque generation or segment ID and revision or completion state. The same generation can first enter the scene already complete. The trace contains no text, audio, URLs or credentials. Collect the expected records before quitting and reject a trace that is missing, truncated, or contains `trace_incomplete`.
+
+The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. Record audio and provider timings separately. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.

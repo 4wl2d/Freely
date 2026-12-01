@@ -23,6 +23,7 @@ use crate::appearance::colors;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
+use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     AnswerRouteSelection, AudioSourceActivity, ExportDocument, HintShortcutAvailability,
@@ -44,6 +45,7 @@ use meeting_context::MeetingContextPanel;
 use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
 enum EndConfirmation {
     Confirm(Option<TranscriptExportError>),
@@ -933,11 +935,19 @@ impl Render for PanelView {
                             )
                         },
                     )
-                    .child(if self.session.answer.is_empty() {
-                        tr("Answers appear here.", "Здесь появятся ответы.").to_string()
-                    } else {
-                        self.session.answer.clone()
-                    })
+                    .when_else(
+                        self.session.answer.is_empty(),
+                        |body| body.child(tr("Answers appear here.", "Здесь появятся ответы.")),
+                        |body| {
+                            let scene = self.session.answer_scene.as_ref().and_then(|sample| {
+                                Some(TextScene::Answer {
+                                    generation_id: Uuid::parse_str(&sample.generation_id).ok()?,
+                                    completed: sample.completed,
+                                })
+                            });
+                            body.child(scene_trace::observe(self.session.answer.clone(), scene))
+                        },
+                    )
                     .when_some(
                         presentation::answer_control(
                             &self.presentation_picker,
@@ -955,6 +965,17 @@ impl Render for PanelView {
                         ))
                     } else {
                         body.children(self.session.transcript.iter().map(|line| {
+                            let scene = line
+                                .scene
+                                .as_ref()
+                                .filter(|_| !line.text.is_empty())
+                                .and_then(|sample| {
+                                    Some(TextScene::Transcript {
+                                        segment_id: Uuid::parse_str(&sample.segment_id).ok()?,
+                                        revision: sample.revision,
+                                        final_text: sample.final_text,
+                                    })
+                                });
                             div()
                                 .flex_none()
                                 .child(
@@ -962,7 +983,7 @@ impl Render for PanelView {
                                         .text_color(rgb(colors().muted))
                                         .child(line.source.clone()),
                                 )
-                                .child(line.text.clone())
+                                .child(scene_trace::observe(line.text.clone(), scene))
                         }))
                     }
                 }

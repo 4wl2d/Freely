@@ -68,6 +68,8 @@ pub struct SessionSnapshot {
     pub system_audio_activity: AudioSourceActivity,
     pub error: Option<String>,
     pub answer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_scene: Option<AnswerSceneIdentity>,
     pub transcript: Vec<TranscriptLine>,
     pub transcript_segments: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +112,21 @@ pub struct SummaryExport {
 pub struct TranscriptLine {
     pub source: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<TranscriptSceneIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerSceneIdentity {
+    pub generation_id: String,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptSceneIdentity {
+    pub segment_id: String,
+    pub revision: u64,
+    pub final_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

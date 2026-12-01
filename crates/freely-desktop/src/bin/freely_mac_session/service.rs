@@ -15,7 +15,9 @@ use freely_app::{
     ProviderFactory, QuickAction, SessionCoordinator, SessionStatusSlice, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{AudioSource, SessionEpoch, SessionPhase, SourceStatus};
+use freely_core::{
+    AnswerLifecycle, AudioSource, SessionEpoch, SessionPhase, SourceStatus, TranscriptFinality,
+};
 use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
@@ -23,6 +25,7 @@ use freely_desktop::local_speech::ResolvedLocalSpeech;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
+use freely_desktop::scene_trace;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
@@ -34,9 +37,9 @@ use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::protocol::{
-    read_message, write_message, AudioSourceActivity, CloudSpeechStart, MeetingQuickAction,
-    MeetingStartContext, SessionCommand, SessionEvent, SessionSnapshot, ShellAction,
-    TranscriptExportError, TranscriptLine,
+    read_message, write_message, AnswerSceneIdentity, AudioSourceActivity, CloudSpeechStart,
+    MeetingQuickAction, MeetingStartContext, SessionCommand, SessionEvent, SessionSnapshot,
+    ShellAction, TranscriptExportError, TranscriptLine, TranscriptSceneIdentity,
 };
 use freely_platform_mac::panel::set_accessory_activation_policy;
 use freely_platform_mac::screen_capture::{
@@ -1051,13 +1054,27 @@ fn snapshot(
             DESKTOP_RELEASE && matches!(status.as_str(), "Running" | "Paused" | "Recovering")
         })
         .map(|id| id.to_string());
-    let (answer, generation_status, answer_error, summary_export, presentation_status) = {
+    let trace_scene = scene_trace::enabled();
+    let (
+        answer,
+        answer_scene,
+        generation_status,
+        answer_error,
+        summary_export,
+        presentation_status,
+    ) = {
         let slice = slices.answer.borrow();
         let displayed = slice.presentation.displayed();
         (
             displayed
                 .map(|answer| limited(&answer.text, presentation::PUBLISHED_ANSWER_BYTES).into())
                 .unwrap_or_default(),
+            displayed
+                .filter(|_| trace_scene)
+                .map(|answer| AnswerSceneIdentity {
+                    generation_id: answer.id().raw_value().to_string(),
+                    completed: answer.lifecycle == AnswerLifecycle::Completed,
+                }),
             limited(&slice.diagnostics.status, 2048).into(),
             displayed
                 .and_then(|answer| answer.error.as_ref())
@@ -1088,6 +1105,11 @@ fn snapshot(
         .map(|segment| TranscriptLine {
             source: segment.source.label().into(),
             text: limited(&segment.text, 1024).into(),
+            scene: trace_scene.then(|| TranscriptSceneIdentity {
+                segment_id: segment.id.raw_value().to_string(),
+                revision: segment.revision,
+                final_text: segment.finality == TranscriptFinality::Final,
+            }),
         })
         .collect();
     let audio_seconds: f64 = slices
@@ -1104,6 +1126,7 @@ fn snapshot(
         system_audio_activity,
         error: session_error.or(answer_error),
         answer,
+        answer_scene,
         transcript,
         transcript_segments: segments.len(),
         transcript_export_id,

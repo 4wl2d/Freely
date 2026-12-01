@@ -1,0 +1,269 @@
+//! Opt-in, content-free timing of text elements written to the GPUI scene.
+
+use gpui::{
+    px, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Window,
+};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use uuid::Uuid;
+
+const MAX_SAMPLES: usize = 16_384;
+const QUEUE_SIZE: usize = 256;
+
+static DIRECTORY: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    std::env::var_os("FREELY_BENCHMARK_SCENE_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+});
+static RECORDER: LazyLock<Option<Recorder>> = LazyLock::new(Recorder::open);
+
+pub fn enabled() -> bool {
+    DIRECTORY.is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "surface", rename_all = "snake_case")]
+pub enum TextScene {
+    Transcript {
+        segment_id: Uuid,
+        revision: u64,
+        final_text: bool,
+    },
+    Answer {
+        generation_id: Uuid,
+        completed: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Event {
+    ScenePainted {
+        clock: &'static str,
+        timestamp_ns: u64,
+        #[serde(flatten)]
+        text: TextScene,
+    },
+    TraceIncomplete,
+}
+
+struct Recorder {
+    sender: SyncSender<Event>,
+    seen: Mutex<HashSet<TextScene>>,
+    incomplete: Arc<AtomicBool>,
+}
+
+impl Recorder {
+    fn open() -> Option<Self> {
+        let directory = DIRECTORY.as_ref()?;
+        let file_name = format!("scene-{}-{}.jsonl", std::process::id(), Uuid::new_v4());
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(directory.join(file_name)).ok()?;
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
+        let incomplete = Arc::new(AtomicBool::new(false));
+        let lost = Arc::clone(&incomplete);
+        std::thread::Builder::new()
+            .name("freely-scene-trace".into())
+            .spawn(move || loop {
+                let event = if lost.load(Ordering::Acquire) {
+                    Event::TraceIncomplete
+                } else {
+                    match receiver.recv_timeout(Duration::from_millis(100)) {
+                        Ok(event) => event,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                };
+                let Ok(mut line) = serde_json::to_vec(&event) else {
+                    break;
+                };
+                line.push(b'\n');
+                if file.write_all(&line).is_err() || matches!(event, Event::TraceIncomplete) {
+                    break;
+                }
+            })
+            .ok()?;
+        Some(Self {
+            sender,
+            seen: Mutex::default(),
+            incomplete,
+        })
+    }
+
+    fn record(&self, text: TextScene, timestamp_ns: u64) {
+        if self.incomplete.load(Ordering::Acquire) {
+            return;
+        }
+        let mut seen = self.seen.lock();
+        if seen.contains(&text) {
+            return;
+        }
+        if seen.len() < MAX_SAMPLES
+            && self
+                .sender
+                .try_send(Event::ScenePainted {
+                    clock: CLOCK_NAME,
+                    timestamp_ns,
+                    text,
+                })
+                .is_ok()
+        {
+            seen.insert(text);
+        } else {
+            self.incomplete.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Observe the layout and paint of the original text element without inserting
+/// a container or changing its position.
+pub fn observe(element: impl IntoElement, scene: Option<TextScene>) -> AnyElement {
+    let element = element.into_element();
+    // Open the opt-in sidecar outside the element paint callback.
+    match scene.filter(|_| enabled() && RECORDER.is_some()) {
+        Some(scene) => Observed { element, scene }.into_any(),
+        None => element.into_any(),
+    }
+}
+
+struct Observed<E> {
+    element: E,
+    scene: TextScene,
+}
+
+impl<E: Element> IntoElement for Observed<E> {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl<E: Element> Element for Observed<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.element.id()
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.element.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.element.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.element
+            .prepaint(id, inspector, bounds, state, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.element
+            .paint(id, inspector, bounds, state, prepaint, window, cx);
+        let clip = window.content_mask().bounds;
+        if bounds.size.width > px(0.)
+            && bounds.size.height > px(0.)
+            && clip.size.width > px(0.)
+            && clip.size.height > px(0.)
+            && bounds.intersects(&clip)
+        {
+            if let (Some(recorder), Some(timestamp_ns)) = (RECORDER.as_ref(), clock_ns()) {
+                // A generation can complete before its first answer scene.
+                if let TextScene::Answer {
+                    generation_id,
+                    completed: true,
+                } = self.scene
+                {
+                    recorder.record(
+                        TextScene::Answer {
+                            generation_id,
+                            completed: false,
+                        },
+                        timestamp_ns,
+                    );
+                }
+                recorder.record(self.scene, timestamp_ns);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const CLOCK_NAME: &str = "macos_uptime_raw";
+
+#[cfg(target_os = "macos")]
+fn clock_ns() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+}
+
+#[cfg(target_os = "windows")]
+const CLOCK_NAME: &str = "windows_qpc";
+
+#[cfg(target_os = "windows")]
+fn clock_ns() -> Option<u64> {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+    static FREQUENCY: LazyLock<Option<u64>> = LazyLock::new(|| {
+        let mut frequency = 0;
+        unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
+        u64::try_from(frequency)
+            .ok()
+            .filter(|frequency| *frequency != 0)
+    });
+    let frequency = (*FREQUENCY)?;
+    let mut count = 0;
+    unsafe { QueryPerformanceCounter(&mut count) }.ok()?;
+    let ticks = u128::try_from(count).ok()?;
+    u64::try_from(ticks * 1_000_000_000 / u128::from(frequency)).ok()
+}

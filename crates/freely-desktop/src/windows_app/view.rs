@@ -19,6 +19,7 @@ use freely_app::{AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_desktop::cloud_speech::{chunked_speech_details, ChunkedSpeechDetails};
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
+use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_storage::{
     ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings,
@@ -2375,6 +2376,11 @@ fn render_meeting(
                     card.child(style.muted(style.t("Waiting for speech…", "Ожидаем речь…")))
                 })
                 .children(live.transcript.segments.iter().map(|segment| {
+                    let scene = (!segment.text.is_empty()).then_some(TextScene::Transcript {
+                        segment_id: segment.id.raw_value(),
+                        revision: segment.revision,
+                        final_text: segment.finality == TranscriptFinality::Final,
+                    });
                     div()
                         .id(SharedString::from(segment.id.raw_value().to_string()))
                         .child(style.muted(style.source_name(segment.source)))
@@ -2383,7 +2389,7 @@ fn render_meeting(
                                 .when(segment.finality == TranscriptFinality::Partial, |line| {
                                     line.text_color(rgb(style.muted))
                                 })
-                                .child(segment.text.clone()),
+                                .child(scene_trace::observe(segment.text.clone(), scene)),
                         )
                 })),
         )
@@ -2580,7 +2586,15 @@ fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) ->
             live.answer_text
                 .as_ref()
                 .filter(|_| !answer.text.is_empty()),
-            |card, field| card.child(field.clone()),
+            |card, field| {
+                card.child(scene_trace::observe(
+                    field.clone(),
+                    Some(TextScene::Answer {
+                        generation_id: answer_identity.generation_id.raw_value(),
+                        completed: answer.lifecycle == AnswerLifecycle::Completed,
+                    }),
+                ))
+            },
         )
         .when_some(answer.error.as_ref(), |card, error| {
             card.child(style.muted(error.user_action.clone()))
