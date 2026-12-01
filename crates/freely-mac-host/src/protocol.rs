@@ -1,6 +1,8 @@
+mod presentation;
 mod screen_context;
 
 use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
+pub use presentation::*;
 pub use screen_context::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
@@ -42,6 +44,8 @@ pub struct SessionSnapshot {
     pub generation_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_context: Option<ScreenContextRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<PresentationStatus>,
 }
 
 impl SessionSnapshot {
@@ -230,6 +234,7 @@ pub enum PanelCommand {
     LocalAnswerSettingsResult(Result<LocalAnswerSettingsUpdate, String>),
     ApiAnswerSettingsResult(Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure>),
     ScreenContext(ScreenContextReply),
+    Presentation(PresentationReply),
     TranscriptExportFailed(TranscriptExportError),
     ProbePassive,
 }
@@ -251,6 +256,7 @@ pub enum PanelEvent {
     ReuseApiAnswerSettings(ApiAnswerSettings),
     ConfirmApiImageInput(ApiAnswerSettings),
     ScreenContext(ScreenContextRequest),
+    Presentation(PresentationRequest),
     SaveTranscriptAndEnd(TranscriptExport),
     PassiveResult(PassiveFocusReport),
 }
@@ -281,6 +287,10 @@ pub enum SessionCommand {
         panel_revision: u64,
         retire_panel: bool,
     },
+    Presentation {
+        panel_revision: u64,
+        request: PresentationRequest,
+    },
     End,
     SaveTranscriptAndEnd(TranscriptExport),
     Ask {
@@ -309,6 +319,10 @@ pub enum SessionEvent {
     ScreenContext {
         panel_revision: u64,
         reply: ScreenContextReply,
+    },
+    Presentation {
+        panel_revision: u64,
+        reply: PresentationReply,
     },
 }
 
