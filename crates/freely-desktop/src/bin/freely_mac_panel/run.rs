@@ -4,6 +4,7 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::preparation::Preparation;
+use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
 use crate::view::{PanelView, UpdateNotice};
 use anyhow::{bail, Context as _};
@@ -72,6 +73,7 @@ pub enum Message {
     SelectRoute(Route),
     ConfirmEnd,
     ScreenContext(ScreenPickerAction),
+    Presentation(PresentationPickerAction),
     SubmitDraft,
     StartPrepared(MeetingPreparation),
     DownloadModel,
@@ -250,6 +252,7 @@ async fn serve(
                     model.cancel();
                 }
                 let (snapshot, revoke) = window.update(cx, |view, window, _| {
+                    view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     if let Some(local) = view.local_answers.as_mut() {
                         local.close(&panel);
@@ -281,6 +284,7 @@ async fn serve(
             Message::SelectRoute(route) => change_route(cx, window, route)?,
             Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
                 let revoke = window.update(cx, |view, window, cx| {
+                    view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     view.confirm_end();
                     cx.notify();
@@ -399,6 +403,17 @@ async fn serve(
                 })?;
                 publish_screen_request(follow_up)?;
             }
+            Message::Command(PanelCommand::Presentation(reply)) => {
+                let follow_up = window.update(cx, |view, _, cx| {
+                    let status = view.presentation_status().cloned();
+                    let request = view.presentation_picker.received(reply, status.as_ref());
+                    cx.notify();
+                    request
+                })?;
+                if let Some(request) = follow_up {
+                    publish(&PanelEvent::Presentation(request))?;
+                }
+            }
             Message::Command(_) => {}
             Message::IdleMenuLanguageChanged(language) if desktop && !session_running => {
                 drop(status_item.take());
@@ -437,6 +452,7 @@ async fn serve(
             Message::Action(ShellAction::Ask { .. }) => {}
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
                 let revoke = window.update(cx, |view, window, cx| {
+                    view.presentation_picker.close();
                     let revoke = view.screen_picker.close(window);
                     cx.notify();
                     revoke
@@ -634,6 +650,7 @@ async fn serve(
                 let request = window.update(cx, |view, window, cx| {
                     let route = view.screen_context_route().cloned();
                     if matches!(&action, ScreenPickerAction::Open) && route.is_some() {
+                        view.presentation_picker.close();
                         view.select_route(Route::Answer);
                     }
                     let request =
@@ -643,6 +660,33 @@ async fn serve(
                     request
                 })?;
                 publish_screen_request(request)?;
+            }
+            Message::Presentation(action) => {
+                let (revoke, request) = window.update(cx, |view, window, cx| {
+                    let status = view.presentation_status().cloned();
+                    let revoke = if matches!(&action, PresentationPickerAction::Open)
+                        && status.is_some()
+                        && !view.presentation_picker.is_open()
+                    {
+                        view.select_route(Route::Answer);
+                        view.reset_scroll();
+                        view.screen_picker.close(window)
+                    } else {
+                        None
+                    };
+                    let visible_answer = view.presentation_answer_id().map(str::to_owned);
+                    let request = view.presentation_picker.action(
+                        action,
+                        status.as_ref(),
+                        visible_answer.as_deref(),
+                    );
+                    cx.notify();
+                    (revoke, request)
+                })?;
+                publish_screen_request(revoke)?;
+                if let Some(request) = request {
+                    publish(&PanelEvent::Presentation(request))?;
+                }
             }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText()
@@ -657,6 +701,7 @@ async fn serve(
                 export_dialog.cancel();
                 drop(pending_update.take());
                 window.update(cx, |view, window, _| {
+                    view.presentation_picker.close();
                     let _ = view.screen_picker.close(window);
                     if let Some(api) = view.api_answers.as_mut() {
                         api.close(&panel);
@@ -737,6 +782,7 @@ fn change_route(
     route: Route,
 ) -> anyhow::Result<()> {
     let revoke = window.update(cx, |view, window, cx| {
+        view.presentation_picker.close();
         let revoke = view.screen_picker.close(window);
         view.select_route(route);
         cx.notify();

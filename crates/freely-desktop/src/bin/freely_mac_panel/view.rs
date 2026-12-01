@@ -1,3 +1,5 @@
+#[path = "presentation.rs"]
+pub(super) mod presentation;
 #[path = "screen_context.rs"]
 pub(super) mod screen_context;
 
@@ -7,14 +9,16 @@ use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
-    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, Route, ScreenContextRoute,
-    SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    ExportDocument, MeetingLanguage, MeetingQuickAction, PanelSnapshot, PresentationPhase,
+    PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
+    TranscriptExportError, TranscriptExportFormat,
 };
 use freely_storage::{ApiAnswerSettings, LocalAnswerSettings};
 use gpui::{
-    div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, Render, ScrollHandle,
-    Stateful, Window,
+    div, point, prelude::*, px, rgb, rgba, App, ClickEvent, Context, Div, KeyDownEvent, Render,
+    ScrollHandle, Stateful, Window,
 };
+use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -40,6 +44,7 @@ pub struct PanelView {
     pub(super) api_answers: Option<ApiAnswers>,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
+    pub(super) presentation_picker: PresentationPicker,
     end_confirmation: Option<EndConfirmation>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
@@ -68,6 +73,7 @@ impl PanelView {
             api_answers: preparation.as_ref().map(|_| ApiAnswers::new(api_answer)),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
+            presentation_picker: PresentationPicker::default(),
             preparation,
             end_confirmation: None,
             scroll,
@@ -98,6 +104,26 @@ impl PanelView {
         }
     }
 
+    pub(super) fn presentation_status(&self) -> Option<&PresentationStatus> {
+        if self.session_running && self.end_confirmation.is_none() {
+            self.session.presentation.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn presentation_answer_id(&self) -> Option<&str> {
+        if !matches!(self.route, Route::Answer)
+            || self.screen_picker.is_open()
+            || self.session.answer.trim().is_empty()
+        {
+            return None;
+        }
+        self.presentation_status()
+            .filter(|status| status.phase == PresentationPhase::Live)
+            .and_then(|status| status.current_answer_id.as_deref())
+    }
+
     fn action(&self, id: &'static str, label: &'static str, action: ShellAction) -> Stateful<Div> {
         let send = self.send.clone();
         button(id, label, false).on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
@@ -106,6 +132,8 @@ impl PanelView {
     }
 
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
+        self.presentation_picker
+            .update_session(snapshot.presentation.as_ref().filter(|_| running));
         let export_expired = matches!(&self.end_confirmation,
             Some(EndConfirmation::ChoosingDestination(export))
                 if snapshot.export_session_id(&export.document) != Some(export.session_id.as_str())
@@ -353,6 +381,8 @@ impl Render for PanelView {
             });
         let tr = |english, russian| text(language, english, russian);
         let screen_open = self.screen_picker.is_open();
+        let presentation_status = self.presentation_status();
+        let presentation_open = self.presentation_picker.is_open();
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
         let update = self
@@ -488,6 +518,25 @@ impl Render for PanelView {
             .p_4()
             .gap_3()
             .text_color(rgb(0xf2f4f8))
+            .when(presentation_status.is_some(), |panel| {
+                panel
+                    .tab_group()
+                    .on_key_down(|event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if key.key == "tab"
+                            && !key.modifiers.platform
+                            && !key.modifiers.alt
+                            && !key.modifiers.control
+                        {
+                            cx.stop_propagation();
+                            if key.modifiers.shift {
+                                window.focus_prev();
+                            } else {
+                                window.focus_next();
+                            }
+                        }
+                    })
+            })
             .child(header);
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             if let Some(api) = api_settings {
@@ -571,7 +620,7 @@ impl Render for PanelView {
                 button(
                     "answer-tab",
                     tr("Answer", "Ответ"),
-                    matches!(self.route, Route::Answer),
+                    matches!(self.route, Route::Answer) && !presentation_open,
                 )
                 .on_click(cx.listener(|view, _, _, _| {
                     let _ = view.send.send(Message::SelectRoute(Route::Answer));
@@ -586,7 +635,24 @@ impl Render for PanelView {
                 .on_click(cx.listener(|view, _, _, _| {
                     let _ = view.send.send(Message::SelectRoute(Route::Transcript));
                 })),
-            );
+            )
+            .when_some(presentation_status, |tabs, status| {
+                let label = match status.phase {
+                    PresentationPhase::Idle => tr("Presentation", "Презентация"),
+                    PresentationPhase::Starting => tr("Presentation starting", "Запускаем показ"),
+                    PresentationPhase::Live => tr("Presentation live", "Показ активен"),
+                    PresentationPhase::Neutral => {
+                        tr("Presentation without source", "Показ без источника")
+                    }
+                };
+                tabs.child(presentation::control(
+                    cx,
+                    "presentation",
+                    label,
+                    presentation_open,
+                    presentation::Action::Open,
+                ))
+            });
 
         let quick_actions = [
             (
@@ -633,6 +699,17 @@ impl Render for PanelView {
         } else {
             match self.route {
                 Route::Answer => body
+                    .when_some(
+                        presentation_status.filter(|_| presentation_open),
+                        |body, status| {
+                            body.child(presentation::render(
+                                &self.presentation_picker,
+                                status,
+                                language,
+                                cx,
+                            ))
+                        },
+                    )
                     .when(
                         !self.session.generation_status.is_empty()
                             && self.session.generation_status != "Idle",
@@ -649,7 +726,16 @@ impl Render for PanelView {
                         tr("Answers appear here.", "Здесь появятся ответы.").to_string()
                     } else {
                         self.session.answer.clone()
-                    }),
+                    })
+                    .when_some(
+                        presentation::answer_control(
+                            &self.presentation_picker,
+                            self.presentation_answer_id(),
+                            language,
+                            cx,
+                        ),
+                        |body, approve| body.child(approve),
+                    ),
                 Route::Transcript => {
                     if self.session.transcript.is_empty() {
                         body.child(tr(
