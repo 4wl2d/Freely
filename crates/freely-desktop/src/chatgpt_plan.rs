@@ -308,16 +308,14 @@ impl DesktopChatGptPlan {
         mut self,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<DesktopChatGptSession, DesktopChatGptPlanError> {
-        let (model_slug, provider) = self.resume_selected_provider(budget.clone()).await?;
-        Ok(DesktopChatGptSession::new(
-            self, model_slug, budget, provider,
-        ))
+        let provider = self.resume_selected_provider(budget).await?;
+        Ok(DesktopChatGptSession::new(self, provider))
     }
 
     async fn resume_selected_provider(
         &mut self,
         budget: Arc<SharedRequestBudget>,
-    ) -> Result<(String, ChatGptPlanProvider), DesktopChatGptPlanError> {
+    ) -> Result<ChatGptPlanProvider, DesktopChatGptPlanError> {
         let before = self.settings.snapshot()?;
         let selected = before
             .chatgpt_answer
@@ -328,10 +326,9 @@ impl DesktopChatGptPlan {
         self.current_catalog().await?;
         self.settings
             .check_selection(&before, host_id, &registration)?;
-        let provider =
-            self.client
-                .answer_provider(self.signed_in()?, &selected.model_slug, budget)?;
-        Ok((selected.model_slug.clone(), provider))
+        Ok(self
+            .client
+            .answer_provider(self.signed_in()?, &selected.model_slug, budget)?)
     }
 
     /// The vault fences the account locally before the remote revocation starts.

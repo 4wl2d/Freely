@@ -560,6 +560,7 @@ impl ChatGptSubscriptionClient {
         budget: Arc<crate::SharedRequestBudget>,
     ) -> Result<ChatGptPlanProvider, ChatGptPlanError> {
         ChatGptPlanProvider::new(
+            account.registration().clone(),
             account.approval()?.clone(),
             model_slug,
             self.endpoints.responses.as_str(),

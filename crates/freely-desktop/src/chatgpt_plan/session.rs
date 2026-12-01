@@ -1,14 +1,13 @@
 use super::{refresh_due, DesktopChatGptPlan, DesktopChatGptPlanError};
 use freely_llm::{
     ChatGptAuthError, ChatGptPlanError, ChatGptPlanProvider, ChatGptPlanStateError, LlmError,
-    LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget,
+    LlmEventStream, LlmProviding, LlmRequest,
 };
 use parking_lot::Mutex;
-use std::future::{poll_fn, Future};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::Poll;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
@@ -23,8 +22,6 @@ struct SessionRoute {
     admission: Mutex<Admission>,
     revised: watch::Sender<u64>,
     renewals: AtomicU64,
-    model_slug: String,
-    budget: Arc<SharedRequestBudget>,
 }
 
 struct SessionCredentials {
@@ -34,16 +31,20 @@ struct SessionCredentials {
 
 struct Admission {
     epoch: u64,
-    provider: Option<Arc<ChatGptPlanProvider>>,
+    drains: usize,
+    provider: Arc<ChatGptPlanProvider>,
+}
+
+struct AdmissionDrain<'a>(&'a Mutex<Admission>);
+
+impl Drop for AdmissionDrain<'_> {
+    fn drop(&mut self) {
+        self.0.lock().drains -= 1;
+    }
 }
 
 impl DesktopChatGptSession {
-    pub(super) fn new(
-        owner: DesktopChatGptPlan,
-        model_slug: String,
-        budget: Arc<SharedRequestBudget>,
-        provider: ChatGptPlanProvider,
-    ) -> Self {
+    pub(super) fn new(owner: DesktopChatGptPlan, provider: ChatGptPlanProvider) -> Self {
         Self {
             route: Arc::new(SessionRoute {
                 credentials: AsyncMutex::new(SessionCredentials {
@@ -52,12 +53,11 @@ impl DesktopChatGptSession {
                 }),
                 admission: Mutex::new(Admission {
                     epoch: 0,
-                    provider: Some(Arc::new(provider)),
+                    drains: 0,
+                    provider: Arc::new(provider),
                 }),
                 revised: watch::channel(0).0,
                 renewals: AtomicU64::new(0),
-                model_slug,
-                budget,
             }),
         }
     }
@@ -65,17 +65,14 @@ impl DesktopChatGptSession {
 
 impl SessionRoute {
     fn check_epoch(&self, epoch: u64) -> Result<(), LlmError> {
-        if self.admission.lock().epoch != epoch {
+        let admission = self.admission.lock();
+        if admission.epoch != epoch || admission.drains != 0 {
             return Err(LlmError::Cancelled);
         }
         Ok(())
     }
 
-    async fn prepare(
-        &self,
-        epoch: u64,
-        observed_renewals: u64,
-    ) -> Result<Arc<ChatGptPlanProvider>, LlmError> {
+    async fn prepare(&self, epoch: u64, observed_renewals: u64) -> Result<(), LlmError> {
         let mut credentials = self.credentials.lock().await;
         self.check_epoch(epoch)?;
         let plan = &credentials
@@ -105,25 +102,19 @@ impl SessionRoute {
                 .read_catalog()
                 .await
                 .map_err(session_error)?;
-            credentials.catalog_ready = true;
         }
         let mut admission = self.admission.lock();
-        if admission.epoch != epoch {
+        if admission.epoch != epoch || admission.drains != 0 {
             return Err(LlmError::Cancelled);
         }
         if remount {
-            admission.provider = None;
+            let new = admission
+                .provider
+                .remount(credentials.owner.signed_in().map_err(session_error)?)?;
+            admission.provider = Arc::new(new);
+            credentials.catalog_ready = true;
         }
-        if let Some(provider) = &admission.provider {
-            return Ok(provider.clone());
-        }
-        let provider = Arc::new(credentials.owner.client.answer_provider(
-            credentials.owner.signed_in().map_err(session_error)?,
-            &self.model_slug,
-            self.budget.clone(),
-        )?);
-        admission.provider = Some(provider.clone());
-        Ok(provider)
+        Ok(())
     }
 }
 
@@ -153,16 +144,12 @@ impl LlmProviding for DesktopChatGptSession {
             // generation lock. Vault and catalog work stays on a separate task.
             let preparation =
                 tokio::spawn(async move { route.prepare(epoch, observed_renewals).await });
-            let provider = wait_for_preparation(revised, epoch, preparation).await?;
-            let mut opening = provider.stream(request);
-            poll_fn(|cx| {
-                let admission = self.route.admission.lock();
-                if admission.epoch != epoch {
-                    return Poll::Ready(Err(LlmError::Cancelled));
-                }
-                opening.as_mut().poll(cx)
-            })
-            .await
+            wait_for_preparation(revised, epoch, preparation).await?;
+            let admission = self.route.admission.lock();
+            if admission.epoch != epoch || admission.drains != 0 {
+                return Err(LlmError::Cancelled);
+            }
+            admission.provider.start_stream(request)
         })
     }
 
@@ -172,13 +159,11 @@ impl LlmProviding for DesktopChatGptSession {
                 let mut admission = self.route.admission.lock();
                 admission.epoch = admission.epoch.wrapping_add(1);
                 self.route.revised.send_replace(admission.epoch);
-                // The next admission builds a new transport from the same
-                // approved catalog. It cannot be caught in this old cleanup.
-                admission.provider.take()
+                admission.drains += 1;
+                admission.provider.clone()
             };
-            if let Some(prior) = prior {
-                prior.cancel_all().await;
-            }
+            let _drain = AdmissionDrain(&self.route.admission);
+            prior.cancel_all().await;
         })
     }
 }

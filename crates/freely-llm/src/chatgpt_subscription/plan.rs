@@ -1,4 +1,4 @@
-use super::{ChatGptAuthError, ChatGptModel};
+use super::{ChatGptAuthError, ChatGptModel, ChatGptRegistration, ChatGptSignedInAccount};
 use crate::jobs::RequestOutput;
 use crate::request::InputMessage;
 use crate::responses_http::{
@@ -171,13 +171,15 @@ impl ResponsesOutputGate for Arc<PlanApproval> {
 
 /// One exact model selected from an approved ChatGPT account's catalog.
 pub struct ChatGptPlanProvider {
+    registration: ChatGptRegistration,
     approval: Arc<PlanApproval>,
     model: String,
-    transport: ResponsesHttp,
+    transport: Arc<ResponsesHttp>,
 }
 
 impl ChatGptPlanProvider {
     pub(super) fn new(
+        registration: ChatGptRegistration,
         approval: Arc<PlanApproval>,
         model: &str,
         endpoint: &str,
@@ -185,9 +187,10 @@ impl ChatGptPlanProvider {
     ) -> Result<Self, ChatGptPlanError> {
         approval.for_model(&mut approval.grant.lock(), model)?;
         Ok(Self {
+            registration,
             approval,
             model: model.to_owned(),
-            transport: ResponsesHttp::new(
+            transport: Arc::new(ResponsesHttp::new(
                 ResponsesHttpConfiguration {
                     endpoint: endpoint.to_owned(),
                     first_output_timeout: Duration::from_secs(10),
@@ -199,8 +202,56 @@ impl ChatGptPlanProvider {
                 },
                 budget,
                 ResponsesProtocol::ChatGptPlan,
-            ),
+            )),
         })
+    }
+
+    /// Mount a renewed grant for this registration and model while retaining the
+    /// existing rate window, active job registry, and cancellation barrier.
+    pub fn remount(&self, account: &ChatGptSignedInAccount) -> Result<Self, ChatGptPlanError> {
+        self.remount_approval(account.registration(), account.approval()?.clone())
+    }
+
+    fn remount_approval(
+        &self,
+        registration: &ChatGptRegistration,
+        approval: Arc<PlanApproval>,
+    ) -> Result<Self, ChatGptPlanError> {
+        if &self.registration != registration {
+            return Err(ChatGptAuthError::InvalidIdentity.into());
+        }
+        approval.for_model(&mut approval.grant.lock(), &self.model)?;
+        Ok(Self {
+            registration: self.registration.clone(),
+            approval,
+            model: self.model.clone(),
+            transport: self.transport.clone(),
+        })
+    }
+
+    /// Enqueue a checked plan request without performing network I/O here.
+    pub fn start_stream(&self, request: LlmRequest) -> Result<LlmEventStream, LlmError> {
+        self.approval
+            .for_model(&mut self.approval.grant.lock(), &self.model)?;
+        let epoch = self.transport.admission_epoch()?;
+        let body = PlanRequest::build(&self.model, &request)?;
+        let approval = self.approval.clone();
+        let model = self.model.clone();
+        self.transport.stream_until(
+            epoch,
+            &request,
+            body,
+            async move {
+                // Recheck eligibility in the actual transport task, after queuing.
+                let bearer = approval
+                    .for_model(&mut approval.grant.lock(), &model)?
+                    .bearer
+                    .clone();
+                Ok(bearer)
+            },
+            self.approval.clone().wait_for_withdrawal(),
+            self.approval.clone(),
+        )
     }
 }
 
@@ -209,29 +260,7 @@ impl LlmProviding for ChatGptPlanProvider {
         &self,
         request: LlmRequest,
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        Box::pin(async move {
-            self.approval
-                .for_model(&mut self.approval.grant.lock(), &self.model)?;
-            let epoch = self.transport.admission_epoch()?;
-            let body = PlanRequest::build(&self.model, &request)?;
-            let approval = self.approval.clone();
-            let model = self.model.clone();
-            self.transport.stream_until(
-                epoch,
-                &request,
-                body,
-                async move {
-                    // Recheck eligibility in the actual transport task, after queuing.
-                    let bearer = approval
-                        .for_model(&mut approval.grant.lock(), &model)?
-                        .bearer
-                        .clone();
-                    Ok(bearer)
-                },
-                self.approval.clone().wait_for_withdrawal(),
-                self.approval.clone(),
-            )
-        })
+        Box::pin(async move { self.start_stream(request) })
     }
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -244,6 +273,50 @@ mod tests {
     use super::*;
     use crate::jobs::RequestJobs;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn remount_retains_the_transport_and_requires_the_same_registration_and_model() {
+        let host = uuid::Uuid::new_v4();
+        let registration =
+            ChatGptRegistration::restore(host, "fixture-client".into(), "fixture-subject".into())
+                .unwrap();
+        let grant = |model: &str| {
+            let approval = Arc::new(PlanApproval::new(
+                "fixture-token".into(),
+                Instant::now() + Duration::from_secs(30),
+            ));
+            approval
+                .record_models(&[ChatGptModel {
+                    slug: model.into(),
+                    display_name: model.into(),
+                }])
+                .unwrap();
+            approval
+        };
+        let original = ChatGptPlanProvider::new(
+            registration.clone(),
+            grant("exact-model"),
+            "http://127.0.0.1:9/v1/responses",
+            Arc::default(),
+        )
+        .unwrap();
+        let renewed = original
+            .remount_approval(&registration, grant("exact-model"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&original.transport, &renewed.transport));
+        assert!(!Arc::ptr_eq(&original.approval, &renewed.approval));
+        assert!(matches!(
+            original.remount_approval(&registration, grant("other-model")),
+            Err(ChatGptPlanError::ModelUnavailable)
+        ));
+        let other =
+            ChatGptRegistration::restore(host, "other-client".into(), "fixture-subject".into())
+                .unwrap();
+        assert!(matches!(
+            original.remount_approval(&other, grant("exact-model")),
+            Err(ChatGptPlanError::Account(ChatGptAuthError::InvalidIdentity))
+        ));
+    }
 
     #[tokio::test]
     async fn withdrawal_fences_prepared_events_and_errors_before_enqueue() {
