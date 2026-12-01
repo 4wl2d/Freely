@@ -285,6 +285,7 @@ impl DiagnosticField {
 pub enum ClassifiedFailure {
     Cancelled,
     OpenAiRequestFailed,
+    LocalAnswerRequestFailed,
     XaiUnauthorized(u16),
     XaiServer(u16),
     XaiRejected(u16),
@@ -381,6 +382,7 @@ impl ClassifiedFailure {
         match self {
             Self::Cancelled => "cancelled".to_string(),
             Self::OpenAiRequestFailed => "openai.request_failed".to_string(),
+            Self::LocalAnswerRequestFailed => "local_answer.request_failed".to_string(),
             Self::XaiUnauthorized(c) => format!("xai.unauthorized.{c}"),
             Self::XaiServer(c) => format!("xai.server.{c}"),
             Self::XaiRejected(c) => format!("xai.rejected.{c}"),

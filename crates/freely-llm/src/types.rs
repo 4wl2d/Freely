@@ -1,3 +1,4 @@
+use crate::local_answer::LocalAnswerError;
 use crate::oauth::OAuthError;
 use crate::openai::OpenAiError;
 use freely_storage::XaiReasoningEffort;
@@ -239,6 +240,8 @@ pub enum LlmError {
     #[error(transparent)]
     OpenAi(#[from] OpenAiError),
     #[error(transparent)]
+    LocalAnswer(#[from] LocalAnswerError),
+    #[error(transparent)]
     GrokBuild(#[from] GrokBuildError),
     #[error(transparent)]
     OAuth(#[from] OAuthError),
@@ -252,6 +255,7 @@ impl LlmError {
         match self {
             Self::Cancelled => Cf::Cancelled,
             Self::OpenAi(_) => Cf::OpenAiRequestFailed,
+            Self::LocalAnswer(_) => Cf::LocalAnswerRequestFailed,
             Self::Xai(e) => match e {
                 XaiError::Unauthorized { status } => Cf::XaiUnauthorized(*status),
                 XaiError::Server { status } => Cf::XaiServer(*status),

@@ -1,6 +1,9 @@
 pub mod credentials;
 pub mod grok_build;
 mod jobs;
+pub mod local_answer;
+#[cfg(test)]
+mod local_answer_tests;
 pub mod oauth;
 pub mod openai;
 #[cfg(test)]
@@ -14,6 +17,7 @@ pub mod xai;
 
 pub use credentials::*;
 pub use grok_build::*;
+pub use local_answer::*;
 pub use oauth::*;
 pub use openai::*;
 pub use request::*;

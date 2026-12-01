@@ -1,0 +1,432 @@
+use crate::{
+    InMemoryCredentialStore, LlmError, LlmEvent, LlmEventStream, LlmImage, LlmImageFormat,
+    LlmProviding, LlmRequest, LocalAnswerConfiguration, LocalAnswerConnection, LocalAnswerError,
+    LocalAnswerProfile, LocalAnswerProvider, SharedRequestBudget,
+};
+use serde_json::{json, Value};
+use std::{future::Future, io::ErrorKind, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+const KEY: &str = "fixture-local-key";
+const BEARER: &str = "Bearer fixture-local-key";
+const MODEL: &str = "fine:Tune:Cafe\u{301}:V1";
+const OTHER_MODEL: &str = "fine:Tune:Café:V1";
+const INSTRUCTIONS: &str = "Keep the reply short.";
+const CONTEXT: &str = "Текст встречи";
+const DELTA: &str =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Ответ\"},\"finish_reason\":null}]}\r\n\r\n";
+const STOP: &str =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+const DONE: &str = "data: [DONE]\n\n";
+
+async fn within(test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(5), test)
+        .await
+        .expect("local model HTTP fixture timed out");
+}
+
+async fn listen() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+fn connect(
+    listener: &TcpListener,
+    profile: LocalAnswerProfile,
+    token: Option<&str>,
+) -> LocalAnswerConnection {
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let credentials = token.map(|token| {
+        Arc::new(InMemoryCredentialStore::new(Some(token.into())))
+            as Arc<dyn crate::CredentialStoring>
+    });
+    LocalAnswerConnection::new(profile, &endpoint, credentials).expect("fixture endpoint is local")
+}
+
+fn provider(connection: &LocalAnswerConnection) -> LocalAnswerProvider {
+    connection.provider(
+        LocalAnswerConfiguration::new(MODEL),
+        Arc::new(SharedRequestBudget::default()),
+    )
+}
+
+fn request() -> LlmRequest {
+    LlmRequest::new(INSTRUCTIONS, CONTEXT, 50, "fixture-session")
+}
+
+async fn accept(
+    listener: &TcpListener,
+    request_line: &str,
+    auth: Option<&str>,
+) -> (TcpStream, Value) {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0; 1024];
+    loop {
+        let count = socket.read(&mut buffer).await.unwrap();
+        assert!(count > 0 && request.len() + count <= 8_192);
+        request.extend_from_slice(&buffer[..count]);
+        let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(&request[..end]).unwrap();
+        assert_eq!(headers.lines().next(), Some(request_line));
+        let header = |name: &str| {
+            headers.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            })
+        };
+        assert_eq!(header("authorization"), auth);
+        let length = header("content-length").map_or(0, |bytes| bytes.parse::<usize>().unwrap());
+        let body_start = end + 4;
+        if request.len() >= body_start + length {
+            let body = if length == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&request[body_start..body_start + length]).unwrap()
+            };
+            return (socket, body);
+        }
+    }
+}
+
+async fn respond(socket: &mut TcpStream, status: u16, headers: &str, body: &str, length: usize) {
+    let head = format!(
+        "HTTP/1.1 {status} fixture\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n",
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(body.as_bytes()).await.unwrap();
+}
+
+async fn send_json(socket: &mut TcpStream, data: Value) {
+    let body = data.to_string();
+    respond(
+        socket,
+        200,
+        "Content-Type: application/json\r\n",
+        &body,
+        body.len(),
+    )
+    .await;
+}
+
+async fn send_sse(socket: &mut TcpStream, body: &str, length: usize) {
+    respond(
+        socket,
+        200,
+        "Content-Type: text/event-stream\r\n",
+        body,
+        length,
+    )
+    .await;
+}
+
+async fn send_complete(socket: &mut TcpStream) {
+    let body = [DELTA, STOP, DONE].concat();
+    send_sse(socket, &body, body.len()).await;
+}
+
+async fn assert_complete(mut stream: LlmEventStream) {
+    assert_eq!(
+        stream.recv().await,
+        Some(Ok(LlmEvent::TextDelta("Ответ".into()))),
+    );
+    assert_eq!(stream.recv().await, Some(Ok(LlmEvent::Completed)));
+    assert_eq!(stream.recv().await, None);
+}
+
+async fn assert_open_error(opened: Result<LlmEventStream, LlmError>, error: LocalAnswerError) {
+    let actual = match opened {
+        Err(error) => error,
+        Ok(mut stream) => {
+            let error = stream
+                .recv()
+                .await
+                .expect("terminal provider error")
+                .unwrap_err();
+            assert_eq!(stream.recv().await, None);
+            error
+        }
+    };
+    assert_eq!(actual, LlmError::LocalAnswer(error));
+}
+
+#[tokio::test]
+async fn local_chat_restricts_endpoints_and_rejects_unconfirmed_images() {
+    within(async {
+        for endpoint in [
+            "https://example.com",
+            "http://192.0.2.1:1234",
+            "http://user:password@127.0.0.1:1234",
+            "http://127.0.0.1:1234?query=value",
+            "http://127.0.0.1:1234#fragment",
+        ] {
+            assert!(matches!(
+                LocalAnswerConnection::new(LocalAnswerProfile::LmStudio, endpoint, None),
+                Err(LocalAnswerError::InvalidEndpoint),
+            ));
+        }
+
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::LlamaServer, None);
+        let provider = provider(&connection);
+        let mut request = request();
+        request.image = Some(LlmImage::new(
+            vec![137, 80, 78, 71, 13, 10, 26, 10],
+            LlmImageFormat::Png,
+        ));
+        tokio::select! {
+            () = async {
+                assert_open_error(provider.stream(request).await, LocalAnswerError::UnsupportedImage).await;
+            } => {}
+            result = listener.accept() => panic!("image request reached the local server: {result:?}"),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lm_studio_and_llama_server_keep_catalog_and_chat_model_ids_byte_exact() {
+    for (profile, key) in [
+        (LocalAnswerProfile::LmStudio, Some(KEY)),
+        (LocalAnswerProfile::LlamaServer, None),
+    ] {
+        within(async {
+            let listener = listen().await;
+            let connection = connect(&listener, profile, key);
+            let authorization = key.map(|_| BEARER);
+            let server = tokio::spawn(async move {
+                let (mut catalog, body) =
+                    accept(&listener, "GET /v1/models HTTP/1.1", authorization).await;
+                assert!(body.is_null());
+                send_json(
+                    &mut catalog,
+                    json!({"data": [{"id": MODEL}, {"id": OTHER_MODEL}]}),
+                )
+                .await;
+
+                let (mut chat, body) = accept(
+                    &listener,
+                    "POST /v1/chat/completions HTTP/1.1",
+                    authorization,
+                )
+                .await;
+                assert_eq!(body["model"].as_str().unwrap().as_bytes(), MODEL.as_bytes());
+                assert_eq!(
+                    body,
+                    json!({
+                        "model": MODEL,
+                        "messages": [
+                            {"role": "system", "content": INSTRUCTIONS},
+                            {"role": "user", "content": CONTEXT},
+                        ],
+                        "max_tokens": 256,
+                        "stream": true,
+                    }),
+                );
+                send_complete(&mut chat).await;
+            });
+
+            let models = connection.models().await.unwrap();
+            assert_eq!(
+                models.iter().map(|id| id.as_bytes()).collect::<Vec<_>>(),
+                [MODEL.as_bytes(), OTHER_MODEL.as_bytes()],
+            );
+            let provider = provider(&connection);
+            assert_complete(provider.stream(request()).await.unwrap()).await;
+            server.await.unwrap();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn ollama_filters_hosted_tags_and_confirms_offline_status_before_chat_and_verify() {
+    within(async {
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::Ollama, None);
+        let server = tokio::spawn(async move {
+            let (mut catalog, _) = accept(&listener, "GET /api/tags HTTP/1.1", None).await;
+            send_json(
+                &mut catalog,
+                json!({
+                    "models": [
+                        {"model": MODEL},
+                        {"model": "hosted-one", "remote_host": "https://example.com"},
+                        {"model": "hosted-two", "remote_model": "hosted-backend"},
+                        {"model": OTHER_MODEL},
+                    ],
+                }),
+            )
+            .await;
+
+            for max_tokens in [256, 128] {
+                let (mut status, _) = accept(&listener, "GET /api/status HTTP/1.1", None).await;
+                send_json(&mut status, json!({"cloud": {"disabled": true}})).await;
+
+                let (mut chat, body) =
+                    accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+                assert_eq!(body["model"].as_str().unwrap().as_bytes(), MODEL.as_bytes());
+                assert_eq!(body["max_tokens"], max_tokens);
+                assert_eq!(body["stream"], true);
+                if max_tokens == 128 {
+                    let messages = body["messages"].to_string();
+                    assert!(!messages.contains(CONTEXT));
+                    assert!(!messages.contains(INSTRUCTIONS));
+                }
+                send_complete(&mut chat).await;
+            }
+        });
+
+        assert_eq!(
+            connection.models().await.unwrap(),
+            [MODEL.to_string(), OTHER_MODEL.to_string()],
+        );
+        let provider = provider(&connection);
+        assert_complete(provider.stream(request()).await.unwrap()).await;
+        provider.verify().await.unwrap();
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ollama_blocks_generation_when_cloud_is_enabled() {
+    within(async {
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::Ollama, None);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener, "GET /api/status HTTP/1.1", None).await;
+            send_json(&mut socket, json!({"cloud": {"disabled": false}})).await;
+            listener
+        });
+        let provider = provider(&connection);
+        assert_open_error(
+            provider.stream(request()).await,
+            LocalAnswerError::CloudEnabled,
+        )
+        .await;
+        let listener = server.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn local_chat_and_catalog_do_not_follow_redirects() {
+    within(async {
+        let listener = listen().await;
+        let redirected = listen().await;
+        let location = format!(
+            "Location: http://{}/other\r\n",
+            redirected.local_addr().unwrap()
+        );
+        let connection = connect(&listener, LocalAnswerProfile::LmStudio, Some(KEY));
+        let server = tokio::spawn(async move {
+            for path in [
+                "GET /v1/models HTTP/1.1",
+                "POST /v1/chat/completions HTTP/1.1",
+            ] {
+                let (mut socket, _) = accept(&listener, path, Some(BEARER)).await;
+                respond(&mut socket, 307, &location, "", 0).await;
+            }
+        });
+
+        tokio::select! {
+            result = connection.models() => {
+                assert_eq!(result, Err(LocalAnswerError::Rejected { status: 307 }));
+            }
+            result = redirected.accept() => panic!("catalog followed a redirect: {result:?}"),
+        }
+
+        let provider = provider(&connection);
+        tokio::select! {
+            () = async {
+                assert_open_error(
+                    provider.stream(request()).await,
+                    LocalAnswerError::Rejected { status: 307 },
+                ).await;
+            } => {}
+            result = redirected.accept() => panic!("chat followed a redirect: {result:?}"),
+        }
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn local_chat_requires_stop_and_done_and_refuses_tool_calls() {
+    let tool_call = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"tool\"}}]},\"finish_reason\":null}]}\n\n";
+    for (last_frame, error) in [
+        (DONE, LocalAnswerError::Interrupted),
+        (STOP, LocalAnswerError::Interrupted),
+        (tool_call, LocalAnswerError::MalformedStream),
+    ] {
+        within(async {
+            let listener = listen().await;
+            let connection = connect(&listener, LocalAnswerProfile::LlamaServer, None);
+            let server = tokio::spawn(async move {
+                let (mut chat, _) =
+                    accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+                let body = [DELTA, last_frame].concat();
+                send_sse(&mut chat, &body, body.len()).await;
+            });
+
+            let provider = provider(&connection);
+            let mut stream = provider.stream(request()).await.unwrap();
+            assert_eq!(
+                stream.recv().await,
+                Some(Ok(LlmEvent::TextDelta("Ответ".into()))),
+            );
+            assert_open_error(Ok(stream), error).await;
+            server.await.unwrap();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn local_chat_cancel_releases_active_transport_and_allows_a_new_request() {
+    within(async {
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::LlamaServer, None);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) =
+                accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+            send_sse(&mut socket, DELTA, DELTA.len() + STOP.len() + DONE.len()).await;
+            match socket.read(&mut [0; 1]).await {
+                Ok(0) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                    ) => {}
+                result => panic!("cancelled local request retained its connection: {result:?}"),
+            }
+
+            let (mut socket, _) =
+                accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+            send_complete(&mut socket).await;
+        });
+
+        let provider = provider(&connection);
+        let mut first = provider.stream(request()).await.unwrap();
+        assert_eq!(
+            first.recv().await,
+            Some(Ok(LlmEvent::TextDelta("Ответ".into()))),
+        );
+        provider.cancel_all().await;
+        assert_eq!(first.recv().await, Some(Err(LlmError::Cancelled)));
+        assert_eq!(first.recv().await, None);
+        assert_complete(provider.stream(request()).await.unwrap()).await;
+        server.await.unwrap();
+    })
+    .await;
+}
