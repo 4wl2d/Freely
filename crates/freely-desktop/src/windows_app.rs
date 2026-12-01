@@ -1,11 +1,14 @@
+mod answer_setup;
 mod capture;
+mod endpoint;
+mod hotkey;
 mod session;
 mod smoke;
 mod view;
 
 use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
-use freely_app::{SessionStatusSlice, TranscriptSlice};
+use freely_app::{AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{AudioSource, TranscriptFinality, TranscriptSegment};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
@@ -108,7 +111,7 @@ fn run(smoke_output: Option<PathBuf>) -> Result<()> {
             ..Default::default()
         };
         let handle = match cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| SetupWindow::new(desktop, cx));
+            let view = cx.new(|cx| SetupWindow::new(desktop, window.window_handle(), cx));
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 weak.update(cx, |view, cx| view.may_close(window, cx))
@@ -161,6 +164,10 @@ struct LiveMeeting {
     meeting: Arc<Meeting>,
     status: SessionStatusSlice,
     transcript: TranscriptSlice,
+    answer: AnswerSlice,
+    has_answers: bool,
+    hotkey: Option<hotkey::HintHotkey>,
+    last_action: Option<QuickAction>,
 }
 
 struct Desktop {
@@ -235,14 +242,18 @@ impl Drop for Desktop {
 
 struct SetupWindow {
     desktop: Option<Desktop>,
+    window: AnyWindowHandle,
+    answer_setup: Option<answer_setup::AnswerSetup>,
     smoke_color: Option<u32>,
 }
 
 impl SetupWindow {
-    fn new(desktop: Option<Desktop>, cx: &mut Context<Self>) -> Self {
+    fn new(desktop: Option<Desktop>, window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
             desktop,
+            window,
+            answer_setup: None,
             smoke_color,
         };
         setup.prepare_model(false, cx);
@@ -400,6 +411,9 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, cx: &mut Context<Self>) {
+        if self.answer_setup.is_some() {
+            return;
+        }
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
@@ -417,38 +431,91 @@ impl SetupWindow {
         desktop.error = None;
         desktop.chooser = None;
         let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
+        let local_answer = desktop.settings.local_answer.clone();
+        let has_answers = local_answer.is_some();
         let meeting = Meeting::start(
             Arc::new(NativeCapture::default()),
             engine,
             desktop.settings.preferences.clone(),
+            local_answer,
             &desktop.runtime,
         );
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();
+        let mut answer = meeting.slices().subscribe_answer();
+        let (hotkey, receiver) = match has_answers.then(hotkey::HintHotkey::register) {
+            Some(Ok((hotkey, receiver))) => (Some(hotkey), Some(receiver)),
+            _ => (None, None),
+        };
+        let owner = Arc::downgrade(&meeting);
         desktop.meeting = Some(LiveMeeting {
             meeting,
             status: status.borrow_and_update().clone(),
             transcript: transcript.borrow_and_update().clone(),
+            answer: answer.borrow_and_update().clone(),
+            has_answers,
+            hotkey,
+            last_action: None,
         });
+        if let Some(mut receiver) = receiver {
+            let owner = owner.clone();
+            cx.spawn(async move |this, cx| {
+                while receiver.recv().await.is_some() {
+                    let applied = this.update(cx, |this, cx| {
+                        let Some(active) = this
+                            .desktop
+                            .as_ref()
+                            .and_then(|desktop| desktop.meeting.as_ref())
+                        else {
+                            return None;
+                        };
+                        if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
+                            return None;
+                        }
+                        this.request_quick_action(QuickAction::Hint, cx);
+                        Some(this.window)
+                    });
+                    let Ok(Some(window)) = applied else { break };
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                }
+                let _ = this.update(cx, |this, cx| {
+                    let Some(active) = this
+                        .desktop
+                        .as_mut()
+                        .and_then(|desktop| desktop.meeting.as_mut())
+                    else {
+                        return;
+                    };
+                    if std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&active.meeting)) {
+                        active.hotkey.take();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| loop {
             let changed = tokio::select! {
                 result = status.changed() => result,
                 result = transcript.changed() => result,
+                result = answer.changed() => result,
             };
             if changed.is_err() {
                 break;
             }
             let status = status.borrow_and_update().clone();
             let transcript = transcript.borrow_and_update().clone();
+            let answer = answer.borrow_and_update().clone();
             let updated = this.update(cx, |this, cx| {
                 let Some(live) = this.desktop.as_mut().and_then(|d| d.meeting.as_mut()) else {
                     return false;
                 };
-                if live.status.session_id != status.session_id {
+                if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
                     return false;
                 }
                 live.status = status;
                 live.transcript = transcript;
+                live.answer = answer;
                 cx.notify();
                 true
             });
@@ -494,6 +561,50 @@ impl SetupWindow {
             if let Some(active) = desktop.meeting.as_ref() {
                 active.meeting.pause_or_resume(&desktop.runtime);
             }
+        }
+    }
+
+    fn request_quick_action(&mut self, action: QuickAction, cx: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            if let Some(active) = desktop
+                .meeting
+                .as_mut()
+                .filter(|meeting| meeting.has_answers)
+            {
+                active.last_action = Some(action);
+                active.meeting.quick_action(action, &desktop.runtime);
+                cx.notify();
+            }
+        }
+    }
+
+    fn repeat_answer(&mut self, cx: &mut Context<Self>) {
+        let action = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .and_then(|meeting| meeting.last_action);
+        if let Some(action) = action {
+            self.request_quick_action(action, cx);
+        }
+    }
+
+    fn cancel_answer(&mut self, _: &mut Context<Self>) {
+        if let Some(desktop) = self.desktop.as_ref() {
+            if let Some(active) = desktop.meeting.as_ref() {
+                active.meeting.cancel_answer(&desktop.runtime);
+            }
+        }
+    }
+
+    fn copy_answer(&mut self, cx: &mut Context<Self>) {
+        if let Some(answer) = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref())
+            .and_then(|meeting| meeting.answer.presentation.displayed())
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.text.clone()));
         }
     }
 

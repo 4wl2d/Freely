@@ -1054,6 +1054,12 @@ impl SessionCoordinator {
         }
     }
 
+    pub fn cancel_answer(&self) {
+        if let Some(generator) = &self.inner.lock().generation {
+            generator.cancel_foreground();
+        }
+    }
+
     fn can_request_answer(&self, st: &CoordinatorInner) -> bool {
         if matches!(
             st.lifecycle.phase(),

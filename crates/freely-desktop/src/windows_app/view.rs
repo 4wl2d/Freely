@@ -1,5 +1,7 @@
+use super::answer_setup::{AnswerSetup, Probe, PAGE_SIZE, PROFILES};
 use super::{model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow, SourceChooser};
-use freely_core::{AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
+use freely_app::QuickAction;
+use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
 use freely_storage::{InterfaceLanguage, SystemAudioScope};
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
@@ -86,7 +88,13 @@ impl Style {
             .child(text.into())
             .on_click(cx.listener(move |this, _, _, cx| apply(this, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                let modifiers = event.keystroke.modifiers;
+                if !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && !modifiers.shift
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
                     cx.stop_propagation();
                     key(this, cx);
                 }
@@ -122,7 +130,7 @@ impl Render for SetupWindow {
         let style = Style::new(window, language);
 
         let screen = match self.desktop.as_ref() {
-            Some(desktop) => render_desktop(desktop, style, cx),
+            Some(desktop) => render_desktop(desktop, self.answer_setup.as_ref(), style, cx),
             None => div()
                 .child(
                     div()
@@ -171,11 +179,19 @@ impl Render for SetupWindow {
     }
 }
 
-fn render_desktop(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_desktop(
+    desktop: &Desktop,
+    answer_setup: Option<&AnswerSetup>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let content = match desktop.meeting.as_ref() {
         Some(live) => render_meeting(live, style, cx),
         None if desktop.stopping => div().child(style.t("Ending meeting…", "Завершаем встречу…")),
-        None => render_setup(desktop, style, cx),
+        None => match answer_setup {
+            Some(editor) => render_answer_setup(desktop, editor, style, cx),
+            None => render_setup(desktop, style, cx),
+        },
     };
     div()
         .flex()
@@ -221,6 +237,29 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
         )))
         .child(render_model(desktop, style, cx))
         .child(render_sources(desktop, style, cx))
+        .child(
+            style
+                .box_()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(style.t("Answer model", "Модель ответов")),
+                )
+                .child(match desktop.settings.local_answer.as_ref() {
+                    Some(saved) => style.muted(saved.model.clone()),
+                    None => style.muted(style.t(
+                        "Optional. Connect a model on this PC.",
+                        "Необязательно. Подключите модель на этом компьютере.",
+                    )),
+                })
+                .child(style.control(
+                    cx,
+                    "configure-answers",
+                    style.t("Connect AI", "Подключить ИИ"),
+                    false,
+                    SetupWindow::open_answers,
+                )),
+        )
         .when(desktop.can_start(), |container| {
             container.child(style.control(
                 cx,
@@ -230,6 +269,114 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
                 SetupWindow::start_meeting,
             ))
         })
+}
+
+fn render_answer_setup(
+    desktop: &Desktop,
+    editor: &AnswerSetup,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let answering_in_russian = desktop.settings.preferences.ai.answer_language == "Russian";
+    let mut body = style.box_()
+        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Local answer model", "Локальная модель ответов")))
+        .child(style.control(cx, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_answers))
+        .child(style.muted(style.t(
+            "Check that your server is running. Freely connects directly to this PC. LM Studio can use remote machines if LM Link is configured.",
+            "Убедитесь, что сервер запущен. Freely подключается к этому компьютеру. LM Studio может использовать другие компьютеры через LM Link.",
+        )))
+        .child(div().flex().flex_wrap().gap_2().children(PROFILES.into_iter().enumerate().map(|(index, (profile, label))| {
+            style.control(cx, ("answer-profile", index), label, editor.profile == profile, move |view, cx| {
+                view.choose_answer_profile(profile, cx);
+            })
+        })))
+        .child(style.muted(style.t("Server address", "Адрес сервера")))
+        .child(editor.input.clone())
+        .child(
+            div().flex().flex_wrap().gap_2()
+                .child(style.control(cx, "answer-language", if answering_in_russian {
+                    style.t("Answers in Russian", "Ответы на русском")
+                } else {
+                    style.t("Answers in English", "Ответы на английском")
+                }, false, move |view, cx| {
+                    view.edit_settings(cx, |settings| {
+                        settings.preferences.ai.answer_language = if answering_in_russian {"English"} else {"Russian"}.into();
+                    });
+                }))
+                .when(editor.probing.is_none(), |controls| {
+                    controls.child(style.control(
+                        cx, "load-answer-models", style.t("Load models", "Загрузить список моделей"),
+                        true, SetupWindow::load_answer_models,
+                    ))
+                })
+        )
+        .when_some(desktop.settings.local_answer.as_ref(), |body, configured| {
+            body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured.model)))
+                .when(editor.probing.is_none(), |body| {
+                    body.child(style.control(cx, "answer-disconnect", style.t("Disconnect", "Отключить"), false, SetupWindow::disconnect_answers))
+                })
+        })
+        .when_some(editor.error.as_ref(), |body, error| body.child(style.muted(error.clone())));
+    if let Some(probe) = editor.probing {
+        return body.child(style.muted(match probe {
+            Probe::Catalog => style.t("Reading model catalog…", "Читаем список моделей…"),
+            Probe::Model => style.t(
+                "Testing streaming with a sample prompt…",
+                "Проверяем потоковый ответ на тестовый запрос…",
+            ),
+        }));
+    }
+    if let Some(models) = &editor.models {
+        if models.is_empty() {
+            return body.child(style.muted(style.t(
+                "The server lists no available models.",
+                "Сервер не вернул доступных моделей.",
+            )));
+        }
+        body = body.child(style.muted(style.t(
+            "Choose a model to test and use",
+            "Выберите модель для проверки и подключения",
+        )));
+        let from = editor.page * PAGE_SIZE;
+        body = body.children(models.iter().enumerate().skip(from).take(PAGE_SIZE).map(
+            |(index, model)| {
+                let model = model.clone();
+                style.control(
+                    cx,
+                    ("answer-model", index),
+                    model.clone(),
+                    false,
+                    move |view, cx| {
+                        view.verify_answer_model(&model, cx);
+                    },
+                )
+            },
+        ));
+        body = body.child(
+            div()
+                .flex()
+                .gap_2()
+                .when(from != 0, |element| {
+                    element.child(style.control(
+                        cx,
+                        "answer-prev",
+                        style.t("Previous", "Назад"),
+                        false,
+                        |view, cx| view.answer_model_page(false, cx),
+                    ))
+                })
+                .when(from + PAGE_SIZE < models.len(), |element| {
+                    element.child(style.control(
+                        cx,
+                        "answer-next",
+                        style.t("Next", "Далее"),
+                        false,
+                        |view, cx| view.answer_model_page(true, cx),
+                    ))
+                }),
+        );
+    }
+    body
 }
 
 fn render_model(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
@@ -477,6 +624,7 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                 )
                 .child(format!("{:02}:{:02}", elapsed / 60, elapsed % 60)),
         )
+        .child(render_answer(live, style, cx))
         .child(
             div()
                 .flex()
@@ -556,5 +704,130 @@ fn render_meeting(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -
                                 .child(segment.text.clone()),
                         )
                 })),
+        )
+}
+
+fn render_answer(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let mut card = style.box_().child(
+        div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(style.t("Answer", "Ответ")),
+    );
+    if !live.has_answers {
+        return card.child(style.muted(style.t(
+            "Connect an answer model before the next meeting.",
+            "Подключите модель ответов перед следующей встречей.",
+        )));
+    }
+    if live.hotkey.is_none() {
+        card = card.child(style.muted(style.t(
+            "Windows could not register Ctrl+Enter. Use the Hint button.",
+            "Не удалось зарегистрировать Ctrl+Enter. Нажмите «Подсказать».",
+        )));
+    }
+    if matches!(
+        live.status.phase,
+        SessionPhase::Running | SessionPhase::Recovering
+    ) {
+        let actions = [
+            (
+                QuickAction::Hint,
+                style.t("Hint · Ctrl+Enter", "Подсказать · Ctrl+Enter"),
+            ),
+            (QuickAction::Say, style.t("What to say", "Что сказать")),
+            (QuickAction::Clarify, style.t("Clarify", "Уточнить")),
+            (
+                QuickAction::Summary,
+                style.t("Summary · 5 min", "Итоги · 5 мин"),
+            ),
+        ];
+        card = card.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(
+                    actions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (action, label))| {
+                            style.control(
+                                cx,
+                                ("meeting-quick-action", index),
+                                label,
+                                action == QuickAction::Hint,
+                                move |view, cx| {
+                                    view.request_quick_action(action, cx);
+                                },
+                            )
+                        }),
+                ),
+        );
+    }
+    let Some(answer) = live.answer.presentation.displayed() else {
+        return card;
+    };
+    let state = match answer.lifecycle {
+        AnswerLifecycle::Waiting => style.t("Waiting…", "Ожидание…"),
+        AnswerLifecycle::Streaming => style.t("Generating…", "Генерируем…"),
+        AnswerLifecycle::Completed => style.t("Complete", "Готово"),
+        AnswerLifecycle::Interrupted => style.t("Interrupted", "Ответ прерван"),
+        AnswerLifecycle::Cancelled => style.t("Stopped", "Остановлено"),
+        AnswerLifecycle::Failed => style.t("Connection failed", "Ошибка подключения"),
+    };
+    card.child(style.muted(state))
+        .when(!answer.text.is_empty(), |card| {
+            card.child(div().child(answer.text.clone()))
+        })
+        .when_some(answer.error.as_ref(), |card, error| {
+            card.child(style.muted(error.user_action.clone()))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .when(!answer.text.is_empty(), |element| {
+                    element.child(style.control(
+                        cx,
+                        "answer-copy",
+                        style.t("Copy answer", "Копировать ответ"),
+                        false,
+                        SetupWindow::copy_answer,
+                    ))
+                })
+                .when(
+                    matches!(
+                        answer.lifecycle,
+                        AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
+                    ),
+                    |element| {
+                        element.child(style.control(
+                            cx,
+                            "answer-stop",
+                            style.t("Stop answer", "Остановить ответ"),
+                            false,
+                            SetupWindow::cancel_answer,
+                        ))
+                    },
+                )
+                .when(
+                    live.last_action.is_some()
+                        && matches!(
+                            answer.lifecycle,
+                            AnswerLifecycle::Interrupted
+                                | AnswerLifecycle::Failed
+                                | AnswerLifecycle::Cancelled
+                        ),
+                    |element| {
+                        element.child(style.control(
+                            cx,
+                            "answer-retry",
+                            style.t("Retry", "Повторить"),
+                            false,
+                            SetupWindow::repeat_answer,
+                        ))
+                    },
+                ),
         )
 }

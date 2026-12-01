@@ -1,12 +1,15 @@
 use anyhow::{Context as _, Result};
 use freely_app::{
-    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, SessionCoordinator,
-    TranscriberFactory,
+    AppStateSlices, AudioCaptureBackend, DisabledScreenCapture, ProviderFactory, QuickAction,
+    SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_llm::{LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget};
+use freely_llm::{
+    LlmError, LlmEventStream, LlmProviding, LlmRequest, LocalAnswerConfiguration,
+    LocalAnswerConnection, SharedRequestBudget,
+};
 use freely_platform_win::OrtModelInstallation;
-use freely_storage::AppPreferences;
+use freely_storage::{AppPreferences, LocalAnswerSettings};
 use freely_stt::{ModelInstallError, SingleModelWorker, SpeechEngine};
 use std::future::Future;
 use std::pin::Pin;
@@ -59,6 +62,7 @@ impl Meeting {
         capture: Arc<dyn AudioCaptureBackend>,
         engine: Arc<dyn SpeechEngine>,
         preferences: AppPreferences,
+        answer: Option<LocalAnswerSettings>,
         runtime: &tokio::runtime::Handle,
     ) -> Arc<Self> {
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
@@ -94,17 +98,24 @@ impl Meeting {
             })
         };
 
+        let (provider, transcription_only) = answer_provider(answer);
         let coordinator = SessionCoordinator::new(
             Arc::default(),
             capture,
             Arc::<DisabledScreenCapture>::default(),
             Arc::<SharedRequestBudget>::default(),
             transcriber,
-            Arc::new(|_, _, _| Arc::new(TranscriptionOnly)),
+            provider,
         );
         {
             let _runtime = runtime.enter();
-            coordinator.start(preferences, String::new(), String::new(), true, false);
+            coordinator.start(
+                preferences,
+                String::new(),
+                String::new(),
+                transcription_only,
+                false,
+            );
         }
         Arc::new(Self {
             coordinator,
@@ -122,6 +133,16 @@ impl Meeting {
         self.coordinator.pause_or_resume();
     }
 
+    pub(super) fn quick_action(&self, action: QuickAction, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator.quick_action(action);
+    }
+
+    pub(super) fn cancel_answer(&self, runtime: &tokio::runtime::Handle) {
+        let _runtime = runtime.enter();
+        self.coordinator.cancel_answer();
+    }
+
     pub(super) async fn stop(self: Arc<Self>) -> Result<()> {
         self.cancel_startup.store(true, Ordering::Release);
         self.coordinator.stop().await;
@@ -131,14 +152,32 @@ impl Meeting {
     }
 }
 
-struct TranscriptionOnly;
+fn answer_provider(answer: Option<LocalAnswerSettings>) -> (ProviderFactory, bool) {
+    let Some(answer) = answer else {
+        return (
+            Arc::new(|_, _, _| Arc::new(UnavailableAnswer(LlmError::NoAnswerConnection))),
+            true,
+        );
+    };
+    let connection = LocalAnswerConnection::new(answer.profile, &answer.endpoint, None);
+    let configuration = LocalAnswerConfiguration::new(answer.model);
+    (
+        Arc::new(move |_, budget, _| match &connection {
+            Ok(connection) => Arc::new(connection.provider(configuration.clone(), budget)),
+            Err(error) => Arc::new(UnavailableAnswer(error.clone().into())),
+        }),
+        false,
+    )
+}
 
-impl LlmProviding for TranscriptionOnly {
+struct UnavailableAnswer(LlmError);
+
+impl LlmProviding for UnavailableAnswer {
     fn stream(
         &self,
         _: LlmRequest,
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        Box::pin(async { Err(LlmError::Cancelled) })
+        Box::pin(async { Err(self.0.clone()) })
     }
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -230,6 +269,7 @@ mod tests {
             capture.clone(),
             engine.clone(),
             DesktopSettings::default().preferences,
+            None,
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -273,6 +313,7 @@ mod tests {
             capture.clone(),
             Arc::new(TestEngine::default()),
             preferences,
+            None,
             &tokio::runtime::Handle::current(),
         );
         let mut status = meeting.slices().subscribe_session_status();
@@ -296,5 +337,116 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn meeting_hint_streams_from_the_selected_loopback_model() {
+        use freely_core::{
+            AnswerLifecycle, SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment,
+        };
+        use freely_storage::LocalAnswerProfile;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        const MODEL: &str = "local/selected-model:Q4";
+        const SPOKEN: &str = "Как проверить задержку ответа?";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut content_length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Content-Length") {
+                        content_length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; content_length.unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], MODEL);
+            assert!(request.to_string().contains(SPOKEN));
+            let response = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Измерить p95.\"}}]}\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n",
+                "data: [DONE]\r\n\r\n",
+            );
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len(),
+            );
+            socket.get_mut().write_all(header.as_bytes()).await.unwrap();
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let runtime = tokio::runtime::Handle::current();
+        let mut preferences = DesktopSettings::default().preferences;
+        preferences.ai.automatic_answers = false;
+        let meeting = Meeting::start(
+            Arc::new(TestCapture::default()),
+            Arc::new(TestEngine::default()),
+            preferences,
+            Some(LocalAnswerSettings {
+                profile: LocalAnswerProfile::LlamaServer,
+                endpoint,
+                model: MODEL.into(),
+            }),
+            &runtime,
+        );
+        let mut status = meeting.slices().subscribe_session_status();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            status.wait_for(|state| state.phase == SessionPhase::Running),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let source = AudioSource::LocalUser;
+        let epoch = meeting.coordinator.active_epoch();
+        let stream_epoch = meeting.coordinator.current_source_epoch(source);
+        meeting.coordinator.receive_event(
+            TranscriptEvent::Insert(TranscriptSegment {
+                id: SegmentId::new(),
+                source,
+                stream_epoch,
+                sequence: 1,
+                start_time: 0.0,
+                end_time: 0.01,
+                text: SPOKEN.into(),
+                confidence: None,
+                finality: TranscriptFinality::Final,
+                revision: 1,
+            }),
+            source,
+            epoch,
+            stream_epoch,
+        );
+        let mut answer = meeting.slices().subscribe_answer();
+        meeting.quick_action(QuickAction::Hint, &runtime);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            answer.wait_for(|slice| {
+                slice.presentation.displayed().is_some_and(|answer| {
+                    answer.lifecycle == AnswerLifecycle::Completed && answer.text == "Измерить p95."
+                })
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        meeting.stop().await.unwrap();
     }
 }
