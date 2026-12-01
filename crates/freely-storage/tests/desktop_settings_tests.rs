@@ -1,6 +1,7 @@
 use freely_storage::{
-    ApiAnswerProvider, ApiAnswerSettings, AppPreferences, DesktopSettings, DesktopSettingsStore,
-    InterfaceLanguage, LocalAnswerProfile, LocalAnswerSettings, PreferencesError, SystemAudioScope,
+    ApiAnswerProvider, ApiAnswerSettings, AppPreferences, CloudSpeechProvider, CloudSpeechRegion,
+    CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, InterfaceLanguage,
+    LocalAnswerProfile, LocalAnswerSettings, PreferencesError, SystemAudioScope,
     DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
@@ -68,6 +69,48 @@ fn confirmed_image_input_is_bound_to_the_saved_provider_credential_and_model() {
     assert!(!changed_model.image_input_verified());
     changed_model.set_model("exact:model".into());
     assert!(!changed_model.image_input_verified());
+}
+
+#[test]
+fn cloud_speech_route_persists_metadata_independently_of_answer_billing() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = store.read_existing().unwrap();
+    assert!(settings.cloud_speech.is_none());
+    let speech = CloudSpeechSettings::new(
+        CloudSpeechProvider::Deepgram,
+        CloudSpeechRegion::EuropeanUnion,
+        "nova-3".into(),
+    );
+    settings.cloud_speech = Some(speech.clone());
+    settings.api_answer = Some(ApiAnswerSettings::new(
+        ApiAnswerProvider::Anthropic,
+        "exact-model".into(),
+    ));
+    writer.save(&settings).unwrap();
+    assert_eq!(store.read_existing().unwrap(), settings);
+    let mut value: Value = serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert_eq!(
+        value["cloudSpeech"],
+        json!({
+            "provider": "deepgram",
+            "region": "europeanUnion",
+            "credentialId": speech.credential_id,
+            "model": "nova-3",
+        })
+    );
+    settings.cloud_speech.as_mut().unwrap().provider = CloudSpeechProvider::OpenAiRealtime;
+    assert!(matches!(
+        writer.save(&settings),
+        Err(PreferencesError::InvalidConfiguration)
+    ));
+    value["cloudSpeech"]["apiKey"] = json!("inline-fixture-key");
+    fs::write(store.file_path(), serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(matches!(
+        store.read_existing(),
+        Err(PreferencesError::CorruptConfiguration)
+    ));
 }
 
 #[test]

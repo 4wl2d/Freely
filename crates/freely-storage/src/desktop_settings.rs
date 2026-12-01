@@ -1,3 +1,4 @@
+use crate::cloud_speech::CloudSpeechSettings;
 use crate::local_answer::{local_answer_origin, valid_local_model_id, LocalAnswerSettings};
 use crate::preferences::{
     AiPreferences, AppPreferences, AudioPreferences, ConnectionMethod, OverlayPreferences,
@@ -137,6 +138,8 @@ pub struct DesktopSettings {
     pub local_answer: Option<LocalAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_answer: Option<ApiAnswerSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_speech: Option<CloudSpeechSettings>,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
 }
@@ -154,6 +157,7 @@ impl Default for DesktopSettings {
             interface_language: InterfaceLanguage::default(),
             local_answer: None,
             api_answer: None,
+            cloud_speech: None,
             preferences,
         }
     }
@@ -185,6 +189,13 @@ impl DesktopSettings {
                 || connection.model.len() > 256
                 || connection.model.chars().any(char::is_control)
         }) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        if self
+            .cloud_speech
+            .as_ref()
+            .is_some_and(|speech| !speech.valid())
+        {
             return Err(PreferencesError::InvalidConfiguration);
         }
         Ok(())
