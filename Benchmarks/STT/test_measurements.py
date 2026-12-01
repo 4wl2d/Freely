@@ -1,10 +1,11 @@
 import unittest
+import hashlib
 import json
 import tempfile
 from pathlib import Path
 from analyze import edit_distance, words, percentile, summarize
 from aligned_latency import measure
-from automatic_help import measure as measure_automatic_help
+from automatic_help import measure as measure_automatic_help, read_observed_traces
 from endpoint_analyze import score
 from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
 
@@ -78,6 +79,40 @@ class MeasurementTests(unittest.TestCase):
                 {'schemaVersion': 1, 'maxDelaySeconds': 1, 'replays': [{'id': 'planned'}]},
                 {'schemaVersion': 1, 'replays': [{'id': 'unexpected'}]},
             )
+
+    def test_automatic_help_reads_checked_trace_with_fixture_clock_origin(self):
+        references = {'schemaVersion': 1, 'replays': [
+            {'id': 'planned', 'durationSeconds': 40},
+        ]}
+        trace = {
+            'schemaVersion': 1, 'sessionId': 'actual-session', 'traceComplete': True,
+            'sessionStart': {'captureClockSeconds': 1000},
+            'sessionStop': {'captureClockSeconds': 1042},
+            'automaticHelp': [{'generationId': 'answer', 'captureClockSeconds': 1011.5}],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'actual.json'
+            trace_bytes = json.dumps(trace).encode('utf-8')
+            path.write_bytes(trace_bytes)
+            plan = {'schemaVersion': 1, 'replays': [{
+                'id': 'planned', 'trace': path.name, 'fixtureCompleted': True,
+                'fixtureStartCaptureClockSeconds': 1001,
+                'sha256': hashlib.sha256(trace_bytes).hexdigest(),
+            }]}
+            observations, receipts = read_observed_traces(references, plan, root)
+            self.assertEqual(observations['replays'][0]['automaticHelp'], [
+                {'id': 'answer', 'seconds': 10.5},
+            ])
+            self.assertTrue(observations['replays'][0]['completed'])
+            self.assertEqual(receipts[0]['sha256'], plan['replays'][0]['sha256'])
+            plan['replays'][0]['fixtureCompleted'] = False
+            incomplete, _ = read_observed_traces(references, plan, root)
+            self.assertFalse(incomplete['replays'][0]['completed'])
+            self.assertEqual(incomplete['replays'][0]['automaticHelp'], [])
+            path.write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                read_observed_traces(references, plan, root)
 
     def test_word_error_rate_counts_insert_delete_and_substitute(self):
         self.assertEqual(edit_distance(['one', 'two', 'three'], ['one', 'four', 'five', 'six']), 3)

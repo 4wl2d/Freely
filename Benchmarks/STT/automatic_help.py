@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Score automatic help admissions against frozen continuous-replay labels."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -155,16 +156,82 @@ def measure(references, observations):
     }
 
 
+def read_observed_traces(references, trace_plan, directory):
+    expected = read_replays(references, "reference replays")
+    planned = read_replays(trace_plan, "trace plan")
+    if planned.keys() - expected.keys():
+        raise ValueError("Observed trace outside the frozen plan")
+
+    observations = []
+    receipts = []
+    sessions = set()
+    for replay_id, receipt in planned.items():
+        trace_path = receipt.get("trace")
+        finished = receipt.get("fixtureCompleted")
+        if not isinstance(trace_path, str) or not trace_path or type(finished) is not bool:
+            raise ValueError("Trace plan entries require a path and fixture completion")
+        path = directory / trace_path
+        trace_bytes = path.read_bytes()
+        digest = hashlib.sha256(trace_bytes).hexdigest()
+        if digest != receipt.get("sha256"):
+            raise ValueError(f"Trace SHA-256 mismatch for replay {replay_id}")
+        trace = json.loads(trace_bytes)
+        if not isinstance(trace, dict) or trace.get("schemaVersion") != 1:
+            raise ValueError("Unsupported automatic-help trace schema")
+        session_id = trace.get("sessionId")
+        if not isinstance(session_id, str) or not session_id or session_id in sessions:
+            raise ValueError("Each trace must identify a distinct recorded session")
+        sessions.add(session_id)
+
+        duration = seconds(expected[replay_id].get("durationSeconds"), "replay duration")
+        fixture_start = seconds(receipt.get("fixtureStartCaptureClockSeconds"), "fixture start")
+        events = []
+        complete = trace.get("traceComplete") is True
+        if complete and finished:
+            start, stop = trace.get("sessionStart"), trace.get("sessionStop")
+            if not isinstance(start, dict) or not isinstance(stop, dict):
+                raise ValueError("Complete traces require session boundaries")
+            session_start = seconds(start.get("captureClockSeconds"), "session start")
+            session_stop = seconds(stop.get("captureClockSeconds"), "session stop")
+            if not session_start <= fixture_start <= fixture_start + duration <= session_stop:
+                raise ValueError("The retained session does not cover the planned fixture")
+            admissions = trace.get("automaticHelp")
+            if not isinstance(admissions, list):
+                raise ValueError("Complete traces require an automatic-help event list")
+            for event in admissions:
+                if not isinstance(event, dict):
+                    raise ValueError("Invalid automatic-help admission")
+                captured = seconds(event.get("captureClockSeconds"), "admission capture time")
+                elapsed = seconds(captured - fixture_start, "admission within the fixture", duration)
+                events.append({"id": event.get("generationId"), "seconds": elapsed})
+        receipts.append({"id": replay_id, "sha256": digest, "sessionId": session_id})
+        observations.append({
+            "id": replay_id,
+            "completed": finished and complete,
+            "automaticHelp": events,
+        })
+    return {"schemaVersion": 1, "replays": observations}, receipts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--references", type=Path, required=True)
-    parser.add_argument("--observations", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--observations", type=Path)
+    source.add_argument("--trace-plan", type=Path)
     args = parser.parse_args()
     try:
-        report = measure(
-            json.loads(args.references.read_text(encoding="utf-8")),
-            json.loads(args.observations.read_text(encoding="utf-8")),
-        )
+        references = json.loads(args.references.read_text(encoding="utf-8"))
+        if args.trace_plan is not None:
+            observations, receipts = read_observed_traces(
+                references,
+                json.loads(args.trace_plan.read_text(encoding="utf-8")),
+                args.trace_plan.resolve().parent,
+            )
+            report = measure(references, observations)
+            report["traceReceipts"] = receipts
+        else:
+            report = measure(references, json.loads(args.observations.read_text(encoding="utf-8")))
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(report, ensure_ascii=False, indent=2))
