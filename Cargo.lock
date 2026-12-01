@@ -2075,6 +2075,7 @@ dependencies = [
 name = "freely-mac-host"
 version = "1.0.0"
 dependencies = [
+ "freely-llm",
  "freely-storage",
  "libc",
  "objc2-core-foundation",

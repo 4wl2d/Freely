@@ -38,8 +38,8 @@ pub fn desktop_api_credential_store(settings: &ApiAnswerSettings) -> Arc<dyn Cre
     )))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn provider_id(provider: ApiAnswerProvider) -> &'static str {
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn provider_id(provider: ApiAnswerProvider) -> &'static str {
     match provider {
         ApiAnswerProvider::OpenAi => "openai",
         ApiAnswerProvider::Anthropic => "anthropic",

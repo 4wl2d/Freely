@@ -24,6 +24,8 @@ fn main() -> std::io::Result<()> {
                  --show               Open the panel\n\
                  --status             Report host, hotkey and display-share state"
             );
+            #[cfg(feature = "desktop-release")]
+            println!("--clear-desktop-data  Delete Freely Desktop settings, models and saved credentials");
             return Ok(());
         }
         None | Some("--show") => Request::Action(ShellAction::Show),
@@ -44,6 +46,13 @@ fn main() -> std::io::Result<()> {
         Some("--end-display-share") => Request::EndDisplayShare,
         Some("--probe-passive") => Request::ProbePassive,
         Some("--quit") => Request::Quit,
+        #[cfg(feature = "desktop-release")]
+        Some("--clear-desktop-data") => {
+            if args.next().is_some() {
+                return Err(io::Error::other("unexpected argument"));
+            }
+            return clear_desktop_data();
+        }
         _ => return Err(io::Error::other("unknown Freely command")),
     };
     if args.next().is_some() {
@@ -153,6 +162,48 @@ fn main() -> std::io::Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "desktop-release"))]
+fn clear_desktop_data() -> std::io::Result<()> {
+    use freely_mac_host::local::{acquire_desktop_cleanup_lease, runtime_directory};
+    use freely_storage::{
+        clear_desktop_files, validate_desktop_cleanup_files, DesktopSettingsStore,
+    };
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::FileTypeExt;
+
+    let runtime = runtime_directory()?;
+    let _lease = acquire_desktop_cleanup_lease(&runtime)?;
+    let directory = DesktopSettingsStore::default_directory().map_err(io::Error::other)?;
+    validate_desktop_cleanup_files(&directory).map_err(io::Error::other)?;
+
+    let runtime_files = [
+        (runtime.join("host.log"), false),
+        (runtime.join("host.sock"), true),
+    ];
+    for (path, socket) in &runtime_files {
+        match fs::symlink_metadata(path) {
+            Ok(meta)
+                if (*socket && meta.file_type().is_socket()) || (!*socket && meta.is_file()) => {}
+            Ok(_) => return Err(io::Error::other("Unexpected Freely runtime file type")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    freely_llm::macos_keychain::delete_desktop_credentials().map_err(io::Error::other)?;
+    clear_desktop_files(&directory).map_err(io::Error::other)?;
+    for (path, _) in runtime_files {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    println!("Freely Desktop data was cleared.");
     Ok(())
 }
 

@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod desktop_scopes;
+
 use parking_lot::Mutex;
 use thiserror::Error;
 
@@ -98,6 +101,9 @@ pub mod macos_keychain {
     };
     use std::ptr::NonNull;
     use std::sync::Arc;
+
+    mod desktop_cleanup;
+    pub use desktop_cleanup::delete_desktop_credentials;
 
     /// Shares the process's legacy Keychain UI mode across the session service's stores.
     #[derive(Default)]
@@ -467,7 +473,9 @@ pub mod windows_credman {
     use zeroize::{Zeroize, Zeroizing};
 
     mod aws_transcribe;
+    mod desktop_cleanup;
     pub use aws_transcribe::AwsTranscribeCredentialStore;
+    pub use desktop_cleanup::delete_desktop_credentials;
 
     pub struct WindowsCredentialStore {
         target_name: String,

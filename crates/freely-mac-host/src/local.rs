@@ -167,6 +167,60 @@ pub fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
     Err(error)
 }
 
+const HOST_LOCK: &str = "host.lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperRole {
+    Panel,
+    Session,
+    ChatGptSettings,
+    GrokBuildSettings,
+}
+
+impl HelperRole {
+    #[cfg(feature = "desktop-release")]
+    const ALL: [Self; 4] = [
+        Self::Panel,
+        Self::Session,
+        Self::ChatGptSettings,
+        Self::GrokBuildSettings,
+    ];
+
+    fn lock_name(self) -> &'static str {
+        match self {
+            Self::Panel => "panel.lock",
+            Self::Session => "session.lock",
+            Self::ChatGptSettings => "chatgpt-settings.lock",
+            Self::GrokBuildSettings => "grok-build-settings.lock",
+        }
+    }
+
+    pub fn lock_path(self, runtime: &Path) -> PathBuf {
+        runtime.join(self.lock_name())
+    }
+
+    pub fn is_running(self, runtime: &Path) -> io::Result<bool> {
+        Ok(try_lock_file(&self.lock_path(runtime))?.is_none())
+    }
+}
+
+/// Hold both the launcher lock and the leases of any helpers still alive
+/// after a host crash. Cleanup never terminates those helpers.
+#[cfg(feature = "desktop-release")]
+pub fn acquire_desktop_cleanup_lease(runtime: &Path) -> io::Result<Vec<File>> {
+    std::iter::once(HOST_LOCK)
+        .chain(HelperRole::ALL.map(HelperRole::lock_name))
+        .map(|filename| {
+            try_lock_file(&runtime.join(filename))?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Freely is running. End the meeting and quit Freely before clearing its data.",
+                )
+            })
+        })
+        .collect()
+}
+
 pub struct LocalServer {
     listener: UnixListener,
     socket: PathBuf,
@@ -175,7 +229,7 @@ pub struct LocalServer {
 
 impl LocalServer {
     pub fn bind(directory: &Path) -> io::Result<Option<Self>> {
-        let Some(lock) = try_lock_file(&directory.join("host.lock"))? else {
+        let Some(lock) = try_lock_file(&directory.join(HOST_LOCK))? else {
             return Ok(None);
         };
         let socket = directory.join("host.sock");

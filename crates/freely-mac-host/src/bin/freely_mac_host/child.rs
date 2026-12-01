@@ -5,33 +5,12 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufReader};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Panel,
-    Session,
-    ChatGptSettings,
-    GrokBuildSettings,
-}
-
-impl Role {
-    fn lock_path(self, runtime: &Path) -> PathBuf {
-        runtime.join(match self {
-            Self::Panel => "panel.lock",
-            Self::Session => "session.lock",
-            Self::ChatGptSettings => "chatgpt-settings.lock",
-            Self::GrokBuildSettings => "grok-build-settings.lock",
-        })
-    }
-
-    pub fn is_running(self, runtime: &Path) -> io::Result<bool> {
-        Ok(try_lock_file(&self.lock_path(runtime))?.is_none())
-    }
-}
+pub use freely_mac_host::local::HelperRole as Role;
 
 pub struct Helper<C> {
     child: Child,

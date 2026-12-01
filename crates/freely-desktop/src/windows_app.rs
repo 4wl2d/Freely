@@ -3,6 +3,7 @@ mod capture;
 mod chatgpt_settings;
 mod context_settings;
 mod contrast;
+mod data_cleanup;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
@@ -109,6 +110,7 @@ pub fn main() -> ExitCode {
             }
             run_whisper_worker(root, &model, language.as_deref()).context("running Whisper worker")
         })(),
+        Some(flag) if flag == "--clear-desktop-data" => data_cleanup::run(args.next()),
         Some(flag) if flag == "--display-share-status" => {
             headless_privacy_command(PrivacyCommand::Status, args.next())
         }

@@ -45,6 +45,18 @@ pub struct DisplayShareStore {
 
 impl DisplayShareStore {
     pub fn open(directory: &Path) -> Result<Self, PreferencesError> {
+        let owner_lock = Self::acquire_owner_lock(directory)?;
+        let mode = read_mode(&directory.join(STATE_FILE))?;
+        Ok(Self {
+            directory: directory.to_owned(),
+            owner_lock,
+            mode,
+        })
+    }
+
+    /// Exclude other Desktop processes without reading saved display-share state.
+    /// Keep the returned file open and retain its path while the lease is held.
+    pub fn acquire_owner_lock(directory: &Path) -> Result<File, PreferencesError> {
         create_private_dir(directory)?;
         let owner_path = directory.join(OWNER_FILE);
         check_file_or_missing(&owner_path)?;
@@ -60,12 +72,7 @@ impl DisplayShareStore {
             Err(TryLockError::WouldBlock) => return Err(PreferencesError::SettingsInUse),
             Err(TryLockError::Error(_)) => return Err(PreferencesError::StorageUnavailable),
         }
-        let mode = read_mode(&directory.join(STATE_FILE))?;
-        Ok(Self {
-            directory: directory.to_owned(),
-            owner_lock,
-            mode,
-        })
+        Ok(owner_lock)
     }
 
     pub fn mode(&self) -> DisplayShareMode {
@@ -192,6 +199,12 @@ mod tests {
             DisplayShareStore::open(directory.path()),
             Err(PreferencesError::CorruptConfiguration)
         ));
+        let lease = DisplayShareStore::acquire_owner_lock(directory.path()).unwrap();
+        assert!(matches!(
+            DisplayShareStore::open(directory.path()),
+            Err(PreferencesError::SettingsInUse)
+        ));
+        drop(lease);
         assert_eq!(fs::read(path).unwrap(), original);
     }
 }
