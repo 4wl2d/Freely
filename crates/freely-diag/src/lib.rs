@@ -89,6 +89,8 @@ pub enum DiagnosticName {
     SummaryFinished,
     #[serde(rename = "llm.generation_started")]
     GenerationStarted,
+    #[serde(rename = "llm.automatic_help_admitted")]
+    AutomaticHelpAdmitted,
     #[serde(rename = "llm.first_visible_text")]
     GenerationFirstText,
     #[serde(rename = "llm.generation_completed")]
@@ -169,6 +171,7 @@ impl DiagnosticName {
             Self::ContextInvalidated => "context.invalidated",
             Self::SummaryFinished => "context.summary_finished",
             Self::GenerationStarted => "llm.generation_started",
+            Self::AutomaticHelpAdmitted => "llm.automatic_help_admitted",
             Self::GenerationFirstText => "llm.first_visible_text",
             Self::GenerationCompleted => "llm.generation_completed",
             Self::GenerationIncomplete => "llm.generation_incomplete",
@@ -227,6 +230,7 @@ pub enum DiagnosticField {
     HttpStatus,
     DelaySeconds,
     DurationSeconds,
+    CaptureClockSeconds,
     Failure,
     TranscriptionOnly,
     SegmentId,
@@ -265,6 +269,7 @@ impl DiagnosticField {
             Self::HttpStatus => "httpStatus",
             Self::DelaySeconds => "delaySeconds",
             Self::DurationSeconds => "durationSeconds",
+            Self::CaptureClockSeconds => "captureClockSeconds",
             Self::Failure => "failure",
             Self::TranscriptionOnly => "transcriptionOnly",
             Self::SegmentId => "segmentID",

@@ -4,10 +4,81 @@ import tempfile
 from pathlib import Path
 from analyze import edit_distance, words, percentile, summarize
 from aligned_latency import measure
+from automatic_help import measure as measure_automatic_help
 from endpoint_analyze import score
 from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
 
 class MeasurementTests(unittest.TestCase):
+    def test_automatic_help_matches_at_most_once_and_tracks_ambiguous_events(self):
+        references = {
+            'schemaVersion': 1, 'maxDelaySeconds': 3, 'replays': [{
+                'id': 'meeting', 'language': 'ru', 'durationSeconds': 40,
+                'negativeReviewComplete': True,
+                'questions': [
+                    {'id': 'q1', 'speakerId': 's1', 'endSeconds': 10},
+                    {'id': 'q2', 'speakerId': 's2', 'endSeconds': 12},
+                    {'id': 'q3', 'speakerId': 's1', 'endSeconds': 20},
+                ],
+                'ambiguous': [{'startSeconds': 29, 'endSeconds': 30}],
+            }],
+        }
+        observations = {
+            'schemaVersion': 1, 'replays': [{
+                'id': 'meeting', 'completed': True,
+                'automaticHelp': [
+                    {'id': 'duplicate', 'seconds': 15},
+                    {'id': 'near-two', 'seconds': 12.5},
+                    {'id': 'unrelated', 'seconds': 4},
+                    {'id': 'unresolved', 'seconds': 32},
+                    {'id': 'second', 'seconds': 14},
+                ],
+            }],
+        }
+        result = measure_automatic_help(references, observations)
+        score = result['languages']['ru']
+        self.assertEqual(score['truePositives'], 2)
+        self.assertEqual(score['falsePositives'], 2)
+        self.assertEqual(score['falseNegatives'], 1)
+        self.assertEqual(score['ambiguousEvents'], 1)
+        self.assertEqual(score['precision'], .5)
+        self.assertAlmostEqual(score['recall'], 2 / 3)
+        self.assertEqual(
+            [match['questionId'] for match in result['replays'][0]['matches']],
+            ['q1', 'q2'],
+        )
+        self.assertFalse(result['passed'])
+
+    def test_automatic_help_gate_requires_both_languages_and_complete_runs(self):
+        references = {'schemaVersion': 1, 'maxDelaySeconds': 1, 'replays': []}
+        observations = {'schemaVersion': 1, 'replays': []}
+        for language in ('en', 'ru'):
+            references['replays'].append({
+                'id': language, 'language': language, 'durationSeconds': 400,
+                'negativeReviewComplete': True, 'ambiguous': [],
+                'questions': [
+                    {'id': str(n), 'speakerId': str(n % 10), 'endSeconds': n * 3}
+                    for n in range(100)
+                ],
+            })
+            observations['replays'].append({
+                'id': language, 'completed': True,
+                'automaticHelp': [{'id': str(n), 'seconds': n * 3 + .5} for n in range(100)],
+            })
+        self.assertTrue(measure_automatic_help(references, observations)['passed'])
+        observations['replays'].pop()
+        missing = measure_automatic_help(references, observations)
+        self.assertFalse(missing['passed'])
+        self.assertEqual(missing['languages']['ru']['falseNegatives'], 100)
+        self.assertEqual(missing['languages']['ru']['incompleteReplays'], 1)
+        self.assertIsNone(missing['languages']['ru']['precision'])
+
+    def test_automatic_help_rejects_unplanned_replays(self):
+        with self.assertRaisesRegex(ValueError, 'outside the frozen plan'):
+            measure_automatic_help(
+                {'schemaVersion': 1, 'maxDelaySeconds': 1, 'replays': [{'id': 'planned'}]},
+                {'schemaVersion': 1, 'replays': [{'id': 'unexpected'}]},
+            )
+
     def test_word_error_rate_counts_insert_delete_and_substitute(self):
         self.assertEqual(edit_distance(['one', 'two', 'three'], ['one', 'four', 'five', 'six']), 3)
         self.assertEqual(words("API, don't pre-annotate."), ['api', "don't", 'pre', 'annotate'])

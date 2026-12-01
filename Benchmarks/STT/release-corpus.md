@@ -43,3 +43,19 @@ kb run script-benchmarks-stt-aligned-latency -- /absolute/path/to/samples.jsonl 
 The replay plan is a JSON list of source and fixture pairs, for example `[{"source":"systemAudio","fixture":"meeting-01"}]`. Each referenced fixture supplies a fixed `duration`, `sourceStart`, and timed `words`. With the plan, words whose reference end falls inside a planned window stay in the coverage denominator when partials stop early or never appear. The report records matched and reference word counts, missing replays and empty partials. The historical AMI calculation retains its original defaults when no replay plan is supplied.
 
 The aligned scorer computes latency from the recorded emission clock. For first-visible-word acceptance, feed observations captured when the partial is drawn and document that capture point separately from the backend event. The pinned AMI question JSON supplies question-level timing. Word-level latency uses individually timed reference words. Final text and answer paint require their own recorded events.
+
+## Score automatic help
+
+Freeze the replay IDs, labels and maximum matching delay before testing. Review the full replay for negative and ambiguous cases and include enough playback after the last question for its complete matching window. Store the corpus, annotation and observation receipts with the result.
+
+```sh
+kb run script-benchmarks-stt-run -- automatic-help \
+  --references /absolute/path/to/help-plan.json \
+  --observations /absolute/path/to/help-observations.json
+```
+
+Both inputs are version 1 JSON objects with a `schemaVersion` of 1 and a `replays` array. The reference object also supplies `maxDelaySeconds`. Each reference replay has an `id`, `language` (`en`, `ru` or `mixed`), `durationSeconds`, a Boolean `negativeReviewComplete`, `questions` with `id`, `speakerId` and `endSeconds`, and an `ambiguous` list of `startSeconds` and `endSeconds` intervals. Each observation has the same replay `id`, a Boolean `completed`, and an `automaticHelp` list of opaque event `id` and elapsed `seconds`.
+
+Collect `llm.automatic_help_admitted` from the session coordinator, retaining all events. This event covers automatic answer admission and confirmation of a speculative answer. Use the event's `scope.request` as its opaque ID and subtract the input start on the same process capture clock from `fields.captureClockSeconds`. Keep this clock evidence with the observations. Admission timing measures automatic invocation. A visual record supplies painted-word and answer latency.
+
+An event can match one positive question between its end and the pinned matching deadline. An unmatched event in an ambiguous interval, extended by the same delay, is reported separately. Other unmatched events count as false positives. Missing replays retain their questions as false negatives and fail the gate. The scorer requires completed, reviewed runs with at least 100 questions and 10 distinct speakers in each of English and Russian, at least 90% precision and at least 85% recall.

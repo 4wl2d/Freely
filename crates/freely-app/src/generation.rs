@@ -670,6 +670,7 @@ impl GenerationCoordinator {
         st.speculative_question = Some(question.clone());
         st.speculation_diag.reused += 1;
         Self::begin_presentation(st, identity, question.clone());
+        self.trace_automatic_help(identity, question);
         if !st.speculative_text.is_empty() {
             let buffered = std::mem::take(&mut st.speculative_text);
             let _ = st.presentation.append(&buffered, identity);
@@ -711,6 +712,9 @@ impl GenerationCoordinator {
         st.active_question_end = None;
         if !intent.speculative {
             Self::begin_presentation(&mut st, identity, intent.question.clone());
+            if !intent.manual {
+                self.trace_automatic_help(identity, &intent.question);
+            }
         }
         st.diagnostics = GenerationDiagnostics {
             request_id: Some(identity.generation_id.raw_value()),
@@ -767,6 +771,29 @@ impl GenerationCoordinator {
             task: handle,
             cancel: Some(cancel),
         });
+    }
+
+    fn trace_automatic_help(&self, identity: GenerationIdentity, question: &QuestionState) {
+        self.trace(
+            DiagnosticName::AutomaticHelpAdmitted,
+            identity,
+            DiagnosticLevel::Info,
+            &[
+                (
+                    DiagnosticField::QuestionId,
+                    DiagnosticValue::id(question.id.raw_value()),
+                ),
+                (
+                    DiagnosticField::Revision,
+                    DiagnosticValue::int(question.revision),
+                ),
+                (
+                    DiagnosticField::CaptureClockSeconds,
+                    DiagnosticValue::number(monotonic_uptime_seconds()),
+                ),
+            ],
+            None,
+        );
     }
 
     fn finish_owned_attempt(self: &Arc<Self>, identity: GenerationIdentity) {
