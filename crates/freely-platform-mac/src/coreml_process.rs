@@ -206,6 +206,19 @@ struct WorkerProcess {
     next_id: u64,
 }
 
+enum DecodeIpcError {
+    WriteRequest(io::Error),
+    ReadResponse(io::Error),
+}
+
+impl DecodeIpcError {
+    fn error(&self) -> &io::Error {
+        match self {
+            Self::WriteRequest(error) | Self::ReadResponse(error) => error,
+        }
+    }
+}
+
 impl WorkerProcess {
     fn spawn(executable: &Path, model_dir: &Path) -> io::Result<Self> {
         let executable = executable.canonicalize()?;
@@ -254,16 +267,19 @@ impl WorkerProcess {
         &mut self,
         samples: &[f32],
         cancelled: impl Fn() -> bool,
-    ) -> io::Result<Result<SpeechHypothesis, SttError>> {
+    ) -> Result<Result<SpeechHypothesis, SttError>, DecodeIpcError> {
         let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or_else(invalid_protocol)?;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| DecodeIpcError::WriteRequest(invalid_protocol()))?;
         send_pcm(
             &mut self.stream,
             id,
             samples,
             Instant::now() + WRITE_TIMEOUT,
             &cancelled,
-        )?;
+        )
+        .map_err(DecodeIpcError::WriteRequest)?;
 
         let decode_deadline = Instant::now() + DECODE_TIMEOUT;
         let mut cancel_deadline = None;
@@ -278,9 +294,10 @@ impl WorkerProcess {
                     .unwrap_or(decode_deadline)
                     .min(decode_deadline),
             )
-        })?;
+        })
+        .map_err(DecodeIpcError::ReadResponse)?;
         if reply.id != id {
-            return Err(invalid_protocol());
+            return Err(DecodeIpcError::ReadResponse(invalid_protocol()));
         }
         let result = match reply.kind {
             TRANSCRIPT => serde_json::from_slice(&reply.payload).map_err(|_| invalid_protocol()),
@@ -290,8 +307,9 @@ impl WorkerProcess {
                     "Core ML worker inference failed".into(),
                 )))
             }
-            _ => return Err(invalid_protocol()),
-        }?;
+            _ => Err(invalid_protocol()),
+        }
+        .map_err(DecodeIpcError::ReadResponse)?;
         Ok(if cancelled() {
             Err(SttError::Cancelled)
         } else {
@@ -332,9 +350,33 @@ pub struct CoreMlWorkerIncidents {
     pub readiness_failed: u64,
     pub cancelled_ipc: u64,
     pub timed_out_ipc: u64,
+    pub request_write_timeouts: u64,
+    pub response_read_timeouts: u64,
+    pub readiness_timeouts: u64,
     pub disconnected_ipc: u64,
     pub invalid_ipc: u64,
     pub other_ipc: u64,
+}
+
+impl CoreMlWorkerIncidents {
+    fn record_decode_ipc(&mut self, failure: &DecodeIpcError) {
+        match failure.error().kind() {
+            io::ErrorKind::TimedOut => {
+                self.timed_out_ipc += 1;
+                match failure {
+                    DecodeIpcError::WriteRequest(_) => self.request_write_timeouts += 1,
+                    DecodeIpcError::ReadResponse(_) => self.response_read_timeouts += 1,
+                }
+            }
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected => self.disconnected_ipc += 1,
+            io::ErrorKind::InvalidData => self.invalid_ipc += 1,
+            _ => self.other_ipc += 1,
+        }
+    }
 }
 
 impl CoreMlProcessEngine {
@@ -393,7 +435,11 @@ impl CoreMlProcessEngine {
         self.pid.store(active.child.id(), Ordering::Release);
         if let Err(error) = active.wait_until_ready(&aborted) {
             if !aborted() {
-                self.incidents.lock().readiness_failed += 1;
+                let mut incidents = self.incidents.lock();
+                incidents.readiness_failed += 1;
+                if error.kind() == io::ErrorKind::TimedOut {
+                    incidents.readiness_timeouts += 1;
+                }
             }
             drop(active);
             self.pid.store(0, Ordering::Release);
@@ -472,18 +518,8 @@ impl SpeechEngine for CoreMlProcessEngine {
                     self.incidents.lock().cancelled_ipc += 1;
                     Err(SttError::Cancelled)
                 } else {
-                    let mut incidents = self.incidents.lock();
-                    match error.kind() {
-                        io::ErrorKind::TimedOut => incidents.timed_out_ipc += 1,
-                        io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::NotConnected => incidents.disconnected_ipc += 1,
-                        io::ErrorKind::InvalidData => incidents.invalid_ipc += 1,
-                        _ => incidents.other_ipc += 1,
-                    }
-                    Err(SttError::InferenceFailed(error.to_string()))
+                    self.incidents.lock().record_decode_ipc(&error);
+                    Err(SttError::InferenceFailed(error.error().to_string()))
                 }
             }
         }
@@ -633,6 +669,24 @@ pub fn run_coreml_worker(model_dir: impl AsRef<Path>) -> Result<(), SttError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_out_ipc_identifies_the_request_or_response_deadline() {
+        let mut incidents = CoreMlWorkerIncidents::default();
+        incidents.record_decode_ipc(&DecodeIpcError::WriteRequest(
+            io::ErrorKind::TimedOut.into(),
+        ));
+        incidents.record_decode_ipc(&DecodeIpcError::ReadResponse(
+            io::ErrorKind::TimedOut.into(),
+        ));
+        incidents.record_decode_ipc(&DecodeIpcError::ReadResponse(
+            io::ErrorKind::UnexpectedEof.into(),
+        ));
+        assert_eq!(incidents.timed_out_ipc, 2);
+        assert_eq!(incidents.request_write_timeouts, 1);
+        assert_eq!(incidents.response_read_timeouts, 1);
+        assert_eq!(incidents.disconnected_ipc, 1);
+    }
 
     struct TestEngine {
         entered: mpsc::Sender<()>,
