@@ -26,6 +26,37 @@ pub struct SpeechHypothesis {
     pub processing_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Error)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudSpeechError {
+    #[error("The cloud speech configuration is invalid. Check the region, model and language.")]
+    Configuration,
+    #[error("The cloud speech provider refused the credentials. Check the connection settings.")]
+    Authentication,
+    #[error(
+        "The cloud speech provider limited this connection. Wait before resuming this source."
+    )]
+    RateLimited,
+    #[error(
+        "The cloud speech provider rejected the request. Check the model, language and account."
+    )]
+    Rejected,
+    #[error("The cloud speech endpoint attempted a redirect. Check the connection settings.")]
+    RedirectDenied,
+    #[error("The cloud speech provider is unavailable. Resume this source to retry.")]
+    Unavailable,
+    #[error("The cloud speech connection timed out. Resume this source to retry.")]
+    TimedOut,
+    #[error("The cloud speech connection closed. Resume this source to reconnect.")]
+    Disconnected,
+    #[error("The cloud speech provider could not read the audio. Resume this source to retry.")]
+    InvalidAudio,
+    #[error(
+        "The cloud speech provider returned an invalid response. Resume this source to retry."
+    )]
+    Protocol,
+}
+
 #[derive(Debug, Error)]
 pub enum SttError {
     #[error("speech model is not loaded")]
@@ -40,6 +71,8 @@ pub enum SttError {
     LoadFailed(String),
     #[error("inference failed: {0}")]
     InferenceFailed(String),
+    #[error(transparent)]
+    CloudSpeech(#[from] CloudSpeechError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

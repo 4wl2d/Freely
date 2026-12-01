@@ -1,0 +1,20 @@
+[package]
+name = "freely-cloud-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+freely-audio = { path = "../freely-audio" }
+freely-core = { path = "../freely-core" }
+freely-stt = { path = "../freely-stt" }
+futures-util.workspace = true
+# Tungstenite logs serialized Authorization headers and raw audio/text frames at Trace.
+log = { version = "0.4", features = ["max_level_info"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-tungstenite.workspace = true
+url.workspace = true

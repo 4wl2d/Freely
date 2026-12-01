@@ -9,7 +9,7 @@ use freely_diag::{
     ClassifiedFailure, DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope,
     DiagnosticValue,
 };
-use freely_stt::{SingleModelWorker, SpeechHypothesis, SttError, SttSource};
+use freely_stt::{CloudSpeechError, SingleModelWorker, SpeechHypothesis, SttError, SttSource};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -49,6 +49,8 @@ pub struct SourceProcessingMetrics {
     pub finalization_latency: Option<f64>,
     pub last_audio_at: Option<f64>,
     pub failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_failure: Option<CloudSpeechError>,
 }
 
 impl SourceProcessingMetrics {
@@ -69,6 +71,7 @@ impl SourceProcessingMetrics {
             finalization_latency: None,
             last_audio_at: None,
             failure: None,
+            cloud_failure: None,
         }
     }
 }

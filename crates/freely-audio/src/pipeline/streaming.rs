@@ -1,15 +1,18 @@
 use super::SourcePipeline;
-use crate::ingress::{AudioIngressBatch, CapturedAudio, CapturedAudioLoss};
+use crate::ingress::{AudioIngress, AudioIngressBatch, CapturedAudio, CapturedAudioLoss};
 use freely_core::{
     AudioDiscontinuity, AudioSource, DiscontinuityCause, SegmentId, SourceEpoch, TranscriptEvent,
     TranscriptFinality, TranscriptSegment,
 };
-use freely_stt::SttError;
+use freely_stt::{CloudSpeechError, SttError};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
     pin::Pin,
-    sync::atomic::Ordering,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::Poll,
     time::Duration,
 };
@@ -54,6 +57,8 @@ pub struct StreamingSpeechOutput {
     source: StreamingSpeechSource,
     reliable: mpsc::Sender<TranscriptEvent>,
     partial: watch::Sender<Option<TranscriptSegment>>,
+    cancelled: Arc<AtomicBool>,
+    ingress: Arc<AudioIngress>,
 }
 
 impl StreamingSpeechIo {
@@ -74,10 +79,18 @@ impl StreamingSpeechIo {
 }
 
 impl StreamingSpeechOutput {
+    /// Check before each provider write, including after a previously pending I/O operation.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || !self.ingress.is_accepting()
+    }
+
     /// Segment IDs are stable and sequences increase with source time, including across reconnects.
     /// Use increasing revisions for updates, finalizations, corrections and retractions.
     /// Intermediate results share one slot. Terminal changes await room in a bounded queue.
     pub async fn publish(&self, event: TranscriptEvent) -> Result<(), SttError> {
+        if self.is_cancelled() {
+            return Err(SttError::Cancelled);
+        }
         let terminal_id = match &event {
             TranscriptEvent::Upsert(s)
             | TranscriptEvent::Insert(s)
@@ -155,7 +168,11 @@ struct StreamingSpeechQueues {
 }
 
 impl StreamingSpeechQueues {
-    fn new(source: StreamingSpeechSource) -> (Self, StreamingSpeechIo) {
+    fn new(
+        source: StreamingSpeechSource,
+        cancelled: Arc<AtomicBool>,
+        ingress: Arc<AudioIngress>,
+    ) -> (Self, StreamingSpeechIo) {
         let (input, receive_input) = mpsc::channel(2);
         let (reliable, receive_reliable) = mpsc::channel(32);
         let (partial, receive_partial) = watch::channel(None);
@@ -172,6 +189,8 @@ impl StreamingSpeechQueues {
                     source,
                     reliable,
                     partial,
+                    cancelled,
+                    ingress,
                 },
             },
         )
@@ -183,6 +202,7 @@ const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 enum StreamingFailure {
     Capture(String),
     Transport,
+    Cloud(CloudSpeechError),
     Cancelled,
 }
 
@@ -257,7 +277,8 @@ impl SourcePipeline {
             stream_epoch: self.stream_epoch,
             session_id: self.session_id,
         };
-        let (mut queues, adapter_io) = StreamingSpeechQueues::new(source);
+        let (mut queues, adapter_io) =
+            StreamingSpeechQueues::new(source, self.cancel_token(), self.ingress.clone());
         let mut open_partials = HashMap::new();
         let mut terminal_sequence = None;
         let failure = {
@@ -314,7 +335,10 @@ impl SourcePipeline {
                         }
                     }
                     error = &mut capture => break error,
-                    _ = &mut drive_transport => break StreamingFailure::Transport,
+                    outcome = &mut drive_transport => break match outcome {
+                        Err(SttError::CloudSpeech(error)) => StreamingFailure::Cloud(error),
+                        _ => StreamingFailure::Transport,
+                    },
                 }
             };
             failure
@@ -493,18 +517,27 @@ impl SourcePipeline {
         failure: StreamingFailure,
         on_event: &mut impl FnMut(TranscriptEvent),
     ) {
-        let (message, cause) = match failure {
+        let (message, cause, cloud_failure) = match failure {
             StreamingFailure::Cancelled => return,
-            StreamingFailure::Capture(message) => (message, DiscontinuityCause::SourceUnavailable),
+            StreamingFailure::Capture(message) => {
+                (message, DiscontinuityCause::SourceUnavailable, None)
+            }
             StreamingFailure::Transport => (
                 "Streaming transcription failed. Resume this source to reconnect.".into(),
                 DiscontinuityCause::DecodingFailure,
+                None,
+            ),
+            StreamingFailure::Cloud(error) => (
+                error.to_string(),
+                DiscontinuityCause::DecodingFailure,
+                Some(error),
             ),
         };
         let end = self.elapsed();
         let start = {
             let mut inner = self.inner.lock();
             inner.metrics.failure = Some(message);
+            inner.metrics.cloud_failure = cloud_failure;
             inner.metrics.last_audio_at.unwrap_or(end).min(end)
         };
         on_event(TranscriptEvent::Gap(
