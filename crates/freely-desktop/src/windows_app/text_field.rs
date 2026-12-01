@@ -1,3 +1,4 @@
+use super::contrast::Palette;
 use freely_llm::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES;
 use freely_storage::MeetingContextPreset;
 use std::ops::Range;
@@ -6,9 +7,9 @@ use zeroize::{Zeroize, Zeroizing};
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, App, Bounds, ClipboardItem, ContentMask,
     Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, Pixels,
-    Point, ScrollWheelEvent, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WindowAppearance, WrappedLine,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton,
+    Pixels, Point, Rgba, ScrollWheelEvent, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WindowAppearance, WrappedLine,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -604,8 +605,10 @@ fn answer_suffix<'a>(current: &str, next: &'a str, same_identity: bool) -> Optio
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => 0x666d79,
+        let contrast = Palette::current(cx);
+        let border = match (contrast, window.appearance()) {
+            (Some(colors), _) => colors.text,
+            (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => 0x666d79,
             _ => 0x667386,
         };
         div()
@@ -622,7 +625,11 @@ impl Render for TextField {
             .cursor(CursorStyle::IBeam)
             .border_1()
             .border_color(rgb(border))
-            .focus(|style| style.border_color(rgb(0x4585dc)))
+            .when_some(contrast, |field, colors| field.bg(rgb(colors.background)))
+            .focus(move |style| match contrast {
+                Some(_) => style.border_2(),
+                None => style.border_color(rgb(0x4585dc)),
+            })
             .rounded_md()
             .px_2()
             .py_1()
@@ -731,14 +738,14 @@ impl FieldLayout {
             .map_or(0, |line| line.start + line.text.len())
     }
 
-    fn paint_selection(&self, selection: Range<usize>, window: &mut Window) {
+    fn paint_selection(&self, selection: Range<usize>, color: Rgba, window: &mut Window) {
         let start = self.position(selection.start);
         let end = self.position(selection.end);
         let mut paint = |left, right, top, bottom| {
             if left < right && top < bottom {
                 window.paint_quad(fill(
                     Bounds::from_corners(point(left, top), point(right, bottom)),
-                    rgba(0x4585dc60),
+                    color,
                 ));
             }
         };
@@ -765,6 +772,46 @@ impl FieldLayout {
             paint(self.bounds.left(), end.x, end.y, end.y + self.line_height);
         }
     }
+}
+
+fn field_runs(
+    base: TextRun,
+    marked: Option<&Range<usize>>,
+    selected: Option<(Range<usize>, Hsla)>,
+) -> Vec<TextRun> {
+    if marked.is_none() && selected.is_none() {
+        return vec![base];
+    }
+    let mut boundaries = vec![0, base.len];
+    if let Some(marked) = marked {
+        boundaries.extend([marked.start, marked.end]);
+    }
+    if let Some((range, _)) = &selected {
+        boundaries.extend([range.start, range.end]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .map(|span| {
+            let mut run = base.clone();
+            run.len = span[1] - span[0];
+            if let Some((_, color)) = selected
+                .as_ref()
+                .filter(|(range, _)| range.contains(&span[0]))
+            {
+                run.color = *color;
+            }
+            if marked.is_some_and(|range| range.contains(&span[0])) {
+                run.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(run.color),
+                    wavy: false,
+                });
+            }
+            run
+        })
+        .collect()
 }
 
 struct FieldText(Entity<TextField>);
@@ -827,30 +874,15 @@ impl Element for FieldText {
             underline: None,
             strikethrough: None,
         };
-        let runs = field.marked.as_ref().map_or_else(
-            || vec![run.clone()],
-            |marked| {
-                let marked = &marked.range;
-                vec![
-                    TextRun {
-                        len: marked.start,
-                        ..run.clone()
-                    },
-                    TextRun {
-                        len: marked.len(),
-                        underline: Some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(run.color),
-                            wavy: false,
-                        }),
-                        ..run.clone()
-                    },
-                    TextRun {
-                        len: run.len - marked.end,
-                        ..run.clone()
-                    },
-                ]
-            },
+        let selected = Palette::current(cx).and_then(|colors| {
+            let selection = field.selection();
+            (field.focus.is_focused(window) && !selection.is_empty())
+                .then(|| (selection, rgb(colors.highlight_text).into()))
+        });
+        let runs = field_runs(
+            run,
+            field.marked.as_ref().map(|marked| &marked.range),
+            selected,
         );
         let line_height = window.line_height();
         let wrap = field
@@ -920,10 +952,12 @@ impl Element for FieldText {
         let selection = field.selection();
         let caret = field.caret;
         let color = window.text_style().color;
+        let selection_color =
+            Palette::current(cx).map_or_else(|| rgba(0x4585dc60), |colors| rgb(colors.highlight));
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if focus.is_focused(window) && !selection.is_empty() {
-                layout.paint_selection(selection.clone(), window);
+                layout.paint_selection(selection.clone(), selection_color, window);
             }
             for line in &layout.lines {
                 let origin = layout.origin + point(px(0.), line.top);
@@ -959,6 +993,32 @@ impl Element for FieldText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_selection_preserves_the_ime_underline_across_utf8_boundaries() {
+        let text = "a🧪日z";
+        let base_color = rgb(0xffffff).into();
+        let selected_color = rgb(0x000000).into();
+        let runs = field_runs(
+            TextRun {
+                len: text.len(),
+                font: gpui::font("Segoe UI"),
+                color: base_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            },
+            Some(&(1..8)),
+            Some((5..8, selected_color)),
+        );
+        assert_eq!(
+            runs.iter().map(|run| run.len).collect::<Vec<_>>(),
+            [1, 4, 3, 1]
+        );
+        assert_eq!(runs[1].underline.unwrap().color, Some(base_color));
+        assert_eq!(runs[2].color, selected_color);
+        assert_eq!(runs[2].underline.unwrap().color, Some(selected_color));
+    }
 
     #[test]
     fn only_the_question_accepts_newlines_and_both_fields_are_bounded() {

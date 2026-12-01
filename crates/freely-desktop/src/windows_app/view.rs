@@ -1,6 +1,7 @@
 use super::answer_setup::{AnswerSetup, AnswerSource, Probe, PAGE_SIZE, PROFILES};
 use super::chatgpt_settings;
 use super::context_settings::{self, ContextSettings};
+use super::contrast::Palette;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
 use super::grok_build_settings;
 use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
@@ -28,6 +29,7 @@ use gpui::{
 #[derive(Clone, Copy)]
 pub(super) struct Style {
     language: InterfaceLanguage,
+    contrast: Option<Palette>,
     canvas: u32,
     surface: u32,
     ink: u32,
@@ -37,15 +39,25 @@ pub(super) struct Style {
 }
 
 impl Style {
-    fn new(window: &Window, language: InterfaceLanguage) -> Self {
-        let (canvas, surface, ink, muted, outline, accent) = match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => {
+    fn new(window: &Window, language: InterfaceLanguage, cx: &Context<SetupWindow>) -> Self {
+        let contrast = Palette::current(cx);
+        let (canvas, surface, ink, muted, outline, accent) = match (contrast, window.appearance()) {
+            (Some(colors), _) => (
+                colors.background,
+                colors.background,
+                colors.text,
+                colors.text,
+                colors.text,
+                colors.text,
+            ),
+            (None, WindowAppearance::Dark | WindowAppearance::VibrantDark) => {
                 (0x181a1e, 0x22252b, 0xf0f3f8, 0xb6bfcc, 0x383e48, 0x91bdff)
             }
             _ => (0xf4f6fa, 0xffffff, 0x171e2b, 0x4b576b, 0xd5dde9, 0x1a55a9),
         };
         Self {
             language,
+            contrast,
             canvas,
             surface,
             ink,
@@ -110,8 +122,19 @@ impl Style {
             .border_1()
             .border_color(rgb(if emphasis { self.accent } else { self.outline }))
             .text_color(rgb(if emphasis { self.accent } else { self.ink }))
-            .hover(move |style| style.bg(rgb(self.canvas)))
-            .focus(move |style| style.border_color(rgb(self.accent)).bg(rgb(self.canvas)))
+            .hover(move |style| match self.contrast {
+                Some(colors) => style
+                    .bg(rgb(colors.highlight))
+                    .text_color(rgb(colors.highlight_text)),
+                None => style.bg(rgb(self.canvas)),
+            })
+            .focus(move |style| match self.contrast {
+                Some(colors) => style
+                    .border_2()
+                    .bg(rgb(colors.highlight))
+                    .text_color(rgb(colors.highlight_text)),
+                None => style.border_color(rgb(self.accent)).bg(rgb(self.canvas)),
+            })
             .child(text.into())
             // GPUI invokes the focused element's click handler on Enter or Space.
             .on_click(cx.listener(move |this, _, window, cx| apply(this, window, cx)))
@@ -173,7 +196,7 @@ impl Render for SetupWindow {
             .map_or(InterfaceLanguage::English, |d| {
                 d.settings.interface_language
             });
-        let style = Style::new(window, language);
+        let style = Style::new(window, language, cx);
         let live = self
             .desktop
             .as_ref()

@@ -2,6 +2,7 @@ mod answer_setup;
 mod capture;
 mod chatgpt_settings;
 mod context_settings;
+mod contrast;
 mod display_share;
 mod display_share_control;
 mod display_share_owner;
@@ -241,7 +242,10 @@ fn run(smoke_output: Option<PathBuf>, directory: &Path, owner: DisplayShareStore
             let privacy = launch_control
                 .map(|control: SharedControl| DisplayShareOwner::attach(window, control, recovery));
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
-            view.update(cx, |_, cx| display_share_owner::listen(requests, keys, cx));
+            view.update(cx, |_, cx| {
+                display_share_owner::listen(requests, keys, cx);
+                contrast::observe(window, cx);
+            });
             let weak = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 weak.update(cx, |view, cx| view.may_close(window, cx))
