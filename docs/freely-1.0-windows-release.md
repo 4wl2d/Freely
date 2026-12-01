@@ -6,12 +6,29 @@ commit and tree, Rust toolchain, Windows SDK version, Visual C++ redistribution
 version, and build logs into the release record.
 
 The Windows SDK kit is 10.0.26100.0. Set GPUI_FXC_PATH to the absolute path of
-the kit's architecture-specific fxc.exe before compiling Release. The Windows
+the kit's fxc.exe before compiling Release. On ARM64 the pinned kit's x64 FXC
+can emit the same architecture-independent shader bytecode. The Windows
 package script uses Visual Studio's app-local redistributable CRT files. Use
 files covered by your Visual Studio redistribution terms. Keep the exact CRT
 version from the verified build environment for that architecture. The package
 script downloads and checks pinned WiX and ONNX Runtime archives.
 [Microsoft C++ redistribution](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files?view=msvc-170)
+
+Use native PowerShell with Visual Studio C++ desktop tools and an installed
+native LLVM, CMake and Ninja. The Whisper setup uses the registered Visual Studio
+installation to load the pinned SDK environment. It selects a matching
+`clang-cl.exe` and `libclang.dll` from the installed LLVM, verifies their PE
+architecture, and uses Ninja on both targets. On ARM64 the vendored ggml CPU
+backend requires Clang with the MSVC ABI. On x64 the build uses the portable
+instruction baseline.
+[Windows ARM C++ support](https://learn.microsoft.com/en-us/windows/arm/add-arm-support)
+· [GitHub Windows ARM64 runner inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows11-VS2026-Arm64-Readme.md)
+
+Keep the environment setup and Cargo commands in the same PowerShell session.
+Use a fresh Cargo target directory if the compiler or ISA settings change.
+The locked `whisper-rs-sys` can reuse old CMake outputs. The same crate silently
+copies bundled Linux bindings if bindgen fails. The release command below
+checks the Windows-generated bindings from the current Cargo build event.
 
 ## Build and sign each architecture
 
@@ -29,20 +46,35 @@ host. Use a dedicated candidate output directory.
 
 ~~~powershell
 $architecture = $env:FREELY_RELEASE_ARCHITECTURE
-$sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits/10/bin/10.0.26100.0'
+./script/windows/Initialize-WhisperBuild.ps1 -Architecture $architecture
+$sdk = Join-Path $env:WindowsSdkDir 'bin/10.0.26100.0'
 $env:GPUI_FXC_PATH = Join-Path $sdk "$architecture/fxc.exe"
+if ($architecture -eq 'arm64' -and !(Test-Path -LiteralPath $env:GPUI_FXC_PATH)) {
+    $env:GPUI_FXC_PATH = Join-Path $sdk 'x64/fxc.exe'
+}
 git rev-parse HEAD
 git rev-parse 'HEAD^{tree}'
 rustc --version --verbose
 
 cargo fmt --all --check
 if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local
 if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
-cargo test --workspace --locked
+cargo test --workspace --locked --features freely-desktop/whisper-local
 if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
-cargo build --locked --release -p freely-desktop --bin freely-desktop
+$whisperOutputs = @()
+cargo build --locked --release -p freely-desktop --bin freely-desktop --features freely-desktop/whisper-local --message-format=json-render-diagnostics |
+    ForEach-Object {
+        $event = ConvertFrom-Json -InputObject $_
+        if ($event.reason -eq 'build-script-executed' -and $event.package_id -match '#whisper-rs-sys@0\.15\.0$') {
+            $whisperOutputs += $event.out_dir
+        }
+    }
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+if (!$whisperOutputs) { throw 'No whisper-rs-sys build evidence for the release.' }
+foreach ($output in $whisperOutputs) {
+    ./script/windows/Assert-WhisperBindings.ps1 -OutputDirectory $output
+}
 
 $package = @{
     Architecture = $architecture

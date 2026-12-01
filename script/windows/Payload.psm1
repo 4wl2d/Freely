@@ -87,4 +87,4 @@ function Get-FreelyPayloadInventory {
     }
 }
 
-Export-ModuleMember -Function Assert-FreelyPayload, Get-FreelyPayloadInventory
+Export-ModuleMember -Function Assert-FreelyPayload, Get-FreelyPayloadInventory, Get-PeMachine
