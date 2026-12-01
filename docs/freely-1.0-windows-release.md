@@ -162,7 +162,7 @@ On a disposable Windows profile with an interactive desktop and display sharing
 inactive, run the installed test with `-ResidentPanelCheck Startup`. It opens
 the installed resident preview twice, checks the owned native panel is visible,
 then requests normal window close and verifies both processes exit in each run.
-The option works independently of `-VerifyHostedPanel`.
+The Windows CI jobs run this check alongside `-VerifyHostedPanel`.
 
 For idle Hide recovery, use `-ResidentPanelCheck ManualHide` instead. When
 prompted, with the meeting stopped, select **Hide Freely for full-display

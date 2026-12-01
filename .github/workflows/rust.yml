@@ -214,7 +214,9 @@ jobs:
         if: runner.os == 'Windows'
         id: windows-smoke
         shell: pwsh
-        run: ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -VerifyHostedPanel
+        run: >-
+          ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE
+          -VerifyHostedPanel -ResidentPanelCheck Startup
 
       - name: Store Windows install and launch evidence
         if: >-
