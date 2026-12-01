@@ -10,9 +10,11 @@ use super::{
 };
 use freely_app::{QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
+use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_storage::{
-    ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, InterfaceLanguage, SystemAudioScope,
+    ApiAnswerProvider, CloudSpeechProvider, CloudSpeechRegion, DesktopLocalSpeechModel,
+    InterfaceLanguage, SystemAudioScope,
 };
 use gpui::{
     div, prelude::*, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
@@ -391,7 +393,7 @@ fn render_desktop(
             (_, Some(consent), _, _) => render_speech_consent(desktop, consent, style, cx),
             (_, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
             (_, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
-            _ => render_setup(desktop, style, cx),
+            _ => render_setup(desktop, view.local_model_options_open, style, cx),
         },
     };
     div()
@@ -474,7 +476,12 @@ fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) 
         )
 }
 
-fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_setup(
+    desktop: &Desktop,
+    model_options_open: bool,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let alternate = match style.language {
         InterfaceLanguage::English => ("Русский", InterfaceLanguage::Russian),
         InterfaceLanguage::Russian => ("English", InterfaceLanguage::English),
@@ -515,8 +522,8 @@ fn render_setup(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
         }))
         .when(
             desktop.settings.cloud_speech.is_none()
-                || matches!(desktop.model_state, ModelState::Downloading),
-            |panel| panel.child(render_model(desktop, style, cx)),
+                || matches!(desktop.local_model.state, ModelState::Downloading),
+            |panel| panel.child(render_model(desktop, model_options_open, style, cx)),
         )
         .child(
             style
@@ -1008,30 +1015,87 @@ fn render_answer_setup(
     body
 }
 
-fn render_model(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_model(
+    desktop: &Desktop,
+    options_open: bool,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     const MIB: f64 = 1024.0 * 1024.0;
-    let (current, total) = model_bytes(&desktop.installation);
-    let size = format!("{:.0} {}", total as f64 / MIB, style.t("MiB", "МиБ"));
+    let selected = &desktop.settings.local_speech;
+    let prepared = &desktop.local_model;
+    let matches_selection = &prepared.selection == selected;
+    let installation = prepared
+        .installation
+        .as_deref()
+        .filter(|_| matches_selection);
+    let (current, total) = installation.map_or((0, 0), model_bytes);
+    let name = match selected {
+        DesktopLocalSpeechModel::Parakeet => style.t(
+            "Parakeet TDT v3 · Recommended",
+            "Parakeet TDT v3 · Рекомендуется",
+        ),
+        DesktopLocalSpeechModel::Whisper { model_id } => model_id.as_str(),
+    };
     let card = style
         .box_()
         .child(
             div()
                 .flex()
                 .justify_between()
-                .child("Parakeet TDT v3")
-                .child(style.muted(size)),
+                .child(name.to_owned())
+                .when(total > 0, |row| {
+                    row.child(style.muted(format!(
+                        "{:.0} {}",
+                        total as f64 / MIB,
+                        style.t("MiB", "МиБ")
+                    )))
+                }),
         )
-        .child(style.muted(desktop.model_root.to_string_lossy().into_owned()));
-    match &desktop.model_state {
+        .when_some(installation, |card, installation| {
+            card.children(installation.installers().map(|installer| {
+                style.muted(installer.installation_path().to_string_lossy().into_owned())
+            }))
+        })
+        .when(desktop.settings.cloud_speech.is_none(), |card| {
+            card.child(style.control(
+                cx,
+                "local-model-options",
+                if options_open {
+                    style.t("Close model choices", "Скрыть список моделей")
+                } else {
+                    style.t("Choose local model", "Выбрать локальную модель")
+                },
+                false,
+                SetupWindow::toggle_local_model_options,
+            ))
+            .when(options_open, |card| {
+                card.child(render_local_model_choices(selected, style, cx))
+            })
+        });
+    if !matches_selection {
+        return card.child(style.control(
+            cx,
+            "verify-new-local-model",
+            style.t("Check selected model", "Проверить выбранную модель"),
+            true,
+            |view, cx| view.prepare_model(false, cx),
+        ));
+    }
+    match &prepared.state {
         ModelState::Checking => {
             card.child(style.muted(style.t("Verifying downloaded model…", "Проверяем модель…")))
         }
         ModelState::Ready => {
             card.child(style.muted(style.t("Verified local model", "Локальная модель проверена")))
         }
+        ModelState::WhisperUnlinked => card.child(style.muted(style.t(
+            "Whisper is unavailable in this build. Choose Parakeet or a cloud connection.",
+            "Whisper недоступен в этой сборке. Выберите Parakeet или облачное подключение.",
+        ))),
         ModelState::Downloading => {
-            let cancel_requested = desktop
-                .prepare_cancel
+            let cancel_requested = prepared
+                .cancel
                 .as_ref()
                 .is_some_and(|cancel| cancel.load(super::Ordering::Acquire));
             let progress = format!(
@@ -1065,14 +1129,79 @@ fn render_model(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> D
             true,
             |view, cx| view.prepare_model(true, cx),
         )),
-        ModelState::Failed(error) => card.child(style.muted(error.clone())).child(style.control(
-            cx,
-            "retry-download",
-            style.t("Retry model preparation", "Повторить подготовку модели"),
-            true,
-            |view, cx| view.prepare_model(true, cx),
-        )),
+        ModelState::Failed(error) => {
+            card.child(style.muted(error.clone()))
+                .when(installation.is_some(), |card| {
+                    card.child(style.control(
+                        cx,
+                        "retry-download",
+                        style.t("Retry model preparation", "Повторить подготовку модели"),
+                        true,
+                        |view, cx| view.prepare_model(true, cx),
+                    ))
+                })
+        }
     }
+}
+
+fn render_local_model_choices(
+    selected: &DesktopLocalSpeechModel,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let choices = div().flex().flex_col().gap_2().child(style.control(
+        cx,
+        "select-local-parakeet",
+        style.t(
+            "Parakeet TDT v3 · Recommended",
+            "Parakeet TDT v3 · Рекомендуется",
+        ),
+        matches!(selected, DesktopLocalSpeechModel::Parakeet),
+        |view, cx| view.choose_local_model(DesktopLocalSpeechModel::Parakeet, cx),
+    ));
+    if !WHISPER_ENGINE_LINKED {
+        return choices.child(style.muted(style.t(
+            "Whisper is unavailable in this build.",
+            "Whisper недоступен в этой сборке.",
+        )));
+    }
+    let Ok(models) = whisper_models() else {
+        return choices.child(style.muted(style.t(
+            "The bundled Whisper catalog is unavailable.",
+            "Каталог моделей Whisper недоступен.",
+        )));
+    };
+    choices
+        .child(style.muted(style.t("Multilingual Whisper", "Многоязычный Whisper")))
+        .children(models.iter().enumerate().map(|(index, model)| {
+            let manifest = model.manifest();
+            let selection = DesktopLocalSpeechModel::Whisper {
+                model_id: manifest.id.clone(),
+            };
+            let model_name = if model.is_quality_recommendation() {
+                format!(
+                    "{} · {}",
+                    manifest.id,
+                    style.t("Quality profile", "Профиль качества")
+                )
+            } else {
+                manifest.id.clone()
+            };
+            let label = format!(
+                "{model_name} · {:.0} {}",
+                manifest.bytes as f64 / (1024.0 * 1024.0),
+                style.t("MiB", "МиБ"),
+            );
+            style.control(
+                cx,
+                ("select-local-whisper", index),
+                label,
+                selected == &selection,
+                move |view, cx| {
+                    view.choose_local_model(selection.clone(), cx);
+                },
+            )
+        }))
 }
 
 fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {

@@ -24,11 +24,12 @@ use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
-use freely_platform_win::{
-    run_ort_worker, OrtModelInstallation, OrtProcessEngine, ORT_WORKER_FLAG,
-};
+use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
+#[cfg(feature = "whisper-local")]
+use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
-    DesktopSettings, DesktopSettingsStore, DisplayShareStore, PreferencesError, SystemAudioScope,
+    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareStore,
+    PreferencesError, SystemAudioScope,
 };
 use freely_stt::ModelInstallError;
 use gpui::{
@@ -36,7 +37,7 @@ use gpui::{
     ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use session::{model_bytes, prepare_models, Meeting, MeetingAnswers};
+use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
 use speech_setup::{SpeechConsent, SpeechSetup};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,27 @@ pub fn main() -> ExitCode {
                 bail!("local speech worker requires exactly one absolute model directory");
             }
             run_ort_worker(root).context("running local speech worker")
+        })(),
+        #[cfg(feature = "whisper-local")]
+        Some(flag) if flag == WHISPER_WORKER_FLAG => (|| {
+            let root = PathBuf::from(args.next().context("missing Whisper model root")?);
+            let model = args
+                .next()
+                .context("missing bundled Whisper model ID")?
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Whisper model ID must be UTF-8"))?;
+            let language = args
+                .next()
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Whisper language must be UTF-8"))
+                })
+                .transpose()?;
+            if args.next().is_some() || !root.is_absolute() {
+                bail!("Whisper worker requires an absolute model root, a bundled model ID, and an optional language");
+            }
+            run_whisper_worker(root, &model, language.as_deref()).context("running Whisper worker")
         })(),
         Some(flag) if flag == "--display-share-status" => {
             headless_privacy_command(PrivacyCommand::Status, args.next())
@@ -287,6 +309,7 @@ enum ModelState {
     Downloading,
     DownloadNeeded,
     Ready,
+    WhisperUnlinked,
     Failed(String),
 }
 
@@ -379,6 +402,12 @@ fn same_chatgpt_selection(expected: &DesktopSettings, committed: &DesktopSetting
         })
 }
 
+fn same_speech_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
+    expected.preferences.audio == committed.preferences.audio
+        && expected.cloud_speech == committed.cloud_speech
+        && (committed.cloud_speech.is_some() || expected.local_speech == committed.local_speech)
+}
+
 #[cfg(test)]
 mod plan_start_tests {
     use super::*;
@@ -439,6 +468,34 @@ mod plan_start_tests {
             assert!(!same_chatgpt_selection(&expected, &stale));
         }
     }
+
+    #[test]
+    fn plan_start_pins_the_exact_local_model_for_local_speech_only() {
+        use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+
+        let parakeet = DesktopSettings::default();
+        let mut original = parakeet.clone();
+        original.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-large-v3-turbo".into(),
+        };
+        let mut quantized = original.clone();
+        quantized.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-large-v3-turbo-q5_0".into(),
+        };
+
+        assert!(same_speech_selection(&original, &original.clone()));
+        assert!(!same_speech_selection(&parakeet, &original));
+        assert!(!same_speech_selection(&original, &quantized));
+
+        original.cloud_speech = Some(CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "nova-3".into(),
+        ));
+        assert!(!same_speech_selection(&original, &quantized));
+        quantized.cloud_speech = original.cloud_speech.clone();
+        assert!(same_speech_selection(&original, &quantized));
+    }
 }
 
 struct Desktop {
@@ -446,10 +503,8 @@ struct Desktop {
     settings: DesktopSettings,
     runtime: Handle,
     model_root: PathBuf,
-    installation: Arc<OrtModelInstallation>,
-    model_state: ModelState,
+    local_model: LocalModelPreparation,
     update_check: UpdateCheck,
-    prepare_cancel: Option<Arc<AtomicBool>>,
     microphones: Vec<WinAudioDevice>,
     applications: Vec<WinAudioApplication>,
     sources_busy: bool,
@@ -466,16 +521,14 @@ impl Desktop {
         let model_root = directory.join("Models");
         let settings_store = DesktopSettingsStore::new(directory);
         let settings = settings_store.read_existing()?;
-        let installation = Arc::new(OrtModelInstallation::new(&model_root)?);
+        let local_model = LocalModelPreparation::new(settings.local_speech.clone(), &model_root);
         Ok(Self {
             settings_store,
             settings,
             runtime,
             model_root,
-            installation,
-            model_state: ModelState::Checking,
+            local_model,
             update_check: UpdateCheck::Idle,
-            prepare_cancel: None,
             microphones: Vec::new(),
             applications: Vec::new(),
             sources_busy: false,
@@ -497,18 +550,18 @@ impl Desktop {
     }
 
     fn can_start(&self) -> bool {
-        (self.settings.cloud_speech.is_some() || matches!(self.model_state, ModelState::Ready))
+        (self.settings.cloud_speech.is_some()
+            || self.local_model.is_ready_for(&self.settings.local_speech))
             && self.meeting.is_none()
             && !self.stopping
             && (self.settings.preferences.audio.microphone_enabled
                 || self.settings.preferences.audio.system_audio_enabled)
     }
-}
 
-impl Drop for Desktop {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.prepare_cancel.take() {
-            cancel.store(true, Ordering::Release);
+    fn sync_local_model(&mut self) {
+        if self.local_model.selection != self.settings.local_speech {
+            self.local_model =
+                LocalModelPreparation::new(self.settings.local_speech.clone(), &self.model_root);
         }
     }
 }
@@ -520,6 +573,7 @@ struct SetupWindow {
     chatgpt_settings: Option<chatgpt_settings::ChatGptSettings>,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<SpeechConsent>,
+    local_model_options_open: bool,
     pending_plan_start: Option<Arc<()>>,
     display_share: Option<DisplayShareOwner>,
     smoke_color: Option<u32>,
@@ -541,6 +595,7 @@ impl SetupWindow {
             chatgpt_settings: None,
             speech_setup: None,
             speech_consent: None,
+            local_model_options_open: false,
             pending_plan_start: None,
             display_share,
             smoke_color,
@@ -599,43 +654,125 @@ impl SetupWindow {
         true
     }
 
+    fn choose_local_model(&mut self, selection: DesktopLocalSpeechModel, cx: &mut Context<Self>) {
+        if self.display_ui_hidden()
+            || self.pending_plan_start.is_some()
+            || self.speech_consent.is_some()
+            || self.chatgpt_settings.is_some()
+            || self.answer_setup.is_some()
+            || self.speech_setup.is_some()
+        {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if desktop.meeting.is_some() || desktop.stopping || desktop.settings.cloud_speech.is_some()
+        {
+            return;
+        }
+        if desktop.settings.local_speech != selection {
+            let chosen = LocalModelPreparation::new(selection.clone(), &desktop.model_root);
+            // The catalog only exposes linked, bundled variants. Recheck at the action
+            // boundary before replacing the saved selection.
+            if chosen.installation.is_none() {
+                desktop.error = Some("The selected local speech model is unavailable.".into());
+                cx.notify();
+                return;
+            }
+            if let Err(error) = desktop.edit_settings(|settings| settings.local_speech = selection)
+            {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+            desktop.local_model = chosen;
+        }
+        self.local_model_options_open = false;
+        desktop.error = None;
+        if desktop
+            .local_model
+            .is_ready_for(&desktop.settings.local_speech)
+        {
+            cx.notify();
+            return;
+        }
+        self.prepare_model(false, cx);
+    }
+
+    fn toggle_local_model_options(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        self.local_model_options_open = !self.local_model_options_open;
+        cx.notify();
+    }
+
     fn prepare_model(&mut self, download: bool, cx: &mut Context<Self>) {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        if desktop.settings.cloud_speech.is_some()
-            || desktop.prepare_cancel.is_some()
-            || desktop.meeting.is_some()
-            || desktop.stopping
+        if desktop.settings.cloud_speech.is_some() || desktop.meeting.is_some() || desktop.stopping
         {
             return;
         }
-        desktop.model_state = if download {
+        desktop.sync_local_model();
+        let model = &mut desktop.local_model;
+        let Some(installation) = model
+            .installation
+            .clone()
+            .filter(|_| model.cancel.is_none())
+        else {
+            cx.notify();
+            return;
+        };
+        model.state = if download {
             ModelState::Downloading
         } else {
             ModelState::Checking
         };
         let cancel = Arc::<AtomicBool>::default();
-        desktop.prepare_cancel = Some(cancel.clone());
-        let job = desktop.runtime.spawn(prepare_models(
-            desktop.installation.clone(),
-            cancel,
-            download,
-        ));
+        model.cancel = Some(cancel.clone());
+        let job = desktop
+            .runtime
+            .spawn(prepare_models(installation, cancel.clone(), download));
         cx.spawn(async move |this, cx| {
             while download && !job.is_finished() {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if !this
+                    .update(cx, |this, cx| {
+                        let Some(desktop) = this.desktop.as_ref() else {
+                            return false;
+                        };
+                        if !desktop.local_model.owns_check(&cancel) {
+                            return false;
+                        }
+                        if desktop.local_model.selection != desktop.settings.local_speech {
+                            cancel.store(true, Ordering::Release);
+                        } else {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
                     return;
                 }
             }
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(desktop) = this.desktop.as_mut() {
-                    desktop.prepare_cancel = None;
-                    desktop.model_state = match result {
+                    let model = &mut desktop.local_model;
+                    if !model.owns_check(&cancel) {
+                        return;
+                    }
+                    model.cancel = None;
+                    if model.selection != desktop.settings.local_speech {
+                        return;
+                    }
+                    model.state = match result {
                         Ok(Ok(())) => ModelState::Ready,
                         Ok(Err(ModelInstallError::NotInstalled | ModelInstallError::Cancelled)) => {
                             ModelState::DownloadNeeded
@@ -655,7 +792,7 @@ impl SetupWindow {
         if let Some(cancel) = self
             .desktop
             .as_ref()
-            .and_then(|desktop| desktop.prepare_cancel.as_ref())
+            .and_then(|desktop| desktop.local_model.cancel.as_ref())
         {
             cancel.store(true, Ordering::Release);
             cx.notify();
@@ -878,12 +1015,20 @@ impl SetupWindow {
             .as_ref()
             .map_or(&desktop.settings, |prepared| &prepared.expected);
         let unchanged_plan = same_chatgpt_selection(expected, &selected);
-        let unchanged = selected.preferences.audio == expected.preferences.audio
-            && selected.cloud_speech == expected.cloud_speech
+        let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
                 .is_none_or(|consent| consent.matches(&selected));
+        let needs_local_model_check = selected.cloud_speech.is_none()
+            && desktop.local_model.selection != selected.local_speech;
         desktop.settings = selected;
+        if needs_local_model_check {
+            desktop.error =
+                Some("The local speech model changed. Verify it and start again.".into());
+            drop(settings_lock);
+            self.prepare_model(false, cx);
+            return;
+        }
         if !unchanged_plan {
             desktop.error =
                 Some("The ChatGPT plan selection changed. Review it and start again.".into());
@@ -980,10 +1125,23 @@ impl SetupWindow {
                     return;
                 }
             };
-            let engine = Arc::new(OrtProcessEngine::new(&desktop.model_root, executable));
+            let engine = match desktop.local_model.speech_engine(
+                &desktop.settings.local_speech,
+                &desktop.model_root,
+                &executable,
+                &preferences.audio.speech_language,
+            ) {
+                Ok(engine) => engine,
+                Err(error) => {
+                    desktop.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
             Meeting::start(capture, engine, preferences, answers, &desktop.runtime)
         };
         drop(settings_lock);
+        self.local_model_options_open = false;
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();
         let mut answer = meeting.slices().subscribe_answer();
