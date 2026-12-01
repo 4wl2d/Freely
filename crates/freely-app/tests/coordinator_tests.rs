@@ -2028,6 +2028,14 @@ async fn system_pause_closes_the_current_input_and_answer_until_explicit_resume(
     eventually(|| capture.mic_ingress.lock().is_some()).await;
     assert!(!coordinator.slices.session_status.borrow().system_paused);
     assert!(requests.try_recv().is_err());
+
+    coordinator.pause_for_system_event().await;
+    assert!(coordinator.slices.session_status.borrow().system_paused);
+    assert!(capture.mic_ingress.lock().is_none());
+    coordinator.toggle_source(AudioSource::LocalUser);
+    eventually(|| capture.mic_ingress.lock().is_some()).await;
+    assert!(!coordinator.slices.session_status.borrow().system_paused);
+
     coordinator.stop().await;
 }
 

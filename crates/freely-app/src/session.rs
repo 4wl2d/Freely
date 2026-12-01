@@ -1276,6 +1276,7 @@ impl SessionCoordinator {
                 if !Self::source_enabled(&st, source) {
                     return;
                 }
+                st.system_paused = false;
                 st.lifecycle.resume();
                 true
             }
