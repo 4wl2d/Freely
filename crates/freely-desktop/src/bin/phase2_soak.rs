@@ -77,6 +77,32 @@ mod macos {
         }
     }
 
+    #[derive(Default, Serialize)]
+    struct TranscriptCoverage {
+        final_segments: u64,
+        last_final_end_seconds: Option<f64>,
+    }
+
+    impl TranscriptCoverage {
+        fn record(&mut self, event: &TranscriptEvent) {
+            let TranscriptEvent::Finalize(segment) = event else {
+                return;
+            };
+            if segment.end_time.is_finite() && !segment.text.trim().is_empty() {
+                self.final_segments += 1;
+                self.last_final_end_seconds = Some(
+                    self.last_final_end_seconds
+                        .map_or(segment.end_time, |end| end.max(segment.end_time)),
+                );
+            }
+        }
+
+        fn has_final_since(&self, start: f64) -> bool {
+            self.last_final_end_seconds
+                .is_some_and(|last| last >= start)
+        }
+    }
+
     #[derive(Clone, Copy, Serialize)]
     struct WorkerMemory {
         rss_bytes: u64,
@@ -350,24 +376,30 @@ mod macos {
         let conv_l = Arc::clone(&conv);
         let local_gaps = Arc::clone(&gap_events);
         let local_task = tokio::spawn(async move {
-            lp.run(move |ev| {
+            let mut coverage = TranscriptCoverage::default();
+            lp.run(|ev| {
                 record_gap(&local_gaps, &ev);
+                coverage.record(&ev);
                 let now = monotonic_uptime_seconds() - origin;
                 let _ = conv_l.lock().apply(ev, epoch, now);
             })
             .await;
+            coverage
         });
 
         let rp = Arc::clone(&remote_pipeline);
         let conv_r = Arc::clone(&conv);
         let remote_gaps = Arc::clone(&gap_events);
         let remote_task = tokio::spawn(async move {
-            rp.run(move |ev| {
+            let mut coverage = TranscriptCoverage::default();
+            rp.run(|ev| {
                 record_gap(&remote_gaps, &ev);
+                coverage.record(&ev);
                 let now = monotonic_uptime_seconds() - origin;
                 let _ = conv_r.lock().apply(ev, epoch, now);
             })
             .await;
+            coverage
         });
 
         // Feed both sources simultaneously in paced 20 ms frames.
@@ -469,8 +501,8 @@ mod macos {
         remote_pipeline.stop();
         let (local_join, remote_join) = tokio::join!(local_task, remote_task);
         worker.shutdown();
-        local_join.context("local audio worker panicked")?;
-        remote_join.context("remote audio worker panicked")?;
+        let local_coverage = local_join.context("local audio worker panicked")?;
+        let remote_coverage = remote_join.context("remote audio worker panicked")?;
         conv.lock().stop(SessionEpoch::new(2));
         let worker_stats = worker.stats();
         let (gap_events, gap_samples) = {
@@ -534,6 +566,12 @@ mod macos {
             ("teardown_lt_100_ms", teardown_ms < 100.0),
         ]);
         if let Some(growth) = &growth {
+            let tail_start = duration_secs - memory_gate::WINDOW_SECONDS as f64;
+            gates.insert(
+                "both_sources_finalized_in_tail",
+                local_coverage.has_final_since(tail_start)
+                    && remote_coverage.has_final_since(tail_start),
+            );
             gates.insert("four_hour_rss_growth_lt_5_percent", growth.passed);
         }
         let passed = gates.values().all(|pass| *pass);
@@ -554,6 +592,7 @@ mod macos {
             "worker_stats": worker_stats,
             "worker_incidents": helper.as_ref().map(|engine| engine.incidents()),
             "observed_worker_pids": memory_peaks.observed_worker_pids,
+            "expected_frames_per_source": total_frames,
             "memory_trace": trace_path,
             "release_memory_growth": growth.map(|growth| serde_json::json!({
                 "elapsed_axis": "paced_audio_seconds",
@@ -570,6 +609,7 @@ mod macos {
             })),
             "local_source": {
                 "received_frames": local_snap.received_frames,
+                "transcript_coverage": local_coverage,
                 "dropped_seconds": local_snap.dropped_seconds,
                 "max_queued_seconds": max_local_q,
                 "analysis_seconds": (local_snap.analysis_seconds * 100.0).round() / 100.0,
@@ -577,6 +617,7 @@ mod macos {
             },
             "remote_source": {
                 "received_frames": remote_snap.received_frames,
+                "transcript_coverage": remote_coverage,
                 "dropped_seconds": remote_snap.dropped_seconds,
                 "max_queued_seconds": max_remote_q,
                 "analysis_seconds": (remote_snap.analysis_seconds * 100.0).round() / 100.0,
@@ -610,5 +651,44 @@ mod macos {
             anyhow::bail!("Phase 2 soak invariant failure");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use freely_core::{SegmentId, TranscriptFinality, TranscriptSegment};
+
+        #[test]
+        fn only_final_text_in_the_tail_counts_as_speech_coverage() {
+            let mut coverage = TranscriptCoverage::default();
+            let tail_start = 100.0;
+            let mut segment = TranscriptSegment {
+                id: SegmentId::new(),
+                source: AudioSource::LocalUser,
+                stream_epoch: SourceEpoch::new(1),
+                sequence: 1,
+                start_time: 89.0,
+                end_time: 90.0,
+                text: "final".into(),
+                confidence: None,
+                finality: TranscriptFinality::Final,
+                revision: 1,
+            };
+            coverage.record(&TranscriptEvent::Finalize(segment.clone()));
+            assert!(!coverage.has_final_since(tail_start));
+
+            segment.end_time = 110.0;
+            segment.finality = TranscriptFinality::Partial;
+            coverage.record(&TranscriptEvent::Upsert(segment.clone()));
+            segment.finality = TranscriptFinality::Final;
+            segment.text = " ".into();
+            coverage.record(&TranscriptEvent::Finalize(segment.clone()));
+            assert!(!coverage.has_final_since(tail_start));
+
+            segment.text = "final in the tail".into();
+            coverage.record(&TranscriptEvent::Finalize(segment));
+            assert!(coverage.has_final_since(tail_start));
+            assert_eq!(coverage.final_segments, 2);
+        }
     }
 }
