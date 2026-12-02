@@ -163,11 +163,14 @@ class Preview:
         self.cli("hide")
         return self.hidden()
 
-    def owned_panel(self, pid):
+    def owned_helper(self, pid, executable):
         return any(
-            info["pid"] == pid and info["parent"] == self.host and Path(info["image"]) == self.panel_exe
+            info["pid"] == pid and info["parent"] == self.host and Path(info["image"]) == executable
             for info in process_snapshot(self.app)
         )
+
+    def owned_panel(self, pid):
+        return self.owned_helper(pid, self.panel_exe)
 
     def panel_pids(self):
         return {
@@ -751,29 +754,41 @@ def verify_fixture_windows(preview, evidence, images):
             panel = snapshot["panel_pid"]
             require(panel and preview.owned_panel(panel) and not snapshot["display_share"]["active"],
                     "The fixture panel could not be authenticated for capture")
+            target_pid, target_exe = (
+                (session, preview.session_exe) if scene == "presentation" else (panel, preview.panel_exe)
+            )
+            require(preview.owned_helper(target_pid, target_exe), "The fixture target process is not owned")
             png = images / f"{scene}.png"
             env = os.environ.copy()
             env["FREELY_CI_RUNNER_ENVIRONMENT"] = "github-hosted"
             result = json.loads(command(
                 "/usr/bin/swift", ROOT / "script/capture_macos_ci_window.swift",
-                "--preview-fixture", scene, str(panel), preview.panel_exe, png,
+                "--preview-fixture", scene, str(target_pid), target_exe, png,
                 env=env, timeout=30,
             ))
             after = preview.status()
             require(after["visible"] and not after["display_share"]["active"] and predicate(after)
                     and all(after[key] == snapshot[key] for key in ("revision", "panel_pid", "session_pid"))
-                    and preview.owned_panel(panel),
+                    and preview.owned_panel(panel) and preview.owned_helper(target_pid, target_exe),
                     "The fixture panel or session state changed during capture")
             require(result.get("scene") == scene and result.get("windowId", 0) > 0,
                     "The capture did not identify the requested fixture window")
             with png.open("rb") as stream:
                 result["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-            evidence["frames"][scene] = {**result, "path": str(png), "panel_pid": panel,
-                                         "revision": snapshot["revision"]}
+            evidence["frames"][scene] = {
+                **result, "path": str(png), "panel_pid": panel, "window_pid": target_pid,
+                "revision": snapshot["revision"],
+            }
 
         take("meeting", lambda s: s["preview_evidence"]["capture_ready"] and not s["session_error"])
         preview.cli("ask", "How should the fictional team organize its fixture data?")
         take("answer", lambda s: s["generation_status"] == "Completed" and not s["session_error"])
+        approval = preview.fixture / "presentation-approved"
+        approval.touch(exist_ok=False)
+        try:
+            take("presentation", lambda s: s["generation_status"] == "Completed" and not s["session_error"])
+        finally:
+            approval.unlink()
         (preview.fixture / "network-error").touch(exist_ok=False)
         preview.cli("ask", "What is the preview connection test?")
         take("connection-error",

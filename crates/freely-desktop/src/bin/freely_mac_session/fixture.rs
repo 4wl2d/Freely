@@ -2,6 +2,8 @@ use anyhow::{ensure, Context};
 use freely_app::{AudioCaptureBackend, SystemAudioSelection};
 use freely_audio::{monotonic_uptime_seconds, AudioCaptureError, AudioIngress};
 use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, XaiError};
+use freely_platform_mac::presentation_window::PresentationWindow;
+use objc2_foundation::MainThreadMarker;
 use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::future::Future;
@@ -18,6 +20,76 @@ const SAMPLES_PER_FRAME: usize = 320;
 const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * size_of::<f32>();
 const FRAME_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_FIXTURE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) fn evidence_marker(name: &str) -> Option<PathBuf> {
+    freely_mac_host::local::preview_evidence_id()
+        .and_then(|_| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
+        .map(|directory| Path::new(&directory).join(name))
+}
+
+/// A single explicit QA approval for a fixed, in-memory source and answer.
+/// The same native window draws the real Presentation output.
+pub(super) struct FixturePresentation {
+    marker: PathBuf,
+    consumed: bool,
+    visible_revision: Option<u64>,
+    window: Option<PresentationWindow>,
+}
+
+impl FixturePresentation {
+    pub(super) fn new() -> Option<Self> {
+        Some(Self {
+            marker: evidence_marker("presentation-approved")?,
+            consumed: false,
+            visible_revision: None,
+            window: None,
+        })
+    }
+
+    pub(super) fn tick(&mut self, mtm: MainThreadMarker, visible_revision: Option<u64>) {
+        let approved = self.marker.is_file();
+        if !approved
+            || self.visible_revision != visible_revision
+            || self
+                .window
+                .as_ref()
+                .is_some_and(PresentationWindow::is_closed)
+        {
+            drop(self.window.take());
+        }
+        if !approved || self.consumed {
+            return;
+        }
+        // Seeing the approval while hidden also consumes it. Showing the
+        // panel later cannot re-open this fixture output.
+        self.consumed = true;
+        let Some(revision) = visible_revision else {
+            return;
+        };
+        let (width, height) = (640, 360);
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for _ in 0..height {
+            for column in 0..width {
+                bgra.extend_from_slice(if column < width / 2 {
+                    &[32, 156, 32, 255]
+                } else {
+                    &[166, 50, 35, 255]
+                });
+            }
+        }
+        let window = PresentationWindow::new(mtm);
+        window.show();
+        if window.set_frame(width, height, width * 4, bgra).is_ok() {
+            window.set_approved_answer(Some("Approved fixture presentation answer."));
+            self.visible_revision = Some(revision);
+            self.window = Some(window);
+        }
+    }
+
+    pub(super) fn is_drained(&self) -> bool {
+        self.window.is_none()
+    }
+}
 
 pub(super) struct FixtureCapture {
     microphone: FixtureSource,

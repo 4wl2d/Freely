@@ -11,6 +11,7 @@ private enum FixtureScene: String, Encodable {
     case meeting
     case answer
     case connectionError = "connection-error"
+    case presentation
 
     func isVisible(in image: CGImage) throws -> Bool {
         let request = VNRecognizeTextRequest()
@@ -28,6 +29,8 @@ private enum FixtureScene: String, Encodable {
             return text.contains("preview fixture answer") || text.contains("preview fixture row")
         case .connectionError:
             return text.contains("connection was interrupted")
+        case .presentation:
+            return text.contains("approved fixture presentation answer") && hasFixtureFrame(image)
         }
     }
 }
@@ -63,17 +66,39 @@ private func panelLaunchDate(_ pid: pid_t, executable: URL, identifier: String) 
 }
 
 @MainActor
-private func panelWindow(_ pid: pid_t, identifier: String) async throws -> SCWindow {
+private func panelWindow(_ pid: pid_t, identifier: String, title: String) async throws -> SCWindow {
     let content = try await SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: true
     )
     let windows = content.windows.filter {
-        $0.isOnScreen && $0.title == "Freely" && $0.windowID != 0
+        $0.isOnScreen && $0.title == title && $0.windowID != 0
             && $0.owningApplication?.processID == pid
             && $0.owningApplication?.bundleIdentifier == identifier
     }
     guard windows.count == 1, let window = windows.first else { throw Unavailable.window }
     return window
+}
+
+private func hasFixtureFrame(_ image: CGImage) -> Bool {
+    let width = 16
+    let height = 8
+    let rowBytes = width * 4
+    var pixels = [UInt8](repeating: 0, count: rowBytes * height)
+    return pixels.withUnsafeMutableBytes { buffer in
+        guard let context = CGContext(
+            data: buffer.baseAddress, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = buffer.bindMemory(to: UInt8.self)
+        let left = (height / 2) * rowBytes + (width / 4) * 4
+        let right = (height / 2) * rowBytes + (width * 3 / 4) * 4
+        let green = Int(bytes[left + 1])
+        let blue = Int(bytes[right + 2])
+        return green > max(Int(bytes[left]), Int(bytes[left + 2])) + 32
+            && blue > max(Int(bytes[right]), Int(bytes[right + 1])) + 32
+    }
 }
 
 private func hasInteriorDetail(_ image: CGImage) -> Bool {
@@ -112,13 +137,27 @@ private func capturePanel(
 ) async throws -> FixtureCapture? {
     // This process checks its own existing grant. It never asks macOS for permission.
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
-    let identifier = fixture == nil ? "local.freely.app.panel" : "local.freely.rust-preview.panel"
+    let isPresentation = fixture == .presentation
+    let title = isPresentation ? "Freely Presentation" : "Freely"
+    let identifier = isPresentation
+        ? "local.freely.rust-preview.session"
+        : (fixture == nil ? "local.freely.app.panel" : "local.freely.rust-preview.panel")
     guard let launched = panelLaunchDate(pid, executable: executable, identifier: identifier) else {
         throw Unavailable.identity
     }
     // The standalone helper must connect to the window server before creating the filter.
     _ = NSApplication.shared
-    let window = try await panelWindow(pid, identifier: identifier)
+    let clock = ContinuousClock()
+    let windowDeadline = clock.now + .seconds(4)
+    var candidate: SCWindow?
+    while candidate == nil {
+        do {
+            candidate = try await panelWindow(pid, identifier: identifier, title: title)
+        } catch Unavailable.window where isPresentation && clock.now < windowDeadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+    guard let window = candidate else { throw Unavailable.window }
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let scale = CGFloat(filter.pointPixelScale)
     let width = (filter.contentRect.width * scale).rounded(.up)
@@ -134,7 +173,6 @@ private func capturePanel(
     configuration.capturesAudio = false
     configuration.includeChildWindows = false
     configuration.ignoreShadowsSingleWindow = true
-    let clock = ContinuousClock()
     let deadline = clock.now + .seconds(4)
     var image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
     if let fixture {
@@ -147,7 +185,7 @@ private func capturePanel(
     guard hasInteriorDetail(image) else { throw Unavailable.content }
 
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
-    let currentWindow = try await panelWindow(pid, identifier: identifier)
+    let currentWindow = try await panelWindow(pid, identifier: identifier, title: title)
     guard currentWindow.windowID == window.windowID,
           panelLaunchDate(pid, executable: executable, identifier: identifier) == launched
     else { throw Unavailable.changed }

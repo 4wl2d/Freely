@@ -132,6 +132,10 @@ impl SessionUi {
         if !DESKTOP_RELEASE {
             return None;
         }
+        self.visible_revision()
+    }
+
+    fn visible_revision(&self) -> Option<u64> {
         let requested = (*self.requested.borrow())?;
         (!requested.active && Some(requested) == *self.applied.borrow())
             .then_some(requested.revision)
@@ -207,6 +211,7 @@ pub(super) fn run() -> Result<()> {
     let session = runtime.spawn(serve(receive, power_events, ui.clone()));
     let mut tray = None;
     let mut output = PresentationDriver::new(mtm);
+    let mut fixture_output = fixture::FixturePresentation::new();
     let mut failed = None;
 
     app.finishLaunching();
@@ -216,6 +221,9 @@ pub(super) fn run() -> Result<()> {
     while !session.is_finished()
         || ui.audio_authorization.wait_before_exit()
         || !output.is_drained()
+        || fixture_output
+            .as_ref()
+            .is_some_and(|output| !output.is_drained())
     {
         // Status items need AppKit events even when the GPUI helper is gone.
         autoreleasepool(|_| {
@@ -225,6 +233,9 @@ pub(super) fn run() -> Result<()> {
                 &ui.presentation,
                 (!finished).then(|| ui.presentation_revision()).flatten(),
             );
+            if let Some(fixture_output) = fixture_output.as_mut() {
+                fixture_output.tick(mtm, (!finished).then(|| ui.visible_revision()).flatten());
+            }
             if finished {
                 drop(tray.take());
             } else {
@@ -232,7 +243,11 @@ pub(super) fn run() -> Result<()> {
                 if let Some(mode) = requested
                     .filter(|mode| Some(*mode) != *ui.applied.borrow() && Some(*mode) != failed)
                 {
-                    if let Err(error) = ui.apply(mode, mtm, &send, &mut tray, output.is_drained()) {
+                    let drained = output.is_drained()
+                        && fixture_output
+                            .as_ref()
+                            .is_none_or(fixture::FixturePresentation::is_drained);
+                    if let Err(error) = ui.apply(mode, mtm, &send, &mut tray, drained) {
                         eprintln!("Freely display sharing Keychain mode: {error}");
                         failed = Some(mode);
                     }
@@ -590,10 +605,9 @@ fn fixture_provider(
     _: Arc<SharedRequestBudget>,
     _: bool,
 ) -> Arc<dyn LlmProviding> {
-    let network_error_marker = freely_mac_host::local::preview_evidence_id()
-        .and_then(|_| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
-        .map(|directory| Path::new(&directory).join("network-error"));
-    Arc::new(fixture::FixtureProvider::new(network_error_marker))
+    Arc::new(fixture::FixtureProvider::new(fixture::evidence_marker(
+        "network-error",
+    )))
 }
 
 fn live_provider(

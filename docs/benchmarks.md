@@ -87,6 +87,8 @@ The suite creates private silent PCM tracks, binds a fresh run ID to the exact P
 
 Use these images as Preview fixture evidence. Signed-package acceptance, physical capture and live provider checks have their own scenarios.
 
+The Presentation snapshot adds a single explicit fixture approval after the successful answer. The session helper draws a two-color in-memory source and fixed approved text using the native Freely Presentation window. Readback checks the owned session executable and exact titled window, both source colors and the approved text. Removing approval, hiding the session or ending it retires the fixture output. Use the result to inspect rendering and retain separate evidence for sender capture, approval UI and receiver visibility.
+
 ## Desktop scene timing
 
 For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. Each recording process creates a separate `scene-<pid>-<run-id>.jsonl`. Keep the exact candidate hash and fixture metadata alongside the trace.
