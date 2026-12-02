@@ -13,6 +13,8 @@ mod jobs;
 pub mod local_answer;
 #[cfg(test)]
 mod local_answer_tests;
+#[cfg(target_os = "macos")]
+pub mod macos_plan_admission;
 pub mod oauth;
 pub mod openai;
 #[cfg(test)]
