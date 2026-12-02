@@ -14,8 +14,8 @@ use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
 };
 use freely_llm::{
-    LlmError, LlmEvent, LlmImage, LlmImageFormat, LlmIncompleteReason, LlmProviding, LlmRequest,
-    LlmUsage, SharedRequestBudget, XaiError,
+    ImageAdmission, LlmError, LlmEvent, LlmImage, LlmImageFormat, LlmIncompleteReason,
+    LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget, XaiError,
 };
 use freely_storage::{AiPreferences, UserProfile};
 use parking_lot::Mutex;
@@ -57,6 +57,11 @@ pub trait ScreenCapturing: Send + Sync {
         manual: bool,
     ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>>;
     fn is_current(&self, captured: &CapturedVisualFrame) -> bool;
+    /// An owned image may require a synchronous admission check at the
+    /// transport body, after the generation hands off to its HTTP task.
+    fn image_admission(&self, _captured: &CapturedVisualFrame) -> Option<ImageAdmission> {
+        None
+    }
     fn clear(&self);
 }
 
@@ -975,9 +980,14 @@ impl GenerationCoordinator {
                 captured_visual = Some(frame);
             }
 
-            let image = captured_visual
-                .as_ref()
-                .map(|c| LlmImage::new(c.png.clone(), LlmImageFormat::Png));
+            let image = captured_visual.as_ref().map(|frame| {
+                let image = LlmImage::new(frame.png.clone(), LlmImageFormat::Png);
+                if let Some(admission) = self.screen.image_admission(frame) {
+                    image.with_admission(admission)
+                } else {
+                    image
+                }
+            });
             let llm_req = LlmRequest {
                 trusted_instructions: snapshot.trusted_instructions,
                 selected_context: snapshot.user_context,

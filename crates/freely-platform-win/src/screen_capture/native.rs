@@ -1,6 +1,7 @@
 use super::{mapped_layout, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, ScreenSize};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, Instant};
 use windows::core::{Error, IInspectable, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
@@ -125,11 +126,11 @@ pub async fn pick_screen_source(
         }
         Err(error) => return Err(native_error(error)),
     };
-    let closed = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(SourceClosure::default());
     let on_close = closed.clone();
     let closed_handler =
         TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-            on_close.store(true, Ordering::Release);
+            on_close.close();
             Ok(())
         });
     let closed_token = item.Closed(&closed_handler).map_err(native_error)?;
@@ -148,22 +149,94 @@ pub struct WindowsScreenSource {
     selection: Arc<Selection>,
 }
 
+type SourceClosedCallback = dyn Fn() + Send + Sync;
+
+/// Keeps a close notification registered with the picker item while retained.
+/// A callback already in flight may complete after this handle is dropped.
+#[must_use = "dropping the subscription detaches the close callback"]
+pub struct ScreenSourceClosedSubscription {
+    _callback: Arc<SourceClosedCallback>,
+}
+
+#[derive(Default)]
+struct SourceClosure {
+    closed: AtomicBool,
+    subscribers: Mutex<Vec<Weak<SourceClosedCallback>>>,
+}
+
+impl SourceClosure {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn subscribe(
+        &self,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<ScreenSourceClosedSubscription, ScreenCaptureError> {
+        let mut subscribers = self.subscribers.lock();
+        if self.is_closed() {
+            drop(subscribers);
+            callback();
+            return Err(ScreenCaptureError::SourceUnavailable);
+        }
+        let callback: Arc<SourceClosedCallback> = Arc::new(callback);
+        subscribers.retain(|subscriber| subscriber.strong_count() != 0);
+        subscribers.push(Arc::downgrade(&callback));
+        Ok(ScreenSourceClosedSubscription {
+            _callback: callback,
+        })
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let subscribers = std::mem::take(&mut *self.subscribers.lock());
+        for subscriber in subscribers.into_iter().filter_map(|weak| weak.upgrade()) {
+            subscriber();
+        }
+    }
+}
+
 struct Selection {
     item: GraphicsCaptureItem,
-    closed: Arc<AtomicBool>,
+    closed: Arc<SourceClosure>,
     closed_token: i64,
     busy: AtomicBool,
 }
 
 impl Drop for Selection {
     fn drop(&mut self) {
+        self.closed.close();
         let _ = self.item.RemoveClosed(self.closed_token);
     }
 }
 
 impl WindowsScreenSource {
     pub fn is_available(&self) -> bool {
-        !self.selection.closed.load(Ordering::Acquire)
+        !self.selection.closed.is_closed()
+    }
+
+    /// Registers a one-shot notification that does not keep the picker item alive.
+    /// An already unavailable source invokes the callback before returning an error.
+    pub fn subscribe_closed(
+        &self,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<ScreenSourceClosedSubscription, ScreenCaptureError> {
+        self.selection.closed.subscribe(callback)
+    }
+
+    /// Reads the picker item's current physical pixel extent without capturing.
+    pub fn current_size(&self) -> Result<ScreenSize, ScreenCaptureError> {
+        if !self.is_available() {
+            return Err(ScreenCaptureError::SourceUnavailable);
+        }
+        let size = screen_size(self.selection.item.Size().map_err(native_error)?)?;
+        if !self.is_available() {
+            return Err(ScreenCaptureError::SourceUnavailable);
+        }
+        size.check_frame()?;
+        Ok(size)
     }
 
     pub fn display_name(&self) -> Result<String, ScreenCaptureError> {
@@ -506,7 +579,7 @@ fn check_capture(
     if cancel.load(Ordering::Acquire) {
         return Err(ScreenCaptureError::Cancelled);
     }
-    if selection.closed.load(Ordering::Acquire) {
+    if selection.closed.is_closed() {
         return Err(ScreenCaptureError::SourceUnavailable);
     }
     if Instant::now() >= deadline {
@@ -526,6 +599,33 @@ fn native_error(error: Error) -> ScreenCaptureError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_close_retires_active_subscriptions_once_and_fails_closed_for_a_late_subscriber() {
+        let closure = SourceClosure::default();
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let active_count = close_count.clone();
+        let _subscription = closure
+            .subscribe(move || {
+                active_count.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        let detached = closure.subscribe(|| panic!("detached callback")).unwrap();
+        drop(detached);
+
+        closure.close();
+        closure.close();
+        assert_eq!(close_count.load(Ordering::Relaxed), 1);
+
+        let late_count = close_count.clone();
+        assert!(matches!(
+            closure.subscribe(move || {
+                late_count.fetch_add(1, Ordering::Relaxed);
+            }),
+            Err(ScreenCaptureError::SourceUnavailable)
+        ));
+        assert_eq!(close_count.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn closing_admission_keeps_running_and_queued_workers_counted() {

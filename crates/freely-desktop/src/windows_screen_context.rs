@@ -4,6 +4,7 @@ mod png;
 
 use freely_app::{CapturedVisualFrame, ScreenCapturing, ScreenSelection};
 use freely_core::{ScreenContextMode, VisualSnapshotId};
+use freely_llm::ImageAdmission;
 pub use freely_platform_win::screen_capture::{
     pick_screen_source, ScreenCrop, ScreenSize, WindowsScreenSource,
 };
@@ -19,7 +20,8 @@ use tokio::sync::watch;
 
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(30);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenContextRecipient {
     connection_id: String,
     pub provider_label: String,
@@ -95,6 +97,9 @@ type CaptureFuture<'a> =
 trait ScreenSource: Send + Sync {
     fn is_available(&self) -> bool;
     fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_>;
+    fn image_admission(&self) -> Option<ImageAdmission> {
+        None
+    }
 }
 
 impl ScreenSource for WindowsScreenSource {
@@ -104,6 +109,22 @@ impl ScreenSource for WindowsScreenSource {
 
     fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
         Box::pin(self.capture_still(crop))
+    }
+}
+
+struct ReviewedSource(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl ScreenSource for ReviewedSource {
+    fn is_available(&self) -> bool {
+        (self.0)()
+    }
+
+    fn capture(&self, _crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
+        Box::pin(async { Err(ScreenCaptureError::SourceUnavailable) })
+    }
+
+    fn image_admission(&self) -> Option<ImageAdmission> {
+        Some(Arc::clone(&self.0))
     }
 }
 
@@ -323,11 +344,72 @@ impl WindowsScreenContext {
         self.confirm(id, recipient, |_| Approval::Automatic)
     }
 
+    /// Move the exact reviewed frame to the authenticated meeting owner.
+    /// No local capture authorization is created.
+    pub fn take_reviewed_frame(
+        &self,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+    ) -> Result<(ScreenPreview, Duration), ScreenContextError> {
+        let preview = self.take_reviewed_preview(&mut self.state.lock(), id, recipient)?;
+        let remaining = preview
+            .expires_at
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(ScreenContextError::ConfirmationRequired)?;
+        Ok((preview.frame, remaining))
+    }
+
+    pub(crate) fn stage_owned_frame(
+        &self,
+        preview: ScreenPreview,
+        remaining: Duration,
+        available: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<ScreenSelection, ScreenContextError> {
+        self.require_recipient(&preview.recipient)?;
+        if remaining.is_zero() || remaining > PREVIEW_LIFETIME {
+            return Err(ScreenContextError::ConfirmationRequired);
+        }
+        let expires_at = Instant::now() + remaining;
+        let source = Arc::new(ReviewedSource(available));
+        let mut state = self.state.lock();
+        if !source.is_available() {
+            return Err(ScreenContextError::Stale);
+        }
+        self.reset(&mut state);
+        // Each transfer retires the previous coordinator selection, even if
+        // the panel sends a fresh review of the same native source.
+        let scope = ScreenSelection {
+            source_id: VisualSnapshotId::new().raw_value().to_string(),
+            display_crop: preview.selection.display_crop,
+        };
+        state.selected = Some(Selection {
+            source,
+            scope: scope.clone(),
+            crop: None,
+        });
+        state.approval = Some(Approval::OneFrame(StagedPreview {
+            frame: preview,
+            expires_at,
+        }));
+        Ok(scope)
+    }
+
     fn confirm(
         &self,
         id: VisualSnapshotId,
         recipient: &ScreenContextRecipient,
         approve: impl FnOnce(StagedPreview) -> Approval,
+    ) -> Result<(), ScreenContextError> {
+        let mut state = self.state.lock();
+        let preview = self.take_reviewed_preview(&mut state, id, recipient)?;
+        state.approval = Some(approve(preview));
+        Ok(())
+    }
+
+    fn require_recipient(
+        &self,
+        recipient: &ScreenContextRecipient,
     ) -> Result<(), ScreenContextError> {
         let current = self
             .recipient()
@@ -335,23 +417,30 @@ impl WindowsScreenContext {
         if current != recipient {
             return Err(ScreenContextError::RecipientChanged);
         }
-        let mut state = self.state.lock();
+        Ok(())
+    }
+
+    fn take_reviewed_preview(
+        &self,
+        state: &mut State,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+    ) -> Result<StagedPreview, ScreenContextError> {
+        self.require_recipient(recipient)?;
         if state.mode != ScreenContextMode::Off {
             return Err(ScreenContextError::ContextStillEnabled);
         }
-        self.current_selection(&mut state)?;
+        self.current_selection(state)?;
         let preview = state
             .preview
             .as_ref()
             .filter(|preview| preview.frame.id == id)
             .ok_or(ScreenContextError::ConfirmationRequired)?;
         if Instant::now() >= preview.expires_at {
-            self.advance_revision(&mut state);
+            self.advance_revision(state);
             return Err(ScreenContextError::ConfirmationRequired);
         }
-        let preview = state.preview.take().expect("validated preview");
-        state.approval = Some(approve(preview));
-        Ok(())
+        Ok(state.preview.take().expect("validated preview"))
     }
 
     /// Check the native closure flag without grabbing pixels. If this reports
@@ -535,6 +624,19 @@ impl ScreenCapturing for WindowsScreenContext {
                 .is_ok_and(|selection| selection.source.is_available())
     }
 
+    fn image_admission(&self, frame: &CapturedVisualFrame) -> Option<ImageAdmission> {
+        let state = self.state.lock();
+        let revision = frame.selection_revision;
+        if state.revision != revision || state.mode == ScreenContextMode::Off {
+            return None;
+        }
+        let permit = state.selection().ok()?.source.image_admission()?;
+        let revisions = self.revisions.subscribe();
+        Some(Arc::new(move || {
+            *revisions.borrow() == revision && permit()
+        }))
+    }
+
     fn clear(&self) {
         self.reset(&mut self.state.lock());
     }
@@ -654,6 +756,57 @@ mod tests {
         assert!(WindowsScreenContext::new(Some(&settings))
             .recipient()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn transferred_review_authorizes_exactly_one_child_frame_and_fences_revocation() {
+        let settings = verified_settings();
+        let panel = WindowsScreenContext::new(Some(&settings));
+        let child = WindowsScreenContext::new(Some(&settings));
+        let (source, panel_scope) = select_fixture(&panel, None);
+        let preview = panel.preview().await.unwrap();
+        let wrong_route = WindowsScreenContext::new(Some(&verified_settings()));
+        assert!(matches!(
+            panel.take_reviewed_frame(preview.id, wrong_route.recipient().unwrap()),
+            Err(ScreenContextError::RecipientChanged)
+        ));
+        let (reviewed, remaining) = panel
+            .take_reviewed_frame(preview.id, &preview.recipient)
+            .unwrap();
+        assert!(Arc::ptr_eq(&reviewed.png, &preview.png));
+        assert!(!panel.is_preview_current(preview.id));
+        panel.configure(ScreenContextMode::Manual, Some(panel_scope.clone()));
+        assert!(matches!(
+            panel.capture_approved(true).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+
+        let admitted = Arc::new(AtomicBool::new(true));
+        let child_gate = admitted.clone();
+        let child_scope = child
+            .stage_owned_frame(
+                reviewed,
+                remaining,
+                Arc::new(move || child_gate.load(Ordering::Acquire)),
+            )
+            .unwrap();
+        assert_ne!(child_scope.source_id, panel_scope.source_id);
+        child.configure(ScreenContextMode::Off, Some(child_scope.clone()));
+        child.configure(ScreenContextMode::Manual, Some(child_scope));
+        assert!(matches!(
+            child.capture_approved(false).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        let captured = child.capture_approved(true).await.unwrap();
+        assert_eq!(captured.png, preview.png.as_ref());
+        assert_eq!(source.calls.load(Ordering::Acquire), 1);
+        assert!(child.is_current(&captured));
+        assert!(matches!(
+            child.capture_approved(true).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        admitted.store(false, Ordering::Release);
+        assert!(!child.is_current(&captured));
     }
 
     #[tokio::test]

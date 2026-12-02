@@ -4,14 +4,17 @@ pub(super) mod isolated;
 mod observation;
 mod process;
 mod revocation;
+mod vision;
 mod wire;
 
 pub(super) use freely_desktop::windows_session::{MeetingAnswers, ScreenApproval};
 
 use super::ModelState;
 use anyhow::{Context as _, Result};
-use freely_app::{AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction};
-use freely_core::GenerationId;
+use freely_app::{
+    AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction, ScreenCapturing,
+};
+use freely_core::{GenerationId, ScreenContextMode};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
@@ -20,12 +23,13 @@ use freely_desktop::windows_session::{Meeting as NativeMeeting, MeetingContext};
 use freely_platform_win::OrtProcessEngine;
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::WhisperProcessEngine;
-use freely_storage::{AppPreferences, DesktopLocalSpeechModel};
+use freely_storage::{ApiAnswerSettings, AppPreferences, DesktopLocalSpeechModel};
 use freely_stt::{ModelInstallError, SpeechEngine};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 pub(super) struct Meeting {
     backend: MeetingBackend,
@@ -97,10 +101,11 @@ impl Meeting {
         speech: cloud_consent::SpeechStart,
         context: MeetingContext,
         grok_build: bool,
+        api: Option<&ApiAnswerSettings>,
         runtime: &Handle,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            screen: Arc::new(WindowsScreenContext::new(None)),
+            screen: Arc::new(WindowsScreenContext::new(api)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
                 revision, speech, context, grok_build, runtime,
             )?),
@@ -151,25 +156,57 @@ impl Meeting {
         crop: Option<ScreenCrop>,
         runtime: &Handle,
     ) -> Result<(), ScreenContextError> {
-        self.direct_meeting()
-            .ok_or(ScreenContextError::RecipientUnavailable)?
-            .select_screen(source, crop, runtime)
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.select_screen(source, crop, runtime),
+            MeetingBackend::Isolated(meeting) => {
+                meeting.revoke_screen();
+                let scope = self.screen.select_source(source, crop)?;
+                self.screen.configure(ScreenContextMode::Off, Some(scope));
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn supports_automatic_screen(&self) -> bool {
+        self.direct_meeting().is_some()
     }
 
     pub(super) fn confirm_screen(
         &self,
         preview: &ScreenPreview,
         approval: ScreenApproval<'_>,
+        source: Option<&WindowsScreenSource>,
         runtime: &Handle,
-    ) -> Result<(), ScreenContextError> {
-        self.direct_meeting()
-            .ok_or(ScreenContextError::RecipientUnavailable)?
-            .confirm_screen(preview, approval, runtime)
+    ) -> Result<Option<oneshot::Receiver<bool>>, ScreenContextError> {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => {
+                meeting.confirm_screen(preview, approval, runtime)?;
+                Ok(None)
+            }
+            MeetingBackend::Isolated(meeting) => {
+                let ScreenApproval::Question(question) = approval else {
+                    return Err(ScreenContextError::ConfirmationRequired);
+                };
+                let source = source.ok_or(ScreenContextError::SelectionRequired)?;
+                let now =
+                    freely_desktop::scene_trace::clock_ns().ok_or(ScreenContextError::Stale)?;
+                let (reviewed, remaining) = self
+                    .screen
+                    .take_reviewed_frame(preview.id, &preview.recipient)?;
+                meeting
+                    .submit_screen_question(reviewed, now, remaining, question, source)
+                    .map(Some)
+            }
+        }
     }
 
     pub(super) fn revoke_screen(&self, runtime: &Handle) {
-        if let Some(meeting) = self.direct_meeting() {
-            meeting.revoke_screen(runtime);
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.revoke_screen(runtime),
+            MeetingBackend::Isolated(meeting) => {
+                meeting.revoke_screen();
+                self.screen.clear();
+            }
         }
     }
 

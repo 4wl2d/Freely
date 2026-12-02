@@ -7,7 +7,8 @@ use super::observation::{
 };
 use super::process;
 use super::revocation::RevocationEvent;
-use super::wire::{read_frame, write_frame};
+use super::vision::{PendingVisual, VisualOwner, VisualQuestion, MAX_IMAGE_BYTES};
+use super::wire::{read_frame, read_visual_image, write_frame, write_visual_image};
 use crate::windows_app::capture::NativeCapture;
 use crate::windows_app::text_field::valid_meeting_context;
 use anyhow::{anyhow, ensure, Context as _, Result};
@@ -15,6 +16,9 @@ use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, T
 use freely_core::{GenerationId, SessionPhase};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
+use freely_desktop::windows_screen_context::{
+    ScreenContextError, ScreenPreview, WindowsScreenSource,
+};
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
 use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
 use freely_storage::{
@@ -24,6 +28,7 @@ use freely_storage::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +39,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use uuid::Uuid;
+use windows::Win32::Foundation::WAIT_TIMEOUT;
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 pub(in crate::windows_app) use super::process::CHILD_FLAG;
 
@@ -82,6 +89,7 @@ enum Command {
     RetryAnswer {
         generation: GenerationId,
     },
+    VisualQuestion(VisualQuestion),
     End,
 }
 
@@ -158,6 +166,8 @@ fn validate_context(context: &MeetingContext) -> Result<()> {
 pub(super) struct IsolatedMeeting {
     slices: Arc<AppStateSlices>,
     commands: mpsc::Sender<Command>,
+    visual_commands: mpsc::Sender<PendingVisual>,
+    visual: Arc<VisualOwner>,
     answer_stop: watch::Sender<Option<GenerationId>>,
     revocation_event: Option<Arc<RevocationEvent>>,
     revoke: watch::Sender<Option<Instant>>,
@@ -179,6 +189,9 @@ impl IsolatedMeeting {
     ) -> Result<Self> {
         validate_context(&context)?;
         let (commands, incoming) = mpsc::channel(COMMAND_QUEUE);
+        let (visual_commands, visual_incoming) = mpsc::channel(1);
+        let visual = Arc::new(VisualOwner::default());
+        let visual_owner = Arc::clone(&visual);
         let (answer_stop, stops) = watch::channel(None);
         let (revoke, revoking) = watch::channel(None);
         let (end, ending) = watch::channel(None);
@@ -203,13 +216,15 @@ impl IsolatedMeeting {
         let event = revocation_event.clone();
         let observations = Arc::clone(&slices);
         let owner = runtime.spawn(async move {
-            supervise(
+            let result = supervise(
                 revision,
                 speech,
                 context,
                 workspace,
                 Controls {
                     incoming,
+                    visual_incoming,
+                    visual: Arc::clone(&visual_owner),
                     stops,
                     revoking,
                     ending,
@@ -218,11 +233,15 @@ impl IsolatedMeeting {
                 },
                 &observations,
             )
-            .await
+            .await;
+            visual_owner.disconnected();
+            result
         });
         Ok(Self {
             slices,
             commands,
+            visual_commands,
+            visual,
             answer_stop,
             revocation_event,
             revoke,
@@ -236,6 +255,9 @@ impl IsolatedMeeting {
     }
 
     pub(super) fn toggle_pause(&self, was_paused: bool, requested_at: Option<u64>) {
+        if !was_paused {
+            self.revoke_screen();
+        }
         self.queue(Command::TogglePause {
             was_paused,
             requested_at,
@@ -286,6 +308,37 @@ impl IsolatedMeeting {
         self.queue(Command::RetryAnswer { generation });
     }
 
+    pub(super) fn submit_screen_question(
+        &self,
+        frame: ScreenPreview,
+        before_approval: u64,
+        remaining: Duration,
+        question: &str,
+        source: &WindowsScreenSource,
+    ) -> std::result::Result<oneshot::Receiver<bool>, ScreenContextError> {
+        if !valid_question(question) || self.end.borrow().is_some() {
+            return Err(ScreenContextError::Stale);
+        }
+        let admission = self
+            .visual_commands
+            .try_reserve()
+            .map_err(|_| ScreenContextError::Stale)?;
+        let (pending, received) = self.visual.prepare(
+            frame,
+            before_approval,
+            remaining,
+            question,
+            source,
+            &self.end,
+        )?;
+        admission.send(pending);
+        Ok(received)
+    }
+
+    pub(super) fn revoke_screen(&self) {
+        self.visual.retire(&self.end);
+    }
+
     fn queue(&self, command: Command) {
         if matches!(
             self.commands.try_send(command),
@@ -299,10 +352,12 @@ impl IsolatedMeeting {
 
     pub(super) async fn stop(&self) -> Result<()> {
         let owner = self.owner.lock().take().ok_or(UnconfirmedRetirement)?;
+        self.revoke_screen();
         // End also withdraws cloud audio permission immediately. Keep this
         // signal and the End intent together for the receipt reader.
         self.end.send_modify(|requested| {
-            *requested = Some(stop_deadline(self.revocation_event.as_deref()));
+            let deadline = stop_deadline(self.revocation_event.as_deref());
+            *requested = Some(requested.map_or(deadline, |earlier| earlier.min(deadline)));
         });
         owner
             .await
@@ -314,6 +369,12 @@ impl IsolatedMeeting {
                     anyhow!("The Windows meeting did not acknowledge a clean end.")
                 }
             })
+    }
+}
+
+impl Drop for IsolatedMeeting {
+    fn drop(&mut self) {
+        self.revoke_screen();
     }
 }
 
@@ -437,6 +498,8 @@ enum SessionCompletion {
 
 struct Controls {
     incoming: mpsc::Receiver<Command>,
+    visual_incoming: mpsc::Receiver<PendingVisual>,
+    visual: Arc<VisualOwner>,
     stops: watch::Receiver<Option<GenerationId>>,
     revoking: watch::Receiver<Option<Instant>>,
     ending: watch::Receiver<Option<Instant>>,
@@ -506,6 +569,8 @@ async fn run_owned(
 ) -> Result<SessionCompletion> {
     let Controls {
         mut incoming,
+        mut visual_incoming,
+        visual,
         mut stops,
         mut revoking,
         mut ending,
@@ -621,6 +686,14 @@ async fn run_owned(
                     let command = command.context("The Windows meeting owner closed.")?;
                     send_command(&mut writer, command).await?;
                 }
+                pending = visual_incoming.recv() => {
+                    let pending = pending.context("The Windows meeting owner closed.")?;
+                    if pending.event.is_signalled() {
+                        visual.accept_receipt(pending.request.id, false);
+                    } else {
+                        send_visual_question(&mut writer, process, pending).await?;
+                    }
+                }
             }
         }
     };
@@ -638,6 +711,7 @@ async fn run_owned(
                 }
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
                 Observation::Answer(answer) => answer.apply(slices)?,
+                Observation::VisualQuestion { id, accepted } => visual.accept_receipt(id, accepted),
                 Observation::PreparationFailed(PreparationFailure::AnswerConnection) if !cloud => {
                     let status = slices.session_status.borrow();
                     ensure!(
@@ -675,6 +749,27 @@ async fn run_owned(
 
 async fn send_command(writer: &mut (impl AsyncWrite + Unpin), command: Command) -> Result<()> {
     timeout(CONTROL_GRACE, write_frame(writer, &command, COMMAND_BYTES)).await??;
+    Ok(())
+}
+
+async fn send_visual_question(
+    writer: &mut (impl AsyncWrite + Unpin),
+    process: &process::SessionProcess,
+    pending: PendingVisual,
+) -> Result<()> {
+    let PendingVisual {
+        mut request,
+        question,
+        png,
+        event,
+    } = pending;
+    request.revoke_handle = event.duplicate_for_child(process)?;
+    timeout(CONTROL_GRACE, async {
+        write_frame(writer, &Command::VisualQuestion(request), COMMAND_BYTES).await?;
+        write_frame(writer, &question, COMMAND_BYTES).await?;
+        write_visual_image(writer, &png, MAX_IMAGE_BYTES).await
+    })
+    .await??;
     Ok(())
 }
 
@@ -719,6 +814,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         .build()?;
     runtime.block_on(async {
         let (pipe, owner, owner_pid) = process::connect_child(args).await?;
+        let owner = Arc::new(owner);
         let (mut reader, mut writer) = tokio::io::split(pipe);
         let Some(Command::Start {
             revision,
@@ -771,8 +867,11 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 NativeCapture::selected_application_only(application.to_owned())?
             }
             CaptureScope::AllSystemAudio => {
-                let parent = ParentProcessExclusion::from_authenticated_parent(owner, owner_pid)
-                    .context("Could not verify the Windows system audio exclusion.")?;
+                let parent = ParentProcessExclusion::from_authenticated_parent(
+                    owner.try_clone()?,
+                    owner_pid,
+                )
+                .context("Could not verify the Windows system audio exclusion.")?;
                 NativeCapture::all_system_excluding_parent(parent)
             }
         });
@@ -877,6 +976,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             &handle,
             has_answers,
             revocation.as_deref(),
+            owner,
             reader,
             writer,
         )
@@ -921,32 +1021,45 @@ async fn run_meeting(
     handle: &Handle,
     has_answers: bool,
     revocation: Option<&RevocationEvent>,
+    owner: Arc<OwnedHandle>,
     mut reader: impl AsyncRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<()> {
     let (ending, ended) = oneshot::channel();
-    let output = publish(&meeting, writer, ended);
+    let (visual_receipts, receipts) = mpsc::channel(1);
+    let output = publish(&meeting, writer, ended, receipts);
     let commands = async {
         let mut revoked = false;
+        let mut active_visual: Option<Arc<RevocationEvent>> = None;
         loop {
-            let frame = receive_control(&mut reader, revocation);
-            tokio::pin!(frame);
-            let command = tokio::select! {
-                biased;
-                () = wait_for_revocation(revocation), if !revoked => {
-                    revoked = true;
-                    meeting.revoke_cloud_speech(handle);
-                    // Keep polling the same frame. Dropping a partially read
-                    // frame would corrupt the authenticated stream.
-                    frame.await?
+            let command = {
+                let frame = receive_control(&mut reader, revocation);
+                tokio::pin!(frame);
+                // Keep polling the same frame after either revocation. Dropping
+                // a partially read frame would corrupt the authenticated stream.
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_revocation(revocation), if !revoked => {
+                            revoked = true;
+                            meeting.revoke_cloud_speech(handle);
+                        }
+                        () = wait_for_revocation(active_visual.as_deref()), if active_visual.is_some() => {
+                            active_visual = None;
+                            meeting.revoke_screen(handle);
+                        }
+                        command = &mut frame => break command?,
+                    }
                 }
-                command = &mut frame => command?,
             };
             match command {
                 Some(Command::TogglePause {
                     was_paused,
                     requested_at,
                 }) => {
+                    if !was_paused && active_visual.take().is_some() {
+                        meeting.revoke_screen(handle);
+                    }
                     meeting.pause_or_resume(handle, was_paused, requested_at);
                 }
                 Some(Command::ResumeMicrophone) => meeting.resume_failed_microphone(handle),
@@ -965,6 +1078,21 @@ async fn run_meeting(
                 }
                 Some(Command::RetryAnswer { generation }) if has_answers => {
                     meeting.retry_text_answer(generation, handle);
+                }
+                Some(Command::VisualQuestion(request)) => {
+                    let id = request.id;
+                    if active_visual.take().is_some() {
+                        meeting.revoke_screen(handle);
+                    }
+                    active_visual =
+                        receive_visual_question(&meeting, &owner, &mut reader, request, handle)
+                            .await?;
+                    visual_receipts
+                        .send(Observation::VisualQuestion {
+                            id,
+                            accepted: active_visual.is_some(),
+                        })
+                        .await?;
                 }
                 Some(Command::End) => return Ok(()),
                 _ => {
@@ -994,6 +1122,52 @@ async fn run_meeting(
     output.await
 }
 
+async fn receive_visual_question(
+    meeting: &Meeting,
+    owner: &Arc<OwnedHandle>,
+    reader: &mut (impl AsyncRead + Unpin),
+    request: VisualQuestion,
+    runtime: &Handle,
+) -> Result<Option<Arc<RevocationEvent>>> {
+    // The authenticated owner sent this handle from its exact, owned process
+    // table. Take it once even if the reviewed frame is already stale.
+    let event = Arc::new(unsafe { RevocationEvent::from_child_handle(request.revoke_handle) }?);
+    let (question, png) = timeout(CONTROL_GRACE, async {
+        let question: String = read_frame(reader, COMMAND_BYTES)
+            .await?
+            .context("Missing Windows visual question text.")?;
+        let png = read_visual_image(reader, request.image_bytes, MAX_IMAGE_BYTES).await?;
+        Ok::<_, anyhow::Error>((question, png))
+    })
+    .await??;
+    if !valid_question(&question) || event.is_signalled() {
+        return Ok(None);
+    }
+    let checked_at = std::time::Instant::now();
+    let Some(remaining) = request.remaining() else {
+        return Ok(None);
+    };
+    let Some(frame) = request.into_preview(png) else {
+        return Ok(None);
+    };
+    let Some(remaining) = remaining.checked_sub(checked_at.elapsed()) else {
+        return Ok(None);
+    };
+    let available: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+        let event = Arc::clone(&event);
+        let owner = Arc::clone(owner);
+        move || {
+            !event.is_signalled()
+                && unsafe { WaitForSingleObject(super::super::panel_process::handle(&owner), 0) }
+                    == WAIT_TIMEOUT
+        }
+    });
+    Ok(meeting
+        .submit_owned_screen_question(frame, remaining, available, &question, runtime)
+        .is_ok()
+        .then_some(event))
+}
+
 async fn wait_for_revocation(revocation: Option<&RevocationEvent>) {
     match revocation {
         Some(event) => event.wait().await,
@@ -1020,6 +1194,7 @@ async fn publish(
     meeting: &Meeting,
     mut writer: impl AsyncWrite + Unpin,
     mut ended: oneshot::Receiver<StatusObservation>,
+    mut receipts: mpsc::Receiver<Observation>,
 ) -> Result<()> {
     let mut status = meeting.slices().subscribe_session_status();
     let mut transcript = meeting.slices().subscribe_transcript();
@@ -1041,6 +1216,7 @@ async fn publish(
                 write_frame(&mut writer, &final_frame, OBSERVATION_BYTES).await?;
                 return Ok(());
             }
+            Some(receipt) = receipts.recv() => receipt,
             ordinary = async {
                 // A busy answer stream should still leave room for source and transcript updates.
                 tokio::select! {

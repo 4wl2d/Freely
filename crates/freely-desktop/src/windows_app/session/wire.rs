@@ -3,6 +3,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const HEADER: [u8; 4] = *b"FWS\x01";
+const VISUAL_HEADER: [u8; 4] = *b"FVI\x01";
 
 fn invalid_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Freely session frame")
@@ -53,6 +54,49 @@ pub(super) async fn write_frame<T: Serialize>(
     stream.write_all(&HEADER).await?;
     stream.write_u32_le(payload.bytes.len() as u32).await?;
     stream.write_all(&payload.bytes).await?;
+    stream.flush().await
+}
+
+fn visual_length(length: usize, max_bytes: usize) -> io::Result<u32> {
+    if length == 0 || length > max_bytes {
+        return Err(invalid_frame());
+    }
+    u32::try_from(length).map_err(|_| invalid_frame())
+}
+
+/// Read the image immediately after its authenticated metadata. An error or
+/// cancellation leaves the stream unusable for further frames.
+pub(super) async fn read_visual_image(
+    stream: &mut (impl AsyncRead + Unpin),
+    expected_len: usize,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let expected = visual_length(expected_len, max_bytes)?;
+    let mut header = [0; VISUAL_HEADER.len()];
+    stream.read_exact(&mut header).await?;
+    if header != VISUAL_HEADER || stream.read_u32_le().await? != expected {
+        return Err(invalid_frame());
+    }
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(expected_len)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    image.resize(expected_len, 0);
+    stream.read_exact(&mut image).await?;
+    Ok(image)
+}
+
+/// Write the image immediately after its authenticated metadata. An error or
+/// cancellation leaves the stream unusable for further frames.
+pub(super) async fn write_visual_image(
+    stream: &mut (impl AsyncWrite + Unpin),
+    png: &[u8],
+    max_bytes: usize,
+) -> io::Result<()> {
+    let length = visual_length(png.len(), max_bytes)?;
+    stream.write_all(&VISUAL_HEADER).await?;
+    stream.write_u32_le(length).await?;
+    stream.write_all(png).await?;
     stream.flush().await
 }
 
@@ -120,6 +164,71 @@ mod tests {
             },
         );
         assert_eq!(received, None);
+    }
+
+    #[tokio::test]
+    async fn reads_visual_bytes_between_json_frames() {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let image = b"\x89PNG\r\n\x1a\nfixture\0";
+        let ((), ()) = tokio::join!(
+            async {
+                write_frame(&mut writer, &Fixture::Start { revision: [7; 32] }, 128)
+                    .await
+                    .unwrap();
+                write_visual_image(&mut writer, image, 32).await.unwrap();
+                write_frame(&mut writer, &Fixture::End, 128).await.unwrap();
+            },
+            async {
+                assert_eq!(
+                    read_frame::<Fixture>(&mut reader, 128).await.unwrap(),
+                    Some(Fixture::Start { revision: [7; 32] }),
+                );
+                assert_eq!(
+                    read_visual_image(&mut reader, image.len(), 32)
+                        .await
+                        .unwrap()
+                        .as_slice(),
+                    image.as_slice(),
+                );
+                assert_eq!(
+                    read_frame::<Fixture>(&mut reader, 128).await.unwrap(),
+                    Some(Fixture::End),
+                );
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_visual_lengths_or_type_before_reading_any_body() {
+        for (header, expected, remainder) in [
+            (b"FVI\x01\0\0\0\0".as_slice(), 2, b"".as_slice()),
+            (b"FVI\x01\x81\0\0\0", 2, b""),
+            (b"FVI\x01\x03\0\0\0body", 2, b"body"),
+            (b"FWS\x01\x02\0\0\0", 2, b"\x02\0\0\0"),
+            (b"FVI\x01\x02\0\0\0", 0, b"FVI\x01\x02\0\0\0"),
+            (b"FVI\x01\x02\0\0\0", 129, b"FVI\x01\x02\0\0\0"),
+        ] {
+            let mut bytes = header;
+            let error = read_visual_image(&mut bytes, expected, 128)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(bytes, remainder);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_visual_payload_is_an_error_and_invalid_writes_emit_no_header() {
+        let mut bytes = b"FVI\x01\x02\0\0\0x".as_slice();
+        let error = read_visual_image(&mut bytes, 2, 2).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut writer = Vec::new();
+        for image in [b"".as_slice(), b"abc"] {
+            let error = write_visual_image(&mut writer, image, 2).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(writer.is_empty());
+        }
     }
 
     #[tokio::test]

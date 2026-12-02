@@ -7,7 +7,7 @@ use freely_core::{
     AnswerLifecycle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
     GenerationId, GenerationIdentity, MeetingPeriod, QuestionId, QuestionState, QuestionTrigger,
     SessionEpoch, SessionPhase, SourceStatus, TokenUsage, TranscriptFinality, TranscriptLimits,
-    TranscriptSegment,
+    TranscriptSegment, VisualSnapshotId,
 };
 use freely_stt::CloudSpeechError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,6 +28,10 @@ pub(super) enum Observation {
     Status(StatusObservation),
     Transcript(TranscriptObservation),
     Answer(AnswerObservation),
+    VisualQuestion {
+        id: VisualSnapshotId,
+        accepted: bool,
+    },
     Ended(StatusObservation),
 }
 

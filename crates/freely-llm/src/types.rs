@@ -8,8 +8,10 @@ use crate::openai::OpenAiError;
 use crate::xai::XaiCatalogError;
 use freely_storage::{ApiAnswerProvider, XaiReasoningEffort};
 use parking_lot::Mutex;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -74,11 +76,26 @@ impl LlmImageFormat {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Synchronous permission check for an exact image. A revoked image stays denied.
+pub type ImageAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Clone)]
 pub struct LlmImage {
     pub bytes: Vec<u8>,
     pub format: LlmImageFormat,
     pub estimated_tokens: usize,
+    admission: Option<ImageAdmission>,
+}
+
+impl fmt::Debug for LlmImage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LlmImage")
+            .field("byte_len", &self.bytes.len())
+            .field("format", &self.format)
+            .field("estimated_tokens", &self.estimated_tokens)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LlmImage {
@@ -87,7 +104,18 @@ impl LlmImage {
             bytes,
             format,
             estimated_tokens: 8_000,
+            admission: None,
         }
+    }
+
+    /// Require permission during upload by a Responses HTTP transport.
+    pub fn with_admission(mut self, admission: ImageAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub(crate) fn admission(&self) -> Option<&ImageAdmission> {
+        self.admission.as_ref()
     }
 }
 

@@ -1654,6 +1654,11 @@ impl SetupWindow {
                     speech,
                     context,
                     desktop.settings.grok_build_answer.is_some(),
+                    desktop
+                        .settings
+                        .api_answer
+                        .as_ref()
+                        .filter(|_| desktop.settings.local_answer.is_none()),
                     &desktop.runtime,
                 )
             }
@@ -1829,6 +1834,9 @@ impl SetupWindow {
                         live.cloud_speech_revoked = true;
                     }
                     if status.system_paused && !live.status.system_paused {
+                        if !live.meeting.supports_automatic_screen() {
+                            live.meeting.revoke_screen(&desktop.runtime);
+                        }
                         if let Some(preview) = live.screen_control.retire() {
                             let _ = window.drop_image(preview);
                         }

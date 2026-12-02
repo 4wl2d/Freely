@@ -2088,6 +2088,7 @@ dependencies = [
  "freely-core",
  "freely-diag",
  "freely-storage",
+ "futures-util",
  "libc",
  "objc2",
  "objc2-core-foundation",

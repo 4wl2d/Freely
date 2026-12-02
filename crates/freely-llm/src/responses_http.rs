@@ -3,11 +3,14 @@ use crate::credentials::{validate_credential, CredentialStoring};
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::openai::OpenAiError;
 use crate::sse::{ResponsesStreamDecoder, SseParser};
-use crate::types::{LlmError, LlmEvent, LlmEventStream, LlmRequest, SharedRequestBudget, XaiError};
+use crate::types::{
+    ImageAdmission, LlmError, LlmEvent, LlmEventStream, LlmRequest, SharedRequestBudget, XaiError,
+};
 use chrono::{DateTime, Utc};
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
 };
+use futures_util::{stream, Stream};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::future::Future;
@@ -94,6 +97,11 @@ struct ResponsesHttpExecution {
     reject_refusals: bool,
 }
 
+struct RequestBody {
+    bytes: Vec<u8>,
+    image_admission: Option<ImageAdmission>,
+}
+
 impl ResponsesHttp {
     pub(crate) fn client_and_endpoint(&self) -> (&reqwest::Client, &str) {
         (
@@ -171,6 +179,14 @@ impl ResponsesHttp {
             0
         } else {
             execution.configuration.max_retries
+        };
+        let body = RequestBody {
+            bytes: body,
+            image_admission: request
+                .image
+                .as_ref()
+                .and_then(|image| image.admission())
+                .cloned(),
         };
         let scope = DiagnosticScope {
             session: request.diagnostic_session_id,
@@ -325,10 +341,42 @@ fn redact_reqwest(err: reqwest::Error) -> XaiError {
     }
 }
 
+const IMAGE_UPLOAD_CHUNK_BYTES: usize = 16 * 1024;
+
+fn gated_image_chunks(
+    body: Vec<u8>,
+    admission: ImageAdmission,
+) -> impl Stream<Item = Result<Vec<u8>, LlmError>> + Send + 'static {
+    let mut offset: usize = 0;
+    // Reqwest may poll the request body independently of the generation task.
+    stream::iter(std::iter::from_fn(move || {
+        if offset == body.len() {
+            return None;
+        }
+        let end = offset
+            .saturating_add(IMAGE_UPLOAD_CHUNK_BYTES)
+            .min(body.len());
+        let chunk = admission().then(|| body[offset..end].to_vec());
+        if let Some(chunk) = chunk.filter(|_| admission()) {
+            offset = end;
+            return Some(Ok(chunk));
+        }
+        offset = body.len();
+        Some(Err(LlmError::Cancelled))
+    }))
+}
+
+fn check_image_admission(admission: Option<&ImageAdmission>) -> Result<(), LlmError> {
+    if admission.is_some_and(|admission| !admission()) {
+        return Err(LlmError::Cancelled);
+    }
+    Ok(())
+}
+
 impl ResponsesHttpExecution {
     async fn perform(
         &self,
-        body: Vec<u8>,
+        body: RequestBody,
         credential: &str,
         detailed: bool,
         max_retries: usize,
@@ -344,17 +392,35 @@ impl ResponsesHttpExecution {
         let deadline = Instant::now()
             .checked_add(limit)
             .ok_or(XaiError::InvalidConfiguration)?;
+        let RequestBody {
+            bytes,
+            image_admission,
+        } = body;
+        let admission: Option<ImageAdmission> = image_admission.map(|image_admission| {
+            let request_output = RequestOutput::clone(output.output);
+            Arc::new(move || image_admission() && request_output.check_cancelled().is_ok())
+                as ImageAdmission
+        });
         let template = self
             .client
             .post(&config.endpoint)
             .bearer_auth(credential)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-store")
-            .body(body);
+            .header("Cache-Control", "no-store");
+        let mut template = Some(match &admission {
+            Some(admission) => template
+                .header(reqwest::header::CONTENT_LENGTH, bytes.len().to_string())
+                .body(reqwest::Body::wrap_stream(gated_image_chunks(
+                    bytes,
+                    Arc::clone(admission),
+                ))),
+            None => template.body(bytes),
+        });
 
         for attempt in 0..=max_retries {
             output.check_cancelled()?;
+            check_image_admission(admission.as_ref())?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(XaiError::DeadlineExceeded.into());
@@ -379,9 +445,23 @@ impl ResponsesHttpExecution {
                 None,
             );
 
-            let request = template.try_clone().ok_or(XaiError::InvalidConfiguration)?;
+            let request = if admission.is_some() {
+                template.take()
+            } else {
+                template
+                    .as_ref()
+                    .and_then(reqwest::RequestBuilder::try_clone)
+            }
+            .ok_or(XaiError::InvalidConfiguration)?;
             let err = match self
-                .attempt(request, output, deadline, &mut progress, scope)
+                .attempt(
+                    request,
+                    output,
+                    deadline,
+                    &mut progress,
+                    scope,
+                    admission.as_ref(),
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -433,13 +513,15 @@ impl ResponsesHttpExecution {
         deadline: Instant,
         progress: &mut StreamProgress,
         scope: &DiagnosticScope,
+        admission: Option<&ImageAdmission>,
     ) -> Result<(), LlmError> {
         let config = &self.configuration;
         let (limit, timeout) = progress.watchdog(deadline, config);
-        let mut response = timeout_at(limit, request.send())
-            .await
-            .map_err(|_| timeout)?
-            .map_err(redact_reqwest)?;
+        check_image_admission(admission)?;
+        let response = timeout_at(limit, request.send()).await;
+        // A revoked body surfaces as a transport error in Reqwest.
+        check_image_admission(admission)?;
+        let mut response = response.map_err(|_| timeout)?.map_err(redact_reqwest)?;
         let status = response.status().as_u16();
         freely_diag::record(
             DiagnosticName::ResponseReceived,
@@ -485,10 +567,9 @@ impl ResponsesHttpExecution {
         let mut answer_bytes = 0;
         loop {
             let (limit, timeout) = progress.watchdog(deadline, config);
-            let chunk = timeout_at(limit, response.chunk())
-                .await
-                .map_err(|_| timeout)?
-                .map_err(redact_reqwest)?;
+            let chunk = timeout_at(limit, response.chunk()).await;
+            check_image_admission(admission)?;
+            let chunk = chunk.map_err(|_| timeout)?.map_err(redact_reqwest)?;
             let Some(chunk) = chunk else { break };
             output.check_cancelled()?;
             for byte in chunk {
@@ -556,5 +637,42 @@ impl ResponsesHttpExecution {
             &fields,
             Some(elapsed.as_secs_f64()),
         );
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn image_upload_aborts_if_revoked_during_chunk_copy() {
+        let checks = AtomicUsize::new(0);
+        let upload = gated_image_chunks(
+            vec![7; IMAGE_UPLOAD_CHUNK_BYTES + 1],
+            Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) < 3),
+        );
+        tokio::pin!(upload);
+        assert_eq!(
+            upload.next().await,
+            Some(Ok(vec![7; IMAGE_UPLOAD_CHUNK_BYTES])),
+        );
+        assert_eq!(upload.next().await, Some(Err(LlmError::Cancelled)));
+        assert!(upload.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn admitted_image_upload_preserves_the_exact_body() {
+        let mut body = vec![7; IMAGE_UPLOAD_CHUNK_BYTES];
+        body.extend_from_slice(&[8, 9]);
+        let upload = gated_image_chunks(body.clone(), Arc::new(|| true));
+        let chunks: Vec<_> = upload.collect().await;
+        let streamed = chunks
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .concat();
+        assert_eq!(streamed, body);
     }
 }

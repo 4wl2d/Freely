@@ -12,6 +12,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Handle;
 use windows::Win32::Foundation::HWND;
 
@@ -23,6 +24,7 @@ pub(super) struct ScreenControls {
     automatic: bool,
     review: ReviewAction,
     revision: u64,
+    pending_approval: Option<VisualSnapshotId>,
     source: Option<WindowsScreenSource>,
     source_label: Option<String>,
     preview: Option<ReviewedFrame>,
@@ -81,6 +83,10 @@ impl ScreenControls {
         self.open || self.picking
     }
 
+    fn accepts_approval(&self, revision: u64, reviewed: VisualSnapshotId) -> bool {
+        self.open && self.revision == revision && self.pending_approval == Some(reviewed)
+    }
+
     pub(super) fn begin_retry(&mut self, generation: GenerationId, window: &mut Window) {
         if let Some(image) = self.retire() {
             let _ = window.drop_image(image);
@@ -95,6 +101,7 @@ impl ScreenControls {
         self.preparing = false;
         self.automatic = false;
         self.review = ReviewAction::Question;
+        self.pending_approval = None;
         self.source = None;
         self.source_label = None;
         self.region = None;
@@ -203,7 +210,7 @@ impl SetupWindow {
             return;
         };
         let state = &mut live.screen_control;
-        if state.picking || !state.open {
+        if state.picking || !state.open || state.pending_approval.is_some() {
             return;
         }
         if matches!(state.review, ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation))
@@ -278,6 +285,9 @@ impl SetupWindow {
             return;
         };
         let state = &mut live.screen_control;
+        if state.pending_approval.is_some() {
+            return;
+        }
         let Some(source) = state.source.clone() else {
             return;
         };
@@ -418,6 +428,7 @@ impl SetupWindow {
             .desktop
             .as_mut()
             .and_then(|desktop| desktop.meeting.as_mut())
+            .filter(|live| live.meeting.supports_automatic_screen())
             .map(|live| &mut live.screen_control)
         {
             if state.open
@@ -452,10 +463,14 @@ impl SetupWindow {
         else {
             return;
         };
+        if action != ReviewAction::Question && !live.meeting.supports_automatic_screen() {
+            return;
+        }
         let state = &mut live.screen_control;
         let Some(preview) = state.preview.as_ref().filter(|preview| {
             state.open
                 && state.region.is_none()
+                && state.pending_approval.is_none()
                 && preview.frame.id == reviewed
                 && state.review == action
         }) else {
@@ -477,25 +492,78 @@ impl SetupWindow {
             ReviewAction::Retry(generation) => ScreenApproval::Retry(generation),
             ReviewAction::Automatic => ScreenApproval::Automatic,
         };
-        let result = live
-            .meeting
-            .confirm_screen(&preview.frame, approval, &desktop.runtime);
+        let result = live.meeting.confirm_screen(
+            &preview.frame,
+            approval,
+            state.source.as_ref(),
+            &desktop.runtime,
+        );
         state.forget_preview(window);
-        if result.is_ok() {
-            state.open = false;
-            state.automatic = action == ReviewAction::Automatic;
-            state.review = ReviewAction::Question;
-            state.notice = None;
-        } else {
-            live.meeting.revoke_screen(&desktop.runtime);
-            state.source = None;
-            state.source_label = None;
-            state.notice = Some(match action {
-                ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation) => {
-                    Notice::RetryChanged
-                }
-                _ => Notice::Stale,
-            });
+        match result {
+            Ok(None) => {
+                state.open = false;
+                state.automatic = action == ReviewAction::Automatic;
+                state.review = ReviewAction::Question;
+                state.notice = None;
+            }
+            Ok(Some(reply)) => {
+                state.pending_approval = Some(reviewed);
+                state.notice = None;
+                let revision = state.revision;
+                let owner = Arc::downgrade(&live.meeting);
+                let handle = self.window;
+                cx.spawn(async move |this, cx| {
+                    let deadline = cx.background_executor().timer(Duration::from_secs(2));
+                    let accepted = tokio::select! {
+                        biased;
+                        receipt = reply => matches!(receipt, Ok(true)),
+                        _ = deadline => false,
+                    };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            let visible = !this.display_ui_hidden() && !this.native_dialog_open();
+                            let Some(desktop) = this.desktop.as_mut() else {
+                                return;
+                            };
+                            let Some(live) = desktop.meeting.as_mut().filter(|live| {
+                                std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting))
+                                    && live.screen_control.accepts_approval(revision, reviewed)
+                            }) else {
+                                return;
+                            };
+                            let state = &mut live.screen_control;
+                            let may_finish =
+                                visible && !live.confirm_end && active(live.status.phase);
+                            if accepted && may_finish {
+                                state.pending_approval = None;
+                                state.open = false;
+                            } else {
+                                live.meeting.revoke_screen(&desktop.runtime);
+                                if let Some(image) = state.clear_source_for_review() {
+                                    let _ = window.drop_image(image);
+                                }
+                                state.open = may_finish;
+                                state.notice = may_finish.then_some(Notice::Stale);
+                            }
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
+            }
+            Err(_) => {
+                live.meeting.revoke_screen(&desktop.runtime);
+                state.source = None;
+                state.source_label = None;
+                state.notice = Some(match action {
+                    ReviewAction::Retry(generation)
+                        if !live.meeting.can_retry_screen(generation) =>
+                    {
+                        Notice::RetryChanged
+                    }
+                    _ => Notice::Stale,
+                });
+            }
         }
         cx.notify();
     }
@@ -579,6 +647,10 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
             "{} · {}", style.t("Selected source", "Выбранный источник"), label))))
         .when(state.picking, |card| card.child(style.muted(style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
         .when(state.preparing, |card| card.child(style.muted(style.t("Preparing preview…", "Готовим предпросмотр…"))))
+        .when(state.pending_approval.is_some(), |card| card.child(style.muted(style.t(
+            "Waiting for the meeting to accept this frame…",
+            "Ожидаем подтверждения кадра от сессии…",
+        ))))
         .when_some(state.notice, |card, notice| card.child(style.muted(match notice {
             Notice::Picker => style.t("Could not open the Windows source picker.", "Не удалось открыть выбор источника Windows."),
             Notice::Preview => style.t("Could not preview the source. Choose it again.", "Не удалось показать кадр. Выберите источник снова."),
@@ -606,7 +678,7 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                             false, SetupWindow::edit_screen_region))
                         .child(style.window_control(cx, "screen-send-once", label, true,
                             move |view, window, cx| view.apply_screen_approval(reviewed, action, window, cx)))
-                        .when(action == ReviewAction::Question, |card| card.child(style.control(
+                        .when(action == ReviewAction::Question && live.meeting.supports_automatic_screen(), |card| card.child(style.control(
                             cx, "screen-auto-review",
                             style.t("Automatic screen context", "Автоматический контекст экрана"),
                             false, SetupWindow::review_automatic_screen)))
@@ -640,7 +712,7 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                     false, SetupWindow::back_to_screen_preview))
         })
         .child(div().flex().flex_wrap().gap_2()
-            .when(!state.picking, |controls| {
+            .when(!state.picking && state.pending_approval.is_none(), |controls| {
                 controls.child(style.window_control(cx, "screen-source-choose",
                     style.t("Choose window or display", "Выбрать окно или дисплей"),
                     false, SetupWindow::choose_screen_source))
@@ -652,6 +724,22 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_review_cannot_accept_an_old_approval_receipt() {
+        let reviewed = VisualSnapshotId::new();
+        let mut state = ScreenControls {
+            open: true,
+            revision: 3,
+            pending_approval: Some(reviewed),
+            ..ScreenControls::default()
+        };
+        assert!(state.accepts_approval(3, reviewed));
+        assert!(!state.accepts_approval(3, VisualSnapshotId::new()));
+        state.clear_source_for_review();
+        assert!(state.open);
+        assert!(!state.accepts_approval(3, reviewed));
+    }
 
     #[test]
     fn a_replacement_source_keeps_the_retry_intent_until_the_picker_closes() {

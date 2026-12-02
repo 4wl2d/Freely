@@ -25,6 +25,7 @@ use freely_storage::{
 use freely_stt::{SingleModelWorker, SpeechEngine};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::OnceCell;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -321,12 +322,7 @@ impl Meeting {
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
         let _runtime = runtime.enter();
-        if !self.power.ready()
-            || !matches!(
-                self.coordinator.phase(),
-                SessionPhase::Running | SessionPhase::Recovering
-            )
-        {
+        if !self.screen_request_ready() {
             return Err(ScreenContextError::Stale);
         }
         if matches!(approval, ScreenApproval::Retry(generation) if !self.can_retry_screen(generation))
@@ -363,6 +359,49 @@ impl Meeting {
             ScreenApproval::Automatic => {}
         }
         Ok(())
+    }
+
+    /// Apply one reviewed panel frame to the frozen child route and ask with it.
+    pub fn submit_owned_screen_question(
+        &self,
+        preview: ScreenPreview,
+        remaining: Duration,
+        available: Arc<dyn Fn() -> bool + Send + Sync>,
+        question: &str,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ScreenContextError> {
+        let _runtime = runtime.enter();
+        if !self.screen_request_ready() {
+            return Err(ScreenContextError::Stale);
+        }
+        let scope = self
+            .screen
+            .stage_owned_frame(preview, remaining, Arc::clone(&available))?;
+        let selection = self.coordinator.prepare_screen_selection(Some(scope));
+        if !self.coordinator.commit_screen_intent(selection) {
+            self.revoke_screen(runtime);
+            return Err(ScreenContextError::Stale);
+        }
+        let consent = self
+            .coordinator
+            .prepare_screen_consent(ScreenContextMode::Manual);
+        if !self.coordinator.commit_screen_intent(consent)
+            || !self.screen_request_ready()
+            || !available()
+        {
+            self.revoke_screen(runtime);
+            return Err(ScreenContextError::Stale);
+        }
+        self.coordinator.answer_now(question, true, false);
+        Ok(())
+    }
+
+    fn screen_request_ready(&self) -> bool {
+        self.power.ready()
+            && matches!(
+                self.coordinator.phase(),
+                SessionPhase::Running | SessionPhase::Recovering
+            )
     }
 
     pub fn revoke_screen(&self, runtime: &tokio::runtime::Handle) {
