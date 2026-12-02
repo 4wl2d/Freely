@@ -120,6 +120,15 @@ jobs:
         shell: pwsh
         run: ./script/windows/Initialize-WhisperBuild.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -ExportToGitHub
 
+      - name: Test Windows candidate package identity with synthetic files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./script/windows/Test-InstalledCandidateBinding.ps1
+
+      - name: Test offline audit of release evidence
+        if: matrix.runner == 'macos-15'
+        run: python3 -m unittest discover -s script -p test_verify_release_set.py
+
       - name: Check formatting
         run: cargo fmt --all --check
 
