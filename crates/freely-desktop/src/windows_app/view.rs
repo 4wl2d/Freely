@@ -2974,9 +2974,11 @@ fn render_compact_meeting(
             .t("Stopping cloud audio…", "Останавливаем отправку звука…")
             .to_owned()
     } else if live.cloud_speech_revoked {
-        style
-            .t("Cloud audio stopped", "Отправка звука остановлена")
-            .to_owned()
+        format!(
+            "{} · {}",
+            style.t("Cloud audio stopped", "Отправка звука остановлена"),
+            style.meeting_phase(status),
+        )
     } else if live.cloud_speech_active {
         format!(
             "{} · {}",
@@ -3098,18 +3100,26 @@ fn render_compact_meeting(
                     style.t("Expand", "Развернуть"),
                     false,
                 ))
-                .when(
-                    live.cloud_speech_active && !live.cloud_speech_revocation_pending,
-                    |actions| {
-                        actions.child(style.control(
-                            cx,
-                            "compact-revoke-cloud-speech",
-                            style.t("Stop cloud audio", "Отключить облако"),
-                            false,
-                            SetupWindow::revoke_cloud_speech,
-                        ))
-                    },
-                )
+                .when(live.can_revoke_cloud_speech(), |actions| {
+                    let label = style.t("Stop cloud audio", "Отключить облако");
+                    actions.child(
+                        style
+                            .control(
+                                cx,
+                                "compact-revoke-cloud-speech",
+                                label,
+                                false,
+                                SetupWindow::revoke_cloud_speech,
+                            )
+                            .when_some(accessibility, |button, frame| {
+                                button.relative().child(frame.marker(
+                                    AccessibilityTarget::RevokeCloudSpeech,
+                                    label.into(),
+                                    None,
+                                ))
+                            }),
+                    )
+                })
                 .child(style.meeting_panel_button(
                     cx,
                     accessibility,
@@ -3204,10 +3214,15 @@ fn render_meeting(
         return render_end_confirmation(live, accessibility, style, cx);
     }
     let status = &live.status;
-    let pause_label = if status.phase == SessionPhase::Paused {
-        style.t("Resume", "Продолжить")
+    let cloud_status = if live.cloud_speech_revoked {
+        Some(style.t(
+            "Cloud audio stopped. Start a new meeting to share audio again.",
+            "Отправка звука остановлена. Чтобы снова отправлять звук, начните новую встречу.",
+        ))
+    } else if live.cloud_speech_revocation_pending {
+        Some(style.t("Stopping cloud audio…", "Останавливаем отправку звука…"))
     } else {
-        style.t("Pause", "Пауза")
+        None
     };
     div()
         .flex()
@@ -3256,37 +3271,43 @@ fn render_meeting(
         .when(screen_context::active(status.phase), |panel| {
             panel.child(screen_context::render(live, style, cx))
         })
-        .when(live.cloud_speech_revoked, |panel| {
-            panel.child(style.muted(style.t(
-                "Cloud audio stopped. Start a new meeting to share audio again.",
-                "Отправка звука остановлена. Чтобы снова отправлять звук, начните новую встречу.",
-            )))
+        .when_some(cloud_status, |panel, label| {
+            panel.child(style.muted(label).when_some(accessibility, |row, frame| {
+                row.relative().child(frame.marker(
+                    AccessibilityTarget::CloudSpeechStatus,
+                    label.into(),
+                    None,
+                ))
+            }))
         })
-        .when(live.cloud_speech_revocation_pending, |panel| {
+        .when(live.can_revoke_cloud_speech(), |panel| {
+            let label = style.t("Stop sending audio", "Остановить отправку звука");
             panel.child(
-                style.muted(style.t("Stopping cloud audio…", "Останавливаем отправку звука…")),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(style.muted(style.t("Cloud transcription", "Облачная расшифровка")))
+                    .child(
+                        style
+                            .control(
+                                cx,
+                                "revoke-cloud-speech",
+                                label,
+                                false,
+                                SetupWindow::revoke_cloud_speech,
+                            )
+                            .when_some(accessibility, |button, frame| {
+                                button.relative().child(frame.marker(
+                                    AccessibilityTarget::RevokeCloudSpeech,
+                                    label.into(),
+                                    None,
+                                ))
+                            }),
+                    ),
             )
         })
-        .when(
-            live.cloud_speech_active && !live.cloud_speech_revocation_pending,
-            |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(style.muted(style.t("Cloud transcription", "Облачная расшифровка")))
-                        .child(style.control(
-                            cx,
-                            "revoke-cloud-speech",
-                            style.t("Stop sending audio", "Остановить отправку звука"),
-                            false,
-                            SetupWindow::revoke_cloud_speech,
-                        )),
-                )
-            },
-        )
         .child(render_answer(live, accessibility, style, cx))
         .when_some(view.next_answer_language(), |panel, (session, saved)| {
             panel.child(render_answer_language(
@@ -3335,20 +3356,24 @@ fn render_meeting(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .when(
-                    !live.cloud_speech_revoked
-                        && !live.cloud_speech_revocation_pending
-                        && matches!(status.phase, SessionPhase::Running | SessionPhase::Paused),
-                    |actions| {
-                        actions.child(style.control(
-                            cx,
-                            "pause",
-                            pause_label,
-                            false,
-                            SetupWindow::toggle_pause,
-                        ))
-                    },
-                )
+                .when_some(live.pause_control_phase(), |actions, phase| {
+                    let (target, label) = if phase == SessionPhase::Paused {
+                        (
+                            AccessibilityTarget::ResumeMeeting,
+                            style.t("Resume", "Продолжить"),
+                        )
+                    } else {
+                        (AccessibilityTarget::PauseMeeting, style.t("Pause", "Пауза"))
+                    };
+                    actions.child(style.meeting_panel_button(
+                        cx,
+                        accessibility,
+                        target,
+                        "pause",
+                        label,
+                        false,
+                    ))
+                })
                 .children(AudioSource::ALL.into_iter().filter_map(|source| {
                     let session_id = live.failed_source_session(source)?;
                     let (id, label, target) = match source {

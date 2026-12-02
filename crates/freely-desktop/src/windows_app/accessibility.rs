@@ -1,5 +1,5 @@
 use super::settings_window::Section;
-use super::{AnswerLanguageOwner, MeetingFile, SetupWindow, WhisperLanguageSelection};
+use super::{AnswerLanguageOwner, Meeting, MeetingFile, SetupWindow, WhisperLanguageSelection};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     TreeId, TreeInfo, TreeUpdate,
@@ -81,6 +81,10 @@ pub(super) enum Target {
     ExpandMeeting,
     CollapseMeeting,
     OfferEndMeeting,
+    PauseMeeting,
+    ResumeMeeting,
+    RevokeCloudSpeech,
+    CloudSpeechStatus,
     ChooseLocalParakeet,
     ChooseLocalWhisperFast,
     ChooseLocalWhisperQuality,
@@ -144,6 +148,10 @@ impl Target {
         Self::ExpandMeeting,
         Self::CollapseMeeting,
         Self::OfferEndMeeting,
+        Self::PauseMeeting,
+        Self::ResumeMeeting,
+        Self::RevokeCloudSpeech,
+        Self::CloudSpeechStatus,
         Self::ChooseLocalParakeet,
         Self::ChooseLocalWhisperFast,
         Self::ChooseLocalWhisperQuality,
@@ -170,7 +178,12 @@ impl Target {
     fn meeting_panel_button(self) -> bool {
         matches!(
             self,
-            Self::ExpandMeeting | Self::CollapseMeeting | Self::OfferEndMeeting
+            Self::ExpandMeeting
+                | Self::CollapseMeeting
+                | Self::OfferEndMeeting
+                | Self::PauseMeeting
+                | Self::ResumeMeeting
+                | Self::RevokeCloudSpeech
         )
     }
 
@@ -265,12 +278,42 @@ impl From<QuickAction> for Target {
     }
 }
 
+#[derive(Clone)]
+enum MeetingIdentity {
+    Session(Uuid),
+    // The worker can cancel cloud startup before assigning a session ID.
+    StartingCloud(std::sync::Weak<Meeting>),
+}
+
+impl MeetingIdentity {
+    fn session(&self) -> Option<Uuid> {
+        match self {
+            Self::Session(session) => Some(*session),
+            Self::StartingCloud(_) => None,
+        }
+    }
+}
+
+impl PartialEq for MeetingIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Session(old), Self::Session(new)) => old == new,
+            (Self::StartingCloud(old), Self::StartingCloud(new)) => old.ptr_eq(new),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MeetingIdentity {}
+
 #[derive(Clone, PartialEq, Eq)]
 struct MeetingScope {
-    session: Uuid,
+    identity: MeetingIdentity,
     compact: bool,
     can_invoke: bool,
     can_control_panel: bool,
+    pause_phase: Option<SessionPhase>,
+    cloud_revoke_phase: Option<SessionPhase>,
     prepare_display_privacy: bool,
     retry_microphone: bool,
     retry_system_audio: bool,
@@ -282,9 +325,17 @@ impl MeetingScope {
     fn allows_panel_button(&self, target: Target) -> bool {
         self.can_control_panel
             && match target {
+                Target::RevokeCloudSpeech => self.cloud_revoke_phase.is_some(),
+                _ if self.identity.session().is_none() => false,
                 Target::ExpandMeeting => self.compact,
                 Target::CollapseMeeting => !self.compact,
                 Target::OfferEndMeeting => true,
+                Target::PauseMeeting => {
+                    !self.compact && self.pause_phase == Some(SessionPhase::Running)
+                }
+                Target::ResumeMeeting => {
+                    !self.compact && self.pause_phase == Some(SessionPhase::Paused)
+                }
                 _ => false,
             }
     }
@@ -403,9 +454,11 @@ impl Published {
         };
         let same_generation = match (&self.scope, &scope) {
             (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => {
-                old.session == new.session
+                old.identity == new.identity
                     && old.compact == new.compact
                     && old.can_control_panel == new.can_control_panel
+                    && old.pause_phase == new.pause_phase
+                    && old.cloud_revoke_phase == new.cloud_revoke_phase
                     && old.retry_microphone == new.retry_microphone
                     && old.retry_system_audio == new.retry_system_audio
                     && old.next_answer_language == new.next_answer_language
@@ -446,6 +499,7 @@ impl Published {
                     | Target::WindowFeedback
                     | Target::NextAnswerLanguageStatus
                     | Target::WhisperLanguageStatus
+                    | Target::CloudSpeechStatus
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
@@ -471,6 +525,7 @@ impl Published {
                         | Target::WindowFeedback
                         | Target::NextAnswerLanguageStatus
                         | Target::WhisperLanguageStatus
+                        | Target::CloudSpeechStatus
                         | Target::DiagnosticReportStatus
                 ) {
                     node.set_live(Live::Polite);
@@ -526,30 +581,30 @@ impl Published {
             .0;
         match (self.scope.as_ref()?, current) {
             (Scope::Meeting(previous), Scope::Meeting(current))
-                if current.session == previous.session =>
+                if current.identity == previous.identity =>
             {
                 if item.meeting_panel_button() {
                     return (previous.compact == current.compact
                         && previous.allows_panel_button(item)
-                        && current.allows_panel_button(item))
-                    .then_some(Invocation::MeetingPanel(item));
+                        && current.allows_panel_button(item)
+                        && (item != Target::RevokeCloudSpeech
+                            || previous.cloud_revoke_phase == current.cloud_revoke_phase))
+                        .then_some(Invocation::MeetingPanel(item));
                 }
+                let session = current.identity.session()?;
                 if item == Target::PrepareDisplayPrivacy {
                     return (current.prepare_display_privacy && previous.prepare_display_privacy)
                         .then_some(Invocation::Setup(item));
                 }
                 if let Some(source) = item.retry_source() {
                     return (current.can_retry_source(source) && previous.can_retry_source(source))
-                        .then_some(Invocation::ResumeFailedSource {
-                            session: current.session,
-                            source,
-                        });
+                        .then_some(Invocation::ResumeFailedSource { session, source });
                 }
                 if let Some(selected) = item.next_answer_language() {
                     let expected = current.next_answer_language.as_ref()?;
                     return (previous.next_answer_language.as_ref() == Some(expected)).then(|| {
                         Invocation::AnswerLanguage {
-                            owner: AnswerLanguageOwner::Meeting(current.session),
+                            owner: AnswerLanguageOwner::Meeting(session),
                             expected: expected.clone(),
                             selected,
                         }
@@ -559,7 +614,7 @@ impl Published {
                     let expected = current.next_whisper_language.as_ref()?;
                     return (previous.next_whisper_language.as_ref() == Some(expected)).then(
                         || Invocation::NextWhisperLanguage {
-                            session: current.session,
+                            session,
                             expected: expected.clone(),
                             selected,
                         },
@@ -799,10 +854,27 @@ impl SetupWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            target,
+            Target::PauseMeeting | Target::ResumeMeeting | Target::RevokeCloudSpeech
+        ) && (!self.primary_window(window)
+            || self.display_ui_hidden()
+            || self.native_dialog_open()
+            || self.settings_window.is_some()
+            || self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming))
+        {
+            return;
+        }
         match target {
             Target::ExpandMeeting => self.expand_meeting(window, cx),
             Target::CollapseMeeting => self.collapse_meeting(window, cx),
             Target::OfferEndMeeting => self.offer_end(window, cx),
+            Target::PauseMeeting => self.pause_or_resume(SessionPhase::Running),
+            Target::ResumeMeeting => self.pause_or_resume(SessionPhase::Paused),
+            Target::RevokeCloudSpeech => self.revoke_cloud_speech(cx),
             _ => {}
         }
     }
@@ -854,17 +926,28 @@ impl SetupWindow {
         if live.saving {
             return None;
         }
+        let identity = match live.status.session_id {
+            Some(session) => MeetingIdentity::Session(session),
+            None if live.cloud_speech_active || live.cloud_speech_revoked => {
+                MeetingIdentity::StartingCloud(std::sync::Arc::downgrade(&live.meeting))
+            }
+            None => return None,
+        };
+        let established = identity.session().is_some();
         Some(Scope::Meeting(MeetingScope {
-            session: live.status.session_id?,
+            identity,
             compact: live.is_compact(),
             can_control_panel: !desktop.stopping && !self.native_dialog_open(),
-            can_invoke: live.has_answers
+            pause_phase: live.pause_control_phase(),
+            cloud_revoke_phase: live.can_revoke_cloud_speech().then_some(live.status.phase),
+            can_invoke: established
+                && live.has_answers
                 && matches!(
                     live.status.phase,
                     SessionPhase::Running | SessionPhase::Recovering
                 )
                 && !live.screen_control.blocks_questions(),
-            prepare_display_privacy: self.primary_privacy_control_visible(),
+            prepare_display_privacy: established && self.primary_privacy_control_visible(),
             retry_microphone: live.failed_source_session(AudioSource::LocalUser).is_some(),
             retry_system_audio: live
                 .failed_source_session(AudioSource::SystemAudio)
@@ -966,10 +1049,12 @@ mod tests {
     #[test]
     fn remembered_uia_action_cannot_invoke_after_hide_or_session_change() {
         let meeting = MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             compact: false,
             can_invoke: true,
             can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
@@ -995,7 +1080,7 @@ mod tests {
         let action = Target::Hint.id(published.generation);
         assert_eq!(published.invoke(action, &scope), invoke_hint);
         let new_scope = Scope::Meeting(MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             ..meeting
         });
         assert_eq!(published.invoke(action, &new_scope), None);
@@ -1023,10 +1108,12 @@ mod tests {
     #[test]
     fn meeting_panel_buttons_follow_the_current_layout_and_session() {
         let meeting = MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             compact: true,
             can_invoke: false,
             can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
@@ -1043,7 +1130,7 @@ mod tests {
             ..meeting.clone()
         });
         let other_meeting = Scope::Meeting(MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             ..meeting
         });
         let end_dialog = Scope::EndDialog {
@@ -1076,12 +1163,132 @@ mod tests {
     }
 
     #[test]
-    fn source_retry_uia_only_invokes_the_current_failed_source() {
-        let meeting = MeetingScope {
-            session: Uuid::new_v4(),
+    fn live_pause_and_resume_use_distinct_phase_bound_ui_actions() {
+        let running = MeetingScope {
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             compact: false,
             can_invoke: false,
             can_control_panel: true,
+            pause_phase: Some(SessionPhase::Running),
+            cloud_revoke_phase: None,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+            next_whisper_language: None,
+        };
+        let paused = Scope::Meeting(MeetingScope {
+            pause_phase: Some(SessionPhase::Paused),
+            ..running.clone()
+        });
+        let running = Scope::Meeting(running);
+        let bounds = Rect::new(1., 2., 80., 24.);
+        let mut published = Published::default();
+        published.update(
+            Some(running.clone()),
+            one_sample(Target::PauseMeeting, "Pause", bounds),
+        );
+        let pause = Target::PauseMeeting.id(published.generation);
+        assert_eq!(
+            published.invoke(pause, &running),
+            Some(Invocation::MeetingPanel(Target::PauseMeeting))
+        );
+        assert_eq!(published.invoke(pause, &paused), None);
+
+        published.update(
+            Some(paused.clone()),
+            one_sample(Target::ResumeMeeting, "Resume", bounds),
+        );
+        let resume = Target::ResumeMeeting.id(published.generation);
+        assert_eq!(
+            published.invoke(resume, &paused),
+            Some(Invocation::MeetingPanel(Target::ResumeMeeting))
+        );
+        assert_eq!(published.invoke(resume, &running), None);
+
+        published.update(
+            Some(running.clone()),
+            one_sample(Target::PauseMeeting, "Pause", bounds),
+        );
+        assert_eq!(published.invoke(pause, &running), None);
+    }
+
+    #[test]
+    fn stop_cloud_audio_tracks_starting_owner_and_retires_with_layout_phase_or_pending() {
+        let worker = Meeting::surface_fixture();
+        let other_worker = Meeting::surface_fixture();
+        let preparing = MeetingScope {
+            identity: MeetingIdentity::StartingCloud(Arc::downgrade(&worker)),
+            compact: true,
+            can_invoke: false,
+            can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: Some(SessionPhase::Preparing),
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+            next_whisper_language: None,
+        };
+        assert!(!preparing.allows_panel_button(Target::ExpandMeeting));
+        let preparing_scope = Scope::Meeting(preparing.clone());
+        let other = Scope::Meeting(MeetingScope {
+            identity: MeetingIdentity::StartingCloud(Arc::downgrade(&other_worker)),
+            ..preparing.clone()
+        });
+        let recovering = MeetingScope {
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
+            cloud_revoke_phase: Some(SessionPhase::Recovering),
+            ..preparing
+        };
+        let compact = Scope::Meeting(recovering.clone());
+        let expanded = Scope::Meeting(MeetingScope {
+            compact: false,
+            ..recovering.clone()
+        });
+        let running = Scope::Meeting(MeetingScope {
+            cloud_revoke_phase: Some(SessionPhase::Running),
+            ..recovering.clone()
+        });
+        let pending = Scope::Meeting(MeetingScope {
+            cloud_revoke_phase: None,
+            ..recovering
+        });
+        let target = Target::RevokeCloudSpeech;
+        let samples = || one_sample(target, "Stop cloud audio", Rect::new(1., 2., 160., 24.));
+        let mut published = Published::default();
+        published.update(Some(preparing_scope.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &preparing_scope),
+            Some(Invocation::MeetingPanel(target))
+        );
+        assert_eq!(published.invoke(id, &other), None);
+        assert_eq!(published.invoke(id, &compact), None);
+
+        published.update(Some(compact.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &compact),
+            Some(Invocation::MeetingPanel(target))
+        );
+        for stale in [&expanded, &running, &pending] {
+            assert_eq!(published.invoke(id, stale), None);
+        }
+        published.update(Some(pending), empty_samples());
+        published.update(Some(compact.clone()), samples());
+        assert_eq!(published.invoke(id, &compact), None);
+    }
+
+    #[test]
+    fn source_retry_uia_only_invokes_the_current_failed_source() {
+        let meeting = MeetingScope {
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
+            compact: false,
+            can_invoke: false,
+            can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: true,
@@ -1106,7 +1313,7 @@ mod tests {
         assert_eq!(
             published.invoke(id, &scope),
             Some(Invocation::ResumeFailedSource {
-                session: meeting.session,
+                session: meeting.identity.session().unwrap(),
                 source: AudioSource::SystemAudio,
             })
         );
@@ -1115,7 +1322,7 @@ mod tests {
             published.invoke(
                 id,
                 &Scope::Meeting(MeetingScope {
-                    session: Uuid::new_v4(),
+                    identity: MeetingIdentity::Session(Uuid::new_v4()),
                     ..meeting
                 }),
             ),
@@ -1130,10 +1337,12 @@ mod tests {
     #[test]
     fn next_answer_language_invoke_expires_with_the_session_or_rendered_choice() {
         let meeting = MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             compact: false,
             can_invoke: false,
             can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
@@ -1155,14 +1364,14 @@ mod tests {
         assert_eq!(
             published.invoke(id, &visible),
             Some(Invocation::AnswerLanguage {
-                owner: AnswerLanguageOwner::Meeting(meeting.session),
+                owner: AnswerLanguageOwner::Meeting(meeting.identity.session().unwrap()),
                 expected: "English".into(),
                 selected: "Russian",
             }),
         );
 
         let other = Scope::Meeting(MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             ..meeting.clone()
         });
         let closed = Scope::Meeting(MeetingScope {
@@ -1194,10 +1403,12 @@ mod tests {
             language: "en-US".into(),
         };
         let meeting = MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             compact: false,
             can_invoke: false,
             can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
@@ -1219,7 +1430,7 @@ mod tests {
         assert_eq!(
             published.invoke(id, &visible),
             Some(Invocation::NextWhisperLanguage {
-                session: meeting.session,
+                session: meeting.identity.session().unwrap(),
                 expected: selection.clone(),
                 selected: "ru",
             }),
@@ -1232,7 +1443,7 @@ mod tests {
             ..meeting.clone()
         });
         let other = Scope::Meeting(MeetingScope {
-            session: Uuid::new_v4(),
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
             ..meeting.clone()
         });
         let ineligible = Scope::Meeting(MeetingScope {

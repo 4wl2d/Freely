@@ -593,6 +593,23 @@ impl LiveMeeting {
         !self.expanded && !self.confirm_end
     }
 
+    fn pause_control_phase(&self) -> Option<SessionPhase> {
+        (self.expanded
+            && !self.confirm_end
+            && !self.saving
+            && !self.cloud_speech_revoked
+            && !self.cloud_speech_revocation_pending
+            && matches!(
+                self.status.phase,
+                SessionPhase::Running | SessionPhase::Paused
+            ))
+        .then_some(self.status.phase)
+    }
+
+    fn can_revoke_cloud_speech(&self) -> bool {
+        self.cloud_speech_active && !self.cloud_speech_revocation_pending
+    }
+
     fn failed_source_session(&self, source: AudioSource) -> Option<Uuid> {
         if !self.expanded
             || self.confirm_end
@@ -2458,16 +2475,18 @@ impl SetupWindow {
         cx.notify();
     }
 
-    fn toggle_pause(&mut self, _: &mut Context<Self>) {
-        if let Some(desktop) = self.desktop.as_ref() {
-            if let Some(active) = desktop.meeting.as_ref().filter(|active| {
-                !active.cloud_speech_revoked && !active.cloud_speech_revocation_pending
-            }) {
-                active.meeting.pause_or_resume(
-                    &desktop.runtime,
-                    active.status.phase == SessionPhase::Paused,
-                );
-            }
+    fn pause_or_resume(&mut self, expected: SessionPhase) {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| !desktop.stopping) else {
+            return;
+        };
+        if let Some(active) = desktop
+            .meeting
+            .as_ref()
+            .filter(|active| active.pause_control_phase() == Some(expected))
+        {
+            active
+                .meeting
+                .pause_or_resume(&desktop.runtime, expected == SessionPhase::Paused);
         }
     }
 
@@ -2496,7 +2515,7 @@ impl SetupWindow {
         let Some(active) = desktop
             .meeting
             .as_mut()
-            .filter(|active| active.cloud_speech_active && !active.cloud_speech_revocation_pending)
+            .filter(|active| active.can_revoke_cloud_speech())
         else {
             return;
         };
