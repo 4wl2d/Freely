@@ -547,6 +547,14 @@ struct LiveMeeting {
 }
 
 impl LiveMeeting {
+    fn cloud_speech_start_failed(&self, status: &SessionStatusSlice) -> bool {
+        self.cloud_speech_active
+            && status.phase == SessionPhase::Idle
+            && status.session_id.is_none()
+            && !status.capture_started
+            && status.error.is_some()
+    }
+
     fn can_control_answer(&self) -> bool {
         self.has_answers
             && !self.confirm_end
@@ -1721,6 +1729,14 @@ impl SetupWindow {
             confirm_end: false,
             saving: false,
         });
+        if desktop
+            .meeting
+            .as_ref()
+            .is_some_and(|live| live.cloud_speech_start_failed(&live.status))
+        {
+            self.end_meeting(cx);
+            return;
+        }
         if let Some(owner) = &mut self.display_share {
             owner.note_meeting_started();
         }
@@ -1751,6 +1767,13 @@ impl SetupWindow {
                         return false;
                     };
                     if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
+                        return false;
+                    }
+                    if live.cloud_speech_start_failed(&status) {
+                        if !this.display_ui_hidden() {
+                            window.resize(this.expanded_size);
+                        }
+                        this.end_meeting(cx);
                         return false;
                     }
                     if status.capture_started {

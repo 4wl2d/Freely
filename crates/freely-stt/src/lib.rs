@@ -29,7 +29,7 @@ pub struct SpeechHypothesis {
     pub processing_ms: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Error)]
 #[serde(rename_all = "camelCase")]
 pub enum CloudSpeechError {
     #[error("The cloud speech configuration is invalid. Check the region, model and language.")]

@@ -8,6 +8,7 @@ use freely_core::{
     SessionEpoch, SessionPhase, SourceStatus, TokenUsage, TranscriptFinality, TranscriptLimits,
     TranscriptSegment,
 };
+use freely_stt::CloudSpeechError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -22,6 +23,7 @@ const MAX_ANSWER_TEXT_BYTES: usize = 128 * 1_024;
 #[derive(Serialize, Deserialize)]
 pub(super) enum Observation {
     CloudSpeechPrepared,
+    CloudSpeechPreparationFailed(CloudSpeechError),
     Status(StatusObservation),
     Transcript(TranscriptObservation),
     Answer(AnswerObservation),

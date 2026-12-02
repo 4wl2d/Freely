@@ -18,6 +18,7 @@ use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, SystemAudioScope,
 };
+use freely_stt::CloudSpeechError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -272,7 +273,13 @@ impl IsolatedMeeting {
         owner
             .await
             .map_err(|_| UnconfirmedRetirement)?
-            .map_err(|_| anyhow!("The Windows meeting did not acknowledge a clean end."))
+            .map_err(|error| {
+                if error.is::<CloudSpeechError>() {
+                    error
+                } else {
+                    anyhow!("The Windows meeting did not acknowledge a clean end.")
+                }
+            })
     }
 }
 
@@ -351,6 +358,14 @@ async fn supervise(
             publish_revoked(slices);
             Ok(())
         }
+        Ok(SessionCompletion::CloudSpeechPreparationFailed(error)) => {
+            force_and_confirm_retirement(&process).await;
+            slices.session_status.send_replace(SessionStatusSlice {
+                error: Some(error.to_string()),
+                ..SessionStatusSlice::default()
+            });
+            Err(error.into())
+        }
         Err(error) => {
             mark_disconnected(slices);
             force_and_confirm_retirement(&process).await;
@@ -365,6 +380,7 @@ async fn supervise(
 enum SessionCompletion {
     CancelledBeforeStart(Instant),
     RevokedBeforeStart,
+    CloudSpeechPreparationFailed(CloudSpeechError),
     Ended(StatusObservation),
 }
 
@@ -446,16 +462,9 @@ async fn run_owned(
                 },
             )
             .await?;
-            ensure!(
-                matches!(
-                    read_frame(&mut reader, COMMAND_BYTES).await?,
-                    Some(Observation::CloudSpeechPrepared)
-                ),
-                "The Windows session did not prepare the confirmed speech route."
-            );
-            Ok::<(), anyhow::Error>(())
+            read_cloud_preparation(&mut reader).await
         };
-        tokio::select! {
+        let failure = tokio::select! {
             biased;
             deadline = end_deadline(&mut ending) => {
                 return Ok(SessionCompletion::CancelledBeforeStart(deadline?));
@@ -465,6 +474,9 @@ async fn run_owned(
                 return Ok(SessionCompletion::RevokedBeforeStart);
             }
             prepared = timeout(CONNECT_GRACE, prepare) => prepared??,
+        };
+        if let Some(error) = failure {
+            return Ok(SessionCompletion::CloudSpeechPreparationFailed(error));
         }
         // Check again before sending the first capture-admission command.
         if revoking.borrow().is_some() {
@@ -549,7 +561,7 @@ async fn run_owned(
                 }
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
                 Observation::Answer(answer) => answer.apply(slices)?,
-                Observation::CloudSpeechPrepared => {
+                Observation::CloudSpeechPrepared | Observation::CloudSpeechPreparationFailed(_) => {
                     return Err(anyhow!("Unexpected Windows cloud speech preparation."));
                 }
                 Observation::Ended(status) => {
@@ -577,6 +589,18 @@ async fn run_owned(
 async fn send_command(writer: &mut (impl AsyncWrite + Unpin), command: Command) -> Result<()> {
     timeout(CONTROL_GRACE, write_frame(writer, &command, COMMAND_BYTES)).await??;
     Ok(())
+}
+
+async fn read_cloud_preparation(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<Option<CloudSpeechError>> {
+    match read_frame(reader, COMMAND_BYTES).await? {
+        Some(Observation::CloudSpeechPrepared) => Ok(None),
+        Some(Observation::CloudSpeechPreparationFailed(error)) => Ok(Some(error)),
+        _ => Err(anyhow!(
+            "The Windows session did not prepare the confirmed speech route."
+        )),
+    }
 }
 
 async fn await_cloud_admission(
@@ -671,16 +695,32 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             );
             ensure!(!event.is_signalled(), "Cloud audio admission was revoked.");
             let credential = cloud_speech_credential_store(route);
-            let grant = open_route(
+            let route = match open_route(
                 route,
                 &settings.preferences.audio.speech_language,
                 credential.as_ref(),
-            )?
-            .require_audio_admission(Arc::new({
-                let event = Arc::clone(&event);
-                move || !event.is_signalled()
-            }))
-            .confirm(settings.preferences.audio.clone());
+            ) {
+                Ok(route) => route,
+                Err(error) => {
+                    drop(settings_lock);
+                    timeout(
+                        CONTROL_GRACE,
+                        write_frame(
+                            &mut writer,
+                            &Observation::CloudSpeechPreparationFailed(error),
+                            COMMAND_BYTES,
+                        ),
+                    )
+                    .await??;
+                    return Ok(());
+                }
+            };
+            let grant = route
+                .require_audio_admission(Arc::new({
+                    let event = Arc::clone(&event);
+                    move || !event.is_signalled()
+                }))
+                .confirm(settings.preferences.audio.clone());
             // Preparing the route above does not open a provider socket.
             // Neither capture nor streaming starts before this second command.
             await_cloud_admission(&mut reader, &mut writer, &event).await?;
@@ -877,6 +917,26 @@ async fn publish(
 mod tests {
     use super::*;
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
+
+    #[tokio::test]
+    async fn owner_can_distinguish_a_failed_cloud_route_from_a_prepared_route() {
+        let (mut child, mut owner) = tokio::io::duplex(COMMAND_BYTES + 16);
+        write_frame(
+            &mut child,
+            &Observation::CloudSpeechPreparationFailed(CloudSpeechError::Authentication),
+            COMMAND_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_cloud_preparation(&mut owner).await.unwrap(),
+            Some(CloudSpeechError::Authentication)
+        );
+        write_frame(&mut child, &Observation::CloudSpeechPrepared, COMMAND_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(read_cloud_preparation(&mut owner).await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn a_prepared_cloud_route_needs_a_separate_begin_command() {
