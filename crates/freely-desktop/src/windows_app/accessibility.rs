@@ -26,6 +26,9 @@ const NODE_COUNT: usize = Target::ChooseLocalWhisperQuality as usize + 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Status,
+    CompactElapsedTime,
+    CompactMicrophone,
+    CompactComputerAudio,
     Hint,
     Say,
     Clarify,
@@ -93,6 +96,9 @@ pub(super) enum Target {
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
         Self::Status,
+        Self::CompactElapsedTime,
+        Self::CompactMicrophone,
+        Self::CompactComputerAudio,
         Self::Hint,
         Self::Say,
         Self::Clarify,
@@ -501,7 +507,10 @@ impl Published {
                     | Target::WhisperLanguageStatus
                     | Target::CloudSpeechStatus
                     | Target::DiagnosticReportStatus => Role::Status,
-                    Target::Answer
+                    Target::CompactElapsedTime
+                    | Target::CompactMicrophone
+                    | Target::CompactComputerAudio
+                    | Target::Answer
                     | Target::WelcomeIntro
                     | Target::SpeechConsentDisclosure
                     | Target::DiagnosticReportDisclosure
@@ -1103,6 +1112,61 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn compact_audio_and_elapsed_text_are_read_only_and_keep_their_node_ids() {
+        let scope = Scope::Meeting(MeetingScope {
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
+            compact: true,
+            can_invoke: false,
+            can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+            next_whisper_language: None,
+        });
+        let samples = |elapsed: &str| {
+            let mut samples = empty_samples();
+            for (target, label, value) in [
+                (Target::CompactElapsedTime, "Elapsed time", Some(elapsed)),
+                (Target::CompactMicrophone, "Microphone · No audio", None),
+                (
+                    Target::CompactComputerAudio,
+                    "Computer audio",
+                    Some("Meeting app · Low level"),
+                ),
+            ] {
+                samples[target as usize] = Some(Sample {
+                    bounds: Rect::new(1., 2., 120., 22.),
+                    label: label.into(),
+                    value: value.map(str::to_owned),
+                });
+            }
+            samples
+        };
+        let mut published = Published::default();
+        published.update(Some(scope.clone()), samples("12:48"));
+        let generation = published.generation;
+        published.update(Some(scope.clone()), samples("12:49"));
+        assert_eq!(published.generation, generation);
+
+        let tree = published.tree();
+        for (target, text) in [
+            (Target::CompactElapsedTime, "12:49"),
+            (Target::CompactMicrophone, "Microphone · No audio"),
+            (Target::CompactComputerAudio, "Meeting app · Low level"),
+        ] {
+            let id = target.id(generation);
+            let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+            assert_eq!(node.role(), Role::Label);
+            assert_eq!(node.value(), Some(text));
+            assert!(!node.supports_action(Action::Click));
+            assert_eq!(published.invoke(id, &scope), None);
+        }
     }
 
     #[test]
