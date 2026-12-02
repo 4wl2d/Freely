@@ -78,7 +78,9 @@ For a synthetic acceptance run, start the candidate from a fresh process with `F
 
 The probe timestamps answer text and transcript revisions when their original GPUI elements have run their paint pass and their bounds overlap the content clip. The timestamps use macOS uptime raw or Windows QueryPerformanceCounter, expressed in nanoseconds on the local host. Each line records an opaque generation or segment ID and revision or completion state. The same generation can first enter the scene already complete. The trace contains no text, audio, URLs or credentials. Collect the expected records before quitting and reject a trace that is missing, truncated, or contains `trace_incomplete`.
 
-The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. Record audio and provider timings separately. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
+After End, the session report `automatic-help-<pid>-<session-id>.json` includes `answerTiming` with the request admitted by the coordinator, the first nonblank text received from the provider and the first text published to the answer state. Join those events to the scene by generation ID and use the report's capture clock anchor to align timestamps. Retain incomplete or cancelled answers as separate outcomes and retain transport timing where the adapter records it.
+
+The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
 
 ## Windows hidden idle
 

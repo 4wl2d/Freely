@@ -89,6 +89,10 @@ class MeasurementTests(unittest.TestCase):
             'sessionStart': {'captureClockSeconds': 1000},
             'sessionStop': {'captureClockSeconds': 1042},
             'automaticHelp': [{'generationId': 'answer', 'captureClockSeconds': 1011.5}],
+            'answerTiming': [{
+                'recordId': 3, 'generationId': 'answer',
+                'event': 'llm.provider_request_admitted', 'captureClockSeconds': 1011.6,
+            }],
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

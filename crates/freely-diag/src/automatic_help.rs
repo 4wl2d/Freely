@@ -11,6 +11,7 @@ pub struct AutomaticHelpTrace {
     session_start: Option<CaptureBoundary>,
     session_stop: Option<CaptureBoundary>,
     automatic_help: Vec<Admission>,
+    answer_timing: Vec<AnswerTiming>,
 }
 
 #[derive(Serialize)]
@@ -30,6 +31,15 @@ struct Admission {
     capture_clock_seconds: f64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerTiming {
+    generation_id: Uuid,
+    event: DiagnosticName,
+    #[serde(flatten)]
+    boundary: CaptureBoundary,
+}
+
 impl DiagnosticRecorder {
     /// Extract a single ended session without exporting the general diagnostic ring.
     pub fn automatic_help_trace(&self, session_id: Uuid) -> AutomaticHelpTrace {
@@ -40,6 +50,7 @@ impl DiagnosticRecorder {
             session_start: None,
             session_stop: None,
             automatic_help: Vec::new(),
+            answer_timing: Vec::new(),
         };
         let mut valid = true;
         let state = self.state.lock();
@@ -66,6 +77,12 @@ impl DiagnosticRecorder {
                     Some(admission) => trace.automatic_help.push(admission),
                     None => valid = false,
                 },
+                DiagnosticName::GenerationProviderRequestAdmitted
+                | DiagnosticName::GenerationProviderFirstText
+                | DiagnosticName::GenerationFirstText => match answer_timing(event) {
+                    Some(timing) => trace.answer_timing.push(timing),
+                    None => valid = false,
+                },
                 _ => {}
             }
         }
@@ -76,13 +93,22 @@ impl DiagnosticRecorder {
                 .as_ref()
                 .zip(trace.session_stop.as_ref())
                 .is_some_and(|(start, stop)| {
+                    let within_session = |record_id, clock| {
+                        start.record_id < record_id
+                            && record_id < stop.record_id
+                            && (start.capture_clock_seconds..=stop.capture_clock_seconds)
+                                .contains(&clock)
+                    };
                     start.record_id < stop.record_id
                         && start.capture_clock_seconds <= stop.capture_clock_seconds
                         && trace.automatic_help.iter().all(|event| {
-                            start.record_id < event.record_id
-                                && event.record_id < stop.record_id
-                                && (start.capture_clock_seconds..=stop.capture_clock_seconds)
-                                    .contains(&event.capture_clock_seconds)
+                            within_session(event.record_id, event.capture_clock_seconds)
+                        })
+                        && trace.answer_timing.iter().all(|timing| {
+                            within_session(
+                                timing.boundary.record_id,
+                                timing.boundary.capture_clock_seconds,
+                            )
                         })
                 });
         trace
@@ -93,6 +119,14 @@ fn capture_boundary(event: &DiagnosticEvent) -> Option<CaptureBoundary> {
     Some(CaptureBoundary {
         record_id: event.id,
         capture_clock_seconds: capture_clock(event)?,
+    })
+}
+
+fn answer_timing(event: &DiagnosticEvent) -> Option<AnswerTiming> {
+    Some(AnswerTiming {
+        generation_id: event.scope.request?,
+        event: event.name,
+        boundary: capture_boundary(event)?,
     })
 }
 
@@ -182,5 +216,55 @@ mod tests {
         assert!(truncated.session_start.is_none());
         assert!(truncated.session_stop.is_some());
         assert_eq!(truncated.automatic_help.len(), 1);
+    }
+
+    #[test]
+    fn exports_ordered_answer_stages_for_the_selected_session() {
+        let recorder = DiagnosticRecorder::new(8, false);
+        let session = Uuid::from_u128(1);
+        let other_session = Uuid::from_u128(2);
+        let generation = Uuid::from_u128(3);
+        let record = |name, owner, clock| {
+            recorder.record(
+                name,
+                DiagnosticLevel::Info,
+                DiagnosticScope {
+                    session: Some(owner),
+                    request: Some(generation),
+                    source: None,
+                },
+                &[(
+                    DiagnosticField::CaptureClockSeconds,
+                    DiagnosticValue::number(clock),
+                )],
+                None,
+            );
+        };
+        record(DiagnosticName::SessionStarted, session, 1000.0);
+        record(
+            DiagnosticName::GenerationProviderRequestAdmitted,
+            session,
+            1000.1,
+        );
+        record(
+            DiagnosticName::GenerationProviderFirstText,
+            other_session,
+            1000.2,
+        );
+        record(DiagnosticName::GenerationProviderFirstText, session, 1000.3);
+        record(DiagnosticName::GenerationFirstText, session, 1000.4);
+        record(DiagnosticName::SessionStopped, session, 1001.0);
+
+        let trace = recorder.automatic_help_trace(session);
+        assert!(trace.trace_complete);
+        let report = serde_json::to_value(trace).unwrap();
+        assert_eq!(
+            report["answerTiming"],
+            serde_json::json!([
+                { "recordId": 2, "generationId": generation, "event": "llm.provider_request_admitted", "captureClockSeconds": 1000.1 },
+                { "recordId": 4, "generationId": generation, "event": "llm.provider_first_text", "captureClockSeconds": 1000.3 },
+                { "recordId": 5, "generationId": generation, "event": "llm.first_text_published", "captureClockSeconds": 1000.4 },
+            ]),
+        );
     }
 }
