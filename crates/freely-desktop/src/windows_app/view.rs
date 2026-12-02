@@ -4,7 +4,7 @@ use super::answer_setup::{
 };
 use super::backdrop::{Backdrop, OPACITIES};
 use super::chatgpt_settings;
-use super::context_settings::{self, ContextSettings};
+use super::context_settings;
 use super::contrast::Palette;
 use super::diagnostics;
 use super::display_share_owner::{DisplayShareOwner, PrivacyNotice};
@@ -788,13 +788,7 @@ fn render_desktop(
         render_hint_shortcut_editor(desktop, editor, view.translucent_backdrop, style, cx)
     } else {
         match desktop.meeting.as_ref() {
-            Some(live) => render_meeting(
-                live,
-                view.context_settings.as_ref(),
-                accessibility,
-                style,
-                cx,
-            ),
+            Some(live) => render_meeting(live, view, accessibility, style, cx),
             None if desktop.stopping => {
                 div().child(style.t("Ending meeting…", "Завершаем встречу…"))
             }
@@ -3049,9 +3043,81 @@ fn render_compact_meeting(
         )
 }
 
+fn render_next_answer_language(
+    session: uuid::Uuid,
+    saved: &str,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let current = match saved {
+        "English" => style.t("English", "Английский"),
+        "Russian" => style.t("Russian", "Русский"),
+        other => other,
+    };
+    let label = format!(
+        "{} · {current}",
+        style.t(
+            "Answer language for the next meeting",
+            "Язык ответов на следующей встрече"
+        ),
+    );
+    let choices = [
+        (
+            AccessibilityTarget::NextAnswerLanguageEnglish,
+            "next-answer-language-english",
+            style.t("English", "Английский"),
+            style.t(
+                "Answer in English next meeting",
+                "Отвечать на английском на следующей встрече",
+            ),
+        ),
+        (
+            AccessibilityTarget::NextAnswerLanguageRussian,
+            "next-answer-language-russian",
+            style.t("Russian", "Русский"),
+            style.t(
+                "Answer in Russian next meeting",
+                "Отвечать на русском на следующей встрече",
+            ),
+        ),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            style
+                .muted(label.clone())
+                .when_some(accessibility, |row, frame| {
+                    row.relative().child(frame.marker(
+                        AccessibilityTarget::NextAnswerLanguageStatus,
+                        label,
+                        None,
+                    ))
+                }),
+        )
+        .children(choices.into_iter().filter_map(|(target, id, name, label)| {
+            let selected = target.next_answer_language()?;
+            let expected = saved.to_owned();
+            Some(
+                style
+                    .window_control(cx, id, name, selected == saved, move |view, window, cx| {
+                        view.choose_next_answer_language(session, &expected, selected, window, cx);
+                    })
+                    .when_some(accessibility, |button, frame| {
+                        button
+                            .relative()
+                            .child(frame.marker(target, label.into(), None))
+                    }),
+            )
+        }))
+}
+
 fn render_meeting(
     live: &LiveMeeting,
-    context: Option<&ContextSettings>,
+    view: &SetupWindow,
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
@@ -3143,7 +3209,16 @@ fn render_meeting(
             },
         )
         .child(render_answer(live, accessibility, style, cx))
-        .when(!live.saving, |panel| match context {
+        .when_some(view.next_answer_language(), |panel, (session, saved)| {
+            panel.child(render_next_answer_language(
+                session,
+                saved,
+                accessibility,
+                style,
+                cx,
+            ))
+        })
+        .when(!live.saving, |panel| match view.context_settings.as_ref() {
             Some(settings) => panel.child(context_settings::render(settings, style, cx)),
             None => panel.child(context_settings::entry(style, cx)),
         })

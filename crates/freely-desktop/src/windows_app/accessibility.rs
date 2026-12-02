@@ -31,6 +31,9 @@ pub(super) enum Target {
     Clarify,
     Summary,
     Answer,
+    NextAnswerLanguageStatus,
+    NextAnswerLanguageEnglish,
+    NextAnswerLanguageRussian,
     ModelStatus,
     Language,
     VerifyModel,
@@ -88,6 +91,9 @@ impl Target {
         Self::Clarify,
         Self::Summary,
         Self::Answer,
+        Self::NextAnswerLanguageStatus,
+        Self::NextAnswerLanguageEnglish,
+        Self::NextAnswerLanguageRussian,
         Self::ModelStatus,
         Self::Language,
         Self::VerifyModel,
@@ -143,6 +149,14 @@ impl Target {
             Self::Say => Some(QuickAction::Say),
             Self::Clarify => Some(QuickAction::Clarify),
             Self::Summary => Some(QuickAction::Summary),
+            _ => None,
+        }
+    }
+
+    pub(super) fn next_answer_language(self) -> Option<&'static str> {
+        match self {
+            Self::NextAnswerLanguageEnglish => Some("English"),
+            Self::NextAnswerLanguageRussian => Some("Russian"),
             _ => None,
         }
     }
@@ -237,7 +251,7 @@ impl From<QuickAction> for Target {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct MeetingScope {
     session: Uuid,
     compact: bool,
@@ -245,10 +259,11 @@ struct MeetingScope {
     prepare_display_privacy: bool,
     retry_microphone: bool,
     retry_system_audio: bool,
+    next_answer_language: Option<String>,
 }
 
 impl MeetingScope {
-    fn can_retry_source(self, source: AudioSource) -> bool {
+    fn can_retry_source(&self, source: AudioSource) -> bool {
         match source {
             AudioSource::LocalUser => self.retry_microphone,
             AudioSource::SystemAudio => self.retry_system_audio,
@@ -290,12 +305,26 @@ impl Scope {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
-    Meeting { compact: bool, action: QuickAction },
-    ResumeFailedSource { session: Uuid, source: AudioSource },
+    Meeting {
+        compact: bool,
+        action: QuickAction,
+    },
+    ResumeFailedSource {
+        session: Uuid,
+        source: AudioSource,
+    },
+    NextAnswerLanguage {
+        session: Uuid,
+        expected: String,
+        selected: &'static str,
+    },
     Setup(Target),
     EndWithoutSaving,
     ContinueMeeting,
-    SaveMeetingFile { kind: MeetingFile, markdown: bool },
+    SaveMeetingFile {
+        kind: MeetingFile,
+        markdown: bool,
+    },
 }
 
 #[derive(PartialEq)]
@@ -335,6 +364,7 @@ impl Published {
                 old.session == new.session
                     && old.retry_microphone == new.retry_microphone
                     && old.retry_system_audio == new.retry_system_audio
+                    && old.next_answer_language == new.next_answer_language
             }
             (Some(old @ Scope::EndDialog { .. }), Some(new @ Scope::EndDialog { .. })) => {
                 old == new
@@ -377,6 +407,7 @@ impl Published {
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
+                    | Target::NextAnswerLanguageStatus
                     | Target::WhisperLanguageStatus
                     | Target::SpeechConsentDisclosure
                     | Target::DiagnosticReportDisclosure
@@ -404,6 +435,7 @@ impl Published {
                     || target.setup_button()
                     || target.end_button()
                     || target.retry_source().is_some()
+                    || target.next_answer_language().is_some()
                 {
                     if match scope {
                         Scope::Meeting(scope) => {
@@ -413,6 +445,8 @@ impl Published {
                                 || target
                                     .retry_source()
                                     .is_some_and(|source| scope.can_retry_source(source))
+                                || (target.next_answer_language().is_some()
+                                    && scope.next_answer_language.is_some())
                         }
                         Scope::Setup(scope) => scope.allows(target),
                         Scope::EndDialog { .. } => scope.allows_end(target),
@@ -457,6 +491,16 @@ impl Published {
                             session: current.session,
                             source,
                         });
+                }
+                if let Some(selected) = item.next_answer_language() {
+                    let expected = current.next_answer_language.as_ref()?;
+                    return (previous.next_answer_language.as_ref() == Some(expected)).then(|| {
+                        Invocation::NextAnswerLanguage {
+                            session: current.session,
+                            expected: expected.clone(),
+                            selected,
+                        }
+                    });
                 }
                 if !current.can_invoke || !previous.can_invoke {
                     return None;
@@ -571,6 +615,7 @@ impl Bridge {
                                 action,
                                 Invocation::Setup(_)
                                     | Invocation::ResumeFailedSource { .. }
+                                    | Invocation::NextAnswerLanguage { .. }
                                     | Invocation::EndWithoutSaving
                                     | Invocation::ContinueMeeting
                                     | Invocation::SaveMeetingFile { .. }
@@ -591,6 +636,13 @@ impl Bridge {
                             Some(Invocation::ResumeFailedSource { session, source }) => {
                                 view.resume_failed_source(session, source);
                             }
+                            Some(Invocation::NextAnswerLanguage {
+                                session,
+                                expected,
+                                selected,
+                            }) => view.choose_next_answer_language(
+                                session, &expected, selected, window, cx,
+                            ),
                             Some(Invocation::Setup(action)) => {
                                 setup::invoke(action, view, window, cx)
                             }
@@ -718,6 +770,9 @@ impl SetupWindow {
             retry_system_audio: live
                 .failed_source_session(AudioSource::SystemAudio)
                 .is_some(),
+            next_answer_language: self
+                .next_answer_language()
+                .map(|(_, language)| language.to_owned()),
         }))
     }
 
@@ -812,8 +867,9 @@ mod tests {
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
+            next_answer_language: None,
         };
-        let scope = Scope::Meeting(meeting);
+        let scope = Scope::Meeting(meeting.clone());
         let invoke_hint = Some(Invocation::Meeting {
             compact: false,
             action: QuickAction::Hint,
@@ -866,11 +922,12 @@ mod tests {
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: true,
+            next_answer_language: None,
         };
-        let scope = Scope::Meeting(meeting);
+        let scope = Scope::Meeting(meeting.clone());
         let restored = Scope::Meeting(MeetingScope {
             retry_system_audio: false,
-            ..meeting
+            ..meeting.clone()
         });
         let target = Target::ResumeSystemAudio;
         let sample = || one_sample(target, "Resume computer audio", Rect::new(1., 2., 8., 9.));
@@ -904,6 +961,60 @@ mod tests {
         assert!(published.update(Some(restored), empty_samples()));
         assert!(published.update(Some(scope.clone()), sample()));
         assert_eq!(published.invoke(id, &scope), None);
+    }
+
+    #[test]
+    fn next_answer_language_invoke_expires_with_the_session_or_rendered_choice() {
+        let meeting = MeetingScope {
+            session: Uuid::new_v4(),
+            compact: false,
+            can_invoke: false,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: Some("English".into()),
+        };
+        let visible = Scope::Meeting(meeting.clone());
+        let target = Target::NextAnswerLanguageRussian;
+        let samples = || {
+            one_sample(
+                target,
+                "Answer in Russian next meeting",
+                Rect::new(1., 2., 180., 24.),
+            )
+        };
+        let mut published = Published::default();
+        published.update(Some(visible.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &visible),
+            Some(Invocation::NextAnswerLanguage {
+                session: meeting.session,
+                expected: "English".into(),
+                selected: "Russian",
+            }),
+        );
+
+        let other = Scope::Meeting(MeetingScope {
+            session: Uuid::new_v4(),
+            ..meeting.clone()
+        });
+        let closed = Scope::Meeting(MeetingScope {
+            compact: true,
+            next_answer_language: None,
+            ..meeting.clone()
+        });
+        let changed = Scope::Meeting(MeetingScope {
+            next_answer_language: Some("Russian".into()),
+            ..meeting
+        });
+        assert_eq!(published.invoke(id, &other), None);
+        assert_eq!(published.invoke(id, &closed), None);
+        assert_eq!(published.invoke(id, &changed), None);
+        published.update(Some(changed), samples());
+        assert_eq!(published.invoke(id, &visible), None);
+        published.update(Some(visible.clone()), samples());
+        assert_eq!(published.invoke(id, &visible), None);
     }
 
     #[test]

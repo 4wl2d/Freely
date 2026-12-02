@@ -701,6 +701,27 @@ fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
         )
 }
 
+fn set_next_answer_language(
+    settings: &mut DesktopSettings,
+    expected: &str,
+    selected: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        settings.preferences.ai.answer_language == expected,
+        "{}",
+        match settings.interface_language {
+            InterfaceLanguage::English => {
+                "The saved answer language changed. Reopen Freely to load it."
+            }
+            InterfaceLanguage::Russian => {
+                "Сохранённый язык ответов изменился. Откройте Freely заново."
+            }
+        }
+    );
+    settings.preferences.ai.answer_language = selected.to_owned();
+    Ok(())
+}
+
 fn set_whisper_language(
     settings: &mut DesktopSettings,
     expected_model: &DesktopLocalSpeechModel,
@@ -894,6 +915,30 @@ mod plan_start_tests {
             assert!(set_whisper_language(&mut stale, &model, "auto").is_err());
             assert_eq!(stale, unchanged);
         }
+    }
+
+    #[test]
+    fn next_answer_language_save_changes_only_the_expected_value() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(root.path());
+        let mut writer = store.open_writer().unwrap();
+        let mut original = DesktopSettings::default();
+        original.interface_language = InterfaceLanguage::Russian;
+        original.preferences.ai.answer_language = "Serbian".into();
+        original.preferences.audio.speech_language = "en-US".into();
+        original.api_answer = Some(freely_storage::ApiAnswerSettings::new(
+            freely_storage::ApiAnswerProvider::OpenAi,
+            "fixture-model".into(),
+        ));
+        writer.save(&original).unwrap();
+
+        let mut edited = store.read_existing().unwrap();
+        assert!(set_next_answer_language(&mut edited, "English", "Russian").is_err());
+        assert_eq!(edited, original);
+        set_next_answer_language(&mut edited, "Serbian", "Russian").unwrap();
+        writer.save(&edited).unwrap();
+        original.preferences.ai.answer_language = "Russian".into();
+        assert_eq!(store.read_existing().unwrap(), original);
     }
 
     #[test]
@@ -1404,6 +1449,62 @@ impl SetupWindow {
             desktop.chooser = None;
             cx.notify();
         }
+    }
+
+    fn next_answer_language(&self) -> Option<(Uuid, &str)> {
+        if self.display_ui_hidden()
+            || self.native_dialog_open()
+            || self.settings_window.is_some()
+            || self.context_settings.is_some()
+            || self.hint_shortcut_editor.is_some()
+            || self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming)
+        {
+            return None;
+        }
+        let desktop = self.desktop.as_ref().filter(|desktop| !desktop.stopping)?;
+        let live = desktop.meeting.as_ref()?;
+        if live.is_compact()
+            || live.confirm_end
+            || !matches!(
+                live.status.phase,
+                SessionPhase::Running | SessionPhase::Paused | SessionPhase::Recovering
+            )
+        {
+            return None;
+        }
+        Some((
+            live.status.session_id?,
+            desktop.settings.preferences.ai.answer_language.as_str(),
+        ))
+    }
+
+    fn choose_next_answer_language(
+        &mut self,
+        session: Uuid,
+        expected: &str,
+        selected: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.primary_window(window)
+            || self.next_answer_language() != Some((session, expected))
+            || selected == expected
+        {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        desktop.error = desktop
+            .edit_settings_checked(|settings| {
+                set_next_answer_language(settings, expected, selected)
+            })
+            .err()
+            .map(|error| error.to_string());
+        cx.notify();
     }
 
     fn toggle_chooser(&mut self, chooser: SourceChooser, cx: &mut Context<Self>) {
