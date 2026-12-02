@@ -27,7 +27,9 @@
     "firstMatchOnAcceptedRevision": 61,
     "withEarlierSuccessfulDecodeInSegment": 58,
     "withEarlierPublishedCandidateInSegment": 24,
-    "withEarlierNovelSuppressedCandidateInSegment": 0
+    "withEarlierNovelSuppressedCandidateInSegment": 0,
+    "withEarlierDecodePastWordEndInMatchingSegment": 58,
+    "referenceTokenAbsentFromAllThoseEarlierHypotheses": 48
   },
   "remoteTiming": {
     "source": "systemAudio",

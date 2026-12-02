@@ -461,9 +461,11 @@ The explicit decoder-checkpoint replay on `e43cade` recorded 848 successful
 remote decodes. All 630 emitted hypotheses matched the text accepted by the
 coordinator exactly. The other 218 checkpoints contain 100 empty hypotheses and
 118 repeats of already emitted text. Of the 61 remote words first matched after
-1.2 s, 58 had an earlier successful decode for the same segment and 24 had an
-earlier published hypothesis. The accepted-word p95 was 1.398 s over 755 of 893
-timed remote words. This replay measures the decoder and coordinator stages.
+1.2 s, 58 had an earlier successful decode past the word end in the matching
+segment and 24 had an earlier published hypothesis. For 48 of the 58, the
+normalized reference word was absent from all such earlier hypotheses. The
+accepted-word p95 was 1.398 s over 755 of 893 timed remote words. This replay
+measures the decoder and coordinator stages.
 [Aggregate checkpoint receipt](../Benchmarks/results/macos-ami-decoder-checkpoint-e43cade.json)
 
 Among the 67 remote words first matched after 1.2 s, 65 first appeared in
