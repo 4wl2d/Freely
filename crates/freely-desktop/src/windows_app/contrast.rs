@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::mem::size_of;
 use std::rc::Rc;
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetSysColor, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
 };
@@ -39,19 +39,17 @@ impl Palette {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
             ..Default::default()
         };
-        let result = unsafe {
+        // Windows retains the scheme string between queries. See the WinForms
+        // PInvokeCore.SystemParametersInfo wrapper for HIGHCONTRASTW ownership.
+        unsafe {
             SystemParametersInfoW(
                 SPI_GETHIGHCONTRAST,
                 mode.cbSize,
                 Some((&raw mut mode).cast()),
                 Default::default(),
             )
-        };
-        if !mode.lpszDefaultScheme.is_null() {
-            // The system allocates the returned scheme even though we only need the flags.
-            let _ = unsafe { LocalFree(Some(HLOCAL(mode.lpszDefaultScheme.0.cast()))) };
         }
-        result.ok()?;
+        .ok()?;
         if !mode.dwFlags.contains(HCF_HIGHCONTRASTON) {
             return None;
         }
