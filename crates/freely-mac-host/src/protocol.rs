@@ -474,7 +474,11 @@ pub enum PanelCommand {
     TextSizeResult(Result<u8, TextSizeError>),
     AnswerLanguageResult {
         request_id: u64,
-        result: Result<MeetingLanguage, AnswerLanguageError>,
+        result: Result<MeetingLanguage, LanguageSaveError>,
+    },
+    WhisperLanguageResult {
+        request_id: u64,
+        result: Result<WhisperLanguage, LanguageSaveError>,
     },
     MeetingContextResult(Result<MeetingContextSettings, MeetingContextSaveFailure>),
     ChatGptSettings {
@@ -547,6 +551,14 @@ pub enum PanelEvent {
         expected: String,
         selected: MeetingLanguage,
     },
+    SetWhisperLanguage {
+        revision: u64,
+        request_id: u64,
+        session_id: String,
+        expected_model: String,
+        expected_language: String,
+        selected: WhisperLanguage,
+    },
     SaveMeetingContext(MeetingContextSave),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
@@ -597,10 +609,28 @@ pub enum TextSizeError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AnswerLanguageError {
+pub enum LanguageSaveError {
     Busy,
     SaveFailed,
     ReloadRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhisperLanguage {
+    Auto,
+    English,
+    Russian,
+}
+
+impl WhisperLanguage {
+    pub fn preference(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

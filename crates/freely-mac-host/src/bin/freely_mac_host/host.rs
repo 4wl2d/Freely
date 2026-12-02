@@ -17,19 +17,19 @@ use freely_mac_host::local::{
     ProcessExit, Request, DESKTOP_RELEASE, DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::plan_owner::Scope as PlanScope;
-use freely_mac_host::protocol::AnswerLanguageError;
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
     CustomAnswerSettingsUpdate, DisplayShareRecovery, GrokBuildSettingsEvent,
-    GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
-    MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
-    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingStart, MeetingStartContext,
-    MeetingStartId, MeetingSystemAudio, PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot,
-    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
-    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
-    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TextSizeError,
-    TranscriptExportError, GROK_RETIREMENT_UNCONFIRMED, PANEL_OPACITY_CHOICES,
+    GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LanguageSaveError,
+    LocalAnswerSettingsUpdate, MeetingContextSave, MeetingContextSaveFailure,
+    MeetingContextSettings, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingQuickAction, MeetingStart, MeetingStartContext, MeetingStartId, MeetingSystemAudio,
+    PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot, PassiveFocusReport,
+    PresentationAction, PresentationFailure, PresentationReply, PresentationRequest, Route,
+    ScreenContextAction, ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent,
+    SessionSnapshot, ShellAction, TextSizeError, TranscriptExportError, WhisperLanguage,
+    GROK_RETIREMENT_UNCONFIRMED, PANEL_OPACITY_CHOICES,
 };
 use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
@@ -115,7 +115,8 @@ struct Panel {
     hint_shortcut_sent: Option<HintShortcutState>,
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     text_size_result: Option<Result<u8, TextSizeError>>,
-    answer_language_result: Option<(u64, Result<MeetingLanguage, AnswerLanguageError>)>,
+    answer_language_result: Option<(u64, Result<MeetingLanguage, LanguageSaveError>)>,
+    whisper_language_result: Option<(u64, Result<WhisperLanguage, LanguageSaveError>)>,
     display_share_failed: bool,
     recovery_check: Option<DisplayShareRecoveryCheck>,
     recovery_status_sent: Option<DisplayShareRecovery>,
@@ -993,22 +994,25 @@ impl Host {
         expected: &str,
         selected: MeetingLanguage,
     ) {
-        let store = if let Some(session_id) = session_id {
-            self.editable_desktop_settings().filter(|_| {
-                self.session_snapshot.active_session_id() == Some(session_id)
-                    && self.session.as_ref().is_some_and(|session| {
-                        !session.end_requested && session.export_panel_revision.is_none()
-                    })
-            })
-        } else {
-            self.connection_settings_store()
+        let store = match session_id {
+            Some(session_id) => self.active_meeting_settings_store(session_id),
+            None => self.connection_settings_store(),
         };
         let result = store
-            .ok_or(AnswerLanguageError::Busy)
+            .ok_or(LanguageSaveError::Busy)
             .and_then(|store| save_answer_language(store, expected, selected));
         if let Some(panel) = self.panel.as_mut() {
             panel.answer_language_result = Some((request_id, result));
         }
+    }
+
+    fn active_meeting_settings_store(&self, session_id: &str) -> Option<&DesktopSettingsStore> {
+        self.editable_desktop_settings().filter(|_| {
+            self.session_snapshot.active_session_id() == Some(session_id)
+                && self.session.as_ref().is_some_and(|session| {
+                    !session.end_requested && session.export_panel_revision.is_none()
+                })
+        })
     }
 
     fn set_meeting_context(&mut self, edit: MeetingContextSave) {
@@ -1323,6 +1327,28 @@ impl Host {
                 && self.revision == revision =>
             {
                 self.set_answer_language(request_id, session_id.as_deref(), &expected, selected)
+            }
+            PanelEvent::SetWhisperLanguage {
+                revision,
+                request_id,
+                session_id,
+                expected_model,
+                expected_language,
+                selected,
+            } if panel.visible
+                && self.desired_visible
+                && panel.revision == revision
+                && self.revision == revision =>
+            {
+                let result = self
+                    .active_meeting_settings_store(&session_id)
+                    .ok_or(LanguageSaveError::Busy)
+                    .and_then(|store| {
+                        save_whisper_language(store, &expected_model, &expected_language, selected)
+                    });
+                if let Some(panel) = self.panel.as_mut() {
+                    panel.whisper_language_result = Some((request_id, result));
+                }
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1952,6 +1978,15 @@ impl Host {
                         panel.answer_language_result = None;
                     }
                 }
+                if let Some((request_id, result)) = panel.whisper_language_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::WhisperLanguageResult { request_id, result })
+                        .unwrap_or(true)
+                    {
+                        panel.whisper_language_result = None;
+                    }
+                }
                 if let Some(result) = &panel.meeting_context_result {
                     if panel
                         .process
@@ -2135,6 +2170,7 @@ impl Host {
             panel_opacity_result: None,
             text_size_result: None,
             answer_language_result: None,
+            whisper_language_result: None,
             display_share_failed: false,
             recovery_check: None,
             recovery_status_sent: None,
@@ -2731,13 +2767,13 @@ fn save_answer_language(
     store: &DesktopSettingsStore,
     expected: &str,
     selected: MeetingLanguage,
-) -> Result<MeetingLanguage, AnswerLanguageError> {
-    let mut writer = store.open_writer().map_err(|_| AnswerLanguageError::Busy)?;
+) -> Result<MeetingLanguage, LanguageSaveError> {
+    let mut writer = store.open_writer().map_err(|_| LanguageSaveError::Busy)?;
     let mut settings = store
         .read_existing()
-        .map_err(|_| AnswerLanguageError::SaveFailed)?;
+        .map_err(|_| LanguageSaveError::SaveFailed)?;
     if settings.preferences.ai.answer_language != expected {
-        return Err(AnswerLanguageError::ReloadRequired);
+        return Err(LanguageSaveError::ReloadRequired);
     }
     let language = selected.answer_preference();
     if expected == language {
@@ -2750,8 +2786,52 @@ fn save_answer_language(
         .map(|settings| settings.preferences.ai.answer_language)
     {
         Ok(current) if saved && current == language => Ok(selected),
-        Ok(current) if !saved && current == expected => Err(AnswerLanguageError::SaveFailed),
-        _ => Err(AnswerLanguageError::ReloadRequired),
+        Ok(current) if !saved && current == expected => Err(LanguageSaveError::SaveFailed),
+        _ => Err(LanguageSaveError::ReloadRequired),
+    }
+}
+
+fn save_whisper_language(
+    store: &DesktopSettingsStore,
+    expected_model: &str,
+    expected_language: &str,
+    selected: WhisperLanguage,
+) -> Result<WhisperLanguage, LanguageSaveError> {
+    let matches_selection = |settings: &DesktopSettings| {
+        settings.cloud_speech.is_none()
+            && matches!(&settings.local_speech,
+                DesktopLocalSpeechModel::Whisper { model_id } if model_id == expected_model)
+    };
+    let mut writer = store.open_writer().map_err(|_| LanguageSaveError::Busy)?;
+    let mut settings = store
+        .read_existing()
+        .map_err(|_| LanguageSaveError::ReloadRequired)?;
+    if !matches_selection(&settings)
+        || settings.preferences.audio.speech_language != expected_language
+    {
+        return Err(LanguageSaveError::ReloadRequired);
+    }
+    if expected_language == selected.preference() {
+        return Ok(selected);
+    }
+    settings.preferences.audio.speech_language = selected.preference().into();
+    let saved = writer.save(&settings).is_ok();
+    match store.read_existing() {
+        Ok(current)
+            if matches_selection(&current)
+                && saved
+                && current.preferences.audio.speech_language == selected.preference() =>
+        {
+            Ok(selected)
+        }
+        Ok(current)
+            if matches_selection(&current)
+                && !saved
+                && current.preferences.audio.speech_language == expected_language =>
+        {
+            Err(LanguageSaveError::SaveFailed)
+        }
+        _ => Err(LanguageSaveError::ReloadRequired),
     }
 }
 
@@ -3414,6 +3494,63 @@ mod desktop_settings_tests {
     }
 
     #[test]
+    fn saving_next_whisper_language_compares_the_exact_engine_and_raw_locale() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        settings.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        settings.preferences.audio.speech_language = "en-US".into();
+        settings.preferences.audio.microphone_enabled = true;
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        for (model, locale) in [("whisper-small", "en-US"), ("whisper-base-q5_1", "en")] {
+            assert_eq!(
+                save_whisper_language(&store, model, locale, WhisperLanguage::Russian),
+                Err(LanguageSaveError::ReloadRequired)
+            );
+            assert_eq!(store.read_existing().unwrap(), settings);
+        }
+        assert_eq!(
+            save_whisper_language(
+                &store,
+                "whisper-base-q5_1",
+                "en-US",
+                WhisperLanguage::Russian
+            ),
+            Ok(WhisperLanguage::Russian)
+        );
+        settings.preferences.audio.speech_language = "ru".into();
+        assert_eq!(store.read_existing().unwrap(), settings);
+        let next = meeting_preparation(store.read_existing().unwrap());
+        assert_eq!(next.speech_language.as_deref(), Some("ru"));
+        save_meeting_preparation(&store, next, None).unwrap();
+        assert_eq!(
+            store
+                .read_existing()
+                .unwrap()
+                .preferences
+                .audio
+                .speech_language,
+            "ru"
+        );
+
+        settings.cloud_speech = Some(CloudSpeechSettings::new_yandex(
+            freely_storage::YandexSpeechKitRegion::Kazakhstan,
+            "ru-RU".into(),
+            "general:rc".into(),
+        ));
+        store.open_writer().unwrap().save(&settings).unwrap();
+        assert_eq!(
+            save_whisper_language(&store, "whisper-base-q5_1", "ru", WhisperLanguage::Auto),
+            Err(LanguageSaveError::ReloadRequired)
+        );
+        assert_eq!(store.read_existing().unwrap(), settings);
+    }
+
+    #[test]
     fn saving_answer_language_preserves_other_languages_and_the_answer_connection() {
         let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
         let directory = TestDirectory::for_connection(&connection);
@@ -3427,7 +3564,7 @@ mod desktop_settings_tests {
 
         assert_eq!(
             save_answer_language(&store, "English", MeetingLanguage::Russian),
-            Err(AnswerLanguageError::ReloadRequired)
+            Err(LanguageSaveError::ReloadRequired)
         );
         assert_eq!(store.read_existing().unwrap(), settings);
         assert_eq!(

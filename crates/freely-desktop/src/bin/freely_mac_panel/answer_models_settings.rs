@@ -4,7 +4,7 @@ use crate::local_answers::profile_name;
 use crate::native::meeting_accessibility::{Frame, Target};
 use crate::preparation::text;
 use crate::settings_window::{AnswerSettingsEditor, SettingsControl};
-use freely_mac_host::protocol::{AnswerLanguageError, AnswerRouteSelection, MeetingLanguage};
+use freely_mac_host::protocol::{AnswerRouteSelection, LanguageSaveError, MeetingLanguage};
 use freely_storage::local_answer_origin;
 use gpui::{div, prelude::*, rgb, Context, Div, Stateful, WindowId};
 
@@ -19,7 +19,7 @@ pub(crate) struct AnswerLanguageControl {
 pub(crate) struct AnswerLanguageSettings {
     saved: Option<String>,
     pending: Option<u64>,
-    error: Option<AnswerLanguageError>,
+    error: Option<LanguageSaveError>,
     revision: u64,
 }
 
@@ -47,7 +47,7 @@ impl AnswerLanguageSettings {
         let saved = self.saved.as_deref()?;
         (!self.is_saving()
             && saved != selected.answer_preference()
-            && self.error != Some(AnswerLanguageError::ReloadRequired))
+            && self.error != Some(LanguageSaveError::ReloadRequired))
         .then_some(AnswerLanguageControl {
             window,
             selected,
@@ -69,7 +69,7 @@ impl AnswerLanguageSettings {
     pub(crate) fn finish(
         &mut self,
         request_id: u64,
-        result: Result<MeetingLanguage, AnswerLanguageError>,
+        result: Result<MeetingLanguage, LanguageSaveError>,
     ) -> bool {
         if self.pending != Some(request_id) {
             return false;
@@ -246,12 +246,12 @@ pub(super) fn render_answer_language(
         tr("Saving answer language…", "Сохраняем язык ответов…").into()
     } else {
         match state.error {
-            Some(AnswerLanguageError::ReloadRequired) => tr(
+            Some(LanguageSaveError::ReloadRequired) => tr(
                 "Hide and reopen Freely to reload the saved answer language.",
                 "Скройте и снова откройте Freely, чтобы перечитать язык ответов.",
             )
             .into(),
-            Some(AnswerLanguageError::Busy | AnswerLanguageError::SaveFailed) => tr(
+            Some(LanguageSaveError::Busy | LanguageSaveError::SaveFailed) => tr(
                 "Could not save the answer language. Try again.",
                 "Не удалось сохранить язык ответов. Повторите попытку.",
             )

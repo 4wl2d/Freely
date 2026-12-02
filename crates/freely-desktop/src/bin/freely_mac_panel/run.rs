@@ -21,6 +21,7 @@ use crate::view::grok_build_settings::{
 use crate::view::meeting_context::Action as MeetingContextAction;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
+use crate::view::whisper_language::WhisperLanguageControl;
 use crate::view::{
     DiagnosticsOrigin, EndChoice, EndChoiceEffect, PanelView, SavedConnections, UpdateNotice,
 };
@@ -126,9 +127,10 @@ pub enum Message {
     SelectSettingsSection(WindowId, SettingsSection),
     RefreshSettingsSpeechSources(WindowId),
     ConfigureSpeechFromSettings(WindowId),
-    ChooseSettingsSpeechLanguage(WindowId, &'static str),
+    ChooseSettingsSpeechLanguage(WindowId, freely_mac_host::protocol::WhisperLanguage),
     OpenAnswerEditorFromSettings(WindowId, AnswerSettingsEditor),
     ChooseAnswerLanguage(AnswerLanguageControl),
+    ChooseNextWhisperLanguage(WhisperLanguageControl),
     PrepareDisplayShare(WindowId),
     TestDisplayShareRecovery(WindowId),
     EnableDisplayShareRecovery(WindowId),
@@ -655,11 +657,59 @@ async fn serve(
                     }
                 })?;
             }
+            Message::ChooseNextWhisperLanguage(control)
+                if settings.as_ref().is_some_and(|settings| {
+                    settings.id() == control.window && settings.is_visible()
+                }) =>
+            {
+                let event = window.update(cx, |view, _, cx| {
+                    if view.next_whisper_language_control(control.window, control.selected)
+                        != Some(control)
+                    {
+                        return None;
+                    }
+                    let session_id = view.session.active_session_id()?.to_owned();
+                    let prep = view.preparation.as_mut()?;
+                    let DesktopLocalSpeechModel::Whisper { model_id } = &prep.local_speech else {
+                        return None;
+                    };
+                    let expected_model = model_id.clone();
+                    let expected_language = prep.choices.speech_language.clone()?;
+                    let request_id = prep
+                        .next_whisper_language
+                        .begin(control, &expected_language)?;
+                    cx.notify();
+                    Some(PanelEvent::SetWhisperLanguage {
+                        revision: initial.revision,
+                        request_id,
+                        session_id,
+                        expected_model,
+                        expected_language,
+                        selected: control.selected,
+                    })
+                })?;
+                if let Some(event) = event {
+                    publish(&event)?;
+                }
+            }
+            Message::ChooseNextWhisperLanguage(_) => {}
+            Message::Command(PanelCommand::WhisperLanguageResult { request_id, result }) => {
+                window.update(cx, |view, _, cx| {
+                    if view.preparation.as_mut().is_some_and(|prep| {
+                        prep.next_whisper_language.finish(
+                            request_id,
+                            result,
+                            &mut prep.choices.speech_language,
+                        )
+                    }) {
+                        cx.notify();
+                    }
+                })?;
+            }
             Message::ChooseSettingsSpeechLanguage(id, language)
-                if matches!(language, "auto" | "en" | "ru")
-                    && settings
-                        .as_ref()
-                        .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 window.update(cx, |view, _, cx| {
                     if view.session_running
@@ -674,7 +724,7 @@ async fn serve(
                         !prep.local_speech_busy()
                             && matches!(prep.local_speech, DesktopLocalSpeechModel::Whisper { .. })
                     }) {
-                        prep.choices.speech_language = Some(language.to_owned());
+                        prep.choices.speech_language = Some(language.preference().into());
                         cx.notify();
                     }
                 })?;

@@ -16,6 +16,8 @@ pub(super) mod meeting_context;
 pub(super) mod presentation;
 #[path = "screen_context.rs"]
 pub(super) mod screen_context;
+#[path = "whisper_language.rs"]
+pub(super) mod whisper_language;
 
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
@@ -34,6 +36,7 @@ use answer_models_settings::{AnswerLanguageControl, AnswerLanguageSettings};
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
+use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
 use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
@@ -41,7 +44,7 @@ use freely_mac_host::protocol::{
     HintShortcutAvailability, HintShortcutState, MeetingContextSettings, MeetingLanguage,
     MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus,
     Route, ScreenContextRoute, SessionSnapshot, ShellAction, TextSizeError, TranscriptExport,
-    TranscriptExportError, TranscriptExportFormat,
+    TranscriptExportError, TranscriptExportFormat, WhisperLanguage,
 };
 use freely_mac_host::protocol::{
     DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, DisplayShareRecovery,
@@ -64,6 +67,7 @@ use presentation::PresentationPicker;
 use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
+use whisper_language::WhisperLanguageControl;
 
 enum EndConfirmation {
     Confirm {
@@ -343,6 +347,10 @@ impl PanelView {
     pub(super) fn can_close_settings(&self) -> bool {
         !self.text_size.saving
             && !self.answer_language.is_saving()
+            && !self
+                .preparation
+                .as_ref()
+                .is_some_and(|prep| prep.next_whisper_language.is_saving())
             && self
                 .settings
                 .as_ref()
@@ -379,6 +387,42 @@ impl PanelView {
             return None;
         }
         self.answer_language.control(id, selected)
+    }
+
+    fn local_whisper_preparation(&self) -> Option<&Preparation> {
+        let prep = self.preparation.as_ref()?;
+        let DesktopLocalSpeechModel::Whisper { model_id } = &prep.local_speech else {
+            return None;
+        };
+        (self.cloud_speech.saved.is_none()
+            && WHISPER_ENGINE_LINKED
+            && prep.choices.speech_language.is_some()
+            && whisper_models()
+                .is_ok_and(|models| models.iter().any(|model| model.manifest().id == *model_id)))
+        .then_some(prep)
+    }
+
+    pub(super) fn next_whisper_language_control(
+        &self,
+        id: WindowId,
+        selected: WhisperLanguage,
+    ) -> Option<WhisperLanguageControl> {
+        if !self.session_running
+            || self.session.active_session_id().is_none()
+            || self.end_confirmation.is_some()
+            || self.diagnostics_in_progress()
+            || !self.can_close_settings()
+            || !self.settings.as_ref().is_some_and(|settings| {
+                settings.id == id
+                    && matches!(settings.scope, SettingsScope::MeetingAnswerLanguage)
+                    && settings.section == SettingsSection::AnswerModels
+            })
+        {
+            return None;
+        }
+        let prep = self.local_whisper_preparation()?;
+        prep.next_whisper_language
+            .control(id, prep.choices.speech_language.as_deref()?, selected)
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
@@ -1392,13 +1436,33 @@ impl PanelView {
             SettingsSection::AnswerModels
                 if matches!(settings.scope, SettingsScope::MeetingAnswerLanguage) =>
             {
-                layout.child(answer_models_settings::render_answer_language(
-                    self,
-                    id,
-                    true,
-                    frame.as_ref(),
-                    cx,
-                ))
+                layout.child(
+                    div()
+                        .id("settings-next-meeting-languages")
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(answer_models_settings::render_answer_language(
+                            self,
+                            id,
+                            true,
+                            frame.as_ref(),
+                            cx,
+                        ))
+                        .when_some(self.local_whisper_preparation(), |pane, prep| {
+                            pane.child(whisper_language::render(
+                                self,
+                                prep,
+                                id,
+                                true,
+                                frame.as_ref(),
+                                cx,
+                            ))
+                        }),
+                )
             }
             SettingsSection::AnswerModels => {
                 layout.child(answer_models_settings::render(self, id, frame.as_ref(), cx))
@@ -1530,24 +1594,6 @@ impl PanelView {
         let tr = |english, russian| text(language, english, russian);
         let local = self.cloud_speech.saved.is_none();
         let whisper = matches!(prep.local_speech, DesktopLocalSpeechModel::Whisper { .. });
-        let speech_language = prep.choices.speech_language.as_deref().unwrap_or("en");
-        let choices = [
-            (
-                "auto",
-                tr("Automatically detect", "Определять автоматически"),
-                Target::SettingsSpeechLanguageAuto,
-            ),
-            (
-                "en",
-                tr("English", "Английский"),
-                Target::SettingsSpeechLanguageEnglish,
-            ),
-            (
-                "ru",
-                tr("Russian", "Русский"),
-                Target::SettingsSpeechLanguageRussian,
-            ),
-        ];
         div()
             .id("settings-speech-controls")
             .flex()
@@ -1567,24 +1613,14 @@ impl PanelView {
                 ))
             })
             .when(local && whisper, |pane| {
-                pane.child(tr("Whisper speech language", "Язык распознавания Whisper"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(choices.into_iter().map(|(value, label, target)| {
-                                settings_control(
-                                    value,
-                                    label,
-                                    speech_language == value,
-                                    Some(SettingsControl::ChooseSpeechLanguage(id, value)),
-                                    target,
-                                    accessibility,
-                                    cx,
-                                )
-                            })),
-                    )
+                pane.child(whisper_language::render(
+                    self,
+                    prep,
+                    id,
+                    false,
+                    accessibility,
+                    cx,
+                ))
             })
             .child(preparation::sound_and_speech_options(
                 prep,
@@ -2086,10 +2122,14 @@ impl PanelView {
                 .when(self.can_open_meeting_answer_language(), |controls| {
                     controls.child(self.meeting_panel_control(
                         "meeting-next-answer-language",
-                        tr(
-                            "Answer language for next meeting",
-                            "Язык ответов на следующей встрече",
-                        ),
+                        if self.local_whisper_preparation().is_some() {
+                            tr("Languages for next meeting", "Языки следующей встречи")
+                        } else {
+                            tr(
+                                "Answer language for next meeting",
+                                "Язык ответов на следующей встрече",
+                            )
+                        },
                         MeetingPanelControl::NextAnswerLanguage,
                         accessibility.as_ref(),
                         cx,

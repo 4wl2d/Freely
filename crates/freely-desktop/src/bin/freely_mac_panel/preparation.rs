@@ -6,6 +6,7 @@ use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use super::view::custom_answers::{self, Action as CustomAnswerAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
+use super::view::whisper_language::NextWhisperLanguage;
 use crate::appearance::{colors, scaled_length};
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
 use crate::run::Message;
@@ -36,6 +37,7 @@ pub(super) struct Preparation {
     pub submitting: bool,
     pub model: Option<ModelPreparation>,
     pub local_speech: DesktopLocalSpeechModel,
+    pub(super) next_whisper_language: NextWhisperLanguage,
     local_speech_status: LocalSpeechStatus,
     all_whisper_variants: bool,
 }
@@ -69,6 +71,7 @@ impl Preparation {
             submitting: false,
             model,
             local_speech,
+            next_whisper_language: NextWhisperLanguage::default(),
             local_speech_status: LocalSpeechStatus::Idle,
             all_whisper_variants: false,
         }
@@ -118,10 +121,11 @@ impl Preparation {
     }
 
     pub fn local_speech_busy(&self) -> bool {
-        matches!(
-            self.local_speech_status,
-            LocalSpeechStatus::Saving(_) | LocalSpeechStatus::Reload
-        )
+        self.next_whisper_language.blocks_start()
+            || matches!(
+                self.local_speech_status,
+                LocalSpeechStatus::Saving(_) | LocalSpeechStatus::Reload
+            )
     }
 
     pub fn session_started(&mut self) {
@@ -411,6 +415,9 @@ pub(super) fn render(
         )
         .when_some(view.session.error.as_ref(), |body, error| {
             body.child(div().text_sm().text_color(rgb(colors().danger)).child(error.clone()))
+        })
+        .when_some(prep.next_whisper_language.status(language), |body, status| {
+            body.child(div().text_sm().child(status))
         })
         .when(view.meeting_context.requires_reload(), |body| {
             body.child(div().text_sm().child(tr(

@@ -126,9 +126,10 @@ pub(crate) enum Target {
     SettingsAnswerLanguageEnglish,
     SettingsAnswerLanguageRussian,
     MeetingNextAnswerLanguage,
+    SettingsSpeechLanguageStatus,
 }
 
-const NODE_COUNT: usize = Target::MeetingNextAnswerLanguage as usize + 1;
+const NODE_COUNT: usize = Target::SettingsSpeechLanguageStatus as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -233,6 +234,7 @@ impl Target {
         Self::SettingsAnswerLanguageEnglish,
         Self::SettingsAnswerLanguageRussian,
         Self::MeetingNextAnswerLanguage,
+        Self::SettingsSpeechLanguageStatus,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -348,6 +350,7 @@ impl Target {
             Self::SettingsAnswerLanguageEnglish => "freely-settings-answer-language-en",
             Self::SettingsAnswerLanguageRussian => "freely-settings-answer-language-ru",
             Self::MeetingNextAnswerLanguage => "freely-meeting-next-answer-language",
+            Self::SettingsSpeechLanguageStatus => "freely-settings-speech-language-status",
         }
     }
 
@@ -373,6 +376,7 @@ impl Target {
                 | Self::EndStatus
                 | Self::LocalSpeechModelStatus
                 | Self::SettingsAnswerLanguageStatus
+                | Self::SettingsSpeechLanguageStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -548,6 +552,11 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
             Some(Press::Settings(SettingsControl::ChooseAnswerLanguage(current)))
                 if current == control
         ),
+        Some(Press::Settings(SettingsControl::ChooseNextWhisperLanguage(control))) => !matches!(
+            previous,
+            Some(Press::Settings(SettingsControl::ChooseNextWhisperLanguage(current)))
+                if current == control
+        ),
         _ => false,
     }
 }
@@ -694,6 +703,7 @@ impl MeetingAccessibility {
                             | Target::EndStatus
                             | Target::LocalSpeechModelStatus
                             | Target::SettingsAnswerLanguageStatus
+                            | Target::SettingsSpeechLanguageStatus
                     ) && !view.isHidden()
                     {
                         unsafe {
@@ -1029,5 +1039,28 @@ mod tests {
         let frame = cocoa_frame(bounds, 520.0);
         assert_eq!(frame.origin, NSPoint::new(24.0, 432.0));
         assert_eq!(frame.size, NSSize::new(83.0, 28.0));
+    }
+
+    #[test]
+    fn next_whisper_language_retires_retained_actions_after_a_save_attempt() {
+        use crate::view::whisper_language::NextWhisperLanguage;
+        use freely_mac_host::protocol::{LanguageSaveError, WhisperLanguage};
+        use gpui::WindowId;
+
+        let mut state = NextWhisperLanguage::default();
+        let window = WindowId::from(0x100000001u64);
+        let mut draft = Some("en".into());
+        let selected = WhisperLanguage::Russian;
+        let initial = state.control(window, "en", selected).unwrap();
+        let request = state.begin(initial, "en").unwrap();
+        assert!(state.finish(request, Err(LanguageSaveError::Busy), &mut draft));
+        let current = state.control(window, "en", selected).unwrap();
+        let action = |control| {
+            Some(Press::Settings(SettingsControl::ChooseNextWhisperLanguage(
+                control,
+            )))
+        };
+        assert!(replace_action_view(action(initial), action(current)));
+        assert!(!replace_action_view(action(current), action(current)));
     }
 }

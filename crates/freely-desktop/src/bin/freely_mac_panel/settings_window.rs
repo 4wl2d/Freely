@@ -6,6 +6,7 @@ use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingConte
 use crate::native::InstructionsHost;
 use crate::preparation::text;
 use crate::view::answer_models_settings::AnswerLanguageControl;
+use crate::view::whisper_language::WhisperLanguageControl;
 use crate::view::{
     chatgpt_settings, custom_answers, grok_build_settings,
     meeting_context::Action as ContextAction, PanelView, SettingsSurface,
@@ -98,9 +99,10 @@ pub(super) enum SettingsControl {
     EnablePrivacyRecovery(WindowId),
     RefreshSpeechSources(WindowId),
     ConfigureCloudSpeech(WindowId),
-    ChooseSpeechLanguage(WindowId, &'static str),
+    ChooseSpeechLanguage(WindowId, freely_mac_host::protocol::WhisperLanguage),
     OpenAnswerEditor(WindowId, AnswerSettingsEditor),
     ChooseAnswerLanguage(AnswerLanguageControl),
+    ChooseNextWhisperLanguage(WhisperLanguageControl),
 }
 
 impl SettingsControl {
@@ -117,6 +119,7 @@ impl SettingsControl {
             }
             Self::OpenAnswerEditor(id, editor) => Message::OpenAnswerEditorFromSettings(id, editor),
             Self::ChooseAnswerLanguage(control) => Message::ChooseAnswerLanguage(control),
+            Self::ChooseNextWhisperLanguage(control) => Message::ChooseNextWhisperLanguage(control),
         }
     }
 }
