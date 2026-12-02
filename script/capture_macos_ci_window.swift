@@ -42,6 +42,30 @@ private struct FixtureCapture: Encodable {
     let scene: FixtureScene
 }
 
+private struct WelcomeSize: Encodable {
+    let windowId: CGWindowID
+    let width: Int
+    let height: Int
+    let titleHeightPx: Double
+}
+
+private func welcomeSize(_ image: CGImage, windowId: CGWindowID) throws -> WelcomeSize? {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLanguages = ["en-US"]
+    request.usesLanguageCorrection = false
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    let titles = (request.results ?? []).filter { observation in
+        observation.topCandidates(1).first?.string
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            .lowercased() == "welcome to freely"
+    }
+    guard titles.count == 1, let title = titles.first, title.boundingBox.height > 0 else { return nil }
+    return WelcomeSize(
+        windowId: windowId, width: image.width, height: image.height,
+        titleHeightPx: Double(title.boundingBox.height) * Double(image.height)
+    )
+}
+
 private enum Unavailable: String, Error {
     case runner = "Window evidence requires a GitHub-hosted runner or explicit local Preview fixture mode."
     case arguments = "Expected the authenticated panel PID, mounted helper executable and PNG path."
@@ -55,6 +79,7 @@ private enum Unavailable: String, Error {
     case content = "The captured Freely client has no visible interior detail."
     case changed = "The Freely panel process or window changed during capture."
     case state = "The captured preview did not visibly show the requested fixture state."
+    case welcome = "The Desktop welcome title was not uniquely visible."
     case encode = "The Freely window image could not be encoded as PNG."
 }
 
@@ -239,7 +264,8 @@ private func captureImage(filter: SCContentFilter, configuration: SCStreamConfig
 
 @MainActor
 private func capturePanel(
-    pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?, localPreview: Bool
+    pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?, localPreview: Bool,
+    desktopWelcome: Bool
 ) async throws -> FixtureCapture? {
     // This process checks its own existing grant. It never asks macOS for permission.
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
@@ -293,6 +319,16 @@ private func capturePanel(
             image = try await captureImage(filter: filter, configuration: configuration)
         }
     }
+    var measuredWelcome: WelcomeSize? = nil
+    if desktopWelcome {
+        while measuredWelcome == nil {
+            measuredWelcome = try welcomeSize(image, windowId: window.windowID)
+            if measuredWelcome != nil { break }
+            guard clock.now < deadline else { throw Unavailable.welcome }
+            try await Task.sleep(for: .milliseconds(100))
+            image = try await captureImage(filter: filter, configuration: configuration)
+        }
+    }
     guard hasInteriorDetail(image) else { throw Unavailable.content }
 
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
@@ -306,6 +342,10 @@ private func capturePanel(
     ) else { throw Unavailable.encode }
     CGImageDestinationAddImage(encoder, image, nil)
     guard CGImageDestinationFinalize(encoder) else { throw Unavailable.encode }
+    if let measuredWelcome {
+        let data = try JSONEncoder().encode(measuredWelcome)
+        print(String(decoding: data, as: UTF8.self))
+    }
     return fixture.map {
         FixtureCapture(windowId: window.windowID, width: image.width, height: image.height, scene: $0)
     }
@@ -325,6 +365,7 @@ private func run() async throws {
         || ProcessInfo.processInfo.environment["FREELY_CI_RUNNER_ENVIRONMENT"] == "github-hosted"
     else { throw Unavailable.runner }
     let fixture: FixtureScene?
+    let desktopWelcome = args.first == "--desktop-welcome-size"
     if localPreview || args.first == "--preview-fixture" {
         guard args.count == 5, let requested = FixtureScene(rawValue: args[1])
         else { throw Unavailable.arguments }
@@ -333,6 +374,7 @@ private func run() async throws {
     } else {
         fixture = nil
     }
+    if desktopWelcome { args.removeFirst() }
     guard args.count == 3, let pid = pid_t(args[0]), pid > 0
     else { throw Unavailable.arguments }
     let executable = URL(fileURLWithPath: args[1])
@@ -340,7 +382,8 @@ private func run() async throws {
     let destination = URL(fileURLWithPath: args[2])
     _ = alarm(15)
     if let receipt = try await capturePanel(
-        pid: pid, executable: executable, destination: destination, fixture: fixture, localPreview: localPreview
+        pid: pid, executable: executable, destination: destination, fixture: fixture,
+        localPreview: localPreview, desktopWelcome: desktopWelcome
     ) {
         let data = try JSONEncoder().encode(receipt)
         print(String(decoding: data, as: UTF8.self))

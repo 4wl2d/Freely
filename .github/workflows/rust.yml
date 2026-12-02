@@ -280,8 +280,11 @@ jobs:
             [[ -s "$png" ]] || return 1
             printf 'first_run_png=%s\n' "$png" >> "$GITHUB_OUTPUT"
           }
+          first_run_started=false
           cleanup() {
-            "$launcher" --quit || true
+            if [[ "$first_run_started" == true ]]; then
+              "$launcher" --quit || true
+            fi
             for ((attempt=0; attempt < 5; attempt++)); do
               if hdiutil detach "$mount"; then return 0; fi
               sleep 1
@@ -291,6 +294,15 @@ jobs:
           }
           trap cleanup EXIT
           codesign --verify --deep --strict "$app"
+          text_size="$RUNNER_TEMP/freely-desktop-text-size"
+          if python3 script/verify_macos_desktop_text_size.py "$app" "$text_size"; then
+            printf 'text_size_evidence=%s\n' "$text_size" >> "$GITHUB_OUTPUT"
+          else
+            diagnostic_status=$?
+            if [[ "$diagnostic_status" != 77 ]]; then exit "$diagnostic_status"; fi
+            echo "::notice::Desktop text-size evidence requires an existing Screen Recording grant."
+          fi
+          first_run_started=true
           open -n "$app"
           for ((attempt=0; attempt < 20; attempt++)); do
             if status="$("$launcher" --status)" && jq -e '.visible == true and .panel_pid > 0' <<<"$status"; then
@@ -313,6 +325,14 @@ jobs:
           name: freely-hosted-first-run-${{ matrix.runner }}
           path: ${{ steps.macos-launch.outputs.first_run_png }}
           if-no-files-found: ignore
+
+      - name: Store hosted macOS Desktop text-size diagnostic
+        if: runner.os == 'macOS' && steps.macos-launch.outputs.text_size_evidence != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-desktop-text-size-${{ matrix.runner }}
+          path: ${{ steps.macos-launch.outputs.text_size_evidence }}
+          if-no-files-found: error
 
       - name: Capture macOS synthetic meeting surfaces
         if: matrix.runner == 'macos-26' && runner.environment == 'github-hosted'
