@@ -238,6 +238,15 @@ new report path in an existing directory. Use the installed
 smoke and hidden-idle audit for the ordinary application path and its memory
 checks.
 
+The hosted supervisor relays the latest complete worker checkpoint while it waits.
+On failure, `hosted-watchdog-pre-cleanup.json` records the observed phase before
+trying to retire the Job. The final `hosted-watchdog.json` records whether
+retirement was verified. Use the visible CI checkpoints if the runner exits
+before it can upload either file.
+
+Manually dispatched Rust desktop runs have a concurrency group for the exact
+commit. Ordinary PR runs retain their branch or PR concurrency group.
+
 To collect the first setup screen on a disposable GitHub-hosted Windows runner,
 add `-CaptureHostedSetup` to the installed test with `-VerifyHostedPanel` and
 `-ResidentPanelCheck Startup`. The test reads only the exact visible resident

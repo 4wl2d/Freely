@@ -23,6 +23,85 @@ function Write-HostedCheckpoint {
     Write-Host "Hosted installed smoke phase: $Phase"
 }
 
+function Read-HostedCheckpoint {
+    param([string]$Path)
+
+    $latest = $null
+    try {
+        # The worker appends while the supervisor reads. Allow its write handle.
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $reader = [IO.StreamReader]::new($stream)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    try {
+                        $record = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop
+                        if ($record.phase -cmatch '^[A-Za-z0-9-]{1,64}$' -and $record.utc -and
+                            $record.installerState -cin @('notStarted', 'unknown', 'installed', 'removed')) {
+                            $latest = $record
+                        }
+                    }
+                    catch { continue } # The worker can leave an incomplete trailing line.
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+        finally { $stream.Dispose() }
+    }
+    catch [IO.IOException] { }
+    return $latest
+}
+
+function Wait-HostedSmokeWorker {
+    param($Process, [long]$Due, [long]$Frequency, [string]$Path, $Result)
+
+    $lastReported = $null
+    $heartbeatDue = [Diagnostics.Stopwatch]::GetTimestamp()
+    while (!$Process.HasExited) {
+        $now = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($now -ge $Due) { return $false }
+        $waitMs = [int][Math]::Min(5000, [Math]::Max(1, ($Due - $now) * 1000.0 / $Frequency))
+        if ($Process.WaitForExit($waitMs)) { return $true }
+
+        $checkpoint = Read-HostedCheckpoint $Path
+        if ($checkpoint) { $Result.lastCheckpoint = $checkpoint }
+        $now = [Diagnostics.Stopwatch]::GetTimestamp()
+        if ($now -ge $heartbeatDue -or ($checkpoint -and $checkpoint.utc -cne $lastReported)) {
+            if ($Result.lastCheckpoint) {
+                $lastReported = $Result.lastCheckpoint.utc
+                Write-Host "Hosted installed smoke supervisor waiting at $($Result.lastCheckpoint.phase) ($lastReported)."
+            } else {
+                Write-Host 'Hosted installed smoke supervisor waiting for a readable checkpoint.'
+            }
+            $heartbeatDue = $now + 30L * $Frequency
+        }
+    }
+    return $true
+}
+
+function Update-WatchdogCheckpoint {
+    param($Result, [string]$Path)
+
+    $checkpoint = Read-HostedCheckpoint $Path
+    if ($checkpoint) { $Result.lastCheckpoint = $checkpoint }
+    if ($Result.lastCheckpoint) { $Result.installerState = $Result.lastCheckpoint.installerState }
+    if ($Result.status -ceq 'timedOut' -and $Result.installerState -cne 'notStarted') {
+        # The Installer service transaction can outlive our own msiexec client.
+        $Result.installerState = 'unknown'
+    }
+}
+
+function Write-WatchdogReceipt {
+    param($Result, [string]$Path)
+
+    $temporary = "$Path.$PID.tmp"
+    try {
+        $Result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $temporary -Encoding utf8
+        [IO.File]::Move($temporary, $Path, $true)
+    }
+    finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+}
+
 if ($Worker) {
     Write-HostedCheckpoint 'probeBuild' 'notStarted'
     $probeDirectory = Join-Path $env:RUNNER_TEMP "freely-welcome-$([guid]::NewGuid())"
@@ -93,7 +172,7 @@ try {
     $result.workerPid = $process.Id
     $remainingMs = [int][Math]::Max(0, ($due - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $frequency)
     $result.workerBudgetMs = $remainingMs
-    if (!$process.WaitForExit($remainingMs)) {
+    if (!(Wait-HostedSmokeWorker $process $due $frequency $checkpoints $result)) {
         $result.status = 'timedOut'
         throw 'Hosted installed smoke reached its watchdog deadline.'
     }
@@ -103,6 +182,15 @@ try {
     $result.status = 'passed'
 }
 finally {
+    if ($result.status -cne 'passed') {
+        try {
+            Update-WatchdogCheckpoint $result $checkpoints
+            # Preserve the measured failure before native cleanup can block.
+            # Job retirement is confirmed only in the final receipt below.
+            Write-WatchdogReceipt $result (Join-Path $evidence 'hosted-watchdog-pre-cleanup.json')
+        }
+        catch { Write-Warning 'Could not persist hosted smoke evidence before cleanup.' }
+    }
     if ($job) {
         $result.jobEmpty = $false
         try {
@@ -114,24 +202,13 @@ finally {
         finally { $job.Dispose() }
     }
     if ($process) { $process.Dispose() }
-    # A killed worker can leave a partial last line. Keep the last complete checkpoint.
-    foreach ($line in Get-Content -LiteralPath $checkpoints) {
-        try {
-            $record = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop
-            if (!$record.phase -or !$record.installerState) { continue }
-            $result.lastCheckpoint = $record
-            $result.installerState = $record.installerState
-        }
-        catch { continue }
-    }
-    if ($result.status -ceq 'timedOut' -and $result.installerState -cne 'notStarted') {
-        # The Installer service transaction can outlive our own msiexec client.
-        $result.installerState = 'unknown'
-    }
-    if ($result.status -ceq 'passed' -and (!$result.jobEmpty -or $result.lastCheckpoint.phase -cne 'completed')) {
+    Update-WatchdogCheckpoint $result $checkpoints
+    if ($result.status -ceq 'passed' -and
+        (!$result.jobEmpty -or !$result.lastCheckpoint -or $result.lastCheckpoint.phase -cne 'completed')) {
         $result.status = 'failed'
     }
-    $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'hosted-watchdog.json') -Encoding utf8
-    Write-Host "Hosted installed smoke watchdog: $($result.status), last phase $($result.lastCheckpoint.phase)."
+    Write-WatchdogReceipt $result (Join-Path $evidence 'hosted-watchdog.json')
+    $phase = if ($result.lastCheckpoint) { $result.lastCheckpoint.phase } else { 'unavailable' }
+    Write-Host "Hosted installed smoke watchdog: $($result.status), last phase $phase."
 }
 if ($result.status -cne 'passed') { throw 'Hosted installed smoke completion or Job retirement is unconfirmed.' }
