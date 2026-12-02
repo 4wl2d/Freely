@@ -37,7 +37,7 @@ The model installer makes one full request after a resume gets HTTP 416. It chec
 
 Windows preparation shows Parakeet, the fast Whisper option and the quality profile before the user opens the complete model catalog. The recommendations use the pinned multilingual catalog and are available through the keyboard and UI Automation. A valid selected model stays visible. Native CI for `0294918` caught a test fixture that used private settings fields. After the fixture fix, Clippy compiled the test code with Whisper enabled on both Windows MSVC targets. Native selection and Narrator interaction still need a Windows client run.
 
-The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
+Answer Models in Settings offers English and Russian before the first meeting on both platforms. The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
 
 Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Settings exposes diagnostic report saving and its localized status through UI Automation. The shared coordinator tests cover source teardown and retry. Exercise the controls with Narrator on the Windows client.
 

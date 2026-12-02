@@ -75,7 +75,7 @@ pub(super) enum Target {
     EndSaveTranscriptMarkdown,
     EndSaveSummaryText,
     EndSaveSummaryMarkdown,
-    MeetingFeedback,
+    WindowFeedback,
     ResumeMicrophone,
     ResumeSystemAudio,
     ChooseLocalParakeet,
@@ -135,7 +135,7 @@ impl Target {
         Self::EndSaveTranscriptMarkdown,
         Self::EndSaveSummaryText,
         Self::EndSaveSummaryMarkdown,
-        Self::MeetingFeedback,
+        Self::WindowFeedback,
         Self::ResumeMicrophone,
         Self::ResumeSystemAudio,
         Self::ChooseLocalParakeet,
@@ -404,7 +404,7 @@ impl Published {
                 let mut node = Node::new(match target {
                     Target::Status
                     | Target::ModelStatus
-                    | Target::MeetingFeedback
+                    | Target::WindowFeedback
                     | Target::NextAnswerLanguageStatus
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
@@ -429,7 +429,7 @@ impl Published {
                 if matches!(
                     target,
                     Target::Status
-                        | Target::MeetingFeedback
+                        | Target::WindowFeedback
                         | Target::NextAnswerLanguageStatus
                         | Target::DiagnosticReportStatus
                 ) {

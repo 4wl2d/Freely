@@ -89,6 +89,22 @@ impl Style {
             .child(text.into())
     }
 
+    fn window_feedback(
+        self,
+        text: impl Into<String>,
+        accessibility: Option<&AccessibilityFrame>,
+    ) -> Div {
+        let text = text.into();
+        self.muted(text.clone())
+            .when_some(accessibility, |status, frame| {
+                status.relative().child(frame.marker(
+                    AccessibilityTarget::WindowFeedback,
+                    text,
+                    None,
+                ))
+            })
+    }
+
     pub(super) fn box_(self) -> Div {
         div()
             .flex()
@@ -668,7 +684,9 @@ fn render_settings_window(
                 )
                 .child(content)
                 .when_some(desktop.error.as_ref(), |body, error| {
-                    body.child(style.muted(error.clone()))
+                    let accessibility =
+                        accessibility.filter(|_| view.settings_answer_language(settings).is_some());
+                    body.child(style.window_feedback(error.clone(), accessibility))
                 }),
         )
         .when_some(accessibility, |root, frame| {
@@ -884,16 +902,7 @@ fn render_desktop(
                         .as_ref()
                         .is_some_and(|live| live.confirm_end && !live.saving)
             });
-            element.child(style.muted(error.clone()).when_some(
-                meeting_accessibility,
-                |status, frame| {
-                    status.relative().child(frame.marker(
-                        AccessibilityTarget::MeetingFeedback,
-                        error.clone().into(),
-                        None,
-                    ))
-                },
-            ))
+            element.child(style.window_feedback(error.clone(), meeting_accessibility))
         })
 }
 
@@ -3368,17 +3377,7 @@ fn render_end_confirmation(
     );
     if live.saving {
         let saving = style.t("Saving the meeting file…", "Сохраняем файл встречи…");
-        return card.child(
-            style
-                .muted(saving)
-                .when_some(accessibility, |status, frame| {
-                    status.relative().child(frame.marker(
-                        AccessibilityTarget::MeetingFeedback,
-                        saving.into(),
-                        None,
-                    ))
-                }),
-        );
+        return card.child(style.window_feedback(saving, accessibility));
     }
     let choices = [
         (
