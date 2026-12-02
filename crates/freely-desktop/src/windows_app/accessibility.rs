@@ -601,7 +601,8 @@ impl Frame {
                     window.defer(cx, move |_, _| {
                         if let Some(bridge) = frame.bridge.upgrade() {
                             if bridge.frame_revision.get() == frame.revision {
-                                bridge.publish(frame.scope.clone(), frame.samples.take());
+                                let samples = frame.samples.replace(empty_samples());
+                                bridge.publish(frame.scope.clone(), samples);
                             }
                         }
                     });
