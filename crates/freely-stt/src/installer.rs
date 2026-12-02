@@ -346,8 +346,7 @@ impl ModelInstaller {
             return Err(ModelInstallError::NotInstalled);
         }
         let target = self.installation_path();
-        let _lock = lock_verified_installation(&self.root, &target)?;
-        Self::verify_directory(&target, &self.manifest, cancel)?;
+        let _lock = lock_verified_installation(&self.root, &target, &self.manifest, cancel)?;
         self.set_progress("Verified", self.manifest.bytes);
         Ok(target)
     }
@@ -396,7 +395,10 @@ impl ModelInstaller {
         }
         let _lock = installation_lock(&self.root, true)?;
         let target = self.installation_path();
-        recover_interrupted_publication(&target)?;
+        if recover_interrupted_publication(&target, &self.manifest, &cancel)? {
+            self.set_progress("Verified", self.manifest.bytes);
+            return Ok(target);
+        }
         Self::remove_interrupted_staging(&self.root)?;
 
         let client = self
@@ -531,7 +533,13 @@ impl ModelInstaller {
         }
         let _lock = installation_lock(&self.root, true)?;
         let target = self.installation_path();
-        recover_interrupted_publication(&target)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let backup = previous_installation(&target)?;
+            if existing_directory(&backup)? {
+                fs::remove_dir_all(backup).map_err(|_| ModelInstallError::StorageUnavailable)?;
+            }
+        }
         Self::remove_interrupted_staging(&self.root)?;
         let resume = self.resume_directory()?;
         if existing_directory(&resume)? {
@@ -832,24 +840,49 @@ fn check_model_file_parents(
 fn lock_verified_installation(
     root: &Path,
     target: &Path,
+    manifest: &ModelManifest,
+    cancel: &AtomicBool,
 ) -> Result<InstallationLock, ModelInstallError> {
     let lock = installation_lock(root, false)?;
-    if existing_directory(target)? {
-        return Ok(lock);
-    }
+    let failure = match verify_existing_installation(target, manifest, cancel) {
+        Ok(()) => return Ok(lock),
+        Err(error) => error,
+    };
     #[cfg(not(target_os = "macos"))]
-    if existing_directory(&previous_installation(target)?)? {
+    if can_recover_installation(&failure) && existing_directory(&previous_installation(target)?)? {
         drop(lock);
         let lock = installation_lock(root, true)?;
-        recover_interrupted_publication(target)?;
-        if existing_directory(target)? {
-            return Ok(lock);
+        if !recover_interrupted_publication(target, manifest, cancel)? {
+            verify_existing_installation(target, manifest, cancel)?;
         }
+        return Ok(lock);
     }
-    Err(ModelInstallError::NotInstalled)
+    Err(failure)
 }
 
-#[cfg(not(target_os = "macos"))]
+fn verify_existing_installation(
+    target: &Path,
+    manifest: &ModelManifest,
+    cancel: &AtomicBool,
+) -> Result<(), ModelInstallError> {
+    if !existing_directory(target)? {
+        return Err(ModelInstallError::NotInstalled);
+    }
+    ModelInstaller::verify_directory(target, manifest, cancel)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn can_recover_installation(error: &ModelInstallError) -> bool {
+    matches!(
+        error,
+        ModelInstallError::NotInstalled
+            | ModelInstallError::UnsafeFile
+            | ModelInstallError::ChecksumMismatch
+            | ModelInstallError::SizeMismatch
+    )
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn previous_installation(target: &Path) -> Result<PathBuf, ModelInstallError> {
     let variant = target
         .file_name()
@@ -859,21 +892,63 @@ fn previous_installation(target: &Path) -> Result<PathBuf, ModelInstallError> {
     Ok(target.with_file_name(backup))
 }
 
-fn recover_interrupted_publication(target: &Path) -> Result<(), ModelInstallError> {
+fn recover_interrupted_publication(
+    target: &Path,
+    manifest: &ModelManifest,
+    cancel: &AtomicBool,
+) -> Result<bool, ModelInstallError> {
     #[cfg(not(target_os = "macos"))]
     {
-        let backup = previous_installation(target)?;
-        if existing_directory(&backup)? {
-            if existing_directory(target)? {
-                fs::remove_dir_all(backup).map_err(|_| ModelInstallError::PublicationFailed)?;
-            } else {
-                fs::rename(backup, target).map_err(|_| ModelInstallError::PublicationFailed)?;
-            }
+        recover_previous_installation(target, manifest, cancel)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (target, manifest, cancel);
+        Ok(false)
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn recover_previous_installation(
+    target: &Path,
+    manifest: &ModelManifest,
+    cancel: &AtomicBool,
+) -> Result<bool, ModelInstallError> {
+    let backup = previous_installation(target)?;
+    if !existing_directory(&backup)? {
+        return Ok(false);
+    }
+    let replacing = existing_directory(target)?;
+    if replacing {
+        match ModelInstaller::verify_directory(target, manifest, cancel) {
+            Ok(()) => return Ok(false),
+            Err(error) if can_recover_installation(&error) => {}
+            Err(error) => return Err(error),
         }
     }
-    #[cfg(target_os = "macos")]
-    let _ = target;
-    Ok(())
+    match ModelInstaller::verify_directory(&backup, manifest, cancel) {
+        Ok(()) => {}
+        Err(error) if can_recover_installation(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ModelInstallError::Cancelled);
+    }
+
+    if replacing {
+        // Preserve both directories until the verified backup is back in place.
+        let displaced = target.with_file_name(format!(".install-{}", Uuid::new_v4()));
+        fs::rename(target, &displaced).map_err(|_| ModelInstallError::PublicationFailed)?;
+        if fs::rename(&backup, target).is_err() {
+            let _ = fs::rename(&displaced, target);
+            return Err(ModelInstallError::PublicationFailed);
+        }
+        let _ = fs::remove_dir_all(displaced);
+    } else {
+        fs::rename(backup, target).map_err(|_| ModelInstallError::PublicationFailed)?;
+    }
+    Ok(true)
 }
 
 fn publish_directory(staging: &Path, target: &Path) -> Result<(), ModelInstallError> {
@@ -910,18 +985,25 @@ fn publish_directory(staging: &Path, target: &Path) -> Result<(), ModelInstallEr
     #[cfg(not(target_os = "macos"))]
     {
         // Windows has no swap for nonempty directories. The exclusive lock spans both renames.
+        let backup = previous_installation(target)?;
         if replacing {
-            let backup = previous_installation(target)?;
+            // Staging is fully verified. An older backup is no longer needed to
+            // protect admission, and its name is needed for rollback.
+            if existing_directory(&backup)? {
+                fs::remove_dir_all(&backup).map_err(|_| ModelInstallError::PublicationFailed)?;
+            }
             fs::rename(target, &backup).map_err(|_| ModelInstallError::PublicationFailed)?;
             if fs::rename(staging, target).is_err() {
                 let _ = fs::rename(&backup, target);
                 return Err(ModelInstallError::PublicationFailed);
             }
-            let _ = fs::remove_dir_all(&backup);
-            Ok(())
         } else {
-            fs::rename(staging, target).map_err(|_| ModelInstallError::PublicationFailed)
+            fs::rename(staging, target).map_err(|_| ModelInstallError::PublicationFailed)?;
         }
+        if matches!(existing_directory(&backup), Ok(true)) {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        Ok(())
     }
 }
 

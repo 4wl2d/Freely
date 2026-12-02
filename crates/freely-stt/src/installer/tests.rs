@@ -48,6 +48,81 @@ fn fixture(root: &Path, capacity: u64) -> ModelInstaller {
     ModelInstaller::with_hooks(root, manifest, Arc::new(move |_| Ok(capacity)), None).unwrap()
 }
 
+#[test]
+fn recovery_restores_a_verified_backup_over_a_corrupt_live_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), 0);
+    let target = installer.installation_path();
+    let backup = previous_installation(&target).unwrap();
+    let file = &installer.manifest.files[0].path;
+    let corrupt = b"fedcba9876543210";
+    for (directory, contents) in [(&target, corrupt.as_slice()), (&backup, CONTENT)] {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    let cancel = AtomicBool::new(true);
+    assert_eq!(
+        recover_previous_installation(&target, &installer.manifest, &cancel),
+        Err(ModelInstallError::Cancelled)
+    );
+    assert_eq!(fs::read(target.join(file)).unwrap(), corrupt);
+    assert_eq!(fs::read(backup.join(file)).unwrap(), CONTENT);
+
+    cancel.store(false, Ordering::Release);
+    assert!(recover_previous_installation(&target, &installer.manifest, &cancel).unwrap());
+    assert_eq!(installer.verified_installation(&cancel).unwrap(), target);
+    assert_eq!(fs::read(target.join(file)).unwrap(), CONTENT);
+    assert!(!backup.exists());
+}
+
+#[test]
+fn recovery_preserves_both_directories_when_neither_matches_the_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), 0);
+    let target = installer.installation_path();
+    let backup = previous_installation(&target).unwrap();
+    let file = &installer.manifest.files[0].path;
+    for (directory, contents) in [(&target, b"incomplete".as_slice()), (&backup, b"invalid")] {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    assert!(
+        !recover_previous_installation(&target, &installer.manifest, &AtomicBool::new(false))
+            .unwrap()
+    );
+    assert_eq!(fs::read(target.join(file)).unwrap(), b"incomplete");
+    assert_eq!(fs::read(backup.join(file)).unwrap(), b"invalid");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn repair_uses_verified_backup_before_checking_download_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), 0);
+    let target = installer.installation_path();
+    let backup = previous_installation(&target).unwrap();
+    let file = &installer.manifest.files[0].path;
+    for (directory, contents) in [(&target, b"incomplete".as_slice()), (&backup, CONTENT)] {
+        let path = directory.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    assert_eq!(
+        installer
+            .install(Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap(),
+        target
+    );
+    assert_eq!(fs::read(target.join(file)).unwrap(), CONTENT);
+    assert_eq!(installer.progress().completed_bytes, CONTENT.len() as u64);
+}
+
 fn resume_file(installer: &ModelInstaller) -> PathBuf {
     let path = installer
         .resume_directory()
