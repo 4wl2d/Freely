@@ -130,7 +130,9 @@ impl WorkspaceIdentity {
         };
         let name = CString::new(path.file_name().ok_or_else(invalid_receipt)?.as_bytes())
             .map_err(|_| invalid_receipt())?;
-        if let Some(result) = self.retire_quarantined(&quarantine, runs.as_ref(), &name)? {
+        if let Some(result) =
+            self.retire_quarantined(&profile, &quarantine, runs.as_ref(), &name)?
+        {
             return Ok(result);
         }
         let Some(runs) = runs else {
@@ -165,12 +167,13 @@ impl WorkspaceIdentity {
             }
             Err(error) => return Err(error),
         }
-        self.retire_quarantined(&quarantine, Some(&runs), &name)
+        self.retire_quarantined(&profile, &quarantine, Some(&runs), &name)
             .map(|result| result.unwrap_or(false))
     }
 
     fn retire_quarantined(
         &self,
+        profile: &File,
         quarantine: &File,
         runs: Option<&File>,
         name: &CStr,
@@ -193,7 +196,14 @@ impl WorkspaceIdentity {
                 clear_directory(&moved, self.device)?;
                 unlink_child(quarantine, name, libc::AT_REMOVEDIR)?;
                 quarantine.sync_all()?;
-                return Ok(Some(true));
+                // Keep the durable exclusion if a different entry occupies
+                // the visible UUID when the original quarantine is retired.
+                let occupied = match open_child_directory(profile, c"GrokRuns") {
+                    Ok(visible) => child_exists(&visible, name)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                };
+                return Ok(Some(!occupied));
             }
         }
         if let Some(runs) = runs {
@@ -274,6 +284,26 @@ fn open_child_directory(parent: &File, name: &CStr) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn child_exists(parent: &File, name: &CStr) -> io::Result<bool> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok(false);
+    }
+    Err(error)
 }
 
 struct DirectoryStream(*mut libc::DIR);
@@ -593,23 +623,39 @@ mod tests {
     }
 
     #[test]
-    fn recovery_resumes_the_verified_quarantine_without_touching_a_replacement() {
+    fn recovery_preserves_replaced_uuid_across_an_interrupted_explicit_reset() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().canonicalize().unwrap();
         let (owner, workspace, runs, quarantine) = quarantine_fixture(&profile);
-        let name = CString::new(owner.id.to_string()).unwrap();
+        let id = owner.id;
+        let name = CString::new(id.to_string()).unwrap();
         fs::write(workspace.join("prompt.json"), b"prior private payload").unwrap();
         rename_exclusive(&runs, &name, &quarantine, &name).unwrap();
         DirBuilder::new().mode(0o700).create(&workspace).unwrap();
-        fs::write(workspace.join("personal.txt"), b"replacement").unwrap();
+        fs::write(workspace.join("personal.json"), b"replacement").unwrap();
+        let legacy = workspace.with_file_name(Uuid::new_v4().to_string());
+        fs::create_dir_all(legacy.join("work")).unwrap();
+        fs::write(legacy.join("work/cache.json"), b"legacy data").unwrap();
+        drop(owner);
 
-        owner.reclaim(&workspace).unwrap();
+        let first_reset = mac_grok_cleanup_exclusions(&profile).unwrap().unwrap();
+        assert!(first_reset.contains(&id));
+        drop(first_reset); // The first cleanup stops before applying its plan.
         assert!(!profile
             .join(RECEIPT_DIRECTORY)
             .join("Quarantine")
-            .join(name.to_str().unwrap())
+            .join(id.to_string())
             .exists());
-        assert!(workspace.join("personal.txt").is_file());
+        let retry = mac_grok_cleanup_exclusions(&profile).unwrap().unwrap();
+        assert!(retry.contains(&id));
+        freely_storage::validate_desktop_cleanup_files_excluding_grok_runs(&profile, &retry)
+            .unwrap();
+        freely_storage::clear_desktop_files_excluding_grok_runs(&profile, &retry).unwrap();
+        assert_eq!(
+            fs::read(workspace.join("personal.json")).unwrap(),
+            b"replacement"
+        );
+        assert!(!legacy.join("work/cache.json").exists());
     }
 
     #[test]
