@@ -59,10 +59,14 @@ namespace Freely.InstalledTests
             try
             {
                 var deadline = Stopwatch.StartNew();
+                var bounds = Rectangle.Empty;
+                int attempts = 0;
+                int successfulPrints = 0;
+                int stablePrints = 0;
                 do
                 {
                     VerifyWindow(process, pid, window);
-                    Rectangle bounds = ClientBounds(window);
+                    bounds = ClientBounds(window);
                     using (var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb))
                     {
                         bool printed;
@@ -78,8 +82,12 @@ namespace Freely.InstalledTests
                                 graphics.ReleaseHdc(dc);
                             }
                         }
+                        attempts++;
+                        if (printed) successfulPrints++;
                         VerifyWindow(process, pid, window);
-                        if (printed && ClientBounds(window) == bounds && HasContent(image))
+                        bool stable = printed && ClientBounds(window) == bounds;
+                        if (stable) stablePrints++;
+                        if (stable && HasContent(image))
                         {
                             using (var encoded = new MemoryStream())
                             {
@@ -92,7 +100,10 @@ namespace Freely.InstalledTests
                     Thread.Sleep(100);
                 }
                 while (deadline.Elapsed < TimeSpan.FromSeconds(5));
-                throw new InvalidDataException("The verified Freely client returned no rendered image.");
+                throw new InvalidDataException(
+                    $"The verified Freely client returned no rendered image " +
+                    $"({successfulPrints}/{attempts} PrintWindow calls succeeded, " +
+                    $"{stablePrints} kept their dimensions; last client {bounds.Width}x{bounds.Height}).");
             }
             finally
             {

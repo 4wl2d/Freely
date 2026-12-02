@@ -15,8 +15,8 @@ use freely_llm::local_answer::LocalAnswerError;
 use freely_platform_win::screen_capture::{ScreenFrame, ScreenSize};
 use freely_storage::{DesktopSettings, DesktopSettingsStore};
 use gpui::{
-    px, size, AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Context,
-    ScrollHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    px, size, AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Context, Pixels,
+    ScrollHandle, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
@@ -25,10 +25,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::runtime::{Builder, Handle};
 use uuid::Uuid;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SWP_SHOWWINDOW,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,7 +74,7 @@ fn hosted_surface_fixture() -> Result<()> {
             .displayed()
             .context("no completed synthetic answer to approve")?
             .identity;
-        return run_fixture_window(move |cx| {
+        return run_fixture_window(presentation::surface_fixture_size(), move |cx| {
             presentation::open_surface_fixture(
                 fixture_source_frame(),
                 &answer,
@@ -83,13 +86,13 @@ fn hosted_surface_fixture() -> Result<()> {
     let scratch = tempfile::tempdir_in(std::env::current_dir()?)?;
     let runtime = Builder::new_current_thread().build()?;
     let desktop = fixture_desktop(scratch.path(), runtime.handle().clone());
+    let size = if surface == Surface::Meeting {
+        COMPACT_SIZE
+    } else {
+        size(px(680.0), px(670.0))
+    };
 
-    run_fixture_window(move |cx| {
-        let size = if surface == Surface::Meeting {
-            COMPACT_SIZE
-        } else {
-            size(px(680.0), px(670.0))
-        };
+    run_fixture_window(size, move |cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
             titlebar: Some(TitlebarOptions {
@@ -117,6 +120,7 @@ fn hosted_surface_fixture() -> Result<()> {
 }
 
 fn run_fixture_window(
+    size: Size<Pixels>,
     open: impl FnOnce(&mut App) -> Result<AnyWindowHandle> + 'static,
 ) -> Result<()> {
     let outcome = Rc::new(RefCell::new(None));
@@ -124,7 +128,7 @@ fn run_fixture_window(
     Application::new().run(move |cx| match open(cx) {
         Ok(window) => cx
             .spawn(async move |cx| {
-                let result = show_without_input(window, cx);
+                let result = show_without_input(window, size, cx);
                 let failed = result.is_err();
                 *report.borrow_mut() = Some(result);
                 if failed {
@@ -326,23 +330,58 @@ fn fixture_source_frame() -> ScreenFrame {
     ScreenFrame { size, bgra }
 }
 
-fn show_without_input(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
-    let hwnd = window.update(cx, |_, window, _| -> Result<HWND> {
+fn show_without_input(
+    window: AnyWindowHandle,
+    size: Size<Pixels>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let (hwnd, scale) = window.update(cx, |_, window, _| -> Result<(HWND, f32)> {
         let handle = HasWindowHandle::window_handle(window)
             .map_err(|_| anyhow::anyhow!("The visual fixture has no native window handle"))?;
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             bail!("The visual fixture did not create a Win32 window");
         };
-        Ok(HWND(handle.hwnd.get() as *mut _))
+        Ok((HWND(handle.hwnd.get() as *mut _), window.scale_factor()))
     })??;
-    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW;
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER;
     unsafe {
         let _ = EnableWindow(hwnd, false);
         ensure!(
             !IsWindowEnabled(hwnd).as_bool(),
             "Could not disable fixture window input"
         );
-        SetWindowPos(hwnd, None, 0, 0, 0, 0, flags)?;
+        // Hidden GPUI windows defer their requested placement to activation.
+        // Apply the intended client dimensions without activating. WM_SIZE
+        // resizes the renderer, which otherwise starts with a 1×1 swap chain.
+        let mut client = RECT::default();
+        let mut outer = RECT::default();
+        GetClientRect(hwnd, &mut client)?;
+        GetWindowRect(hwnd, &mut outer)?;
+        let client_width = client.right - client.left;
+        let client_height = client.bottom - client.top;
+        let width = (f32::from(size.width) * scale).round() as i32;
+        let height = (f32::from(size.height) * scale).round() as i32;
+        let outer_width = width + (outer.right - outer.left - client_width);
+        let outer_height = height + (outer.bottom - outer.top - client_height);
+        if (client_width, client_height) == (width, height) {
+            SetWindowPos(hwnd, None, 0, 0, outer_width - 1, outer_height, flags)?;
+        }
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            outer_width,
+            outer_height,
+            flags | SWP_SHOWWINDOW,
+        )?;
+    }
+    window.update(cx, |_, window, _| window.refresh())?;
+    // Deliver WM_PAINT after releasing the GPUI borrow, then allow DWM to
+    // consume the frame before the separate process finishes its readback.
+    unsafe {
+        RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW).ok()?;
+        DwmFlush()?;
     }
     Ok(())
 }

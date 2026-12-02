@@ -456,6 +456,11 @@ fn output_window_options(cx: &App) -> WindowOptions {
 }
 
 #[cfg(test)]
+pub(super) fn surface_fixture_size() -> gpui::Size<gpui::Pixels> {
+    size(px(OUTPUT_WIDTH), px(OUTPUT_HEIGHT))
+}
+
+#[cfg(test)]
 pub(super) fn open_surface_fixture(
     frame: ScreenFrame,
     answer: &AnswerSlice,
