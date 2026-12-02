@@ -14,6 +14,7 @@ namespace Freely.InstalledTests
     {
         private const uint ClientOnly = 0x1;
         private const uint RenderFullContent = 0x2;
+        private const uint WmClose = 0x10;
         private const uint WaitTimeout = 0x102;
         private static readonly IntPtr PerMonitorAwareV2 = new IntPtr(-4);
 
@@ -36,6 +37,16 @@ namespace Freely.InstalledTests
             // publishes files, including if the caller times out and closes its Job.
             return Task.Run(() => CaptureClient(process, pid, window))
                 .WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult();
+        }
+
+        public static void PostClose(Process panel, IntPtr window)
+        {
+            VerifyWindow(panel.SafeHandle, panel.Id, window);
+            // A fixture window is disabled to keep it read-only. CloseMainWindow rejects it.
+            if (!PostMessageW(window, WmClose, UIntPtr.Zero, IntPtr.Zero))
+            {
+                throw new InvalidOperationException("Could not post Close to the exact Freely fixture window.");
+            }
         }
 
         private static HostedSetupScreenshot CaptureClient(SafeProcessHandle process, int pid, IntPtr window)
@@ -178,6 +189,8 @@ namespace Freely.InstalledTests
         private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll", ExactSpelling = true)]
+        private static extern bool PostMessageW(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
         [DllImport("kernel32.dll")]
         private static extern uint GetProcessId(SafeProcessHandle process);
         [DllImport("kernel32.dll")]

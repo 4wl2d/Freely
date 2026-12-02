@@ -17,6 +17,8 @@ namespace Freely.InstalledTests
         private const int BasicProcessIdList = 3;
         private const int ExtendedLimitInformation = 9;
         private const int ProcessCapacity = 64;
+        private const string HostedSurfaceArguments =
+            "--exact windows_app::surface_fixture::hosted_surface_fixture --ignored --test-threads=1";
         private readonly SafeWaitHandle job;
 
         public ResidentSmokeJob()
@@ -37,12 +39,18 @@ namespace Freely.InstalledTests
             }
         }
 
+        public Process StartHostedSurface(string executable, string directory)
+        {
+            return Start(executable, HostedSurfaceArguments, directory);
+        }
+
         public Process Start(string executable, string argument, string directory)
         {
-            // The executable path has already been pinned by the MSI inventory.
-            // Arguments here are single internal test flags, not shell input.
+            // The caller has already pinned the installed or fixture executable.
+            // These are fixed internal test commands.
             if (argument != "" && argument != "--resident-panel" &&
-                argument != "--end-display-share" && argument != "--show")
+                argument != "--end-display-share" && argument != "--show" &&
+                argument != HostedSurfaceArguments)
             {
                 throw new ArgumentException("Unexpected resident smoke command.", nameof(argument));
             }

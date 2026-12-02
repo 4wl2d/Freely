@@ -25,6 +25,8 @@ mod session;
 mod settings_window;
 mod smoke;
 mod speech_setup;
+#[cfg(test)]
+mod surface_fixture;
 mod text_field;
 mod text_scale;
 mod view;

@@ -190,6 +190,22 @@ pub(super) struct IsolatedMeeting {
 pub(in crate::windows_app) struct UnconfirmedRetirement;
 
 impl IsolatedMeeting {
+    #[cfg(test)]
+    pub(super) fn surface_fixture() -> Self {
+        // No reader, worker, or capture process is started for visual fixtures.
+        Self {
+            slices: Arc::new(AppStateSlices::new()),
+            commands: mpsc::channel(1).0,
+            visual_commands: mpsc::channel(1).0,
+            visual: Arc::default(),
+            answer_stop: watch::channel(None).0,
+            revocation_event: None,
+            revoke: watch::channel(None).0,
+            end: watch::channel(None).0,
+            owner: Mutex::new(None),
+        }
+    }
+
     pub(super) fn start(
         revision: [u8; 32],
         speech: SpeechStart,

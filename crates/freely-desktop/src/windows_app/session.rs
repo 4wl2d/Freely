@@ -44,6 +44,14 @@ enum MeetingBackend {
 }
 
 impl Meeting {
+    #[cfg(test)]
+    pub(super) fn surface_fixture() -> Arc<Self> {
+        Arc::new(Self {
+            backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::surface_fixture()),
+            screen: Arc::new(WindowsScreenContext::new(None)),
+        })
+    }
+
     fn direct(meeting: Arc<NativeMeeting>) -> Arc<Self> {
         Arc::new(Self {
             screen: Arc::clone(&meeting.screen),

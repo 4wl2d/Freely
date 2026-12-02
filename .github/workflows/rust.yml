@@ -305,6 +305,45 @@ jobs:
           path: dist/install-smoke/
           if-no-files-found: warn
 
+      - name: Capture Windows synthetic product surfaces
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted' &&
+              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure') }}
+        id: windows-surface-fixture
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $fixture = @()
+          cargo test --locked --release --no-run -p freely-desktop --features freely-desktop/whisper-local --bin freely-desktop --message-format=json-render-diagnostics |
+            ForEach-Object {
+              $event = ConvertFrom-Json -InputObject $_
+              if ($event.reason -eq 'compiler-artifact' -and $event.target.name -ceq 'freely-desktop' -and
+                  $event.target.kind -contains 'bin' -and $event.profile.test -eq $true -and $event.executable) {
+                  $fixture += $event.executable
+              }
+              elseif ($event.reason -eq 'compiler-message' -and $event.message.rendered) {
+                  Write-Host $event.message.rendered
+              }
+            }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($fixture.Count -ne 1) { throw 'Expected the exact Cargo test executable for freely-desktop.' }
+          ./script/windows/Capture-HostedSurfaces.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
+              -FixtureExecutable $fixture[0] -OutputDirectory (Join-Path $env:RUNNER_TEMP 'freely-synthetic-surfaces')
+
+      - name: Store Windows synthetic product surface evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-surface-fixture.outcome == 'success' || steps.windows-surface-fixture.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-synthetic-product-surfaces-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/freely-synthetic-surfaces/*.json
+            ${{ runner.temp }}/freely-synthetic-surfaces/*.png
+          if-no-files-found: ignore
+
   required:
     name: Rust desktop required
     runs-on: ubuntu-24.04

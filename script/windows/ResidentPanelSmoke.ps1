@@ -240,6 +240,20 @@ function Get-FreelyResidentExitState {
     }
 }
 
+function Initialize-FreelyHostedScreenshotReader {
+    if (!('Freely.InstalledTests.HostedSetupScreenshot' -as [type])) {
+        $references = @(
+            'System.Runtime.dll', 'System.Runtime.InteropServices.dll', 'System.Diagnostics.Process.dll',
+            'System.Threading.dll', 'System.Threading.Thread.dll', 'System.Threading.Tasks.dll',
+            [Drawing.Bitmap].Assembly.Location, [Drawing.Rectangle].Assembly.Location
+        )
+        # Newer .NET versions expose GDI+ interfaces through these runtime assemblies.
+        $references += @(Get-ChildItem -LiteralPath $PSHOME -Filter 'System.Private.Windows.*.dll' -File |
+            ForEach-Object FullName)
+        Add-Type -Path (Join-Path $PSScriptRoot 'HostedSetupScreenshot.cs') -ReferencedAssemblies $references
+    }
+}
+
 function Save-FreelyHostedSetupScreenshot {
     param($Job, $Initial, [string]$Report, [string]$ProfileRoot)
 
@@ -254,17 +268,7 @@ function Save-FreelyHostedSetupScreenshot {
             $evidence.reason = 'settingsPresent'
             return
         }
-        if (!('Freely.InstalledTests.HostedSetupScreenshot' -as [type])) {
-            $references = @(
-                'System.Runtime.dll', 'System.Runtime.InteropServices.dll', 'System.Diagnostics.Process.dll',
-                'System.Threading.dll', 'System.Threading.Thread.dll', 'System.Threading.Tasks.dll',
-                [Drawing.Bitmap].Assembly.Location, [Drawing.Rectangle].Assembly.Location
-            )
-            # Newer .NET versions expose GDI+ interfaces through these runtime assemblies.
-            $references += @(Get-ChildItem -LiteralPath $PSHOME -Filter 'System.Private.Windows.*.dll' -File |
-                ForEach-Object FullName)
-            Add-Type -Path (Join-Path $PSScriptRoot 'HostedSetupScreenshot.cs') -ReferencedAssemblies $references
-        }
+        Initialize-FreelyHostedScreenshotReader
         $panel = $Initial.Process
         if ($panel.HasExited -or $Job.ProcessIds() -notcontains $panel.Id) {
             throw 'The installed panel exited before screenshot capture.'
