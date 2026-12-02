@@ -701,8 +701,10 @@ async fn serve(
             Message::Command(PanelCommand::RevealPrimary { revision })
                 if revision == initial.revision =>
             {
-                close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
-                panel.show()?;
+                if settings.is_none() || can_close_settings(settings.as_ref(), window, cx)? {
+                    close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
+                    panel.show()?;
+                }
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
