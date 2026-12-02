@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "observedDateUtc": "2026-12-02",
+  "archiveId": 1465,
+  "scope": "Private offline machine windows for later continuous audio review, with aggregate evidence only.",
+  "commonsPageRevision": 1241832344,
+  "recordingLicense": "CC0-1.0",
+  "recordingSha256": "89032d41ec16e679cfcd841575e471fc8b8a880fb2c00e9c8ec4a78c5a796c50",
+  "recordingBytes": 171529128,
+  "locatorIndexSha256": "f0057ee5d15101be808dd08db111bfeb90ff15d59e811aea32e7ed2f4616e52c",
+  "publisherPdfSha256": "b45bf430be7b567e285224dbdf7340104649c7543b220c8fac2556d7acc62792",
+  "draftWindowReceipt": {
+    "archiveId": 1465,
+    "recordingLicense": "CC0-1.0",
+    "scope": "Russian ASR draft with sample-defined overlapping windows",
+    "windowSeconds": 15,
+    "strideSeconds": 12,
+    "audioPrefixSeconds": 1200,
+    "pcmSha256": "187964907cb1a4ec2ab139d427abbeb3c986d8dbb5b81f0e268bf66f9b5fdc70",
+    "workerBinarySha256": "42faeeea8be8cd5f894dd43099e39ff86daa7e8bcc7abc1d85fbbbf526b92643",
+    "modelSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    "windows": 100,
+    "failedWindows": 0,
+    "emptyWindows": 0,
+    "elapsedSeconds": 69.75667141698068,
+    "draftSha256": "472b9d4a0e07b7da1ba5840b00914c283fa7cc6378e9a7a0cb56d9e9aa688c3e"
+  },
+  "privateReviewWindowsSha256": "dd862ee50edee6d88509f6bf62472d2ef86764af8aabfadbb3c8c09d3d09d446",
+  "firstPassCandidates": 10,
+  "locatedDraftWindows": 3,
+  "verifiedTimedQuestions": 0,
+  "reviewedNegativeWindows": 0,
+  "approximateWindows": [
+    {
+      "id": "orh-1465-turn-0023",
+      "startSeconds": 396,
+      "endSeconds": 411.0
+    },
+    {
+      "id": "orh-1465-turn-0043",
+      "startSeconds": 792,
+      "endSeconds": 807.0
+    },
+    {
+      "id": "orh-1465-turn-0045",
+      "startSeconds": 804,
+      "endSeconds": 831.0
+    }
+  ]
+}

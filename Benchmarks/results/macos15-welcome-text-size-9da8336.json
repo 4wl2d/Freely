@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "observedDateUtc": "2026-12-02",
+  "scope": "Native mounted ad hoc Desktop welcome on a disposable hosted macOS login with seeded settings, exact captured windows and Vision title measurements.",
+  "pullRequestHead": "9da83361cac2d9e0db3c145d3799325782333109",
+  "workflowCheckout": "7355f66af004d72be48e45c5a56f8e3210de8875",
+  "sourceTree": "911a51ecae3bf65e06e37bf8f96677c483ef896b",
+  "workflowRunId": 46989399760,
+  "jobId": 143851922875,
+  "runner": "macos-15",
+  "artifacts": {
+    "package": 15666041184,
+    "textSizeAndLocale": 15664794872
+  },
+  "installerSha256": "faf158e70be30e3c52e885c71ea1f95d3ac14e140cba7f6c5a6d35abae3b91e0",
+  "verifiedBundlePayloadFiles": 28,
+  "nativeReceiptSha256": "2f769ffa7d4ea802f9cdaebb8cc30c0e70066322ffed7b8e781cb50df9722235",
+  "windowWidthPx": 720,
+  "windowHeightPx": 520,
+  "englishTitleHeightRatio": 1.7788358199826186,
+  "images": {
+    "baseline": {
+      "language": "en",
+      "percent": 100,
+      "imageSha256": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4",
+      "settingsSha256": "de00a2f57f6afadd33adeb1a28538d21a0c038d422e838983e98afe6db3b33b9",
+      "titleHeightPx": 24.57300949096681
+    },
+    "scaled": {
+      "language": "en",
+      "percent": 200,
+      "imageSha256": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+      "settingsSha256": "3c0ddd5a91af8437cfd6020ff4c6e123b02b220cebb43edaf751336d22ea9df0",
+      "titleHeightPx": 43.711349487304616
+    },
+    "relaunched": {
+      "language": "en",
+      "percent": 200,
+      "imageSha256": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+      "settingsSha256": "3c0ddd5a91af8437cfd6020ff4c6e123b02b220cebb43edaf751336d22ea9df0",
+      "titleHeightPx": 43.711349487304616
+    },
+    "welcome-ru": {
+      "language": "ru",
+      "percent": 100,
+      "imageSha256": "c8ff48eabe1f75d4afc7b6ad991ee7c9060569f6644f554bf32b4395c15d4d9a",
+      "settingsSha256": "24dc65348fa95f8cb9ce7305e3dd68d7979256cb0038c41d2017faf827bed920",
+      "titleHeightPx": 23.99999999999997
+    }
+  }
+}
