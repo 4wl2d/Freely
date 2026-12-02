@@ -187,6 +187,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(all(target_os = "macos", feature = "desktop-release"))]
 fn clear_desktop_data() -> std::io::Result<()> {
     use freely_mac_host::local::{acquire_desktop_cleanup_lease, runtime_directory};
+    use freely_mac_host::protocol::GROK_RETIREMENT_UNCONFIRMED;
     use freely_storage::{
         clear_desktop_files, validate_desktop_cleanup_files, DesktopSettingsStore,
     };
@@ -197,6 +198,12 @@ fn clear_desktop_data() -> std::io::Result<()> {
     let runtime = runtime_directory()?;
     let _lease = acquire_desktop_cleanup_lease(&runtime)?;
     let directory = DesktopSettingsStore::default_directory().map_err(io::Error::other)?;
+    if !freely_llm::mac_grok_receipts_clear(&directory)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            GROK_RETIREMENT_UNCONFIRMED,
+        ));
+    }
     validate_desktop_cleanup_files(&directory).map_err(io::Error::other)?;
 
     let runtime_files = [

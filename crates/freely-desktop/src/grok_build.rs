@@ -59,8 +59,16 @@ impl DesktopGrokBuild {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn with_mac_retirement(mut self, retirement: freely_llm::GrokMacRetirement) -> Self {
-        self.runtime = self.runtime.with_mac_retirement(retirement);
+    pub fn with_mac_meeting_ownership(
+        mut self,
+        retirement: freely_llm::GrokMacRetirement,
+        helper: PathBuf,
+        directory: PathBuf,
+    ) -> Self {
+        self.runtime = self
+            .runtime
+            .with_mac_retirement(retirement)
+            .with_mac_launch_gate(helper, directory);
         self
     }
 

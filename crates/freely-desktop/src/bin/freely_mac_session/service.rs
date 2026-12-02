@@ -34,10 +34,11 @@ use freely_desktop::scene_trace;
 use freely_diag::DiagnosticValue;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
-    desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
-    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError, GrokBuildRuntime,
-    GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest, OAuthTokenClient,
-    SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
+    desktop_api_keychain, desktop_custom_answer_keychain, mac_grok_receipts_clear,
+    CredentialStoreError, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError,
+    GrokBuildRuntime, GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest,
+    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget,
+    SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
@@ -487,8 +488,19 @@ impl PreparedSession {
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
                         provider
                     } else if let Some(selected) = &settings.grok_build_answer {
+                        // The session role lock is already held. Delay this
+                        // route until previous Grok groups are known to be gone.
+                        anyhow::ensure!(
+                            mac_grok_receipts_clear(&directory)
+                                .context(GROK_RETIREMENT_UNCONFIRMED)?,
+                            GROK_RETIREMENT_UNCONFIRMED
+                        );
                         let grok = DesktopGrokBuild::installed(directory.clone())?
-                            .with_mac_retirement(retirement.announce()?);
+                            .with_mac_meeting_ownership(
+                                retirement.announce()?,
+                                executable.clone(),
+                                directory.clone(),
+                            );
                         let plan: Arc<dyn LlmProviding> = Arc::new(
                             grok.bind_selected_provider_with_preferences(
                                 selected,

@@ -205,7 +205,7 @@ struct Host {
     chatgpt_setup: Option<ChatGptSetup>,
     grok_build_setup: Option<GrokBuildSetup>,
     session: Option<Session>,
-    grok_retirement_unconfirmed: bool,
+    preview_grok_retirement_unconfirmed: bool,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
     startup_plan: Option<PlanScope>,
@@ -262,7 +262,7 @@ impl Host {
             chatgpt_setup: None,
             grok_build_setup: None,
             session: None,
-            grok_retirement_unconfirmed: false,
+            preview_grok_retirement_unconfirmed: false,
             start_session: false,
             startup_speech: None,
             startup_plan: None,
@@ -780,7 +780,7 @@ impl Host {
             }
             return;
         }
-        if self.grok_retirement_unconfirmed {
+        if self.preview_grok_retirement_unconfirmed {
             return;
         }
         if self
@@ -802,13 +802,6 @@ impl Host {
             || self.session.is_some()
             || self.shell.display_share() != DisplayShare::Inactive
         {
-            return;
-        }
-        if self.grok_retirement_unconfirmed {
-            self.session_snapshot
-                .error
-                .get_or_insert_with(|| GROK_RETIREMENT_UNCONFIRMED.into());
-            self.session_changed = true;
             return;
         }
         if self.connection_settings_unconfirmed {
@@ -1571,7 +1564,7 @@ impl Host {
         self.reconcile_chatgpt_settings();
         self.reconcile_grok_build_settings();
         if self.start_session
-            && !self.grok_retirement_unconfirmed
+            && !self.preview_grok_retirement_unconfirmed
             && self.session.is_none()
             && self.chatgpt_setup.is_none()
             && self.grok_build_settings_exited()
@@ -2412,7 +2405,8 @@ impl Host {
                 }
                 // The helper reader drains all owner events before try_wait returns.
                 if session.grok_retirement_pending {
-                    self.grok_retirement_unconfirmed = true;
+                    // Desktop can verify exact group receipts on a later Grok start.
+                    self.preview_grok_retirement_unconfirmed = self.desktop_settings.is_none();
                     self.start_session = false;
                     self.hidden_idle_end_pid = None;
                     self.hidden_idle_attempt = None;

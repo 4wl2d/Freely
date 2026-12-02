@@ -1,5 +1,7 @@
 use crate::credentials::CredentialStoring;
 use crate::jobs::{RequestJobs, RequestOutput};
+#[cfg(target_os = "macos")]
+use crate::macos_grok_receipts::MacGrokReceipt;
 use crate::request::ResponsesRequest;
 use crate::subscription::OAuthTokenClient;
 use crate::types::{
@@ -17,6 +19,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
+#[cfg(target_os = "macos")]
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -29,6 +33,11 @@ use uuid::Uuid;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(target_os = "macos")]
+use std::{
+    ffi::OsString,
+    os::{fd::OwnedFd, unix::net::UnixStream, unix::process::CommandExt},
+};
 
 #[cfg(target_os = "windows")]
 #[path = "grok_windows.rs"]
@@ -44,6 +53,58 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(5);
 #[cfg(target_os = "macos")]
 const FORCE_EXIT_CONFIRMATION: Duration = Duration::from_millis(250);
+#[cfg(target_os = "macos")]
+pub const MAC_GROK_EXEC_GATE: &str = "--owned-grok-exec";
+
+#[cfg(target_os = "macos")]
+pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let cookie = args
+        .next()
+        .and_then(|arg| Uuid::parse_str(arg.to_str()?).ok())
+        .filter(|cookie| !cookie.is_nil())
+        .ok_or_else(invalid_mac_grok_grant)?;
+    let executable = args
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(invalid_mac_grok_grant)?;
+    let installed = GrokBuildRuntime::desktop_executable()
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "Grok Build is unavailable"))?;
+    let group = unsafe { libc::getpgrp() };
+    if executable != installed || group != unsafe { libc::getpid() } {
+        return Err(invalid_mac_grok_grant());
+    }
+    let mut peer_uid = 0;
+    let mut peer_gid = 0;
+    if unsafe { libc::getpeereid(libc::STDIN_FILENO, &mut peer_uid, &mut peer_gid) } != 0
+        || peer_uid != unsafe { libc::geteuid() }
+    {
+        return Err(invalid_mac_grok_grant());
+    }
+    read_mac_grok_grant(io::stdin().lock(), cookie)?;
+    let directory = freely_storage::DesktopSettingsStore::default_directory()
+        .map_err(|_| invalid_mac_grok_grant())?;
+    MacGrokReceipt::verify(&directory, group, cookie)?;
+    // Replace the control socket on fd 0 before executing the vendor CLI.
+    Err(std::process::Command::new(executable)
+        .args(args)
+        .stdin(Stdio::null())
+        .exec())
+}
+
+#[cfg(target_os = "macos")]
+fn read_mac_grok_grant(mut input: impl Read, expected: Uuid) -> io::Result<()> {
+    let mut received = [0; 16];
+    input.read_exact(&mut received)?;
+    if &received != expected.as_bytes() {
+        return Err(invalid_mac_grok_grant());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn invalid_mac_grok_grant() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "Invalid Grok launch grant")
+}
 
 /// Only public answer deltas are forwarded. Tools/MCPs must be empty in `system/init`.
 #[derive(Debug, Default)]
@@ -294,6 +355,15 @@ pub struct GrokBuildRuntime {
     account_lookup: Arc<AsyncMutex<()>>,
     #[cfg(target_os = "macos")]
     retirement: Option<GrokMacRetirement>,
+    #[cfg(target_os = "macos")]
+    launch_gate: Option<MacGrokLaunchGate>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct MacGrokLaunchGate {
+    helper: PathBuf,
+    profile: PathBuf,
 }
 
 struct CachedAccount {
@@ -312,12 +382,20 @@ impl GrokBuildRuntime {
             account_lookup: Arc::new(AsyncMutex::new(())),
             #[cfg(target_os = "macos")]
             retirement: None,
+            #[cfg(target_os = "macos")]
+            launch_gate: None,
         }
     }
 
     #[cfg(target_os = "macos")]
     pub fn with_mac_retirement(mut self, retirement: GrokMacRetirement) -> Self {
         self.retirement = Some(retirement);
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_launch_gate(mut self, helper: PathBuf, profile: PathBuf) -> Self {
+        self.launch_gate = Some(MacGrokLaunchGate { helper, profile });
         self
     }
 
@@ -328,6 +406,13 @@ impl GrokBuildRuntime {
     /// Locate the default launcher placed by the official native installer.
     /// Desktop setup never searches inherited PATH or launches an installer.
     pub fn desktop_installation(directory: PathBuf) -> Result<Self, GrokBuildError> {
+        Ok(Self::with_desktop_account(
+            Self::desktop_executable()?,
+            &directory,
+        ))
+    }
+
+    fn desktop_executable() -> Result<PathBuf, GrokBuildError> {
         let home = dirs::home_dir().ok_or(GrokBuildError::NotInstalled)?;
         let config = home.join(".grok");
         let filename = if cfg!(target_os = "windows") {
@@ -339,8 +424,7 @@ impl GrokBuildRuntime {
         if !executable.is_file() {
             return Err(GrokBuildError::NotInstalled);
         }
-        let executable = fs::canonicalize(executable).map_err(|_| GrokBuildError::NotInstalled)?;
-        Ok(Self::with_desktop_account(executable, &directory))
+        fs::canonicalize(executable).map_err(|_| GrokBuildError::NotInstalled)
     }
 
     fn with_desktop_account(executable: PathBuf, directory: &Path) -> Self {
@@ -820,12 +904,26 @@ impl GrokBuildRuntime {
         let env =
             Self::sanitized_environment(&workspace.path.join("home"), &self.auth_file, &inherited);
         let mut command = Command::new(&self.executable);
+        command.stdin(Stdio::null());
+        #[cfg(target_os = "macos")]
+        let grant = if let Some(gate) = &self.launch_gate {
+            let (grant, stdin) = UnixStream::pair().map_err(|_| GrokBuildError::RequestFailed)?;
+            let cookie = Uuid::new_v4();
+            command = Command::new(&gate.helper);
+            command
+                .arg(MAC_GROK_EXEC_GATE)
+                .arg(cookie.simple().to_string())
+                .arg(&self.executable)
+                .stdin(Stdio::from(OwnedFd::from(stdin)));
+            Some((gate, grant, cookie))
+        } else {
+            None
+        };
         command
             .args(args)
             .current_dir(workspace.path.join("work"))
             .env_clear()
             .envs(env)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -857,6 +955,26 @@ impl GrokBuildRuntime {
         let mut child = command.spawn().map_err(|_| GrokBuildError::NotInstalled)?;
         #[cfg(unix)]
         let mut process_group = UnixProcessGroup(child.id().map(|pid| pid as libc::pid_t));
+        #[cfg(target_os = "macos")]
+        let mut receipt = None;
+        #[cfg(target_os = "macos")]
+        let launch = if let Some((gate, mut grant, cookie)) = grant {
+            // The gate can execute the CLI only after this exact group is
+            // recorded. Dropping the socket before granting leaves it inert.
+            process_group
+                .0
+                .ok_or(GrokBuildError::InvalidResponse)
+                .and_then(|group| {
+                    MacGrokReceipt::record(&gate.profile, group, cookie)
+                        .and_then(|record| {
+                            receipt = Some(record);
+                            std::io::Write::write_all(&mut grant, cookie.as_bytes())
+                        })
+                        .map_err(|_| GrokBuildError::RequestFailed)
+                })
+        } else {
+            Ok(())
+        };
         #[cfg(target_os = "windows")]
         let job = match platform::attach_and_start(&child) {
             Ok(job) => job,
@@ -871,6 +989,8 @@ impl GrokBuildRuntime {
         let stdout = child.stdout.take().ok_or(GrokBuildError::InvalidResponse)?;
 
         let run = async {
+            #[cfg(target_os = "macos")]
+            launch?;
             #[cfg(target_os = "macos")]
             let stdout = stdout?;
             read_bounded_output(BufReader::new(stdout), on_line).await?;
@@ -900,6 +1020,9 @@ impl GrokBuildRuntime {
             let (result, group_retired) = process_group.finish(&mut child, result, deadline).await;
             workspace.removal_allowed = group_retired;
             if group_retired {
+                if let Some(receipt) = receipt {
+                    let _ = receipt.forget();
+                }
                 if let Some(retirement) = &self.retirement {
                     retirement.retired();
                 }
@@ -1395,6 +1518,25 @@ impl LlmProviding for SelectedLlmProvider {
 #[cfg(all(test, any(unix, target_os = "windows")))]
 mod desktop_account_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_launch_gate_rejects_closed_and_mismatched_grants() {
+        let cookie = Uuid::new_v4();
+        assert!(read_mac_grok_grant(cookie.as_bytes().as_slice(), cookie).is_ok());
+        assert_eq!(
+            read_mac_grok_grant(&cookie.as_bytes()[..15], cookie)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_mac_grok_grant(&[0; 16][..], cookie)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

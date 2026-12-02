@@ -37,6 +37,12 @@ fn main() -> anyhow::Result<()> {
             );
             grok_build_settings::run()
         }
+        Some(flag)
+            if freely_mac_host::local::DESKTOP_RELEASE
+                && flag == freely_llm::MAC_GROK_EXEC_GATE =>
+        {
+            Ok(freely_llm::run_mac_grok_exec_gate(args)?)
+        }
         Some(flag) if flag == "--coreml-worker" => {
             let model = args
                 .next()

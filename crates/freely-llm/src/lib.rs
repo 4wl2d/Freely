@@ -14,6 +14,8 @@ pub mod local_answer;
 #[cfg(test)]
 mod local_answer_tests;
 #[cfg(target_os = "macos")]
+mod macos_grok_receipts;
+#[cfg(target_os = "macos")]
 pub mod macos_plan_admission;
 pub mod oauth;
 pub mod openai;
@@ -39,6 +41,8 @@ pub use desktop_api_answer::*;
 pub use gemini::*;
 pub use grok_build::*;
 pub use local_answer::*;
+#[cfg(target_os = "macos")]
+pub use macos_grok_receipts::mac_grok_receipts_clear;
 pub use oauth::*;
 pub use openai::*;
 pub use request::*;
