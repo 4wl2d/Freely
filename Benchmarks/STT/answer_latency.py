@@ -35,15 +35,16 @@ def timestamp(value, name):
     return value
 
 
-def open_artifact(directory, reference):
+def verify_artifact(directory, reference, *, load=False):
     if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
         raise ValueError("Each evidence file needs a path and SHA-256")
     path = directory / reference["path"]
     with path.open("rb") as stream:
-        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        data = stream.read() if load else None
+        actual = (hashlib.sha256(data) if load else hashlib.file_digest(stream, "sha256")).hexdigest()
     if actual != digest(reference.get("sha256")):
         raise ValueError(f"Evidence SHA-256 mismatch for {path.name}")
-    return path
+    return data
 
 
 def read_trace_stages(trace, generation, clock):
@@ -86,25 +87,24 @@ def read_trace_stages(trace, generation, clock):
     return stages, after - before
 
 
-def read_paint_stages(path, generation, clock):
+def read_paint_stages(data, generation, clock):
     stages = {}
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("Invalid GPUI scene record")
-            if row.get("event") == "trace_incomplete":
-                return {}
-            if row.get("event") != "scene_painted" or row.get("clock") != clock:
-                raise ValueError("Invalid GPUI scene trace")
-            if row.get("surface") != "answer" or row.get("generation_id") != generation:
-                continue
-            if type(row.get("completed")) is not bool:
-                raise ValueError("Missing GPUI completion state")
-            name = "gpuiCompletedPaint" if row["completed"] else "gpuiFirstPaint"
-            if name in stages:
-                raise ValueError("Duplicate GPUI answer paint")
-            stages[name] = timestamp(row.get("timestamp_ns"), name)
+    for line in data.splitlines():
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError("Invalid GPUI scene record")
+        if row.get("event") == "trace_incomplete":
+            return {}
+        if row.get("event") != "scene_painted" or row.get("clock") != clock:
+            raise ValueError("Invalid GPUI scene trace")
+        if row.get("surface") != "answer" or row.get("generation_id") != generation:
+            continue
+        if type(row.get("completed")) is not bool:
+            raise ValueError("Missing GPUI completion state")
+        name = "gpuiCompletedPaint" if row["completed"] else "gpuiFirstPaint"
+        if name in stages:
+            raise ValueError("Duplicate GPUI answer paint")
+        stages[name] = timestamp(row.get("timestamp_ns"), name)
     if ("gpuiCompletedPaint" in stages
             and stages.get("gpuiFirstPaint", math.inf) > stages["gpuiCompletedPaint"]):
         raise ValueError("Reversed GPUI answer paint")
@@ -112,9 +112,9 @@ def read_paint_stages(path, generation, clock):
 
 
 def measure_replay(observation, directory, clock, profile, seen):
-    trace = json.loads(open_artifact(directory, observation["session"]).read_text(encoding="utf-8"))
-    visible = json.loads(open_artifact(directory, observation["visibility"]).read_text(encoding="utf-8"))
-    scene = open_artifact(directory, observation["scene"])
+    trace = json.loads(verify_artifact(directory, observation["session"], load=True))
+    visible = json.loads(verify_artifact(directory, observation["visibility"], load=True))
+    scene = verify_artifact(directory, observation["scene"], load=True)
     if (not isinstance(trace, dict) or not isinstance(visible, dict)
             or trace.get("schemaVersion") != 1 or visible.get("schemaVersion") != 1):
         raise ValueError("Unsupported session or visibility evidence schema")
@@ -155,7 +155,7 @@ def measure_replay(observation, directory, clock, profile, seen):
         or stages["completedVisible"] < stages["firstVisible"]
     ):
         raise ValueError("Invalid completed visible answer")
-    open_artifact(directory, visible["capture"])
+    verify_artifact(directory, visible["capture"])
     return {
         "outcome": outcome,
         "sessionId": identity[0],
@@ -247,9 +247,11 @@ def main():
     parser.add_argument("--observations", type=Path, required=True)
     args = parser.parse_args()
     try:
-        plan = json.loads(args.plan.read_text(encoding="utf-8"))
-        observations = json.loads(args.observations.read_text(encoding="utf-8"))
-        report = measure(plan, observations, args.observations.resolve().parent)
+        plan = args.plan.read_bytes()
+        observations = args.observations.read_bytes()
+        report = measure(json.loads(plan), json.loads(observations), args.observations.resolve().parent)
+        report["planSha256"] = hashlib.sha256(plan).hexdigest()
+        report["observationsSha256"] = hashlib.sha256(observations).hexdigest()
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print(json.dumps(report, ensure_ascii=False, indent=2))
