@@ -669,3 +669,77 @@ async fn named_catalog_and_chat_keep_the_bearer_on_the_selected_origin() {
         server.await.unwrap();
     }).await;
 }
+
+#[tokio::test]
+async fn named_payment_and_rate_limits_are_terminal_on_the_selected_route() {
+    for (profile, api, path) in [
+        (
+            NamedChatProfile::DeepSeek,
+            ApiAnswerProvider::DeepSeek,
+            "/chat/completions",
+        ),
+        (
+            NamedChatProfile::Mistral,
+            ApiAnswerProvider::Mistral,
+            "/v1/chat/completions",
+        ),
+        (
+            NamedChatProfile::Groq,
+            ApiAnswerProvider::Groq,
+            "/openai/v1/chat/completions",
+        ),
+        (
+            NamedChatProfile::OpenRouter,
+            ApiAnswerProvider::OpenRouter,
+            "/api/v1/chat/completions",
+        ),
+    ] {
+        for (status, error) in [
+            (402, CompatibleChatError::PaymentRequired),
+            (429, CompatibleChatError::RateLimited),
+        ] {
+            within(async {
+                let selected = listen().await;
+                let alternate = listen().await;
+                let provider = connect(&selected, profile);
+                let headers = format!(
+                    "Retry-After: 0\r\nLocation: http://{}/alternate\r\n",
+                    alternate.local_addr().unwrap()
+                );
+                let server = async {
+                    let (mut socket, body) = accept(&selected, "POST", path).await;
+                    assert_eq!(body["model"], MODEL);
+                    assert_eq!(body["messages"][1]["content"], CONTEXT);
+                    if profile == NamedChatProfile::OpenRouter {
+                        assert_eq!(body["provider"]["allow_fallbacks"], json!(false));
+                    }
+                    respond(&mut socket, status, &headers, "", 0).await;
+                };
+                let client = async { collect(provider.stream(request()).await).await };
+                let ((), outcome) = tokio::join!(server, client);
+                assert!(outcome.text.is_empty());
+                assert!(outcome.usage.is_empty());
+                assert_eq!(
+                    outcome.terminal,
+                    Some(Err(LlmError::CompatibleChat {
+                        provider: api,
+                        error,
+                    }))
+                );
+
+                let extra_request = async {
+                    tokio::select! {
+                        _ = selected.accept() => "retried on the selected endpoint",
+                        _ = alternate.accept() => "sent a request to the alternate endpoint",
+                    }
+                };
+                if let Ok(action) =
+                    tokio::time::timeout(Duration::from_millis(100), extra_request).await
+                {
+                    panic!("{api:?} {action} after HTTP {status}");
+                }
+            })
+            .await;
+        }
+    }
+}

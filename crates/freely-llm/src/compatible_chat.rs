@@ -304,12 +304,8 @@ impl CompatibleChatProvider {
                 && matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
         );
         self.connection.fixture_origin = Some(origin.trim_end_matches('/').to_string());
-        self.connection.client = Ok(reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .expect("fixture client"));
+        // Permit loopback HTTP while keeping the production redirect and retry policy.
+        self.connection.client = connected_client(false);
         self
     }
 
