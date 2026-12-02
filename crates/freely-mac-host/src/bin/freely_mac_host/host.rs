@@ -855,15 +855,19 @@ impl Host {
         self.start_session = true;
     }
 
-    fn connection_settings_store(&self) -> Option<&DesktopSettingsStore> {
+    fn editable_desktop_settings(&self) -> Option<&DesktopSettingsStore> {
         self.desktop_settings.as_ref().filter(|_| {
             !self.quitting
                 && !self.start_session
-                && self.session.is_none()
                 && !self.connection_settings_unconfirmed
                 && !self.grok_build_settings_busy()
                 && self.shell.display_share() == DisplayShare::Inactive
         })
+    }
+
+    fn connection_settings_store(&self) -> Option<&DesktopSettingsStore> {
+        self.editable_desktop_settings()
+            .filter(|_| self.session.is_none())
     }
 
     fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
@@ -982,9 +986,24 @@ impl Host {
         }
     }
 
-    fn set_answer_language(&mut self, request_id: u64, expected: &str, selected: MeetingLanguage) {
-        let result = self
-            .connection_settings_store()
+    fn set_answer_language(
+        &mut self,
+        request_id: u64,
+        session_id: Option<&str>,
+        expected: &str,
+        selected: MeetingLanguage,
+    ) {
+        let store = if let Some(session_id) = session_id {
+            self.editable_desktop_settings().filter(|_| {
+                self.session_snapshot.active_session_id() == Some(session_id)
+                    && self.session.as_ref().is_some_and(|session| {
+                        !session.end_requested && session.export_panel_revision.is_none()
+                    })
+            })
+        } else {
+            self.connection_settings_store()
+        };
+        let result = store
             .ok_or(AnswerLanguageError::Busy)
             .and_then(|store| save_answer_language(store, expected, selected));
         if let Some(panel) = self.panel.as_mut() {
@@ -1295,6 +1314,7 @@ impl Host {
             PanelEvent::SetAnswerLanguage {
                 revision,
                 request_id,
+                session_id,
                 expected,
                 selected,
             } if panel.visible
@@ -1302,7 +1322,7 @@ impl Host {
                 && panel.revision == revision
                 && self.revision == revision =>
             {
-                self.set_answer_language(request_id, &expected, selected)
+                self.set_answer_language(request_id, session_id.as_deref(), &expected, selected)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -3375,6 +3395,22 @@ mod desktop_settings_tests {
             Err(TextSizeError::InvalidSelection)
         );
         assert_eq!(store.read_existing().unwrap(), settings);
+    }
+
+    #[test]
+    fn answer_language_changes_require_the_active_meeting_identity() {
+        let mut snapshot = SessionSnapshot {
+            status: "Preparing".into(),
+            diagnostics_session_id: Some("owned-session".into()),
+            ..SessionSnapshot::default()
+        };
+        assert!(snapshot.active_session_id().is_none());
+        for status in ["Running", "Paused", "Recovering"] {
+            snapshot.status = status.into();
+            assert_eq!(snapshot.active_session_id(), Some("owned-session"));
+        }
+        snapshot.status = "Stopping".into();
+        assert!(snapshot.active_session_id().is_none());
     }
 
     #[test]

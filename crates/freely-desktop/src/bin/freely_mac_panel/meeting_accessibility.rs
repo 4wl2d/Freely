@@ -125,9 +125,10 @@ pub(crate) enum Target {
     SettingsAnswerLanguageStatus,
     SettingsAnswerLanguageEnglish,
     SettingsAnswerLanguageRussian,
+    MeetingNextAnswerLanguage,
 }
 
-const NODE_COUNT: usize = Target::SettingsAnswerLanguageRussian as usize + 1;
+const NODE_COUNT: usize = Target::MeetingNextAnswerLanguage as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -231,6 +232,7 @@ impl Target {
         Self::SettingsAnswerLanguageStatus,
         Self::SettingsAnswerLanguageEnglish,
         Self::SettingsAnswerLanguageRussian,
+        Self::MeetingNextAnswerLanguage,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -345,6 +347,7 @@ impl Target {
             Self::SettingsAnswerLanguageStatus => "freely-settings-answer-language-status",
             Self::SettingsAnswerLanguageEnglish => "freely-settings-answer-language-en",
             Self::SettingsAnswerLanguageRussian => "freely-settings-answer-language-ru",
+            Self::MeetingNextAnswerLanguage => "freely-meeting-next-answer-language",
         }
     }
 
@@ -418,6 +421,7 @@ pub(crate) enum MeetingPanelControl {
     End,
     Hide,
     SharingPrivacy,
+    NextAnswerLanguage,
 }
 
 impl MeetingPanelControl {
@@ -431,6 +435,7 @@ impl MeetingPanelControl {
             Self::End => Message::ConfirmEnd,
             Self::Hide => Message::Action(ShellAction::Hide),
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
+            Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
         }
     }
 }
@@ -834,6 +839,7 @@ impl Frame {
             MeetingPanelControl::End => Target::MeetingEnd,
             MeetingPanelControl::Hide => Target::MeetingHide,
             MeetingPanelControl::SharingPrivacy => Target::MeetingSharingPrivacy,
+            MeetingPanelControl::NextAnswerLanguage => Target::MeetingNextAnswerLanguage,
         };
         self.sample(
             target,

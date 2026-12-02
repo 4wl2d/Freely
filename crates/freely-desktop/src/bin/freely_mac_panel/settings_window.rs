@@ -38,6 +38,7 @@ pub(super) enum SettingsSection {
 pub(super) enum SettingsScope {
     Preparation,
     MeetingPrivacy,
+    MeetingAnswerLanguage,
 }
 
 impl SettingsScope {
@@ -45,11 +46,19 @@ impl SettingsScope {
         match self {
             Self::Preparation => SettingsSection::Interface,
             Self::MeetingPrivacy => SettingsSection::Privacy,
+            Self::MeetingAnswerLanguage => SettingsSection::AnswerModels,
         }
     }
 
     pub(super) fn allows(self, section: SettingsSection) -> bool {
-        matches!(self, Self::Preparation) || section == SettingsSection::Privacy
+        matches!(self, Self::Preparation) || section == self.initial_section()
+    }
+
+    pub(super) fn allows_answer_language(self, session_running: bool) -> bool {
+        matches!(
+            (self, session_running),
+            (Self::Preparation, false) | (Self::MeetingAnswerLanguage, true)
+        )
     }
 }
 
@@ -115,6 +124,7 @@ impl SettingsControl {
 pub(super) struct SettingsWindow {
     handle: WindowHandle<PanelView>,
     native: Retained<NSWindow>,
+    scope: SettingsScope,
     accessibility: Retained<MeetingAccessibility>,
     instructions: MeetingContextEditor,
     _instructions_keys: InstructionsKeyMonitor,
@@ -133,6 +143,7 @@ impl SettingsWindow {
             let allowed = match scope {
                 SettingsScope::Preparation => view.can_open_settings(),
                 SettingsScope::MeetingPrivacy => view.can_open_meeting_privacy(),
+                SettingsScope::MeetingAnswerLanguage => view.can_open_meeting_answer_language(),
             };
             allowed.then(|| (cx.entity(), view.settings_language(), view.text_size.saved))
         })?
@@ -238,6 +249,7 @@ impl SettingsWindow {
         let mut settings = Self {
             handle,
             native,
+            scope,
             accessibility,
             instructions,
             _instructions_keys: instructions_keys,
@@ -267,6 +279,10 @@ impl SettingsWindow {
 
     pub(super) fn is_visible(&self) -> bool {
         self.native.isVisible()
+    }
+
+    pub(super) fn scope(&self) -> SettingsScope {
+        self.scope
     }
 
     pub(super) fn previous_frontmost(&self) -> Option<i32> {
@@ -435,5 +451,26 @@ mod tests {
             assert!(!scope.allows(section));
             assert!(SettingsScope::Preparation.allows(section));
         }
+    }
+
+    #[test]
+    fn next_meeting_language_window_allows_only_its_section_during_a_meeting() {
+        let scope = SettingsScope::MeetingAnswerLanguage;
+        assert!(scope.initial_section() == SettingsSection::AnswerModels);
+        assert!(scope.allows(SettingsSection::AnswerModels));
+        for section in [
+            SettingsSection::Interface,
+            SettingsSection::SoundAndSpeech,
+            SettingsSection::ContextAndInstructions,
+            SettingsSection::Privacy,
+            SettingsSection::Diagnostics,
+        ] {
+            assert!(!scope.allows(section));
+        }
+        assert!(scope.allows_answer_language(true));
+        assert!(!scope.allows_answer_language(false));
+        assert!(SettingsScope::Preparation.allows_answer_language(false));
+        assert!(!SettingsScope::Preparation.allows_answer_language(true));
+        assert!(!SettingsScope::MeetingPrivacy.allows_answer_language(true));
     }
 }

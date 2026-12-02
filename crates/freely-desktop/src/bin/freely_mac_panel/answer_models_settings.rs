@@ -176,7 +176,7 @@ pub(super) fn render(
         .min_h_0()
         .gap_4()
         .overflow_y_scroll()
-        .child(render_answer_language(view, id, accessibility, cx))
+        .child(render_answer_language(view, id, false, accessibility, cx))
         .when_some(status, |pane, status| {
             pane.child(div().relative().child(status).when_some(accessibility, |row, frame| {
                 row.child(frame.marker(Target::SettingsAnswerStatus, status.into(), None))
@@ -232,9 +232,10 @@ pub(super) fn render(
     pane
 }
 
-fn render_answer_language(
+pub(super) fn render_answer_language(
     view: &PanelView,
     id: WindowId,
+    next_meeting: bool,
     accessibility: Option<&Frame>,
     cx: &Context<PanelView>,
 ) -> Div {
@@ -264,7 +265,11 @@ fn render_answer_language(
                     };
                     format!(
                         "{} · {language}",
-                        tr("Current answer language", "Текущий язык ответов")
+                        if next_meeting {
+                            tr("Saved answer language", "Сохранённый язык ответов")
+                        } else {
+                            tr("Current answer language", "Текущий язык ответов")
+                        }
                     )
                 }
                 None => tr(
@@ -293,7 +298,14 @@ fn render_answer_language(
         .flex()
         .flex_col()
         .gap_2()
-        .child(tr("Answer language", "Язык ответов"))
+        .child(if next_meeting {
+            tr(
+                "Answer language for the next meeting",
+                "Язык ответов на следующей встрече",
+            )
+        } else {
+            tr("Answer language", "Язык ответов")
+        })
         .child(
             div()
                 .relative()

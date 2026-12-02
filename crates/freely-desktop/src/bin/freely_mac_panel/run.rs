@@ -121,6 +121,7 @@ pub enum Message {
     },
     SetAppearanceSettingsOpen(bool),
     OpenMeetingPrivacy,
+    OpenNextMeetingAnswerLanguage,
     CloseSettingsWindow(WindowId),
     SelectSettingsSection(WindowId, SettingsSection),
     RefreshSettingsSpeechSources(WindowId),
@@ -445,10 +446,12 @@ async fn serve(
                     cx.notify();
                 })?;
             }
-            message @ (Message::SetAppearanceSettingsOpen(true) | Message::OpenMeetingPrivacy)
+            message @ (Message::SetAppearanceSettingsOpen(true)
+            | Message::OpenMeetingPrivacy
+            | Message::OpenNextMeetingAnswerLanguage)
                 if desktop
                     && match &message {
-                        Message::OpenMeetingPrivacy => {
+                        Message::OpenMeetingPrivacy | Message::OpenNextMeetingAnswerLanguage => {
                             session_running
                                 && settings.is_none()
                                 && panel.window.isVisible()
@@ -460,10 +463,12 @@ async fn serve(
                 if let Some(settings) = &mut settings {
                     settings.focus(cx)?;
                 } else {
-                    let scope = if matches!(message, Message::OpenMeetingPrivacy) {
-                        SettingsScope::MeetingPrivacy
-                    } else {
-                        SettingsScope::Preparation
+                    let scope = match message {
+                        Message::OpenMeetingPrivacy => SettingsScope::MeetingPrivacy,
+                        Message::OpenNextMeetingAnswerLanguage => {
+                            SettingsScope::MeetingAnswerLanguage
+                        }
+                        _ => SettingsScope::Preparation,
                     };
                     match SettingsWindow::open(window, scope, cx, mtm, &send) {
                         Ok(Some(opened)) => {
@@ -500,7 +505,9 @@ async fn serve(
                     panel.show()?;
                 }
             }
-            Message::SetAppearanceSettingsOpen(_) | Message::OpenMeetingPrivacy => {}
+            Message::SetAppearanceSettingsOpen(_)
+            | Message::OpenMeetingPrivacy
+            | Message::OpenNextMeetingAnswerLanguage => {}
             Message::SelectSettingsSection(id, section)
                 if settings
                     .as_ref()
@@ -621,16 +628,20 @@ async fn serve(
                     {
                         return None;
                     }
-                    let request = view.answer_language.begin(control);
-                    if request.is_some() {
-                        cx.notify();
-                    }
-                    request
+                    let (request_id, expected) = view.answer_language.begin(control)?;
+                    let session_id = view
+                        .session
+                        .active_session_id()
+                        .filter(|_| view.session_running)
+                        .map(str::to_owned);
+                    cx.notify();
+                    Some((request_id, expected, session_id))
                 })?;
-                if let Some((request_id, expected)) = request {
+                if let Some((request_id, expected, session_id)) = request {
                     publish(&PanelEvent::SetAnswerLanguage {
                         revision: initial.revision,
                         request_id,
+                        session_id,
                         expected,
                         selected: control.selected,
                     })?;
@@ -921,22 +932,28 @@ async fn serve(
                 {
                     continue;
                 }
-                let mut privacy_focus_handoff = None;
+                let mut settings_focus_handoff = None;
                 if let Some(opened) = settings.as_ref().filter(|_| session_running) {
                     let id = opened.id();
-                    let meeting_privacy = window.update(cx, |view, _, _| {
-                        view.settings.as_ref().is_some_and(|settings| {
-                            settings.id == id
-                                && matches!(settings.scope, SettingsScope::MeetingPrivacy)
-                        })
+                    let scope = window.update(cx, |view, _, _| {
+                        view.settings
+                            .as_ref()
+                            .filter(|settings| settings.id == id)
+                            .map(|settings| settings.scope)
                     })?;
-                    if meeting_privacy {
-                        if !can_close_settings(settings.as_ref(), window, cx)? {
+                    if matches!(
+                        scope,
+                        Some(SettingsScope::MeetingPrivacy | SettingsScope::MeetingAnswerLanguage)
+                    ) {
+                        if matches!(scope, Some(SettingsScope::MeetingPrivacy))
+                            && !can_close_settings(settings.as_ref(), window, cx)?
+                        {
                             continue;
                         }
+                        // A pending answer-language save remains bound to its request when the window closes.
                         let previous = opened.previous_frontmost();
                         if close_settings(&mut settings, cx, &export_dialog, initial.revision)? {
-                            privacy_focus_handoff = Some(previous);
+                            settings_focus_handoff = Some(previous);
                         }
                     }
                 }
@@ -952,7 +969,7 @@ async fn serve(
                     revoke
                 })?;
                 publish_screen_request(revoke)?;
-                if let Some(previous) = privacy_focus_handoff {
+                if let Some(previous) = settings_focus_handoff {
                     panel.show()?;
                     panel.focus_after_settings_handoff(previous);
                 }
@@ -971,6 +988,10 @@ async fn serve(
                     panel.show()?;
                 }
                 let should_recheck_model = desktop && !running && session_running;
+                let retiring_answer_settings = should_recheck_model
+                    && settings.as_ref().is_some_and(|settings| {
+                        matches!(settings.scope(), SettingsScope::MeetingAnswerLanguage)
+                    });
                 let mut language = None;
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
                     let route = snapshot.screen_context.as_ref().filter(|_| running);
@@ -1018,6 +1039,11 @@ async fn serve(
                     panel.set_editor_visible(!desktop || (running && !compact));
                     status_item = (!running).then(|| idle_status_item(mtm, send.clone(), language));
                     session_running = running;
+                }
+                if retiring_answer_settings
+                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
+                {
+                    panel.show()?;
                 }
             }
             Message::Command(PanelCommand::ProbePassive) if !probing => {

@@ -136,6 +136,12 @@ pub enum AnswerRetry {
 }
 
 impl SessionSnapshot {
+    pub fn active_session_id(&self) -> Option<&str> {
+        self.diagnostics_session_id
+            .as_deref()
+            .filter(|_| matches!(self.status.as_str(), "Running" | "Paused" | "Recovering"))
+    }
+
     pub fn export_session_id(&self, document: &ExportDocument) -> Option<&str> {
         match document {
             ExportDocument::Transcript => self.transcript_export_id.as_deref(),
@@ -536,6 +542,8 @@ pub enum PanelEvent {
     SetAnswerLanguage {
         revision: u64,
         request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         expected: String,
         selected: MeetingLanguage,
     },

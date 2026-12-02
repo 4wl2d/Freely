@@ -286,6 +286,10 @@ impl PanelView {
         !self.compact_meeting && self.can_collapse_meeting() && self.can_open_plan_settings()
     }
 
+    pub(super) fn can_open_meeting_answer_language(&self) -> bool {
+        self.can_open_meeting_privacy() && self.session.active_session_id().is_some()
+    }
+
     pub(super) fn model_control(&self, origin: ModelControlOrigin) -> Option<ModelControl> {
         if self.session_running
             || self.cloud_speech.saved.is_some()
@@ -351,7 +355,9 @@ impl PanelView {
             && !self.answer_settings_require_reload()
             && self.can_close_settings()
             && self.settings.as_ref().is_some_and(|settings| {
-                settings.id == id && settings.section == SettingsSection::AnswerModels
+                settings.id == id
+                    && matches!(settings.scope, SettingsScope::Preparation)
+                    && settings.section == SettingsSection::AnswerModels
             })
     }
 
@@ -360,14 +366,15 @@ impl PanelView {
         id: WindowId,
         selected: MeetingLanguage,
     ) -> Option<AnswerLanguageControl> {
-        if self.session_running
+        if self.end_confirmation.is_some()
             || self.diagnostics_in_progress()
             || !self.can_close_settings()
             || !self.settings.as_ref().is_some_and(|settings| {
                 settings.id == id
-                    && matches!(settings.scope, SettingsScope::Preparation)
+                    && settings.scope.allows_answer_language(self.session_running)
                     && settings.section == SettingsSection::AnswerModels
             })
+            || (self.session_running && self.session.active_session_id().is_none())
         {
             return None;
         }
@@ -1295,23 +1302,29 @@ impl PanelView {
                     let _ = send.send(Message::CloseSettingsWindow(id));
                 }
             })
-            .child(
-                div().flex().flex_wrap().gap_2().children(
-                    sections
-                        .into_iter()
-                        .filter(|(_, _, section, _)| settings.scope.allows(*section))
-                        .map(|(name, label, section, target)| {
-                            settings_control(
-                                name,
-                                label,
-                                section == settings.section,
-                                allow_navigation.then_some(SettingsControl::Select(id, section)),
-                                target,
-                                frame.as_ref(),
-                                cx,
-                            )
-                        }),
-                ),
+            .when(
+                !matches!(settings.scope, SettingsScope::MeetingAnswerLanguage),
+                |layout| {
+                    layout.child(
+                        div().flex().flex_wrap().gap_2().children(
+                            sections
+                                .into_iter()
+                                .filter(|(_, _, section, _)| settings.scope.allows(*section))
+                                .map(|(name, label, section, target)| {
+                                    settings_control(
+                                        name,
+                                        label,
+                                        section == settings.section,
+                                        allow_navigation
+                                            .then_some(SettingsControl::Select(id, section)),
+                                        target,
+                                        frame.as_ref(),
+                                        cx,
+                                    )
+                                }),
+                        ),
+                    )
+                },
             );
         match settings.section {
             SettingsSection::Interface => {
@@ -1375,6 +1388,17 @@ impl PanelView {
                             .child(content),
                     )
                 })
+            }
+            SettingsSection::AnswerModels
+                if matches!(settings.scope, SettingsScope::MeetingAnswerLanguage) =>
+            {
+                layout.child(answer_models_settings::render_answer_language(
+                    self,
+                    id,
+                    true,
+                    frame.as_ref(),
+                    cx,
+                ))
             }
             SettingsSection::AnswerModels => {
                 layout.child(answer_models_settings::render(self, id, frame.as_ref(), cx))
@@ -2055,6 +2079,18 @@ impl PanelView {
                         "meeting-sharing-privacy",
                         tr("Hide for display sharing", "Скрыть для показа экрана"),
                         MeetingPanelControl::SharingPrivacy,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                })
+                .when(self.can_open_meeting_answer_language(), |controls| {
+                    controls.child(self.meeting_panel_control(
+                        "meeting-next-answer-language",
+                        tr(
+                            "Answer language for next meeting",
+                            "Язык ответов на следующей встрече",
+                        ),
+                        MeetingPanelControl::NextAnswerLanguage,
                         accessibility.as_ref(),
                         cx,
                     ))
