@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "8c5896f7cd9005782f4994f8e812d3ad132085cb",
+  "checkoutCommit": "0f4c7cca80f075a14331cbbf1b6ba8faa0eb1dc9",
+  "sourceTree": "d9dc7b3edfee4e7134b49d225c6e09d687e34637",
+  "workflowRunId": 46959979925,
+  "jobId": 143745272476,
+  "artifacts": {
+    "installedSmoke": 15649652246,
+    "unsignedUpgrade": 15650041589,
+    "package": 15651060759
+  },
+  "platform": {
+    "os": "Windows 11 Enterprise",
+    "build": "10.0.26200",
+    "architecture": "arm64"
+  },
+  "scope": "GitHub-hosted unsigned install with the microphone off and an unavailable application source.",
+  "verifiedPackageSha256": {
+    "installer": "fd11b6873903646db5ed3768db8d5d00339a88230b3512d0bcd027611ee3fda1",
+    "inventory": "d9ed4b251b1e652a105efc23b59dd33768111f280f0f4163bcd1c9544713ad25",
+    "sbom": "07978b72cad3329de5c618ef37f06fd6cba36faab4f851434cb3573f7d88b522"
+  },
+  "executableSha256": "dc43e2f6cce224f4df0d55a41de78a52541391c7e70d00f7a76e9d11551d933c",
+  "checks": {
+    "unsignedUpgrade": "passed",
+    "cloudAudioRevocationAcknowledgedOnSameSession": true,
+    "expandedPanelObserved": true,
+    "answerLanguageChanged": {
+      "before": "English",
+      "after": "Russian",
+      "settingsBeforeSha256": "a407cc6c196e9bfd5168646a0dff4800810a08694d2ee82f0684a9210ac3f790",
+      "settingsAfterSha256": "dc1c742edfc66e69ee765574e8580e57810e8bed446db6784cad98432319ac05"
+    },
+    "processExitCodes": {
+      "session": 0,
+      "panel": 0,
+      "owner": 0
+    },
+    "meetingJobEmptyAfterEnd": true,
+    "hostedEndActionToSessionExitMs": 51,
+    "watchdogJobEmptyBeforeCleanup": true,
+    "watchdogNaturalJobWaitMs": 7,
+    "installerRemoved": true,
+    "traceSha256": "eeb1a5d12507edd52ee5fd9edd1d3307d27d1f825405ae2cda15aaaf7d0c10f2"
+  },
+  "rawVerifiedReceiptSha256": "fde79c95a10a12186472b674ce786f65e04c4ed946f242dde2521c753e125423",
+  "result": "passed"
+}
