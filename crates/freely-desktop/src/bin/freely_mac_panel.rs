@@ -25,6 +25,9 @@ mod model;
 #[path = "freely_mac_panel/native.rs"]
 mod native;
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/placement.rs"]
+mod placement;
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/preparation.rs"]
 mod preparation;
 #[cfg(target_os = "macos")]

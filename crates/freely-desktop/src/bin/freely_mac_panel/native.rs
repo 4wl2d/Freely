@@ -700,6 +700,8 @@ fn install_local_monitor(
                 })
             {
                 // WindowServer handles the drag after the original mouse-down.
+                let origin = window.frame().origin;
+                let _ = send.send(Message::CompactDragStarted([origin.x, origin.y]));
                 window.performWindowDragWithEvent(native);
                 return std::ptr::null_mut();
             }

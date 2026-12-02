@@ -5,17 +5,41 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
-    NSColor, NSPanel, NSRunningApplication, NSUserInterfaceItemIdentification, NSView,
+    NSColor, NSPanel, NSRunningApplication, NSScreen, NSUserInterfaceItemIdentification, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification, NSWindowStyleMask,
     NSWorkspace,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSRect};
+use objc2_core_foundation::{CFRetained, CFUUID};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSNotification, NSNotificationCenter, NSNumber, NSRect,
+};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const FLOATING_WINDOW_LEVEL: isize = 3; // kCGFloatingWindowLevel
+
+/// Match a placement across display reconnects and system restarts.
+pub fn panel_display_identity(screen: &NSScreen) -> Option<(u32, Option<String>)> {
+    #[link(name = "ColorSync", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display_id: u32) -> Option<NonNull<CFUUID>>;
+    }
+
+    let display_id = screen
+        .deviceDescription()
+        .objectForKey(ns_string!("NSScreenNumber"))?
+        .downcast::<NSNumber>()
+        .ok()?
+        .unsignedIntValue();
+    // ColorSync creates a retained CFUUID for an active display, or returns null.
+    let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(display_id) }
+        .map(|uuid| unsafe { CFRetained::from_raw(uuid) })
+        .and_then(|uuid| CFUUID::new_string(None, Some(&uuid)))
+        .map(|uuid| uuid.to_string());
+    Some((display_id, uuid))
+}
 
 /// Physical macOS virtual key codes (ANSI layout positions, invariant across Russian/other layouts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

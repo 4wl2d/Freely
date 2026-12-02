@@ -13,7 +13,7 @@ pub use diagnostics::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
     CustomAnswerSettings, DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
-    DEFAULT_TEXT_SIZE_PERCENT,
+    PanelGeometry, DEFAULT_TEXT_SIZE_PERCENT,
 };
 pub use grok_build_settings::*;
 pub use hint_shortcut::*;
@@ -376,6 +376,8 @@ pub enum PanelCommand {
         panel_opacity: Option<f64>,
         #[serde(default = "default_text_size_percent")]
         text_size_percent: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact_placement: Option<PanelGeometry>,
         probe_passive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
@@ -445,7 +447,10 @@ pub enum PanelEvent {
     Hidden {
         revision: u64,
         snapshot: PanelSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_compact_drag: Option<PanelGeometry>,
     },
+    MovedCompactPanel(PanelGeometry),
     Action(ShellAction),
     StartPrepared(MeetingStart),
     StartWithCloudSpeech {

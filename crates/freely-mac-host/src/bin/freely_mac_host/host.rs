@@ -30,9 +30,9 @@ use freely_mac_host::protocol::{
 use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
-    DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
-    ShortcutBinding, ShortcutChord, SystemAudioScope, DEFAULT_TEXT_SIZE_PERCENT,
-    TEXT_SIZE_PERCENT_CHOICES,
+    DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PanelGeometry,
+    PanelPreferences, PreferencesError, ShortcutBinding, ShortcutChord, SystemAudioScope,
+    DEFAULT_TEXT_SIZE_PERCENT, TEXT_SIZE_PERCENT_CHOICES,
 };
 use grok_build_settings::GrokBuildSetup;
 use hint_shortcut::{desktop_shortcuts, save_hint_shortcut};
@@ -903,11 +903,15 @@ impl Host {
         };
         if let Some(closing) = &mut panel.closing {
             match event {
-                PanelEvent::Hidden { revision, snapshot }
-                    if revision == closing.revision && !closing.acknowledged && !closing.forced =>
-                {
+                PanelEvent::Hidden {
+                    revision,
+                    snapshot,
+                    completed_compact_drag,
+                } if revision == closing.revision && !closing.acknowledged && !closing.forced => {
                     closing.acknowledged = true;
                     panel.visible = false;
+                    let completed_compact_drag =
+                        completed_compact_drag.filter(|_| snapshot.compact);
                     if self.desktop_settings.is_none()
                         || self
                             .session
@@ -915,6 +919,11 @@ impl Host {
                             .is_some_and(|session| !session.end_requested)
                     {
                         self.panel_snapshot = snapshot;
+                    }
+                    if self.shell.display_share() == DisplayShare::Inactive {
+                        if let Some(geometry) = completed_compact_drag {
+                            save_compact_placement(self.desktop_settings.as_ref(), geometry);
+                        }
                     }
                 }
                 PanelEvent::SetCustomAnswerSettings(_)
@@ -928,6 +937,18 @@ impl Host {
         }
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::MovedCompactPanel(geometry)
+                if panel.visible
+                    && self.desired_visible
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.end_requested) =>
+            {
+                save_compact_placement(self.desktop_settings.as_ref(), geometry);
+            }
             PanelEvent::SaveDiagnostics(export)
                 if export.request_id > panel.last_diagnostics_request =>
             {
@@ -1700,6 +1721,10 @@ impl Host {
             .map_or(DEFAULT_TEXT_SIZE_PERCENT, |settings| {
                 settings.appearance.text_size_percent
             });
+        let compact_placement = settings
+            .as_ref()
+            .and_then(|settings| last_compact_placement(&settings.preferences.panel))
+            .cloned();
         let preparation = settings.map(meeting_preparation);
         let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
@@ -1756,6 +1781,7 @@ impl Host {
             hint_shortcut,
             panel_opacity,
             text_size_percent,
+            compact_placement,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             local_answer,
@@ -2030,6 +2056,49 @@ fn save_panel_opacity(
         Ok(opacity) if saved && opacity == selected => Ok(opacity),
         Ok(opacity) if !saved && opacity == previous => Err(PanelOpacityError::SaveFailed),
         _ => Err(PanelOpacityError::ReloadRequired),
+    }
+}
+
+fn last_compact_placement(preferences: &PanelPreferences) -> Option<&PanelGeometry> {
+    preferences
+        .last_display_id
+        .and_then(|id| preferences.geometry(id, preferences.last_display_uuid.as_deref(), false))
+        .or_else(|| {
+            preferences
+                .geometries
+                .iter()
+                .rev()
+                .find(|geometry| !geometry.expanded)
+        })
+}
+
+fn save_compact_placement(store: Option<&DesktopSettingsStore>, geometry: PanelGeometry) {
+    let Some(store) = store.filter(|_| !geometry.expanded && geometry.is_valid()) else {
+        return;
+    };
+    let persist = || -> Result<(), PreferencesError> {
+        let mut writer = store.open_writer()?;
+        let mut settings = store.read_existing()?;
+        let panel = &mut settings.preferences.panel;
+        let key = geometry.id();
+        let existing = panel.geometries.iter().position(|saved| saved.id() == key);
+        if panel.last_display_id == Some(geometry.display_id)
+            && panel.last_display_uuid == geometry.display_uuid
+            && existing.is_some_and(|index| panel.geometries[index] == geometry)
+        {
+            return Ok(());
+        }
+        match existing {
+            Some(index) => panel.geometries[index] = geometry.clone(),
+            None if panel.geometries.len() < 32 => panel.geometries.push(geometry.clone()),
+            None => return Err(PreferencesError::InvalidConfiguration),
+        }
+        panel.last_display_id = Some(geometry.display_id);
+        panel.last_display_uuid = geometry.display_uuid;
+        writer.save(&settings)
+    };
+    if persist().is_err() {
+        eprintln!("Could not save Freely's compact panel position");
     }
 }
 
@@ -2569,6 +2638,51 @@ mod desktop_settings_tests {
         let settings = store.read_existing().unwrap();
         assert!(settings.custom_answer.is_none());
         assert_eq!(settings.api_answer, Some(api));
+    }
+
+    #[test]
+    fn saving_compact_placement_preserves_expanded_and_disconnected_frames() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        let compact = PanelGeometry {
+            display_id: 1,
+            expanded: false,
+            x: 24.0,
+            y: 36.0,
+            width: 720.0,
+            height: 128.0,
+            display_uuid: Some("00000000-0000-0000-0000-000000000001".into()),
+        };
+        let expanded = PanelGeometry {
+            expanded: true,
+            height: 520.0,
+            ..compact.clone()
+        };
+        let disconnected = PanelGeometry {
+            display_id: 2,
+            display_uuid: Some("00000000-0000-0000-0000-000000000002".into()),
+            ..compact.clone()
+        };
+        settings.preferences.panel.geometries =
+            vec![expanded.clone(), disconnected.clone(), compact.clone()];
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        let moved = PanelGeometry {
+            display_id: 3,
+            x: -510.0,
+            ..compact
+        };
+        save_compact_placement(Some(&store), moved.clone());
+
+        let panel = store.read_existing().unwrap().preferences.panel;
+        assert_eq!(last_compact_placement(&panel), Some(&moved));
+        assert_eq!(panel.geometries, vec![expanded, disconnected, moved]);
+        assert_eq!(
+            store.read_existing().unwrap().api_answer,
+            settings.api_answer
+        );
     }
 
     #[test]

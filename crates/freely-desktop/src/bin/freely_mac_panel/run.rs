@@ -4,6 +4,7 @@ use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
+use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
@@ -33,7 +34,7 @@ use freely_mac_host::protocol::{
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
 };
-use freely_storage::{DesktopLocalSpeechModel, ShortcutChord};
+use freely_storage::{DesktopLocalSpeechModel, PanelGeometry, ShortcutChord};
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
@@ -89,6 +90,9 @@ pub enum Message {
     Action(ShellAction),
     SelectRoute(Route),
     SetCompactMeeting(bool),
+    CompactDragStarted([f64; 2]),
+    PollCompactDrag(u64),
+    DisplaysChanged,
     ConfirmEnd,
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
@@ -149,6 +153,7 @@ struct InitialPanel {
     hint_shortcut: Option<HintShortcutState>,
     panel_opacity: Option<f64>,
     text_size_percent: u8,
+    compact_placement: Option<PanelGeometry>,
     passive_probe: Option<PassiveProbe>,
 }
 
@@ -163,6 +168,7 @@ pub fn run() -> anyhow::Result<()> {
         hint_shortcut,
         panel_opacity,
         text_size_percent,
+        compact_placement,
         probe_passive,
         preparation,
         local_answer,
@@ -198,6 +204,7 @@ pub fn run() -> anyhow::Result<()> {
         hint_shortcut,
         panel_opacity,
         text_size_percent,
+        compact_placement,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
     let (send, messages) = mpsc::unbounded_channel();
@@ -268,6 +275,8 @@ async fn serve(
         .zip(setup_page)
         .map(|(choices, page)| Preparation::new(choices, initial.local_speech, page, model_view));
     let _display_options = DisplayOptionsWatch::start(send.clone());
+    let _display_changes = desktop.then(|| ScreenChangeWatch::start(send.clone()));
+    let mut placement = CompactPlacement::new(mtm, initial.compact_placement);
     let (window, panel, _window_appearance) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
             let mut normal_size = size(px(WIDTH), px(HEIGHT));
@@ -335,6 +344,7 @@ async fn serve(
         let compact = window.update(cx, |view, _, _| view.compact_meeting)?;
         if compact {
             panel.resize_meeting(true, initial.text_size_percent);
+            placement.restore(&panel.window);
         } else {
             panel.set_editor_visible(!desktop || initial.session_running);
         }
@@ -354,7 +364,7 @@ async fn serve(
         run_probe(cx, window, &panel.window, probe, send.clone());
     }
     if initial.focus_question && (!desktop || session_running) {
-        focus_question(cx, window, &panel)?;
+        focus_question(cx, window, &panel, &mut placement)?;
     }
     publish(&PanelEvent::Shown {
         revision: initial.revision,
@@ -425,6 +435,7 @@ async fn serve(
                 })?;
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
+                let completed_compact_drag = placement.finish_drag(&panel.window);
                 export_dialog.cancel();
                 drop(pending_update.take());
                 if let Some(model) = &model {
@@ -470,13 +481,20 @@ async fn serve(
                 drop(status_item.take());
                 if awaiting_receipt {
                     // The exact receipt determines which credential can be removed.
-                    hidden_pending_receipt = Some((revision, snapshot));
+                    hidden_pending_receipt = Some((revision, snapshot, completed_compact_drag));
                 } else {
-                    return finish_hide(window, cx, panel, revision, snapshot);
+                    return finish_hide(
+                        window,
+                        cx,
+                        panel,
+                        revision,
+                        snapshot,
+                        completed_compact_drag,
+                    );
                 }
             }
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
-                focus_question(cx, window, &panel)?;
+                focus_question(cx, window, &panel, &mut placement)?;
             }
             Message::Command(PanelCommand::HintShortcutStatus(status)) => {
                 window.update(cx, |view, _, cx| {
@@ -495,18 +513,35 @@ async fn serve(
                 publish(&PanelEvent::SetHintShortcut { expected, selected })?;
             }
             Message::Command(PanelCommand::ShowAnswer) => {
-                set_meeting_compact(cx, window, &panel, false)?;
+                set_meeting_compact(cx, window, &panel, &mut placement, false)?;
                 change_route(cx, window, Route::Answer)?;
             }
             Message::SelectRoute(route) => change_route(cx, window, route)?,
             Message::SetCompactMeeting(compact)
                 if desktop && session_running && panel.window.isVisible() =>
             {
-                set_meeting_compact(cx, window, &panel, compact)?;
+                set_meeting_compact(cx, window, &panel, &mut placement, compact)?;
             }
             Message::SetCompactMeeting(_) => {}
+            Message::CompactDragStarted(origin) => {
+                if panel.window.isVisible()
+                    && window.update(cx, |view, _, _| view.compact_meeting)?
+                {
+                    placement.drag_started(origin, cx, &send);
+                }
+            }
+            Message::PollCompactDrag(revision) => {
+                if let Some(geometry) = placement.poll_drag(revision, &panel.window, cx, &send) {
+                    publish(&PanelEvent::MovedCompactPanel(geometry))?;
+                }
+            }
+            Message::DisplaysChanged => {
+                let compact = panel.window.isVisible()
+                    && window.update(cx, |view, _, _| view.compact_meeting)?;
+                placement.displays_changed(compact.then_some(&*panel.window));
+            }
             Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
-                set_meeting_compact(cx, window, &panel, false)?;
+                set_meeting_compact(cx, window, &panel, &mut placement, false)?;
                 let revoke = window.update(cx, |view, window, cx| {
                     if view.cancel_diagnostics() {
                         export_dialog.cancel();
@@ -568,7 +603,7 @@ async fn serve(
                 }
                 if running != session_running {
                     if desktop {
-                        set_meeting_compact(cx, window, &panel, running)?;
+                        set_meeting_compact(cx, window, &panel, &mut placement, running)?;
                     }
                     let compact = window.update(cx, |view, _, _| view.compact_meeting)?;
                     panel.set_editor_visible(!desktop || (running && !compact));
@@ -676,8 +711,17 @@ async fn serve(
                     }
                     cx.notify();
                 })?;
-                if let Some((revision, snapshot)) = hidden_pending_receipt.take() {
-                    return finish_hide(window, cx, panel, revision, snapshot);
+                if let Some((revision, snapshot, completed_compact_drag)) =
+                    hidden_pending_receipt.take()
+                {
+                    return finish_hide(
+                        window,
+                        cx,
+                        panel,
+                        revision,
+                        snapshot,
+                        completed_compact_drag,
+                    );
                 }
             }
             Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
@@ -1562,10 +1606,15 @@ fn finish_hide(
     panel: NativePanel,
     revision: u64,
     snapshot: PanelSnapshot,
+    completed_compact_drag: Option<PanelGeometry>,
 ) -> anyhow::Result<()> {
     drop(panel);
     window.update(cx, |_, window, _| window.remove_window())?;
-    publish(&PanelEvent::Hidden { revision, snapshot })?;
+    publish(&PanelEvent::Hidden {
+        revision,
+        snapshot,
+        completed_compact_drag,
+    })?;
     Ok(())
 }
 
@@ -1580,6 +1629,7 @@ fn set_meeting_compact(
     cx: &mut AsyncApp,
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
+    placement: &mut CompactPlacement,
     compact: bool,
 ) -> anyhow::Result<()> {
     if compact && panel.question.editor.hasMarkedText() {
@@ -1594,7 +1644,15 @@ fn set_meeting_compact(
         Some((view.text_size.saved, view.session_running && !compact))
     })?;
     if let Some((percent, editor_visible)) = resize {
+        if !compact {
+            if let Some(geometry) = placement.finish_drag(&panel.window) {
+                publish(&PanelEvent::MovedCompactPanel(geometry))?;
+            }
+        }
         panel.resize_meeting(compact, percent);
+        if compact {
+            placement.restore(&panel.window);
+        }
         panel.set_editor_visible(editor_visible);
     }
     Ok(())
@@ -1719,8 +1777,9 @@ fn focus_question(
     cx: &mut AsyncApp,
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
+    placement: &mut CompactPlacement,
 ) -> anyhow::Result<()> {
-    set_meeting_compact(cx, window, panel, false)?;
+    set_meeting_compact(cx, window, panel, placement, false)?;
     let revoke = window.update(cx, |view, window, cx| {
         let revoke = if matches!(view.route, Route::Transcript) {
             view.screen_picker.close_picker(window)
