@@ -67,9 +67,19 @@ The same `b16e90d` matrix passed both Windows installed jobs and the required ag
 
 The `ab02609` required result passed on all four hosted targets. Both macOS jobs opened the mounted ad hoc DMGs and collected first-run PNGs. Both Windows MSIs passed ordinary no-argument launch, duplicate launch, English welcome UI Automation and process retirement. The four Windows synthetic product surfaces opened their exact native windows; the readback failed to produce usable images on either architecture. [Required result](https://github.com/4wl2d/Freely/actions/runs/46891262079/job/143518320442) · [Windows ARM64 capture receipts](https://github.com/4wl2d/Freely/actions/runs/46891262079/artifacts/15611357644) · [Windows x64 capture receipts](https://github.com/4wl2d/Freely/actions/runs/46891262079/artifacts/15611815843)
 
-On `fc027d4`, the installed Windows 11 ARM64 welcome passed in English and Russian. The probe switched language in the same panel and verified the full disclosure and both invokable actions. Two ordinary close rounds and the welcome-probe instance exited with panel and owner code 0 and empty Jobs. The 520 × 360 Russian snapshot has SHA-256 `865c1b28d25f64007aad8a80ce03b1ce84d1c53b14d117dbb4d54b073a2068b1`. [Windows ARM64 capture and receipts](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15612334684)
+On `fc027d4`, the installed welcome passed in English and Russian on Windows 11 ARM64 and Windows Server x64. The probe switched language in the same panel and verified the full disclosure and both invokable actions. Two ordinary close rounds and the welcome-probe instance exited with panel and owner code 0 and empty Jobs. The 520 × 360 Russian PNGs are byte-identical with SHA-256 `865c1b28d25f64007aad8a80ce03b1ce84d1c53b14d117dbb4d54b073a2068b1`. [Windows ARM64 capture and receipts](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15612334684) · [Windows x64 capture and receipts](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15615364503)
 
 ![Russian first-run welcome from the installed Windows 11 ARM64 MSI](assets/qa/windows-welcome-fc027d4-ru-arm64.png)
+
+The Windows 11 ARM64 `fc027d4` fixture opened each product renderer with synthetic meeting data. Each captured image matches its receipt, each fixture exited with code 0 and each owned Job emptied. Live capture and recipient visibility remain open. [Native fixture receipts and original PNGs](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15615254570)
+
+![Compact meeting with the timer and both source statuses](assets/qa/windows-fc027d4-arm64-meeting.png)
+
+![Answer panel with the question editor and completed answer](assets/qa/windows-fc027d4-arm64-answer.png)
+
+![Connection error in the local answer model editor](assets/qa/windows-fc027d4-arm64-connection-error.png)
+
+![Freely Presentation with a synthetic source and an approved answer overlay](assets/qa/windows-fc027d4-arm64-presentation.png)
 
 ## Rust intake behavior
 
