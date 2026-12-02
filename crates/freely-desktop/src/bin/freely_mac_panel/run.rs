@@ -6,7 +6,9 @@ use crate::model::{ModelController, ModelState};
 use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
-use crate::settings_window::{SettingsSection, SettingsWindow, SharingPreparation};
+use crate::settings_window::{
+    AnswerSettingsEditor, SettingsSection, SettingsWindow, SharingPreparation,
+};
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
 };
@@ -119,6 +121,7 @@ pub enum Message {
     RefreshSettingsSpeechSources(WindowId),
     ConfigureSpeechFromSettings(WindowId),
     ChooseSettingsSpeechLanguage(WindowId, &'static str),
+    OpenAnswerEditorFromSettings(WindowId, AnswerSettingsEditor),
     PrepareDisplayShare(WindowId),
     TestDisplayShareRecovery(WindowId),
     EnableDisplayShareRecovery(WindowId),
@@ -556,6 +559,23 @@ async fn serve(
                 }
             }
             Message::ConfigureSpeechFromSettings(_) => {}
+            Message::OpenAnswerEditorFromSettings(id, editor)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                let previous = settings
+                    .as_ref()
+                    .and_then(SettingsWindow::previous_frontmost);
+                if window.update(cx, |view, _, _| view.can_edit_answer_models(id))?
+                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
+                {
+                    panel.show()?;
+                    panel.focus_after_settings_handoff(previous);
+                    let _ = send.send(editor.open());
+                }
+            }
+            Message::OpenAnswerEditorFromSettings(_, _) => {}
             Message::ChooseSettingsSpeechLanguage(id, language)
                 if matches!(language, "auto" | "en" | "ru")
                     && settings
@@ -1501,7 +1521,9 @@ async fn serve(
                         return None;
                     }
                     if matches!(action, LocalAnswerAction::Open) {
-                        if view.cloud_speech.awaiting_consent()
+                        if !panel.window.isVisible()
+                            || view.settings.is_some()
+                            || view.cloud_speech.awaiting_consent()
                             || view
                                 .preparation
                                 .as_ref()
@@ -1555,7 +1577,9 @@ async fn serve(
                         return None;
                     }
                     if matches!(action, ApiAnswerAction::Open) {
-                        if view.cloud_speech.awaiting_consent()
+                        if !panel.window.isVisible()
+                            || view.settings.is_some()
+                            || view.cloud_speech.awaiting_consent()
                             || view
                                 .preparation
                                 .as_ref()

@@ -1,3 +1,5 @@
+#[path = "answer_models_settings.rs"]
+mod answer_models_settings;
 #[path = "chatgpt_settings.rs"]
 pub(super) mod chatgpt_settings;
 #[path = "cloud_speech_ui.rs"]
@@ -251,6 +253,16 @@ impl PanelView {
                 .settings
                 .as_ref()
                 .is_none_or(|settings| settings.sharing != SharingPreparation::Pending)
+    }
+
+    pub(super) fn can_edit_answer_models(&self, id: WindowId) -> bool {
+        !self.session_running
+            && !self.diagnostics_in_progress()
+            && !self.answer_settings_require_reload()
+            && self.can_close_settings()
+            && self.settings.as_ref().is_some_and(|settings| {
+                settings.id == id && settings.section == SettingsSection::AnswerModels
+            })
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
@@ -1057,6 +1069,12 @@ impl PanelView {
                 Target::SettingsSoundAndSpeech,
             ),
             (
+                "settings-answer-models",
+                tr("Answer models", "Модели ответов"),
+                SettingsSection::AnswerModels,
+                Target::SettingsAnswerModels,
+            ),
+            (
                 "settings-context-and-instructions",
                 tr("Context and instructions", "Контекст и инструкции"),
                 SettingsSection::ContextAndInstructions,
@@ -1170,6 +1188,9 @@ impl PanelView {
                             .child(content),
                     )
                 })
+            }
+            SettingsSection::AnswerModels => {
+                layout.child(answer_models_settings::render(self, id, frame.as_ref(), cx))
             }
             SettingsSection::Privacy => {
                 let recovery = self.display_share_recovery;

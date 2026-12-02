@@ -94,9 +94,21 @@ pub(crate) enum Target {
     ContextRestore,
     ContextBack,
     ContextStatus,
+    SettingsAnswerModels,
+    SettingsAnswerStatus,
+    SettingsLocalAnswerSummary,
+    SettingsLocalAnswerOpen,
+    SettingsApiAnswerSummary,
+    SettingsApiAnswerOpen,
+    SettingsCustomAnswerSummary,
+    SettingsCustomAnswerOpen,
+    SettingsChatGptSummary,
+    SettingsChatGptOpen,
+    SettingsGrokBuildSummary,
+    SettingsGrokBuildOpen,
 }
 
-const NODE_COUNT: usize = Target::ContextStatus as usize + 1;
+const NODE_COUNT: usize = Target::SettingsGrokBuildOpen as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -173,6 +185,18 @@ impl Target {
         Self::ContextRestore,
         Self::ContextBack,
         Self::ContextStatus,
+        Self::SettingsAnswerModels,
+        Self::SettingsAnswerStatus,
+        Self::SettingsLocalAnswerSummary,
+        Self::SettingsLocalAnswerOpen,
+        Self::SettingsApiAnswerSummary,
+        Self::SettingsApiAnswerOpen,
+        Self::SettingsCustomAnswerSummary,
+        Self::SettingsCustomAnswerOpen,
+        Self::SettingsChatGptSummary,
+        Self::SettingsChatGptOpen,
+        Self::SettingsGrokBuildSummary,
+        Self::SettingsGrokBuildOpen,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -260,6 +284,18 @@ impl Target {
             Self::ContextRestore => "freely-context-restore",
             Self::ContextBack => "freely-context-back",
             Self::ContextStatus => "freely-context-status",
+            Self::SettingsAnswerModels => "freely-settings-answer-models",
+            Self::SettingsAnswerStatus => "freely-settings-answer-status",
+            Self::SettingsLocalAnswerSummary => "freely-settings-local-answer-summary",
+            Self::SettingsLocalAnswerOpen => "freely-settings-local-answer-open",
+            Self::SettingsApiAnswerSummary => "freely-settings-api-answer-summary",
+            Self::SettingsApiAnswerOpen => "freely-settings-api-answer-open",
+            Self::SettingsCustomAnswerSummary => "freely-settings-custom-answer-summary",
+            Self::SettingsCustomAnswerOpen => "freely-settings-custom-answer-open",
+            Self::SettingsChatGptSummary => "freely-settings-chatgpt-summary",
+            Self::SettingsChatGptOpen => "freely-settings-chatgpt-open",
+            Self::SettingsGrokBuildSummary => "freely-settings-grok-build-summary",
+            Self::SettingsGrokBuildOpen => "freely-settings-grok-build-open",
         }
     }
 
@@ -272,6 +308,12 @@ impl Target {
                 | Self::HintSetting
                 | Self::OpacitySetting
                 | Self::SettingsPrivacyStatus
+                | Self::SettingsAnswerStatus
+                | Self::SettingsLocalAnswerSummary
+                | Self::SettingsApiAnswerSummary
+                | Self::SettingsCustomAnswerSummary
+                | Self::SettingsChatGptSummary
+                | Self::SettingsGrokBuildSummary
                 | Self::DiagnosticsStatus
                 | Self::ContextStatus
                 | Self::Answer

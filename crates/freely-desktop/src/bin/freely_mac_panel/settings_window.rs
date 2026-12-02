@@ -1,9 +1,14 @@
+use crate::api_answers;
 use crate::appearance::DEFAULT_REM;
+use crate::local_answers;
 use crate::native::meeting_accessibility::MeetingAccessibility;
 use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingContextEditor};
 use crate::native::InstructionsHost;
 use crate::preparation::text;
-use crate::view::{meeting_context::Action as ContextAction, PanelView, SettingsSurface};
+use crate::view::{
+    chatgpt_settings, custom_answers, grok_build_settings, meeting_context::Action as ContextAction,
+    PanelView, SettingsSurface,
+};
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
 use freely_mac_host::protocol::PanelEvent;
@@ -22,9 +27,31 @@ use tokio::sync::mpsc::UnboundedSender;
 pub(super) enum SettingsSection {
     Interface,
     SoundAndSpeech,
+    AnswerModels,
     ContextAndInstructions,
     Privacy,
     Diagnostics,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AnswerSettingsEditor {
+    Local,
+    Api,
+    Custom,
+    ChatGpt,
+    GrokBuild,
+}
+
+impl AnswerSettingsEditor {
+    pub(super) fn open(self) -> Message {
+        match self {
+            Self::Local => Message::LocalAnswer(local_answers::Action::Open),
+            Self::Api => Message::ApiAnswer(api_answers::Action::Open),
+            Self::Custom => Message::CustomAnswer(custom_answers::Action::Open),
+            Self::ChatGpt => Message::ChatGptSettings(chatgpt_settings::Action::Open),
+            Self::GrokBuild => Message::GrokBuildSettings(grok_build_settings::Action::Open),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +70,7 @@ pub(super) enum SettingsControl {
     RefreshSpeechSources(WindowId),
     ConfigureCloudSpeech(WindowId),
     ChooseSpeechLanguage(WindowId, &'static str),
+    OpenAnswerEditor(WindowId, AnswerSettingsEditor),
 }
 
 impl SettingsControl {
@@ -57,6 +85,7 @@ impl SettingsControl {
             Self::ChooseSpeechLanguage(id, language) => {
                 Message::ChooseSettingsSpeechLanguage(id, language)
             }
+            Self::OpenAnswerEditor(id, editor) => Message::OpenAnswerEditorFromSettings(id, editor),
         }
     }
 }
@@ -210,6 +239,10 @@ impl SettingsWindow {
 
     pub(super) fn is_visible(&self) -> bool {
         self.native.isVisible()
+    }
+
+    pub(super) fn previous_frontmost(&self) -> Option<i32> {
+        self.previous_frontmost
     }
 
     pub(super) fn native_window(&self) -> &NSWindow {

@@ -268,6 +268,14 @@ impl NativePanel {
         self.window.makeFirstResponder(Some(&self.question.editor));
     }
 
+    pub(super) fn focus_after_settings_handoff(&self, previous: Option<i32>) {
+        if let Some(previous) = previous {
+            self.previous_frontmost.set(Some(previous));
+        }
+        remember_frontmost(&self.previous_frontmost);
+        self.window.makeKeyWindow();
+    }
+
     pub fn set_editor_visible(&self, visible: bool) {
         self.input_state.editor_visible.set(visible);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
