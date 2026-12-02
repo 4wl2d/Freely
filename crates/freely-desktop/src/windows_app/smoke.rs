@@ -37,6 +37,7 @@ struct SmokeResult {
     first_frame_readback: &'static str,
     repaint_readback: &'static str,
     onnx_runtime_loaded: bool,
+    renderer: Option<gpui::GpuSpecs>,
 }
 
 /// GPUI initialization or the desktop compositor can fail before the event loop is responsive.
@@ -102,6 +103,10 @@ pub(super) async fn run(
     let repaint_readback = await_color(window, cx, REPAINT_COLOR)
         .await
         .context("repaint")?;
+    let renderer = view
+        .update(cx, |_, window, _| window.gpu_specs())
+        .ok()
+        .flatten();
 
     let result = SmokeResult {
         schema_version: 1,
@@ -111,6 +116,7 @@ pub(super) async fn run(
         first_frame_readback,
         repaint_readback,
         onnx_runtime_loaded: true,
+        renderer,
     };
     let file = OpenOptions::new()
         .write(true)

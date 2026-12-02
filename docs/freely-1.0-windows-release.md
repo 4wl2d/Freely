@@ -252,6 +252,15 @@ test copy. Save the install, launch and uninstall logs and the run report with
 the release evidence. Use the signed candidate and exact recorded SHA-256 in
 the remaining acceptance scenarios.
 
+The smoke report includes `renderer` from the GPUI window that produced the
+verified frames. Its fields are `device_name`, `driver_name`, `driver_info`
+and `is_software_emulated`. GPUI can report `Unknown Driver`, and `renderer`
+is `null` when the window cannot return these details. Save a DXDiag report
+from the same QA session to record the available Direct3D feature levels.
+The smoke's programmatic repaint and optional `windowReadback` fallback
+provide separate evidence from interactive text entry and visible repaint on
+the signed client.
+
 ### Launch from a standard Windows client account
 
 Install the exact signed candidate on the matching native Windows 11 client
@@ -604,8 +613,13 @@ vm='Freely Windows 11 ARM64 QA'
 "$utmctl" start "$vm"
 ~~~
 
-Run the installed Release window through text entry and repaint. If the guest
-graphics driver cannot render the window, record the graphics failure and use
+Run the installed Release window through text entry and visible repaint. In the
+disposable QA profile, open **Context and instructions** in Settings and choose
+**Edit meeting presets and instructions**. Type synthetic English and Russian
+text, then resize the Settings window and check that its text redraws correctly.
+Save the before and after captures with the signed MSI and installed executable
+hashes. If the guest graphics driver cannot render the window, record the
+graphics failure and use
 the guest for installation, native process and worker IPC, credential storage and the
 [headless speech replay](benchmarks.md#windows-onnx-memory-measurement).
 Verify rendering, physical-device capture and latency on a Windows 11 client
