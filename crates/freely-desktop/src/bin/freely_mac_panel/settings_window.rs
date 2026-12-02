@@ -88,7 +88,7 @@ impl SettingsWindow {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let id = window.window_handle().window_id();
+                    let id = gpui::Window::window_handle(window).window_id();
                     window.set_rem_size(px(DEFAULT_REM * f32::from(percent) / 100.0));
                     window.on_window_should_close(cx, move |_, _| {
                         let _ = close_send.send(Message::CloseSettingsWindow(id));

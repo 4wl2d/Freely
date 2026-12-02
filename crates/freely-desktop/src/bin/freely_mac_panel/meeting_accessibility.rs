@@ -704,7 +704,8 @@ impl Frame {
                 if !frame.scheduled.replace(true) {
                     window.defer(cx, move |_, _| {
                         if let Some(bridge) = frame.bridge.load() {
-                            bridge.publish(frame.samples.take());
+                            let samples = frame.samples.replace(std::array::from_fn(|_| None));
+                            bridge.publish(samples);
                         }
                     });
                 }
