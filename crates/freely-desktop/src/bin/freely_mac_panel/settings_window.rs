@@ -6,8 +6,8 @@ use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingConte
 use crate::native::InstructionsHost;
 use crate::preparation::text;
 use crate::view::{
-    chatgpt_settings, custom_answers, grok_build_settings, meeting_context::Action as ContextAction,
-    PanelView, SettingsSurface,
+    chatgpt_settings, custom_answers, grok_build_settings,
+    meeting_context::Action as ContextAction, PanelView, SettingsSurface,
 };
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
