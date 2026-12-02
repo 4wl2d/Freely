@@ -1626,6 +1626,7 @@ impl SetupWindow {
         {
             preferences.ai.automatic_answers = false;
         }
+        let mut settings_lock = Some(settings_lock);
         let meeting = match (isolated_revision.zip(isolated_speech), answers, grant) {
             (Some((revision, speech)), None, None) => {
                 if !cloud_speech_active
@@ -1639,7 +1640,7 @@ impl SetupWindow {
                 }
                 // The child acquires the same writer for its exact settings and
                 // scoped credential read. Release it before scheduling spawn.
-                drop(settings_lock);
+                drop(settings_lock.take());
                 Meeting::start_isolated(revision, speech, context, &desktop.runtime)
             }
             (None, Some(answers), Some(grant)) => Meeting::start_cloud(
