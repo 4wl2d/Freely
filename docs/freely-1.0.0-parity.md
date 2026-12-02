@@ -49,6 +49,10 @@ On `62a1b23`, the installed Windows x64 and ARM64 packages each opened the first
 
 On `baa8409`, both installed panels again produced the same PNG. The contrast and reveal handlers returned from ordinary `WM_CLOSE` after GPUI queued quit. Both panels then exited with `0xC0000005` before the application loop returned. The harness recorded 31 ms on x64 and 20 ms on ARM64. [x64](https://github.com/4wl2d/Freely/actions/runs/46867957086/job/143414224371) · [ARM64](https://github.com/4wl2d/Freely/actions/runs/46867957086/job/143414224244)
 
+The installed Windows 11 ARM64 panel at `39ff385` captured the new English welcome with both primary actions visible at 520 × 360. The client PNG SHA-256 is `830c03183cfce7af80dc6ee6442583f44f98e8247b3e7cd83096e07ce4b46a75`. The panel exited with `0xC0000374` while the read-only welcome probe was running. The probe reported the owned window lost, and ordinary Close remained unexercised on that process. [Native job](https://github.com/4wl2d/Freely/actions/runs/46874143201/job/143436041824)
+
+![New Freely welcome on the installed Windows 11 ARM64 package](assets/qa/windows-welcome-39ff385-arm64.png)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
