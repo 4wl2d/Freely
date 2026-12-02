@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "840b43c0f1137ab6a616ae4aa7f63c04cb80d68b",
+  "sourceTree": "9b8b817e9ee179ab3c84bda4045e298d494277a4",
+  "startedAtUtc": "2026-12-02T19:47:09.076647+00:00",
+  "scope": "Isolated packaged Rust Preview with an idle visible panel and an independent foreground application.",
+  "environment": {
+    "machine": "Apple M5 Max",
+    "architecture": "arm64",
+    "macos": "26.6.2",
+    "osBuild": "25G83",
+    "signature": "Ad hoc"
+  },
+  "bundleExecutableSha256": {
+    "Contents/MacOS/FreelyRustPreview": "29a0bb544b62463bb01168708b2e25c09312c727a437ce81e4dae433720a4b8b",
+    "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "c322537512ab9b2298ff3d286b561ead84dd2b43472fc05020de6d6541df8550",
+    "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "9295286f41aec996f1239350487a87cbf18894f4dceafa2c2b3bf8ec45fd75df",
+    "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "fb9eba5089ba74a825190b970e0cc2801a957578cbc9827b2a36156506099e7a"
+  },
+  "method": "Benchmarks/MacPreview/verify.py verify_passive, including independent native foreground observations",
+  "checks": {
+    "observedUpdates": 100,
+    "cadenceMs": 40,
+    "independentForegroundUnchanged": true,
+    "previewBecameActive": false,
+    "panelBecameKeyWindow": false,
+    "panelExitCode": 0,
+    "panelExitAcknowledged": true,
+    "panelForcedToExit": false,
+    "fixtureCleanup": "passed"
+  },
+  "localRawReceiptSha256": "444bd5f2b3cecccadf9ccc74298f4d18cf65ee523c3d95f64f6db776aae5f565",
+  "result": "passed"
+}
