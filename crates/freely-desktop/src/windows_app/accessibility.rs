@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = Target::ResumeSystemAudio as usize + 1;
+const NODE_COUNT: usize = Target::ChooseLocalWhisperQuality as usize + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -75,6 +75,9 @@ pub(super) enum Target {
     EndStatus,
     ResumeMicrophone,
     ResumeSystemAudio,
+    ChooseLocalParakeet,
+    ChooseLocalWhisperFast,
+    ChooseLocalWhisperQuality,
 }
 
 impl Target {
@@ -129,6 +132,9 @@ impl Target {
         Self::EndStatus,
         Self::ResumeMicrophone,
         Self::ResumeSystemAudio,
+        Self::ChooseLocalParakeet,
+        Self::ChooseLocalWhisperFast,
+        Self::ChooseLocalWhisperQuality,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -163,6 +169,9 @@ impl Target {
                     | Self::DownloadModel
                     | Self::RetryModel
                     | Self::CancelModel
+                    | Self::ChooseLocalParakeet
+                    | Self::ChooseLocalWhisperFast
+                    | Self::ChooseLocalWhisperQuality
                     | Self::ConnectAnswers
                     | Self::BackFromAnswers
                     | Self::StartMeeting
@@ -1064,6 +1073,51 @@ mod tests {
         assert_eq!(published.invoke(id, &reopen), None);
         assert_eq!(published.invoke(id, &changed), None);
         assert_eq!(published.invoke(id, &editing), None);
+    }
+
+    #[cfg(feature = "whisper-local")]
+    #[test]
+    fn recommended_models_can_be_invoked_only_from_local_preparation() {
+        use freely_storage::{CloudSpeechSettings, DesktopSettings, YandexSpeechKitRegion};
+
+        let preparation = Scope::Setup(Box::new(setup::Scope::fixture(None, false)));
+        let cloud = Scope::Setup(Box::new(
+            setup::Scope::fixture(None, false).with_saved_settings(DesktopSettings {
+                cloud_speech: Some(CloudSpeechSettings::new_yandex(
+                    YandexSpeechKitRegion::Kazakhstan,
+                    "ru-RU".into(),
+                    "general:rc".into(),
+                )),
+                ..DesktopSettings::default()
+            }),
+        ));
+        let settings = Scope::Setup(Box::new(setup::Scope::settings_fixture(
+            gpui::WindowId::from(0x100000001u64),
+            Section::Audio,
+            true,
+            None,
+        )));
+        for target in [
+            Target::ChooseLocalParakeet,
+            Target::ChooseLocalWhisperFast,
+            Target::ChooseLocalWhisperQuality,
+        ] {
+            let samples = || one_sample(target, "Model choice", Rect::new(1., 2., 80., 24.));
+            let mut published = Published::default();
+            assert!(published.update(Some(preparation.clone()), samples()));
+            let id = target.id(published.generation);
+            assert_eq!(
+                published.invoke(id, &preparation),
+                Some(Invocation::Setup(target))
+            );
+            assert_eq!(published.invoke(id, &settings), None);
+            assert_eq!(published.invoke(id, &cloud), None);
+            assert!(published.update(Some(cloud.clone()), samples()));
+            assert_eq!(
+                published.invoke(target.id(published.generation), &cloud),
+                None
+            );
+        }
     }
 
     #[cfg(feature = "whisper-local")]

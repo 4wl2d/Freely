@@ -1,7 +1,8 @@
 use super::{SetupWindow, Target};
 use crate::windows_app::settings_window::{Section, SettingsWindow};
 use crate::windows_app::{can_choose_whisper_language, Desktop, ModelState, SourceChooser};
-use freely_storage::{DesktopSettings, InterfaceLanguage};
+use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
+use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage};
 use gpui::{Context, EntityId, Window, WindowId};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,6 +250,13 @@ impl Scope {
                 Page::Preparation { .. },
                 Target::Language | Target::ConnectAnswers | Target::OpenSettings,
             ) => true,
+            (Page::Preparation { .. }, Target::ChooseLocalParakeet) => {
+                self.settings.cloud_speech.is_none()
+            }
+            (
+                Page::Preparation { .. },
+                Target::ChooseLocalWhisperFast | Target::ChooseLocalWhisperQuality,
+            ) => self.settings.cloud_speech.is_none() && WHISPER_ENGINE_LINKED,
             (
                 Page::Preparation {
                     can_start,
@@ -331,6 +339,30 @@ pub(in crate::windows_app) fn invoke(
         Target::VerifyModel => view.prepare_model(false, cx),
         Target::DownloadModel | Target::RetryModel => view.prepare_model(true, cx),
         Target::CancelModel => view.cancel_model(cx),
+        Target::ChooseLocalParakeet => {
+            view.choose_local_model(DesktopLocalSpeechModel::Parakeet, cx)
+        }
+        Target::ChooseLocalWhisperFast | Target::ChooseLocalWhisperQuality
+            if WHISPER_ENGINE_LINKED =>
+        {
+            let model = whisper_models().ok().and_then(|models| {
+                models.iter().find(|model| {
+                    if target == Target::ChooseLocalWhisperFast {
+                        model.is_fast_recommendation()
+                    } else {
+                        model.is_quality_recommendation()
+                    }
+                })
+            });
+            if let Some(model) = model {
+                view.choose_local_model(
+                    DesktopLocalSpeechModel::Whisper {
+                        model_id: model.manifest().id.clone(),
+                    },
+                    cx,
+                );
+            }
+        }
         Target::ConnectAnswers => view.open_answers(cx),
         Target::BackFromAnswers => view.close_answers(cx),
         Target::StartMeeting => view.start_meeting(window, cx),
