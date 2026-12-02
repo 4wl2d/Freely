@@ -394,6 +394,18 @@ disconnect that monitor and check the compact panel remains in a visible work
 area and focus stays with the other app. Repeat the disconnect during the
 full-display lock and confirm Freely stays hidden until explicit Show.
 
+### Settings window
+
+From meeting preparation, open **Settings**. Check that Freely keeps one process
+for both windows and that the Settings window has its own title and keyboard
+focus. Switch sections with Tab and Enter, repeat with Narrator and 200% text
+scaling, change a source or interface setting, then close Settings and verify the
+main panel uses the saved value. Repeat while preparing a connection and using
+the diagnostics save dialog. Close the main panel while Settings is open and
+verify both windows retire. In Settings, choose **Privacy** and confirm full-display
+sharing. Verify zero visible owned windows before readiness. Unlock and use
+explicit Show to recover only the main panel.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,

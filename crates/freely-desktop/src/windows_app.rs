@@ -22,6 +22,7 @@ mod presentation;
 mod resident_panel;
 mod screen_context;
 mod session;
+mod settings_window;
 mod smoke;
 mod speech_setup;
 mod text_field;
@@ -882,6 +883,7 @@ impl Desktop {
 
 struct SetupWindow {
     accessibility: Option<Rc<accessibility::Bridge>>,
+    settings_window: Option<settings_window::SettingsWindow>,
     diagnostic_export: diagnostics::Export,
     translucent_backdrop: bool,
     desktop: Option<Desktop>,
@@ -911,6 +913,7 @@ impl SetupWindow {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
         let mut setup = Self {
             accessibility: None,
+            settings_window: None,
             diagnostic_export: diagnostics::Export::Idle,
             translucent_backdrop: false,
             desktop,
@@ -1033,6 +1036,7 @@ impl SetupWindow {
         self.close_speech_setup(cx);
         // Cancel browser waiting before draining any in-flight durable save.
         self.discard_chatgpt_settings(cx);
+        self.close_settings(cx);
         true
     }
 
@@ -1262,7 +1266,11 @@ impl SetupWindow {
     }
 
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() || self.speech_consent.is_some() || self.native_dialog_open() {
+        if self.display_ui_hidden()
+            || self.settings_window.is_some()
+            || self.speech_consent.is_some()
+            || self.native_dialog_open()
+        {
             return;
         }
         let Some(context) = self.meeting_context_draft.as_ref().map_or_else(
@@ -1996,6 +2004,7 @@ impl SetupWindow {
                 }
             });
             if let Ok(Some(handle)) = close {
+                let _ = this.update(cx, |this, cx| this.retire_settings(cx));
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         })

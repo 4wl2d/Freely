@@ -1,3 +1,4 @@
+use super::settings_window::Section;
 use super::SetupWindow;
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
@@ -20,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 22;
+const NODE_COUNT: usize = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -46,6 +47,14 @@ pub(super) enum Target {
     SpeechConsentDisclosure,
     CancelSpeechConsent,
     ConfirmSpeechConsent,
+    OpenSettings,
+    CloseSettings,
+    SettingsAudio,
+    SettingsAnswers,
+    SettingsContext,
+    SettingsInterface,
+    SettingsPrivacy,
+    SettingsDiagnostics,
 }
 
 impl Target {
@@ -72,6 +81,14 @@ impl Target {
         Self::SpeechConsentDisclosure,
         Self::CancelSpeechConsent,
         Self::ConfirmSpeechConsent,
+        Self::OpenSettings,
+        Self::CloseSettings,
+        Self::SettingsAudio,
+        Self::SettingsAnswers,
+        Self::SettingsContext,
+        Self::SettingsInterface,
+        Self::SettingsPrivacy,
+        Self::SettingsDiagnostics,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -89,22 +106,37 @@ impl Target {
     }
 
     fn setup_button(self) -> bool {
-        matches!(
-            self,
-            Self::Language
-                | Self::VerifyModel
-                | Self::DownloadModel
-                | Self::RetryModel
-                | Self::CancelModel
-                | Self::ConnectAnswers
-                | Self::BackFromAnswers
-                | Self::StartMeeting
-                | Self::WelcomeLanguage
-                | Self::WelcomeLocal
-                | Self::WelcomeConnectAnswers
-                | Self::CancelSpeechConsent
-                | Self::ConfirmSpeechConsent
-        )
+        self.settings_section().is_some()
+            || matches!(
+                self,
+                Self::Language
+                    | Self::VerifyModel
+                    | Self::DownloadModel
+                    | Self::RetryModel
+                    | Self::CancelModel
+                    | Self::ConnectAnswers
+                    | Self::BackFromAnswers
+                    | Self::StartMeeting
+                    | Self::WelcomeLanguage
+                    | Self::WelcomeLocal
+                    | Self::WelcomeConnectAnswers
+                    | Self::CancelSpeechConsent
+                    | Self::ConfirmSpeechConsent
+                    | Self::OpenSettings
+                    | Self::CloseSettings
+            )
+    }
+
+    fn settings_section(self) -> Option<Section> {
+        match self {
+            Self::SettingsAudio => Some(Section::Audio),
+            Self::SettingsAnswers => Some(Section::Answers),
+            Self::SettingsContext => Some(Section::Context),
+            Self::SettingsInterface => Some(Section::Interface),
+            Self::SettingsPrivacy => Some(Section::Privacy),
+            Self::SettingsDiagnostics => Some(Section::Diagnostics),
+            _ => None,
+        }
     }
 }
 
@@ -182,7 +214,10 @@ impl Published {
 
     fn tree(&self) -> TreeUpdate {
         let mut root = Node::new(Role::Window);
-        root.set_label("Freely");
+        root.set_label(match &self.scope {
+            Some(Scope::Setup(scope)) => scope.settings_title().unwrap_or("Freely"),
+            _ => "Freely",
+        });
         let mut children = Vec::new();
         if let Some(scope) = &self.scope {
             for (target, sample) in Target::ALL.into_iter().zip(&self.samples) {
@@ -331,8 +366,8 @@ impl Bridge {
             while let Some(target) = requests.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        let action = view.accessibility_scope(cx).and_then(|scope| {
-                            let bridge = view.accessibility.as_ref()?;
+                        let action = view.accessibility_scope(window, cx).and_then(|scope| {
+                            let bridge = view.accessibility_bridge(window)?;
                             if !is_visible(bridge.hwnd) {
                                 return None;
                             }
@@ -413,7 +448,16 @@ fn is_visible(hwnd: HWND) -> bool {
 }
 
 impl SetupWindow {
-    fn accessibility_scope(&self, cx: &Context<Self>) -> Option<Scope> {
+    fn accessibility_bridge(&self, window: &Window) -> Option<&Rc<Bridge>> {
+        if self.primary_window(window) {
+            self.accessibility.as_ref()
+        } else {
+            self.settings_for_window(window)
+                .map(|settings| &settings.accessibility)
+        }
+    }
+
+    fn accessibility_scope(&self, window: &Window, cx: &Context<Self>) -> Option<Scope> {
         if self.display_ui_hidden()
             || self.hint_shortcut_editor.is_some()
             || self
@@ -421,6 +465,13 @@ impl SetupWindow {
                 .as_ref()
                 .is_some_and(|owner| owner.confirming)
         {
+            return None;
+        }
+        if let Some(settings) = self.settings_for_window(window) {
+            return setup::Scope::settings(self, settings)
+                .map(|scope| Scope::Setup(Box::new(scope)));
+        }
+        if !self.primary_window(window) || self.settings_window.is_some() {
             return None;
         }
         let desktop = self.desktop.as_ref()?;
@@ -442,12 +493,12 @@ impl SetupWindow {
         }))
     }
 
-    pub(super) fn accessibility_frame(&self, cx: &Context<Self>) -> Option<Frame> {
-        let bridge = self.accessibility.as_ref()?;
+    pub(super) fn accessibility_frame(&self, window: &Window, cx: &Context<Self>) -> Option<Frame> {
+        let bridge = self.accessibility_bridge(window)?;
         Some(Frame(Rc::new(FrameState {
             bridge: Rc::downgrade(bridge),
             revision: bridge.next_frame(),
-            scope: self.accessibility_scope(cx),
+            scope: self.accessibility_scope(window, cx),
             samples: RefCell::new(Default::default()),
             scheduled: Cell::new(false),
         })))
@@ -572,6 +623,35 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn settings_navigation_is_bound_to_the_window_and_current_section() {
+        let settings = |fid, section, can_navigate| {
+            Scope::Setup(Box::new(setup::Scope::settings_fixture(
+                gpui::WindowId::from(fid),
+                section,
+                can_navigate,
+            )))
+        };
+        let first = settings(0x100000001u64, Section::Audio, true);
+        let reopen = settings(0x200000001u64, Section::Audio, true);
+        let changed = settings(0x100000001u64, Section::Answers, true);
+        let editing = settings(0x100000001u64, Section::Audio, false);
+        let target = Target::SettingsAnswers;
+        let mut published = Published::default();
+        published.update(
+            Some(first.clone()),
+            one_sample(target, "Answer models", Rect::new(2., 4., 36., 48.)),
+        );
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &first),
+            Some(Invocation::Setup(target))
+        );
+        assert_eq!(published.invoke(id, &reopen), None);
+        assert_eq!(published.invoke(id, &changed), None);
+        assert_eq!(published.invoke(id, &editing), None);
     }
 
     #[test]

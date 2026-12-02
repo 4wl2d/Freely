@@ -58,7 +58,7 @@ impl ContextSettings {
 }
 
 impl SetupWindow {
-    fn open_context_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_context_settings(&mut self, cx: &mut Context<Self>) {
         if self.display_ui_hidden()
             || self
                 .display_share

@@ -1,7 +1,8 @@
 use super::{SetupWindow, Target};
+use crate::windows_app::settings_window::{Section, SettingsWindow};
 use crate::windows_app::{ModelState, SourceChooser};
 use freely_storage::{DesktopSettings, InterfaceLanguage};
-use gpui::{Context, EntityId, Window};
+use gpui::{Context, EntityId, Window, WindowId};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,6 +34,12 @@ enum Page {
         editor: EntityId,
         revision: u64,
     },
+    Settings {
+        window: WindowId,
+        section: Section,
+        can_navigate: bool,
+        answers_editor: Option<(EntityId, u64)>,
+    },
 }
 
 #[derive(Clone)]
@@ -45,6 +52,32 @@ impl PartialEq for Download {
 }
 
 impl Scope {
+    pub(super) fn settings_title(&self) -> Option<&'static str> {
+        matches!(self.page, Page::Settings { .. }).then(|| match self.settings.interface_language {
+            InterfaceLanguage::English => "Freely Settings",
+            InterfaceLanguage::Russian => "Настройки Freely",
+        })
+    }
+
+    pub(super) fn settings(view: &SetupWindow, settings: &SettingsWindow) -> Option<Self> {
+        let desktop = view.desktop.as_ref()?;
+        if desktop.meeting.is_some() || desktop.stopping || view.native_dialog_open() {
+            return None;
+        }
+        Some(Self {
+            settings: desktop.settings.clone(),
+            page: Page::Settings {
+                window: settings.handle.window_id(),
+                section: settings.section,
+                can_navigate: view.settings_chrome_visible(),
+                answers_editor: view
+                    .answer_setup
+                    .as_ref()
+                    .map(|editor| (editor.address.entity_id(), editor.accessibility_revision())),
+            },
+        })
+    }
+
     pub(super) fn current(view: &SetupWindow, cx: &Context<SetupWindow>) -> Option<Self> {
         let desktop = view.desktop.as_ref()?;
         if desktop.meeting.is_some()
@@ -139,7 +172,10 @@ impl Scope {
             (Page::SpeechConsent { matching_route, .. }, Target::ConfirmSpeechConsent) => {
                 *matching_route
             }
-            (Page::Preparation { .. }, Target::Language | Target::ConnectAnswers) => true,
+            (
+                Page::Preparation { .. },
+                Target::Language | Target::ConnectAnswers | Target::OpenSettings,
+            ) => true,
             (
                 Page::Preparation {
                     can_start,
@@ -150,6 +186,26 @@ impl Scope {
             ) => *can_start && *context_committed,
             (Page::Preparation { model_action, .. }, target) => *model_action == Some(target),
             (Page::Answers { .. }, Target::BackFromAnswers) => true,
+            (Page::Settings { .. }, Target::CloseSettings) => true,
+            (Page::Settings { answers_editor, .. }, Target::BackFromAnswers) => {
+                answers_editor.is_some()
+            }
+            (
+                Page::Settings {
+                    section,
+                    can_navigate,
+                    ..
+                },
+                target,
+            ) => {
+                *can_navigate
+                    && (target.settings_section().is_some()
+                        || matches!(
+                            (*section, target),
+                            (Section::Interface, Target::Language)
+                                | (Section::Answers, Target::ConnectAnswers)
+                        ))
+            }
             _ => false,
         }
     }
@@ -176,6 +232,8 @@ pub(in crate::windows_app) fn invoke(
         Target::WelcomeConnectAnswers => view.finish_welcome(true, cx),
         Target::CancelSpeechConsent => view.cancel_speech_consent(cx),
         Target::ConfirmSpeechConsent => view.confirm_speech_start(window, cx),
+        Target::OpenSettings => view.open_settings(cx),
+        Target::CloseSettings => view.close_settings(cx),
         Target::Language => {
             let Some(desktop) = &view.desktop else {
                 return;
@@ -192,12 +250,28 @@ pub(in crate::windows_app) fn invoke(
         Target::ConnectAnswers => view.open_answers(cx),
         Target::BackFromAnswers => view.close_answers(cx),
         Target::StartMeeting => view.start_meeting(window, cx),
-        _ => {}
+        _ => {
+            if let Some(section) = target.settings_section() {
+                view.choose_settings_section(section, cx);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 impl Scope {
+    pub(super) fn settings_fixture(window: WindowId, section: Section, can_navigate: bool) -> Self {
+        Self {
+            settings: DesktopSettings::default(),
+            page: Page::Settings {
+                window,
+                section,
+                can_navigate,
+                answers_editor: None,
+            },
+        }
+    }
+
     pub(super) fn speech_consent_fixture(id: Uuid, matching_route: bool) -> Self {
         Self {
             settings: DesktopSettings::default(),

@@ -191,7 +191,7 @@ pub(super) fn verify_hidden() -> Result<(), DisplayShareError> {
 struct RevealState {
     blocked: Cell<bool>,
     installed: Cell<bool>,
-    position_events: compact_position::NativeEvents,
+    position_events: Option<compact_position::NativeEvents>,
 }
 
 /// A guard installed and retained on the native window's owner thread. Blocks
@@ -199,13 +199,14 @@ struct RevealState {
 pub(super) struct RevealGuard {
     hwnd: HWND,
     state: Rc<RevealState>,
+    detach_on_drop: bool,
 }
 
 impl RevealGuard {
     pub(super) fn attach(
         hwnd: HWND,
         blocked: bool,
-        position_events: mpsc::Sender<compact_position::Event>,
+        position_events: Option<mpsc::Sender<compact_position::Event>>,
     ) -> Result<Self, DisplayShareError> {
         let thread = owned_window_thread(hwnd, std::process::id())
             .ok_or(DisplayShareError::ForeignOrInvalidWindow)?;
@@ -216,7 +217,7 @@ impl RevealGuard {
         let state = Rc::new(RevealState {
             blocked: Cell::new(blocked),
             installed: Cell::new(true),
-            position_events: compact_position::NativeEvents::new(position_events),
+            position_events: position_events.map(compact_position::NativeEvents::new),
         });
         // The subclass retains an independent reference until it is detached
         // or receives WM_NCDESTROY. A unique ID avoids replacing another guard.
@@ -229,20 +230,33 @@ impl RevealGuard {
             }
             return Err(DisplayShareError::InstallRevealGuard);
         }
-        Ok(Self { hwnd, state })
+        Ok(Self {
+            hwnd,
+            state,
+            detach_on_drop: true,
+        })
     }
 
     pub(super) fn set_blocked(&self, blocked: bool) {
         self.state.blocked.set(blocked);
         if blocked {
-            self.state.position_events.cancel_drag();
+            if let Some(events) = &self.state.position_events {
+                events.cancel_drag();
+            }
         }
+    }
+
+    /// A retired window may await destruction on the GPUI foreground queue.
+    /// Leave its native subclass blocked until it receives WM_NCDESTROY.
+    pub(super) fn retire(mut self) {
+        self.set_blocked(true);
+        self.detach_on_drop = false;
     }
 }
 
 impl Drop for RevealGuard {
     fn drop(&mut self) {
-        if !self.state.installed.get() {
+        if !self.detach_on_drop || !self.state.installed.get() {
             return;
         }
         let native_ref = Rc::as_ptr(&self.state);
@@ -309,7 +323,9 @@ unsafe extern "system" fn guard_reveal(
     }
     let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     if state.installed.get() && !state.blocked.get() {
-        state.position_events.on_message(hwnd, message);
+        if let Some(events) = &state.position_events {
+            events.on_message(hwnd, message);
+        }
     }
     close_trace::subclass("reveal", message, "returned");
     result

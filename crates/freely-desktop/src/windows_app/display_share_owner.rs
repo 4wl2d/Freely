@@ -101,7 +101,8 @@ impl DisplayShareOwner {
         let blocked =
             privacy.mode().is_hidden() || matches!(&privacy, PanelPrivacy::Resident { .. });
         let hwnd = hwnd(window);
-        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked, position_events).ok());
+        let guard =
+            hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked, Some(position_events)).ok());
         let notice = guard.is_none().then_some(PrivacyNotice::NativeUnavailable);
         Self {
             privacy,
@@ -245,6 +246,7 @@ impl SetupWindow {
         if let Some(accessibility) = &self.accessibility {
             accessibility.retire();
         }
+        self.retire_settings(cx);
         self.cancel_pending_plan_start(cx);
         self.speech_consent = None;
         self.meeting_context_draft = None;

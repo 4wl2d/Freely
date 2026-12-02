@@ -13,6 +13,7 @@ use super::hotkey::{self, HintShortcutEditor, HintShortcutIssue};
 use super::meeting_context::{self, MeetingContextDraft};
 use super::presentation::{self, can_present, completed_answer};
 use super::screen_context;
+use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
     model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
@@ -175,7 +176,11 @@ impl Style {
             })
             .child(text.into())
             // GPUI invokes the focused element's click handler on Enter or Space.
-            .on_click(cx.listener(move |this, _, window, cx| apply(this, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.settings_accepts_control(window) {
+                    apply(this, window, cx);
+                }
+            }))
     }
 
     fn source_name(self, source: AudioSource) -> &'static str {
@@ -283,7 +288,14 @@ impl Render for SetupWindow {
                 })
         });
         let style = Style::new(window, language, cx);
-        let accessibility = self.accessibility_frame(cx);
+        let accessibility = self.accessibility_frame(window, cx);
+        if !self.primary_window(window) {
+            return self
+                .settings_for_window(window)
+                .map_or_else(div, |settings| {
+                    render_settings_window(self, settings, accessibility.as_ref(), style, cx)
+                });
+        }
         let live = self
             .desktop
             .as_ref()
@@ -303,6 +315,10 @@ impl Render for SetupWindow {
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
             (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
+            (_, _, _, _) if self.settings_window.is_some() => style.box_().child(style.t(
+                "Close Freely Settings to continue meeting preparation.",
+                "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
+            )),
             (_, _, _, Some(live)) if compact => {
                 render_compact_meeting(live, accessibility.as_ref(), style, cx)
             }
@@ -322,6 +338,7 @@ impl Render for SetupWindow {
                 .child(style.muted("Speech is local by default. Capture is off.")),
         };
         let privacy_action = !hidden
+            && self.settings_window.is_none()
             && !compact
             && !confirming_end
             && confirmation.is_none()
@@ -424,6 +441,233 @@ impl Render for SetupWindow {
                 )
             })
     }
+}
+
+fn render_settings_window(
+    view: &SetupWindow,
+    settings: &SettingsWindow,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let Some(desktop) = view
+        .desktop
+        .as_ref()
+        .filter(|desk| desk.meeting.is_none() && !desk.stopping)
+    else {
+        return div();
+    };
+    if view.display_ui_hidden() {
+        return div();
+    }
+    let sections = [
+        (
+            Section::Audio,
+            AccessibilityTarget::SettingsAudio,
+            "settings-audio",
+            style.t("Audio and speech", "Звук и речь"),
+        ),
+        (
+            Section::Answers,
+            AccessibilityTarget::SettingsAnswers,
+            "settings-answers",
+            style.t("Answer models", "Модели ответов"),
+        ),
+        (
+            Section::Context,
+            AccessibilityTarget::SettingsContext,
+            "settings-context",
+            style.t("Context and instructions", "Контекст и инструкции"),
+        ),
+        (
+            Section::Interface,
+            AccessibilityTarget::SettingsInterface,
+            "settings-interface",
+            style.t("Interface and shortcuts", "Интерфейс и клавиши"),
+        ),
+        (
+            Section::Privacy,
+            AccessibilityTarget::SettingsPrivacy,
+            "settings-privacy",
+            style.t("Privacy", "Приватность"),
+        ),
+        (
+            Section::Diagnostics,
+            AccessibilityTarget::SettingsDiagnostics,
+            "settings-diagnostics",
+            style.t("Diagnostics", "Диагностика"),
+        ),
+    ];
+    let confirmation = view.display_share.as_ref().filter(|owner| owner.confirming);
+    let content = if let Some(owner) = confirmation {
+        render_display_share_confirmation(owner, style, cx)
+    } else if let Some(editor) = &view.context_settings {
+        context_settings::render(editor, style, cx)
+    } else if let Some(editor) = &view.hint_shortcut_editor {
+        render_hint_shortcut_editor(desktop, editor, view.translucent_backdrop, style, cx)
+    } else if let Some(editor) = &view.speech_setup {
+        render_speech_setup(desktop, editor, true, style, cx)
+    } else if let Some(editor) = &view.chatgpt_settings {
+        chatgpt_settings::render(editor, style, cx)
+    } else if let Some(editor) = &view.grok_build_settings {
+        grok_build_settings::render(desktop, editor, style, cx)
+    } else if let Some(editor) = &view.answer_setup {
+        render_answer_setup(desktop, editor, accessibility, true, style, cx)
+    } else {
+        match settings.section {
+            Section::Audio => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(render_sources(desktop, style, cx))
+                .when(
+                    desktop.settings.cloud_speech.is_none()
+                        || matches!(desktop.local_model.state, ModelState::Downloading),
+                    |body| {
+                        body.child(render_model(
+                            desktop,
+                            view.local_model_options_open,
+                            None,
+                            style,
+                            cx,
+                        ))
+                    },
+                )
+                .child(render_speech_preferences(desktop, style, cx)),
+            Section::Answers => render_answer_preferences(desktop, accessibility, style, cx),
+            Section::Context => style.box_().child(style.control(
+                cx,
+                "edit-context",
+                style.t(
+                    "Edit meeting presets and instructions",
+                    "Изменить сценарии встреч и инструкции",
+                ),
+                false,
+                SetupWindow::open_context_settings,
+            )),
+            Section::Interface => style
+                .box_()
+                .child(style.setup_control(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::Language,
+                    "settings-language",
+                    match style.language {
+                        InterfaceLanguage::English => "Русский",
+                        InterfaceLanguage::Russian => "English",
+                    },
+                    false,
+                ))
+                .child(style.window_control(
+                    cx,
+                    "settings-hint-shortcut",
+                    configured_hint_label(desktop, style),
+                    false,
+                    SetupWindow::open_hint_shortcuts,
+                ))
+                .child(render_backdrop_controls(
+                    view.translucent_backdrop,
+                    desktop.settings.preferences.overlay.opacity,
+                    style,
+                    cx,
+                )),
+            Section::Privacy => style
+                .box_()
+                .child(style.control(
+                    cx,
+                    "settings-display-privacy",
+                    style.t(
+                        "Hide Freely for full-display sharing",
+                        "Скрыть Freely при демонстрации всего экрана",
+                    ),
+                    false,
+                    SetupWindow::confirm_display_privacy,
+                ))
+                .when_some(
+                    view.display_share.as_ref().and_then(|owner| owner.notice),
+                    |body, notice| body.child(style.muted(display_privacy_notice(style, notice))),
+                ),
+            Section::Diagnostics => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(diagnostics::render(view, style, cx))
+                .child(render_updates(&desktop.update_check, style, cx)),
+        }
+    };
+    div()
+        .relative()
+        .size_full()
+        .bg(rgb(style.canvas))
+        .text_color(rgb(style.ink))
+        .child(
+            div()
+                .id("freely-settings")
+                .tab_group()
+                .size_full()
+                .overflow_y_scroll()
+                .p_6()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .on_key_down(|event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        cx.stop_propagation();
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(style.t("Freely Settings", "Настройки Freely")),
+                        )
+                        .when(!view.native_dialog_open(), |header| {
+                            header.child(style.setup_control(
+                                cx,
+                                accessibility,
+                                AccessibilityTarget::CloseSettings,
+                                "settings-close",
+                                style.t("Close", "Закрыть"),
+                                false,
+                            ))
+                        }),
+                )
+                .when(
+                    confirmation.is_none() && view.settings_chrome_visible(),
+                    |body| {
+                        body.child(div().flex().flex_wrap().gap_2().children(
+                            sections.into_iter().map(|(section, action, id, title)| {
+                                style.setup_control(
+                                    cx,
+                                    accessibility,
+                                    action,
+                                    id,
+                                    title,
+                                    section == settings.section,
+                                )
+                            }),
+                        ))
+                    },
+                )
+                .child(content)
+                .when_some(desktop.error.as_ref(), |body, error| {
+                    body.child(style.muted(error.clone()))
+                }),
+        )
+        .when_some(accessibility, |root, frame| {
+            root.child(frame.flush_marker())
+        })
 }
 
 fn display_privacy_notice(style: Style, notice: PrivacyNotice) -> &'static str {
@@ -567,9 +811,11 @@ fn render_desktop(
                 (_, _, Some(start), _, _) => {
                     render_speech_consent(desktop, &start.consent, accessibility, style, cx)
                 }
-                (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
+                (_, _, _, Some(editor), _) => {
+                    render_speech_setup(desktop, editor, false, style, cx)
+                }
                 (_, _, _, _, Some(editor)) => {
-                    render_answer_setup(desktop, editor, accessibility, style, cx)
+                    render_answer_setup(desktop, editor, accessibility, false, style, cx)
                 }
                 _ => render_setup(
                     desktop,
@@ -783,14 +1029,24 @@ fn render_setup(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(style.t("Prepare a meeting", "Подготовка к встрече")),
                 )
-                .child(style.setup_control(
-                    cx,
-                    accessibility,
-                    AccessibilityTarget::Language,
-                    "language",
-                    alternate,
-                    false,
-                )),
+                .child(div().flex().flex_wrap().gap_2()
+                    .child(style.setup_control(
+                        cx,
+                        accessibility,
+                        AccessibilityTarget::Language,
+                        "language",
+                        alternate,
+                        false,
+                    ))
+                    .child(style.setup_control(
+                        cx,
+                        accessibility,
+                        AccessibilityTarget::OpenSettings,
+                        "open-settings",
+                        style.t("Settings", "Настройки"),
+                        false,
+                    )),
+                ),
         )
         .child(style.muted(if desktop.settings.cloud_speech.is_some() {
             style.t(
@@ -808,55 +1064,10 @@ fn render_setup(
                 || matches!(desktop.local_model.state, ModelState::Downloading),
             |panel| panel.child(render_model(desktop, model_options_open, accessibility, style, cx)),
         )
-        .child(
-            style
-                .box_()
-                .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
-                    card.child(style.muted(format!(
-                        "{} · {} · {}",
-                        speech_provider_label(saved.provider, style),
-                        style.speech_region(saved.region),
-                        saved.model,
-                    )))
-                    .when(exact_locale(saved).is_some(), |card| card.child(render_pinned_speech_details(saved, style)))
-                    .when_some(chunked_speech_details(saved).ok(), |card, details| {
-                        card.child(render_chunked_details(&details, style))
-                    })
-                })
-                .child(style.control(
-                    cx,
-                    "configure-cloud-speech",
-                    style.t("Cloud transcription settings", "Настройки облачной расшифровки"),
-                    false,
-                    SetupWindow::open_speech_setup,
-                )),
-        )
+        .child(render_speech_preferences(desktop, style, cx))
         .child(render_sources(desktop, style, cx))
         .child(meeting_context::render(context_draft, style, cx))
-        .child(
-            style
-                .box_()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(style.t("Answer model", "Модель ответов")),
-                )
-                .child(match selected_answer(desktop, style) {
-                    Some(saved) => style.muted(saved),
-                    None => style.muted(style.t(
-                        "Optional. Connect an answer model.",
-                        "Необязательно. Подключите модель для ответов.",
-                    )),
-                })
-                .child(style.setup_control(
-                    cx,
-                    accessibility,
-                    AccessibilityTarget::ConnectAnswers,
-                    "configure-answers",
-                    style.t("Connect AI", "Подключить ИИ"),
-                    false,
-                )),
-        )
+        .child(render_answer_preferences(desktop, accessibility, style, cx))
         .child(style.window_control(
             cx,
             "hint-shortcut-settings",
@@ -880,9 +1091,69 @@ fn render_setup(
         })
 }
 
+fn render_speech_preferences(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+    style
+        .box_()
+        .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
+            card.child(style.muted(format!(
+                "{} · {} · {}",
+                speech_provider_label(saved.provider, style),
+                style.speech_region(saved.region),
+                saved.model,
+            )))
+            .when(exact_locale(saved).is_some(), |card| {
+                card.child(render_pinned_speech_details(saved, style))
+            })
+            .when_some(chunked_speech_details(saved).ok(), |card, details| {
+                card.child(render_chunked_details(&details, style))
+            })
+        })
+        .child(style.control(
+            cx,
+            "configure-cloud-speech",
+            style.t(
+                "Cloud transcription settings",
+                "Настройки облачной расшифровки",
+            ),
+            false,
+            SetupWindow::open_speech_setup,
+        ))
+}
+
+fn render_answer_preferences(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    style
+        .box_()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(style.t("Answer model", "Модель ответов")),
+        )
+        .child(match selected_answer(desktop, style) {
+            Some(saved) => style.muted(saved),
+            None => style.muted(style.t(
+                "Optional. Connect an answer model.",
+                "Необязательно. Подключите модель для ответов.",
+            )),
+        })
+        .child(style.setup_control(
+            cx,
+            accessibility,
+            AccessibilityTarget::ConnectAnswers,
+            "configure-answers",
+            style.t("Connect AI", "Подключить ИИ"),
+            false,
+        ))
+}
+
 fn render_speech_setup(
     desktop: &Desktop,
     editor: &SpeechSetup,
+    in_settings: bool,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -899,6 +1170,8 @@ fn render_speech_setup(
             "speech-back",
             if editor.verifying {
                 style.t("Cancel verification", "Отменить проверку")
+            } else if in_settings {
+                style.t("Back to audio and speech", "К настройкам звука и речи")
             } else {
                 style.t("Back to preparation", "К подготовке встречи")
             },
@@ -1559,6 +1832,7 @@ fn render_answer_setup(
     desktop: &Desktop,
     editor: &AnswerSetup,
     accessibility: Option<&AccessibilityFrame>,
+    in_settings: bool,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -1673,7 +1947,11 @@ fn render_answer_setup(
     };
     let mut body = style.box_()
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Answer model", "Модель ответов")))
-        .child(style.setup_control(cx, accessibility, AccessibilityTarget::BackFromAnswers, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false))
+        .child(style.setup_control(cx, accessibility, AccessibilityTarget::BackFromAnswers, "answer-back", if in_settings {
+            style.t("Back to answer models", "К моделям ответов")
+        } else {
+            style.t("Back to preparation", "К подготовке встречи")
+        }, false))
         .when_some(selected_answer(desktop, style), |body, configured| {
             body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured)))
                 .when(desktop.settings.custom_answer.is_some(), |body| {
