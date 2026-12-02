@@ -75,7 +75,7 @@ pub(super) enum Target {
     EndSaveTranscriptMarkdown,
     EndSaveSummaryText,
     EndSaveSummaryMarkdown,
-    EndStatus,
+    MeetingFeedback,
     ResumeMicrophone,
     ResumeSystemAudio,
     ChooseLocalParakeet,
@@ -135,7 +135,7 @@ impl Target {
         Self::EndSaveTranscriptMarkdown,
         Self::EndSaveSummaryText,
         Self::EndSaveSummaryMarkdown,
-        Self::EndStatus,
+        Self::MeetingFeedback,
         Self::ResumeMicrophone,
         Self::ResumeSystemAudio,
         Self::ChooseLocalParakeet,
@@ -403,11 +403,11 @@ impl Published {
                 let mut node = Node::new(match target {
                     Target::Status
                     | Target::ModelStatus
-                    | Target::EndStatus
+                    | Target::MeetingFeedback
+                    | Target::NextAnswerLanguageStatus
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
-                    | Target::NextAnswerLanguageStatus
                     | Target::WhisperLanguageStatus
                     | Target::SpeechConsentDisclosure
                     | Target::DiagnosticReportDisclosure
@@ -427,7 +427,10 @@ impl Published {
                 }
                 if matches!(
                     target,
-                    Target::Status | Target::EndStatus | Target::DiagnosticReportStatus
+                    Target::Status
+                        | Target::MeetingFeedback
+                        | Target::NextAnswerLanguageStatus
+                        | Target::DiagnosticReportStatus
                 ) {
                     node.set_live(Live::Polite);
                 }

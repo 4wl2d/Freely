@@ -864,17 +864,18 @@ fn render_desktop(
             |element| element.child(render_updates(&desktop.update_check, style, cx)),
         )
         .when_some(desktop.error.as_ref(), |element, error| {
-            let end_accessibility = accessibility.filter(|_| {
-                desktop
-                    .meeting
-                    .as_ref()
-                    .is_some_and(|live| live.confirm_end && !live.saving)
+            let meeting_accessibility = accessibility.filter(|_| {
+                view.next_answer_language().is_some()
+                    || desktop
+                        .meeting
+                        .as_ref()
+                        .is_some_and(|live| live.confirm_end && !live.saving)
             });
             element.child(style.muted(error.clone()).when_some(
-                end_accessibility,
+                meeting_accessibility,
                 |status, frame| {
                     status.relative().child(frame.marker(
-                        AccessibilityTarget::EndStatus,
+                        AccessibilityTarget::MeetingFeedback,
                         error.clone().into(),
                         None,
                     ))
@@ -3359,7 +3360,7 @@ fn render_end_confirmation(
                 .muted(saving)
                 .when_some(accessibility, |status, frame| {
                     status.relative().child(frame.marker(
-                        AccessibilityTarget::EndStatus,
+                        AccessibilityTarget::MeetingFeedback,
                         saving.into(),
                         None,
                     ))
