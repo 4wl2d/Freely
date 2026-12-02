@@ -49,15 +49,42 @@ private struct WelcomeSize: Encodable {
     let titleHeightPx: Double
 }
 
-private func welcomeSize(_ image: CGImage, windowId: CGWindowID) throws -> WelcomeSize? {
+private enum DesktopWelcome: String {
+    case english = "--desktop-welcome-size"
+    case russian = "--desktop-welcome-ru"
+
+    var title: String {
+        switch self {
+        case .english: return "welcome to freely"
+        case .russian: return "добро пожаловать в freely"
+        }
+    }
+
+    var recognitionLanguages: [String] {
+        switch self {
+        case .english: return ["en-US"]
+        case .russian: return ["ru-RU", "en-US"]
+        }
+    }
+}
+
+private func welcomeSize(_ image: CGImage, windowId: CGWindowID, welcome: DesktopWelcome) throws -> WelcomeSize? {
     let request = VNRecognizeTextRequest()
-    request.recognitionLanguages = ["en-US"]
+    request.recognitionLevel = .accurate
+    if welcome == .russian {
+        guard VNRecognizeTextRequest.supportedRevisions.contains(VNRecognizeTextRequestRevision3)
+        else { throw Unavailable.russianRecognition }
+        request.revision = VNRecognizeTextRequestRevision3
+        guard try request.supportedRecognitionLanguages().contains("ru-RU")
+        else { throw Unavailable.russianRecognition }
+    }
+    request.recognitionLanguages = welcome.recognitionLanguages
     request.usesLanguageCorrection = false
     try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
     let titles = (request.results ?? []).filter { observation in
         observation.topCandidates(1).first?.string
             .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-            .lowercased() == "welcome to freely"
+            .lowercased() == welcome.title
     }
     guard titles.count == 1, let title = titles.first, title.boundingBox.height > 0 else { return nil }
     return WelcomeSize(
@@ -80,6 +107,7 @@ private enum Unavailable: String, Error {
     case changed = "The Freely panel process or window changed during capture."
     case state = "The captured preview did not visibly show the requested fixture state."
     case welcome = "The Desktop welcome title was not uniquely visible."
+    case russianRecognition = "This macOS runner does not support Russian OCR in Vision revision 3."
     case encode = "The Freely window image could not be encoded as PNG."
 }
 
@@ -265,7 +293,7 @@ private func captureImage(filter: SCContentFilter, configuration: SCStreamConfig
 @MainActor
 private func capturePanel(
     pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?, localPreview: Bool,
-    desktopWelcome: Bool
+    desktopWelcome: DesktopWelcome?
 ) async throws -> FixtureCapture? {
     // This process checks its own existing grant. It never asks macOS for permission.
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
@@ -320,9 +348,9 @@ private func capturePanel(
         }
     }
     var measuredWelcome: WelcomeSize? = nil
-    if desktopWelcome {
+    if let desktopWelcome {
         while measuredWelcome == nil {
-            measuredWelcome = try welcomeSize(image, windowId: window.windowID)
+            measuredWelcome = try welcomeSize(image, windowId: window.windowID, welcome: desktopWelcome)
             if measuredWelcome != nil { break }
             guard clock.now < deadline else { throw Unavailable.welcome }
             try await Task.sleep(for: .milliseconds(100))
@@ -365,7 +393,7 @@ private func run() async throws {
         || ProcessInfo.processInfo.environment["FREELY_CI_RUNNER_ENVIRONMENT"] == "github-hosted"
     else { throw Unavailable.runner }
     let fixture: FixtureScene?
-    let desktopWelcome = args.first == "--desktop-welcome-size"
+    let desktopWelcome = args.first.flatMap(DesktopWelcome.init(rawValue:))
     if localPreview || args.first == "--preview-fixture" {
         guard args.count == 5, let requested = FixtureScene(rawValue: args[1])
         else { throw Unavailable.arguments }
@@ -374,7 +402,7 @@ private func run() async throws {
     } else {
         fixture = nil
     }
-    if desktopWelcome { args.removeFirst() }
+    if desktopWelcome != nil { args.removeFirst() }
     guard args.count == 3, let pid = pid_t(args[0]), pid > 0
     else { throw Unavailable.arguments }
     let executable = URL(fileURLWithPath: args[1])

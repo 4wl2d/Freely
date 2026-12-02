@@ -68,11 +68,11 @@ def process(pid):
     return int(fields[0]), Path(fields[1]).resolve()
 
 
-def settings(percent):
+def settings(percent, language):
     document = json.loads(SEED.read_bytes())
     require(document["format"] == "freely-desktop" and document["schemaVersion"] == 1,
             "The synthetic Desktop settings fixture must use schema version 1")
-    document["interfaceLanguage"] = "en"
+    document["interfaceLanguage"] = language
     preferences = document["preferences"]
     preferences["onboardingCompleted"] = False
     preferences["audio"]["microphoneEnabled"] = False
@@ -150,13 +150,17 @@ class MountedApp:
 
 def measure(app, profile, output, owned_settings):
     stages = []
-    for stage, percent in (("baseline", 100), ("scaled", 200), ("relaunched", 200)):
-        expected = settings(percent)
-        if stage == "scaled":
-            require(identity(profile) == owned_settings[profile] and profile.read_bytes() == settings(100),
-                    "The 100% synthetic settings changed")
-            profile.unlink()
-        if stage != "relaunched":
+    previous = None
+    for stage, percent, language in (
+        ("baseline", 100, "en"), ("scaled", 200, "en"), ("relaunched", 200, "en"),
+        ("welcome-ru", 100, "ru"),
+    ):
+        expected = settings(percent, language)
+        if previous != expected:
+            if previous is not None:
+                require(identity(profile) == owned_settings[profile] and profile.read_bytes() == previous,
+                        "The synthetic settings changed before the next launch")
+                profile.unlink()
             with profile.open("xb") as stream:
                 owned_settings[profile] = identity(profile)
                 stream.write(expected)
@@ -164,7 +168,8 @@ def measure(app, profile, output, owned_settings):
                 "The synthetic settings changed")
         before = app.launch()
         png = output / f"{stage}.png"
-        pixels = json.loads(run("/usr/bin/swift", CAPTURE, "--desktop-welcome-size",
+        capture_mode = "--desktop-welcome-size" if language == "en" else "--desktop-welcome-ru"
+        pixels = json.loads(run("/usr/bin/swift", CAPTURE, capture_mode,
                                 str(app.panel_pid), app.panel, png))
         after = app.owned_status(app.status())
         require(all(before[key] == after[key] for key in ("host_pid", "panel_pid", "revision"))
@@ -173,15 +178,18 @@ def measure(app, profile, output, owned_settings):
                 "The mounted Desktop changed during window capture")
         require(identity(profile) == owned_settings[profile] and profile.read_bytes() == expected,
                 "Freely modified the synthetic settings")
-        stages.append({"stage": stage, "percent": percent, "hostPid": app.host_pid, "panelPid": app.panel_pid,
+        stages.append({"stage": stage, "percent": percent, "language": language,
+                       "hostPid": app.host_pid, "panelPid": app.panel_pid,
                        "settingsSha256": digest(profile), "image": png.name, "imageSha256": digest(png),
                        "pixels": pixels})
         app.quit()
         require(identity(profile) == owned_settings[profile] and profile.read_bytes() == expected,
                 "Freely modified the synthetic settings on exit")
-    require(len({row["hostPid"] for row in stages}) == 3, "Each stage requires a fresh Desktop host")
-    verify_scale(stages)
-    return stages
+        previous = expected
+        if stage == "relaunched":
+            verify_scale(stages)
+    require(len({row["hostPid"] for row in stages}) == 4, "Each stage requires a fresh Desktop host")
+    return stages[:3], stages[3]
 
 
 def main(app_path, output_path):
@@ -231,7 +239,7 @@ def main(app_path, output_path):
         desktop.mkdir(mode=0o700)
         output.mkdir(mode=0o700)
         hashes = {name: digest(bundle / name) for name in (LAUNCHER, HOST, PANEL)}
-        stages = measure(app, desktop / "settings.json", output, owned_settings)
+        stages, russian_welcome = measure(app, desktop / "settings.json", output, owned_settings)
         require(all(digest(bundle / name) == value for name, value in hashes.items()),
                 "The mounted Desktop executables changed")
     finally:
@@ -251,7 +259,7 @@ def main(app_path, output_path):
     with (output / "receipt.json").open("x", encoding="utf-8") as stream:
         json.dump({"schemaVersion": 1, "workflowCheckout": os.environ["GITHUB_SHA"],
                    "bundleExecutableSha256": hashes, "scope": "hosted-desktop-welcome-profile", "passed": True,
-                   "stages": stages}, stream, indent=2)
+                   "stages": stages, "russianWelcome": russian_welcome}, stream, indent=2)
         stream.write("\n")
     return 0
 
