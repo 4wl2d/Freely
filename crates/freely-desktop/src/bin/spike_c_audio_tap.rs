@@ -9,6 +9,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "spike_c_audio_tap/qa_evidence.rs"]
+mod qa_evidence;
+
+#[cfg(target_os = "macos")]
 mod macos {
     use anyhow::{bail, Context, Result};
     use freely_audio::AudioIngress;
@@ -30,6 +34,7 @@ mod macos {
         let mut selection = None;
         let mut capture_seconds = None;
         let mut output = None;
+        let mut qa_evidence_dir = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--probe-tap" if selection.is_none() => {
@@ -55,10 +60,17 @@ mod macos {
                         args.next().context("Specify an output path")?,
                     ));
                 }
+                "--qa-evidence-dir" if qa_evidence_dir.is_none() => {
+                    qa_evidence_dir = Some(PathBuf::from(
+                        args.next()
+                            .context("Specify a new private capture directory")?,
+                    ));
+                }
                 "--help" => {
                     println!(
                         "spike_c_audio_tap [--probe-tap PID BUNDLE_ID [--capture-seconds N]] [--output NEW_FILE]"
                     );
+                    println!("spike_c_audio_tap --probe-tap PID local.freely.capture-fixture --capture-seconds N --qa-evidence-dir NEW_PRIVATE_DIRECTORY");
                     return Ok(());
                 }
                 other => bail!("Unexpected argument: {other}"),
@@ -66,6 +78,16 @@ mod macos {
         }
         if capture_seconds.is_some() && selection.is_none() {
             bail!("Choose a PID and bundle ID with --probe-tap before testing audio delivery.");
+        }
+        if let Some(directory) = qa_evidence_dir {
+            let (Some(CaptureScope::Application { pid, bundle_id }), Some(seconds), None) =
+                (selection, capture_seconds, output)
+            else {
+                bail!(
+                    "QA evidence requires a fixture PID, bundle ID and duration, without --output."
+                );
+            };
+            return super::qa_evidence::record(pid, bundle_id, seconds, &directory);
         }
 
         let own_pid = std::process::id() as i32;

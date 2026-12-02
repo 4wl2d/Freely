@@ -21,12 +21,12 @@ use objc2_core_audio::{
     kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultInputDevice,
     kAudioHardwarePropertyDevices, kAudioHardwarePropertyProcessObjectList,
     kAudioObjectPropertyName, kAudioObjectSystemObject, kAudioStreamPropertyVirtualFormat,
-    kAudioSubTapUIDKey, kAudioTapPropertyFormat, AudioDeviceCreateIOProcIDWithBlock,
-    AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart, AudioDeviceStop,
-    AudioGetCurrentHostTime, AudioGetHostClockFrequency, AudioHardwareCreateAggregateDevice,
-    AudioHardwareDestroyAggregateDevice, AudioObjectAddPropertyListenerBlock,
-    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectRemovePropertyListenerBlock,
+    kAudioSubTapUIDKey, kAudioTapPropertyFormat, AudioConvertHostTimeToNanos,
+    AudioDeviceCreateIOProcIDWithBlock, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID,
+    AudioDeviceStart, AudioDeviceStop, AudioGetCurrentHostTime, AudioGetHostClockFrequency,
+    AudioHardwareCreateAggregateDevice, AudioHardwareDestroyAggregateDevice,
+    AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData, AudioObjectID,
+    AudioObjectPropertyAddress, AudioObjectRemovePropertyListenerBlock,
 };
 use objc2_core_audio_types::{
     kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
@@ -233,10 +233,64 @@ fn validate_format(format: AudioStreamBasicDescription) -> Result<PcmFormat, Aud
     })
 }
 
-struct HostClock {
-    ticks: u64,
-    uptime: f64,
-    seconds_per_tick: f64,
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaAudioClockAnchor {
+    pub host_before_ns: u64,
+    pub core_audio_ns: u64,
+    pub host_after_ns: u64,
+}
+
+impl QaAudioClockAnchor {
+    pub fn sample() -> Result<Self, AudioCaptureError> {
+        for _ in 0..8 {
+            let Some(host_before_ns) = raw_uptime_ns() else {
+                break;
+            };
+            let core_audio_ns = unsafe { AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) };
+            let Some(host_after_ns) = raw_uptime_ns() else {
+                break;
+            };
+            if host_before_ns != 0
+                && (host_before_ns..=host_after_ns).contains(&core_audio_ns)
+                && host_after_ns - host_before_ns <= 100_000
+            {
+                return Ok(Self {
+                    host_before_ns,
+                    core_audio_ns,
+                    host_after_ns,
+                });
+            }
+        }
+        Err(AudioCaptureError::Configuration(
+            "Core Audio host time could not be bracketed on macOS uptime raw.".into(),
+        ))
+    }
+}
+
+fn raw_uptime_ns() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+        .filter(|ns| *ns != 0)
+}
+
+#[derive(Clone, Copy)]
+enum HostClock {
+    Session {
+        ticks: u64,
+        uptime: f64,
+        seconds_per_tick: f64,
+    },
+    Qa(QaAudioClockAnchor),
 }
 
 impl HostClock {
@@ -247,7 +301,7 @@ impl HostClock {
                 "Core Audio's host clock is unavailable. Resume the source.".into(),
             ));
         }
-        Ok(Self {
+        Ok(Self::Session {
             ticks: unsafe { AudioGetCurrentHostTime() },
             uptime: monotonic_uptime_seconds(),
             seconds_per_tick: frequency.recip(),
@@ -258,8 +312,22 @@ impl HostClock {
         if !time.mFlags.contains(AudioTimeStampFlags::HostTimeValid) || time.mHostTime == 0 {
             return None;
         }
-        let tick_delta = i128::from(time.mHostTime) - i128::from(self.ticks);
-        Some(self.uptime + tick_delta as f64 * self.seconds_per_tick)
+        match *self {
+            Self::Session {
+                ticks,
+                uptime,
+                seconds_per_tick,
+            } => {
+                let tick_delta = i128::from(time.mHostTime) - i128::from(ticks);
+                Some(uptime + tick_delta as f64 * seconds_per_tick)
+            }
+            Self::Qa(anchor) => {
+                let host_ns = unsafe { AudioConvertHostTimeToNanos(time.mHostTime) };
+                // Store a small offset so all integer nanoseconds survive the ingress f64.
+                let elapsed_ns = host_ns.checked_sub(anchor.core_audio_ns)?;
+                Some(elapsed_ns as f64 / 1_000_000_000.0)
+            }
+        }
     }
 }
 
@@ -516,7 +584,7 @@ impl CoreAudioInputStream {
             .map_err(|_| AudioCaptureError::NoDevice)?;
         let first = streams.first().ok_or(AudioCaptureError::NoDevice)?;
         let format = read_format(*first, kAudioStreamPropertyVirtualFormat)?;
-        let mut capture = Self::new(device, ingress, format, None)?;
+        let mut capture = Self::new(device, ingress, format, None, None)?;
         capture.watch_device_change(
             device,
             input_streams_address(),
@@ -554,6 +622,29 @@ impl CoreAudioInputStream {
         scope: CaptureScope,
         ingress: Arc<AudioIngress>,
     ) -> Result<Self, AudioCaptureError> {
+        Self::process_tap(scope, ingress, None)
+    }
+
+    /// Application-only tap for QA. Packet timestamps are seconds from the returned anchor.
+    pub fn start_qa_process_tap(
+        pid: i32,
+        bundle_id: String,
+        ingress: Arc<AudioIngress>,
+    ) -> Result<(Self, QaAudioClockAnchor), AudioCaptureError> {
+        let anchor = QaAudioClockAnchor::sample()?;
+        let tap = Self::process_tap(
+            CaptureScope::Application { pid, bundle_id },
+            ingress,
+            Some(HostClock::Qa(anchor)),
+        )?;
+        Ok((tap, anchor))
+    }
+
+    fn process_tap(
+        scope: CaptureScope,
+        ingress: Arc<AudioIngress>,
+        clock: Option<HostClock>,
+    ) -> Result<Self, AudioCaptureError> {
         let tap = Arc::new(
             CoreAudioProcessTap::create(scope).map_err(|error| match error {
                 AudioTapError::TargetNotRunning => AudioCaptureError::NoApplication,
@@ -568,7 +659,7 @@ impl CoreAudioInputStream {
             device,
             _tap: Arc::clone(&tap),
         };
-        let mut capture = Self::new(device, ingress, format, Some(aggregate))?;
+        let mut capture = Self::new(device, ingress, format, Some(aggregate), clock)?;
         capture.watch_device_change(
             tap_id,
             global_property(kAudioTapPropertyFormat),
@@ -606,12 +697,16 @@ impl CoreAudioInputStream {
         ingress: Arc<AudioIngress>,
         format: PcmFormat,
         aggregate: Option<TapAggregate>,
+        clock: Option<HostClock>,
     ) -> Result<Self, AudioCaptureError> {
         let context = Arc::new(IoProcContext {
             ingress,
             format,
             scratch_mono: Mutex::new(vec![0.0; MAX_CALLBACK_FRAMES].into_boxed_slice()),
-            clock: HostClock::new()?,
+            clock: match clock {
+                Some(clock) => clock,
+                None => HostClock::new()?,
+            },
             active: AtomicBool::new(true),
         });
         let mut capture = Self {
@@ -687,6 +782,30 @@ impl CoreAudioInputStream {
 
     pub fn stop(self) {
         drop(self);
+    }
+
+    /// Stop HAL before draining the final QA packets. Ordinary stop closes and discards them.
+    pub fn finish_qa(mut self) -> Result<freely_audio::AudioIngressBatch, AudioCaptureError> {
+        if !matches!(self.context.clock, HostClock::Qa(_)) {
+            return Err(AudioCaptureError::Configuration(
+                "Expected a QA audio tap.".into(),
+            ));
+        }
+        let id = self.io_proc_id.ok_or_else(|| {
+            AudioCaptureError::Configuration("The QA audio callback is unavailable.".into())
+        })?;
+        check_status(
+            unsafe { AudioDeviceStop(self.device, Some(id)) },
+            "stop the QA input device",
+        )?;
+        self.context.active.store(false, Ordering::Release);
+        check_status(
+            unsafe { AudioDeviceDestroyIOProcID(self.device, Some(id)) },
+            "destroy the QA audio callback",
+        )?;
+        self.io_proc_id = None;
+        let _settled = self.context.scratch_mono.lock();
+        Ok(self.context.ingress.drain_batch())
     }
 }
 
@@ -862,7 +981,7 @@ mod tests {
 
     #[test]
     fn native_host_clock_uses_the_first_sample_timestamp() {
-        let clock = HostClock {
+        let clock = HostClock::Session {
             ticks: 10,
             uptime: 1_000.0,
             seconds_per_tick: 0.01,
@@ -887,7 +1006,7 @@ mod tests {
                 encoding: SampleEncoding::Signed16,
             },
             scratch_mono: Mutex::new(vec![0.0; 2].into_boxed_slice()),
-            clock: HostClock {
+            clock: HostClock::Session {
                 ticks: 1_000,
                 uptime: 1_500.0,
                 seconds_per_tick: 0.01,

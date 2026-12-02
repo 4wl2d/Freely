@@ -76,6 +76,7 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
+sha2.workspace = true
 freely-app = { path = "../freely-app" }
 freely-cloud-stt = { path = "../freely-cloud-stt" }
 freely-storage = { path = "../freely-storage" }
