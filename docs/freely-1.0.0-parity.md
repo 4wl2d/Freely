@@ -39,9 +39,9 @@ Windows preparation shows Parakeet, the fast Whisper option and the quality prof
 
 Answer Models in Settings offers English and Russian before the first meeting on both platforms. The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
 
-The expanded Windows panel can also save Auto, English, or Russian for the next meeting when it is using the selected local Whisper model. It verifies the saved model and language before writing the preference. The active worker keeps its original configuration.
+During a meeting with a selected local Whisper model, both platforms can save Auto, English, or Russian for the next meeting. Windows offers the choice inline. On macOS it appears in the same window as the next-meeting answer language, and the next Start waits for any pending save to finish. Both platforms verify the saved model and raw locale before writing the preference. The active worker keeps its original configuration.
 
-Windows exposes Expand, Collapse, and the command to open the End dialog through UI Automation. The hosted installed smoke expands the meeting, selects Russian for the next answer, verifies that no other setting changed, and checks that the same session process remains alive. Narrator and native Windows client interaction remain part of candidate acceptance.
+Windows exposes Expand, Collapse, and the command to open the End dialog through UI Automation. The hosted installed smoke now requires expanding the meeting, selecting Russian for the next answer, verifying that only the language changed, and checking that the same session process remains alive. Narrator and native Windows client interaction remain part of candidate acceptance.
 
 Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Settings exposes diagnostic report saving and its localized status through UI Automation. The shared coordinator tests cover source teardown and retry. Exercise the controls with Narrator on the Windows client.
 
@@ -145,6 +145,8 @@ The hosted Windows ARM64 job on `b9e4ada` uploaded its MSI and passed the unsign
 The `59cb14d` Windows 11 ARM64 job verified the unsigned MSI upgrade, installed startup, consent and End with a missing application source and the microphone disabled. The owner, panel and session exited zero and their Job emptied. The watchdog relayed two live checkpoints and verified its own worker Job at exit. The native tests exercised Whisper language action scope, display recovery, interrupted model publication and download retry. The four synthetic window receipts and PNG hashes match. [ARM64 audit](../Benchmarks/results/windows-arm64-hosted-smoke-59cb14d.json) · [Installed evidence](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640248603) · [Synthetic surfaces](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640204270)
 
 The `59cb14d` macOS 15 and macOS 26 jobs launched their mounted ad hoc DMGs. Both installer hashes match the run provenance. The first-run images match the archived copies for their respective OS. macOS 26 also captured all four synthetic surfaces with PNG hashes matching the window receipts. [macOS 15 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173798) · [macOS 26 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173614) · [Captured surfaces](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640905426)
+
+The `59cb14d` Windows Server x64 job uploaded its MSI and passed the unsigned upgrade fixture. GitHub cancelled the installed smoke after the 65-minute job timeout. The run has no installed-smoke receipt or job log for x64. [Windows x64 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173091)
 
 ## Rust intake behavior
 
