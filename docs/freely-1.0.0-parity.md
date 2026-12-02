@@ -71,7 +71,7 @@ On `fc027d4`, the installed welcome passed in English and Russian on Windows 11 
 
 ![Russian first-run welcome from the installed Windows 11 ARM64 MSI](assets/qa/windows-welcome-fc027d4-ru-arm64.png)
 
-The Windows 11 ARM64 `fc027d4` fixture opened each product renderer with synthetic meeting data. Each captured image matches its receipt, each fixture exited with code 0 and each owned Job emptied. Live capture and recipient visibility remain open. [Native fixture receipts and original PNGs](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15615254570)
+The `fc027d4` fixture opened each product renderer with synthetic meeting data on Windows 11 ARM64 and Windows Server x64. The four PNGs are byte-identical across architectures. Each image matches its receipt, each fixture exited with code 0 and each owned Job emptied. Live capture and recipient visibility remain open. [ARM64 receipts and PNGs](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15615254570) · [x64 receipts and PNGs](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15617565367)
 
 ![Compact meeting with the timer and both source statuses](assets/qa/windows-fc027d4-arm64-meeting.png)
 
