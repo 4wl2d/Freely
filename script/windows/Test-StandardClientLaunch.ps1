@@ -24,8 +24,14 @@ if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26200 -or
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
-    if ($session -eq 0 -or $identity.IsSystem -or
-        @($identity.Groups | Where-Object { $_.Value -ceq 'S-1-5-32-544' }).Count -ne 0) {
+    $adminClaimTypes = @(
+        [Security.Claims.ClaimTypes]::GroupSid
+        [Security.Claims.ClaimTypes]::DenyOnlySid
+    )
+    $adminGroup = @($identity.Claims | Where-Object {
+        $_.Type -in $adminClaimTypes -and $_.Value -ceq 'S-1-5-32-544'
+    })
+    if ($session -eq 0 -or $identity.IsSystem -or $adminGroup.Count -ne 0) {
         throw 'Sign in interactively as a standard user with a fresh Freely Desktop profile.'
     }
 }
@@ -49,11 +55,14 @@ if ($msiHash -ine $ExpectedMsiSha256 -or
     throw 'MSI SHA-256 does not match the signed candidate record.'
 }
 $inventoryPath = Join-Path $directory "$name-components.json"
-$inventoryHash = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$inventoryBytes = [IO.File]::ReadAllBytes($inventoryPath)
+$inventoryHash = [Convert]::ToHexString(
+    [Security.Cryptography.SHA256]::HashData($inventoryBytes)
+).ToLowerInvariant()
 if ($inventoryHash -ine $ExpectedComponentInventorySha256) {
     throw 'Component inventory SHA-256 does not match the signed candidate record.'
 }
-$inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
+$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes) | ConvertFrom-Json
 if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
     $inventory.package -cne "$name.msi") {
     throw 'The component inventory does not identify the signed candidate.'
