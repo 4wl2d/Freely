@@ -2220,18 +2220,14 @@ impl PanelView {
                             ))
                         },
                     )
-                    .when(
-                        !self.session.generation_status.is_empty()
-                            && self.session.generation_status != "Idle",
-                        |body| {
-                            body.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(rgb(colors().muted))
-                                    .child(self.session.generation_status.clone()),
-                            )
-                        },
-                    )
+                    .when_some(answer_status(&self.session), |body, status| {
+                        body.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(colors().muted))
+                                .child(status.to_owned()),
+                        )
+                    })
                     .child(
                         div()
                             .relative()
@@ -2457,6 +2453,18 @@ fn meeting_status(session: &SessionSnapshot, language: MeetingLanguage) -> Strin
     .to_string()
 }
 
+fn answer_status(session: &SessionSnapshot) -> Option<&str> {
+    let status = session.generation_status.as_str();
+    let shown_in_banner = session.error.as_deref().is_some_and(|error| {
+        // The host may prefix an end-timeout warning to the answer error.
+        error == status
+            || error
+                .strip_suffix(status)
+                .is_some_and(|prefix| prefix.ends_with('\n'))
+    });
+    (!status.is_empty() && status != "Idle" && !shown_in_banner).then_some(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2482,5 +2490,34 @@ mod tests {
         );
         session.status = "Paused".into();
         assert_eq!(meeting_status(&session, MeetingLanguage::Russian), "Пауза");
+    }
+
+    #[test]
+    fn answer_status_is_hidden_when_the_error_banner_shows_the_same_message() {
+        let interrupted = "The connection was interrupted. Any partial answer has been preserved.";
+        let mut session = SessionSnapshot {
+            generation_status: interrupted.into(),
+            error: Some(interrupted.into()),
+            ..SessionSnapshot::default()
+        };
+        assert_eq!(answer_status(&session), None);
+
+        session.error = Some(format!(
+            "Meeting cleanup is still in progress.\n{interrupted}"
+        ));
+        assert_eq!(answer_status(&session), None);
+
+        session.error = Some("The microphone is unavailable.".into());
+        assert_eq!(answer_status(&session), Some(interrupted));
+
+        session.error = Some(format!("Log excerpt says {interrupted}"));
+        assert_eq!(answer_status(&session), Some(interrupted));
+
+        session.error = None;
+        session.generation_status = "Interrupted · partial answer".into();
+        assert_eq!(
+            answer_status(&session),
+            Some("Interrupted · partial answer")
+        );
     }
 }
