@@ -12,16 +12,17 @@ use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, W
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY,
-    VK_F8, VK_F9,
+    EnableWindow, IsWindowEnabled, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_F8, VK_F9,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, SetWindowPos, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_POSTMESSAGE,
-    SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOWPOS,
-    WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowPos, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE,
+    PM_REMOVE, QS_POSTMESSAGE, SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WINDOWPOS, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGING,
 };
 
 #[derive(Debug)]
@@ -306,6 +307,42 @@ fn hidden_window_position(flags: SET_WINDOW_POS_FLAGS) -> SET_WINDOW_POS_FLAGS {
     (flags & !SWP_SHOWWINDOW) | SWP_NOACTIVATE
 }
 
+fn forward_passive_display_change(
+    hwnd: HWND,
+    state: &RevealState,
+    forward: impl FnOnce() -> LRESULT,
+) -> LRESULT {
+    let current_window = || {
+        state.installed.get()
+            && owned_window_thread(hwnd, std::process::id())
+                == Some(unsafe { GetCurrentThreadId() })
+    };
+    if !current_window() {
+        return LRESULT(0);
+    }
+
+    // GPUI restores the window synchronously before updating its monitor.
+    // A disabled HWND cannot activate, but still receives position and DPI messages.
+    let restore_enabled =
+        unsafe { IsWindowEnabled(hwnd).as_bool() && !EnableWindow(hwnd, false).as_bool() };
+    // EnableWindow dispatches messages on this thread. Recheck the guard before
+    // forwarding, and leave windows disabled if they entered the call that way.
+    let result = if current_window() && !state.blocked.get() {
+        if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
+            tracing::warn!("Could not suppress activation during Windows display recovery");
+            LRESULT(0)
+        } else {
+            forward()
+        }
+    } else {
+        LRESULT(0)
+    };
+    if restore_enabled && current_window() {
+        let _ = unsafe { EnableWindow(hwnd, true) };
+    }
+    result
+}
+
 unsafe extern "system" fn guard_reveal(
     hwnd: HWND,
     message: u32,
@@ -356,7 +393,16 @@ unsafe extern "system" fn guard_reveal(
             position.flags = hidden_window_position(position.flags);
         }
     }
-    let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    let forward = || unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    let result = if message == WM_DISPLAYCHANGE
+        && state.position_events.is_some()
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && unsafe { GetForegroundWindow() } != hwnd
+    {
+        forward_passive_display_change(hwnd, &state, forward)
+    } else {
+        forward()
+    };
     if state.installed.get() && !state.blocked.get() {
         if let Some(events) = &state.position_events {
             events.on_message(hwnd, message);
@@ -520,6 +566,57 @@ mod tests {
         let initial = SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_NOSIZE;
         let hidden = hidden_window_position(initial);
         assert_eq!(hidden, SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    #[test]
+    fn passive_display_change_preserves_the_exact_windows_enabled_state() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let guard = RevealGuard::attach(hwnd, false, None).unwrap();
+        assert!(unsafe { IsWindowEnabled(hwnd) }.as_bool());
+        let forward = || {
+            assert!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
+            LRESULT(17)
+        };
+        assert_eq!(
+            forward_passive_display_change(hwnd, &guard.state, forward).0,
+            17
+        );
+        assert!(unsafe { IsWindowEnabled(hwnd) }.as_bool());
+
+        let _ = unsafe { EnableWindow(hwnd, false) };
+        assert_eq!(
+            forward_passive_display_change(hwnd, &guard.state, forward).0,
+            17
+        );
+        assert!(!unsafe { IsWindowEnabled(hwnd) }.as_bool());
+
+        let _ = unsafe { EnableWindow(hwnd, true) };
+        forward_passive_display_change(hwnd, &guard.state, || {
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            LRESULT(0)
+        });
+        assert!(!guard.is_installed());
     }
 
     #[test]
