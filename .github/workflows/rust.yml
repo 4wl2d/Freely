@@ -407,6 +407,9 @@ jobs:
       - name: Smoke test installed app and native runtime
         if: runner.os == 'Windows'
         id: windows-smoke
+        # Infrastructure backstop for the hosted watchdog itself. Only its
+        # own receipt can establish measured timeout and test Job cleanup.
+        timeout-minutes: 14
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
@@ -419,7 +422,8 @@ jobs:
       - name: Store Windows install and launch evidence
         if: >-
           ${{ !cancelled() && runner.os == 'Windows' &&
-              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure') }}
+              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure' ||
+               steps.windows-smoke.outcome == 'cancelled') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freely-hosted-install-log-${{ matrix.runner }}
