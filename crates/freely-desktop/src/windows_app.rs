@@ -637,6 +637,7 @@ struct PreparedPlanStart {
 }
 
 struct PendingSpeechStart {
+    id: uuid::Uuid,
     consent: SpeechConsent,
     context: MeetingContext,
 }
@@ -1288,7 +1289,10 @@ impl SetupWindow {
         if self.native_dialog_open() {
             return;
         }
-        if let Some(PendingSpeechStart { consent, context }) = self.speech_consent.take() {
+        if let Some(PendingSpeechStart {
+            consent, context, ..
+        }) = self.speech_consent.take()
+        {
             self.start_confirmed_meeting(Some(consent), None, context, window, cx);
             cx.notify();
         }
@@ -1518,6 +1522,7 @@ impl SetupWindow {
         if consent.is_none() {
             if let Some(settings) = desktop.settings.cloud_speech.as_ref() {
                 self.speech_consent = Some(PendingSpeechStart {
+                    id: uuid::Uuid::new_v4(),
                     consent: SpeechConsent {
                         settings: settings.clone(),
                         audio: audio.clone(),

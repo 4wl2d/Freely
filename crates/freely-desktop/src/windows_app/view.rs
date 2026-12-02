@@ -565,7 +565,7 @@ fn render_desktop(
                     grok_build_settings::render(desktop, settings, style, cx)
                 }
                 (_, _, Some(start), _, _) => {
-                    render_speech_consent(desktop, &start.consent, style, cx)
+                    render_speech_consent(desktop, &start.consent, accessibility, style, cx)
                 }
                 (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
                 (_, _, _, _, Some(editor)) => {
@@ -1343,6 +1343,7 @@ fn render_chunked_details(details: &ChunkedSpeechDetails, style: Style) -> Div {
 fn render_speech_consent(
     desktop: &Desktop,
     consent: &SpeechConsent,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -1351,13 +1352,12 @@ fn render_speech_consent(
     let streaming_regional =
         !chunked && CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&consent.settings.provider);
     let chunked_details = chunked_speech_details(&consent.settings).ok();
+    let regional_endpoint = streaming_regional_endpoint(
+        consent.settings.region,
+        consent.settings.google_project.as_deref(),
+    );
     let can_confirm = (!chunked || chunked_details.is_some())
-        && (!streaming_regional
-            || streaming_regional_endpoint(
-                consent.settings.region,
-                consent.settings.google_project.as_deref(),
-            )
-            .is_some());
+        && (!streaming_regional || regional_endpoint.is_some());
     let mic = audio.microphone_device_uid.as_deref().map_or_else(
         || {
             style
@@ -1391,65 +1391,130 @@ fn render_speech_consent(
             },
         ),
     };
-    style
-        .box_()
-        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t(
-            "Share audio for transcription?",
-            "Отправлять звук на расшифровку?",
-        )))
-        .child(style.muted(if chunked {
-            style.t(
+    let title = style.t(
+        "Share audio for transcription?",
+        "Отправлять звук на расшифровку?",
+    );
+    let disclosure = if chunked {
+        style.t(
                 "During this meeting, Freely uploads completed audio chunks from the listed sources to this endpoint. The service may charge for each request.",
                 "Во время встречи Freely отправляет завершённые фрагменты звука из указанных источников по этому адресу. Сервис может начислять плату за каждый запрос.",
             )
-        } else if consent.settings.provider == CloudSpeechProvider::AwsTranscribe {
-            style.t(
+    } else if consent.settings.provider == CloudSpeechProvider::AwsTranscribe {
+        style.t(
                 "During this meeting, Freely sends audio from the listed sources to the selected AWS Region. Transcription is billed to the AWS account.",
                 "Во время этой встречи Freely отправляет звук из указанных источников в выбранный регион AWS. Плата за распознавание начисляется аккаунту AWS.",
             )
-        } else {
-            style.t(
+    } else {
+        style.t(
                 "During this meeting, Freely will send live audio from these sources to the provider below. API charges may apply.",
                 "Во время этой встречи Freely будет отправлять звук из указанных источников выбранному провайдеру. За использование API может взиматься плата.",
             )
-        }))
-        .child(format!("{} · {}", style.t("Provider", "Провайдер"), speech_provider_label(consent.settings.provider, style)))
-        .child(format!("{} · {}", style.t("Region", "Регион"), style.speech_region(consent.settings.region)))
-        .child(format!("{} · {}", style.t("Model", "Модель"), consent.settings.model))
-        .when_some(chunked_details, |card, details| card.child(render_chunked_details(&details, style)))
-        .when(chunked && exact_locale(&consent.settings).is_none(), |card| {
-            card.child(format!("{} · {}", style.t("Speech language", "Язык речи"), audio.speech_language))
+    };
+    let provider = format!(
+        "{} · {}",
+        style.t("Provider", "Провайдер"),
+        speech_provider_label(consent.settings.provider, style)
+    );
+    let region = format!(
+        "{} · {}",
+        style.t("Region", "Регион"),
+        style.speech_region(consent.settings.region)
+    );
+    let model = format!(
+        "{} · {}",
+        style.t("Model", "Модель"),
+        consent.settings.model
+    );
+    let mic = audio
+        .microphone_enabled
+        .then(|| format!("{} · {mic}", style.source_name(AudioSource::LocalUser)));
+    let system = audio
+        .system_audio_enabled
+        .then(|| format!("{} · {system}", style.source_name(AudioSource::SystemAudio)));
+    let summary = accessibility.map(|frame| {
+        let language = format!(
+            "{} · {}",
+            style.t("Speech language", "Язык речи"),
+            exact_locale(&consent.settings).unwrap_or(&audio.speech_language)
+        );
+        let mut lines = vec![title, disclosure, &provider, &region, &model, &language];
+        let endpoint = chunked_details
+            .as_ref()
+            .map(|details| details.recipient.endpoint.as_str())
+            .or(regional_endpoint.as_deref());
+        let endpoint =
+            endpoint.map(|endpoint| format!("{} · {endpoint}", style.t("Endpoint", "Адрес")));
+        if let Some(endpoint) = endpoint.as_deref() {
+            lines.push(endpoint);
+        }
+        lines.extend(mic.as_deref());
+        lines.extend(system.as_deref());
+        frame.marker(
+            AccessibilityTarget::SpeechConsentDisclosure,
+            lines.join("\n"),
+            None,
+        )
+    });
+    style
+        .box_()
+        .relative()
+        .children(summary)
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(style.muted(disclosure))
+        .child(provider)
+        .child(region)
+        .child(model)
+        .when_some(chunked_details, |card, details| {
+            card.child(render_chunked_details(&details, style))
         })
-        .when(!can_confirm, |card| card.child(style.muted(style.t(
-            "The transcription endpoint could not be confirmed. Review the speech settings.",
-            "Не удалось подтвердить адрес распознавания. Проверьте настройки речи.",
-        ))))
-        .when(exact_locale(&consent.settings).is_some(), |card| card.child(render_pinned_speech_details(&consent.settings, style)))
-        .when(audio.microphone_enabled, |card| {
-            card.child(format!("{} · {mic}", style.source_name(AudioSource::LocalUser)))
+        .when(
+            chunked && exact_locale(&consent.settings).is_none(),
+            |card| {
+                card.child(format!(
+                    "{} · {}",
+                    style.t("Speech language", "Язык речи"),
+                    audio.speech_language
+                ))
+            },
+        )
+        .when(!can_confirm, |card| {
+            card.child(style.muted(style.t(
+                "The transcription endpoint could not be confirmed. Review the speech settings.",
+                "Не удалось подтвердить адрес распознавания. Проверьте настройки речи.",
+            )))
         })
-        .when(audio.system_audio_enabled, |card| {
-            card.child(format!("{} · {system}", style.source_name(AudioSource::SystemAudio)))
+        .when(exact_locale(&consent.settings).is_some(), |card| {
+            card.child(render_pinned_speech_details(&consent.settings, style))
         })
+        .children(mic)
+        .children(system)
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::CancelSpeechConsent,
                     "cancel-cloud-speech-consent",
                     style.t("Cancel", "Отмена"),
                     false,
-                    SetupWindow::cancel_speech_consent,
                 ))
                 .when(can_confirm, |actions| {
-                    actions.child(style.window_control(
+                    actions.child(style.setup_control(
                         cx,
+                        accessibility,
+                        AccessibilityTarget::ConfirmSpeechConsent,
                         "confirm-cloud-speech-consent",
                         style.t("Agree and start meeting", "Согласиться и начать встречу"),
                         true,
-                        SetupWindow::confirm_speech_start,
                     ))
                 }),
         )

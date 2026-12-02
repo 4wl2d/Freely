@@ -20,7 +20,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 19;
+const NODE_COUNT: usize = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -43,6 +43,9 @@ pub(super) enum Target {
     WelcomeLanguage,
     WelcomeLocal,
     WelcomeConnectAnswers,
+    SpeechConsentDisclosure,
+    CancelSpeechConsent,
+    ConfirmSpeechConsent,
 }
 
 impl Target {
@@ -66,6 +69,9 @@ impl Target {
         Self::WelcomeLanguage,
         Self::WelcomeLocal,
         Self::WelcomeConnectAnswers,
+        Self::SpeechConsentDisclosure,
+        Self::CancelSpeechConsent,
+        Self::ConfirmSpeechConsent,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -96,6 +102,8 @@ impl Target {
                 | Self::WelcomeLanguage
                 | Self::WelcomeLocal
                 | Self::WelcomeConnectAnswers
+                | Self::CancelSpeechConsent
+                | Self::ConfirmSpeechConsent
         )
     }
 }
@@ -181,7 +189,9 @@ impl Published {
                 let Some(sample) = sample else { continue };
                 let mut node = Node::new(match target {
                     Target::Status | Target::ModelStatus => Role::Status,
-                    Target::Answer | Target::WelcomeIntro => Role::Label,
+                    Target::Answer | Target::WelcomeIntro | Target::SpeechConsentDisclosure => {
+                        Role::Label
+                    }
                     _ => Role::Button,
                 });
                 node.set_label(sample.label.clone());
@@ -562,6 +572,34 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn speech_consent_invoke_expires_when_the_prompt_reopens_or_the_route_changes() {
+        let id = Uuid::from_u128(1);
+        let visible = Scope::Setup(Box::new(setup::Scope::speech_consent_fixture(id, true)));
+        let reopened = Scope::Setup(Box::new(setup::Scope::speech_consent_fixture(
+            Uuid::from_u128(2),
+            true,
+        )));
+        let changed = Scope::Setup(Box::new(setup::Scope::speech_consent_fixture(id, false)));
+        let mut published = Published::default();
+        let confirm = Target::ConfirmSpeechConsent;
+        published.update(
+            Some(visible.clone()),
+            one_sample(
+                confirm,
+                "Agree and start meeting",
+                Rect::new(2., 4., 36., 48.),
+            ),
+        );
+        let first = confirm.id(published.generation);
+        assert_eq!(
+            published.invoke(first, &visible),
+            Some(Invocation::Setup(confirm))
+        );
+        assert_eq!(published.invoke(first, &reopened), None);
+        assert_eq!(published.invoke(first, &changed), None);
     }
 
     #[test]

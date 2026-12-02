@@ -5,6 +5,7 @@ use gpui::{Context, EntityId, Window};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Scope {
@@ -15,6 +16,10 @@ pub(super) struct Scope {
 #[derive(Clone, PartialEq)]
 enum Page {
     Welcome(InterfaceLanguage),
+    SpeechConsent {
+        id: Uuid,
+        matching_route: bool,
+    },
     Preparation {
         model_action: Option<Target>,
         job: Option<Download>,
@@ -49,13 +54,17 @@ impl Scope {
             || view.chatgpt_settings.is_some()
             || view.grok_build_settings.is_some()
             || view.speech_setup.is_some()
-            || view.speech_consent.is_some()
             || view.native_dialog_open()
         {
             return None;
         }
 
-        let page = if let Some(editor) = &view.answer_setup {
+        let page = if let Some(start) = &view.speech_consent {
+            Page::SpeechConsent {
+                id: start.id,
+                matching_route: start.consent.matches(&desktop.settings),
+            }
+        } else if let Some(editor) = &view.answer_setup {
             Page::Answers {
                 editor: editor.address.entity_id(),
                 revision: editor.accessibility_revision(),
@@ -126,6 +135,10 @@ impl Scope {
                 Page::Welcome(_),
                 Target::WelcomeLanguage | Target::WelcomeLocal | Target::WelcomeConnectAnswers,
             ) => true,
+            (Page::SpeechConsent { .. }, Target::CancelSpeechConsent) => true,
+            (Page::SpeechConsent { matching_route, .. }, Target::ConfirmSpeechConsent) => {
+                *matching_route
+            }
             (Page::Preparation { .. }, Target::Language | Target::ConnectAnswers) => true,
             (
                 Page::Preparation {
@@ -161,6 +174,8 @@ pub(in crate::windows_app) fn invoke(
         }
         Target::WelcomeLocal => view.finish_welcome(false, cx),
         Target::WelcomeConnectAnswers => view.finish_welcome(true, cx),
+        Target::CancelSpeechConsent => view.cancel_speech_consent(cx),
+        Target::ConfirmSpeechConsent => view.confirm_speech_start(window, cx),
         Target::Language => {
             let Some(desktop) = &view.desktop else {
                 return;
@@ -183,6 +198,13 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
+    pub(super) fn speech_consent_fixture(id: Uuid, matching_route: bool) -> Self {
+        Self {
+            settings: DesktopSettings::default(),
+            page: Page::SpeechConsent { id, matching_route },
+        }
+    }
+
     pub(super) fn welcome_fixture(language: InterfaceLanguage) -> Self {
         Self {
             settings: DesktopSettings::default(),
