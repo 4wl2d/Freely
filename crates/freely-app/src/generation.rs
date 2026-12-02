@@ -1352,7 +1352,7 @@ impl GenerationCoordinator {
                             .presentation
                             .latest_replacement()
                             .or_else(|| st.presentation.displayed())
-                            .is_some_and(|a| !a.text.is_empty());
+                            .is_some_and(|a| !a.text.trim().is_empty());
                         let _ = st.presentation.finish(
                             identity,
                             if has_partial {

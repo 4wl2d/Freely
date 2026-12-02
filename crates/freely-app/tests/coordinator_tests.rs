@@ -505,6 +505,79 @@ fn final_segment(
 }
 
 #[tokio::test]
+async fn whitespace_before_a_disconnect_is_a_failure_and_requires_explicit_retry() {
+    for failure in [None, Some(XaiError::Network)] {
+        let (provider, mut requests) = ControlledProvider::new();
+        let cleanup = Gate::new();
+        *provider.hold_cleanup.lock() = Some(cleanup.clone());
+        let coordinator = session_fixture(
+            MockCapture::new(false, false),
+            Arc::new(MockScreen::default()),
+            provider,
+            silent_model(),
+        );
+        coordinator.start(
+            microphone_only(),
+            String::new(),
+            String::new(),
+            false,
+            false,
+        );
+        eventually(|| coordinator.phase() == SessionPhase::Running).await;
+        coordinator.answer_now("How should we order the requests?", false, false);
+        let (first, events) = next_request(&mut requests).await;
+        let first_id = GenerationId::from_uuid(first.diagnostic_request_id);
+
+        let whitespace = " \n";
+        events
+            .send(Ok(LlmEvent::TextDelta(whitespace.into())))
+            .await
+            .unwrap();
+        eventually(|| {
+            coordinator
+                .slices
+                .answer
+                .borrow()
+                .presentation
+                .displayed()
+                .is_some_and(|answer| answer.text == whitespace)
+        })
+        .await;
+        assert!(coordinator
+            .slices
+            .answer
+            .borrow()
+            .diagnostics
+            .first_text_seconds
+            .is_none());
+
+        if let Some(failure) = failure {
+            events.send(Err(LlmError::Xai(failure))).await.unwrap();
+        }
+        drop(events);
+        cleanup.wait_until_entered().await;
+        {
+            let answer = coordinator.slices.answer.borrow();
+            let displayed = answer.presentation.displayed().unwrap();
+            assert_eq!(displayed.id(), first_id);
+            assert_eq!(displayed.lifecycle, AnswerLifecycle::Failed);
+            assert!(displayed.text.trim().is_empty());
+            assert!(displayed.error.is_some());
+            assert_eq!(answer.controls.retry, Some(AnswerRetry::Text(first_id)));
+        }
+        assert!(coordinator.retry_answer(first_id, None));
+        assert!(!coordinator.retry_answer(first_id, None));
+        assert!(requests.try_recv().is_err());
+        cleanup.open();
+
+        let (retry, _) = next_request(&mut requests).await;
+        assert_ne!(first.diagnostic_request_id, retry.diagnostic_request_id);
+        assert_eq!(first.selected_context, retry.selected_context);
+        coordinator.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn partial_answer_waits_for_explicit_retry_and_stop_is_generation_scoped() {
     let (provider, mut requests) = ControlledProvider::new();
     let cleanup = Gate::new();
