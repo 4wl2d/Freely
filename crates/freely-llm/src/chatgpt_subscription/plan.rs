@@ -5,7 +5,8 @@ use crate::responses_http::{
     ResponsesHttp, ResponsesHttpConfiguration, ResponsesOutputGate, ResponsesProtocol,
 };
 use crate::{
-    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
+    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget,
+    UploadAdmission, XaiError,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -144,11 +145,21 @@ impl PlanApproval {
     }
 }
 
-impl ResponsesOutputGate for Arc<PlanApproval> {
+#[derive(Clone)]
+struct PlanOutput {
+    approval: Arc<PlanApproval>,
+    upload: Option<UploadAdmission>,
+}
+
+impl ResponsesOutputGate for PlanOutput {
+    fn upload_admission(&self) -> Option<UploadAdmission> {
+        self.upload.clone()
+    }
+
     fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError> {
         // Queue publication shares the lock with withdrawal so a ready HTTP chunk
         // cannot publish new events after the grant is removed.
-        let grant = self.grant.lock();
+        let grant = self.approval.grant.lock();
         if grant.is_none() {
             return Err(LlmError::Cancelled);
         }
@@ -158,7 +169,7 @@ impl ResponsesOutputGate for Arc<PlanApproval> {
     }
 
     fn report_failure(&self, output: &RequestOutput, error: LlmError) {
-        let grant = self.grant.lock();
+        let grant = self.approval.grant.lock();
         let error = if grant.is_some() {
             error
         } else {
@@ -231,6 +242,16 @@ impl ChatGptPlanProvider {
 
     /// Enqueue a checked plan request without performing network I/O here.
     pub fn start_stream(&self, request: LlmRequest) -> Result<LlmEventStream, LlmError> {
+        self.start_stream_with_upload_admission(request, None)
+    }
+
+    /// Carry the owner of an IPC-backed request into its detached transport.
+    /// Authorization can become closed at any point before or during upload.
+    pub fn start_stream_with_upload_admission(
+        &self,
+        request: LlmRequest,
+        upload: Option<UploadAdmission>,
+    ) -> Result<LlmEventStream, LlmError> {
         self.approval
             .for_model(&mut self.approval.grant.lock(), &self.model)?;
         let epoch = self.transport.admission_epoch()?;
@@ -250,7 +271,10 @@ impl ChatGptPlanProvider {
                 Ok(bearer)
             },
             self.approval.clone().wait_for_withdrawal(),
-            self.approval.clone(),
+            PlanOutput {
+                approval: self.approval.clone(),
+                upload,
+            },
         )
     }
 }

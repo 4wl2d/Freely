@@ -1,7 +1,8 @@
 use super::super::wire::{read_frame, write_frame};
 use super::frames::{Reply, Request, REQUEST_BYTES, RESPONSE_BYTES};
 use super::{owner, PlanAdmission, PlanProxy};
-use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest};
+use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, UploadAdmission};
+use parking_lot::Mutex;
 use std::future::{pending, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,18 @@ fn text(session_id: Uuid) -> LlmRequest {
 struct ParkedProvider {
     started: Notify,
     drains: AtomicUsize,
+    upload: Mutex<Option<UploadAdmission>>,
+}
+
+impl owner::RelayPlanProvider for ParkedProvider {
+    fn stream_admitted(
+        &self,
+        request: LlmRequest,
+        upload: UploadAdmission,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        *self.upload.lock() = Some(upload);
+        self.stream(request)
+    }
 }
 
 impl LlmProviding for ParkedProvider {
@@ -97,12 +110,23 @@ async fn owner_stop_is_ordered_before_provider_admission_and_drain() {
         let request = text(session_id);
         let mut second = proxy.stream(request.clone()).await.unwrap();
         fake.started.notified().await;
+        let retired_upload = fake.upload.lock().clone().unwrap();
+        assert!(retired_upload());
         admission.stop(request.diagnostic_request_id);
+        // The HTTP body guard already denied this generation before any
+        // asynchronous transport drain or child pipe message completed.
+        assert!(!retired_upload());
         assert_eq!(second.recv().await, Some(Err(LlmError::Cancelled)));
         proxy.cancel_all().await;
         assert!(fake.drains.load(Ordering::Relaxed) >= 2);
 
+        let _third = proxy.stream(text(session_id)).await.unwrap();
+        fake.started.notified().await;
+        let current_upload = fake.upload.lock().clone().unwrap();
+        assert!(current_upload());
+        assert!(!retired_upload());
         admission.close();
+        assert!(!current_upload());
         owner.await.unwrap().unwrap();
     })
     .await

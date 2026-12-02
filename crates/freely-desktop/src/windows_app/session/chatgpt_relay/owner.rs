@@ -2,10 +2,15 @@ use super::super::wire::{read_frame, write_frame};
 use super::frames::{Event, Failure, Reply, Request, TextRequest, REQUEST_BYTES, RESPONSE_BYTES};
 use super::WRITE_TIMEOUT;
 use anyhow::{ensure, Context, Result};
-use freely_llm::{ChatGptPlanError, LlmError, LlmProviding};
+use freely_desktop::chatgpt_plan::DesktopChatGptSession;
+use freely_llm::{
+    ChatGptPlanError, LlmError, LlmEventStream, LlmProviding, LlmRequest, UploadAdmission,
+};
 use parking_lot::Mutex;
 use std::future::{poll_fn, Future};
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -118,12 +123,35 @@ impl PlanAdmission {
             let _ = changed.changed().await;
         }
     }
+
+    fn upload(self: &Arc<Self>, epoch: u64, id: Uuid) -> UploadAdmission {
+        let owner = Arc::clone(self);
+        Arc::new(move || Self::valid(&owner.state.lock(), epoch, id))
+    }
+}
+
+pub(super) trait RelayPlanProvider: LlmProviding {
+    fn stream_admitted(
+        &self,
+        request: LlmRequest,
+        upload: UploadAdmission,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>>;
+}
+
+impl RelayPlanProvider for DesktopChatGptSession {
+    fn stream_admitted(
+        &self,
+        request: LlmRequest,
+        upload: UploadAdmission,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
+        Box::pin(self.stream_with_upload_admission(request, Some(upload)))
+    }
 }
 
 pub(super) async fn serve(
     pipe: impl AsyncRead + AsyncWrite + Unpin,
-    admission: &PlanAdmission,
-    provider: &dyn LlmProviding,
+    admission: &Arc<PlanAdmission>,
+    provider: &dyn RelayPlanProvider,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(pipe);
     let (commands, mut next) = mpsc::channel(2);
@@ -216,14 +244,16 @@ pub(super) async fn serve(
 
 async fn serve_request(
     writer: &mut (impl AsyncWrite + Unpin),
-    admission: &PlanAdmission,
-    provider: &dyn LlmProviding,
+    admission: &Arc<PlanAdmission>,
+    provider: &dyn RelayPlanProvider,
     epoch: u64,
     request: freely_llm::LlmRequest,
 ) -> Result<()> {
     let id = request.diagnostic_request_id;
     let result: Result<(), RelayError> = async {
-        let mut opening = provider.stream(request);
+        // Enqueuing the request and admitting its body are separate. The
+        // detached HTTP task uses this exact owner, epoch and generation.
+        let mut opening = provider.stream_admitted(request, admission.upload(epoch, id));
         let offer = poll_fn(|cx| {
             let state = admission.state.lock();
             if PlanAdmission::valid(&state, epoch, id) {

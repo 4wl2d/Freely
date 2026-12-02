@@ -2,7 +2,7 @@ use super::{refresh_due, DesktopChatGptPlan, DesktopChatGptPlanError};
 use crate::pending_settings::PendingSettingsWork;
 use freely_llm::{
     ChatGptAuthError, ChatGptPlanError, ChatGptPlanProvider, ChatGptPlanStateError, LlmError,
-    LlmEventStream, LlmProviding, LlmRequest,
+    LlmEventStream, LlmProviding, LlmRequest, UploadAdmission,
 };
 use parking_lot::Mutex;
 use std::future::Future;
@@ -149,29 +149,39 @@ async fn wait_for_preparation<T>(
     }
 }
 
+impl DesktopChatGptSession {
+    pub async fn stream_with_upload_admission(
+        &self,
+        request: LlmRequest,
+        upload: Option<UploadAdmission>,
+    ) -> Result<LlmEventStream, LlmError> {
+        let revised = self.route.revised.subscribe();
+        let epoch = *revised.borrow();
+        let route = self.route.clone();
+        let observed_renewals = route.renewals.load(Ordering::Acquire);
+        // The answer coordinator polls the opening future under its
+        // generation lock. Register durable work before spawning so
+        // owner retirement can wait even if the answer is cancelled.
+        let preparation = spawn_preparation(self.pending_settings.as_ref(), async move {
+            route.prepare(epoch, observed_renewals).await
+        });
+        wait_for_preparation(revised, epoch, preparation).await?;
+        let admission = self.route.admission.lock();
+        if admission.epoch != epoch || admission.drains != 0 {
+            return Err(LlmError::Cancelled);
+        }
+        admission
+            .provider
+            .start_stream_with_upload_admission(request, upload)
+    }
+}
+
 impl LlmProviding for DesktopChatGptSession {
     fn stream(
         &self,
         request: LlmRequest,
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        Box::pin(async move {
-            let revised = self.route.revised.subscribe();
-            let epoch = *revised.borrow();
-            let route = self.route.clone();
-            let observed_renewals = route.renewals.load(Ordering::Acquire);
-            // The answer coordinator polls the opening future under its
-            // generation lock. Register durable work before spawning so
-            // owner retirement can wait even if the answer is cancelled.
-            let preparation = spawn_preparation(self.pending_settings.as_ref(), async move {
-                route.prepare(epoch, observed_renewals).await
-            });
-            wait_for_preparation(revised, epoch, preparation).await?;
-            let admission = self.route.admission.lock();
-            if admission.epoch != epoch || admission.drains != 0 {
-                return Err(LlmError::Cancelled);
-            }
-            admission.provider.start_stream(request)
-        })
+        Box::pin(self.stream_with_upload_admission(request, None))
     }
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {

@@ -76,8 +76,11 @@ impl LlmImageFormat {
     }
 }
 
+/// Synchronous permission to send more bytes of one request body.
+pub type UploadAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Synchronous permission check for an exact image. A revoked image stays denied.
-pub type ImageAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type ImageAdmission = UploadAdmission;
 
 #[derive(Clone)]
 pub struct LlmImage {
