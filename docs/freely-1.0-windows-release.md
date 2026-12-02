@@ -117,6 +117,82 @@ Save the printed source tree, provenance SHA-256 and signer thumbprint in the
 trusted release record separately from the copied package. Supply those values
 to the [installed speech soak](benchmarks.md#windows-onnx-memory-measurement).
 
+## Provision a native x64 QA client on Azure
+
+Use [azure-x64-qa.json](../script/windows/azure-x64-qa.json) to create Windows 11
+Enterprise 25H2 single-session on an AMD x86-64 `Standard_D4as_v5` VM with
+4 vCPUs and 16 GiB. The template enables Trusted Launch, Secure Boot and vTPM.
+It attaches the VM to an existing subnet without a public IP or inbound rules.
+Use a subnet in the target region with an existing private RDP route, such as
+Azure Bastion or a VPN, and access to Windows activation. The CPU VM has no
+dedicated GPU. Confirm Direct3D and the installed panel in the QA session.
+[VM size](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/dasv5-series)
+· [Trusted Launch](https://learn.microsoft.com/en-us/azure/virtual-machines/trusted-launch)
+
+Use an authorized Azure subscription with compute quota and permission to
+deploy the VM and join the existing subnet. Set the template's `licenseMode` to
+`devTest` for an eligible dev/test subscription, including an eligible Student
+or Free Trial account. Use `multitenantHostingRights` only when the operator
+has the qualifying user entitlement. The template sets `Windows_Client` for
+that mode. If Azure rejects the image, quota or license, stop and confirm the
+subscription's eligibility before deploying.
+[Windows 11 on Azure](https://learn.microsoft.com/en-us/azure/virtual-machines/windows/windows-desktop-multitenant-hosting-deployment)
+
+From the repository root, set `qa_region`, `qa_group`, `qa_subnet_id`,
+`qa_vm`, `qa_admin` and `qa_license_mode` for the authorized environment.
+Use a fresh Windows computer name of at most 15 characters. List the image
+versions available to the subscription and set `qa_image_version` to the
+exact version selected.
+
+~~~sh
+az vm image list --location "$qa_region" --publisher MicrosoftWindowsDesktop \
+  --offer windows-11 --sku win11-25h2-ent --all --output table
+az vm image show --location "$qa_region" \
+  --urn "MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:$qa_image_version" \
+  --query '{architecture:architecture,generation:hyperVGeneration,features:features}'
+az vm list-skus --location "$qa_region" --size Standard_D4as_v5 --output table
+~~~
+
+Check the image is x64 and Gen2 and supports Trusted Launch. Confirm the VM
+size is available in the region. Validate the template before deployment.
+Enter the administrator password at Azure CLI's secure parameter prompt.
+
+~~~sh
+qa_parameters=(
+  "location=$qa_region" "subnetResourceId=$qa_subnet_id"
+  "vmName=$qa_vm" "adminUsername=$qa_admin"
+  "imageVersion=$qa_image_version" "licenseMode=$qa_license_mode"
+)
+az deployment group validate --resource-group "$qa_group" \
+  --template-file script/windows/azure-x64-qa.json --parameters "${qa_parameters[@]}" &&
+az deployment group create --resource-group "$qa_group" --mode Incremental \
+  --template-file script/windows/azure-x64-qa.json --parameters "${qa_parameters[@]}"
+~~~
+
+~~~sh
+az vm show --resource-group "$qa_group" --name "$qa_vm" \
+  --query '{image:storageProfile.imageReference,security:securityProfile,license:licenseType}'
+~~~
+
+Before the signed test, verify the guest reports Windows 11 25H2 (build
+26200), `Win32_OperatingSystem.ProductType = 1` and native x64 PowerShell.
+Record the installed image version and adapter. Install the signed candidate
+as administrator, then use the [standard-account launch](#launch-from-a-standard-windows-client-account)
+and [installed speech soak](benchmarks.md#windows-onnx-memory-measurement)
+procedures. This VM covers the client OS and virtual hardware. Physical
+peripherals and monitor removal require a separate test.
+
+After the run, deallocate the exact QA VM. Its provisioned disk can still
+incur storage charges.
+
+~~~sh
+az vm deallocate --resource-group "$qa_group" --name "$qa_vm" &&
+az vm get-instance-view --resource-group "$qa_group" --name "$qa_vm" \
+  --query 'instanceView.statuses[?starts_with(code, `PowerState/`)].code' --output tsv
+~~~
+
+The expected power state is `PowerState/deallocated`.
+
 ## Verify the signed candidate
 
 Carry the three candidate files for the architecture into a clean Windows 11
