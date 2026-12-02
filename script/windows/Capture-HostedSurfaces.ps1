@@ -64,7 +64,7 @@ function Wait-FreelyFixtureWindow {
 }
 
 $failed = @()
-foreach ($surface in @('meeting', 'answer', 'connection-error')) {
+foreach ($surface in @('meeting', 'answer', 'connection-error', 'presentation')) {
     $report = Join-Path $output "$surface.json"
     $receipt = [ordered]@{
         schemaVersion = 1
@@ -93,7 +93,7 @@ foreach ($surface in @('meeting', 'answer', 'connection-error')) {
 
             $receipt.fixturePid = $process.Id
             $receipt.stage = 'waitWindow'
-            $title = "Freely visual fixture · $surface"
+            $title = if ($surface -ceq 'presentation') { 'Freely Presentation' } else { "Freely visual fixture · $surface" }
             $window = Wait-FreelyFixtureWindow $job $process $fixture.FullName $title
             $receipt.stage = 'captureWindow'
             $frame = [Freely.InstalledTests.HostedSetupScreenshot]::Capture($process, $window)

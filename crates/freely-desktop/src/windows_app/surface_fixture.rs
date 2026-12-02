@@ -12,10 +12,11 @@ use freely_core::{
     TranscriptFinality, TranscriptSegment,
 };
 use freely_llm::local_answer::LocalAnswerError;
+use freely_platform_win::screen_capture::{ScreenFrame, ScreenSize};
 use freely_storage::{DesktopSettings, DesktopSettingsStore};
 use gpui::{
-    px, size, AppContext, Application, AsyncApp, Bounds, Context, ScrollHandle, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    px, size, AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Context,
+    ScrollHandle, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
@@ -35,6 +36,7 @@ enum Surface {
     Meeting,
     Answer,
     ConnectionError,
+    Presentation,
 }
 
 impl Surface {
@@ -46,6 +48,7 @@ impl Surface {
                 Self::ConnectionError,
                 "Freely visual fixture · connection-error",
             )),
+            Ok("presentation") => Ok((Self::Presentation, "Freely Presentation")),
             _ => bail!("Select a supported hosted visual fixture"),
         }
     }
@@ -61,13 +64,27 @@ fn hosted_surface_fixture() -> Result<()> {
     );
     let (surface, title) = Surface::from_environment()?;
     let _deadline = smoke::start_deadline()?;
+    if surface == Surface::Presentation {
+        let (answer, _) = fixture_answer();
+        let approved_identity = answer
+            .presentation
+            .displayed()
+            .context("no completed synthetic answer to approve")?
+            .identity;
+        return run_fixture_window(move |cx| {
+            presentation::open_surface_fixture(
+                fixture_source_frame(),
+                &answer,
+                approved_identity,
+                cx,
+            )
+        });
+    }
     let scratch = tempfile::tempdir_in(std::env::current_dir()?)?;
     let runtime = Builder::new_current_thread().build()?;
     let desktop = fixture_desktop(scratch.path(), runtime.handle().clone());
-    let outcome = Rc::new(RefCell::new(None));
-    let report = Rc::clone(&outcome);
 
-    Application::new().run(move |cx| {
+    run_fixture_window(move |cx| {
         let size = if surface == Surface::Meeting {
             COMPACT_SIZE
         } else {
@@ -83,7 +100,7 @@ fn hosted_surface_fixture() -> Result<()> {
             focus: false,
             ..Default::default()
         };
-        let window = cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             let handle = Window::window_handle(window);
             window.on_window_should_close(cx, |window, cx| {
                 window
@@ -94,22 +111,30 @@ fn hosted_surface_fixture() -> Result<()> {
                 false
             });
             cx.new(|cx| fixture_panel(surface, desktop, handle, cx))
-        });
-        match window {
-            Ok(window) => cx
-                .spawn(async move |cx| {
-                    let result = show_without_input(window, cx);
-                    let failed = result.is_err();
-                    *report.borrow_mut() = Some(result);
-                    if failed {
-                        let _ = cx.update(|cx| cx.quit());
-                    }
-                })
-                .detach(),
-            Err(error) => {
-                *report.borrow_mut() = Some(Err(error));
-                cx.quit();
-            }
+        })
+        .map(Into::into)
+    })
+}
+
+fn run_fixture_window(
+    open: impl FnOnce(&mut App) -> Result<AnyWindowHandle> + 'static,
+) -> Result<()> {
+    let outcome = Rc::new(RefCell::new(None));
+    let report = Rc::clone(&outcome);
+    Application::new().run(move |cx| match open(cx) {
+        Ok(window) => cx
+            .spawn(async move |cx| {
+                let result = show_without_input(window, cx);
+                let failed = result.is_err();
+                *report.borrow_mut() = Some(result);
+                if failed {
+                    let _ = cx.update(|cx| cx.quit());
+                }
+            })
+            .detach(),
+        Err(error) => {
+            *report.borrow_mut() = Some(Err(error));
+            cx.quit();
         }
     });
     let result = outcome.borrow_mut().take();
@@ -169,33 +194,9 @@ fn fixture_panel(
 }
 
 fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting {
-    let mut answer = AnswerSlice::default();
     let mut transcript = TranscriptSlice::default();
-    if expanded {
-        let question = QuestionState {
-            id: QuestionId::from_uuid(Uuid::from_u128(10)),
-            revision: 1,
-            supporting_turn_ids: Vec::new(),
-            text: "How will we tell if the change helped?".into(),
-            trigger_reason: QuestionTrigger::Interrogative,
-            related_prior_question: None,
-            antecedent: None,
-            source: Some(AudioSource::SystemAudio),
-        };
-        let identity = GenerationIdentity {
-            session_epoch: SessionEpoch::new(1),
-            generation_id: GenerationId::from_uuid(Uuid::from_u128(11)),
-            question_id: question.id,
-            question_revision: question.revision,
-        };
-        answer.presentation.begin(identity, question.clone());
-        assert!(answer.presentation.append(
-            "Measure the same call flow before and after the change. Compare p95 latency and check for any increase in missed audio.",
-            identity,
-        ));
-        assert!(answer
-            .presentation
-            .finish(identity, AnswerLifecycle::Completed, None, None));
+    let answer = if expanded {
+        let (answer, question) = fixture_answer();
         transcript.segments = Arc::new(vec![TranscriptSegment {
             id: SegmentId::from_uuid(Uuid::from_u128(12)),
             source: AudioSource::SystemAudio,
@@ -209,7 +210,10 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
             revision: 1,
         }]);
         transcript.last_question = Some(question);
-    }
+        answer
+    } else {
+        AnswerSlice::default()
+    };
     let answer_text = answer
         .presentation
         .displayed()
@@ -262,7 +266,66 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
     }
 }
 
-fn show_without_input(window: WindowHandle<SetupWindow>, cx: &mut AsyncApp) -> Result<()> {
+fn fixture_answer() -> (AnswerSlice, QuestionState) {
+    let question = QuestionState {
+        id: QuestionId::from_uuid(Uuid::from_u128(10)),
+        revision: 1,
+        supporting_turn_ids: Vec::new(),
+        text: "How will we tell if the change helped?".into(),
+        trigger_reason: QuestionTrigger::Interrogative,
+        related_prior_question: None,
+        antecedent: None,
+        source: Some(AudioSource::SystemAudio),
+    };
+    let identity = GenerationIdentity {
+        session_epoch: SessionEpoch::new(1),
+        generation_id: GenerationId::from_uuid(Uuid::from_u128(11)),
+        question_id: question.id,
+        question_revision: question.revision,
+    };
+    let mut answer = AnswerSlice::default();
+    answer.presentation.begin(identity, question.clone());
+    assert!(answer.presentation.append(
+        "Measure the same call flow before and after the change. Compare p95 latency and check for any increase in missed audio.",
+        identity,
+    ));
+    assert!(answer
+        .presentation
+        .finish(identity, AnswerLifecycle::Completed, None, None));
+    (answer, question)
+}
+
+fn fixture_source_frame() -> ScreenFrame {
+    let size = ScreenSize {
+        width: 960,
+        height: 540,
+    };
+    let bars = [124, 190, 168, 244, 212];
+    let mut bgra = Vec::with_capacity((size.width * size.height * 4) as usize);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let height = x.checked_sub(180).and_then(|offset| {
+                bars.get((offset / 136) as usize)
+                    .filter(|_| offset % 136 < 86)
+            });
+            let color = if y < 66 {
+                [0x41, 0x32, 0x22, 0xff]
+            } else if x < 122 {
+                [0xe5, 0xdf, 0xd9, 0xff]
+            } else if height.is_some_and(|height| (390 - *height..390).contains(&y)) {
+                [0xa9, 0x76, 0x3a, 0xff]
+            } else if (100..=390).contains(&y) && y % 48 < 2 {
+                [0xe2, 0xdd, 0xd7, 0xff]
+            } else {
+                [0xf5, 0xf3, 0xef, 0xff]
+            };
+            bgra.extend_from_slice(&color);
+        }
+    }
+    ScreenFrame { size, bgra }
+}
+
+fn show_without_input(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
     let hwnd = window.update(cx, |_, window, _| -> Result<HWND> {
         let handle = HasWindowHandle::window_handle(window)?;
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {

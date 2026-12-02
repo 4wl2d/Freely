@@ -378,38 +378,81 @@ fn open_output(
     cx: &mut Context<SetupWindow>,
 ) -> Option<WindowHandle<Output>> {
     let parent = cx.entity().downgrade();
-    let bounds = Bounds::centered(None, size(px(OUTPUT_WIDTH), px(OUTPUT_HEIGHT)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(WINDOW_TITLE.into()),
-                ..Default::default()
-            }),
-            window_min_size: Some(size(px(360.), px(240.))),
-            show: false,
-            focus: false,
-            ..Default::default()
-        },
-        |window, cx| {
-            let output = cx.new(|_| Output {
-                title,
-                capture: Some(capture),
-                language,
-                image: None,
-                approved_answer: None,
-            });
-            let output_ref = output.downgrade();
-            let id = Window::window_handle(window).window_id();
-            window.on_window_should_close(cx, move |window, cx| {
-                let _ = output_ref.update(cx, |output, _| output.close(window));
-                let _ = parent.update(cx, |parent, cx| parent.presentation_closed(id, None, cx));
-                true
-            });
-            output
-        },
-    )
+    let options = output_window_options(cx);
+    cx.open_window(options, |window, cx| {
+        let output = cx.new(|_| Output {
+            title,
+            capture: Some(capture),
+            language,
+            image: None,
+            approved_answer: None,
+        });
+        let output_ref = output.downgrade();
+        let id = Window::window_handle(window).window_id();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = output_ref.update(cx, |output, _| output.close(window));
+            let _ = parent.update(cx, |parent, cx| parent.presentation_closed(id, None, cx));
+            true
+        });
+        output
+    })
     .ok()
+}
+
+fn output_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(OUTPUT_WIDTH), px(OUTPUT_HEIGHT)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(WINDOW_TITLE.into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(360.), px(240.))),
+        show: false,
+        focus: false,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn open_surface_fixture(
+    frame: ScreenFrame,
+    answer: &AnswerSlice,
+    approved_identity: GenerationIdentity,
+    cx: &mut App,
+) -> anyhow::Result<gpui::AnyWindowHandle> {
+    use anyhow::Context as _;
+
+    let image = Arc::new(frame_image(frame).context("invalid synthetic Presentation frame")?);
+    let approved_answer = completed_answer(answer)
+        .filter(|answer| answer.identity == approved_identity)
+        .map(ApprovedAnswer::from)
+        .context("Presentation fixture approval does not match a completed answer")?;
+    let options = output_window_options(cx);
+    cx.open_window(options, |window, cx| {
+        let output = cx.new(|_| Output {
+            title: "Synthetic source".into(),
+            capture: None,
+            language: InterfaceLanguage::English,
+            image: Some(image),
+            approved_answer: Some(approved_answer),
+        });
+        let weak = output.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let weak = weak.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = cx.update(|window, cx| {
+                        let _ = weak.update(cx, |output, _| output.clear_capture(window));
+                        window.remove_window();
+                    });
+                })
+                .detach();
+            false
+        });
+        output
+    })
+    .map(Into::into)
 }
 
 fn show_without_activation(hwnd: HWND, scale: f32) -> bool {
