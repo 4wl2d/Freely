@@ -111,17 +111,57 @@ function Invoke-FreelyResidentJobCommand {
     }
 }
 
+function Find-FreelyResidentCrash {
+    param([int]$PanelId, [datetime]$Started, [string]$Executable, [string]$ExitCodeHex)
+
+    $filter = @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $Started }
+    $creationTime = [uint64]$Started.ToFileTimeUtc()
+    $limit = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach ($record in (Get-WinEvent -FilterHashtable $filter -MaxEvents 16 -ErrorAction SilentlyContinue)) {
+            $fields = @{}
+            $xml = [xml]$record.ToXml()
+            foreach ($field in $xml.Event.EventData.Data) {
+                $fields[$field.GetAttribute('Name')] = $field.InnerText
+            }
+            if ($fields.AppPath -ine $Executable -or
+                $fields.ProcessId -notmatch '^0x[0-9a-f]{1,8}$' -or
+                $fields.ProcessCreationTime -notmatch '^0x[0-9a-f]{1,16}$' -or
+                [Convert]::ToUInt32($fields.ProcessId.Substring(2), 16) -ne $PanelId -or
+                [Convert]::ToUInt64($fields.ProcessCreationTime.Substring(2), 16) -ne $creationTime -or
+                ("0x" + $fields.ExceptionCode) -ine $ExitCodeHex) {
+                continue
+            }
+            if ($fields.ModuleName -match '^[a-z0-9._-]{1,96}$' -and
+                $fields.FaultingOffset -match '^[0-9a-f]{1,16}$') {
+                return @{ status = 'matched'; module = $fields.ModuleName; offset = "0x$($fields.FaultingOffset)" }
+            }
+            return @{ status = 'unsupportedFields' }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($limit.ElapsedMilliseconds -lt 3000)
+    return @{ status = 'unavailable' }
+}
+
 function Close-FreelyResidentPanel {
-    param($Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel, [string]$FailureReport)
+    param(
+        $Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel, [string]$FailureReport,
+        [string]$CrashExecutable
+    )
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $close = [ordered]@{ ownerPid = $Owner.Id; panelPid = $Panel.Id; stage = 'precondition' }
+    $panelStarted = $null
     try {
         $Panel.Refresh()
         $close.jobPidsBeforeClose = @($Job.ProcessIds())
         if ($Owner.HasExited -or $Panel.HasExited -or $close.jobPidsBeforeClose -notcontains $Owner.Id -or
             $close.jobPidsBeforeClose -notcontains $Panel.Id) {
             throw 'The exact resident panel was unavailable for ordinary close.'
+        }
+        if ($CrashExecutable) {
+            try { $panelStarted = $Panel.StartTime }
+            catch { Write-Verbose 'Resident crash identity was unavailable.' }
         }
         $close.stage = 'postClose'
         $close.closePosted = $Panel.CloseMainWindow()
@@ -160,6 +200,14 @@ function Close-FreelyResidentPanel {
         }
         catch {
             $close.jobQueryError = $_.Exception.GetType().Name
+        }
+        if ($panelStarted -and $close.panelAtFailure.exitCodeHex -match '^0x[89a-f][0-9a-f]{7}$') {
+            try {
+                $close.crashEvent = Find-FreelyResidentCrash $Panel.Id $panelStarted $CrashExecutable $close.panelAtFailure.exitCodeHex
+            }
+            catch {
+                $close.crashEvent = @{ status = 'queryFailed' }
+            }
         }
         Write-Host "Resident close failed $($close | ConvertTo-Json -Depth 4 -Compress)"
         try {
@@ -414,7 +462,8 @@ function Invoke-FreelyResidentSmoke {
                 $round.recoveredPanelPid = $panel.Id
                 $round.recoveredVisibleWindows = $replacement.Status['visible_windows']
             }
-            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json"
+            $crashExecutable = if ($captureCloseTrace) { $Executable }
+            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable
             $rounds += $round
         }
         catch {
