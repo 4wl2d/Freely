@@ -592,7 +592,7 @@ impl LiveMeeting {
         !self.expanded && !self.confirm_end
     }
 
-    fn failed_microphone_session(&self) -> Option<Uuid> {
+    fn failed_source_session(&self, source: AudioSource) -> Option<Uuid> {
         if !self.expanded
             || self.confirm_end
             || self.saving
@@ -603,7 +603,7 @@ impl LiveMeeting {
                 SessionPhase::Running | SessionPhase::Recovering
             )
             || !matches!(
-                self.status.sources.get(&AudioSource::LocalUser),
+                self.status.sources.get(&source),
                 Some(SourceStatus::Failed(_))
             )
         {
@@ -2155,7 +2155,7 @@ impl SetupWindow {
         }
     }
 
-    fn resume_failed_microphone(&mut self, session_id: Uuid) {
+    fn resume_failed_source(&mut self, session_id: Uuid, source: AudioSource) {
         if self.display_ui_hidden() {
             return;
         }
@@ -2165,9 +2165,11 @@ impl SetupWindow {
         if let Some(active) = desktop
             .meeting
             .as_ref()
-            .filter(|active| active.failed_microphone_session() == Some(session_id))
+            .filter(|active| active.failed_source_session(source) == Some(session_id))
         {
-            active.meeting.resume_failed_microphone(&desktop.runtime);
+            active
+                .meeting
+                .resume_failed_source(source, &desktop.runtime);
         }
     }
 

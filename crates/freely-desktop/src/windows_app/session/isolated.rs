@@ -22,7 +22,7 @@ use anyhow::{anyhow, ensure, Context as _, Result};
 use freely_app::{
     AnswerRetry, AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice,
 };
-use freely_core::{GenerationId, SessionPhase, VisualSnapshotId};
+use freely_core::{AudioSource, GenerationId, SessionPhase, VisualSnapshotId};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
@@ -89,6 +89,7 @@ enum Command {
         requested_at: Option<u64>,
     },
     ResumeMicrophone,
+    ResumeSystemAudio,
     QuickAction {
         #[serde(with = "WireQuickAction")]
         action: QuickAction,
@@ -353,8 +354,11 @@ impl IsolatedMeeting {
         });
     }
 
-    pub(super) fn resume_failed_microphone(&self) {
-        self.queue(Command::ResumeMicrophone);
+    pub(super) fn resume_failed_source(&self, source: AudioSource) {
+        self.queue(match source {
+            AudioSource::LocalUser => Command::ResumeMicrophone,
+            AudioSource::SystemAudio => Command::ResumeSystemAudio,
+        });
     }
 
     pub(super) fn revoke_cloud_speech(&self) -> bool {
@@ -1430,7 +1434,12 @@ async fn run_meeting(
                     }
                     meeting.pause_or_resume(handle, was_paused, requested_at);
                 }
-                Some(Command::ResumeMicrophone) => meeting.resume_failed_microphone(handle),
+                Some(Command::ResumeMicrophone) => {
+                    meeting.resume_failed_source(AudioSource::LocalUser, handle);
+                }
+                Some(Command::ResumeSystemAudio) => {
+                    meeting.resume_failed_source(AudioSource::SystemAudio, handle);
+                }
                 Some(Command::RevokeCloudSpeech) if revocation.is_some() => {
                     revoked = true;
                     meeting.revoke_cloud_speech(handle);
@@ -1606,7 +1615,7 @@ async fn receive_control(
     let command = read_frame(reader, COMMAND_BYTES).await?;
     if matches!(
         command,
-        Some(Command::TogglePause { .. } | Command::ResumeMicrophone)
+        Some(Command::TogglePause { .. } | Command::ResumeMicrophone | Command::ResumeSystemAudio)
     ) && revocation.is_some_and(RevocationEvent::is_signalled)
     {
         return Ok(Some(Command::RevokeCloudSpeech));
@@ -1865,7 +1874,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revocation_wins_over_buffered_resume_and_mic_retry_without_consuming_end() {
+    async fn revocation_wins_over_buffered_resume_and_source_retry_without_consuming_end() {
         let event = RevocationEvent::new().unwrap();
         let (mut owner, mut child) = tokio::io::duplex(COMMAND_BYTES + 16);
         send_command(
@@ -1880,9 +1889,12 @@ mod tests {
         send_command(&mut owner, Command::ResumeMicrophone)
             .await
             .unwrap();
+        send_command(&mut owner, Command::ResumeSystemAudio)
+            .await
+            .unwrap();
         send_command(&mut owner, Command::End).await.unwrap();
         event.signal().unwrap();
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(matches!(
                 receive_control(&mut child, Some(&event)).await.unwrap(),
                 Some(Command::RevokeCloudSpeech)
@@ -2123,6 +2135,19 @@ mod tests {
                 .await
                 .unwrap(),
             Some(Command::ResumeMicrophone)
+        ));
+        assert_eq!(
+            serde_json::to_value(Command::ResumeMicrophone).unwrap(),
+            "resume_microphone"
+        );
+        send_command(&mut sender, Command::ResumeSystemAudio)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame::<Command>(&mut receiver, COMMAND_BYTES)
+                .await
+                .unwrap(),
+            Some(Command::ResumeSystemAudio)
         ));
     }
 }

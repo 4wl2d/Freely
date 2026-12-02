@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use freely_app::{
     AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction, ScreenCapturing,
 };
-use freely_core::{GenerationId, ScreenContextMode};
+use freely_core::{AudioSource, GenerationId, ScreenContextMode};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_screen_context::{
@@ -162,10 +162,10 @@ impl Meeting {
         }
     }
 
-    pub(super) fn resume_failed_microphone(&self, runtime: &Handle) {
+    pub(super) fn resume_failed_source(&self, source: AudioSource, runtime: &Handle) {
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.resume_failed_microphone(runtime),
-            MeetingBackend::Isolated(meeting) => meeting.resume_failed_microphone(),
+            MeetingBackend::Direct(meeting) => meeting.resume_failed_source(source, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.resume_failed_source(source),
         }
     }
 

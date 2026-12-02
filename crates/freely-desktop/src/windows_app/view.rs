@@ -3001,15 +3001,32 @@ fn render_meeting(
                         ))
                     },
                 )
-                .when_some(live.failed_microphone_session(), |actions, session_id| {
-                    actions.child(style.control(
-                        cx,
-                        "resume-microphone",
-                        style.t("Resume microphone", "Возобновить микрофон"),
-                        false,
-                        move |view, _| view.resume_failed_microphone(session_id),
-                    ))
-                })
+                .children(AudioSource::ALL.into_iter().filter_map(|source| {
+                    let session_id = live.failed_source_session(source)?;
+                    let (id, label, target) = match source {
+                        AudioSource::LocalUser => (
+                            "resume-microphone",
+                            style.t("Resume microphone", "Возобновить микрофон"),
+                            AccessibilityTarget::ResumeMicrophone,
+                        ),
+                        AudioSource::SystemAudio => (
+                            "resume-system-audio",
+                            style.t("Resume computer audio", "Возобновить звук компьютера"),
+                            AccessibilityTarget::ResumeSystemAudio,
+                        ),
+                    };
+                    Some(
+                        style
+                            .control(cx, id, label, false, move |view, _| {
+                                view.resume_failed_source(session_id, source);
+                            })
+                            .when_some(accessibility, |button, frame| {
+                                button
+                                    .relative()
+                                    .child(frame.marker(target, label.into(), None))
+                            }),
+                    )
+                }))
                 .when(
                     !live.saving
                         && live

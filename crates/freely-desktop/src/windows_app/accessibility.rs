@@ -6,7 +6,7 @@ use accesskit::{
 };
 use accesskit_windows::SubclassingAdapter;
 use freely_app::QuickAction;
-use freely_core::SessionPhase;
+use freely_core::{AudioSource, SessionPhase};
 use gpui::{canvas, px, Context, IntoElement, Styled, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 41;
+const NODE_COUNT: usize = 43;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -66,6 +66,8 @@ pub(super) enum Target {
     EndSaveSummaryText,
     EndSaveSummaryMarkdown,
     EndStatus,
+    ResumeMicrophone,
+    ResumeSystemAudio,
 }
 
 impl Target {
@@ -111,6 +113,8 @@ impl Target {
         Self::EndSaveSummaryText,
         Self::EndSaveSummaryMarkdown,
         Self::EndStatus,
+        Self::ResumeMicrophone,
+        Self::ResumeSystemAudio,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -119,6 +123,14 @@ impl Target {
             Self::Say => Some(QuickAction::Say),
             Self::Clarify => Some(QuickAction::Clarify),
             Self::Summary => Some(QuickAction::Summary),
+            _ => None,
+        }
+    }
+
+    fn retry_source(self) -> Option<AudioSource> {
+        match self {
+            Self::ResumeMicrophone => Some(AudioSource::LocalUser),
+            Self::ResumeSystemAudio => Some(AudioSource::SystemAudio),
             _ => None,
         }
     }
@@ -197,6 +209,17 @@ struct MeetingScope {
     compact: bool,
     can_invoke: bool,
     prepare_display_privacy: bool,
+    retry_microphone: bool,
+    retry_system_audio: bool,
+}
+
+impl MeetingScope {
+    fn can_retry_source(self, source: AudioSource) -> bool {
+        match source {
+            AudioSource::LocalUser => self.retry_microphone,
+            AudioSource::SystemAudio => self.retry_system_audio,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -234,6 +257,7 @@ impl Scope {
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Meeting { compact: bool, action: QuickAction },
+    ResumeFailedSource { session: Uuid, source: AudioSource },
     Setup(Target),
     EndWithoutSaving,
     ContinueMeeting,
@@ -273,7 +297,11 @@ impl Published {
             return false;
         }
         let same_generation = match (&self.scope, &scope) {
-            (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => old.session == new.session,
+            (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => {
+                old.session == new.session
+                    && old.retry_microphone == new.retry_microphone
+                    && old.retry_system_audio == new.retry_system_audio
+            }
             (Some(old @ Scope::EndDialog { .. }), Some(new @ Scope::EndDialog { .. })) => {
                 old == new
             }
@@ -330,12 +358,19 @@ impl Published {
                 if matches!(target, Target::Status | Target::EndStatus) {
                     node.set_live(Live::Polite);
                 }
-                if target.action().is_some() || target.setup_button() || target.end_button() {
+                if target.action().is_some()
+                    || target.setup_button()
+                    || target.end_button()
+                    || target.retry_source().is_some()
+                {
                     if match scope {
                         Scope::Meeting(scope) => {
                             scope.can_invoke && target.action().is_some()
                                 || (target == Target::PrepareDisplayPrivacy
                                     && scope.prepare_display_privacy)
+                                || target
+                                    .retry_source()
+                                    .is_some_and(|source| scope.can_retry_source(source))
                         }
                         Scope::Setup(scope) => scope.allows(target),
                         Scope::EndDialog { .. } => scope.allows_end(target),
@@ -368,18 +403,22 @@ impl Published {
             .0;
         match (self.scope.as_ref()?, current) {
             (Scope::Meeting(previous), Scope::Meeting(current))
-                if item == Target::PrepareDisplayPrivacy
-                    && current.session == previous.session
-                    && current.prepare_display_privacy
-                    && previous.prepare_display_privacy =>
+                if current.session == previous.session =>
             {
-                Some(Invocation::Setup(item))
-            }
-            (Scope::Meeting(previous), Scope::Meeting(current))
-                if current.can_invoke
-                    && previous.can_invoke
-                    && current.session == previous.session =>
-            {
+                if item == Target::PrepareDisplayPrivacy {
+                    return (current.prepare_display_privacy && previous.prepare_display_privacy)
+                        .then_some(Invocation::Setup(item));
+                }
+                if let Some(source) = item.retry_source() {
+                    return (current.can_retry_source(source) && previous.can_retry_source(source))
+                        .then_some(Invocation::ResumeFailedSource {
+                            session: current.session,
+                            source,
+                        });
+                }
+                if !current.can_invoke || !previous.can_invoke {
+                    return None;
+                }
                 let action = item.action()?;
                 (!current.compact || action == QuickAction::Hint).then_some(Invocation::Meeting {
                     compact: current.compact,
@@ -489,6 +528,7 @@ impl Bridge {
                             if matches!(
                                 action,
                                 Invocation::Setup(_)
+                                    | Invocation::ResumeFailedSource { .. }
                                     | Invocation::EndWithoutSaving
                                     | Invocation::ContinueMeeting
                                     | Invocation::SaveMeetingFile { .. }
@@ -505,6 +545,9 @@ impl Bridge {
                             }
                             Some(Invocation::Meeting { action, .. }) => {
                                 view.request_quick_action(action, cx);
+                            }
+                            Some(Invocation::ResumeFailedSource { session, source }) => {
+                                view.resume_failed_source(session, source);
                             }
                             Some(Invocation::Setup(action)) => {
                                 setup::invoke(action, view, window, cx)
@@ -629,6 +672,10 @@ impl SetupWindow {
                 )
                 && !live.screen_control.blocks_questions(),
             prepare_display_privacy: self.primary_privacy_control_visible(),
+            retry_microphone: live.failed_source_session(AudioSource::LocalUser).is_some(),
+            retry_system_audio: live
+                .failed_source_session(AudioSource::SystemAudio)
+                .is_some(),
         }))
     }
 
@@ -721,6 +768,8 @@ mod tests {
             compact: false,
             can_invoke: true,
             prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
         };
         let scope = Scope::Meeting(meeting);
         let invoke_hint = Some(Invocation::Meeting {
@@ -764,6 +813,55 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn source_retry_uia_only_invokes_the_current_failed_source() {
+        let meeting = MeetingScope {
+            session: Uuid::new_v4(),
+            compact: false,
+            can_invoke: false,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: true,
+        };
+        let scope = Scope::Meeting(meeting);
+        let restored = Scope::Meeting(MeetingScope {
+            retry_system_audio: false,
+            ..meeting
+        });
+        let target = Target::ResumeSystemAudio;
+        let sample = || one_sample(target, "Resume computer audio", Rect::new(1., 2., 8., 9.));
+        let mut published = Published::default();
+        assert!(published.update(Some(scope.clone()), sample()));
+        let id = target.id(published.generation);
+        assert!(published
+            .tree()
+            .nodes
+            .iter()
+            .any(|(node_id, node)| *node_id == id && node.supports_action(Action::Click)));
+        assert_eq!(
+            published.invoke(id, &scope),
+            Some(Invocation::ResumeFailedSource {
+                session: meeting.session,
+                source: AudioSource::SystemAudio,
+            })
+        );
+        assert_eq!(published.invoke(id, &restored), None);
+        assert_eq!(
+            published.invoke(
+                id,
+                &Scope::Meeting(MeetingScope {
+                    session: Uuid::new_v4(),
+                    ..meeting
+                }),
+            ),
+            None,
+        );
+
+        assert!(published.update(Some(restored), empty_samples()));
+        assert!(published.update(Some(scope.clone()), sample()));
+        assert_eq!(published.invoke(id, &scope), None);
     }
 
     #[test]

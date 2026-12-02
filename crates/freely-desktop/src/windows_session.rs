@@ -531,13 +531,12 @@ impl Meeting {
         self.coordinator.pause_or_resume_if(was_paused);
     }
 
-    pub fn resume_failed_microphone(&self, runtime: &tokio::runtime::Handle) {
+    pub fn resume_failed_source(&self, source: AudioSource, runtime: &tokio::runtime::Handle) {
         if !self.power.ready() {
             return;
         }
         let _runtime = runtime.enter();
-        self.coordinator
-            .resume_failed_source(AudioSource::LocalUser);
+        self.coordinator.resume_failed_source(source);
     }
 
     pub fn revoke_cloud_speech(&self, runtime: &tokio::runtime::Handle) -> bool {

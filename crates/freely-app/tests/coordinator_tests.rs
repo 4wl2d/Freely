@@ -2478,6 +2478,65 @@ async fn explicit_microphone_retry_preserves_its_uid_and_the_other_source() {
 }
 
 #[tokio::test]
+async fn application_audio_retry_waits_for_release_and_preserves_the_healthy_microphone() {
+    let capture = MockCapture::new(false, false);
+    let coordinator = session_fixture(
+        capture.clone(),
+        Arc::new(DisabledScreenCapture::default()),
+        MockProvider::new(vec![LlmEvent::Completed], 0),
+        silent_model(),
+    );
+    let source = AudioSource::SystemAudio;
+    let status = &coordinator.slices.session_status;
+    let selected = "C:/meeting/meeting.exe".to_owned();
+    let mut preferences = microphone_only();
+    preferences.audio.system_audio_enabled = true;
+    preferences.audio.system_scope = SystemAudioScope::Application;
+    preferences.audio.application_bundle_id = Some(selected.clone());
+    coordinator.start(preferences, String::new(), String::new(), true, false);
+    eventually(|| {
+        AudioSource::ALL
+            .iter()
+            .all(|source| status.borrow().sources.get(source) == Some(&SourceStatus::Running))
+    })
+    .await;
+
+    let old = capture.sys_ingress.lock().as_ref().unwrap().clone();
+    let mic = capture.mic_ingress.lock().as_ref().unwrap().clone();
+    let mic_epoch = coordinator.current_source_epoch(AudioSource::LocalUser);
+    let stop_gate = Gate::new();
+    *capture.hold_sys_stop.lock() = Some(stop_gate.clone());
+    old.fail("selected application exited");
+    stop_gate.wait_until_entered().await;
+    assert!(matches!(
+        status.borrow().sources.get(&source),
+        Some(SourceStatus::Failed(_))
+    ));
+    coordinator.resume_failed_source(source);
+    coordinator.resume_failed_source(source);
+    assert_eq!(capture.sys_starts.lock().len(), 1);
+    assert!(!old.is_accepting());
+
+    stop_gate.open();
+    eventually(|| status.borrow().sources.get(&source) == Some(&SourceStatus::Running)).await;
+    let expected = SystemAudioSelection::Application {
+        bundle_id: selected,
+    };
+    assert_eq!(*capture.sys_starts.lock(), [expected.clone(), expected]);
+    assert_eq!(capture.mic_starts.lock().len(), 1);
+    assert_eq!(
+        coordinator.current_source_epoch(AudioSource::LocalUser),
+        mic_epoch
+    );
+    assert!(Arc::ptr_eq(
+        &mic,
+        capture.mic_ingress.lock().as_ref().unwrap()
+    ));
+    assert!(mic.is_accepting());
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn active_input_levels_follow_their_own_capture_and_clear_on_pause() {
     let capture = MockCapture::new(false, false);
     let coordinator = session_fixture(
