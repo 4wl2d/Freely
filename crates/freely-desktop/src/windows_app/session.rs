@@ -146,6 +146,12 @@ impl Meeting {
         }
     }
 
+    pub(super) fn begin_plan_end(&self) {
+        if let MeetingBackend::Isolated(meeting) = &self.backend {
+            meeting.begin_plan_end();
+        }
+    }
+
     pub(super) fn revoke_cloud_speech(&self, runtime: &Handle) -> bool {
         match &self.backend {
             MeetingBackend::Direct(meeting) => meeting.revoke_cloud_speech(runtime),

@@ -1982,6 +1982,7 @@ impl SetupWindow {
         let Some(mut active) = desktop.meeting.take() else {
             return;
         };
+        active.meeting.begin_plan_end();
         self.context_settings = None;
         self.hint_shortcut_editor = None;
         // A queued status update can lose its view owner when End removes the

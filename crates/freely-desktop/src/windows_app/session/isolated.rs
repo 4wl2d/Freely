@@ -362,6 +362,18 @@ impl IsolatedMeeting {
         self.visual.retire(&self.end);
     }
 
+    fn close_plan_admission(&self) {
+        if let Some(plan) = &self.plan_admission {
+            plan.close();
+        }
+    }
+
+    pub(super) fn begin_plan_end(&self) {
+        if self.plan_admission.is_some() {
+            self.request_end();
+        }
+    }
+
     fn queue(&self, command: Command) {
         if matches!(
             self.commands.try_send(command),
@@ -376,15 +388,7 @@ impl IsolatedMeeting {
     pub(super) async fn stop(&self) -> Result<()> {
         let owner = self.owner.lock().take().ok_or(UnconfirmedRetirement)?;
         self.revoke_screen();
-        // End also withdraws cloud audio permission immediately. Keep this
-        // signal and the End intent together for the receipt reader.
-        self.end.send_modify(|requested| {
-            if let Some(plan) = &self.plan_admission {
-                plan.close();
-            }
-            let deadline = stop_deadline(self.revocation_event.as_deref());
-            *requested = Some(requested.map_or(deadline, |earlier| earlier.min(deadline)));
-        });
+        self.request_end();
         owner
             .await
             .map_err(|_| UnconfirmedRetirement)?
@@ -396,13 +400,23 @@ impl IsolatedMeeting {
                 }
             })
     }
+
+    fn request_end(&self) {
+        // End also withdraws cloud audio permission immediately. Keep this
+        // signal and the End intent together for the receipt reader.
+        self.end.send_modify(|requested| {
+            // A before-start Begin failure must see the End intent if the
+            // same user action closed plan admission.
+            self.close_plan_admission();
+            let deadline = stop_deadline(self.revocation_event.as_deref());
+            *requested = Some(requested.map_or(deadline, |earlier| earlier.min(deadline)));
+        });
+    }
 }
 
 impl Drop for IsolatedMeeting {
     fn drop(&mut self) {
-        if let Some(plan) = &self.plan_admission {
-            plan.close();
-        }
+        self.close_plan_admission();
         self.revoke_screen();
     }
 }
