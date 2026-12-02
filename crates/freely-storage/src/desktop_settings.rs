@@ -22,6 +22,8 @@ use std::os::unix::fs::OpenOptionsExt;
 
 pub const DESKTOP_SETTINGS_FORMAT: &str = "freely-desktop";
 pub const DESKTOP_SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_TEXT_SIZE_PERCENT: u8 = 100;
+pub const TEXT_SIZE_PERCENT_CHOICES: [u8; 5] = [DEFAULT_TEXT_SIZE_PERCENT, 125, 150, 175, 200];
 
 const SETTINGS_FILE: &str = "settings.json";
 const SETTINGS_STAGING_FILE: &str = ".settings.json.tmp";
@@ -184,6 +186,26 @@ impl GrokBuildAnswerSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DesktopAppearanceSettings {
+    pub text_size_percent: u8,
+}
+
+impl Default for DesktopAppearanceSettings {
+    fn default() -> Self {
+        Self {
+            text_size_percent: DEFAULT_TEXT_SIZE_PERCENT,
+        }
+    }
+}
+
+impl DesktopAppearanceSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopSettings {
@@ -206,6 +228,8 @@ pub struct DesktopSettings {
     pub grok_build_answer: Option<GrokBuildAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_speech: Option<CloudSpeechSettings>,
+    #[serde(default, skip_serializing_if = "DesktopAppearanceSettings::is_default")]
+    pub appearance: DesktopAppearanceSettings,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
 }
@@ -229,6 +253,7 @@ impl Default for DesktopSettings {
             local_speech: DesktopLocalSpeechModel::Parakeet,
             grok_build_answer: None,
             cloud_speech: None,
+            appearance: DesktopAppearanceSettings::default(),
             preferences,
         }
     }
@@ -314,6 +339,9 @@ impl DesktopSettings {
     fn validate(&self) -> Result<(), PreferencesError> {
         validate_header(&self.format, self.schema_version)?;
         self.preferences.validate_fields()?;
+        if !TEXT_SIZE_PERCENT_CHOICES.contains(&self.appearance.text_size_percent) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
         if !self.local_speech.valid() {
             return Err(PreferencesError::InvalidConfiguration);
         }

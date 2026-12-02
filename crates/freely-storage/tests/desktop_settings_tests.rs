@@ -4,7 +4,8 @@ use freely_storage::{
     CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopLocalSpeechModel,
     DesktopSettings, DesktopSettingsStore, GrokBuildAnswerSettings, InterfaceLanguage,
     LocalAnswerProfile, LocalAnswerSettings, MeetingContextPreset, PreferencesError,
-    SystemAudioScope, UserProfile, DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
+    SystemAudioScope, UserProfile, DEFAULT_TEXT_SIZE_PERCENT, DESKTOP_SETTINGS_FORMAT,
+    DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,6 +35,41 @@ fn desktop_revision_binds_to_the_committed_bytes_of_the_parsed_snapshot() {
     let (loaded, new_revision) = store.read_with_revision().unwrap();
     assert_eq!(loaded, changed);
     assert_ne!(revision, new_revision);
+}
+
+#[test]
+fn desktop_text_size_is_optional_on_disk_and_rejects_invalid_values() {
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = DesktopSettings::default();
+    writer.save(&settings).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert!(original.get("appearance").is_none());
+    assert_eq!(
+        store.read_existing().unwrap().appearance.text_size_percent,
+        DEFAULT_TEXT_SIZE_PERCENT
+    );
+
+    settings.appearance.text_size_percent = 200;
+    writer.save(&settings).unwrap();
+    let mut document: Value =
+        serde_json::from_slice(&fs::read(store.file_path()).unwrap()).unwrap();
+    assert_eq!(document["schemaVersion"], original["schemaVersion"]);
+    assert_eq!(document["appearance"], json!({ "textSizePercent": 200 }));
+    assert_eq!(store.read_existing().unwrap(), settings);
+
+    settings.appearance.text_size_percent = 199;
+    assert_eq!(
+        writer.save(&settings),
+        Err(PreferencesError::InvalidConfiguration)
+    );
+    document["appearance"]["textSizePercent"] = json!(199);
+    fs::write(store.file_path(), serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(
+        store.read_existing(),
+        Err(PreferencesError::InvalidConfiguration)
+    );
 }
 
 #[test]

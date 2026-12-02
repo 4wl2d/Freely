@@ -25,13 +25,14 @@ use freely_mac_host::protocol::{
     PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot, PassiveFocusReport,
     PresentationAction, PresentationFailure, PresentationReply, PresentationRequest, Route,
     ScreenContextAction, ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent,
-    SessionSnapshot, ShellAction, TranscriptExportError, PANEL_OPACITY_CHOICES,
+    SessionSnapshot, ShellAction, TextSizeError, TranscriptExportError, PANEL_OPACITY_CHOICES,
 };
 use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PreferencesError,
-    ShortcutBinding, ShortcutChord, SystemAudioScope,
+    ShortcutBinding, ShortcutChord, SystemAudioScope, DEFAULT_TEXT_SIZE_PERCENT,
+    TEXT_SIZE_PERCENT_CHOICES,
 };
 use grok_build_settings::GrokBuildSetup;
 use hint_shortcut::{desktop_shortcuts, save_hint_shortcut};
@@ -99,6 +100,7 @@ struct Panel {
     visible: bool,
     hint_shortcut_sent: Option<HintShortcutState>,
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
+    text_size_result: Option<Result<u8, TextSizeError>>,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
     last_diagnostics_request: u64,
@@ -800,6 +802,17 @@ impl Host {
         }
     }
 
+    fn set_text_size(&mut self, expected: u8, selected: u8) {
+        let result = self
+            .connection_settings_store()
+            .filter(|_| self.desired_visible)
+            .ok_or(TextSizeError::Busy)
+            .and_then(|store| save_text_size(store, expected, selected));
+        if let Some(panel) = self.panel.as_mut() {
+            panel.text_size_result = Some(result);
+        }
+    }
+
     fn set_meeting_context(&mut self, edit: MeetingContextSave) {
         let result = self
             .connection_settings_store()
@@ -1014,6 +1027,9 @@ impl Host {
             }
             PanelEvent::SetPanelOpacity { expected, selected } if panel.visible => {
                 self.set_panel_opacity(expected, selected)
+            }
+            PanelEvent::SetTextSize { expected, selected } if panel.visible => {
+                self.set_text_size(expected, selected)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1514,6 +1530,15 @@ impl Host {
                         panel.panel_opacity_result = None;
                     }
                 }
+                if let Some(result) = panel.text_size_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::TextSizeResult(result))
+                        .unwrap_or(true)
+                    {
+                        panel.text_size_result = None;
+                    }
+                }
                 if let Some(result) = &panel.meeting_context_result {
                     if panel
                         .process
@@ -1660,6 +1685,11 @@ impl Host {
         let panel_opacity = settings
             .as_ref()
             .map(|settings| settings.preferences.overlay.opacity);
+        let text_size_percent = settings
+            .as_ref()
+            .map_or(DEFAULT_TEXT_SIZE_PERCENT, |settings| {
+                settings.appearance.text_size_percent
+            });
         let preparation = settings.map(meeting_preparation);
         let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
@@ -1683,6 +1713,7 @@ impl Host {
             visible: false,
             hint_shortcut_sent: hint_shortcut,
             panel_opacity_result: None,
+            text_size_result: None,
             closing: None,
             export_failure: None,
             last_diagnostics_request: 0,
@@ -1707,6 +1738,7 @@ impl Host {
             focus_question: false,
             hint_shortcut,
             panel_opacity,
+            text_size_percent,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             local_answer,
@@ -1979,6 +2011,37 @@ fn save_panel_opacity(
         Ok(opacity) if saved && opacity == selected => Ok(opacity),
         Ok(opacity) if !saved && opacity == previous => Err(PanelOpacityError::SaveFailed),
         _ => Err(PanelOpacityError::ReloadRequired),
+    }
+}
+
+fn save_text_size(
+    store: &DesktopSettingsStore,
+    expected: u8,
+    selected: u8,
+) -> Result<u8, TextSizeError> {
+    if !TEXT_SIZE_PERCENT_CHOICES.contains(&selected) {
+        return Err(TextSizeError::InvalidSelection);
+    }
+    let mut writer = store.open_writer().map_err(|_| TextSizeError::Busy)?;
+    let mut settings = store
+        .read_existing()
+        .map_err(|_| TextSizeError::SaveFailed)?;
+    let previous = settings.appearance.text_size_percent;
+    if previous != expected {
+        return Err(TextSizeError::ReloadRequired);
+    }
+    if previous == selected {
+        return Ok(previous);
+    }
+    settings.appearance.text_size_percent = selected;
+    let saved = writer.save(&settings).is_ok();
+    match store
+        .read_existing()
+        .map(|settings| settings.appearance.text_size_percent)
+    {
+        Ok(percent) if saved && percent == selected => Ok(percent),
+        Ok(percent) if !saved && percent == previous => Err(TextSizeError::SaveFailed),
+        _ => Err(TextSizeError::ReloadRequired),
     }
 }
 
@@ -2511,6 +2574,32 @@ mod desktop_settings_tests {
 
         assert_eq!(save_panel_opacity(&store, 0.42, 0.85), Ok(0.85));
         settings.preferences.overlay.opacity = 0.85;
+        assert_eq!(store.read_existing().unwrap(), settings);
+    }
+
+    #[test]
+    fn saving_text_size_rejects_a_stale_panel_without_replacing_other_settings() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        settings.preferences.overlay.opacity = 0.42;
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        assert_eq!(
+            save_text_size(&store, DEFAULT_TEXT_SIZE_PERCENT, 150),
+            Ok(150)
+        );
+        settings.appearance.text_size_percent = 150;
+        assert_eq!(store.read_existing().unwrap(), settings);
+        assert_eq!(
+            save_text_size(&store, DEFAULT_TEXT_SIZE_PERCENT, 200),
+            Err(TextSizeError::ReloadRequired)
+        );
+        assert_eq!(
+            save_text_size(&store, 150, 201),
+            Err(TextSizeError::InvalidSelection)
+        );
         assert_eq!(store.read_existing().unwrap(), settings);
     }
 

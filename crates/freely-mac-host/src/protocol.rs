@@ -13,6 +13,7 @@ pub use diagnostics::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
     CustomAnswerSettings, DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
+    DEFAULT_TEXT_SIZE_PERCENT,
 };
 pub use grok_build_settings::*;
 pub use hint_shortcut::*;
@@ -369,6 +370,8 @@ pub enum PanelCommand {
         hint_shortcut: Option<HintShortcutState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         panel_opacity: Option<f64>,
+        #[serde(default = "default_text_size_percent")]
+        text_size_percent: u8,
         probe_passive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
@@ -408,6 +411,7 @@ pub enum PanelCommand {
     HintShortcutStatus(HintShortcutState),
     HintShortcutResult(Result<(), HintShortcutError>),
     PanelOpacityResult(Result<f64, PanelOpacityError>),
+    TextSizeResult(Result<u8, TextSizeError>),
     MeetingContextResult(Result<MeetingContextSettings, MeetingContextSaveFailure>),
     ChatGptSettings {
         request_id: u64,
@@ -454,6 +458,10 @@ pub enum PanelEvent {
         expected: f64,
         selected: f64,
     },
+    SetTextSize {
+        expected: u8,
+        selected: u8,
+    },
     SaveMeetingContext(MeetingContextSave),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
@@ -483,6 +491,19 @@ pub const PANEL_OPACITY_CHOICES: [f64; 3] = [0.85, 0.94, 1.0];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelOpacityError {
+    InvalidSelection,
+    Busy,
+    SaveFailed,
+    ReloadRequired,
+}
+
+fn default_text_size_percent() -> u8 {
+    DEFAULT_TEXT_SIZE_PERCENT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSizeError {
     InvalidSelection,
     Busy,
     SaveFailed,
@@ -685,6 +706,7 @@ mod tests {
                 preparation: None,
                 api_answer: None,
                 panel_opacity: None,
+                text_size_percent: DEFAULT_TEXT_SIZE_PERCENT,
                 ..
             })
         ));
