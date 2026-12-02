@@ -314,11 +314,11 @@ impl Render for SetupWindow {
         let confirmation = self.display_share.as_ref().filter(|owner| owner.confirming);
         let screen = match (hidden, confirmation, self.desktop.as_ref(), live) {
             (true, _, _, _) => div(),
-            (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
             (_, _, _, _) if self.settings_window.is_some() => style.box_().child(style.t(
                 "Close Freely Settings to continue meeting preparation.",
                 "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
             )),
+            (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
             (_, _, _, Some(live)) if compact => {
                 render_compact_meeting(live, accessibility.as_ref(), style, cx)
             }
