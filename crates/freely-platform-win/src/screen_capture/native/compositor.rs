@@ -85,7 +85,16 @@ fn displays() -> Result<Vec<Monitor>, ScreenCaptureError> {
 pub fn qa_compositor_displays() -> Result<Vec<String>, ScreenCaptureError> {
     Ok(displays()?
         .into_iter()
-        .map(|monitor| monitor.device)
+        .map(|monitor| {
+            format!(
+                "{}  ({}, {}) to ({}, {})",
+                monitor.device,
+                monitor.bounds.left,
+                monitor.bounds.top,
+                monitor.bounds.right,
+                monitor.bounds.bottom,
+            )
+        })
         .collect())
 }
 

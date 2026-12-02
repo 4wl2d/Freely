@@ -26,6 +26,7 @@ mod recorder {
     use std::mem::size_of;
     use std::os::windows::{
         ffi::OsStrExt,
+        fs::MetadataExt,
         io::{FromRawHandle, OwnedHandle},
     };
     use std::path::{Component, Path, PathBuf, Prefix};
@@ -42,7 +43,8 @@ mod recorder {
         SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateDirectoryW, GetDriveTypeW, GetVolumePathNameW,
+        CreateDirectoryW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+        FILE_ATTRIBUTE_REPARSE_POINT,
     };
     use windows::Win32::System::SystemInformation::{
         IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
@@ -52,6 +54,7 @@ mod recorder {
 
     const BINARY: &str = "frames.bgra";
     const DRIVE_FIXED: u32 = 3;
+    const FILE_PERSISTENT_ACLS: u32 = 8;
 
     pub fn run() -> Result<()> {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -207,7 +210,11 @@ mod recorder {
             recording_end_host_ns: end,
             capture: Artifact {
                 path: BINARY,
-                sha256: format!("{:x}", sha.finalize()),
+                sha256: sha
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
             },
             frames,
         };
@@ -247,18 +254,49 @@ mod recorder {
             .ancestors()
             .nth(2)
             .context("LocalAppData is unavailable")?;
-        let local = fs::canonicalize(local)?;
+        let mut components = local.components();
+        let prefix = components.next().context("Missing Windows profile drive")?;
         ensure!(
-            matches!(local.components().next(), Some(Component::Prefix(prefix))
+            matches!(prefix, Component::Prefix(prefix)
                 if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))),
             "QA evidence requires a local Windows profile drive."
         );
+        let root = components.next().context("Missing Windows drive root")?;
+        ensure!(
+            root == Component::RootDir,
+            "Windows profile path must be absolute."
+        );
+        let mut checked = PathBuf::from(prefix.as_os_str());
+        checked.push(root.as_os_str());
+        let wide = wide_path(&checked);
+        ensure!(
+            unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_FIXED,
+            "QA evidence requires a fixed local profile drive."
+        );
+        for component in components {
+            ensure!(
+                matches!(component, Component::Normal(_)),
+                "Unexpected component in the Windows profile path."
+            );
+            checked.push(component.as_os_str());
+            let metadata = fs::symlink_metadata(&checked)?;
+            ensure!(
+                metadata.is_dir()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "QA evidence requires a profile without redirected folders."
+            );
+        }
+
+        let local = fs::canonicalize(checked)?;
         let wide = wide_path(&local);
         let mut volume = [0_u16; 512];
         unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume) }?;
+        let root = PCWSTR(volume.as_ptr());
+        let mut flags = 0;
+        unsafe { GetVolumeInformationW(root, None, None, None, Some(&mut flags), None) }?;
         ensure!(
-            unsafe { GetDriveTypeW(PCWSTR(volume.as_ptr())) } == DRIVE_FIXED,
-            "QA evidence requires a fixed local volume."
+            unsafe { GetDriveTypeW(root) } == DRIVE_FIXED && flags & FILE_PERSISTENT_ACLS != 0,
+            "QA evidence requires a fixed local volume with persistent access controls."
         );
         Ok(local)
     }
