@@ -1,4 +1,4 @@
-use super::{Entry, EntryKind};
+use super::{Entry, EntryKind, MAC_GROK_GROUP_RECEIPTS_DIRECTORY};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -8,9 +8,11 @@ use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
+use uuid::Uuid;
 
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const RESET_QUARANTINE: &CStr = c"LegacyResetQuarantine";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Identity {
@@ -50,6 +52,14 @@ impl Root {
         };
         // Desktop itself may be on a different device than Freely.
         let device = directory.metadata()?.st_dev();
+        let staged_names = quarantine(&directory, device, false)?
+            .map(directory_names)
+            .transpose()?;
+        // An interrupted reset can leave an entry whose identity was
+        // never verified. A new reset must not delete it.
+        if staged_names.is_some_and(|names| !names.is_empty()) {
+            return Err(invalid_entry());
+        }
         Ok(Some(Self { directory, device }))
     }
 
@@ -90,31 +100,7 @@ impl Root {
         let Some(directory) = self.directory(relative)? else {
             return Ok(Vec::new());
         };
-        let stream = unsafe { libc::fdopendir(directory.as_raw_fd()) };
-        if stream.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let _ = directory.into_raw_fd();
-        let stream = DirectoryStream(stream);
-        let mut names = Vec::new();
-        loop {
-            let item = unsafe {
-                *libc::__error() = 0;
-                libc::readdir(stream.0)
-            };
-            if item.is_null() {
-                let error = unsafe { *libc::__error() };
-                return if error == 0 {
-                    Ok(names)
-                } else {
-                    Err(io::Error::from_raw_os_error(error))
-                };
-            }
-            let name = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
-            if name != c"." && name != c".." {
-                names.push(OsString::from_vec(name.to_bytes().to_vec()));
-            }
-        }
+        directory_names(directory)
     }
 
     pub(super) fn open_file(&self, relative: &Path, expected: Entry) -> io::Result<File> {
@@ -136,7 +122,7 @@ impl Root {
         let Some((parent, name)) = self.parent(relative)? else {
             return Ok(());
         };
-        remove_child(&parent, &name, expected, self.device)
+        remove_child(&self.directory, &parent, &name, expected, self.device)
     }
 }
 
@@ -175,21 +161,131 @@ fn entry(parent: &File, name: &CStr, device: u64) -> io::Result<Option<Entry>> {
     }))
 }
 
-fn remove_child(parent: &File, name: &CStr, expected: Entry, device: u64) -> io::Result<()> {
+fn remove_child(
+    desktop: &File,
+    parent: &File,
+    name: &CStr,
+    expected: Entry,
+    device: u64,
+) -> io::Result<()> {
     let Some(actual) = entry(parent, name, device)? else {
         return Ok(());
     };
-    if actual.kind != expected.kind || actual.identity != expected.identity {
-        return Ok(());
+    if !same_entry(actual, expected) {
+        return Err(invalid_entry());
+    }
+    if expected.kind == EntryKind::Directory {
+        let directory = open_directory_on_device(parent, name, device)?;
+        if !expected.identity.matches(&directory.metadata()?) {
+            return Err(invalid_entry());
+        }
+        // Leave known export ancestors at their original locations.
+        if !directory_names(directory)?.is_empty() {
+            return Ok(());
+        }
+    }
+    let staging = quarantine(desktop, device, true)?.ok_or_else(invalid_entry)?;
+    stage_and_remove(parent, name, &staging, expected, device)
+}
+
+fn stage_and_remove(
+    parent: &File,
+    name: &CStr,
+    staging: &File,
+    expected: Entry,
+    device: u64,
+) -> io::Result<()> {
+    let staged_name = CString::new(Uuid::new_v4().to_string()).map_err(|_| invalid_entry())?;
+    rename_exclusive(parent, name, staging, &staged_name)?;
+    retire_staged(parent, name, staging, &staged_name, expected, device)
+}
+
+fn retire_staged(
+    parent: &File,
+    name: &CStr,
+    staging: &File,
+    staged_name: &CStr,
+    expected: Entry,
+    device: u64,
+) -> io::Result<()> {
+    let result = remove_verified_stage(staging, staged_name, expected, device);
+    if let Err(error) = result {
+        // Never overwrite a new entry on the original path. On conflict the
+        // reserved directory retains the moved entry for inspection.
+        rename_exclusive(staging, staged_name, parent, name).map_err(|_| invalid_entry())?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn remove_verified_stage(
+    staging: &File,
+    staged_name: &CStr,
+    expected: Entry,
+    device: u64,
+) -> io::Result<()> {
+    let actual = entry(staging, staged_name, device)?.ok_or_else(invalid_entry)?;
+    if !same_entry(actual, expected) {
+        return Err(invalid_entry());
     }
     let flags = match expected.kind {
         EntryKind::File => 0,
         EntryKind::Directory => libc::AT_REMOVEDIR,
     };
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+    if unsafe { libc::unlinkat(staging.as_raw_fd(), staged_name.as_ptr(), flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn same_entry(actual: Entry, expected: Entry) -> bool {
+    actual.kind == expected.kind && actual.identity == expected.identity
+}
+
+fn rename_exclusive(from: &File, source: &CStr, to: &File, target: &CStr) -> io::Result<()> {
+    if unsafe {
+        libc::renameatx_np(
+            from.as_raw_fd(),
+            source.as_ptr(),
+            to.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn quarantine(desktop: &File, device: u64, create: bool) -> io::Result<Option<File>> {
+    let receipts_name = c_name(OsStr::new(MAC_GROK_GROUP_RECEIPTS_DIRECTORY))?;
+    let Some(receipts) = private_directory(desktop, &receipts_name, device, create)? else {
+        return Ok(None);
+    };
+    private_directory(&receipts, RESET_QUARANTINE, device, create)
+}
+
+fn private_directory(
+    parent: &File,
+    name: &CStr,
+    device: u64,
+    create: bool,
+) -> io::Result<Option<File>> {
+    if create && unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let Some(directory) = optional(open_directory_on_device(parent, name, device))? else {
+        return Ok(None);
+    };
+    let metadata = directory.metadata()?;
+    if metadata.st_uid() != unsafe { libc::geteuid() } || metadata.st_mode() & 0o7777 != 0o700 {
+        return Err(invalid_entry());
+    }
+    Ok(Some(directory))
 }
 
 fn open_directory_on_device(parent: &File, name: &CStr, device: u64) -> io::Result<File> {
@@ -233,12 +329,39 @@ impl Drop for DirectoryStream {
     }
 }
 
+fn directory_names(directory: File) -> io::Result<Vec<OsString>> {
+    let stream = unsafe { libc::fdopendir(directory.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = directory.into_raw_fd();
+    let stream = DirectoryStream(stream);
+    let mut names = Vec::new();
+    loop {
+        let item = unsafe {
+            *libc::__error() = 0;
+            libc::readdir(stream.0)
+        };
+        if item.is_null() {
+            let error = unsafe { *libc::__error() };
+            return if error == 0 {
+                Ok(names)
+            } else {
+                Err(io::Error::from_raw_os_error(error))
+            };
+        }
+        let name = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
+        if name != c"." && name != c".." {
+            names.push(OsString::from_vec(name.to_bytes().to_vec()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
-    use uuid::Uuid;
 
     #[test]
     fn unlink_uses_the_open_parent_after_an_intermediate_alias_is_inserted() {
@@ -268,7 +391,7 @@ mod tests {
 
         assert!(root.read_names(&legacy).is_err());
         assert!(root.remove(&relative, expected).is_err());
-        remove_child(&parent, &name, expected, root.device).unwrap();
+        remove_child(&root.directory, &parent, &name, expected, root.device).unwrap();
         assert!(!moved.join("cache.json").exists());
         assert_eq!(fs::read(managed.join("cache.json")).unwrap(), b"managed");
     }
@@ -297,11 +420,61 @@ mod tests {
             .and_then(|error| error.raw_os_error());
         assert_eq!(file_error, Some(libc::EXDEV));
         assert_eq!(
-            remove_child(&shell, name, expected, foreign_device)
+            remove_child(&root.directory, &shell, name, expected, foreign_device)
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EXDEV),
         );
         assert_eq!(fs::read(leaf).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn final_entry_replacement_is_restored_or_preserved_without_clobbering() {
+        for occupied in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let freely = directory.path().join("Freely");
+            let desktop = freely.join("Desktop");
+            fs::create_dir_all(&desktop).unwrap();
+            let setting = desktop.join("settings.json");
+            let original = desktop.join("original");
+            fs::write(&setting, b"planned").unwrap();
+            let root = Root::open(&freely).unwrap().unwrap();
+            let name = c"settings.json";
+            let expected = entry(&root.directory, name, root.device).unwrap().unwrap();
+            let staging = quarantine(&root.directory, root.device, true)
+                .unwrap()
+                .unwrap();
+            fs::rename(&setting, &original).unwrap();
+            fs::write(&setting, b"replacement").unwrap();
+
+            if occupied {
+                let staged_name = c"moved";
+                rename_exclusive(&root.directory, name, &staging, staged_name).unwrap();
+                fs::write(&setting, b"new original path").unwrap();
+                assert!(retire_staged(
+                    &root.directory,
+                    name,
+                    &staging,
+                    staged_name,
+                    expected,
+                    root.device,
+                )
+                .is_err());
+                let staged = desktop
+                    .join(MAC_GROK_GROUP_RECEIPTS_DIRECTORY)
+                    .join("LegacyResetQuarantine/moved");
+                assert_eq!(fs::read(staged).unwrap(), b"replacement");
+                assert_eq!(fs::read(&setting).unwrap(), b"new original path");
+                assert!(Root::open(&freely).is_err());
+            } else {
+                assert!(
+                    stage_and_remove(&root.directory, name, &staging, expected, root.device)
+                        .is_err()
+                );
+                assert_eq!(fs::read(&setting).unwrap(), b"replacement");
+                assert!(Root::open(&freely).unwrap().is_some());
+            }
+            assert_eq!(fs::read(original).unwrap(), b"planned");
+        }
     }
 }
