@@ -45,6 +45,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
 windows-core = "0.62"
 windows = { workspace = true, features = [
+    "UI_ViewManagement",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

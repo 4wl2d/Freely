@@ -652,7 +652,8 @@ fn frame_image(frame: ScreenFrame) -> Option<RenderImage> {
 }
 
 impl Render for Output {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::text_scale::apply(window, cx);
         div()
             .relative()
             .size_full()

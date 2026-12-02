@@ -25,6 +25,7 @@ mod session;
 mod smoke;
 mod speech_setup;
 mod text_field;
+mod text_scale;
 mod view;
 
 use anyhow::{bail, Context as _, Result};
@@ -316,6 +317,9 @@ fn run(
     let outcome = Rc::new(RefCell::new(None));
     let launch_outcome = Rc::clone(&outcome);
     Application::new().run(move |cx| {
+        if !is_smoke {
+            text_scale::observe(cx);
+        }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None, PANEL_SIZE, cx,
@@ -1697,7 +1701,7 @@ impl SetupWindow {
             owner.note_meeting_started();
         }
         self.remember_expanded_size(window);
-        resize_to_compact(window);
+        resize_to_compact(window, text_scale::factor(cx));
         if let Some(receiver) = receiver {
             self.listen_hint_registration(receiver, cx);
         }
@@ -1796,7 +1800,7 @@ impl SetupWindow {
                 question.input.update(cx, TextField::deactivate_tsf);
             }
             self.remember_expanded_size(window);
-            resize_to_compact(window);
+            resize_to_compact(window, text_scale::factor(cx));
             cx.notify();
         }
     }
@@ -2074,7 +2078,7 @@ impl SetupWindow {
                 active.confirm_end = false;
                 desktop.close_after_stop = None;
                 if active.is_compact() {
-                    resize_to_compact(window);
+                    resize_to_compact(window, text_scale::factor(cx));
                 }
                 cx.notify();
             }
@@ -2217,7 +2221,7 @@ impl SetupWindow {
     }
 }
 
-fn resize_to_compact(window: &mut Window) {
+fn resize_to_compact(window: &mut Window, text_scale: f32) {
     if window.is_maximized() {
         // GPUI's Windows zoom API only maximizes. Queue restore before the resize.
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
@@ -2227,7 +2231,7 @@ fn resize_to_compact(window: &mut Window) {
             }
         }
     }
-    window.resize(COMPACT_SIZE);
+    window.resize(size(COMPACT_SIZE.width, COMPACT_SIZE.height * text_scale));
 }
 
 fn format_summary(period: freely_core::MeetingPeriod, answer: &str, markdown: bool) -> String {

@@ -273,6 +273,7 @@ impl Style {
 
 impl Render for SetupWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::text_scale::apply(window, cx);
         let welcome_language = self.welcome_language();
         let language = welcome_language.unwrap_or_else(|| {
             self.desktop
@@ -2388,6 +2389,7 @@ fn render_compact_meeting(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_3()
                 .child(
                     style
