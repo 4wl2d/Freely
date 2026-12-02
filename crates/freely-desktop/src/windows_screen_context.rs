@@ -2,8 +2,10 @@
 
 mod png;
 
-use freely_app::{CapturedVisualFrame, ScreenCapturing, ScreenSelection};
-use freely_core::{ScreenContextMode, VisualSnapshotId};
+use freely_app::{
+    CapturedVisualFrame, ScreenCapture, ScreenCaptureRequest, ScreenCapturing, ScreenSelection,
+};
+use freely_core::{QuestionId, ScreenContextMode, VisualSnapshotId};
 use freely_llm::ImageAdmission;
 pub use freely_platform_win::screen_capture::{
     pick_screen_source, ScreenCrop, ScreenSize, WindowsScreenSource,
@@ -156,6 +158,9 @@ impl Selection {
             return Err(ScreenCaptureError::InvalidFrame.into());
         }
         let source_size = self.crop.map_or(frame.size, |crop| crop.preview_size);
+        if !admitted() {
+            return Err(ScreenContextError::Stale);
+        }
         let encoded = png::encode(frame).await?;
         if !admitted() {
             return Err(ScreenContextError::Stale);
@@ -167,6 +172,7 @@ impl Selection {
 struct StagedPreview {
     frame: ScreenPreview,
     expires_at: Instant,
+    owned_question: Option<QuestionId>,
 }
 
 enum Approval {
@@ -309,6 +315,7 @@ impl WindowsScreenContext {
         state.preview = Some(StagedPreview {
             frame: frame.clone(),
             expires_at: Instant::now() + PREVIEW_LIFETIME,
+            owned_question: None,
         });
         Ok(frame)
     }
@@ -410,6 +417,7 @@ impl WindowsScreenContext {
             crop: None,
         });
         state.approval = Some(Approval::OneFrame(StagedPreview {
+            owned_question: Some(QuestionId::from_uuid(preview.id.raw_value())),
             frame: preview,
             expires_at,
         }));
@@ -475,19 +483,43 @@ impl WindowsScreenContext {
         &self,
         manual: bool,
     ) -> Result<CapturedVisualFrame, ScreenContextError> {
+        self.capture_approved_for(manual, None).await
+    }
+
+    async fn capture_approved_for(
+        &self,
+        manual: bool,
+        request: Option<ScreenCaptureRequest>,
+    ) -> Result<CapturedVisualFrame, ScreenContextError> {
         let (selection, revision, preview) = {
             let mut state = self.state.lock();
             if state.mode == ScreenContextMode::Off {
                 return Err(ScreenContextError::ContextOff);
             }
+            if request.is_some_and(|request| request.mode != state.mode) {
+                return Err(ScreenContextError::Stale);
+            }
             let selection = self.current_selection(&mut state)?.clone();
             let preview = match state.mode {
-                ScreenContextMode::Manual if manual => match state.approval.take() {
-                    Some(Approval::OneFrame(preview)) if Instant::now() < preview.expires_at => {
-                        Some(preview)
+                ScreenContextMode::Manual if manual => {
+                    if matches!(
+                        state.approval.as_ref(),
+                        Some(Approval::OneFrame(preview))
+                            if preview.owned_question.is_some_and(|question| {
+                                request.map(|request| request.identity.question_id) != Some(question)
+                            })
+                    ) {
+                        return Err(ScreenContextError::ConfirmationRequired);
                     }
-                    _ => return Err(ScreenContextError::ConfirmationRequired),
-                },
+                    match state.approval.take() {
+                        Some(Approval::OneFrame(preview))
+                            if Instant::now() < preview.expires_at =>
+                        {
+                            Some(preview)
+                        }
+                        _ => return Err(ScreenContextError::ConfirmationRequired),
+                    }
+                }
                 ScreenContextMode::Automatic
                     if matches!(state.approval, Some(Approval::Automatic)) =>
                 {
@@ -643,6 +675,23 @@ impl ScreenCapturing for WindowsScreenContext {
             self.capture_approved(manual)
                 .await
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    fn capture_for_generation(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ScreenCapture, String>> + Send + '_>> {
+        Box::pin(async move {
+            let frame = self
+                .capture_approved_for(request.manual, Some(request))
+                .await
+                .map_err(|error| error.to_string())?;
+            let upload_admission = self.image_admission(&frame);
+            Ok(ScreenCapture {
+                frame,
+                upload_admission,
+            })
         })
     }
 
@@ -836,20 +885,45 @@ mod tests {
             child.capture_approved(false).await,
             Err(ScreenContextError::ConfirmationRequired)
         ));
-        let captured = child.capture_approved(true).await.unwrap();
+        assert!(matches!(
+            child.capture_approved(true).await,
+            Err(ScreenContextError::ConfirmationRequired)
+        ));
+        let request = ScreenCaptureRequest {
+            identity: freely_core::GenerationIdentity::new(
+                freely_core::SessionEpoch::new(1),
+                QuestionId::from_uuid(preview.id.raw_value()),
+                1,
+            ),
+            manual: true,
+            mode: ScreenContextMode::Manual,
+            consent_revision: 1,
+        };
+        assert!(child
+            .capture_for_generation(ScreenCaptureRequest {
+                identity: freely_core::GenerationIdentity::new(
+                    request.identity.session_epoch,
+                    QuestionId::new(),
+                    1,
+                ),
+                ..request
+            })
+            .await
+            .is_err());
+        let ScreenCapture {
+            frame: captured,
+            upload_admission,
+        } = child.capture_for_generation(request).await.unwrap();
         assert_eq!(captured.png, preview.png.as_ref());
         assert_eq!(source.calls.load(Ordering::Acquire), 1);
         assert!(child.is_current(&captured));
-        let body_gate = child.image_admission(&captured).unwrap();
+        let body_gate = upload_admission.unwrap();
         assert!(body_gate());
         upload.store(false, Ordering::Release);
         assert!(!body_gate());
         // Losing permission to send bytes does not invalidate a displayed reply.
         assert!(child.is_current(&captured));
-        assert!(matches!(
-            child.capture_approved(true).await,
-            Err(ScreenContextError::ConfirmationRequired)
-        ));
+        assert!(child.capture_for_generation(request).await.is_err());
         admitted.store(false, Ordering::Release);
         assert!(!child.is_current(&captured));
     }
