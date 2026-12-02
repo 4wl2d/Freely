@@ -15,6 +15,7 @@ use super::vision::{
     upload_remaining, PendingVisual, VisualOwner, VisualQuestion, VisualRequest, MAX_IMAGE_BYTES,
 };
 use super::wire::{read_frame, read_visual_image, write_frame, write_visual_image};
+use super::END_GRACE;
 use crate::windows_app::capture::NativeCapture;
 use crate::windows_app::text_field::valid_meeting_context;
 use anyhow::{anyhow, ensure, Context as _, Result};
@@ -66,7 +67,6 @@ const CONNECT_GRACE: Duration = Duration::from_secs(5);
 // DesktopGrokBuild bounds the native catalog probe to 20 seconds.
 const GROK_PREPARE_GRACE: Duration = Duration::from_secs(25);
 const CONTROL_GRACE: Duration = Duration::from_millis(500);
-const END_GRACE: Duration = Duration::from_secs(2);
 const FORCED_REAP_GRACE: Duration = Duration::from_secs(2);
 const REAP_RETRY: Duration = Duration::from_millis(100);
 
@@ -442,10 +442,10 @@ impl IsolatedMeeting {
         }
     }
 
-    pub(super) fn begin_plan_end(&self) {
-        if self.plan_admission.is_some() {
-            self.request_end();
-        }
+    pub(super) fn begin_end(&self) -> Instant {
+        self.request_end();
+        self.revoke_screen();
+        self.end.borrow().unwrap_or_else(Instant::now)
     }
 
     fn queue(&self, command: Command) {
@@ -460,10 +460,8 @@ impl IsolatedMeeting {
     }
 
     pub(super) async fn stop(&self) -> Result<()> {
+        let deadline = self.begin_end();
         let owner = self.owner.lock().take().ok_or(UnconfirmedRetirement)?;
-        self.revoke_screen();
-        self.request_end();
-        let deadline = self.end.borrow().unwrap_or_else(Instant::now);
         let (owner, native) = tokio::join!(owner, self.automatic.drain(deadline));
         let native_on_time = native.map_err(|_| UnconfirmedRetirement)?;
         owner.map_err(|_| UnconfirmedRetirement)?.map_err(|error| {

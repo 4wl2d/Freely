@@ -72,6 +72,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use text_field::{SubmitQuestion, TextField};
 use tokio::runtime::{Builder, Handle};
+use tokio::time::Instant;
 use uuid::Uuid;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -1945,7 +1946,7 @@ impl SetupWindow {
         let Some(mut active) = desktop.meeting.take() else {
             return;
         };
-        active.meeting.begin_plan_end();
+        let deadline = active.meeting.begin_end(&desktop.runtime);
         self.context_settings = None;
         self.hint_shortcut_editor = None;
         // A queued status update can lose its view owner when End removes the
@@ -1955,7 +1956,6 @@ impl SetupWindow {
             self.meeting_context_draft = None;
         }
         active.presentation.close(cx);
-        active.meeting.revoke_screen(&desktop.runtime);
         let image = active.screen_control.retire();
         let window = self.window;
         desktop.stopping = true;
@@ -1967,7 +1967,7 @@ impl SetupWindow {
             let result = tokio::select! {
                 biased;
                 completed = &mut stop => completed,
-                () = cx.background_executor().timer(Duration::from_secs(2)) => {
+                () = cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())) => {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(desktop) = &mut this.desktop {
                             desktop.error = Some("Waiting for the previous meeting to exit.".into());

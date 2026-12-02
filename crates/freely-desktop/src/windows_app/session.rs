@@ -33,8 +33,12 @@ use freely_stt::{ModelInstallError, SpeechEngine};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+const END_GRACE: Duration = Duration::from_secs(2);
 
 pub(super) struct Meeting {
     backend: MeetingBackend,
@@ -157,9 +161,18 @@ impl Meeting {
         }
     }
 
-    pub(super) fn begin_plan_end(&self) {
-        if let MeetingBackend::Isolated(meeting) = &self.backend {
-            meeting.begin_plan_end();
+    pub(super) fn begin_end(&self, runtime: &Handle) -> Instant {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => {
+                let deadline = Instant::now() + END_GRACE;
+                meeting.revoke_screen(runtime);
+                deadline
+            }
+            MeetingBackend::Isolated(meeting) => {
+                let deadline = meeting.begin_end();
+                self.screen.clear();
+                deadline
+            }
         }
     }
 
