@@ -13,7 +13,7 @@ Use the same clean Git tree to build and accept the three installers. Archive th
 | Windows x64 | `Freely-1.0.0-windows-x64.msi` |
 | Windows ARM64 | `Freely-1.0.0-windows-arm64.msi` |
 
-Run `python3 script/release_sbom.py --target aarch64-apple-darwin` on macOS or `python script/release_sbom.py --target <windows-target>` in PowerShell. Use `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` for the corresponding installer. This step records the Cargo runtime and build graph and binds it to the installer receipt and native component inventory. Run it in the checkout that built the package. Existing byte-identical receipts can be reused. Write evidence for a different package to its own output directory.
+Run `python3 script/release_sbom.py --target aarch64-apple-darwin` on macOS. The [Windows signed build procedure](freely-1.0-windows-release.md#build-and-sign-each-architecture) records provenance and the SBOM in its signed MSI output directory. This step records the Cargo runtime and build graph and binds it to the installer receipt and native component inventory. Run it in the checkout that built the package. Existing byte-identical receipts can be reused. Write evidence for a different package to its own output directory.
 
 ## Accept and publish the same bytes
 

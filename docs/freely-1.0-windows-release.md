@@ -43,10 +43,19 @@ through the release environment.
 
 Set FREELY_RELEASE_ARCHITECTURE to x64 or arm64 and set
 FREELY_RELEASE_VC_REDIST_VERSION to the approved version directory name for that
-host. Use a dedicated candidate output directory.
+host. Use a clean checkout, Python 3.11 or later and a dedicated candidate
+output directory.
 
 ~~~powershell
+$ErrorActionPreference = 'Stop'
+$checkoutStatus = git status --porcelain
+if ($LASTEXITCODE -ne 0 -or $checkoutStatus) { throw 'Use the clean candidate checkout.' }
 $architecture = $env:FREELY_RELEASE_ARCHITECTURE
+$target = switch ($architecture) {
+    'x64' { 'x86_64-pc-windows-msvc' }
+    'arm64' { 'aarch64-pc-windows-msvc' }
+    default { throw 'Set FREELY_RELEASE_ARCHITECTURE to x64 or arm64.' }
+}
 ./script/windows/Initialize-WhisperBuild.ps1 -Architecture $architecture
 $sdk = Join-Path $env:WindowsSdkDir 'bin/10.0.26100.0'
 $env:GPUI_FXC_PATH = Join-Path $sdk "$architecture/fxc.exe"
@@ -54,7 +63,9 @@ if ($architecture -eq 'arm64' -and !(Test-Path -LiteralPath $env:GPUI_FXC_PATH))
     $env:GPUI_FXC_PATH = Join-Path $sdk 'x64/fxc.exe'
 }
 git rev-parse HEAD
-git rev-parse 'HEAD^{tree}'
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate revision.' }
+$sourceTree = git rev-parse 'HEAD^{tree}'
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate source tree.' }
 rustc --version --verbose
 
 cargo fmt --all --check
@@ -86,15 +97,25 @@ $package = @{
     TimestampUrl = $env:FREELY_RELEASE_TIMESTAMP_URL
 }
 ./script/windows/Package.ps1 @package
+python script/release_sbom.py --target $target --directory $package.OutputDirectory
+if ($LASTEXITCODE -ne 0) { throw 'Signed package provenance and SBOM generation failed.' }
+$provenance = Join-Path $package.OutputDirectory "Freely-1.0.0-windows-$architecture-provenance.json"
+$provenanceSha256 = (Get-FileHash -LiteralPath $provenance -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "ExpectedSourceTree=$sourceTree"
+Write-Host "ExpectedProvenanceSha256=$provenanceSha256"
 ~~~
 
 The script signs the staged Freely executable and embeds that file in the MSI.
 It then signs the MSI. Both signatures use SHA-256 and RFC 3161 timestamps.
 The script verifies embedded signatures, trust, the selected certificate and
 timestamps before moving the MSI, SHA-256 receipt and component inventory to the
-output directory. Keep the SignTool verification logs with those files. The
-component inventory covers the packaged files and their digests. Keep the full
-release SBOM alongside it.
+output directory. The post-signing step writes `Freely-1.0.0-windows-<arch>.spdx.json`
+and `Freely-1.0.0-windows-<arch>-provenance.json` next to those files in
+`dist/signed-windows`. Keep the SignTool logs with the
+[signed release set](freely-1.0.0-release.md#build-signed-candidates).
+Save the printed source tree, provenance SHA-256 and signer thumbprint in the
+trusted release record separately from the copied package. Supply those values
+to the [installed speech soak](benchmarks.md#windows-onnx-memory-measurement).
 
 ## Verify the signed candidate
 
