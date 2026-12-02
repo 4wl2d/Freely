@@ -2,7 +2,9 @@ use crate::api_answers::{Action as ApiAnswerAction, Finished as ApiAnswerFinishe
 use crate::appearance::{self, DisplayOptionsWatch, DEFAULT_REM};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
-use crate::model::{ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState};
+use crate::model::{
+    ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelPreparation, ModelState,
+};
 use crate::native::meeting_accessibility::MeetingAudioControl;
 use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
@@ -517,7 +519,7 @@ async fn serve(
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
-                let (leave_privacy, initialize_model) = window.update(cx, |view, _, cx| {
+                let (leave_privacy, check_model) = window.update(cx, |view, _, cx| {
                     if view.diagnostics_in_progress()
                         || view.text_size.saving
                         || view.answer_language.is_saving()
@@ -543,17 +545,21 @@ async fn serve(
                                 view.display_share_recovery.unlock_tested = false;
                                 view.display_share_recovery.show_tested = false;
                             }
-                            let initialize_model = if section == SettingsSection::SoundAndSpeech {
+                            let check_model = if section == SettingsSection::SoundAndSpeech {
                                 let local = view.cloud_speech.saved.is_none();
                                 view.preparation.as_mut().is_some_and(|prep| {
                                     prep.refresh_sources();
-                                    local && prep.model.is_none()
+                                    local
+                                        && ModelPreparation::needs_settings_check(
+                                            prep.model.as_ref(),
+                                            section_changed,
+                                        )
                                 })
                             } else {
                                 false
                             };
                             cx.notify();
-                            return (leave_privacy, initialize_model);
+                            return (leave_privacy, check_model);
                         }
                     }
                     (false, false)
@@ -564,7 +570,7 @@ async fn serve(
                         enabled: false,
                     })?;
                 }
-                if initialize_model {
+                if check_model {
                     reload_local_model(window, cx, &mut model, &send)?;
                 }
             }

@@ -78,6 +78,10 @@ impl ModelPreparation {
         }
     }
 
+    pub(super) fn needs_settings_check(cached: Option<&Self>, entered_section: bool) -> bool {
+        cached.is_none_or(|model| entered_section && matches!(model.state, ModelState::Ready))
+    }
+
     pub(super) fn control(
         &self,
         origin: ModelControlOrigin,
@@ -235,6 +239,29 @@ fn install_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entering_sound_settings_rechecks_cached_ready_and_preserves_model_work() {
+        assert!(ModelPreparation::needs_settings_check(None, true));
+        let ready = ModelPreparation::new(None, ModelState::Ready);
+        assert!(ModelPreparation::needs_settings_check(Some(&ready), true));
+        assert!(!ModelPreparation::needs_settings_check(Some(&ready), false));
+
+        for state in [
+            ModelState::Checking,
+            ModelState::Downloading,
+            ModelState::Progress(ModelInstallProgress {
+                phase: "Downloading model".into(),
+                completed_bytes: 1,
+                total_bytes: 10,
+            }),
+            ModelState::Cancelling,
+            ModelState::Cancelled,
+        ] {
+            let model = ModelPreparation::new(None, state);
+            assert!(!ModelPreparation::needs_settings_check(Some(&model), true));
+        }
+    }
 
     #[test]
     fn local_model_controls_expose_only_actions_allowed_in_each_phase() {
