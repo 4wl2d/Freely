@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cwchar>
 #include <string_view>
 #include <utility>
@@ -199,7 +200,8 @@ struct ActionTarget {
     const wchar_t* name;
     CONTROLTYPEID type;
     bool invoke;
-    bool scroll_if_missing = false;
+    int wheel_notches = 0;
+    unsigned max_scrolls = 1;
 };
 
 ActionTarget action_target(std::wstring_view action) {
@@ -207,10 +209,10 @@ ActionTarget action_target(std::wstring_view action) {
         return {L"Start with local transcription", UIA_ButtonControlTypeId, true};
     }
     if (action == L"start-meeting") {
-        return {L"Start meeting", UIA_ButtonControlTypeId, true, true};
+        return {L"Start meeting", UIA_ButtonControlTypeId, true, -32};
     }
     if (action == L"confirm-speech") {
-        return {L"Agree and start meeting", UIA_ButtonControlTypeId, true, true};
+        return {L"Agree and start meeting", UIA_ButtonControlTypeId, true, -32};
     }
     if (action == L"confirm-end") {
         return {L"End without saving", UIA_ButtonControlTypeId, true};
@@ -227,11 +229,14 @@ ActionTarget action_target(std::wstring_view action) {
     if (action == L"expand-meeting") {
         return {L"Expand", UIA_ButtonControlTypeId, true};
     }
+    if (action == L"observe-expanded-meeting") {
+        return {L"Collapse", UIA_ButtonControlTypeId, false};
+    }
     if (action == L"choose-russian-next-meeting") {
-        return {L"Answer in Russian next meeting", UIA_ButtonControlTypeId, true, true};
+        return {L"Answer in Russian next meeting", UIA_ButtonControlTypeId, true, -1, 16};
     }
     if (action == L"observe-russian-next-meeting") {
-        return {L"Answer language for the next meeting · Russian", UIA_StatusBarControlTypeId, false, true};
+        return {L"Answer language for the next meeting · Russian", UIA_StatusBarControlTypeId, false, 1, 16};
     }
     return {};
 }
@@ -263,7 +268,7 @@ ComPtr<IUIAutomationCondition> exact_target_condition(IUIAutomation2* automation
     return condition;
 }
 
-bool scroll_exact_panel(HWND window, DWORD pid, HANDLE process) {
+bool scroll_exact_panel(HWND window, DWORD pid, HANDLE process, int wheel_notches) {
     const auto previous_dpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
     if (!previous_dpi) {
         return false;
@@ -279,8 +284,8 @@ bool scroll_exact_panel(HWND window, DWORD pid, HANDLE process) {
         || !matches_panel(window, pid, process) || IsIconic(window) || !panel_is_active(window, pid)) {
         return false;
     }
-    // One viewport scroll to this HWND, without moving the system pointer.
-    constexpr auto scroll_delta = static_cast<WORD>(-32 * WHEEL_DELTA);
+    // Scroll this HWND without moving the system pointer.
+    const auto scroll_delta = static_cast<WORD>(wheel_notches * WHEEL_DELTA);
     return PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, scroll_delta),
         MAKELPARAM(static_cast<WORD>(centre.x), static_cast<WORD>(centre.y))) != FALSE;
 }
@@ -299,9 +304,10 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
     }
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
+    auto next_scroll = Clock::now();
     bool active_seen = false;
     bool target_seen = false;
-    bool scrolled = false;
+    unsigned scrolls = 0;
     do {
         if (!matches_panel(window, pid, process)) {
             return 3;
@@ -325,14 +331,16 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                 if (count > 1) {
                     return 6;
                 }
-                if (count == 0 && target.scroll_if_missing && !scrolled) {
+                if (count == 0 && target.wheel_notches != 0 && scrolls < target.max_scrolls
+                    && Clock::now() >= next_scroll) {
                     if (!active_panel()) {
                         return 3;
                     }
-                    if (!scroll_exact_panel(window, pid, process)) {
+                    if (!scroll_exact_panel(window, pid, process, target.wheel_notches)) {
                         return 9;
                     }
-                    scrolled = true;
+                    ++scrolls;
+                    next_scroll = Clock::now() + std::chrono::milliseconds(150);
                 }
                 target_seen = target_seen || count == 1;
                 ComPtr<IUIAutomationElement> element;
@@ -362,6 +370,11 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
         }
         Sleep(75);
     } while (Clock::now() < deadline);
+    RECT client{};
+    if (matches_panel(window, pid, process) && GetClientRect(window, &client)) {
+        std::fprintf(stderr, "UIA target wait: client=%ldx%ld active_seen=%d target_seen=%d scrolls=%u\n",
+            client.right - client.left, client.bottom - client.top, active_seen, target_seen, scrolls);
+    }
     if (!active_seen) {
         return 8;
     }

@@ -231,6 +231,12 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
             throw 'The fixture settings changed before the hosted language control.'
         }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'expand-meeting' $proof
+        $proof.stage = 'observeExpandedMeeting'
+        if ($Checkpoint) { & $Checkpoint 'ownedObserveExpandedMeeting' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-expanded-meeting' $proof
+        $proof.expandedPanelObserved = $true
+        $proof.stage = 'chooseNextAnswerLanguage'
+        if ($Checkpoint) { & $Checkpoint 'ownedChooseNextAnswerLanguage' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-russian-next-meeting' $proof
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-russian-next-meeting' $proof
         $updatedSettings = Confirm-FreelyHostedNextAnswerLanguage $settingsPath $beforeLanguage

@@ -160,6 +160,8 @@ The `aefef8b` Windows 11 ARM64 and Windows Server x64 unsigned install smoke job
 
 The `b28b3bb` macOS 26 job launched the product from its mounted ad hoc DMG. The downloaded image SHA-256 was `63727cc161677fa9dee4ca1ca1c2fe64620b9f5b7125b01159f67a1f4b5c54ee`. Its source tree matched Git and all 28 payload hashes matched. The app and three helpers passed strict signature verification and reported ARM64 and a macOS 15.0 deployment target. The same job captured synthetic meeting, answer, connection error and presentation windows in a separate Preview build. [Product first-run image](assets/qa/macos-welcome-b28b3bb-macos26.png) · [Native job](https://github.com/4wl2d/Freely/actions/runs/46948489615/job/143703167079) · [Preview surfaces](https://github.com/4wl2d/Freely/actions/runs/46948489615/artifacts/15645809315)
 
+On `840b43c`, both Windows runners passed unsigned upgrade and reached a running owned meeting. The next-answer language probe timed out while searching UI Automation for the Russian choice. The uninstall completed on both runners. The probe now observes the expanded panel explicitly and looks for the language controls in small scroll steps. Native save and ordinary End still need a successful repeat. [Windows 11 ARM64](https://github.com/4wl2d/Freely/actions/runs/46953835745/job/143723244167) · [Windows Server x64](https://github.com/4wl2d/Freely/actions/runs/46953835745/job/143723243317)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
