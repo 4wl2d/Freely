@@ -39,13 +39,15 @@ Three headless End trials on `4015bf9` stopped a live Core ML child during loadi
 
 A paired local Clarify probe evaluated 36 responses across four English and Russian fixtures. Quoting an earlier open question helped some Russian cases and caused a question about a route that the later transcript had already confirmed. A one-question instruction improved two English cases and missed the Russian open issue. Clarify quality remains open. [Prompt probe receipt](../Benchmarks/results/local-clarify-prompt-probe.json)
 
-On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%. An older setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
+On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%, and a Freely text-size setting from 100% to 200%. An older opacity setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
 
 ## Hosted first launch
 
 On `62a1b23`, the installed Windows x64 and ARM64 packages each opened the first-run client area on a fresh hosted profile. Both native jobs captured an identical 520 × 360 PNG with `PrintWindow` in client-only mode. The PNG SHA-256 is `dd56d9c73a1ffbd9cf5fc75e3aafa0672819302b3eb31252cc8d37b0b1b50105`. Both jobs subsequently failed ordinary Close. This capture precedes the welcome screen change. [Native run](https://github.com/4wl2d/Freely/actions/runs/46703264384)
 
 ![Installed Freely on first launch in the Windows native CI run](assets/qa/windows-first-launch-62a1b23.png)
+
+On `baa8409`, both installed panels again produced the same PNG. The contrast and reveal handlers returned from ordinary `WM_CLOSE` after GPUI queued quit. Both panels then exited with `0xC0000005` before the application loop returned. The harness recorded 31 ms on x64 and 20 ms on ARM64. [x64](https://github.com/4wl2d/Freely/actions/runs/46867957086/job/143414224371) · [ARM64](https://github.com/4wl2d/Freely/actions/runs/46867957086/job/143414224244)
 
 ## Rust intake behavior
 
