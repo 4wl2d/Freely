@@ -59,6 +59,7 @@ windows = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_TextServices",

@@ -19,16 +19,51 @@ use uuid::Uuid;
 
 const MAX_SAMPLES: usize = 16_384;
 const QUEUE_SIZE: usize = 256;
+pub const BENCHMARK_SCENE_DIR_ENV: &str = "FREELY_BENCHMARK_SCENE_DIR";
 
 static DIRECTORY: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-    std::env::var_os("FREELY_BENCHMARK_SCENE_DIR")
+    let directory = std::env::var_os(BENCHMARK_SCENE_DIR_ENV)
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+        .filter(|path| path.is_absolute());
+    #[cfg(target_os = "windows")]
+    let directory = directory.and_then(windows_benchmark_directory);
+    directory
 });
 static RECORDER: LazyLock<Option<Recorder>> = LazyLock::new(Recorder::open);
 
+pub fn benchmark_directory() -> Option<&'static Path> {
+    DIRECTORY.as_deref()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_benchmark_directory(path: PathBuf) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE};
+
+    let local_drive = |path: &Path| {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return false,
+        };
+        let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        // GetDriveTypeW reads this NUL-terminated drive root during the call.
+        let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+        matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE)
+    };
+    if !path.is_absolute() || !local_drive(&path) {
+        return None;
+    }
+    let resolved = path.canonicalize().ok()?;
+    (local_drive(&resolved) && resolved.is_dir()).then_some(resolved)
+}
+
 pub fn enabled() -> bool {
-    DIRECTORY.is_some()
+    benchmark_directory().is_some()
 }
 
 pub fn enable_session_diagnostics() {
@@ -39,7 +74,7 @@ pub fn enable_session_diagnostics() {
 
 /// Write the ended session's admission evidence on a worker, outside GPUI.
 pub async fn export_automatic_help(session_id: Option<Uuid>) {
-    let (Some(session_id), Some(directory)) = (session_id, DIRECTORY.as_ref()) else {
+    let (Some(session_id), Some(directory)) = (session_id, benchmark_directory()) else {
         return;
     };
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -133,7 +168,7 @@ struct Recorder {
 
 impl Recorder {
     fn open() -> Option<Self> {
-        let directory = DIRECTORY.as_ref()?;
+        let directory = benchmark_directory()?;
         let file_name = format!("scene-{}-{}.jsonl", std::process::id(), Uuid::new_v4());
         let mut file = create_trace_file(&directory.join(file_name)).ok()?;
         let (sender, receiver) = mpsc::sync_channel(QUEUE_SIZE);
@@ -329,4 +364,29 @@ pub fn clock_ns() -> Option<u64> {
     unsafe { QueryPerformanceCounter(&mut count) }.ok()?;
     let ticks = u128::try_from(count).ok()?;
     u64::try_from(ticks * 1_000_000_000 / u128::from(frequency)).ok()
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_benchmark_directory_requires_an_existing_local_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(
+            windows_benchmark_directory(folder.path().to_path_buf()),
+            Some(folder.path().canonicalize().unwrap())
+        );
+        let file = folder.path().join("fixture.txt");
+        File::create(&file).unwrap();
+        for invalid in [
+            file,
+            folder.path().join("missing"),
+            PathBuf::from("relative"),
+            PathBuf::from(r"\\server\share\trace"),
+            PathBuf::from(r"\\?\UNC\server\share\trace"),
+        ] {
+            assert!(windows_benchmark_directory(invalid).is_none());
+        }
+    }
 }

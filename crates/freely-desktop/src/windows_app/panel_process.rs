@@ -1,6 +1,7 @@
 //! Starts a native Desktop panel under a non-inherited, kill-on-close Job.
 
 use anyhow::{bail, ensure, Context, Result};
+use freely_desktop::scene_trace::{benchmark_directory, BENCHMARK_SCENE_DIR_ENV};
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -237,10 +238,24 @@ fn session_environment() -> Result<Vec<u16>> {
         length > 0 && length < root.len(),
         "could not resolve the Windows system directory"
     );
-    let mut block = "SystemRoot=".encode_utf16().collect::<Vec<_>>();
-    block.extend_from_slice(&root[..length]);
+    Ok(session_environment_block(
+        &root[..length],
+        benchmark_directory(),
+    ))
+}
+
+fn session_environment_block(root: &[u16], benchmark: Option<&Path>) -> Vec<u16> {
+    let mut block = Vec::new();
+    // Keep the explicit Win32 environment block sorted by variable name.
+    if let Some(path) = benchmark {
+        block.extend(BENCHMARK_SCENE_DIR_ENV.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(wide(path.as_os_str()));
+    }
+    block.extend("SystemRoot=".encode_utf16());
+    block.extend_from_slice(root);
     block.extend([0, 0]);
-    Ok(block)
+    block
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -265,6 +280,23 @@ mod tests {
 
     const ROLE: &str = "FREELY_TEST_SESSION_JOB_ROLE";
     const FIXTURE: &str = "windows_app::panel_process::tests::terminates_job_after_leader_exits";
+
+    #[test]
+    fn session_environment_copies_only_the_optional_benchmark_directory() {
+        let root = r"C:\Windows".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            session_environment_block(&root, None),
+            "SystemRoot=C:\\Windows\0\0"
+                .encode_utf16()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            session_environment_block(&root, Some(Path::new(r"C:\Тест = trace"))),
+            "FREELY_BENCHMARK_SCENE_DIR=C:\\Тест = trace\0SystemRoot=C:\\Windows\0\0"
+                .encode_utf16()
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn terminates_job_after_leader_exits() {

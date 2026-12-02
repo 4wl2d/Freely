@@ -137,7 +137,7 @@ On macOS the offline Vision checker verifies each frame hash, then checks the sy
 
 ## Desktop scene timing
 
-For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. Each recording process creates a separate `scene-<pid>-<run-id>.jsonl`. Keep the exact candidate hash and fixture metadata alongside the trace.
+For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. On Windows, use a local directory. The panel writes `scene-<pid>-<run-id>.jsonl`, and a separately owned meeting writes its report using the meeting process PID. Keep the exact candidate hash and fixture metadata alongside the traces.
 
 The probe timestamps answer text and transcript revisions when their original GPUI elements have run their paint pass and their bounds overlap the content clip. The timestamps use macOS uptime raw or Windows QueryPerformanceCounter, expressed in nanoseconds on the local host. Each line records an opaque generation or segment ID and revision or completion state. The same generation can first enter the scene already complete. The trace contains no text, audio, URLs or credentials. Collect the expected records before quitting and reject a trace that is missing, truncated, or contains `trace_incomplete`.
 
