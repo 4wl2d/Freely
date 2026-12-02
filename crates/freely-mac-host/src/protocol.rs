@@ -184,6 +184,15 @@ pub enum MeetingLanguage {
     Russian,
 }
 
+impl MeetingLanguage {
+    pub fn answer_preference(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Russian => "Russian",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptExportFormat {
@@ -409,6 +418,8 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         local_answer: Option<LocalAnswerSettings>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_answer: Option<ApiAnswerSettings>,
@@ -455,6 +466,10 @@ pub enum PanelCommand {
     HintShortcutResult(Result<(), HintShortcutError>),
     PanelOpacityResult(Result<f64, PanelOpacityError>),
     TextSizeResult(Result<u8, TextSizeError>),
+    AnswerLanguageResult {
+        request_id: u64,
+        result: Result<MeetingLanguage, AnswerLanguageError>,
+    },
     MeetingContextResult(Result<MeetingContextSettings, MeetingContextSaveFailure>),
     ChatGptSettings {
         request_id: u64,
@@ -518,6 +533,12 @@ pub enum PanelEvent {
         expected: u8,
         selected: u8,
     },
+    SetAnswerLanguage {
+        revision: u64,
+        request_id: u64,
+        expected: String,
+        selected: MeetingLanguage,
+    },
     SaveMeetingContext(MeetingContextSave),
     RevokeCloudSpeech,
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
@@ -561,6 +582,14 @@ fn default_text_size_percent() -> u8 {
 #[serde(rename_all = "snake_case")]
 pub enum TextSizeError {
     InvalidSelection,
+    Busy,
+    SaveFailed,
+    ReloadRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerLanguageError {
     Busy,
     SaveFailed,
     ReloadRequired,

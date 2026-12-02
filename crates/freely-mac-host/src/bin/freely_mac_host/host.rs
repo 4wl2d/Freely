@@ -17,6 +17,7 @@ use freely_mac_host::local::{
     ProcessExit, Request, DESKTOP_RELEASE, DISPLAY_SHARE_TIMEOUT,
 };
 use freely_mac_host::plan_owner::Scope as PlanScope;
+use freely_mac_host::protocol::AnswerLanguageError;
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
@@ -114,6 +115,7 @@ struct Panel {
     hint_shortcut_sent: Option<HintShortcutState>,
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     text_size_result: Option<Result<u8, TextSizeError>>,
+    answer_language_result: Option<(u64, Result<MeetingLanguage, AnswerLanguageError>)>,
     display_share_failed: bool,
     recovery_check: Option<DisplayShareRecoveryCheck>,
     recovery_status_sent: Option<DisplayShareRecovery>,
@@ -980,6 +982,16 @@ impl Host {
         }
     }
 
+    fn set_answer_language(&mut self, request_id: u64, expected: &str, selected: MeetingLanguage) {
+        let result = self
+            .connection_settings_store()
+            .ok_or(AnswerLanguageError::Busy)
+            .and_then(|store| save_answer_language(store, expected, selected));
+        if let Some(panel) = self.panel.as_mut() {
+            panel.answer_language_result = Some((request_id, result));
+        }
+    }
+
     fn set_meeting_context(&mut self, edit: MeetingContextSave) {
         let result = self
             .connection_settings_store()
@@ -1279,6 +1291,18 @@ impl Host {
             }
             PanelEvent::SetTextSize { expected, selected } if panel.visible => {
                 self.set_text_size(expected, selected)
+            }
+            PanelEvent::SetAnswerLanguage {
+                revision,
+                request_id,
+                expected,
+                selected,
+            } if panel.visible
+                && self.desired_visible
+                && panel.revision == revision
+                && self.revision == revision =>
+            {
+                self.set_answer_language(request_id, &expected, selected)
             }
             PanelEvent::RevokeCloudSpeech if panel.visible => {
                 if let Some(session) = self
@@ -1899,6 +1923,15 @@ impl Host {
                         panel.text_size_result = None;
                     }
                 }
+                if let Some((request_id, result)) = panel.answer_language_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::AnswerLanguageResult { request_id, result })
+                        .unwrap_or(true)
+                    {
+                        panel.answer_language_result = None;
+                    }
+                }
                 if let Some(result) = &panel.meeting_context_result {
                     if panel
                         .process
@@ -2054,6 +2087,9 @@ impl Host {
             .as_ref()
             .and_then(|settings| last_compact_placement(&settings.preferences.panel))
             .cloned();
+        let answer_language = settings
+            .as_ref()
+            .map(|settings| settings.preferences.ai.answer_language.clone());
         let preparation = settings.map(meeting_preparation);
         let hint_shortcut = DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status());
         let Some(process) = Helper::spawn(
@@ -2078,6 +2114,7 @@ impl Host {
             hint_shortcut_sent: hint_shortcut,
             panel_opacity_result: None,
             text_size_result: None,
+            answer_language_result: None,
             display_share_failed: false,
             recovery_check: None,
             recovery_status_sent: None,
@@ -2116,6 +2153,7 @@ impl Host {
             compact_placement,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
+            answer_language,
             local_answer,
             api_answer,
             custom_answer,
@@ -2666,6 +2704,34 @@ fn save_text_size(
         Ok(percent) if saved && percent == selected => Ok(percent),
         Ok(percent) if !saved && percent == previous => Err(TextSizeError::SaveFailed),
         _ => Err(TextSizeError::ReloadRequired),
+    }
+}
+
+fn save_answer_language(
+    store: &DesktopSettingsStore,
+    expected: &str,
+    selected: MeetingLanguage,
+) -> Result<MeetingLanguage, AnswerLanguageError> {
+    let mut writer = store.open_writer().map_err(|_| AnswerLanguageError::Busy)?;
+    let mut settings = store
+        .read_existing()
+        .map_err(|_| AnswerLanguageError::SaveFailed)?;
+    if settings.preferences.ai.answer_language != expected {
+        return Err(AnswerLanguageError::ReloadRequired);
+    }
+    let language = selected.answer_preference();
+    if expected == language {
+        return Ok(selected);
+    }
+    settings.preferences.ai.answer_language = language.into();
+    let saved = writer.save(&settings).is_ok();
+    match store
+        .read_existing()
+        .map(|settings| settings.preferences.ai.answer_language)
+    {
+        Ok(current) if saved && current == language => Ok(selected),
+        Ok(current) if !saved && current == expected => Err(AnswerLanguageError::SaveFailed),
+        _ => Err(AnswerLanguageError::ReloadRequired),
     }
 }
 
@@ -3309,6 +3375,47 @@ mod desktop_settings_tests {
             Err(TextSizeError::InvalidSelection)
         );
         assert_eq!(store.read_existing().unwrap(), settings);
+    }
+
+    #[test]
+    fn saving_answer_language_preserves_other_languages_and_the_answer_connection() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = store.read_existing().unwrap();
+        settings.api_answer = Some(connection);
+        settings.interface_language = InterfaceLanguage::Russian;
+        settings.preferences.audio.speech_language = "auto".into();
+        settings.preferences.ai.answer_language = "German".into();
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        assert_eq!(
+            save_answer_language(&store, "English", MeetingLanguage::Russian),
+            Err(AnswerLanguageError::ReloadRequired)
+        );
+        assert_eq!(store.read_existing().unwrap(), settings);
+        assert_eq!(
+            save_answer_language(&store, "German", MeetingLanguage::English),
+            Ok(MeetingLanguage::English)
+        );
+        settings.preferences.ai.answer_language = "English".into();
+        assert_eq!(store.read_existing().unwrap(), settings);
+        assert_eq!(
+            save_answer_language(&store, "English", MeetingLanguage::Russian),
+            Ok(MeetingLanguage::Russian)
+        );
+        settings.preferences.ai.answer_language = "Russian".into();
+        assert_eq!(store.read_existing().unwrap(), settings);
+
+        let mut preparation = meeting_preparation(settings);
+        preparation.interface_language = MeetingLanguage::English;
+        preparation.speech_language = Some("ru".into());
+        save_meeting_preparation(&store, preparation, None).unwrap();
+        let started = store.read_existing().unwrap();
+        assert_eq!(started.interface_language, InterfaceLanguage::English);
+        assert_eq!(started.preferences.audio.speech_language, "ru");
+        assert_eq!(started.preferences.ai.answer_language, "Russian");
+        assert_eq!(started.api_answer.as_ref().unwrap().model, "fixture");
     }
 
     #[test]

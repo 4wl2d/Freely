@@ -1,5 +1,5 @@
 #[path = "answer_models_settings.rs"]
-mod answer_models_settings;
+pub(super) mod answer_models_settings;
 #[path = "chatgpt_settings.rs"]
 pub(super) mod chatgpt_settings;
 #[path = "cloud_speech_ui.rs"]
@@ -30,6 +30,7 @@ use crate::native::meeting_context_editor::InstructionsSlot;
 use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::settings_window::{SettingsControl, SettingsScope, SettingsSection, SharingPreparation};
 use crate::welcome;
+use answer_models_settings::{AnswerLanguageControl, AnswerLanguageSettings};
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
@@ -158,6 +159,7 @@ pub struct PanelView {
     pub(super) hint_shortcut: HintShortcutPanel,
     pub(super) panel_opacity: PanelOpacitySettings,
     pub(super) text_size: TextSizeSettings,
+    pub(super) answer_language: AnswerLanguageSettings,
     pub(super) meeting_context: MeetingContextPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
@@ -226,6 +228,7 @@ impl PanelView {
             hint_shortcut: HintShortcutPanel::new(hint_shortcut),
             panel_opacity: PanelOpacitySettings::default(),
             text_size: TextSizeSettings::default(),
+            answer_language: AnswerLanguageSettings::default(),
             meeting_context: MeetingContextPanel::new(meeting_context),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
@@ -335,6 +338,7 @@ impl PanelView {
 
     pub(super) fn can_close_settings(&self) -> bool {
         !self.text_size.saving
+            && !self.answer_language.is_saving()
             && self
                 .settings
                 .as_ref()
@@ -349,6 +353,25 @@ impl PanelView {
             && self.settings.as_ref().is_some_and(|settings| {
                 settings.id == id && settings.section == SettingsSection::AnswerModels
             })
+    }
+
+    pub(super) fn answer_language_control(
+        &self,
+        id: WindowId,
+        selected: MeetingLanguage,
+    ) -> Option<AnswerLanguageControl> {
+        if self.session_running
+            || self.diagnostics_in_progress()
+            || !self.can_close_settings()
+            || !self.settings.as_ref().is_some_and(|settings| {
+                settings.id == id
+                    && matches!(settings.scope, SettingsScope::Preparation)
+                    && settings.section == SettingsSection::AnswerModels
+            })
+        {
+            return None;
+        }
+        self.answer_language.control(id, selected)
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
@@ -1216,6 +1239,7 @@ impl PanelView {
         let allow_navigation = settings.sharing != SharingPreparation::Pending
             && !self.diagnostics_in_progress()
             && !self.text_size.saving
+            && !self.answer_language.is_saving()
             && !self.meeting_context.is_open();
         let sections = [
             (

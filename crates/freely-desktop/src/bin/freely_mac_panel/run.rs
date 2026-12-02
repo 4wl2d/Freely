@@ -9,6 +9,7 @@ use crate::preparation::Preparation;
 use crate::settings_window::{
     AnswerSettingsEditor, SettingsScope, SettingsSection, SettingsWindow, SharingPreparation,
 };
+use crate::view::answer_models_settings::{AnswerLanguageControl, AnswerLanguageSettings};
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
 };
@@ -126,6 +127,7 @@ pub enum Message {
     ConfigureSpeechFromSettings(WindowId),
     ChooseSettingsSpeechLanguage(WindowId, &'static str),
     OpenAnswerEditorFromSettings(WindowId, AnswerSettingsEditor),
+    ChooseAnswerLanguage(AnswerLanguageControl),
     PrepareDisplayShare(WindowId),
     TestDisplayShareRecovery(WindowId),
     EnableDisplayShareRecovery(WindowId),
@@ -168,6 +170,7 @@ struct InitialPanel {
     session: SessionSnapshot,
     session_running: bool,
     preparation: Option<MeetingPreparation>,
+    answer_language: Option<String>,
     local_speech: DesktopLocalSpeechModel,
     meeting_context: Option<MeetingContextSettings>,
     connections: SavedConnections,
@@ -193,6 +196,7 @@ pub fn run() -> anyhow::Result<()> {
         compact_placement,
         probe_passive,
         preparation,
+        answer_language,
         local_answer,
         api_answer,
         custom_answer,
@@ -212,6 +216,7 @@ pub fn run() -> anyhow::Result<()> {
         session,
         session_running,
         preparation,
+        answer_language,
         local_speech,
         meeting_context,
         connections: SavedConnections {
@@ -329,7 +334,7 @@ async fn serve(
                 },
                 |_, cx| {
                     cx.new(|_| {
-                        PanelView::new(
+                        let mut view = PanelView::new(
                             &initial.snapshot,
                             initial.session,
                             initial.session_running,
@@ -338,7 +343,9 @@ async fn serve(
                             initial.hint_shortcut,
                             initial.meeting_context,
                             send.clone(),
-                        )
+                        );
+                        view.answer_language = AnswerLanguageSettings::new(initial.answer_language);
+                        view
                     })
                 },
             )
@@ -502,6 +509,7 @@ async fn serve(
                 let (leave_privacy, initialize_model) = window.update(cx, |view, _, cx| {
                     if view.diagnostics_in_progress()
                         || view.text_size.saving
+                        || view.answer_language.is_saving()
                         || view.meeting_context.is_open()
                     {
                         return (false, false);
@@ -517,6 +525,7 @@ async fn serve(
                             settings.section = section;
                             if section_changed {
                                 view.renew_model_controls();
+                                view.answer_language.renew_controls();
                             }
                             if leave_privacy {
                                 view.display_share_recovery.checking = false;
@@ -601,6 +610,40 @@ async fn serve(
                 }
             }
             Message::OpenAnswerEditorFromSettings(_, _) => {}
+            Message::ChooseAnswerLanguage(control)
+                if settings.as_ref().is_some_and(|settings| {
+                    settings.id() == control.window && settings.is_visible()
+                }) =>
+            {
+                let request = window.update(cx, |view, _, cx| {
+                    if view.answer_language_control(control.window, control.selected)
+                        != Some(control)
+                    {
+                        return None;
+                    }
+                    let request = view.answer_language.begin(control);
+                    if request.is_some() {
+                        cx.notify();
+                    }
+                    request
+                })?;
+                if let Some((request_id, expected)) = request {
+                    publish(&PanelEvent::SetAnswerLanguage {
+                        revision: initial.revision,
+                        request_id,
+                        expected,
+                        selected: control.selected,
+                    })?;
+                }
+            }
+            Message::ChooseAnswerLanguage(_) => {}
+            Message::Command(PanelCommand::AnswerLanguageResult { request_id, result }) => {
+                window.update(cx, |view, _, cx| {
+                    if view.answer_language.finish(request_id, result) {
+                        cx.notify();
+                    }
+                })?;
+            }
             Message::ChooseSettingsSpeechLanguage(id, language)
                 if matches!(language, "auto" | "en" | "ru")
                     && settings

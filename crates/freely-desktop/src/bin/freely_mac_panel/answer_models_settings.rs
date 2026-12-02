@@ -4,9 +4,84 @@ use crate::local_answers::profile_name;
 use crate::native::meeting_accessibility::{Frame, Target};
 use crate::preparation::text;
 use crate::settings_window::{AnswerSettingsEditor, SettingsControl};
-use freely_mac_host::protocol::{AnswerRouteSelection, MeetingLanguage};
+use freely_mac_host::protocol::{AnswerLanguageError, AnswerRouteSelection, MeetingLanguage};
 use freely_storage::local_answer_origin;
 use gpui::{div, prelude::*, rgb, Context, Div, Stateful, WindowId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnswerLanguageControl {
+    pub(crate) window: WindowId,
+    pub(crate) selected: MeetingLanguage,
+    revision: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct AnswerLanguageSettings {
+    saved: Option<String>,
+    pending: Option<u64>,
+    error: Option<AnswerLanguageError>,
+    revision: u64,
+}
+
+impl AnswerLanguageSettings {
+    pub(crate) fn new(saved: Option<String>) -> Self {
+        Self {
+            saved,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_saving(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn renew_controls(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn control(
+        &self,
+        window: WindowId,
+        selected: MeetingLanguage,
+    ) -> Option<AnswerLanguageControl> {
+        let saved = self.saved.as_deref()?;
+        (!self.is_saving()
+            && saved != selected.answer_preference()
+            && self.error != Some(AnswerLanguageError::ReloadRequired))
+        .then_some(AnswerLanguageControl {
+            window,
+            selected,
+            revision: self.revision,
+        })
+    }
+
+    pub(crate) fn begin(&mut self, control: AnswerLanguageControl) -> Option<(u64, String)> {
+        if self.control(control.window, control.selected) != Some(control) {
+            return None;
+        }
+        let expected = self.saved.clone()?;
+        self.renew_controls();
+        self.pending = Some(self.revision);
+        self.error = None;
+        Some((self.revision, expected))
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        request_id: u64,
+        result: Result<MeetingLanguage, AnswerLanguageError>,
+    ) -> bool {
+        if self.pending != Some(request_id) {
+            return false;
+        }
+        self.pending = None;
+        self.error = result.err();
+        if let Ok(selected) = result {
+            self.saved = Some(selected.answer_preference().into());
+        }
+        true
+    }
+}
 
 pub(super) fn render(
     view: &PanelView,
@@ -101,6 +176,7 @@ pub(super) fn render(
         .min_h_0()
         .gap_4()
         .overflow_y_scroll()
+        .child(render_answer_language(view, id, accessibility, cx))
         .when_some(status, |pane, status| {
             pane.child(div().relative().child(status).when_some(accessibility, |row, frame| {
                 row.child(frame.marker(Target::SettingsAnswerStatus, status.into(), None))
@@ -154,6 +230,101 @@ pub(super) fn render(
         );
     }
     pane
+}
+
+fn render_answer_language(
+    view: &PanelView,
+    id: WindowId,
+    accessibility: Option<&Frame>,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |english, russian| text(view.settings_language(), english, russian);
+    let state = &view.answer_language;
+    let saved = state.saved.as_deref();
+    let status: String = if state.is_saving() {
+        tr("Saving answer language…", "Сохраняем язык ответов…").into()
+    } else {
+        match state.error {
+            Some(AnswerLanguageError::ReloadRequired) => tr(
+                "Hide and reopen Freely to reload the saved answer language.",
+                "Скройте и снова откройте Freely, чтобы перечитать язык ответов.",
+            )
+            .into(),
+            Some(AnswerLanguageError::Busy | AnswerLanguageError::SaveFailed) => tr(
+                "Could not save the answer language. Try again.",
+                "Не удалось сохранить язык ответов. Повторите попытку.",
+            )
+            .into(),
+            None => match saved {
+                Some(value) => {
+                    let language = match value {
+                        "English" => tr("English", "Английский"),
+                        "Russian" => tr("Russian", "Русский"),
+                        _ => value,
+                    };
+                    format!(
+                        "{} · {language}",
+                        tr("Current answer language", "Текущий язык ответов")
+                    )
+                }
+                None => tr(
+                    "The saved answer language is unavailable.",
+                    "Сохранённый язык ответов недоступен.",
+                )
+                .into(),
+            },
+        }
+    };
+    let choices = [
+        (
+            MeetingLanguage::English,
+            "settings-answer-language-en",
+            Target::SettingsAnswerLanguageEnglish,
+            tr("Answers in English", "Ответы на английском"),
+        ),
+        (
+            MeetingLanguage::Russian,
+            "settings-answer-language-ru",
+            Target::SettingsAnswerLanguageRussian,
+            tr("Answers in Russian", "Ответы на русском"),
+        ),
+    ];
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(tr("Answer language", "Язык ответов"))
+        .child(
+            div()
+                .relative()
+                .text_sm()
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::SettingsAnswerLanguageStatus,
+                        status.clone(),
+                        Some(status.clone()),
+                    ))
+                })
+                .child(status),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(choices.into_iter().map(|(choice, element, target, label)| {
+                    settings_control(
+                        element,
+                        label,
+                        saved == Some(choice.answer_preference()),
+                        view.answer_language_control(id, choice)
+                            .map(SettingsControl::ChooseAnswerLanguage),
+                        target,
+                        accessibility,
+                        cx,
+                    )
+                })),
+        )
 }
 
 fn accessible_details(name: &str, description: &str, saved: Option<&str>) -> String {
@@ -224,6 +395,30 @@ fn saved_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_language_controls_wait_for_the_owned_request_and_retire_old_actions() {
+        let window = WindowId::from(1);
+        let mut state = AnswerLanguageSettings::new(Some("German".into()));
+        let stale = state.control(window, MeetingLanguage::Russian).unwrap();
+        assert_ne!(
+            state.control(WindowId::from(2), MeetingLanguage::Russian),
+            Some(stale)
+        );
+
+        state.renew_controls();
+        assert!(state.begin(stale).is_none());
+        let choice = state.control(window, MeetingLanguage::Russian).unwrap();
+        let (request, expected) = state.begin(choice).unwrap();
+        assert_eq!(expected, "German");
+        assert!(state.control(window, MeetingLanguage::English).is_none());
+        assert!(!state.finish(request + 1, Ok(MeetingLanguage::English)));
+        assert_eq!(state.saved.as_deref(), Some("German"));
+        assert!(state.finish(request, Ok(MeetingLanguage::Russian)));
+        assert_eq!(state.saved.as_deref(), Some("Russian"));
+        assert!(state.control(window, MeetingLanguage::Russian).is_none());
+        assert!(state.control(window, MeetingLanguage::English).is_some());
+    }
     use freely_storage::{
         ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, CustomAnswerEndpoint,
         CustomAnswerSettings, DesktopSettings,

@@ -122,9 +122,12 @@ pub(crate) enum Target {
     EndCancel,
     LocalSpeechModelStatus,
     LocalSpeechModelControl,
+    SettingsAnswerLanguageStatus,
+    SettingsAnswerLanguageEnglish,
+    SettingsAnswerLanguageRussian,
 }
 
-const NODE_COUNT: usize = Target::LocalSpeechModelControl as usize + 1;
+const NODE_COUNT: usize = Target::SettingsAnswerLanguageRussian as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -225,6 +228,9 @@ impl Target {
         Self::EndCancel,
         Self::LocalSpeechModelStatus,
         Self::LocalSpeechModelControl,
+        Self::SettingsAnswerLanguageStatus,
+        Self::SettingsAnswerLanguageEnglish,
+        Self::SettingsAnswerLanguageRussian,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -336,6 +342,9 @@ impl Target {
             Self::EndCancel => "freely-end-cancel",
             Self::LocalSpeechModelStatus => "freely-local-speech-model-status",
             Self::LocalSpeechModelControl => "freely-local-speech-model-control",
+            Self::SettingsAnswerLanguageStatus => "freely-settings-answer-language-status",
+            Self::SettingsAnswerLanguageEnglish => "freely-settings-answer-language-en",
+            Self::SettingsAnswerLanguageRussian => "freely-settings-answer-language-ru",
         }
     }
 
@@ -360,6 +369,7 @@ impl Target {
                 | Self::EndSummary
                 | Self::EndStatus
                 | Self::LocalSpeechModelStatus
+                | Self::SettingsAnswerLanguageStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -528,6 +538,11 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
         Some(Press::ModelControl(control)) => {
             !matches!(previous, Some(Press::ModelControl(current)) if current == control)
         }
+        Some(Press::Settings(SettingsControl::ChooseAnswerLanguage(control))) => !matches!(
+            previous,
+            Some(Press::Settings(SettingsControl::ChooseAnswerLanguage(current)))
+                if current == control
+        ),
         _ => false,
     }
 }
@@ -670,7 +685,10 @@ impl MeetingAccessibility {
                     unsafe { view.setAccessibilityValue(Some(&value)) };
                     if matches!(
                         target,
-                        Target::Status | Target::EndStatus | Target::LocalSpeechModelStatus
+                        Target::Status
+                            | Target::EndStatus
+                            | Target::LocalSpeechModelStatus
+                            | Target::SettingsAnswerLanguageStatus
                     ) && !view.isHidden()
                     {
                         unsafe {

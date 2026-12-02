@@ -5,6 +5,7 @@ use crate::native::meeting_accessibility::MeetingAccessibility;
 use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingContextEditor};
 use crate::native::InstructionsHost;
 use crate::preparation::text;
+use crate::view::answer_models_settings::AnswerLanguageControl;
 use crate::view::{
     chatgpt_settings, custom_answers, grok_build_settings,
     meeting_context::Action as ContextAction, PanelView, SettingsSurface,
@@ -90,6 +91,7 @@ pub(super) enum SettingsControl {
     ConfigureCloudSpeech(WindowId),
     ChooseSpeechLanguage(WindowId, &'static str),
     OpenAnswerEditor(WindowId, AnswerSettingsEditor),
+    ChooseAnswerLanguage(AnswerLanguageControl),
 }
 
 impl SettingsControl {
@@ -105,6 +107,7 @@ impl SettingsControl {
                 Message::ChooseSettingsSpeechLanguage(id, language)
             }
             Self::OpenAnswerEditor(id, editor) => Message::OpenAnswerEditorFromSettings(id, editor),
+            Self::ChooseAnswerLanguage(control) => Message::ChooseAnswerLanguage(control),
         }
     }
 }
