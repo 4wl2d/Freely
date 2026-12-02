@@ -1,0 +1,207 @@
+use super::{SetupWindow, Target};
+use crate::windows_app::{ModelState, SourceChooser};
+use freely_storage::{DesktopSettings, InterfaceLanguage};
+use gpui::{Context, EntityId, Window};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Scope {
+    settings: DesktopSettings,
+    page: Page,
+}
+
+#[derive(Clone, PartialEq)]
+enum Page {
+    Welcome(InterfaceLanguage),
+    Preparation {
+        model_action: Option<Target>,
+        job: Option<Download>,
+        can_start: bool,
+        context: Option<[u8; 32]>,
+        context_committed: bool,
+        model_options_open: bool,
+        source_chooser: Option<SourceChooser>,
+    },
+    Answers {
+        editor: EntityId,
+        revision: u64,
+    },
+}
+
+#[derive(Clone)]
+struct Download(Arc<AtomicBool>);
+
+impl PartialEq for Download {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Scope {
+    pub(super) fn current(view: &SetupWindow, cx: &Context<SetupWindow>) -> Option<Self> {
+        let desktop = view.desktop.as_ref()?;
+        if desktop.meeting.is_some()
+            || desktop.stopping
+            || view.pending_plan_start.is_some()
+            || view.context_settings.is_some()
+            || view.chatgpt_settings.is_some()
+            || view.grok_build_settings.is_some()
+            || view.speech_setup.is_some()
+            || view.speech_consent.is_some()
+            || view.native_dialog_open()
+        {
+            return None;
+        }
+
+        let page = if let Some(editor) = &view.answer_setup {
+            Page::Answers {
+                editor: editor.address.entity_id(),
+                revision: editor.accessibility_revision(),
+            }
+        } else if let Some(language) = view.welcome_language() {
+            Page::Welcome(language)
+        } else {
+            let model = &desktop.local_model;
+            let cloud_speech = desktop.settings.cloud_speech.is_some();
+            let selection_matches = model.selection == desktop.settings.local_speech;
+            let model_action = if selection_matches
+                && matches!(model.state, ModelState::Downloading)
+                && model
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
+            {
+                Some(Target::CancelModel)
+            } else if !cloud_speech && model.cancel.is_none() {
+                if !selection_matches {
+                    Some(Target::VerifyModel)
+                } else {
+                    match model.state {
+                        ModelState::DownloadNeeded if model.installation.is_some() => {
+                            Some(Target::DownloadModel)
+                        }
+                        ModelState::Failed(_) if model.installation.is_some() => {
+                            Some(Target::RetryModel)
+                        }
+                        _ => None,
+                    }
+                }
+            } else {
+                None
+            };
+            let context = view
+                .meeting_context_draft
+                .as_ref()
+                .and_then(|draft| draft.snapshot(cx));
+            let context_committed = view.meeting_context_draft.is_none() || context.is_some();
+            // Bind an old Start invocation to the same committed draft without publishing it.
+            let context = context.map(|draft| {
+                let mut hash = Sha256::new();
+                hash.update(draft.notes.len().to_le_bytes());
+                hash.update(draft.notes.as_bytes());
+                hash.update(draft.pinned_facts.as_bytes());
+                hash.finalize().into()
+            });
+            Page::Preparation {
+                model_action,
+                job: model.cancel.as_ref().cloned().map(Download),
+                can_start: desktop.can_start(),
+                context,
+                context_committed,
+                model_options_open: view.local_model_options_open,
+                source_chooser: desktop.chooser,
+            }
+        };
+        Some(Self {
+            settings: desktop.settings.clone(),
+            page,
+        })
+    }
+
+    pub(super) fn allows(&self, target: Target) -> bool {
+        match (&self.page, target) {
+            (
+                Page::Welcome(_),
+                Target::WelcomeLanguage | Target::WelcomeLocal | Target::WelcomeConnectAnswers,
+            ) => true,
+            (Page::Preparation { .. }, Target::Language | Target::ConnectAnswers) => true,
+            (
+                Page::Preparation {
+                    can_start,
+                    context_committed,
+                    ..
+                },
+                Target::StartMeeting,
+            ) => *can_start && *context_committed,
+            (Page::Preparation { model_action, .. }, target) => *model_action == Some(target),
+            (Page::Answers { .. }, Target::BackFromAnswers) => true,
+            _ => false,
+        }
+    }
+}
+
+pub(in crate::windows_app) fn invoke(
+    target: Target,
+    view: &mut SetupWindow,
+    window: &mut Window,
+    cx: &mut Context<SetupWindow>,
+) {
+    match target {
+        Target::WelcomeLanguage => {
+            let Some(language) = view.welcome_language() else {
+                return;
+            };
+            let alternate = match language {
+                InterfaceLanguage::English => InterfaceLanguage::Russian,
+                InterfaceLanguage::Russian => InterfaceLanguage::English,
+            };
+            view.set_welcome_language(alternate, cx);
+        }
+        Target::WelcomeLocal => view.finish_welcome(false, cx),
+        Target::WelcomeConnectAnswers => view.finish_welcome(true, cx),
+        Target::Language => {
+            let Some(desktop) = &view.desktop else {
+                return;
+            };
+            let language = match desktop.settings.interface_language {
+                InterfaceLanguage::English => InterfaceLanguage::Russian,
+                InterfaceLanguage::Russian => InterfaceLanguage::English,
+            };
+            view.edit_settings(cx, |settings| settings.interface_language = language);
+        }
+        Target::VerifyModel => view.prepare_model(false, cx),
+        Target::DownloadModel | Target::RetryModel => view.prepare_model(true, cx),
+        Target::CancelModel => view.cancel_model(cx),
+        Target::ConnectAnswers => view.open_answers(cx),
+        Target::BackFromAnswers => view.close_answers(cx),
+        Target::StartMeeting => view.start_meeting(window, cx),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+impl Scope {
+    pub(super) fn welcome_fixture(language: InterfaceLanguage) -> Self {
+        Self {
+            settings: DesktopSettings::default(),
+            page: Page::Welcome(language),
+        }
+    }
+
+    pub(super) fn fixture(download: Option<Arc<AtomicBool>>, can_start: bool) -> Self {
+        Self {
+            settings: DesktopSettings::default(),
+            page: Page::Preparation {
+                model_action: download.as_ref().map(|_| Target::CancelModel),
+                job: download.map(Download),
+                can_start,
+                context: None,
+                context_committed: true,
+                model_options_open: false,
+                source_chooser: None,
+            },
+        }
+    }
+}

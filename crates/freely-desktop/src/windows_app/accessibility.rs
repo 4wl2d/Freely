@@ -15,10 +15,14 @@ use uuid::Uuid;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
-const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 6;
+mod setup;
 
-#[derive(Clone, Copy)]
+pub(super) use setup::invoke as invoke_setup;
+
+const ROOT: NodeId = NodeId(0);
+const NODE_COUNT: usize = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Status,
     Hint,
@@ -26,6 +30,19 @@ pub(super) enum Target {
     Clarify,
     Summary,
     Answer,
+    ModelStatus,
+    Language,
+    VerifyModel,
+    DownloadModel,
+    RetryModel,
+    CancelModel,
+    ConnectAnswers,
+    BackFromAnswers,
+    StartMeeting,
+    WelcomeIntro,
+    WelcomeLanguage,
+    WelcomeLocal,
+    WelcomeConnectAnswers,
 }
 
 impl Target {
@@ -36,20 +53,50 @@ impl Target {
         Self::Clarify,
         Self::Summary,
         Self::Answer,
+        Self::ModelStatus,
+        Self::Language,
+        Self::VerifyModel,
+        Self::DownloadModel,
+        Self::RetryModel,
+        Self::CancelModel,
+        Self::ConnectAnswers,
+        Self::BackFromAnswers,
+        Self::StartMeeting,
+        Self::WelcomeIntro,
+        Self::WelcomeLanguage,
+        Self::WelcomeLocal,
+        Self::WelcomeConnectAnswers,
     ];
 
     fn action(self) -> Option<QuickAction> {
         match self {
-            Self::Status | Self::Answer => None,
             Self::Hint => Some(QuickAction::Hint),
             Self::Say => Some(QuickAction::Say),
             Self::Clarify => Some(QuickAction::Clarify),
             Self::Summary => Some(QuickAction::Summary),
+            _ => None,
         }
     }
 
     fn id(self, generation: u64) -> NodeId {
         NodeId(generation * (NODE_COUNT as u64 + 1) + self as u64 + 1)
+    }
+
+    fn setup_button(self) -> bool {
+        matches!(
+            self,
+            Self::Language
+                | Self::VerifyModel
+                | Self::DownloadModel
+                | Self::RetryModel
+                | Self::CancelModel
+                | Self::ConnectAnswers
+                | Self::BackFromAnswers
+                | Self::StartMeeting
+                | Self::WelcomeLanguage
+                | Self::WelcomeLocal
+                | Self::WelcomeConnectAnswers
+        )
     }
 }
 
@@ -65,10 +112,22 @@ impl From<QuickAction> for Target {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Scope {
+struct MeetingScope {
     session: Uuid,
     compact: bool,
     can_invoke: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Scope {
+    Meeting(MeetingScope),
+    Setup(Box<setup::Scope>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Meeting { compact: bool, action: QuickAction },
+    Setup(Target),
 }
 
 #[derive(PartialEq)]
@@ -90,7 +149,22 @@ impl Published {
         if self.scope == scope && self.samples == samples {
             return false;
         }
-        if self.scope.map(|scope| scope.session) != scope.map(|scope| scope.session) {
+        let same_generation = match (&self.scope, &scope) {
+            (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => old.session == new.session,
+            (Some(Scope::Setup(old)), Some(Scope::Setup(new))) => {
+                old == new
+                    && Target::ALL
+                        .iter()
+                        .filter(|target| target.setup_button())
+                        .all(|target| {
+                            let index = *target as usize;
+                            self.samples[index].as_ref().map(|sample| &sample.label)
+                                == samples[index].as_ref().map(|sample| &sample.label)
+                        })
+            }
+            _ => false,
+        };
+        if !same_generation {
             self.generation += 1;
         }
         self.scope = scope;
@@ -102,12 +176,12 @@ impl Published {
         let mut root = Node::new(Role::Window);
         root.set_label("Freely");
         let mut children = Vec::new();
-        if let Some(scope) = self.scope {
+        if let Some(scope) = &self.scope {
             for (target, sample) in Target::ALL.into_iter().zip(&self.samples) {
                 let Some(sample) = sample else { continue };
                 let mut node = Node::new(match target {
-                    Target::Status => Role::Status,
-                    Target::Answer => Role::Label,
+                    Target::Status | Target::ModelStatus => Role::Status,
+                    Target::Answer | Target::WelcomeIntro => Role::Label,
                     _ => Role::Button,
                 });
                 node.set_label(sample.label.clone());
@@ -121,8 +195,11 @@ impl Published {
                 if matches!(target, Target::Status) {
                     node.set_live(Live::Polite);
                 }
-                if target.action().is_some() {
-                    if scope.can_invoke {
+                if target.action().is_some() || target.setup_button() {
+                    if match scope {
+                        Scope::Meeting(scope) => scope.can_invoke && target.action().is_some(),
+                        Scope::Setup(scope) => scope.allows(target),
+                    } {
                         // The Windows adapter exposes AccessKit Click as UIA Invoke.
                         node.add_action(Action::Click);
                     } else {
@@ -143,20 +220,31 @@ impl Published {
         }
     }
 
-    fn invoke(&self, target: NodeId, current: Scope) -> Option<QuickAction> {
-        let scope = self.scope?;
-        if !current.can_invoke || !scope.can_invoke || scope.session != current.session {
-            return None;
-        }
-        Target::ALL
+    fn invoke(&self, target: NodeId, current: &Scope) -> Option<Invocation> {
+        let item = Target::ALL
             .into_iter()
             .zip(&self.samples)
-            .find_map(|(item, sample)| {
-                (sample.is_some() && item.id(self.generation) == target)
-                    .then(|| item.action())
-                    .flatten()
-            })
-            .filter(|action| !current.compact || *action == QuickAction::Hint)
+            .find(|(item, sample)| sample.is_some() && item.id(self.generation) == target)?
+            .0;
+        match (self.scope.as_ref()?, current) {
+            (Scope::Meeting(previous), Scope::Meeting(current))
+                if current.can_invoke
+                    && previous.can_invoke
+                    && current.session == previous.session =>
+            {
+                let action = item.action()?;
+                (!current.compact || action == QuickAction::Hint).then_some(Invocation::Meeting {
+                    compact: current.compact,
+                    action,
+                })
+            }
+            (Scope::Setup(previous), Scope::Setup(current))
+                if previous == current && current.allows(item) =>
+            {
+                Some(Invocation::Setup(item))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -192,6 +280,7 @@ pub(super) struct Bridge {
     adapter: RefCell<SubclassingAdapter>,
     published: Rc<RefCell<Published>>,
     frame_revision: Cell<u64>,
+    published_revision: Cell<u64>,
 }
 
 impl Drop for Bridge {
@@ -226,24 +315,37 @@ impl Bridge {
             adapter: RefCell::new(adapter),
             published,
             frame_revision: Cell::new(0),
+            published_revision: Cell::new(0),
         });
         cx.spawn_in(window, async move |view, cx| {
             while let Some(target) = requests.recv().await {
                 if view
                     .update_in(cx, |view, window, cx| {
-                        let action = view.accessibility_scope().and_then(|scope| {
+                        let action = view.accessibility_scope(cx).and_then(|scope| {
                             let bridge = view.accessibility.as_ref()?;
                             if !is_visible(bridge.hwnd) {
                                 return None;
                             }
-                            Some((scope, bridge.published.borrow().invoke(target, scope)?))
+                            if matches!(scope, Scope::Setup(_))
+                                && (!window.is_window_active()
+                                    || bridge.published_revision.get()
+                                        != bridge.frame_revision.get())
+                            {
+                                return None;
+                            }
+                            bridge.published.borrow().invoke(target, &scope)
                         });
-                        if let Some((scope, action)) = action {
-                            if scope.compact {
+                        match action {
+                            Some(Invocation::Meeting { compact: true, .. }) => {
                                 view.show_hint(window, cx);
-                            } else {
+                            }
+                            Some(Invocation::Meeting { action, .. }) => {
                                 view.request_quick_action(action, cx);
                             }
+                            Some(Invocation::Setup(action)) => {
+                                setup::invoke(action, view, window, cx)
+                            }
+                            None => {}
                         }
                     })
                     .is_err()
@@ -277,6 +379,7 @@ impl Bridge {
     }
 
     fn publish(&self, scope: Option<Scope>, samples: [Option<Sample>; NODE_COUNT]) {
+        self.published_revision.set(self.frame_revision.get());
         let (scope, samples) = if scope.is_some() && !is_visible(self.hwnd) {
             (None, Default::default())
         } else {
@@ -300,7 +403,7 @@ fn is_visible(hwnd: HWND) -> bool {
 }
 
 impl SetupWindow {
-    fn accessibility_scope(&self) -> Option<Scope> {
+    fn accessibility_scope(&self, cx: &Context<Self>) -> Option<Scope> {
         if self.display_ui_hidden()
             || self.hint_shortcut_editor.is_some()
             || self
@@ -310,11 +413,14 @@ impl SetupWindow {
         {
             return None;
         }
-        let live = self.desktop.as_ref()?.meeting.as_ref()?;
+        let desktop = self.desktop.as_ref()?;
+        let Some(live) = desktop.meeting.as_ref() else {
+            return setup::Scope::current(self, cx).map(|scope| Scope::Setup(Box::new(scope)));
+        };
         if live.confirm_end || live.saving {
             return None;
         }
-        Some(Scope {
+        Some(Scope::Meeting(MeetingScope {
             session: live.status.session_id?,
             compact: live.is_compact(),
             can_invoke: live.has_answers
@@ -323,15 +429,15 @@ impl SetupWindow {
                     SessionPhase::Running | SessionPhase::Recovering
                 )
                 && !live.screen_control.blocks_questions(),
-        })
+        }))
     }
 
-    pub(super) fn accessibility_frame(&self) -> Option<Frame> {
+    pub(super) fn accessibility_frame(&self, cx: &Context<Self>) -> Option<Frame> {
         let bridge = self.accessibility.as_ref()?;
         Some(Frame(Rc::new(FrameState {
             bridge: Rc::downgrade(bridge),
             revision: bridge.next_frame(),
-            scope: self.accessibility_scope(),
+            scope: self.accessibility_scope(cx),
             samples: RefCell::new(Default::default()),
             scheduled: Cell::new(false),
         })))
@@ -386,7 +492,7 @@ impl Frame {
                     window.defer(cx, move |_, _| {
                         if let Some(bridge) = frame.bridge.upgrade() {
                             if bridge.frame_revision.get() == frame.revision {
-                                bridge.publish(frame.scope, frame.samples.take());
+                                bridge.publish(frame.scope.clone(), frame.samples.take());
                             }
                         }
                     });
@@ -404,14 +510,21 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[test]
     fn remembered_uia_action_cannot_invoke_after_hide_or_session_change() {
-        let scope = Scope {
+        let meeting = MeetingScope {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: true,
         };
+        let scope = Scope::Meeting(meeting);
+        let invoke_hint = Some(Invocation::Meeting {
+            compact: false,
+            action: QuickAction::Hint,
+        });
         let hint = || {
             let mut samples: [Option<Sample>; NODE_COUNT] = Default::default();
             samples[Target::Hint as usize] = Some(Sample {
@@ -422,22 +535,125 @@ mod tests {
             samples
         };
         let mut published = Published::default();
-        assert!(published.update(Some(scope), hint()));
+        assert!(published.update(Some(scope.clone()), hint()));
         let action = Target::Hint.id(published.generation);
-        assert_eq!(published.invoke(action, scope), Some(QuickAction::Hint));
-        let new_scope = Scope {
+        assert_eq!(published.invoke(action, &scope), invoke_hint);
+        let new_scope = Scope::Meeting(MeetingScope {
             session: Uuid::new_v4(),
-            ..scope
-        };
-        assert_eq!(published.invoke(action, new_scope), None);
+            ..meeting
+        });
+        assert_eq!(published.invoke(action, &new_scope), None);
         assert!(published.update(None, Default::default()));
         assert_eq!(published.tree().nodes.len(), 1);
-        assert_eq!(published.invoke(action, scope), None);
-        assert!(published.update(Some(scope), hint()));
-        assert_eq!(published.invoke(action, scope), None);
+        assert_eq!(published.invoke(action, &scope), None);
+        assert!(published.update(Some(scope.clone()), hint()));
+        assert_eq!(published.invoke(action, &scope), None);
         assert_eq!(
-            published.invoke(Target::Hint.id(published.generation), scope),
-            Some(QuickAction::Hint)
+            published.invoke(Target::Hint.id(published.generation), &scope),
+            invoke_hint,
+        );
+    }
+
+    fn one_sample(target: Target, label: &str, bounds: Rect) -> [Option<Sample>; NODE_COUNT] {
+        let mut samples = <[Option<Sample>; NODE_COUNT]>::default();
+        samples[target as usize] = Some(Sample {
+            bounds,
+            label: label.to_owned(),
+            value: None,
+        });
+        samples
+    }
+
+    #[test]
+    fn a_welcome_action_expires_after_a_language_or_page_change() {
+        use freely_storage::InterfaceLanguage;
+
+        let english = Scope::Setup(Box::new(setup::Scope::welcome_fixture(
+            InterfaceLanguage::English,
+        )));
+        let russian = Scope::Setup(Box::new(setup::Scope::welcome_fixture(
+            InterfaceLanguage::Russian,
+        )));
+        let preparation = Scope::Setup(Box::new(setup::Scope::fixture(None, true)));
+        let bounds = Rect::new(2., 4., 36., 48.);
+        for (target, label) in [
+            (Target::WelcomeLocal, "Start with local transcription"),
+            (Target::WelcomeConnectAnswers, "Connect AI"),
+        ] {
+            let mut published = Published::default();
+            published.update(Some(english.clone()), one_sample(target, label, bounds));
+            let id = target.id(published.generation);
+            let tree = published.tree();
+            let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+            assert_eq!(node.label(), Some(label));
+            assert!(node.supports_action(Action::Click));
+            assert_eq!(
+                published.invoke(id, &english),
+                Some(Invocation::Setup(target))
+            );
+            assert_eq!(published.invoke(id, &russian), None);
+            assert_eq!(published.invoke(id, &preparation), None);
+        }
+    }
+
+    #[test]
+    fn setup_start_needs_the_visible_painted_target_and_current_readiness() {
+        let ready = Scope::Setup(Box::new(setup::Scope::fixture(None, true)));
+        let blocked = Scope::Setup(Box::new(setup::Scope::fixture(None, false)));
+        let mut published = Published::default();
+        let bounds = Rect::new(2., 4., 36., 48.);
+        let start = Target::StartMeeting;
+        let samples = || one_sample(start, "Начать встречу", bounds);
+        published.update(Some(ready.clone()), samples());
+        let id = start.id(published.generation);
+        let tree = published.tree();
+        let node = &tree
+            .nodes
+            .iter()
+            .find(|(target, _)| *target == id)
+            .unwrap()
+            .1;
+        assert_eq!(node.label(), Some("Начать встречу"));
+        assert_eq!(node.bounds(), Some(bounds));
+        assert!(node.supports_action(Action::Click));
+        assert_eq!(published.invoke(id, &blocked), None);
+        assert_eq!(published.invoke(id, &ready), Some(Invocation::Setup(start)));
+
+        published.update(Some(ready.clone()), Default::default());
+        assert_eq!(published.invoke(id, &ready), None);
+        published.update(Some(ready.clone()), samples());
+        assert_eq!(published.invoke(id, &ready), None);
+        assert_eq!(
+            published.invoke(start.id(published.generation), &ready),
+            Some(Invocation::Setup(start)),
+        );
+    }
+
+    #[test]
+    fn stale_model_cancel_cannot_cancel_a_replacement_download_at_the_same_location() {
+        let first = Scope::Setup(Box::new(setup::Scope::fixture(
+            Some(Arc::new(AtomicBool::new(false))),
+            false,
+        )));
+        let replacement = Scope::Setup(Box::new(setup::Scope::fixture(
+            Some(Arc::new(AtomicBool::new(false))),
+            false,
+        )));
+        let mut published = Published::default();
+        let cancel = Target::CancelModel;
+        let samples = || one_sample(cancel, "Отменить", Rect::new(1., 1., 5., 6.));
+        published.update(Some(first.clone()), samples());
+        let id = cancel.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &first),
+            Some(Invocation::Setup(cancel))
+        );
+        assert_eq!(published.invoke(id, &replacement), None);
+        published.update(Some(replacement.clone()), samples());
+        assert_eq!(published.invoke(id, &replacement), None);
+        assert_eq!(
+            published.invoke(cancel.id(published.generation), &replacement),
+            Some(Invocation::Setup(cancel))
         );
     }
 }

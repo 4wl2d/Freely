@@ -111,6 +111,37 @@ impl Style {
         self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
     }
 
+    fn setup_control(
+        self,
+        cx: &Context<SetupWindow>,
+        frame: Option<&AccessibilityFrame>,
+        target: AccessibilityTarget,
+        id: &'static str,
+        label: &str,
+        emphasis: bool,
+    ) -> Stateful<Div> {
+        self.window_control(
+            cx,
+            id,
+            label.to_owned(),
+            emphasis,
+            move |view, window, cx| super::accessibility::invoke_setup(target, view, window, cx),
+        )
+        .when_some(frame, |button, frame| {
+            button
+                .relative()
+                .child(frame.marker(target, label.to_owned(), None))
+        })
+    }
+
+    fn model_status(self, frame: Option<&AccessibilityFrame>, label: impl Into<String>) -> Div {
+        let label = label.into();
+        self.muted(label.clone()).when_some(frame, |row, frame| {
+            row.relative()
+                .child(frame.marker(AccessibilityTarget::ModelStatus, label, None))
+        })
+    }
+
     pub(super) fn window_control(
         self,
         cx: &Context<SetupWindow>,
@@ -251,7 +282,7 @@ impl Render for SetupWindow {
                 })
         });
         let style = Style::new(window, language, cx);
-        let accessibility = self.accessibility_frame();
+        let accessibility = self.accessibility_frame(cx);
         let live = self
             .desktop
             .as_ref()
@@ -275,7 +306,7 @@ impl Render for SetupWindow {
                 render_compact_meeting(live, accessibility.as_ref(), style, cx)
             }
             (_, _, Some(desktop), _) if welcome_language.is_some() => {
-                render_welcome(desktop, style, cx)
+                render_welcome(desktop, accessibility.as_ref(), style, cx)
             }
             (_, _, Some(desktop), _) => {
                 render_desktop(desktop, self, accessibility.as_ref(), style, cx)
@@ -536,11 +567,14 @@ fn render_desktop(
                     render_speech_consent(desktop, &start.consent, style, cx)
                 }
                 (_, _, _, Some(editor), _) => render_speech_setup(desktop, editor, style, cx),
-                (_, _, _, _, Some(editor)) => render_answer_setup(desktop, editor, style, cx),
+                (_, _, _, _, Some(editor)) => {
+                    render_answer_setup(desktop, editor, accessibility, style, cx)
+                }
                 _ => render_setup(
                     desktop,
                     view.local_model_options_open,
                     view.meeting_context_draft.as_ref(),
+                    accessibility,
                     style,
                     cx,
                 ),
@@ -630,11 +664,25 @@ fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) 
         )
 }
 
-fn render_welcome(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
-    let (language_label, alternate_language) = match style.language {
-        InterfaceLanguage::English => ("Русский", InterfaceLanguage::Russian),
-        InterfaceLanguage::Russian => ("English", InterfaceLanguage::English),
+fn render_welcome(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let language_label = match style.language {
+        InterfaceLanguage::English => "Русский",
+        InterfaceLanguage::Russian => "English",
     };
+    let title = style.t("Welcome to Freely", "Добро пожаловать в Freely");
+    let sources = style.t(
+        "When you select Start meeting, Freely listens to the microphone and meeting app you choose.",
+        "После нажатия «Начать встречу» Freely захватывает звук с выбранного микрофона и из выбранного приложения.",
+    );
+    let privacy = style.t(
+        "Local transcription keeps audio on this PC. A connected answer model receives conversation context for answers. Cloud transcription requires separate approval to send audio.",
+        "При локальной расшифровке звук остаётся на компьютере. Подключённая модель получает контекст разговора для подготовки ответов. Для отправки звука на облачную расшифровку нужно отдельное согласие.",
+    );
     div()
         .flex()
         .flex_col()
@@ -646,42 +694,60 @@ fn render_welcome(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) ->
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(
-                    style.t("Welcome to Freely", "Добро пожаловать в Freely"),
-                ))
-                .child(style.control(cx, "welcome-language", language_label, false, move |view, cx| {
-                    view.set_welcome_language(alternate_language, cx);
-                })),
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(style.setup_control(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::WelcomeLanguage,
+                    "welcome-language",
+                    language_label,
+                    false,
+                )),
         )
-        .child(style.muted(style.t(
-            "When you select Start meeting, Freely listens to the microphone and meeting app you choose.",
-            "После нажатия «Начать встречу» Freely захватывает звук с выбранного микрофона и из выбранного приложения.",
-        )))
-        .child(style.muted(style.t(
-            "Local transcription keeps audio on this PC. A connected answer model receives conversation context for answers. Cloud transcription requires separate approval to send audio.",
-            "При локальной расшифровке звук остаётся на компьютере. Подключённая модель получает контекст разговора для подготовки ответов. Для отправки звука на облачную расшифровку нужно отдельное согласие.",
-        )))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(style.muted(sources))
+                .child(style.muted(privacy))
+                .when_some(accessibility, |intro, frame| {
+                    intro.child(frame.marker(
+                        AccessibilityTarget::WelcomeIntro,
+                        format!("{title}. {sources} {privacy}"),
+                        None,
+                    ))
+                }),
+        )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::WelcomeLocal,
                     "welcome-local",
                     style.t(
                         "Start with local transcription",
                         "Начать с локальной расшифровки",
                     ),
                     true,
-                    |view, cx| view.finish_welcome(false, cx),
                 ))
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::WelcomeConnectAnswers,
                     "welcome-connect-ai",
                     style.t("Connect AI", "Подключить ИИ"),
                     false,
-                    |view, cx| view.finish_welcome(true, cx),
                 )),
         )
         .when_some(desktop.error.as_ref(), |welcome, error| {
@@ -693,12 +759,13 @@ fn render_setup(
     desktop: &Desktop,
     model_options_open: bool,
     context_draft: Option<&MeetingContextDraft>,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
     let alternate = match style.language {
-        InterfaceLanguage::English => ("Русский", InterfaceLanguage::Russian),
-        InterfaceLanguage::Russian => ("English", InterfaceLanguage::English),
+        InterfaceLanguage::English => "Русский",
+        InterfaceLanguage::Russian => "English",
     };
     div()
         .flex()
@@ -715,13 +782,14 @@ fn render_setup(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(style.t("Prepare a meeting", "Подготовка к встрече")),
                 )
-                .child(
-                    style.control(cx, "language", alternate.0, false, move |view, cx| {
-                        view.edit_settings(cx, |settings| {
-                            settings.interface_language = alternate.1
-                        });
-                    }),
-                ),
+                .child(style.setup_control(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::Language,
+                    "language",
+                    alternate,
+                    false,
+                )),
         )
         .child(style.muted(if desktop.settings.cloud_speech.is_some() {
             style.t(
@@ -737,7 +805,7 @@ fn render_setup(
         .when(
             desktop.settings.cloud_speech.is_none()
                 || matches!(desktop.local_model.state, ModelState::Downloading),
-            |panel| panel.child(render_model(desktop, model_options_open, style, cx)),
+            |panel| panel.child(render_model(desktop, model_options_open, accessibility, style, cx)),
         )
         .child(
             style
@@ -779,12 +847,13 @@ fn render_setup(
                         "Необязательно. Подключите модель для ответов.",
                     )),
                 })
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::ConnectAnswers,
                     "configure-answers",
                     style.t("Connect AI", "Подключить ИИ"),
                     false,
-                    SetupWindow::open_answers,
                 )),
         )
         .child(style.window_control(
@@ -799,12 +868,13 @@ fn render_setup(
             SetupWindow::open_hint_shortcuts,
         ))
         .when(desktop.can_start(), |container| {
-            container.child(style.window_control(
+            container.child(style.setup_control(
                 cx,
+                accessibility,
+                AccessibilityTarget::StartMeeting,
                 "start",
                 style.t("Start meeting", "Начать встречу"),
                 true,
-                SetupWindow::start_meeting,
             ))
         })
 }
@@ -1422,6 +1492,7 @@ fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
 fn render_answer_setup(
     desktop: &Desktop,
     editor: &AnswerSetup,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -1536,7 +1607,7 @@ fn render_answer_setup(
     };
     let mut body = style.box_()
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(style.t("Answer model", "Модель ответов")))
-        .child(style.control(cx, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_answers))
+        .child(style.setup_control(cx, accessibility, AccessibilityTarget::BackFromAnswers, "answer-back", style.t("Back to preparation", "К подготовке встречи"), false))
         .when_some(selected_answer(desktop, style), |body, configured| {
             body.child(style.muted(format!("{} · {}", style.t("Selected", "Выбрано"), configured)))
                 .when(desktop.settings.custom_answer.is_some(), |body| {
@@ -1745,6 +1816,7 @@ fn render_answer_setup(
 fn render_model(
     desktop: &Desktop,
     options_open: bool,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -1801,25 +1873,31 @@ fn render_model(
             })
         });
     if !matches_selection {
-        return card.child(style.control(
+        return card.child(style.setup_control(
             cx,
+            accessibility,
+            AccessibilityTarget::VerifyModel,
             "verify-new-local-model",
             style.t("Check selected model", "Проверить выбранную модель"),
             true,
-            |view, cx| view.prepare_model(false, cx),
         ));
     }
     match &prepared.state {
-        ModelState::Checking => {
-            card.child(style.muted(style.t("Verifying downloaded model…", "Проверяем модель…")))
-        }
-        ModelState::Ready => {
-            card.child(style.muted(style.t("Verified local model", "Локальная модель проверена")))
-        }
-        ModelState::WhisperUnlinked => card.child(style.muted(style.t(
-            "Whisper is unavailable in this build. Choose Parakeet or a cloud connection.",
-            "Whisper недоступен в этой сборке. Выберите Parakeet или облачное подключение.",
-        ))),
+        ModelState::Checking => card.child(style.model_status(
+            accessibility,
+            style.t("Verifying downloaded model…", "Проверяем модель…"),
+        )),
+        ModelState::Ready => card.child(style.model_status(
+            accessibility,
+            style.t("Verified local model", "Локальная модель проверена"),
+        )),
+        ModelState::WhisperUnlinked => card.child(style.model_status(
+            accessibility,
+            style.t(
+                "Whisper is unavailable in this build. Choose Parakeet or a cloud connection.",
+                "Whisper недоступен в этой сборке. Выберите Parakeet или облачное подключение.",
+            ),
+        )),
         ModelState::Downloading => {
             let cancel_requested = prepared
                 .cancel
@@ -1832,39 +1910,42 @@ fn render_model(
                 total as f64 / MIB,
                 style.t("MiB", "МиБ"),
             );
-            card.child(style.muted(progress))
+            card.child(style.model_status(accessibility, progress))
                 .when(!cancel_requested, |card| {
-                    card.child(style.control(
+                    card.child(style.setup_control(
                         cx,
+                        accessibility,
+                        AccessibilityTarget::CancelModel,
                         "cancel-download",
                         style.t("Cancel", "Отменить"),
                         false,
-                        SetupWindow::cancel_model,
                     ))
                 })
                 .when(cancel_requested, |card| {
                     card.child(style.muted(style.t("Cancelling…", "Отменяем загрузку…")))
                 })
         }
-        ModelState::DownloadNeeded => card.child(style.control(
+        ModelState::DownloadNeeded => card.child(style.setup_control(
             cx,
+            accessibility,
+            AccessibilityTarget::DownloadModel,
             "download",
             style.t(
                 "Download or resume model",
                 "Загрузить или продолжить загрузку",
             ),
             true,
-            |view, cx| view.prepare_model(true, cx),
         )),
         ModelState::Failed(error) => {
             card.child(style.muted(error.clone()))
                 .when(installation.is_some(), |card| {
-                    card.child(style.control(
+                    card.child(style.setup_control(
                         cx,
+                        accessibility,
+                        AccessibilityTarget::RetryModel,
                         "retry-download",
                         style.t("Retry model preparation", "Повторить подготовку модели"),
                         true,
-                        |view, cx| view.prepare_model(true, cx),
                     ))
                 })
         }

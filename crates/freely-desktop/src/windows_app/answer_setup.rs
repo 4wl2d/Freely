@@ -105,6 +105,10 @@ enum AnswerSelection {
 }
 
 impl AnswerSetup {
+    pub(super) fn accessibility_revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn has_pending_key(&self) -> bool {
         self.api_credentials.is_some()
     }
