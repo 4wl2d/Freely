@@ -5,8 +5,9 @@
 mod native;
 #[cfg(target_os = "windows")]
 pub use native::{
-    graphics_capture_supported, pick_screen_source, screen_captures_drained,
-    set_screen_captures_blocked, ScreenSourceClosedSubscription, WindowsScreenSource,
+    capture_qa_compositor, graphics_capture_supported, pick_screen_source, qa_compositor_displays,
+    screen_captures_drained, set_screen_captures_blocked, CompositorSample,
+    ScreenSourceClosedSubscription, WindowsScreenSource,
 };
 #[cfg(target_os = "windows")]
 pub use native::{presentation_windows, PresentationWindow, WindowsPresentationCapture};

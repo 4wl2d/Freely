@@ -29,7 +29,9 @@ use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTIT
 use windows::Win32::UI::Shell::IInitializeWithWindow;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+mod compositor;
 mod presentation;
+pub use compositor::{capture_qa_compositor, qa_compositor_displays, CompositorSample};
 pub use presentation::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
