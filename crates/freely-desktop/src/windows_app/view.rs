@@ -242,12 +242,14 @@ impl Style {
 
 impl Render for SetupWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = self
-            .desktop
-            .as_ref()
-            .map_or(InterfaceLanguage::English, |d| {
-                d.settings.interface_language
-            });
+        let welcome_language = self.welcome_language();
+        let language = welcome_language.unwrap_or_else(|| {
+            self.desktop
+                .as_ref()
+                .map_or(InterfaceLanguage::English, |d| {
+                    d.settings.interface_language
+                })
+        });
         let style = Style::new(window, language, cx);
         let accessibility = self.accessibility_frame();
         let live = self
@@ -271,6 +273,9 @@ impl Render for SetupWindow {
             (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
             (_, _, _, Some(live)) if compact => {
                 render_compact_meeting(live, accessibility.as_ref(), style, cx)
+            }
+            (_, _, Some(desktop), _) if welcome_language.is_some() => {
+                render_welcome(desktop, style, cx)
             }
             (_, _, Some(desktop), _) => {
                 render_desktop(desktop, self, accessibility.as_ref(), style, cx)
@@ -299,6 +304,31 @@ impl Render for SetupWindow {
                 .desktop
                 .as_ref()
                 .is_some_and(|desktop| !desktop.stopping);
+        let privacy_control = self
+            .display_share
+            .as_ref()
+            .filter(|_| privacy_action)
+            .map(|owner| {
+                div()
+                    .child(style.control(
+                        cx,
+                        "display-privacy-confirm",
+                        style.t(
+                            "Hide Freely for full-display sharing",
+                            "Скрыть Freely для показа всего экрана",
+                        ),
+                        false,
+                        SetupWindow::confirm_display_privacy,
+                    ))
+                    .when_some(owner.notice, |control, notice| {
+                        control.child(style.muted(display_privacy_notice(style, notice)))
+                    })
+            });
+        let (above_screen, below_screen) = if welcome_language.is_some() {
+            (None, privacy_control.map(|control| control.mt_4()))
+        } else {
+            (privacy_control.map(|control| control.mb_3()), None)
+        };
 
         div()
             .relative()
@@ -316,6 +346,8 @@ impl Render for SetupWindow {
                         "cloud-speech-consent"
                     } else if self.speech_setup.is_some() {
                         "cloud-speech-setup"
+                    } else if welcome_language.is_some() {
+                        "welcome"
                     } else {
                         "meeting-panel"
                     })
@@ -331,31 +363,9 @@ impl Render for SetupWindow {
                         }),
                         |panel, live| panel.track_scroll(&live.panel_scroll),
                     )
-                    .when_some(
-                        self.display_share.as_ref().filter(|_| privacy_action),
-                        |panel, owner| {
-                            panel.child(
-                                div()
-                                    .mb_3()
-                                    .child(style.control(
-                                        cx,
-                                        "display-privacy-confirm",
-                                        style.t(
-                                            "Hide Freely for full-display sharing",
-                                            "Скрыть Freely для показа всего экрана",
-                                        ),
-                                        false,
-                                        SetupWindow::confirm_display_privacy,
-                                    ))
-                                    .when_some(owner.notice, |control, notice| {
-                                        control.child(
-                                            style.muted(display_privacy_notice(style, notice)),
-                                        )
-                                    }),
-                            )
-                        },
-                    )
+                    .children(above_screen)
                     .child(screen)
+                    .children(below_screen)
                     .on_key_down(|event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "tab" {
                             cx.stop_propagation();
@@ -618,6 +628,65 @@ fn render_updates(state: &UpdateCheck, style: Style, cx: &Context<SetupWindow>) 
                     },
                 ),
         )
+}
+
+fn render_welcome(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+    let (language_label, alternate_language) = match style.language {
+        InterfaceLanguage::English => ("Русский", InterfaceLanguage::Russian),
+        InterfaceLanguage::Russian => ("English", InterfaceLanguage::English),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(
+                    style.t("Welcome to Freely", "Добро пожаловать в Freely"),
+                ))
+                .child(style.control(cx, "welcome-language", language_label, false, move |view, cx| {
+                    view.set_welcome_language(alternate_language, cx);
+                })),
+        )
+        .child(style.muted(style.t(
+            "When you select Start meeting, Freely listens to the microphone and meeting app you choose.",
+            "После нажатия «Начать встречу» Freely захватывает звук с выбранного микрофона и из выбранного приложения.",
+        )))
+        .child(style.muted(style.t(
+            "Local transcription keeps audio on this PC. A connected answer model receives conversation context for answers. Cloud transcription requires separate approval to send audio.",
+            "При локальной расшифровке звук остаётся на компьютере. Подключённая модель получает контекст разговора для подготовки ответов. Для отправки звука на облачную расшифровку нужно отдельное согласие.",
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(style.control(
+                    cx,
+                    "welcome-local",
+                    style.t(
+                        "Start with local transcription",
+                        "Начать с локальной расшифровки",
+                    ),
+                    true,
+                    |view, cx| view.finish_welcome(false, cx),
+                ))
+                .child(style.control(
+                    cx,
+                    "welcome-connect-ai",
+                    style.t("Connect AI", "Подключить ИИ"),
+                    false,
+                    |view, cx| view.finish_welcome(true, cx),
+                )),
+        )
+        .when_some(desktop.error.as_ref(), |welcome, error| {
+            welcome.child(style.muted(error.clone()))
+        })
 }
 
 fn render_setup(

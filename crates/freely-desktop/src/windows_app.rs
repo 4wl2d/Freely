@@ -772,6 +772,7 @@ mod plan_start_tests {
 struct Desktop {
     settings_store: DesktopSettingsStore,
     settings: DesktopSettings,
+    welcome_language: Option<InterfaceLanguage>,
     runtime: Handle,
     pending_settings: PendingSettingsWork,
     model_root: PathBuf,
@@ -792,11 +793,14 @@ impl Desktop {
         let directory = DesktopSettingsStore::default_directory()?;
         let model_root = directory.join("Models");
         let settings_store = DesktopSettingsStore::new(directory);
-        let settings = settings_store.read_existing()?;
+        let (settings, revision) = settings_store.read_with_revision()?;
+        // Earlier Windows builds saved configuration without setting onboarding_completed.
+        let welcome_language = revision.is_none().then_some(settings.interface_language);
         let local_model = LocalModelPreparation::new(settings.local_speech.clone(), &model_root);
         Ok(Self {
             settings_store,
             settings,
+            welcome_language,
             runtime,
             pending_settings,
             model_root,
@@ -888,9 +892,60 @@ impl SetupWindow {
             expanded_size: PANEL_SIZE,
             hint_shortcut_editor: None,
         };
-        setup.prepare_model(false, cx);
-        setup.reload_sources(cx);
+        if setup.welcome_language().is_none() {
+            setup.prepare_model(false, cx);
+            setup.reload_sources(cx);
+        }
         setup
+    }
+
+    fn welcome_language(&self) -> Option<InterfaceLanguage> {
+        self.desktop.as_ref()?.welcome_language
+    }
+
+    fn set_welcome_language(&mut self, language: InterfaceLanguage, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        if let Some(language_setting) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.welcome_language.as_mut())
+        {
+            *language_setting = language;
+            cx.notify();
+        }
+    }
+
+    fn finish_welcome(&mut self, connect_ai: bool, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(language) = desktop.welcome_language else {
+            return;
+        };
+        let language_changed = language != desktop.settings.interface_language;
+        if let Err(error) = desktop.edit_settings(|settings| {
+            if language_changed {
+                settings.interface_language = language;
+            }
+            settings.preferences.onboarding_completed = true;
+        }) {
+            desktop.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        desktop.welcome_language = None;
+        desktop.error = None;
+        if connect_ai {
+            self.open_answers(cx);
+        }
+        self.prepare_model(false, cx);
+        self.reload_sources(cx);
+        cx.notify();
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
@@ -1334,7 +1389,7 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        if desktop.meeting.is_some() || desktop.stopping {
+        if desktop.welcome_language.is_some() || desktop.meeting.is_some() || desktop.stopping {
             return;
         }
         // Hold the settings owner lock while comparing the displayed scope and loading
