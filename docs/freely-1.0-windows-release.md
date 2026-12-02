@@ -309,8 +309,15 @@ source, and a request delayed past the preview deadline. Close the source or
 press Stop, Hide, Pause or End during upload and verify that the sender admits
 no further HTTP body chunks. Measure already buffered transport data separately.
 Check that an answer still arrives if the image was sent before the deadline and
-the provider responds later. Automatic screen capture and retry with a new frame
-use the ordinary execution path.
+the provider responds later.
+
+After the fixture interrupts an owned visual answer, choose **Repeat with a new
+frame**, select the source again and approve a fresh preview. Check that the
+fixture receives the original question and the freshly reviewed PNG at the
+same verified recipient. Supersede a retry while reviewing the new frame and
+check that approval for the old generation sends no request. Stop the retried
+answer and verify that new image upload chunks stop. Automatic screen capture
+uses the ordinary execution path.
 
 For Grok Build, use a fixture or an explicitly authorized QA subscription
 and synthetic meeting content. Confirm the child uses the dedicated Freely
