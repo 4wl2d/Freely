@@ -116,6 +116,44 @@ pub(in crate::windows_app) fn reclaim(profile: &Path, retired_panel: Option<HAND
     }
 }
 
+/// The caller has validated the Desktop cleanup paths and holds the profile lease.
+pub(in crate::windows_app) fn ensure_data_cleanup_safe(profile: &Path) -> io::Result<()> {
+    let path = profile.join("GrokRuns");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        _ => return Err(invalid_workspace()),
+    }
+    let mut marked = Vec::new();
+    for entry in fs::read_dir(path)? {
+        if let Some(id) = receipt_id(&entry?.file_name()) {
+            marked.push(id);
+        }
+    }
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let root = WorkspaceRoot::open(profile, false)?;
+    let uptime = unsafe { GetTickCount64() };
+    for id in marked {
+        let mut file = open_receipt(&root.receipt(id), false)?;
+        let (retired, receipt) = read_receipt(&mut file)?;
+        if receipt.id != id || !receipt.can_reclaim(retired, uptime, None) {
+            return Err(invalid_workspace());
+        }
+        match open_directory(&root.workspace(id), false) {
+            Ok(directory) if directory_identity(&directory)? == receipt.directory => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            _ => return Err(invalid_workspace()),
+        }
+    }
+    Ok(())
+}
+
 impl WorkspaceRoot {
     fn open(profile: &Path, create: bool) -> io::Result<Self> {
         if !profile.is_absolute() {
@@ -398,5 +436,20 @@ mod tests {
         root.reclaim(Some(&panel));
         assert!(receipt.is_file());
         assert_eq!(fs::read(path.join("personal.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn desktop_cleanup_checks_forward_receipts_without_reclaiming_them() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = GrokWorkspace::create(profile.path()).unwrap();
+        let path = workspace.root.workspace(workspace.id());
+        drop(workspace);
+        assert!(ensure_data_cleanup_safe(profile.path()).is_err());
+        assert!(path.is_dir());
+
+        let panel = process_identity(unsafe { GetCurrentProcess() }).unwrap();
+        let root = WorkspaceRoot::open(profile.path(), false).unwrap();
+        root.reclaim(Some(&panel));
+        assert!(ensure_data_cleanup_safe(profile.path()).is_ok());
     }
 }

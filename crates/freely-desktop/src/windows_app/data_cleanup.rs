@@ -18,6 +18,8 @@ pub(super) fn run(extra: Option<OsString>) -> Result<()> {
         result => result?,
     };
     validate_desktop_cleanup_files(&directory)?;
+    super::session::grok_workspace::ensure_data_cleanup_safe(&directory)
+        .context("Could not confirm that the previous Grok Build meeting stopped")?;
 
     freely_llm::windows_credman::delete_desktop_credentials()
         .context("Deleting Freely Desktop credentials")?;
