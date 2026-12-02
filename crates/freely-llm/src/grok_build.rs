@@ -36,7 +36,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(target_os = "macos")]
 use std::{
     ffi::OsString,
-    os::{fd::OwnedFd, unix::net::UnixStream, unix::process::CommandExt},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::UnixStream,
+        unix::process::CommandExt,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -119,15 +123,7 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
     read_mac_grok_grant(io::stdin().lock(), cookie)?;
     let directory = freely_storage::DesktopSettingsStore::default_directory()
         .map_err(|_| invalid_mac_grok_grant())?;
-    let work = std::env::current_dir()?;
-    if work.file_name() != Some(std::ffi::OsStr::new("work")) {
-        return Err(invalid_mac_grok_grant());
-    }
-    MacGrokWorkspace::verify(
-        &directory,
-        cookie,
-        work.parent().ok_or_else(invalid_mac_grok_grant)?,
-    )?;
+    MacGrokWorkspace::verify_working_directory(&directory, cookie, &std::env::current_dir()?)?;
     MacGrokReceipt::verify(&directory, group, cookie)?;
     if unsafe { libc::getppid() } != parent {
         return Err(invalid_mac_grok_grant());
@@ -747,8 +743,8 @@ impl GrokBuildRuntime {
 
             let mut run_dir = self.create_temp_workspace()?;
             let profile = run_dir.path.join("freely.md");
-            write_private_file(
-                &profile,
+            run_dir.write_payload(
+                "freely.md",
                 format!("{PROFILE_HEADER}{}", request.trusted_instructions).as_bytes(),
             )?;
 
@@ -767,7 +763,7 @@ impl GrokBuildRuntime {
             let prompt_path = run_dir.path.join("prompt.json");
             let prompt_bytes =
                 serde_json::to_vec(&blocks).map_err(|_| GrokBuildError::InvalidResponse)?;
-            write_private_file(&prompt_path, &prompt_bytes)?;
+            run_dir.write_payload("prompt.json", &prompt_bytes)?;
 
             let args = vec![
                 "--agent".to_string(),
@@ -909,15 +905,29 @@ impl GrokBuildRuntime {
             removal_allowed: true,
             #[cfg(target_os = "macos")]
             ownership,
+            #[cfg(target_os = "macos")]
+            work_directory: None,
+        };
+        let config =
+            b"[cli]\nauto_update = false\n[grok_com_config]\ndisable_api_key_auth = true\n";
+        #[cfg(target_os = "macos")]
+        let dir = {
+            let mut dir = dir;
+            if let Some(owner) = &dir.ownership {
+                dir.work_directory = Some(
+                    owner
+                        .prepare(config)
+                        .map_err(|_| GrokBuildError::RequestFailed)?,
+                );
+                return Ok(dir);
+            }
+            dir
         };
         let home = dir.path.join("home");
         let work = dir.path.join("work");
         create_subdirectory(&home)?;
         create_subdirectory(&work)?;
-        write_private_file(
-            &home.join("config.toml"),
-            b"[cli]\nauto_update = false\n[grok_com_config]\ndisable_api_key_auth = true\n",
-        )?;
+        write_private_file(&home.join("config.toml"), config)?;
         Ok(dir)
     }
 
@@ -970,7 +980,9 @@ impl GrokBuildRuntime {
         let env =
             Self::sanitized_environment(&workspace.path.join("home"), &self.auth_file, &inherited);
         let mut command = Command::new(&self.executable);
-        command.stdin(Stdio::null());
+        command
+            .current_dir(workspace.path.join("work"))
+            .stdin(Stdio::null());
         #[cfg(target_os = "macos")]
         let mut grant = if let Some(gate) = &self.launch_gate {
             let (grant, stdin) = UnixStream::pair().map_err(|_| GrokBuildError::RequestFailed)?;
@@ -979,19 +991,32 @@ impl GrokBuildRuntime {
                 .as_ref()
                 .ok_or(GrokBuildError::RequestFailed)?
                 .id;
+            let work_fd = workspace
+                .work_directory
+                .as_ref()
+                .ok_or(GrokBuildError::RequestFailed)?
+                .as_raw_fd();
             command = Command::new(&gate.helper);
             command
                 .arg(MAC_GROK_EXEC_GATE)
                 .arg(cookie.simple().to_string())
                 .arg(&self.executable)
                 .stdin(Stdio::from(OwnedFd::from(stdin)));
+            // Spawn holds the open work directory until this child-side call.
+            unsafe {
+                command.as_std_mut().pre_exec(move || {
+                    if libc::fchdir(work_fd) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             Some((gate, grant, cookie))
         } else {
             None
         };
         command
             .args(args)
-            .current_dir(workspace.path.join("work"))
             .env_clear()
             .envs(env)
             .stdout(Stdio::piped())
@@ -1193,6 +1218,20 @@ struct TempDirGuard {
     removal_allowed: bool,
     #[cfg(target_os = "macos")]
     ownership: Option<MacGrokWorkspace>,
+    #[cfg(target_os = "macos")]
+    work_directory: Option<std::fs::File>,
+}
+
+impl TempDirGuard {
+    fn write_payload(&self, name: &str, bytes: &[u8]) -> Result<(), GrokBuildError> {
+        #[cfg(target_os = "macos")]
+        if let Some(owner) = &self.ownership {
+            return owner
+                .write_payload(name, bytes)
+                .map_err(|_| GrokBuildError::RequestFailed);
+        }
+        write_private_file(&self.path.join(name), bytes)
+    }
 }
 
 impl Drop for TempDirGuard {

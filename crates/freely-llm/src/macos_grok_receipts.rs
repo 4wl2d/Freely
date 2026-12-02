@@ -3,7 +3,7 @@ use freely_storage::{
 };
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -64,6 +64,7 @@ pub(crate) struct MacGrokWorkspace {
     profile: PathBuf,
     identity: WorkspaceIdentity,
     receipt: MacGrokReceipt,
+    directory: File,
 }
 
 impl MacGrokWorkspace {
@@ -93,12 +94,48 @@ impl MacGrokWorkspace {
                 profile: profile.to_path_buf(),
                 identity,
                 receipt,
+                directory: workspace,
             },
         ))
     }
 
-    pub(crate) fn verify(profile: &Path, id: Uuid, path: &Path) -> io::Result<()> {
+    pub(crate) fn prepare(&self, config: &[u8]) -> io::Result<File> {
+        let home = create_private_child(&self.directory, c"home", true)?;
+        let work = create_private_child(&self.directory, c"work", true)?;
+        write_private_child(&home, c"config.toml", config)?;
+        Ok(work)
+    }
+
+    pub(crate) fn write_payload(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        if Path::new(name).file_name() != Some(OsStr::new(name)) {
+            return Err(invalid_receipt());
+        }
+        let name = CString::new(name).map_err(|_| invalid_receipt())?;
+        write_private_child(&self.directory, &name, bytes)
+    }
+
+    pub(crate) fn verify_working_directory(
+        profile: &Path,
+        id: Uuid,
+        work_path: &Path,
+    ) -> io::Result<()> {
+        if work_path.file_name() != Some(OsStr::new("work")) {
+            return Err(invalid_receipt());
+        }
+        let path = work_path.parent().ok_or_else(invalid_receipt)?;
         let identity = workspace_identity(profile, id, path)?;
+        let base = open_directory(profile)?;
+        let managed = open_managed_root(&base)?.ok_or_else(invalid_receipt)?;
+        let name = CString::new(id.to_string()).map_err(|_| invalid_receipt())?;
+        let workspace = open_child_directory(&managed, &name)?;
+        if !identity.matches(&workspace.metadata()?)? {
+            return Err(invalid_receipt());
+        }
+        let expected = open_child_directory(&workspace, c"work")?;
+        let actual = open_directory(Path::new("."))?;
+        if !WorkspaceIdentity::read(&expected.metadata()?)?.matches(&actual.metadata()?)? {
+            return Err(invalid_receipt());
+        }
         let root = profile.join(RECEIPT_DIRECTORY);
         validate_directory(&root)?;
         validate_file(&fs::symlink_metadata(identity.receipt_path(
@@ -114,6 +151,22 @@ impl MacGrokWorkspace {
         }
         self.receipt.forget()
     }
+}
+
+fn write_private_child(parent: &File, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes)
 }
 
 #[derive(PartialEq, Eq)]
@@ -676,6 +729,44 @@ mod tests {
             assert!(fs::read_dir(outside).unwrap().next().is_none());
             assert!(!profile.join(RECEIPT_DIRECTORY).exists());
         }
+    }
+
+    #[test]
+    fn staging_writes_only_to_the_held_workspace_after_path_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = private_test_profile(&dir);
+        let (path, owner) = MacGrokWorkspace::create(&profile, Uuid::new_v4()).unwrap();
+        let moved = path.with_file_name("actual-owned-directory");
+        fs::rename(&path, &moved).unwrap();
+        let outside = dir.path().join("unrelated");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+
+        let work = owner.prepare(b"config contents").unwrap();
+        owner
+            .write_payload("freely.md", b"private instructions")
+            .unwrap();
+        assert_eq!(
+            fs::read(moved.join("home/config.toml")).unwrap(),
+            b"config contents"
+        );
+        assert_eq!(
+            fs::read(moved.join("freely.md")).unwrap(),
+            b"private instructions"
+        );
+        assert_eq!(
+            work.metadata().unwrap().ino(),
+            fs::metadata(moved.join("work")).unwrap().ino()
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+        let outside_file = outside.join("personal.json");
+        fs::write(&outside_file, b"unrelated data").unwrap();
+        std::os::unix::fs::symlink(&outside_file, moved.join("prompt.json")).unwrap();
+        assert!(owner
+            .write_payload("prompt.json", b"private request")
+            .is_err());
+        assert_eq!(fs::read(outside_file).unwrap(), b"unrelated data");
     }
 
     #[test]
