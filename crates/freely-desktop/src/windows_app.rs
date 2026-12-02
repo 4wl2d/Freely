@@ -2342,6 +2342,21 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
+        let (meeting_unavailable, summary_missing, summary_changed, save_failed) =
+            match desktop.settings.interface_language {
+                InterfaceLanguage::English => (
+                    "The meeting is no longer available.",
+                    "Run Summary again before saving.",
+                    "The selected summary changed. Choose it again.",
+                    "Could not save the meeting file. Check the destination and try again.",
+                ),
+                InterfaceLanguage::Russian => (
+                    "Встреча больше недоступна.",
+                    "Сформируйте итоги ещё раз перед сохранением.",
+                    "Выбранные итоги изменились. Выберите их ещё раз.",
+                    "Не удалось сохранить файл встречи. Проверьте папку и повторите попытку.",
+                ),
+            };
         let Some(active) = desktop.meeting.as_mut().filter(|active| !active.saving) else {
             return;
         };
@@ -2357,7 +2372,7 @@ impl SetupWindow {
                     .displayed()
                     .filter(|_| answer.completed_summary().is_some())
                 else {
-                    desktop.error = Some("Run Summary again before saving".into());
+                    desktop.error = Some(summary_missing.into());
                     cx.notify();
                     return;
                 };
@@ -2375,19 +2390,19 @@ impl SetupWindow {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = async {
-                let Some(path) = selection.await?? else {
+                let Some(path) = selection.await.context(save_failed)?.context(save_failed)? else {
                     return Ok(false);
                 };
                 let markdown = path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
                 let (runtime, text, language) = this.update(cx, |this, _| {
-                    let desktop = this.desktop.as_ref().context("Meeting unavailable")?;
+                    let desktop = this.desktop.as_ref().context(meeting_unavailable)?;
                     let active = desktop
                         .meeting
                         .as_ref()
                         .filter(|active| active.status.session_id == Some(session_id))
-                        .context("Meeting unavailable")?;
+                        .context(meeting_unavailable)?;
                     let slices = active.meeting.slices();
                     let text = match kind {
                         MeetingFile::Transcript => {
@@ -2401,11 +2416,11 @@ impl SetupWindow {
                                 .map(freely_core::AnswerState::id)
                                 != summary_id
                             {
-                                bail!("The selected summary changed. Choose one again.");
+                                bail!(summary_changed);
                             }
                             let (period, text) = answer
                                 .completed_summary()
-                                .context("Run Summary again before saving")?;
+                                .context(summary_missing)?;
                             format_summary(period, text, markdown)
                         }
                     };
@@ -2418,8 +2433,10 @@ impl SetupWindow {
                 runtime
                     .spawn_blocking(move || {
                         use std::io::Write as _;
-                        let directory = DesktopSettingsStore::default_directory()?;
-                        if freely_storage::export_destination_is_managed(&directory, &path)? {
+                        let directory = DesktopSettingsStore::default_directory().context(save_failed)?;
+                        if freely_storage::export_destination_is_managed(&directory, &path)
+                            .context(save_failed)?
+                        {
                             match language {
                                 InterfaceLanguage::English => {
                                     bail!("Choose a folder outside Freely's model and temporary files.")
@@ -2432,12 +2449,14 @@ impl SetupWindow {
                         let mut file = std::fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
-                            .open(path)?;
-                        file.write_all(text.as_bytes())?;
-                        file.sync_all()?;
+                            .open(path)
+                            .context(save_failed)?;
+                        file.write_all(text.as_bytes()).context(save_failed)?;
+                        file.sync_all().context(save_failed)?;
                         Ok::<_, anyhow::Error>(())
                     })
-                    .await??;
+                    .await
+                    .context(save_failed)??;
                 Ok::<_, anyhow::Error>(true)
             }
             .await;

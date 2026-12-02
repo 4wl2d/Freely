@@ -865,7 +865,22 @@ fn render_desktop(
             |element| element.child(render_updates(&desktop.update_check, style, cx)),
         )
         .when_some(desktop.error.as_ref(), |element, error| {
-            element.child(style.muted(error.clone()))
+            let end_accessibility = accessibility.filter(|_| {
+                desktop
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|live| live.confirm_end && !live.saving)
+            });
+            element.child(style.muted(error.clone()).when_some(
+                end_accessibility,
+                |status, frame| {
+                    status.relative().child(frame.marker(
+                        AccessibilityTarget::EndStatus,
+                        error.clone().into(),
+                        None,
+                    ))
+                },
+            ))
         })
 }
 
@@ -3064,8 +3079,18 @@ fn render_end_confirmation(
             .child(style.t("End meeting", "Завершить встречу")),
     );
     if live.saving {
-        return card
-            .child(style.muted(style.t("Saving the meeting file…", "Сохраняем файл встречи…")));
+        let saving = style.t("Saving the meeting file…", "Сохраняем файл встречи…");
+        return card.child(
+            style
+                .muted(saving)
+                .when_some(accessibility, |status, frame| {
+                    status.relative().child(frame.marker(
+                        AccessibilityTarget::EndStatus,
+                        saving.into(),
+                        None,
+                    ))
+                }),
+        );
     }
     let choices = [
         (

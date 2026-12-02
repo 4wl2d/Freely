@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 40;
+const NODE_COUNT: usize = 41;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -65,6 +65,7 @@ pub(super) enum Target {
     EndSaveTranscriptMarkdown,
     EndSaveSummaryText,
     EndSaveSummaryMarkdown,
+    EndStatus,
 }
 
 impl Target {
@@ -109,6 +110,7 @@ impl Target {
         Self::EndSaveTranscriptMarkdown,
         Self::EndSaveSummaryText,
         Self::EndSaveSummaryMarkdown,
+        Self::EndStatus,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -204,6 +206,7 @@ enum Scope {
     EndDialog {
         session: Uuid,
         generation: u64,
+        saving: bool,
         transcript_available: bool,
         summary_available: bool,
     },
@@ -212,6 +215,7 @@ enum Scope {
 impl Scope {
     fn allows_end(&self, target: Target) -> bool {
         let Self::EndDialog {
+            saving: false,
             transcript_available,
             summary_available,
             ..
@@ -305,7 +309,7 @@ impl Published {
             for (target, sample) in Target::ALL.into_iter().zip(&self.samples) {
                 let Some(sample) = sample else { continue };
                 let mut node = Node::new(match target {
-                    Target::Status | Target::ModelStatus => Role::Status,
+                    Target::Status | Target::ModelStatus | Target::EndStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
                     | Target::SpeechConsentDisclosure
@@ -323,7 +327,7 @@ impl Published {
                     // AccessKit puts a Label's value in UI Automation's Name.
                     node.set_value(sample.label.clone());
                 }
-                if matches!(target, Target::Status) {
+                if matches!(target, Target::Status | Target::EndStatus) {
                     node.set_live(Live::Polite);
                 }
                 if target.action().is_some() || target.setup_button() || target.end_button() {
@@ -603,16 +607,17 @@ impl SetupWindow {
         let Some(live) = desktop.meeting.as_ref() else {
             return setup::Scope::current(self, cx).map(|scope| Scope::Setup(Box::new(scope)));
         };
-        if live.saving {
-            return None;
-        }
         if live.confirm_end {
             return Some(Scope::EndDialog {
                 session: live.status.session_id?,
                 generation: live.end_dialog_generation,
+                saving: live.saving,
                 transcript_available: live.can_export(MeetingFile::Transcript),
                 summary_available: live.can_export(MeetingFile::Summary),
             });
+        }
+        if live.saving {
+            return None;
         }
         Some(Scope::Meeting(MeetingScope {
             session: live.status.session_id?,
@@ -767,18 +772,21 @@ mod tests {
         let initial = Scope::EndDialog {
             session,
             generation: 1,
+            saving: false,
             transcript_available: true,
             summary_available: true,
         };
         let renewed = Scope::EndDialog {
             session,
             generation: 2,
+            saving: false,
             transcript_available: true,
             summary_available: true,
         };
         let different = Scope::EndDialog {
             session: Uuid::new_v4(),
             generation: 1,
+            saving: false,
             transcript_available: true,
             summary_available: true,
         };
@@ -832,12 +840,14 @@ mod tests {
         let available = Scope::EndDialog {
             session,
             generation: 1,
+            saving: false,
             transcript_available: true,
             summary_available: true,
         };
         let unavailable = Scope::EndDialog {
             session,
             generation: 1,
+            saving: false,
             transcript_available: true,
             summary_available: false,
         };
@@ -854,6 +864,19 @@ mod tests {
             published.invoke(target.id(published.generation), &unavailable),
             None
         );
+    }
+
+    #[test]
+    fn end_dialog_cannot_invoke_actions_during_save() {
+        let scope = Scope::EndDialog {
+            session: Uuid::new_v4(),
+            generation: 1,
+            saving: true,
+            transcript_available: true,
+            summary_available: true,
+        };
+        assert!(!scope.allows_end(Target::EndWithoutSaving));
+        assert!(!scope.allows_end(Target::EndSaveSummaryText));
     }
 
     #[test]
