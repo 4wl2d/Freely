@@ -7,7 +7,9 @@ use super::view::custom_answers::{self, Action as CustomAnswerAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
 use crate::appearance::colors;
+use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
 use crate::run::Message;
+use crate::welcome::SetupPage;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingStart,
@@ -29,6 +31,7 @@ use super::view::PanelView;
 
 pub(super) struct Preparation {
     pub choices: MeetingPreparation,
+    pub(super) page: SetupPage,
     inventory: SourceInventory,
     pub submitting: bool,
     pub model: Option<ModelPreparation>,
@@ -48,6 +51,7 @@ impl Preparation {
     pub fn new(
         mut choices: MeetingPreparation,
         local_speech: DesktopLocalSpeechModel,
+        page: SetupPage,
         model: Option<ModelPreparation>,
     ) -> Self {
         // A broad source is an explicit choice for the next meeting.
@@ -55,8 +59,13 @@ impl Preparation {
             choices.system_audio = MeetingSystemAudio::Off;
         }
         Self {
+            page,
             choices,
-            inventory: SourceInventory::read(),
+            inventory: if page == SetupPage::Preparation {
+                SourceInventory::read()
+            } else {
+                SourceInventory::default()
+            },
             submitting: false,
             model,
             local_speech,
@@ -117,6 +126,7 @@ impl Preparation {
 
     pub fn session_started(&mut self) {
         self.choices.onboarding_completed = true;
+        self.page = SetupPage::Preparation;
         self.submitting = false;
     }
 
@@ -127,6 +137,10 @@ impl Preparation {
         ) {
             self.choices.system_audio = MeetingSystemAudio::Off;
         }
+        self.refresh_sources();
+    }
+
+    pub(super) fn refresh_sources(&mut self) {
         self.inventory = SourceInventory::read();
     }
 
@@ -172,8 +186,13 @@ impl Preparation {
         ]
     }
 
+    pub(super) fn is_preparing(&self) -> bool {
+        self.page == SetupPage::Preparation
+    }
+
     fn can_start(&self, cloud_speech: bool) -> bool {
-        !self.submitting
+        self.is_preparing()
+            && !self.submitting
             && !self.local_speech_busy()
             && (cloud_speech
                 || self
@@ -185,6 +204,7 @@ impl Preparation {
     }
 }
 
+#[derive(Default)]
 struct SourceInventory {
     default_microphone: bool,
     microphones: Vec<MicrophoneDevice>,
@@ -245,17 +265,15 @@ pub(super) fn text(
     }
 }
 
-pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<PanelView>) -> Div {
+pub(super) fn render(
+    prep: &Preparation,
+    view: &PanelView,
+    accessibility: Option<&AccessibilityFrame>,
+    cx: &mut Context<PanelView>,
+) -> Div {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
-    let title = if prep.choices.onboarding_completed {
-        tr("Prepare your meeting", "Подготовка к встрече")
-    } else {
-        tr(
-            "Start with local transcription",
-            "Начните с локальной расшифровки",
-        )
-    };
+    let title = tr("Prepare your meeting", "Подготовка к встрече");
     let language_choice = |language, label| {
         let id = match language {
             MeetingLanguage::English => "setup-english",
@@ -405,7 +423,7 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                 .child(option("refresh-sources", tr("Refresh sources", "Обновить источники"), false).on_click(
                     cx.listener(|view, _, _, cx| {
                         if let Some(prep) = &mut view.preparation {
-                            prep.inventory = SourceInventory::read();
+                            prep.refresh_sources();
                             cx.notify();
                         }
                     }),
@@ -472,11 +490,21 @@ pub(super) fn render(prep: &Preparation, view: &PanelView, cx: &mut Context<Pane
                     GrokBuildSettingsAction::Open,
                 )))
                 .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() && !view.meeting_context.blocks_start() {
-                    option("start-prepared-meeting", tr("Start meeting", "Начать встречу"), true)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.start_prepared();
-                            cx.notify();
+                    let label = tr("Start meeting", "Начать встречу");
+                    option("start-prepared-meeting", label, true)
+                        .on_click(cx.listener(|view, _, _, _| {
+                            let _ = view.send.send(Message::RequestStartPrepared);
                         }))
+                        .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                            if !event.is_held && activates_model_control(event) {
+                                cx.stop_propagation();
+                                let _ = view.send.send(Message::RequestStartPrepared);
+                            }
+                        }))
+                        .relative()
+                        .when_some(accessibility, |button, accessibility| {
+                            button.child(accessibility.start_marker(label))
+                        })
                 } else {
                     let label = if prep.submitting {
                         tr("Starting…", "Запуск…")
@@ -953,7 +981,7 @@ impl PanelView {
                 .is_some_and(|api| api.requires_reload())
     }
 
-    fn start_prepared(&mut self) {
+    pub(super) fn start_prepared(&mut self) {
         if self.plan_settings_open()
             || self.custom_answers.open
             || self.answer_settings_require_reload()

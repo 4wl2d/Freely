@@ -1,4 +1,5 @@
 use super::Message;
+use crate::welcome;
 use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled};
 use objc2::rc::{Retained, Weak};
@@ -24,9 +25,25 @@ pub(crate) enum Target {
     Answer,
     StopAnswer,
     RetryAnswer,
+    WelcomeTitle,
+    WelcomeCapture,
+    WelcomeData,
+    WelcomeLocal,
+    WelcomeConnect,
+    WelcomeChoices,
+    WelcomeApiKey,
+    WelcomeChatGpt,
+    WelcomeGrokBuild,
+    WelcomeLocalAi,
+    WelcomeCustomServer,
+    WelcomeBack,
+    WelcomeContinue,
+    WelcomeEnglish,
+    WelcomeRussian,
+    StartPrepared,
 }
 
-const NODE_COUNT: usize = 8;
+const NODE_COUNT: usize = Target::StartPrepared as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -38,19 +55,35 @@ impl Target {
         Self::Answer,
         Self::StopAnswer,
         Self::RetryAnswer,
+        Self::WelcomeTitle,
+        Self::WelcomeCapture,
+        Self::WelcomeData,
+        Self::WelcomeLocal,
+        Self::WelcomeConnect,
+        Self::WelcomeChoices,
+        Self::WelcomeApiKey,
+        Self::WelcomeChatGpt,
+        Self::WelcomeGrokBuild,
+        Self::WelcomeLocalAi,
+        Self::WelcomeCustomServer,
+        Self::WelcomeBack,
+        Self::WelcomeContinue,
+        Self::WelcomeEnglish,
+        Self::WelcomeRussian,
+        Self::StartPrepared,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
         match self {
-            Self::Status | Self::Answer | Self::StopAnswer | Self::RetryAnswer => None,
             Self::Hint => Some(MeetingQuickAction::Hint),
             Self::Say => Some(MeetingQuickAction::Say),
             Self::Clarify => Some(MeetingQuickAction::Clarify),
             Self::Summary => Some(MeetingQuickAction::Summary),
+            _ => None,
         }
     }
 
-    fn identifier(self) -> &'static str {
+    pub(crate) fn identifier(self) -> &'static str {
         match self {
             Self::Status => "freely-meeting-status",
             Self::Hint => "freely-quick-hint",
@@ -60,7 +93,35 @@ impl Target {
             Self::Answer => "freely-meeting-answer",
             Self::StopAnswer => "freely-answer-stop",
             Self::RetryAnswer => "freely-answer-retry",
+            Self::WelcomeTitle => "freely-welcome-title",
+            Self::WelcomeCapture => "freely-welcome-capture",
+            Self::WelcomeData => "freely-welcome-data",
+            Self::WelcomeLocal => "freely-welcome-local",
+            Self::WelcomeConnect => "freely-welcome-connect",
+            Self::WelcomeChoices => "freely-welcome-choices",
+            Self::WelcomeApiKey => "freely-welcome-api-key",
+            Self::WelcomeChatGpt => "freely-welcome-chatgpt",
+            Self::WelcomeGrokBuild => "freely-welcome-grok-build",
+            Self::WelcomeLocalAi => "freely-welcome-local-ai",
+            Self::WelcomeCustomServer => "freely-welcome-custom-server",
+            Self::WelcomeBack => "freely-welcome-back",
+            Self::WelcomeContinue => "freely-welcome-continue",
+            Self::WelcomeEnglish => "freely-welcome-english",
+            Self::WelcomeRussian => "freely-welcome-russian",
+            Self::StartPrepared => "freely-preparation-start",
         }
+    }
+
+    fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::Answer
+                | Self::WelcomeTitle
+                | Self::WelcomeCapture
+                | Self::WelcomeData
+                | Self::WelcomeChoices
+        )
     }
 }
 
@@ -99,6 +160,8 @@ impl AnswerControl {
 enum Press {
     Quick(MeetingQuickAction),
     Answer(AnswerControl),
+    Welcome(welcome::Action),
+    StartPrepared,
 }
 
 impl Press {
@@ -106,6 +169,8 @@ impl Press {
         match self {
             Self::Quick(action) => Message::Action(ShellAction::QuickAction { action }),
             Self::Answer(action) => action.message(),
+            Self::Welcome(action) => Message::Welcome(action),
+            Self::StartPrepared => Message::RequestStartPrepared,
         }
     }
 }
@@ -173,7 +238,7 @@ impl MeetingAccessibility {
         send: UnboundedSender<Message>,
     ) -> Retained<Self> {
         let nodes = Target::ALL.map(|target| {
-            let (view, role, press) = if matches!(target, Target::Status | Target::Answer) {
+            let (view, role, press) = if target.is_text() {
                 (
                     NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO),
                     unsafe { NSAccessibilityStaticTextRole },
@@ -242,12 +307,7 @@ impl MeetingAccessibility {
                 continue;
             };
             if let Some(press) = &node.press {
-                press.set(
-                    sample
-                        .action
-                        .map(Press::Answer)
-                        .or_else(|| target.action().map(Press::Quick)),
-                );
+                press.set(sample.action.or_else(|| target.action().map(Press::Quick)));
             }
             let rect = cocoa_frame(sample.bounds, height);
             if rect != view.frame() {
@@ -294,7 +354,7 @@ struct Sample {
     bounds: Bounds<Pixels>,
     label: String,
     value: Option<String>,
-    action: Option<AnswerControl>,
+    action: Option<Press>,
 }
 
 pub(crate) struct Frame(Rc<FrameState>);
@@ -332,7 +392,25 @@ impl Frame {
             AnswerControl::Stop(_) => Target::StopAnswer,
             AnswerControl::Retry(_) => Target::RetryAnswer,
         };
-        self.sample(target, label.to_owned(), None, Some(action))
+        self.sample(target, label.to_owned(), None, Some(Press::Answer(action)))
+    }
+
+    pub(crate) fn welcome_marker(
+        &self,
+        target: Target,
+        label: &'static str,
+        action: welcome::Action,
+    ) -> impl IntoElement + use<> {
+        self.sample(target, label.to_owned(), None, Some(Press::Welcome(action)))
+    }
+
+    pub(crate) fn start_marker(&self, label: &'static str) -> impl IntoElement + use<> {
+        self.sample(
+            Target::StartPrepared,
+            label.to_owned(),
+            None,
+            Some(Press::StartPrepared),
+        )
     }
 
     fn sample(
@@ -340,7 +418,7 @@ impl Frame {
         target: Target,
         label: String,
         value: Option<String>,
-        action: Option<AnswerControl>,
+        action: Option<Press>,
     ) -> impl IntoElement + use<> {
         let frame = self.0.clone();
         canvas(

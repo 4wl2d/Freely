@@ -17,6 +17,7 @@ use crate::view::meeting_context::Action as MeetingContextAction;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
 use crate::view::{PanelView, SavedConnections, UpdateNotice};
+use crate::welcome::{self, SetupPage};
 use anyhow::{bail, Context as _};
 use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_status_item::StatusItem;
@@ -91,6 +92,8 @@ pub enum Message {
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
     SubmitDraft,
+    Welcome(welcome::Action),
+    RequestStartPrepared,
     StartPrepared(MeetingStart),
     ChooseLocalSpeech(DesktopLocalSpeechModel),
     SetHintShortcut {
@@ -239,16 +242,25 @@ async fn serve(
         .preparation
         .as_ref()
         .map(|choices| choices.interface_language);
-    let (mut model, model_view) =
-        if desktop && !initial.session_running && initial.connections.cloud_speech.is_none() {
-            let (model, view) = ModelController::open(&initial.local_speech, send.clone());
-            (model, Some(view))
-        } else {
-            (None, None)
-        };
+    // A user can save cloud speech settings before starting their first meeting.
+    let setup_page = initial.preparation.as_ref().map(|choices| {
+        SetupPage::initial(
+            choices.onboarding_completed || initial.connections.cloud_speech.is_some(),
+        )
+    });
+    let (mut model, model_view) = if setup_page == Some(SetupPage::Preparation)
+        && !initial.session_running
+        && initial.connections.cloud_speech.is_none()
+    {
+        let (model, view) = ModelController::open(&initial.local_speech, send.clone());
+        (model, Some(view))
+    } else {
+        (None, None)
+    };
     let preparation = initial
         .preparation
-        .map(|choices| Preparation::new(choices, initial.local_speech, model_view));
+        .zip(setup_page)
+        .map(|(choices, page)| Preparation::new(choices, initial.local_speech, page, model_view));
     let _display_options = DisplayOptionsWatch::start(send.clone());
     let (window, panel, _window_appearance) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
@@ -799,7 +811,46 @@ async fn serve(
                 publish(&PanelEvent::Action(action))?;
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
-            Message::StartPrepared(start) if !session_running => {
+            Message::Welcome(action) if !session_running && panel.window.isVisible() => {
+                let (next, preparing) = window.update(cx, |view, _, cx| {
+                    if !view.can_open_plan_settings() {
+                        return (None, false);
+                    }
+                    let can_continue = view.has_answer_connection();
+                    let Some(prep) = &mut view.preparation else {
+                        return (None, false);
+                    };
+                    let previous_page = prep.page;
+                    let next = prep.page.activate(
+                        action,
+                        &mut prep.choices.interface_language,
+                        can_continue,
+                    );
+                    let preparing = previous_page != prep.page && prep.is_preparing();
+                    if preparing {
+                        prep.refresh_sources();
+                    }
+                    if previous_page != prep.page || next.is_some() {
+                        cx.notify();
+                    }
+                    (next, preparing)
+                })?;
+                if preparing {
+                    reload_local_model(window, cx, &mut model, &send)?;
+                }
+                if let Some(next) = next {
+                    let _ = send.send(next);
+                }
+            }
+            Message::Welcome(_) => {}
+            Message::RequestStartPrepared if !session_running && panel.window.isVisible() => {
+                window.update(cx, |view, _, cx| {
+                    view.start_prepared();
+                    cx.notify();
+                })?;
+            }
+            Message::RequestStartPrepared => {}
+            Message::StartPrepared(start) if !session_running && panel.window.isVisible() => {
                 let event = window.update(cx, |view, _, cx| {
                     if view.plan_settings_open()
                         || view.answer_settings_require_reload()
@@ -809,7 +860,7 @@ async fn serve(
                         return None;
                     }
                     let prep = view.preparation.as_mut()?;
-                    if !prep.submitting {
+                    if !prep.is_preparing() || !prep.submitting {
                         return None;
                     }
                     if prep.local_speech_busy()
@@ -1446,7 +1497,7 @@ fn reload_local_model(
     *model = None;
     window.update(cx, |view, _, cx| {
         let local = view.cloud_speech.saved.is_none();
-        if let Some(prep) = &mut view.preparation {
+        if let Some(prep) = view.preparation.as_mut().filter(|prep| prep.is_preparing()) {
             prep.model = if local {
                 let (controller, preview) = ModelController::open(&prep.local_speech, send.clone());
                 *model = controller;

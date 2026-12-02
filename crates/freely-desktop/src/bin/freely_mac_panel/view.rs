@@ -23,6 +23,7 @@ use super::native::meeting_accessibility::{
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::colors;
+use crate::welcome;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
@@ -193,6 +194,16 @@ impl PanelView {
             }),
             grok_build_answer: self.grok_build_settings.selected().cloned(),
         }
+    }
+
+    pub(super) fn has_answer_connection(&self) -> bool {
+        let selection = self.answer_route_selection();
+        !self.answer_settings_require_reload()
+            && (selection.local_answer.is_some()
+                || selection.api_answer.is_some()
+                || selection.custom_answer.is_some()
+                || selection.chatgpt_answer.is_some()
+                || selection.grok_build_answer.is_some())
     }
 
     pub fn scroll_offset(&self) -> f32 {
@@ -787,6 +798,10 @@ impl PanelView {
         let presentation_open = self.presentation_picker.is_open();
         let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
         let api_settings = self.api_answers.as_ref().filter(|api| api.open);
+        let preparing = self
+            .preparation
+            .as_ref()
+            .is_some_and(Preparation::is_preparing);
         let update = self.update_notice.as_ref().filter(|_| {
             !self.session_running
                 && !self.plan_settings_open()
@@ -917,7 +932,7 @@ impl PanelView {
             })
             .when(
                 self.hint_shortcut.state.is_some()
-                    && self.preparation.is_some()
+                    && preparing
                     && !self.session_running
                     && !self.hint_shortcut.open
                     && !self.cloud_speech.open
@@ -948,7 +963,7 @@ impl PanelView {
                 },
             )
             .when(
-                self.preparation.is_some()
+                preparing
                     && !self.session_running
                     && update.is_none()
                     && answer_settings.is_none()
@@ -1051,7 +1066,15 @@ impl PanelView {
             if let Some(local) = answer_settings {
                 return panel.child(local_answers::render(local, language, cx));
             }
-            return panel.child(preparation::render(prep, self, cx));
+            if prep.is_preparing() {
+                return panel.child(preparation::render(prep, self, accessibility.as_ref(), cx));
+            }
+            return panel.child(welcome::render(
+                prep,
+                self.has_answer_connection(),
+                accessibility.as_ref(),
+                cx,
+            ));
         }
 
         let controls = if let Some(state) = &self.end_confirmation {

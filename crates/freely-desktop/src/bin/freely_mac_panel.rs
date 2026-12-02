@@ -30,6 +30,9 @@ mod preparation;
 #[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/view.rs"]
 mod view;
+#[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/welcome.rs"]
+mod welcome;
 
 #[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/run.rs"]
