@@ -80,6 +80,24 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
     {
         return Err(invalid_mac_grok_grant());
     }
+    let timeout = libc::timeval {
+        tv_sec: TERMINATE_GRACE.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    // A gate with no receipt must eventually exit even if another native
+    // spawn briefly inherited the parent endpoint while it was being opened.
+    if unsafe {
+        libc::setsockopt(
+            libc::STDIN_FILENO,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::from_ref(&timeout).cast(),
+            std::mem::size_of_val(&timeout) as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     read_mac_grok_grant(io::stdin().lock(), cookie)?;
     let directory = freely_storage::DesktopSettingsStore::default_directory()
         .map_err(|_| invalid_mac_grok_grant())?;
@@ -906,7 +924,7 @@ impl GrokBuildRuntime {
         let mut command = Command::new(&self.executable);
         command.stdin(Stdio::null());
         #[cfg(target_os = "macos")]
-        let grant = if let Some(gate) = &self.launch_gate {
+        let mut grant = if let Some(gate) = &self.launch_gate {
             let (grant, stdin) = UnixStream::pair().map_err(|_| GrokBuildError::RequestFailed)?;
             let cookie = Uuid::new_v4();
             command = Command::new(&gate.helper);
@@ -958,23 +976,29 @@ impl GrokBuildRuntime {
         #[cfg(target_os = "macos")]
         let mut receipt = None;
         #[cfg(target_os = "macos")]
-        let launch = if let Some((gate, mut grant, cookie)) = grant {
+        let launch = if let Some((gate, writer, cookie)) = &mut grant {
             // The gate can execute the CLI only after this exact group is
             // recorded. Dropping the socket before granting leaves it inert.
             process_group
                 .0
                 .ok_or(GrokBuildError::InvalidResponse)
                 .and_then(|group| {
-                    MacGrokReceipt::record(&gate.profile, group, cookie)
+                    MacGrokReceipt::record(&gate.profile, group, *cookie)
                         .and_then(|record| {
                             receipt = Some(record);
-                            std::io::Write::write_all(&mut grant, cookie.as_bytes())
+                            std::io::Write::write_all(writer, cookie.as_bytes())
                         })
                         .map_err(|_| GrokBuildError::RequestFailed)
                 })
         } else {
             Ok(())
         };
+        // Keep the connected peer until the gate can authenticate it. A failed
+        // authorization instead closes the socket without admitting execution.
+        #[cfg(target_os = "macos")]
+        if launch.is_err() {
+            drop(grant.take());
+        }
         #[cfg(target_os = "windows")]
         let job = match platform::attach_and_start(&child) {
             Ok(job) => job,
