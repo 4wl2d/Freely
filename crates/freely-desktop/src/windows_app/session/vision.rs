@@ -100,6 +100,13 @@ pub(super) fn upload_remaining(expires_at: u64, now: Option<u64>) -> Option<Dura
     (remaining != 0 && remaining <= MAX_PREVIEW_NS).then(|| Duration::from_nanos(remaining))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum VisualRequest {
+    Question(String),
+    Retry(GenerationId),
+}
+
 fn bounded_source(width: u32, height: u32) -> bool {
     width != 0
         && height != 0
@@ -110,7 +117,7 @@ fn bounded_source(width: u32, height: u32) -> bool {
 
 pub(super) struct PendingVisual {
     pub(super) request: VisualQuestion,
-    pub(super) question: String,
+    pub(super) action: VisualRequest,
     pub(super) png: Arc<[u8]>,
     pub(super) event: Arc<RevocationEvent>,
     pub(super) stop_upload: Arc<RevocationEvent>,
@@ -133,7 +140,7 @@ impl VisualOwner {
         preview: ScreenPreview,
         now: u64,
         remaining: Duration,
-        question: &str,
+        action: VisualRequest,
         source: &WindowsScreenSource,
         end: &watch::Sender<Option<Instant>>,
     ) -> Result<(PendingVisual, oneshot::Receiver<bool>), ScreenContextError> {
@@ -190,7 +197,7 @@ impl VisualOwner {
         Ok((
             PendingVisual {
                 request,
-                question: question.to_owned(),
+                action,
                 png: preview.png,
                 event,
                 stop_upload,
@@ -275,6 +282,22 @@ mod tests {
         assert!(upload_remaining(deadline, Some(deadline + 1)).is_none());
         assert!(upload_remaining(deadline, Some(9)).is_none());
         assert!(upload_remaining(deadline, None).is_none());
+    }
+
+    #[test]
+    fn visual_retry_wire_names_the_failed_generation_without_replacement_text() {
+        let id = GenerationId::new();
+        let encoded = serde_json::to_value(VisualRequest::Retry(id)).unwrap();
+        assert_eq!(encoded, serde_json::json!({ "retry": id }));
+        assert!(matches!(
+            serde_json::from_value::<VisualRequest>(encoded).unwrap(),
+            VisualRequest::Retry(decoded) if decoded == id
+        ));
+        assert!(serde_json::from_value::<VisualRequest>(serde_json::json!({
+            "retry": id,
+            "question": "replacement text",
+        }))
+        .is_err());
     }
 
     #[test]

@@ -10,10 +10,10 @@ use crate::windows_screen_context::{
 use anyhow::{Context as _, Result};
 use freely_app::{
     desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, ProviderFactory,
-    QuickAction, SessionCoordinator, TranscriberFactory,
+    QuickAction, ScreenIntentToken, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase};
+use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase, VisualSnapshotId};
 use freely_llm::{
     desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoreError,
     CredentialStoring, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider,
@@ -371,6 +371,54 @@ impl Meeting {
         question: &str,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
+        self.submit_owned_screen_review(
+            preview,
+            remaining,
+            available,
+            upload,
+            runtime,
+            |reviewed, _| {
+                self.coordinator
+                    .answer_reviewed_screen_question(question, reviewed)
+            },
+        )
+    }
+
+    /// Apply a new reviewed frame to the exact interrupted visual generation.
+    pub fn submit_owned_screen_retry(
+        &self,
+        preview: ScreenPreview,
+        remaining: Duration,
+        available: ImageAdmission,
+        upload: ImageAdmission,
+        generation: GenerationId,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ScreenContextError> {
+        if !self.can_retry_screen(generation) {
+            return Err(ScreenContextError::Stale);
+        }
+        self.submit_owned_screen_review(
+            preview,
+            remaining,
+            available,
+            upload,
+            runtime,
+            |reviewed, consent| {
+                self.coordinator
+                    .retry_reviewed_screen_answer(generation, consent, reviewed)
+            },
+        )
+    }
+
+    fn submit_owned_screen_review(
+        &self,
+        preview: ScreenPreview,
+        remaining: Duration,
+        available: ImageAdmission,
+        upload: ImageAdmission,
+        runtime: &tokio::runtime::Handle,
+        submit: impl FnOnce(VisualSnapshotId, ScreenIntentToken) -> bool,
+    ) -> Result<(), ScreenContextError> {
         let _runtime = runtime.enter();
         if !self.screen_request_ready() || !upload() {
             return Err(ScreenContextError::Stale);
@@ -394,9 +442,7 @@ impl Meeting {
             || !self.screen_request_ready()
             || !available()
             || !upload()
-            || !self
-                .coordinator
-                .answer_reviewed_screen_question(question, reviewed)
+            || !submit(reviewed, consent)
         {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);

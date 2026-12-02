@@ -8,13 +8,15 @@ use super::observation::{
 use super::process;
 use super::revocation::RevocationEvent;
 use super::vision::{
-    upload_remaining, PendingVisual, VisualOwner, VisualQuestion, MAX_IMAGE_BYTES,
+    upload_remaining, PendingVisual, VisualOwner, VisualQuestion, VisualRequest, MAX_IMAGE_BYTES,
 };
 use super::wire::{read_frame, read_visual_image, write_frame, write_visual_image};
 use crate::windows_app::capture::NativeCapture;
 use crate::windows_app::text_field::valid_meeting_context;
 use anyhow::{anyhow, ensure, Context as _, Result};
-use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice};
+use freely_app::{
+    AnswerRetry, AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice,
+};
 use freely_core::{GenerationId, SessionPhase};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
@@ -314,29 +316,30 @@ impl IsolatedMeeting {
         self.queue(Command::RetryAnswer { generation });
     }
 
-    pub(super) fn submit_screen_question(
+    pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
+        self.slices.answer.borrow().controls.retry == Some(AnswerRetry::Screen(generation))
+    }
+
+    pub(super) fn submit_reviewed_screen(
         &self,
         frame: ScreenPreview,
         before_approval: u64,
         remaining: Duration,
-        question: &str,
+        action: VisualRequest,
         source: &WindowsScreenSource,
     ) -> std::result::Result<oneshot::Receiver<bool>, ScreenContextError> {
-        if !valid_question(question) || self.end.borrow().is_some() {
+        if matches!(&action, VisualRequest::Question(question) if !valid_question(question))
+            || self.end.borrow().is_some()
+        {
             return Err(ScreenContextError::Stale);
         }
         let admission = self
             .visual_commands
             .try_reserve()
             .map_err(|_| ScreenContextError::Stale)?;
-        let (pending, received) = self.visual.prepare(
-            frame,
-            before_approval,
-            remaining,
-            question,
-            source,
-            &self.end,
-        )?;
+        let (pending, received) =
+            self.visual
+                .prepare(frame, before_approval, remaining, action, source, &self.end)?;
         admission.send(pending);
         Ok(received)
     }
@@ -765,7 +768,7 @@ async fn send_visual_question(
 ) -> Result<()> {
     let PendingVisual {
         mut request,
-        question,
+        action,
         png,
         event,
         stop_upload,
@@ -774,7 +777,7 @@ async fn send_visual_question(
     request.stop_upload_handle = stop_upload.duplicate_for_child(process)?;
     timeout(CONTROL_GRACE, async {
         write_frame(writer, &Command::VisualQuestion(request), COMMAND_BYTES).await?;
-        write_frame(writer, &question, COMMAND_BYTES).await?;
+        write_frame(writer, &action, COMMAND_BYTES).await?;
         write_visual_image(writer, &png, MAX_IMAGE_BYTES).await
     })
     .await??;
@@ -1141,15 +1144,18 @@ async fn receive_visual_question(
     // table. Take it once even if the reviewed frame is already stale.
     let event = Arc::new(unsafe { RevocationEvent::from_child_handle(request.revoke_handle) }?);
     let stop_upload = unsafe { RevocationEvent::from_child_handle(request.stop_upload_handle) }?;
-    let (question, png) = timeout(CONTROL_GRACE, async {
-        let question: String = read_frame(reader, COMMAND_BYTES)
+    let (action, png) = timeout(CONTROL_GRACE, async {
+        let action = read_frame::<VisualRequest>(reader, COMMAND_BYTES)
             .await?
-            .context("Missing Windows visual question text.")?;
+            .context("Missing Windows visual request.")?;
         let png = read_visual_image(reader, request.image_bytes, MAX_IMAGE_BYTES).await?;
-        Ok::<_, anyhow::Error>((question, png))
+        Ok::<_, anyhow::Error>((action, png))
     })
     .await??;
-    if !valid_question(&question) || event.is_signalled() || stop_upload.is_signalled() {
+    if matches!(&action, VisualRequest::Question(question) if !valid_question(question))
+        || event.is_signalled()
+        || stop_upload.is_signalled()
+    {
         return Ok(None);
     }
     let expires_at = request.expires_at;
@@ -1175,10 +1181,13 @@ async fn receive_visual_question(
     let upload: ImageAdmission = Arc::new(move || {
         !stop_upload.is_signalled() && upload_remaining(expires_at, clock_ns()).is_some()
     });
-    Ok(meeting
-        .submit_owned_screen_question(frame, remaining, available, upload, &question, runtime)
-        .is_ok()
-        .then_some(event))
+    let result = match action {
+        VisualRequest::Question(question) => meeting
+            .submit_owned_screen_question(frame, remaining, available, upload, &question, runtime),
+        VisualRequest::Retry(generation) => meeting
+            .submit_owned_screen_retry(frame, remaining, available, upload, generation, runtime),
+    };
+    Ok(result.is_ok().then_some(event))
 }
 
 async fn wait_for_revocation(revocation: Option<&RevocationEvent>) {

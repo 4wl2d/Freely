@@ -6,7 +6,7 @@ use freely_audio::{
 use freely_core::{
     AnswerLifecycle, AnswerStyle, AudioSource, ConversationEngine, GenerationId, QuestionState,
     ScreenContextMode, SegmentId, SessionEpoch, SessionId, SessionPhase, SourceEpoch, SourceStatus,
-    TranscriptEvent, TranscriptFinality, TranscriptSegment,
+    TranscriptEvent, TranscriptFinality, TranscriptSegment, VisualSnapshotId,
 };
 use freely_llm::{
     LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
@@ -590,6 +590,68 @@ async fn visual_retry_requires_a_new_committed_one_frame_consent() {
     .await;
     assert!(requests.try_recv().is_err());
     assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn owned_visual_retry_preserves_the_question_and_rebinds_stop_to_the_fresh_review() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(MockScreen::default());
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        native.clone(),
+        provider,
+        silent_model(),
+    );
+    coordinator.start(
+        microphone_only(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+
+    let first_review = VisualSnapshotId::new();
+    coordinator.select_screen(screen("first-scope"));
+    coordinator.set_screen_mode(ScreenContextMode::Manual);
+    assert!(coordinator.answer_reviewed_screen_question("Describe this chart", first_review));
+    let (first, events) = next_request(&mut requests).await;
+    let failed = GenerationId::from_uuid(first.diagnostic_request_id);
+    events
+        .send(Err(LlmError::Xai(XaiError::EarlyEof)))
+        .await
+        .unwrap();
+    eventually(|| coordinator.can_retry_answer_with_screen(failed)).await;
+    assert!(first.image.is_some());
+
+    // Closing or replacing the old source discards its derived answer,
+    // while the child retains the exact retry intent for a fresh review.
+    coordinator.select_screen(None);
+    coordinator.select_screen(screen("fresh-scope"));
+    let consent = coordinator.prepare_screen_consent(ScreenContextMode::Manual);
+    let fresh_review = VisualSnapshotId::new();
+    assert!(!coordinator.retry_reviewed_screen_answer(failed, consent, fresh_review));
+    assert!(coordinator.commit_screen_intent(consent));
+    assert!(!coordinator.retry_reviewed_screen_answer(GenerationId::new(), consent, fresh_review));
+    assert!(!coordinator.retry_reviewed_screen_answer(failed, consent, first_review));
+    assert!(!coordinator.retry_answer(failed, None));
+    assert!(requests.try_recv().is_err());
+
+    assert!(coordinator.retry_reviewed_screen_answer(failed, consent, fresh_review));
+    assert!(!coordinator.retry_reviewed_screen_answer(failed, consent, fresh_review));
+    let (retried, _events) = next_request(&mut requests).await;
+    let generation = GenerationId::from_uuid(retried.diagnostic_request_id);
+    assert_ne!(generation, failed);
+    assert_eq!(retried.selected_context, first.selected_context);
+    assert!(retried.image.is_some());
+    assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    let answer = coordinator.slices.answer.borrow().clone();
+    let identity = answer.presentation.displayed().unwrap().identity;
+    assert_eq!(answer.controls.stop, Some(generation));
+    assert_eq!(identity.question_id.raw_value(), fresh_review.raw_value());
+    assert!(!coordinator.stop_answer(failed));
+    assert!(coordinator.stop_answer(generation));
     coordinator.stop().await;
 }
 

@@ -184,8 +184,14 @@ impl Meeting {
                 Ok(None)
             }
             MeetingBackend::Isolated(meeting) => {
-                let ScreenApproval::Question(question) = approval else {
-                    return Err(ScreenContextError::ConfirmationRequired);
+                let action = match approval {
+                    ScreenApproval::Question(question) => {
+                        vision::VisualRequest::Question(question.to_owned())
+                    }
+                    ScreenApproval::Retry(generation) => vision::VisualRequest::Retry(generation),
+                    ScreenApproval::Automatic => {
+                        return Err(ScreenContextError::ConfirmationRequired);
+                    }
                 };
                 let source = source.ok_or(ScreenContextError::SelectionRequired)?;
                 let now =
@@ -194,7 +200,7 @@ impl Meeting {
                     .screen
                     .take_reviewed_frame(preview.id, &preview.recipient)?;
                 meeting
-                    .submit_screen_question(reviewed, now, remaining, question, source)
+                    .submit_reviewed_screen(reviewed, now, remaining, action, source)
                     .map(Some)
             }
         }
@@ -225,8 +231,12 @@ impl Meeting {
     }
 
     pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
-        self.direct_meeting()
-            .is_some_and(|meeting| meeting.can_retry_screen(generation))
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.can_retry_screen(generation),
+            MeetingBackend::Isolated(meeting) => {
+                self.screen.recipient().is_some() && meeting.can_retry_screen(generation)
+            }
+        }
     }
 
     pub(super) fn retry_text_answer(&self, generation: GenerationId, runtime: &Handle) {

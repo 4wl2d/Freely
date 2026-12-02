@@ -8,7 +8,7 @@ use freely_core::{
     AudioSource, ContextConfiguration, ContextTask, ConversationEngine, ConversationUpdate,
     GenerationFence, GenerationId, GenerationIdentity, IntentHeuristics, MeetingPeriod, QuestionId,
     QuestionState, QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate,
-    SummaryRequest, TokenUsage, TurnId,
+    SummaryRequest, TokenUsage, TurnId, VisualSnapshotId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -1539,12 +1539,23 @@ impl GenerationCoordinator {
         self: &Arc<Self>,
         generation: GenerationId,
         screen_revision: Option<u64>,
+        reviewed: Option<VisualSnapshotId>,
     ) -> bool {
         let mut st = self.state.lock();
         let Some(retry) = Self::retry_attempt(&st, generation) else {
             return false;
         };
         let mut intent = retry.intent.clone();
+        if let Some(reviewed) = reviewed {
+            let question = QuestionId::from_uuid(reviewed.raw_value());
+            if !intent.visual.is_requested()
+                || screen_revision.is_none()
+                || intent.question.id == question
+            {
+                return false;
+            }
+            intent.question.id = question;
+        }
         intent.visual = match (intent.visual.is_requested(), screen_revision) {
             (false, None) => VisualIntent::None,
             (true, Some(revision))

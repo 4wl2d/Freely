@@ -1199,6 +1199,25 @@ impl SessionCoordinator {
         generation: GenerationId,
         screen: Option<ScreenIntentToken>,
     ) -> bool {
+        self.retry_answer_with_review(generation, screen, None)
+    }
+
+    /// Retry the exact failed visual attempt, binding Stop to the newly reviewed frame.
+    pub fn retry_reviewed_screen_answer(
+        &self,
+        generation: GenerationId,
+        screen: ScreenIntentToken,
+        reviewed: VisualSnapshotId,
+    ) -> bool {
+        self.retry_answer_with_review(generation, Some(screen), Some(reviewed))
+    }
+
+    fn retry_answer_with_review(
+        &self,
+        generation: GenerationId,
+        screen: Option<ScreenIntentToken>,
+        reviewed: Option<VisualSnapshotId>,
+    ) -> bool {
         let st = self.inner.lock();
         if !self.can_request_answer(&st)
             || screen.is_some_and(|screen| screen.session_epoch != st.lifecycle.epoch())
@@ -1206,7 +1225,7 @@ impl SessionCoordinator {
             return false;
         }
         st.generation.as_ref().is_some_and(|generator| {
-            generator.retry_answer(generation, screen.map(|screen| screen.revision))
+            generator.retry_answer(generation, screen.map(|screen| screen.revision), reviewed)
         })
     }
 
