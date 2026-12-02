@@ -96,6 +96,8 @@ The observer verifies separate account ownership, ad hoc Desktop code signatures
 
 An isolated Rust Preview on `b9dcbf5` completed ten synthetic PCM sessions with the native Core ML worker. The same host was the only process at all 20 samples after End and Hide. Its RSS was 7.30–7.84 MiB. The largest sampling delay was 74.26 ms and the longest observed End-to-session-exit interval was 155.21 ms. The Preview observer anchored each sample to the kernel notification for the retired panel. The signed release measurement still requires the installed Desktop candidate and both real audio sources. [Preview diagnostic receipt](../Benchmarks/results/macos-preview-hidden-idle-b9dcbf5.json)
 
+The packaged ad hoc Preview from `e338a3a` repeated the ten synthetic PCM cycles with the native Core ML worker. The same host was alone at all 20 samples. RSS ranged from 7.31 to 8.125 MiB at +2 s and 7.30 to 8.11 MiB at +30 s. The observer watched for panel exit while Hide was running. The largest sample delay was 75.15 ms, and the longest observed End-to-session-exit interval was 145.28 ms. [Preview diagnostic receipt](../Benchmarks/results/macos-preview-hidden-idle-e338a3a.json)
+
 ## Windows ONNX memory measurement
 
 On a native Windows 11 x64 or ARM64 candidate machine, install Freely and verify the signed installer's SHA-256. Prepare the two 16 kHz little-endian mono f32 fixtures as `local.f32` and `remote.f32` in one directory. Complete the Parakeet model download in the installed app and close its meeting session. Use the `phase2_soak.exe` harness built from the same clean checkout and pinned Rust toolchain.

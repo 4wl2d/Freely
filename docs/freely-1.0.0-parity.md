@@ -166,6 +166,10 @@ On `840b43c`, both Windows runners passed unsigned upgrade and reached a running
 
 The `8c5896f` Windows 11 ARM64 runner passed unsigned upgrade and the revised installed smoke. The same session acknowledged cloud audio revocation, survived the Russian next-answer save, and exited zero at End along with the panel and owner. UI Automation observed the expanded panel. Both Jobs emptied before cleanup. The downloaded MSI, component inventory and SBOM hashes matched the provenance for the PR source tree. The fixture used an unavailable application and the microphone was off. [Verified receipt](../Benchmarks/results/windows-arm64-hosted-smoke-8c5896f.json) · [Native job](https://github.com/4wl2d/Freely/actions/runs/46959979925/job/143745272476)
 
+The same PR source tree passed the equivalent unsigned upgrade and installed lifecycle scenario on Windows Server 2025 x64. The MSI, inventory and SBOM hashes matched the downloaded package. [Verified receipt](../Benchmarks/results/windows-x64-hosted-smoke-8c5896f.json) · [Native job](https://github.com/4wl2d/Freely/actions/runs/46959979925/job/143745272470)
+
+The `8c5896f` macOS 15.8.2 runner opened the product from its mounted ad hoc DMG. The downloaded image SHA-256 was `a16d85bd6616e23f924e66dee0b4cee908b2e4e1e94574657f37a815fdd3f7b2`. The inventory, SBOM and 28 payload hashes matched. The app and three helpers passed strict signature verification and reported ARM64 with a macOS 15.0 deployment target. [Product first-run image](assets/qa/macos-welcome-8c5896f-macos15.png) · [Native job](https://github.com/4wl2d/Freely/actions/runs/46959979925/job/143745272578)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.

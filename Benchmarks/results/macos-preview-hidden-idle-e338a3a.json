@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "e338a3ae9cdb2b14c6a0c55f8dfa96f4336d0b23",
+  "sourceTree": "98b1b6babad211374c98838918a04d927c0ec622",
+  "scope": "Isolated packaged ad hoc Rust Preview with fixture PCM and the native Core ML worker.",
+  "signedCandidateVerified": false,
+  "environment": {
+    "machine": "Apple M5 Max",
+    "architecture": "arm64",
+    "macos": "26.6.2"
+  },
+  "inputPcmSha256": {
+    "local.f32": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+    "remote.f32": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6"
+  },
+  "bundleExecutableSha256": {
+    "Contents/MacOS/FreelyRustPreview": "1cc94a0b8cea7b783a29953df33b04a65d7ea061885ddb9fb5bfff23657d8761",
+    "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "b3e282c19206ae5d9a254dfcadc8f0720cd59bde9ee4d0411b28516b549b4289",
+    "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "0a6be70811fdeccab372d8a52aba162018d59e78a8d0a3bd241124eade4a22d2",
+    "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "eccdef84058821d5a4542d14b354229921eac7b54d07326c2b6fd38395249ff5"
+  },
+  "startedAtUtc": "2026-12-02T20:30:14.298427+00:00",
+  "completedAtUtc": "2026-12-02T20:35:28.572171+00:00",
+  "sampleAnchor": "monotonic timestamp at kqueue receipt of the exact owned panel exit, observed concurrently with Hide",
+  "rssLimitMiB": 30,
+  "worstSampleLagMs": 75.15212500000052,
+  "sampleRangesMiB": {
+    "plus2s": [
+      7.3125,
+      8.125
+    ],
+    "plus30s": [
+      7.296875,
+      8.109375
+    ]
+  },
+  "onlySameHostAtAllTwentySamples": true,
+  "nativeSessionWorkerAndPanelRetiredInAllCycles": true,
+  "cycles": [
+    {
+      "cycle": 1,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 145.277042,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 7.3125,
+          "completedAfterObservedExitMs": 2070.940583
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 7.296875,
+          "completedAfterObservedExitMs": 30068.412917
+        }
+      ]
+    },
+    {
+      "cycle": 2,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 76.928083,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 7.734375,
+          "completedAfterObservedExitMs": 2070.395
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 7.71875,
+          "completedAfterObservedExitMs": 30065.358333
+        }
+      ]
+    },
+    {
+      "cycle": 3,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 78.19175,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 7.921875,
+          "completedAfterObservedExitMs": 2070.79825
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 7.90625,
+          "completedAfterObservedExitMs": 30048.549875
+        }
+      ]
+    },
+    {
+      "cycle": 4,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 75.005625,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 7.984375,
+          "completedAfterObservedExitMs": 2051.090792
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 7.96875,
+          "completedAfterObservedExitMs": 30071.977042
+        }
+      ]
+    },
+    {
+      "cycle": 5,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 142.035417,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.078125,
+          "completedAfterObservedExitMs": 2074.742708
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.0625,
+          "completedAfterObservedExitMs": 30075.152125
+        }
+      ]
+    },
+    {
+      "cycle": 6,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 143.697084,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.09375,
+          "completedAfterObservedExitMs": 2070.230167
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.078125,
+          "completedAfterObservedExitMs": 30070.00625
+        }
+      ]
+    },
+    {
+      "cycle": 7,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 77.877792,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.125,
+          "completedAfterObservedExitMs": 2070.703
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.109375,
+          "completedAfterObservedExitMs": 30071.183167
+        }
+      ]
+    },
+    {
+      "cycle": 8,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 77.082209,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.109375,
+          "completedAfterObservedExitMs": 2053.692292
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.09375,
+          "completedAfterObservedExitMs": 30070.983
+        }
+      ]
+    },
+    {
+      "cycle": 9,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 78.009375,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.125,
+          "completedAfterObservedExitMs": 2069.230042
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.109375,
+          "completedAfterObservedExitMs": 30070.277833
+        }
+      ]
+    },
+    {
+      "cycle": 10,
+      "decodedSegments": 2,
+      "endToOwnedSessionExitObservedMs": 75.787167,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "rssMiB": 8.125,
+          "completedAfterObservedExitMs": 2071.468417
+        },
+        {
+          "offsetSeconds": 30,
+          "rssMiB": 8.109375,
+          "completedAfterObservedExitMs": 30068.147084
+        }
+      ]
+    }
+  ],
+  "fixtureCleanup": "passed",
+  "rawReceiptSha256": "5b8424f7a09306927fc736e87e713345a591347ae3c382131537091ca7b0c41b",
+  "result": "passed"
+}
