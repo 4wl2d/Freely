@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "8c5896f7cd9005782f4994f8e812d3ad132085cb",
+  "sourceTree": "d9dc7b3edfee4e7134b49d225c6e09d687e34637",
+  "profile": "AMI EN2001a paired heldout; unpaced direct Core ML",
+  "corpus": "AMI EN2001a",
+  "sourceIntervalSeconds": [
+    1200,
+    1500
+  ],
+  "scope": "Offline ARM64 release build of spike_a_stt, unpaced direct Core ML component replay.",
+  "inputManifest": {
+    "path": "Benchmarks/STT/product-ami-heldout.sha256",
+    "sha256": "51f1d044682bae04550c601db9201d339eaa48f87933d8d9923e528642172d21"
+  },
+  "model": {
+    "id": "parakeet-tdt-v3-int8",
+    "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+    "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d"
+  },
+  "binarySha256": "ffceda5a7e0aaa400635f1a82b1537444a41df72461918e5b0d1558dca83aa7d",
+  "rawReceiptsSha256": {
+    "summary.json": "20998d4168303acf39c73ebbe02786d5284a5cadd6f97369f8c1adfe2f52e4b0",
+    "heldout.jsonl": "fe136c027e53ced0a4db670c9ac3d4019769d971e142425cd5de0ae3edba45c7",
+    "endpoint-score.json": "662a1050c67d02e56a3978cd2fdf7fcf18736e3b2846273232c0e41c50e4e2cb",
+    "inputs-verified.json": "27e528881b5091fb2562d63b61faf484bd2ebe7e679ad2e55d880150b92e58c3"
+  },
+  "networkEgressControlDenied": true,
+  "nativeStartedAtUtc": "2026-12-02T20:23:59Z",
+  "nativeEndedAtUtc": "2026-12-02T20:24:40Z",
+  "sources": {
+    "systemAudio": {
+      "frames20ms": 15000,
+      "referenceWords": 894,
+      "wordErrors": 210,
+      "wer": 0.2348993288590604
+    },
+    "localUser": {
+      "frames20ms": 15000,
+      "referenceWords": 28,
+      "wordErrors": 14,
+      "wer": 0.5
+    }
+  },
+  "gate": {
+    "source": "systemAudio",
+    "maxWer": 0.24,
+    "passed": true
+  }
+}
