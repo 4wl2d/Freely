@@ -41,7 +41,33 @@
         "sbom": "ac04b9024d4d4d9117edb54da97e08e9d6c2b26ebf2bd573683101fbbd53e7db"
       },
       "verifiedBundlePayloadFiles": 28,
-      "firstRunPngSha256": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b"
+      "firstRunPngSha256": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+      "syntheticSurfaces": {
+        "artifactId": 15660048955,
+        "receiptSha256": "0b90b05dc553d37c49bdae3fa5d5c8cd8f56f803ab251ea9f664eeb3d6c9dde4",
+        "frames": {
+          "meeting": {
+            "width": 720,
+            "height": 520,
+            "sha256": "88147e8f381657069171f3108a0c1a2b8167e0e229250246722425f65f14e8e6"
+          },
+          "answer": {
+            "width": 720,
+            "height": 520,
+            "sha256": "aca7ba2c9f9045a08d4900206c81f38b90f73ca30e5ec5837559bd7e91e994ac"
+          },
+          "connection-error": {
+            "width": 720,
+            "height": 520,
+            "sha256": "dbd798ae914dba5d198555008afeec0bbc468a6ee66ccc9a669674e0974d88aa"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 572,
+            "sha256": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6"
+          }
+        }
+      }
     }
   ],
   "windows": [
@@ -96,7 +122,32 @@
             "driver_info": "10.0.26100.9818"
           }
         }
-      ]
+      ],
+      "syntheticSurfaces": {
+        "artifactId": 15660272581,
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
     },
     {
       "architecture": "x64",
@@ -149,7 +200,34 @@
             "driver_info": "10.0.26100.33648"
           }
         }
-      ]
+      ],
+      "syntheticSurfaces": {
+        "artifactId": 15659883829,
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
     }
-  ]
+  ],
+  "requiredJobId": 143832420093,
+  "workflowConclusion": "success"
 }
