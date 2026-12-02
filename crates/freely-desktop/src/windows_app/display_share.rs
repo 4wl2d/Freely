@@ -1,5 +1,5 @@
-use super::{close_trace, compact_position};
-use std::cell::Cell;
+use super::{close_trace, compact_position, tray::Tray};
+use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -192,6 +192,7 @@ struct RevealState {
     blocked: Cell<bool>,
     installed: Cell<bool>,
     position_events: Option<compact_position::NativeEvents>,
+    tray: OnceCell<Rc<Tray>>,
 }
 
 /// A guard installed and retained on the native window's owner thread. Blocks
@@ -218,6 +219,7 @@ impl RevealGuard {
             blocked: Cell::new(blocked),
             installed: Cell::new(true),
             position_events: position_events.map(compact_position::NativeEvents::new),
+            tray: OnceCell::new(),
         });
         // The subclass retains an independent reference until it is detached
         // or receives WM_NCDESTROY. A unique ID avoids replacing another guard.
@@ -243,7 +245,20 @@ impl RevealGuard {
             if let Some(events) = &self.state.position_events {
                 events.cancel_drag();
             }
+            if let Some(tray) = self.state.tray.get() {
+                tray.block();
+            }
         }
+    }
+
+    pub(super) fn attach_tray(&self) -> Option<mpsc::Receiver<super::tray::Event>> {
+        let (tray, events) = Tray::attach(self.hwnd);
+        self.state.tray.set(tray).ok()?;
+        Some(events)
+    }
+
+    pub(super) fn tray(&self) -> Option<Rc<Tray>> {
+        self.state.tray.get().cloned()
     }
 
     /// A retired window may await destruction on the GPUI foreground queue.
@@ -257,6 +272,12 @@ impl RevealGuard {
 impl Drop for RevealGuard {
     fn drop(&mut self) {
         if !self.detach_on_drop || !self.state.installed.get() {
+            return;
+        }
+        if self.state.tray.get().is_some() {
+            // Explorer still identifies this icon by its old HWND until shell
+            // cleanup. Keep the native reference through WM_NCDESTROY.
+            self.set_blocked(true);
             return;
         }
         let native_ref = Rc::as_ptr(&self.state);
@@ -299,11 +320,21 @@ unsafe extern "system" fn guard_reveal(
     };
     if message == WM_NCDESTROY && state.installed.replace(false) {
         let retained = unsafe { Rc::from_raw(native_ref) };
+        if let Some(tray) = state.tray.get() {
+            tray.destroy();
+        }
         let _ = unsafe { RemoveWindowSubclass(hwnd, Some(guard_reveal), id) };
         let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         drop(retained);
         close_trace::subclass("reveal", message, "returned");
         return result;
+    }
+    if state
+        .tray
+        .get()
+        .is_some_and(|tray| tray.on_message(message, wparam, lparam))
+    {
+        return LRESULT(0);
     }
     if state.blocked.get() {
         // GPUI's Windows monitor-disconnect handler can call ShowWindow directly.

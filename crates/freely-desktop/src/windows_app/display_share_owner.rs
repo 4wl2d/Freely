@@ -3,6 +3,7 @@ use super::display_share_control::{
     Command, ControlFailure, ControlRequest, DisplayShareControl, HiddenIdleStatus, Reason, Reply,
     Status,
 };
+use super::tray::{self, Tray};
 use super::SetupWindow;
 use anyhow::{bail, Result};
 use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
@@ -130,6 +131,7 @@ impl DisplayShareOwner {
             && (self.hidden_capture_end_tick.is_some()
                 || matches!(&self.privacy, PanelPrivacy::Resident { .. }))
             && self.hidden_verified_at_ns.is_none()
+            && self.tray_withdrawn()
     }
 
     pub(super) fn shortcuts_available(&self) -> bool {
@@ -149,6 +151,31 @@ impl DisplayShareOwner {
         if self.mode() == DisplayShareMode::Inactive {
             if let Some(guard) = &self.guard {
                 guard.set_blocked(false);
+            }
+            self.enable_tray();
+        }
+    }
+
+    pub(super) fn attach_tray(&self) -> Option<mpsc::Receiver<tray::Event>> {
+        if matches!(&self.privacy, PanelPrivacy::Resident { .. }) {
+            self.guard.as_ref()?.attach_tray()
+        } else {
+            None
+        }
+    }
+
+    fn tray(&self) -> Option<Rc<Tray>> {
+        self.guard.as_ref()?.tray()
+    }
+
+    fn tray_withdrawn(&self) -> bool {
+        self.tray().is_none_or(|tray| tray.withdrawn())
+    }
+
+    fn enable_tray(&self) {
+        if self.mode() == DisplayShareMode::Inactive && self.privacy.has_owner_control() {
+            if let Some(tray) = self.tray() {
+                tray.enable();
             }
         }
     }
@@ -190,6 +217,10 @@ impl DisplayShareOwner {
 }
 
 impl SetupWindow {
+    pub(super) fn tray(&self) -> Option<Rc<Tray>> {
+        self.display_share.as_ref()?.tray()
+    }
+
     pub(super) fn display_ui_hidden(&self) -> bool {
         self.display_share
             .as_ref()
@@ -242,6 +273,7 @@ impl SetupWindow {
     pub(super) fn cancel_display_privacy(&mut self, cx: &mut Context<Self>) {
         if let Some(owner) = self.display_share.as_mut() {
             owner.confirming = false;
+            owner.enable_tray();
             cx.notify();
         }
     }
@@ -270,11 +302,45 @@ impl SetupWindow {
             cx.notify();
             return;
         };
+        if let Some(tray) = guard.tray() {
+            tray.block();
+            if !tray.withdrawn() {
+                let confirmation = owner.confirmation_generation;
+                // Shell calls and menu cancellation may dispatch native messages.
+                // Finish them before persisting Active, outside the GPUI borrow.
+                cx.spawn(async move |view, cx| {
+                    let current = |view: &SetupWindow| {
+                        view.display_share.as_ref().is_some_and(|owner| {
+                            owner.mode() == DisplayShareMode::Inactive
+                                && owner.confirmation_generation() == Some(confirmation)
+                                && owner.tray().is_some_and(|live| Rc::ptr_eq(&live, &tray))
+                        })
+                    };
+                    if !view.update(cx, |view, _| current(view)).unwrap_or(false) {
+                        return;
+                    }
+                    let withdrawn = tray.withdraw();
+                    let _ = view.update(cx, |view, cx| {
+                        if current(view) {
+                            if withdrawn {
+                                view.begin_display_privacy(cx);
+                            } else if let Some(owner) = &mut view.display_share {
+                                owner.notice = Some(PrivacyNotice::NativeUnavailable);
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         match owner.privacy.begin() {
             Ok(true) => {}
             Ok(false) => return,
             Err(_) => {
                 owner.notice = Some(PrivacyNotice::StorageUnavailable);
+                owner.enable_tray();
                 cx.notify();
                 return;
             }
@@ -343,6 +409,7 @@ impl SetupWindow {
 
     pub(super) fn native_dialog_open(&self) -> bool {
         self.diagnostic_export.busy()
+            || self.tray().is_some_and(|tray| tray.menu_open())
             || self
                 .desktop
                 .as_ref()
@@ -394,6 +461,7 @@ impl SetupWindow {
             mode: owner.mode(),
             dialog_open,
             guard_installed: owner.guard.is_some(),
+            tray_withdrawn: owner.tray_withdrawn(),
             reveal,
             hidden_idle: (command == Command::HiddenIdleStatus).then(|| owner.hidden_idle_status()),
         })
@@ -455,6 +523,7 @@ async fn retire_hidden_resident(
             if owner.mode() != DisplayShareMode::Active
                 || owner.hide_generation != generation
                 || owner.hidden_verified_at_ns.is_none()
+                || !owner.tray_withdrawn()
             {
                 return None;
             }
@@ -579,6 +648,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
                 set_screen_captures_blocked(false);
                 owner.notice = None;
                 owner.clear_resident_hide_proof();
+                owner.enable_tray();
                 cx.notify();
                 Ok(())
             })
@@ -610,13 +680,15 @@ struct NativeStatus {
     mode: DisplayShareMode,
     dialog_open: bool,
     guard_installed: bool,
+    tray_withdrawn: bool,
     reveal: Option<HWND>,
     hidden_idle: Option<HiddenIdleStatus>,
 }
 
 impl NativeStatus {
     fn verify(&self) -> Reply {
-        if self.mode == DisplayShareMode::Active && !self.guard_installed {
+        if self.mode == DisplayShareMode::Active && (!self.guard_installed || !self.tray_withdrawn)
+        {
             return Err(ControlFailure::Unavailable);
         }
         let reason = if self.mode == DisplayShareMode::Active {

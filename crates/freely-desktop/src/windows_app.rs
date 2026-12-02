@@ -29,6 +29,7 @@ mod speech_setup;
 mod surface_fixture;
 mod text_field;
 mod text_scale;
+mod tray;
 mod view;
 
 use anyhow::{bail, Context as _, Result};
@@ -348,6 +349,13 @@ fn run(
                 compact_position::observe(window, cx, positions);
                 view.translucent_backdrop = backdrop::supports_translucency(window);
                 view.accessibility = accessibility::Bridge::attach(window, cx);
+                if let Some(events) = view
+                    .display_share
+                    .as_ref()
+                    .and_then(DisplayShareOwner::attach_tray)
+                {
+                    tray::listen(events, cx);
+                }
             });
             let weak = view.downgrade();
             // GPUI can release the root view during WM_DESTROY. Its native
@@ -361,6 +369,22 @@ fn run(
                 close_trace::mark("gpui-close-queued-removal");
                 window
                     .spawn(cx, async move |cx| {
+                        let tray = cx
+                            .update(|_, cx| weak.update(cx, |view, _| view.tray()).ok().flatten())
+                            .ok()
+                            .flatten();
+                        if let Some(tray) = tray.filter(|tray| tray.menu_open()) {
+                            tray.dismiss_menu();
+                            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                            while tray.menu_open() {
+                                if std::time::Instant::now() >= deadline {
+                                    return;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(15))
+                                    .await;
+                            }
+                        }
                         let _ = cx.update(|window, cx| {
                             close_trace::mark("gpui-close-decision-entered");
                             let allowed = weak
@@ -1044,6 +1068,9 @@ impl SetupWindow {
         // Cancel browser waiting before draining any in-flight durable save.
         self.discard_chatgpt_settings(cx);
         self.close_settings(cx);
+        if let Some(tray) = self.tray() {
+            tray.block();
+        }
         true
     }
 
@@ -2091,7 +2118,12 @@ impl SetupWindow {
                 }
             });
             if let Ok(Some(handle)) = close {
-                let _ = this.update(cx, |this, cx| this.retire_settings(cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.retire_settings(cx);
+                    if let Some(tray) = this.tray() {
+                        tray.block();
+                    }
+                });
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         })

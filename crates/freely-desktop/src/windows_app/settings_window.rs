@@ -29,7 +29,7 @@ pub(super) struct SettingsWindow {
 }
 
 impl SetupWindow {
-    fn can_open_settings(&self) -> bool {
+    pub(super) fn can_open_settings(&self) -> bool {
         !self.display_ui_hidden()
             && !self.native_dialog_open()
             && self
@@ -50,6 +50,10 @@ impl SetupWindow {
     }
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_at(Section::Audio, cx);
+    }
+
+    pub(super) fn open_settings_at(&mut self, section: Section, cx: &mut Context<Self>) {
         if !self.can_open_settings() || self.settings_window.is_some() {
             return;
         }
@@ -63,16 +67,19 @@ impl SetupWindow {
             let Ok(Some(handle)) = result else {
                 return;
             };
-            let hwnd = owner.update(cx, |view, _| {
+            let hwnd = owner.update(cx, |view, cx| {
                 if !view.can_open_settings() {
                     return None;
                 }
-                let settings = view.settings_window.as_ref()?;
+                let settings = view.settings_window.as_mut()?;
                 if settings.handle != handle {
                     return None;
                 }
                 settings.guard.set_blocked(false);
-                Some(settings.hwnd)
+                settings.section = section;
+                let hwnd = settings.hwnd;
+                cx.notify();
+                Some(hwnd)
             });
             // Native position messages can reenter GPUI. Reveal outside the
             // App borrow, then activate only this explicit user action.
