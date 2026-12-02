@@ -211,7 +211,7 @@ impl LlmProviding for LeasedPlan {
         &self,
         request: LlmRequest,
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
-        self.stream_admitted(request, Arc::new(|| true))
+        owner::RelayPlanProvider::stream_admitted(self, request, Arc::new(|| true))
     }
 
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
