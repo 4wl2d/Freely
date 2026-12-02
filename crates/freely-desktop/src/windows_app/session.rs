@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod chatgpt_relay;
 pub(super) mod cloud_consent;
 mod grok;
 pub(super) mod isolated;
