@@ -254,10 +254,10 @@ works when launched with `--resident-panel`. Prepare Parakeet or an exact
 bundled multilingual Whisper model, choose the speech language, and select a
 meeting application, explicitly choose **All system audio**, or turn system
 audio off and keep the microphone enabled. Leave answers disconnected or
-verify an exact model on a loopback, named API-key, custom OpenAI-compatible
-or Grok Build connection. These configurations use the separate session process.
-Temporary notes and pinned facts are copied at Start through the authenticated
-channel and kept in meeting memory. ChatGPT plan uses the ordinary execution path.
+verify an exact model on a loopback, named API-key, custom OpenAI-compatible,
+Grok Build or approved ChatGPT plan connection. These configurations use the
+separate session process. Temporary notes and pinned facts are copied at Start
+through the authenticated channel and kept in meeting memory.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -328,6 +328,16 @@ catalog, rechecks the settings revision and waits for Begin before starting
 capture. Test cancellation during that check and removal of the workspace
 after both ordinary End and verified forced retirement. An abrupt exit of the
 panel can leave private request files for explicit Freely data cleanup.
+
+For ChatGPT Plan, use the authorized QA account or the contract fixture. Start
+with the exact approved account and model. Check that the meeting requests a
+text-only answer through the authenticated owner and that no bearer or renewal
+token crosses the process channel. Hold a request before upload, then repeat
+with Stop and with End. The fixture must see no newly admitted prompt bytes
+after either action. Capture any transport bytes already admitted before the
+action separately. Test Stop followed by a new question and verify that End
+still releases the meeting Job while an already started token renewal settles
+with the same account outside the Job.
 
 The separate session also supports a verified cloud transcription profile
 with any of the answer connections listed above. Review
