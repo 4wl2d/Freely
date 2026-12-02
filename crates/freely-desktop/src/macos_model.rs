@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 
 pub fn bundled_speech_model(executable: &Path) -> Result<(PathBuf, ModelInstaller)> {
     let (bundle, manifest_path) = locate_speech_bundle(executable)?;
-    let installer = parakeet_installer(&manifest_path, &application_directory()?.join("Models"))?;
+    let models = match freely_mac_host::local::preview_evidence_models() {
+        Some(models) => models,
+        None => application_directory()?.join("Models"),
+    };
+    let installer = parakeet_installer(&manifest_path, &models)?;
     Ok((bundle, installer))
 }
 

@@ -93,6 +93,11 @@ fn main() -> std::io::Result<()> {
         // LaunchServices registers the nested app as the responsible process
         // for hotkey consent, including launches from a command-line shell.
         let mut launch = Command::new("/usr/bin/open");
+        let preview_evidence_id = freely_mac_host::local::preview_evidence_id();
+        if preview_evidence_id.is_some() {
+            // LaunchServices otherwise reuses a running host with the same bundle identity.
+            launch.arg("-n");
+        }
         launch
             .args(["-g", "-a"])
             .arg(contents.join("Helpers/FreelyHost.app"))
@@ -106,11 +111,19 @@ fn main() -> std::io::Result<()> {
             let mut environment = OsString::from("FREELY_PREVIEW_FIXTURE=");
             environment.push(fixture);
             launch.arg("--env").arg(environment);
-            if let Some(id) = freely_mac_host::local::preview_evidence_id() {
+            if let Some(id) = preview_evidence_id {
                 launch.arg("--env").arg(format!(
                     "{}={id}",
                     freely_mac_host::local::PREVIEW_EVIDENCE_ID_ENV
                 ));
+                if let Some(models) = freely_mac_host::local::preview_evidence_models() {
+                    let mut environment = OsString::from(format!(
+                        "{}=",
+                        freely_mac_host::local::PREVIEW_EVIDENCE_MODELS_ENV
+                    ));
+                    environment.push(models);
+                    launch.arg("--env").arg(environment);
+                }
             }
         }
         if let Some(path) = std::env::var_os("FREELY_BENCHMARK_SCENE_DIR")

@@ -74,15 +74,16 @@ The Windows replay uses the Mac comparison schedule and requires both channels t
 
 ## macOS Preview window fixtures
 
-Use a separately packaged **Freely Rust Preview** build on a disposable GitHub-hosted macOS login with Screen Recording already authorized. Stage the verified Parakeet model in that login's Preview model cache before the run. The suite refuses a login with an existing Freely preferences or Desktop settings file and checks the Preview bundle identifiers before invoking its launcher.
+Use a separately packaged **Freely Rust Preview** build on a disposable GitHub-hosted macOS login with Screen Recording already authorized. Stage the verified Parakeet model in a separate QA cache outside the ordinary Freely profile. The suite checks the Preview bundle identifiers before invoking its launcher and selects a fresh runtime and settings directory for the run.
 
 ```sh
 kb run project-script -- script-benchmarks-macpreview-verify \
   "/absolute/path/to/Freely Rust Preview.app" \
+  --fixture-model-cache /absolute/private/verified-qa-models \
   --suite fixture-snapshots --output /absolute/private/fixture-snapshots.json
 ```
 
-The suite creates private silent PCM tracks, binds a fresh run ID to the exact Preview host and waits for capture readiness. It drives one meeting through the ordinary Preview launcher and presents an answer and a deterministic connection failure through the actual GPUI panel. The fixture provider handles both requests locally. Native readback verifies the panel executable, owner PID and window ID, and recognizes the expected visible text before saving each PNG. The report records PNG hashes and the suite ends the session and retires its host. The mounted-release first-run screenshot keeps its original gate.
+The suite creates private silent PCM tracks, binds a fresh run ID to the exact Preview host and uses that scope for every launcher request. It waits for capture readiness, drives one meeting and presents an answer and a deterministic connection failure through the actual GPUI panel. The fixture provider handles both requests locally. Native readback verifies the panel executable, owner PID and window ID, and recognizes the expected visible text before saving each PNG. The report records PNG hashes and whether cleanup could be confirmed. It publishes to a new output file and refuses to overwrite an existing receipt. The mounted-release first-run screenshot keeps its original gate.
 
 Use these images as Preview fixture evidence. Signed-package acceptance, physical capture and live provider checks have their own scenarios.
 

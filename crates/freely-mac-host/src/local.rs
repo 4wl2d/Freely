@@ -34,10 +34,13 @@ pub const APPLICATION_NAME: &str = if DESKTOP_RELEASE {
 };
 
 pub const PREVIEW_EVIDENCE_ID_ENV: &str = "FREELY_PREVIEW_EVIDENCE_ID";
+pub const PREVIEW_EVIDENCE_MODELS_ENV: &str = "FREELY_PREVIEW_EVIDENCE_MODELS";
 
 pub fn preview_evidence_id() -> Option<String> {
     if DESKTOP_RELEASE
         || !std::env::var_os("FREELY_PREVIEW_FIXTURE")
+            .is_some_and(|path| Path::new(&path).is_absolute())
+        || !std::env::var_os(PREVIEW_EVIDENCE_MODELS_ENV)
             .is_some_and(|path| Path::new(&path).is_absolute())
     {
         return None;
@@ -47,9 +50,20 @@ pub fn preview_evidence_id() -> Option<String> {
         .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+pub fn preview_evidence_models() -> Option<PathBuf> {
+    preview_evidence_id()?;
+    std::env::var_os(PREVIEW_EVIDENCE_MODELS_ENV).map(PathBuf::from)
+}
+
 pub fn application_directory() -> Result<PathBuf, PreferencesError> {
     if DESKTOP_RELEASE {
         DesktopSettingsStore::default_directory()
+    } else if std::env::var_os(PREVIEW_EVIDENCE_ID_ENV).is_some() {
+        let profile = runtime_directory()
+            .map_err(|_| PreferencesError::StorageUnavailable)?
+            .join("profile");
+        make_private_directory(&profile).map_err(|_| PreferencesError::StorageUnavailable)?;
+        Ok(profile)
     } else {
         Ok(PreferencesStore::default_directory())
     }
@@ -168,12 +182,19 @@ pub struct PreviewEvidenceStatus {
 pub fn runtime_directory() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     // Keep the socket address below sockaddr_un's path limit even with a long home directory.
-    let name = if DESKTOP_RELEASE {
-        "freely-desktop"
+    let path = if DESKTOP_RELEASE {
+        PathBuf::from(format!("/tmp/freely-desktop-{uid}"))
+    } else if std::env::var_os(PREVIEW_EVIDENCE_ID_ENV).is_some() {
+        let id = preview_evidence_id().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid Preview evidence scope",
+            )
+        })?;
+        PathBuf::from(format!("/tmp/freely-qa-{uid}-{id}"))
     } else {
-        "freely-rust-preview"
+        PathBuf::from(format!("/tmp/freely-rust-preview-{uid}"))
     };
-    let path = PathBuf::from(format!("/tmp/{name}-{uid}"));
     make_private_directory(&path)?;
     Ok(path)
 }

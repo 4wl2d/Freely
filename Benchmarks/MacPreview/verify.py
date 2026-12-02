@@ -13,6 +13,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -26,6 +27,7 @@ HELPERS = Path("Contents/Helpers")
 DRAFT = "draft"
 DRAFT_KEYS = (2, 15, 0, 3, 17)
 PREVIEW_EVIDENCE_ID = "FREELY_PREVIEW_EVIDENCE_ID"
+PREVIEW_EVIDENCE_MODELS = "FREELY_PREVIEW_EVIDENCE_MODELS"
 
 
 class CheckError(RuntimeError):
@@ -88,7 +90,7 @@ def process_snapshot(app):
 
 
 class Preview:
-    def __init__(self, app, probe, fixture):
+    def __init__(self, app, probe, fixture, fixture_models=None):
         self.app = app
         self.probe = probe
         self.host = None
@@ -97,9 +99,17 @@ class Preview:
         self.panel_exe = executable(app / HELPERS / "FreelyPanel.app")
         self.session_exe = executable(app / HELPERS / "FreelySession.app")
         self.fixture = fixture
+        self.fixture_models = fixture_models
         self.evidence_id = None
 
     def cli(self, action, *values, env=None, timeout=6):
+        env = (os.environ if env is None else env).copy()
+        env.pop(PREVIEW_EVIDENCE_ID, None)
+        env.pop(PREVIEW_EVIDENCE_MODELS, None)
+        if self.evidence_id is not None:
+            env[PREVIEW_EVIDENCE_ID] = self.evidence_id
+            env[PREVIEW_EVIDENCE_MODELS] = str(self.fixture_models)
+            env["FREELY_PREVIEW_FIXTURE"] = str(self.fixture)
         return json.loads(command(self.exe, "--" + action, *values, env=env, timeout=timeout))
 
     def desktop(self, action, *values, timeout=6):
@@ -107,30 +117,34 @@ class Preview:
 
     def status(self):
         status = self.cli("status")
-        require(status.get("host_pid") == self.host, "Preview host PID changed unexpectedly")
+        require(isinstance(status, dict) and status.get("host_pid") == self.host,
+                "Preview host PID changed unexpectedly")
         if self.evidence_id is not None:
             require((status.get("preview_evidence") or {}).get("run_id") == self.evidence_id,
                     "Fixture host identity changed")
         return status
 
+    def fixture_host(self, status):
+        require(isinstance(status, dict) and (status.get("preview_evidence") or {}).get("run_id") == self.evidence_id,
+                "The preview did not acknowledge the isolated evidence fixture")
+        pid = status["host_pid"]
+        require(any(p["pid"] == pid and Path(p["image"]) == self.host_exe for p in process_snapshot(self.app)),
+                "The fixture host executable did not match the preview bundle")
+        return pid
+
     def launch(self, evidence_id=None):
         require(not process_snapshot(self.app), "An existing Freely process would interfere with this run")
         env = os.environ.copy()
         env.pop("FREELY_PREVIEW_FIXTURE", None)
-        env.pop(PREVIEW_EVIDENCE_ID, None)
         if self.fixture:
             env["FREELY_PREVIEW_FIXTURE"] = str(self.fixture)
-        if evidence_id is not None:
-            env[PREVIEW_EVIDENCE_ID] = evidence_id
+        # Record the requested scope before LaunchServices can start a host.
+        self.evidence_id = evidence_id
         status = self.cli("show", env=env)
         if evidence_id is not None:
-            require(isinstance(status, dict) and (status.get("preview_evidence") or {}).get("run_id") == evidence_id,
-                    "The launched preview did not acknowledge the isolated evidence fixture")
-            require(any(p["pid"] == status["host_pid"] and Path(p["image"]) == self.host_exe
-                        for p in process_snapshot(self.app)),
-                    "The fixture host executable did not match the preview bundle")
-        self.evidence_id = evidence_id
-        self.host = status["host_pid"]
+            self.host = self.fixture_host(status)
+        else:
+            self.host = status["host_pid"]
 
     def visible(self, previous_pid=None):
         return wait_for(
@@ -163,6 +177,21 @@ class Preview:
         }
 
     def cleanup(self):
+        if self.evidence_id is not None:
+            if self.host is None:
+                # A launcher error does not prove that LaunchServices failed to start the host.
+                observed = wait_for(lambda: self.cli("status"), lambda s: s is not None, 10,
+                                    "fixture host discovery to confirm cleanup")
+                self.host = self.fixture_host(observed)
+            status = self.cli("status")
+            if status is not None:
+                require(self.fixture_host(status) == self.host, "Fixture host changed during cleanup")
+                self.cli("quit")
+            wait_for(lambda: [
+                process for process in process_snapshot(self.app)
+                if Path(process["image"]).is_relative_to(self.app)
+            ], lambda remaining: not remaining, 10, "fixture quit")
+            return
         if self.host is None:
             return
         if any(info["pid"] == self.host for info in process_snapshot(self.app)):
@@ -673,14 +702,16 @@ def end_session(preview):
     )
 
 
-def fixture_snapshot_inputs(app, output):
+def fixture_snapshot_inputs(app, output, model_cache):
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "Use a disposable GitHub-hosted macOS login for the fixture snapshots")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
     require(Path.home().resolve() == home, "Use the logged-in QA user's home")
-    profile = home / "Library/Application Support/Freely"
-    for path in (profile / "preferences.json", profile / "Desktop/settings.json"):
-        require(not path.exists() and not path.is_symlink(), "A Freely preferences file already exists")
+    require(model_cache is not None and model_cache.is_dir(), "Provide an existing --fixture-model-cache")
+    for name in ("Freely", "MeetingCopilot"):
+        profile = (home / "Library/Application Support" / name).resolve()
+        require(not model_cache.is_relative_to(profile) and not profile.is_relative_to(model_cache),
+                "Stage fixture models outside the ordinary Freely profile")
     expected = [(app, "local.freely.rust-preview")]
     expected.extend((app / HELPERS / f"Freely{role.title()}.app", f"local.freely.rust-preview.{role}")
                     for role in ("host", "panel", "session"))
@@ -944,6 +975,7 @@ def main():
     parser.add_argument("app", type=Path, help="absolute or workspace-relative path to the packaged release")
     parser.add_argument("--output", required=True, type=Path, help="path to a new JSON results file")
     parser.add_argument("--fixture", type=Path, default=ROOT / ".cache/redesign-soak-corpus")
+    parser.add_argument("--fixture-model-cache", type=Path, help="verified model cache outside the ordinary profile")
     parser.add_argument("--enable-hotkeys", action="store_true", help="explicitly enable hotkeys and request macOS permission")
     parser.add_argument("--suite",
                         choices=("all", "memory", "session", "desktop", "recovery", "startup", "privacy",
@@ -957,14 +989,15 @@ def main():
             parser.error("session verification requires the synthetic fixture from prepare_redesign_soak.sh")
         fixture = None
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.output.exists():
+    if args.output.exists() or args.output.is_symlink():
         parser.error("--output must be a new results file")
     fixture_images = None
+    fixture_models = None
     if args.suite == "fixture-snapshots":
         os.umask(0o077)
         try:
-            require(not args.output.is_symlink(), "Expected a new private results file")
-            fixture, fixture_images = fixture_snapshot_inputs(app, args.output.resolve())
+            fixture_models = args.fixture_model_cache.resolve() if args.fixture_model_cache else None
+            fixture, fixture_images = fixture_snapshot_inputs(app, args.output.resolve(), fixture_models)
         except (CheckError, OSError, ValueError) as error:
             parser.error(str(error))
     probe = args.output.with_name(args.output.stem + "-desktop-probe")
@@ -978,10 +1011,23 @@ def main():
         "manual_checks": {},
     }
 
+    staging = tempfile.TemporaryDirectory(prefix=".freely-preview-report-", dir=args.output.parent)
+    staged_report = Path(staging.name) / "report.json"
+
     def save():
-        temporary = args.output.with_suffix(".tmp")
-        temporary.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-        temporary.replace(args.output)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=staging.name, delete=False) as temporary:
+            temporary.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        os.replace(temporary.name, staged_report)
+
+    def publish():
+        try:
+            os.link(staged_report, args.output)
+        except OSError as error:
+            print(f"Could not publish to the new results file: {error}", file=sys.stderr)
+            return False
+        finally:
+            staging.cleanup()
+        return True
 
     def check(name, test):
         entry = {"passed": False}
@@ -1004,8 +1050,9 @@ def main():
             compile_probe(probe)
 
     if not check("signed_package", prepare):
+        publish()
         return 1
-    preview = Preview(app, probe, fixture)
+    preview = Preview(app, probe, fixture, fixture_models)
     receiver = None
     original_front = None
     original_input = None
@@ -1047,15 +1094,19 @@ def main():
     def no_input(_e):
         raise CheckError("Desktop requires an unlocked console, Accessibility and input event access")
 
+    def launch_preview(entry):
+        evidence_id = secrets.token_hex(16) if fixture_images is not None else None
+        if evidence_id is not None:
+            entry["requested_fixture_run_id"] = evidence_id
+        preview.launch(evidence_id)
+        entry["status"] = preview.visible()
+
     try:
         if args.suite == "startup":
             check("launchservices_open_and_reopen", lambda e: verify_launchservices(preview, e))
             sample_path = args.output.with_name(args.output.stem + "-hidden-host-sample.txt")
             check("hidden_host_without_appkit", lambda e: verify_hidden_images(preview, e, sample_path))
-        elif not check("launch", lambda e: (
-            preview.launch(secrets.token_hex(16) if fixture_images is not None else None),
-            e.update(status=preview.visible()),
-        )):
+        elif not check("launch", launch_preview):
             return 1
 
         if fixture_images is not None:
@@ -1164,7 +1215,8 @@ def main():
             report["acceptance_passed"] = report["passed"] and not report["manual_checks"]
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         save()
-    return 0 if report["passed"] else 1
+        published = publish()
+    return 0 if published and report["passed"] else 1
 
 
 if __name__ == "__main__":
