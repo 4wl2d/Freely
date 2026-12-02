@@ -58,7 +58,8 @@ def verify_macos(directory, installer_name, package, raw_inventory, native_recei
         components.add(path)
     require("Contents/MacOS/Freely" in components, "Missing macOS executable inventory entry")
     notary_path = directory / f"{installer_name}.notary.json"
-    notary = object_from(notary_path.read_bytes(), notary_path.name)
+    raw_notary = notary_path.read_bytes()
+    notary = object_from(raw_notary, notary_path.name)
     require(notary.get("status") == "Accepted", "Apple notarization result must be Accepted")
 
     # The notary response is from before stapling. The native audit verifies
@@ -70,6 +71,12 @@ def verify_macos(directory, installer_name, package, raw_inventory, native_recei
         and native_receipt.get("developer_team") == team,
         "macOS native candidate verification must match the final DMG SHA-256 and Developer ID team",
     )
+    notary_hash = sha256(raw_notary).hexdigest()
+    require(
+        native_receipt.get("notary_response_sha256") == notary_hash,
+        "The macOS notarization response SHA-256 must match the native candidate receipt",
+    )
+    return {"filename": notary_path.name, "sha256": notary_hash}
 
 
 def verify_windows(platform, installer_name, package, raw_inventory, native_receipt, signer):
@@ -180,7 +187,7 @@ def verify_package(directory, target, expected_tree, native_path, signer):
     raw_native = native_path.read_bytes()
     native = object_from(raw_native, native_path.name)
     if macos:
-        verify_macos(directory, installer_name, artifacts, raw_inventory, native, signer)
+        artifacts["notary"] = verify_macos(directory, installer_name, artifacts, raw_inventory, native, signer)
     else:
         verify_windows(platform, installer_name, artifacts, raw_inventory, native, signer)
     return {

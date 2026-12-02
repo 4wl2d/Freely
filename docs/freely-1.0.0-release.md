@@ -5,6 +5,7 @@ Use the same clean Git tree to build and accept the three installers. Archive th
 ## Build signed candidates
 
 - For macOS ARM64, run `script/package.sh --notarize --output-dir dist` from the approved checkout with Xcode, CMake, a Developer ID Application identity, and the notarization keychain profile configured. The script builds the CPU Whisper engine with Xcode's libclang, signs the helpers and app, submits the disk image, staples it, verifies the mounted app and stable identifiers, and checks Gatekeeper.
+- Retain the macOS signed build log in the trusted release record. Its `Signed candidate SHA-256` line pairs the final stapled DMG digest with the digest of the original Apple response. Use both values for the [signed macOS acceptance run](benchmarks.md#macos-hidden-idle).
 - For native Windows x64 and ARM64, build `freely-desktop` in Release with the pinned Windows SDK and run the [Windows package and signature procedure](freely-1.0-windows-release.md) on each architecture.
 
 | Platform | Installer |
@@ -25,7 +26,7 @@ Compare the merged Git tree with the accepted tree. When they differ, rebuild an
 
 ## Audit the archived release set offline
 
-Gather the three canonical 1.0.0 installers and their hash receipts, native inventories, SPDX documents and provenance in one directory. Include the macOS notary result. Use the macOS hidden-idle report that verified the final DMG and Developer ID team, plus the [standard client launch reports](freely-1.0-windows-release.md#launch-from-a-standard-windows-client-account) on Windows x64 and ARM64. Supply the accepted Git tree and expected signing identities from the trusted release record.
+Gather the three canonical 1.0.0 installers and their hash receipts, native inventories, SPDX documents and provenance in one directory. Include the macOS notary result. From the separately retained acceptance records, use the macOS hidden-idle report that verified the final DMG, Apple response digest and Developer ID team, plus the [standard client launch reports](freely-1.0-windows-release.md#launch-from-a-standard-windows-client-account) on Windows x64 and ARM64. Supply the accepted Git tree and expected signing identities from the trusted release record.
 
 ~~~sh
 kb run --offline project-script -- script-script-verify-release-set \
@@ -40,7 +41,7 @@ kb run --offline project-script -- script-script-verify-release-set \
   --output /absolute/path/to/new-release-set-audit.json
 ~~~
 
-The audit checks the archived bytes and ties them to the recorded native checks. Use the platform commands to establish signature and timestamp trust. In the macOS report, `candidate_verified` records the native candidate check and `passed` records the memory result separately.
+The audit compares archived bytes with the independently retained acceptance records. Use the platform commands to establish signature and timestamp trust. In the macOS report, `candidate_verified` records the native candidate check and `passed` records the memory result separately.
 
 ## Verify text size on macOS
 

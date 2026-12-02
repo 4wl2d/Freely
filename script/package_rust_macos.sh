@@ -177,7 +177,12 @@ publishing=true
 verify_output_is_clear
 moving_artifacts=true
 if [[ "$mode" == --notarize ]]; then
+  dmg_receipt="$(cat "$staging/$dmg_name.sha256")"
+  notary_receipt="$(shasum -a 256 < "$staging/$notary_name")"
   mv "$staging/$notary_name" "$output_dir/"
 fi
 mv "$staging/$inventory_name" "$staging/$dmg_name.sha256" "$dmg" "$output_dir/"
+if [[ "$mode" == --notarize ]]; then
+  printf 'Signed candidate SHA-256: DMG=%s AppleResponse=%s\n' "${dmg_receipt%% *}" "${notary_receipt%% *}" >&2
+fi
 printf '%s\n' "$output_dir/$dmg_name"

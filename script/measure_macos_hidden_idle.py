@@ -336,6 +336,7 @@ def main():
     parser.add_argument("--app", required=True, type=Path, help="installed Freely.app")
     parser.add_argument("--dmg", required=True, type=Path, help="matching disk image")
     parser.add_argument("--sha256", required=True, help="trusted expected disk image SHA-256")
+    parser.add_argument("--notary-response-sha256", help="trusted Apple response SHA-256 from the signed build log")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--team", help="expected Developer ID team identifier")
     mode.add_argument("--ad-hoc-qa", nargs=2, metavar=("QA_ACCOUNT", "PROTECTED_ACCOUNT"),
@@ -347,6 +348,10 @@ def main():
     require(re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256) is not None, "Expected a SHA-256 digest")
     if args.team is not None:
         require(re.fullmatch(r"[A-Z0-9]{10}", args.team) is not None, "Expected a Developer ID team identifier")
+        require(re.fullmatch(r"[0-9a-fA-F]{64}", args.notary_response_sha256 or "") is not None,
+                "Expected --notary-response-sha256 from the signed build log")
+    else:
+        require(args.notary_response_sha256 is None, "--notary-response-sha256 requires --team")
     app = args.app.resolve(strict=True)
     dmg = args.dmg.resolve(strict=True)
     require(app.name == "Freely.app" and app.is_dir() and dmg.is_file(), "Expected the installed Freely app and DMG")
@@ -373,7 +378,11 @@ def main():
                 report["diagnostic_artifact_verified"] = True
                 print("Ad hoc Desktop diagnostics. See diagnostic_passed in the report.", flush=True)
             else:
+                notary_hash = digest(dmg.with_name(f"{dmg.name}.notary.json"))
+                require(notary_hash == args.notary_response_sha256.lower(),
+                        "The Apple notarization response does not match the expected SHA-256")
                 expected_inventory = verify_candidate(app, dmg, args.sha256.lower(), args.team)
+                report["notary_response_sha256"] = notary_hash
                 report["candidate_verified"] = True
             measure(app, report)
             require(bundle_inventory(app) == expected_inventory, "The installed app changed during the audit")

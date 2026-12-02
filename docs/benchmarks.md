@@ -71,12 +71,13 @@ four-hour comparison, an increase of 2.22%. The measured teardown took
 
 ## macOS hidden idle
 
-Use the installed signed candidate on a logged-in Apple Silicon QA profile. Complete local Parakeet setup, select both audio sources, and leave the answer provider disconnected. Close all Freely instances before starting. The observer verifies the expected signed DMG hash, Developer ID and Gatekeeper results, and compares the installed bundle with the mounted read-only image before opening the actual application.
+Use the installed signed candidate on a logged-in Apple Silicon QA profile. Complete local Parakeet setup, select both audio sources, and leave the answer provider disconnected. Close all Freely instances before starting. Take both expected SHA-256 values from the retained signed build log. The observer checks the signed DMG and its adjacent `<DMG filename>.notary.json` against those digests, checks Developer ID and Gatekeeper, and compares the installed bundle with the mounted read-only image before opening the actual application.
 
 ```sh
 uv run --no-project python script/measure_macos_hidden_idle.py \
   --app "$installed_freely" --dmg "$candidate_dmg" \
   --sha256 "$expected_dmg_sha256" --team "$developer_team" \
+  --notary-response-sha256 "$expected_notary_response_sha256" \
   --output "$new_report_path"
 ```
 

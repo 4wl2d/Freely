@@ -62,11 +62,18 @@ class VerifyReleaseSetTests(unittest.TestCase):
         if macos:
             inventory = self.directory / f"{name}.contents.sha256"
             inventory.write_text("d" * 64 + "  Contents/MacOS/Freely\n", encoding="utf-8")
-            self.write_json(f"{name}.notary.json", {"status": "Accepted"})
+            notary = self.write_json(f"{name}.notary.json", {
+                "createdDate": "2026-12-02T12:00:00.000Z",
+                "id": "9c5e37de-dc7d-4206-aba5-67a69e5f6a62",
+                "message": "Processing complete",
+                "name": name,
+                "status": "Accepted",
+            })
             # A later memory threshold failure does not erase a completed native signature check.
             native = {
                 "schema_version": 2, "candidate_verified": True, "passed": False,
                 "expected_dmg_sha256": installer_hash, "developer_team": TEAM,
+                "notary_response_sha256": digest(notary),
             }
         else:
             architecture = platform.removeprefix("windows-")
@@ -111,6 +118,21 @@ class VerifyReleaseSetTests(unittest.TestCase):
         self.assertEqual(result["sourceTree"], TREE)
         self.assertEqual([item["target"] for item in result["packages"]], list(PLATFORMS))
         self.assertEqual(result["packages"][0]["nativeReceiptSha256"], digest(self.receipts["macos-arm64"]))
+        notary = self.directory / "Freely-1.0.0-macos-arm64.dmg.notary.json"
+        self.assertEqual(result["packages"][0]["notary"], {
+            "filename": notary.name, "sha256": digest(notary),
+        })
+
+    def test_rejects_same_size_accepted_notary_response_from_another_submission(self):
+        name = "Freely-1.0.0-macos-arm64.dmg.notary.json"
+        original = (self.directory / name).read_bytes()
+        response = self.read_json(name)
+        response["id"] = "f5eac659-3256-42a7-af47-57834bb67c48"
+        replacement = self.write_json(name, response).read_bytes()
+        self.assertNotEqual(replacement, original)
+        self.assertEqual(len(replacement), len(original))
+        with self.assertRaisesRegex(ValueError, "macOS notarization response SHA-256"):
+            self.verify()
 
     def test_apple_response_alone_does_not_bind_final_bytes(self):
         receipt = self.read_json("macos-arm64-native.json")
