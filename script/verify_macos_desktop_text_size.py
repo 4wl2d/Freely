@@ -16,6 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPTURE = ROOT / "script/capture_macos_ci_window.swift"
+# A cold Swift invocation also compiles the ScreenCaptureKit and Vision probe.
+SWIFT_PROBE_TIMEOUT_SECONDS = 90
 SEED = ROOT / "crates/freely-storage/tests/fixtures/windows-upgrade-v1.json"
 PANEL = "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel"
 HOST = "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost"
@@ -27,8 +29,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def run(*args):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=20).stdout
+def run(*args, timeout=20):
+    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
 
 
 def digest(path):
@@ -170,7 +172,8 @@ def measure(app, profile, output, owned_settings):
         png = output / f"{stage}.png"
         capture_mode = "--desktop-welcome-size" if language == "en" else "--desktop-welcome-ru"
         pixels = json.loads(run("/usr/bin/swift", CAPTURE, capture_mode,
-                                str(app.panel_pid), app.panel, png))
+                                str(app.panel_pid), app.panel, png,
+                                timeout=SWIFT_PROBE_TIMEOUT_SECONDS))
         after = app.owned_status(app.status())
         require(all(before[key] == after[key] for key in ("host_pid", "panel_pid", "revision"))
                 and after["visible"] and after["session_pid"] is None and not after["display_share"]["active"]
@@ -222,7 +225,8 @@ def main(app_path, output_path):
             "A Freely profile, runtime or evidence path already exists")
     # The existing helper checks Screen Recording without requesting it.
     preflight = subprocess.run(["/usr/bin/swift", CAPTURE, "--local-preview-preflight"],
-                               capture_output=True, text=True, timeout=20)
+                               capture_output=True, text=True,
+                               timeout=SWIFT_PROBE_TIMEOUT_SECONDS)
     if preflight.returncode:
         if "Screen Recording is not already authorized" in preflight.stderr:
             print("Desktop text-size diagnostic unavailable because window capture is not already authorized")
