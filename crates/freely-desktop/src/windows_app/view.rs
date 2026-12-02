@@ -527,7 +527,7 @@ fn render_settings_window(
                         body.child(render_model(
                             desktop,
                             view.local_model_options_open,
-                            None,
+                            accessibility,
                             style,
                             cx,
                         ))

@@ -1,6 +1,6 @@
 use super::{SetupWindow, Target};
 use crate::windows_app::settings_window::{Section, SettingsWindow};
-use crate::windows_app::{ModelState, SourceChooser};
+use crate::windows_app::{Desktop, ModelState, SourceChooser};
 use freely_storage::{DesktopSettings, InterfaceLanguage};
 use gpui::{Context, EntityId, Window, WindowId};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,8 @@ enum Page {
         section: Section,
         can_navigate: bool,
         answers_editor: Option<(EntityId, u64)>,
+        model_action: Option<Target>,
+        model_job: Option<Download>,
     },
 }
 
@@ -48,6 +50,35 @@ struct Download(Arc<AtomicBool>);
 impl PartialEq for Download {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn model_action(desktop: &Desktop) -> Option<Target> {
+    let model = &desktop.local_model;
+    let cloud_speech = desktop.settings.cloud_speech.is_some();
+    let selection_matches = model.selection == desktop.settings.local_speech;
+    if selection_matches
+        && matches!(model.state, ModelState::Downloading)
+        && model
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
+    {
+        Some(Target::CancelModel)
+    } else if !cloud_speech && model.cancel.is_none() {
+        if !selection_matches {
+            Some(Target::VerifyModel)
+        } else {
+            match model.state {
+                ModelState::DownloadNeeded if model.installation.is_some() => {
+                    Some(Target::DownloadModel)
+                }
+                ModelState::Failed(_) if model.installation.is_some() => Some(Target::RetryModel),
+                _ => None,
+            }
+        }
+    } else {
+        None
     }
 }
 
@@ -64,6 +95,7 @@ impl Scope {
         if desktop.meeting.is_some() || desktop.stopping || view.native_dialog_open() {
             return None;
         }
+        let audio = settings.section == Section::Audio;
         Some(Self {
             settings: desktop.settings.clone(),
             page: Page::Settings {
@@ -74,6 +106,14 @@ impl Scope {
                     .answer_setup
                     .as_ref()
                     .map(|editor| (editor.address.entity_id(), editor.accessibility_revision())),
+                model_action: audio.then(|| model_action(desktop)).flatten(),
+                model_job: desktop
+                    .local_model
+                    .cancel
+                    .as_ref()
+                    .filter(|_| audio)
+                    .cloned()
+                    .map(Download),
             },
         })
     }
@@ -105,34 +145,6 @@ impl Scope {
         } else if let Some(language) = view.welcome_language() {
             Page::Welcome(language)
         } else {
-            let model = &desktop.local_model;
-            let cloud_speech = desktop.settings.cloud_speech.is_some();
-            let selection_matches = model.selection == desktop.settings.local_speech;
-            let model_action = if selection_matches
-                && matches!(model.state, ModelState::Downloading)
-                && model
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
-            {
-                Some(Target::CancelModel)
-            } else if !cloud_speech && model.cancel.is_none() {
-                if !selection_matches {
-                    Some(Target::VerifyModel)
-                } else {
-                    match model.state {
-                        ModelState::DownloadNeeded if model.installation.is_some() => {
-                            Some(Target::DownloadModel)
-                        }
-                        ModelState::Failed(_) if model.installation.is_some() => {
-                            Some(Target::RetryModel)
-                        }
-                        _ => None,
-                    }
-                }
-            } else {
-                None
-            };
             let context = view
                 .meeting_context_draft
                 .as_ref()
@@ -147,8 +159,8 @@ impl Scope {
                 hash.finalize().into()
             });
             Page::Preparation {
-                model_action,
-                job: model.cancel.as_ref().cloned().map(Download),
+                model_action: model_action(desktop),
+                job: desktop.local_model.cancel.as_ref().cloned().map(Download),
                 can_start: desktop.can_start(),
                 context,
                 context_committed,
@@ -194,12 +206,14 @@ impl Scope {
                 Page::Settings {
                     section,
                     can_navigate,
+                    model_action,
                     ..
                 },
                 target,
             ) => {
                 *can_navigate
                     && (target.settings_section().is_some()
+                        || (*section == Section::Audio && *model_action == Some(target))
                         || matches!(
                             (*section, target),
                             (Section::Interface, Target::Language)
@@ -260,7 +274,12 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
-    pub(super) fn settings_fixture(window: WindowId, section: Section, can_navigate: bool) -> Self {
+    pub(super) fn settings_fixture(
+        window: WindowId,
+        section: Section,
+        can_navigate: bool,
+        download: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             settings: DesktopSettings::default(),
             page: Page::Settings {
@@ -268,6 +287,8 @@ impl Scope {
                 section,
                 can_navigate,
                 answers_editor: None,
+                model_action: download.as_ref().map(|_| Target::CancelModel),
+                model_job: download.map(Download),
             },
         }
     }

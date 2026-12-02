@@ -632,6 +632,7 @@ mod tests {
                 gpui::WindowId::from(fid),
                 section,
                 can_navigate,
+                None,
             )))
         };
         let first = settings(0x100000001u64, Section::Audio, true);
@@ -652,6 +653,32 @@ mod tests {
         assert_eq!(published.invoke(id, &reopen), None);
         assert_eq!(published.invoke(id, &changed), None);
         assert_eq!(published.invoke(id, &editing), None);
+    }
+
+    #[test]
+    fn settings_audio_cancel_is_bound_to_the_exact_download() {
+        let settings = |download| {
+            Scope::Setup(Box::new(setup::Scope::settings_fixture(
+                gpui::WindowId::from(0x100000001u64),
+                Section::Audio,
+                true,
+                Some(download),
+            )))
+        };
+        let first = settings(Arc::new(AtomicBool::new(false)));
+        let replacement = settings(Arc::new(AtomicBool::new(false)));
+        let mut published = Published::default();
+        let target = Target::CancelModel;
+        published.update(
+            Some(first.clone()),
+            one_sample(target, "Cancel download", Rect::new(2., 4., 36., 48.)),
+        );
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &first),
+            Some(Invocation::Setup(target))
+        );
+        assert_eq!(published.invoke(id, &replacement), None);
     }
 
     #[test]
