@@ -88,8 +88,9 @@ Enterprise 25H2 single-session on an AMD x86-64 `Standard_D4as_v5` VM with
 4 vCPUs and 16 GiB. The template enables Trusted Launch, Secure Boot and vTPM.
 It attaches the VM to an existing subnet without a public IP or inbound rules.
 Use a subnet in the target region with an existing private RDP route, such as
-Azure Bastion or a VPN, and access to Windows activation. The CPU VM has no
-dedicated GPU. Confirm Direct3D and the installed panel in the QA session.
+Azure Bastion or a VPN, and access to Windows activation. The steps below
+provide a private route when starting from an empty subscription. The CPU VM
+has no dedicated GPU. Confirm Direct3D and the installed panel in the QA session.
 [VM size](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/dasv5-series)
 · [Trusted Launch](https://learn.microsoft.com/en-us/azure/virtual-machines/trusted-launch)
 
@@ -101,6 +102,70 @@ has the qualifying user entitlement. The template sets `Windows_Client` for
 that mode. If Azure rejects the image, quota or license, stop and confirm the
 subscription's eligibility before deploying.
 [Windows 11 on Azure](https://learn.microsoft.com/en-us/azure/virtual-machines/windows/windows-desktop-multitenant-hosting-deployment)
+
+### Create a private QA network
+
+If you already have a suitable subnet, use its ID and skip this section.
+Otherwise choose fresh names for `qa_group`, `qa_vnet`, `qa_subnet` and
+`qa_bastion` in the authorized subscription. Use a supported region such as
+`westeurope` or `northeurope` for `qa_region`. These commands use example
+address ranges. Pick nonoverlapping ranges if joining another private network.
+Bastion Developer provides one browser RDP session in the same VNet at no
+charge. Connect through the Azure portal with the guest's local Windows
+credentials. The VM must accept RDP on port 3389 over the private path.
+[Bastion regions and features](https://learn.microsoft.com/en-us/azure/bastion/bastion-sku-comparison)
+· [Bastion CLI](https://learn.microsoft.com/en-us/cli/azure/network/bastion#az-network-bastion-create)
+
+In the portal, use the private subnet settings and the Developer SKU tab
+to perform the same setup. The one-click default creates a paid Standard
+Bastion. [Private subnet settings](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access#how-to-configure-private-subnets)
+· [Developer quickstart](https://learn.microsoft.com/en-us/azure/bastion/quickstart-host-portal?tabs=developer)
+
+~~~sh
+az group create --name "$qa_group" --location "$qa_region" --output none &&
+az network vnet create --resource-group "$qa_group" --name "$qa_vnet" \
+  --location "$qa_region" --address-prefixes 10.82.0.0/24 --output none &&
+qa_subnet_id="$(az network vnet subnet create --resource-group "$qa_group" \
+  --vnet-name "$qa_vnet" --name "$qa_subnet" --address-prefixes 10.82.0.0/27 \
+  --default-outbound false --query id --output tsv)" &&
+az network bastion create --resource-group "$qa_group" --name "$qa_bastion" \
+  --vnet-name "$qa_vnet" --location "$qa_region" --sku Developer \
+  --query sku.name --output tsv
+~~~
+
+Bastion provides the browser session. Windows activation, Windows Update and
+downloads from public HTTPS endpoints need explicit outbound connectivity
+from the private subnet. Bastion Developer's browser session supports text
+copy and paste. Use guest HTTPS to retrieve the candidate and verify its
+recorded SHA-256. A private Azure Storage container in the same region can
+also stage files without NAT, subject to the storage account's access rules.
+Windows activation still needs an outbound route.
+[Private subnet outbound rules](https://learn.microsoft.com/en-us/azure/virtual-network/ip-services/default-outbound-access)
+· [Bastion file transfer](https://learn.microsoft.com/en-us/azure/bastion/vm-upload-download-native)
+
+If no suitable outbound route exists, add a Standard NAT Gateway and its
+Standard IPv4 address after approving the cost. The address belongs to the
+gateway. The QA VM keeps its private NIC. As of December 2, 2026 the Azure
+USD retail meters are $0.045 per gateway hour, $0.045 per GB processed and
+$0.005 per hour for the static IPv4 address in West Europe. Azure rounds a
+partial gateway hour up. VM compute, disk and applicable bandwidth charges
+are separate. Deallocating the VM leaves the gateway and its IP billing.
+[NAT pricing](https://azure.microsoft.com/en-us/pricing/details/azure-nat-gateway/)
+· [NAT retail meters](https://prices.azure.com/api/retail/prices?%24filter=productName%20eq%20%27NAT%20Gateway%27%20and%20armRegionName%20eq%20%27Global%27)
+· [West Europe IPv4 retail meter](https://prices.azure.com/api/retail/prices?%24filter=armRegionName%20eq%20%27westeurope%27%20and%20meterName%20eq%20%27Standard%20IPv4%20Static%20Public%20IP%27)
+
+Set fresh names for `qa_nat` and `qa_nat_ip` in the QA resource group.
+
+~~~sh
+az network public-ip create --resource-group "$qa_group" --name "$qa_nat_ip" \
+  --location "$qa_region" --sku Standard --version IPv4 --allocation-method Static --output none &&
+az network nat gateway create --resource-group "$qa_group" --name "$qa_nat" \
+  --location "$qa_region" --sku Standard --public-ip-addresses "$qa_nat_ip" --output none &&
+az network vnet subnet update --resource-group "$qa_group" --vnet-name "$qa_vnet" \
+  --name "$qa_subnet" --nat-gateway "$qa_nat" --output none
+~~~
+
+### Deploy the QA VM
 
 From the repository root, set `qa_region`, `qa_group`, `qa_subnet_id`,
 `qa_vm`, `qa_admin` and `qa_license_mode` for the authorized environment.
