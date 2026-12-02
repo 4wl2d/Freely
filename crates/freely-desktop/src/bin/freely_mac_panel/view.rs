@@ -18,7 +18,7 @@ pub(super) mod screen_context;
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::native::meeting_accessibility::{
-    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, Target,
+    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingPanelControl, Target,
 };
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
@@ -106,6 +106,7 @@ pub struct PanelView {
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
+    pub(super) compact_meeting: bool,
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
@@ -147,6 +148,7 @@ impl PanelView {
             route: snapshot.route,
             session,
             session_running,
+            compact_meeting: snapshot.compact && session_running && preparation.is_some(),
             probe_tick: None,
             local_answers: preparation
                 .as_ref()
@@ -284,6 +286,15 @@ impl PanelView {
             && self.preparation.is_some()
             && self.end_confirmation.is_none()
             && !self.screen_picker.blocks_questions()
+    }
+
+    pub(super) fn can_collapse_meeting(&self) -> bool {
+        self.session_running
+            && self.preparation.is_some()
+            && self.end_confirmation.is_none()
+            && self.diagnostics_pending.is_none()
+            && !self.screen_picker.is_open()
+            && !self.presentation_picker.is_open()
     }
 
     fn can_control_answer(&self) -> bool {
@@ -814,10 +825,41 @@ fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> S
     colors().style_control(control, selected)
 }
 
+fn panel_surface() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .rounded(px(12.0))
+        .p(px(PANEL_INSET))
+        .gap(px(PANEL_GAP))
+        .text_color(rgb(colors().foreground))
+        .tab_group()
+        .on_key_down(|event: &KeyDownEvent, window, cx| {
+            let key = &event.keystroke;
+            if key.key == "tab"
+                && !key.modifiers.platform
+                && !key.modifiers.alt
+                && !key.modifiers.control
+            {
+                cx.stop_propagation();
+                if key.modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+            }
+        })
+}
+
 impl Render for PanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = colors();
-        let panel = self.render_panel(cx);
+        let panel = if self.compact_meeting {
+            self.render_compact_meeting(cx)
+        } else {
+            self.render_panel(cx)
+        };
         if colors.needs_content_surface() {
             // Two eight-point insets retain the total sixteen-point inset
             // used by the native inputs above the GPUI content.
@@ -839,6 +881,147 @@ impl Render for PanelView {
 }
 
 impl PanelView {
+    fn meeting_panel_control(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        control: MeetingPanelControl,
+        accessibility: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        button(id, label, false)
+            .h(scaled_length(28.0))
+            .on_click(cx.listener(move |view, _, _, _| {
+                let _ = view.send.send(control.message());
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if !event.is_held && preparation::activates_model_control(event) {
+                    cx.stop_propagation();
+                    let _ = view.send.send(control.message());
+                }
+            }))
+            .relative()
+            .when_some(accessibility, |button, accessibility| {
+                button.child(accessibility.meeting_panel_marker(label, control))
+            })
+    }
+
+    fn render_compact_meeting(&mut self, cx: &mut Context<Self>) -> Div {
+        let language = self
+            .preparation
+            .as_ref()
+            .map_or(MeetingLanguage::English, |prep| {
+                prep.choices.interface_language
+            });
+        let tr = |english, russian| text(language, english, russian);
+        let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
+        let status = meeting_status(&self.session, language);
+        let timer = meeting_timer(self.session.elapsed_seconds);
+        let microphone = format!(
+            "{} · {}",
+            tr("Microphone", "Микрофон"),
+            audio_activity(self.session.microphone_activity, language)
+        );
+        let system = format!(
+            "{} · {}",
+            tr("Meeting audio", "Звук встречи"),
+            audio_activity(self.session.system_audio_activity, language)
+        );
+        let sources = format!("{microphone}. {system}");
+        let strip = div()
+            .id("compact-meeting-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_lg().child("Freely"))
+                    .child(
+                        div()
+                            .relative()
+                            .when_some(accessibility.as_ref(), |row, frame| {
+                                row.child(frame.marker(
+                                    Target::Status,
+                                    tr("Meeting status", "Статус встречи").into(),
+                                    Some(status.clone()),
+                                ))
+                            })
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .when_some(accessibility.as_ref(), |row, frame| {
+                                row.child(frame.marker(
+                                    Target::MeetingTimer,
+                                    tr("Elapsed time", "Время встречи").into(),
+                                    Some(timer.clone()),
+                                ))
+                            })
+                            .child(timer),
+                    )
+                    .when(self.can_quick_actions(), |row| {
+                        row.child(self.meeting_panel_control(
+                            "compact-hint",
+                            tr("Hint", "Подсказать"),
+                            MeetingPanelControl::Hint,
+                            accessibility.as_ref(),
+                            cx,
+                        ))
+                    })
+                    .child(self.meeting_panel_control(
+                        "compact-expand",
+                        tr("Expand", "Развернуть"),
+                        MeetingPanelControl::Expand,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                    .child(self.meeting_panel_control(
+                        "compact-end",
+                        tr("End meeting", "Завершить"),
+                        MeetingPanelControl::End,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                    .child(self.meeting_panel_control(
+                        "compact-hide",
+                        tr("Hide", "Скрыть"),
+                        MeetingPanelControl::Hide,
+                        accessibility.as_ref(),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .text_sm()
+                    .text_color(rgb(colors().muted))
+                    .relative()
+                    .when_some(accessibility.as_ref(), |row, frame| {
+                        row.child(frame.marker(
+                            Target::MeetingSources,
+                            tr("Audio sources", "Источники звука").into(),
+                            Some(sources),
+                        ))
+                    })
+                    .child(microphone)
+                    .child(system)
+                    .when(self.screen_picker.has_automatic(), |row| {
+                        row.child(tr("Screen context active", "Контекст экрана включён"))
+                    }),
+            );
+        panel_surface().child(strip)
+    }
+
     fn render_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let language = self
             .preparation
@@ -907,7 +1090,7 @@ impl PanelView {
         } else if self.session.status.is_empty() {
             tr("Idle", "Ожидание").to_string()
         } else {
-            session_status(&self.session.status, language)
+            meeting_status(&self.session, language)
         };
         let header = div()
             .flex()
@@ -982,9 +1165,16 @@ impl PanelView {
                 },
             )
             .when(self.session_running, |header| {
-                let elapsed = self.session.elapsed_seconds;
-                let timer = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
-                header.child(timer)
+                header.child(meeting_timer(self.session.elapsed_seconds))
+            })
+            .when(self.can_collapse_meeting(), |header| {
+                header.child(self.meeting_panel_control(
+                    "collapse-meeting",
+                    tr("Collapse", "Свернуть"),
+                    MeetingPanelControl::Collapse,
+                    accessibility.as_ref(),
+                    cx,
+                ))
             })
             .when(
                 self.hint_shortcut.state.is_some()
@@ -1042,35 +1232,10 @@ impl PanelView {
             )
             .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
 
-        let panel = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .rounded(px(12.0))
-            .p(px(PANEL_INSET))
-            .gap(px(PANEL_GAP))
-            .text_color(rgb(colors().foreground))
-            .tab_group()
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                if key.key == "tab"
-                    && !key.modifiers.platform
-                    && !key.modifiers.alt
-                    && !key.modifiers.control
-                {
-                    cx.stop_propagation();
-                    if key.modifiers.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                }
-            })
-            .child(header)
-            .when(
-                !self.session_running && self.diagnostics_owner().is_some(),
-                |panel| panel.child(self.diagnostics_controls(language, cx)),
-            );
+        let panel = panel_surface().child(header).when(
+            !self.session_running && self.diagnostics_owner().is_some(),
+            |panel| panel.child(self.diagnostics_controls(language, cx)),
+        );
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             if let Some(state) = self.hint_shortcut.state.filter(|_| self.hint_shortcut.open) {
                 return panel.child(hint_shortcut::render(
@@ -1467,10 +1632,9 @@ impl PanelView {
     }
 }
 
-fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
-    let session = &view.session;
+fn audio_activity(activity: AudioSourceActivity, language: MeetingLanguage) -> &'static str {
     let tr = |english, russian| text(language, english, russian);
-    let activity_label = |activity| match activity {
+    match activity {
         AudioSourceActivity::Off => tr("Off", "Выкл."),
         AudioSourceActivity::Starting => tr("Starting…", "Подключается…"),
         AudioSourceActivity::Paused => tr("Paused", "Пауза"),
@@ -1481,7 +1645,12 @@ fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
         AudioSourceActivity::Low => tr("Low level", "Низкий уровень"),
         AudioSourceActivity::Medium => tr("Medium level", "Средний уровень"),
         AudioSourceActivity::High => tr("High level", "Высокий уровень"),
-    };
+    }
+}
+
+fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
+    let session = &view.session;
+    let tr = |english, russian| text(language, english, russian);
     let needs_input = |activity| {
         matches!(
             activity,
@@ -1495,7 +1664,7 @@ fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(format!("{name} · {}", activity_label(activity)))
+                .child(format!("{name} · {}", audio_activity(activity, language)))
                 .when_some(
                     session
                         .audio_source_retries
@@ -1550,17 +1719,50 @@ fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
         })
 }
 
-fn session_status(status: &str, language: MeetingLanguage) -> String {
+fn meeting_timer(seconds: u64) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn meeting_status(session: &SessionSnapshot, language: MeetingLanguage) -> String {
     let tr = |english, russian| text(language, english, russian);
-    match status {
+    match session.status.as_str() {
         "Idle" | "Stopped" => tr("Idle", "Ожидание"),
         "Preparing" => tr("Preparing…", "Подготовка…"),
+        "Running" if !session.capture_ready => tr("Waiting for audio…", "Ожидание звука…"),
         "Running" => tr("Listening", "Слушаю"),
         "Paused" => tr("Paused", "Пауза"),
         "Recovering" => tr("Recovering…", "Восстановление…"),
         "Stopping" => tr("Ending…", "Завершение…"),
         "Failed" => tr("Unable to start", "Не удалось запустить"),
-        _ => status,
+        status => status,
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meeting_status_requires_capture_readiness_before_listening() {
+        let mut session = SessionSnapshot {
+            status: "Running".into(),
+            ..SessionSnapshot::default()
+        };
+        assert_eq!(
+            meeting_status(&session, MeetingLanguage::English),
+            "Waiting for audio…"
+        );
+        assert_eq!(
+            meeting_status(&session, MeetingLanguage::Russian),
+            "Ожидание звука…"
+        );
+        session.capture_ready = true;
+        assert_eq!(
+            meeting_status(&session, MeetingLanguage::English),
+            "Listening"
+        );
+        session.status = "Paused".into();
+        assert_eq!(meeting_status(&session, MeetingLanguage::Russian), "Пауза");
+    }
 }

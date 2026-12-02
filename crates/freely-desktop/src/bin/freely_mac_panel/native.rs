@@ -44,6 +44,9 @@ const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f
 const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
 const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT as f64 + GAP;
 const TAB_KEY: u16 = 48;
+const MIN_WIDTH: f64 = 520.0;
+const MIN_EXPANDED_HEIGHT: f64 = 360.0;
+const COMPACT_HEIGHT: f64 = 112.0;
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -56,6 +59,7 @@ pub struct NativePanel {
     speech_route_detail: Option<Retained<NSTextField>>,
     speech_project: Option<Retained<NSTextField>>,
     meeting_context_editor: Option<MeetingContextEditor>,
+    expanded_size: Cell<NSSize>,
     editor_visible: Rc<Cell<bool>>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
@@ -81,7 +85,8 @@ impl NativePanel {
             .context("GPUI panel has no content view")?;
         configure_floating_panel(&window, true, mtm);
         window.setTitle(ns_string!("Freely"));
-        window.setMinSize(NSSize::new(520.0, 360.0));
+        window.setMinSize(NSSize::new(MIN_WIDTH, MIN_EXPANDED_HEIGHT));
+        let expanded_size = Cell::new(window.frame().size);
         let submit = send.clone();
         let question = QuestionInput::install(
             &content,
@@ -176,6 +181,7 @@ impl NativePanel {
             speech_route_detail,
             speech_project,
             meeting_context_editor,
+            expanded_size,
             editor_visible,
             previous_frontmost,
             local_monitor,
@@ -250,6 +256,43 @@ impl NativePanel {
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
             scroll.setHidden(!visible);
         }
+    }
+
+    pub(super) fn expanded_size(&self, compact: bool) -> [f64; 2] {
+        let size = if compact {
+            self.expanded_size.get()
+        } else {
+            self.window.frame().size
+        };
+        [size.width, size.height]
+    }
+
+    pub(super) fn resize_meeting(&self, compact: bool, text_size_percent: u8) {
+        let mut frame = self.window.frame();
+        let top = frame.origin.y + frame.size.height;
+        let min_height = if compact {
+            let question: &objc2_app_kit::NSResponder = &self.question.editor;
+            if self.window.isKeyWindow()
+                && self
+                    .window
+                    .firstResponder()
+                    .as_deref()
+                    .is_some_and(|responder| std::ptr::eq(responder, question))
+            {
+                self.window.makeFirstResponder(None);
+            }
+            self.set_editor_visible(false);
+            self.expanded_size.set(frame.size);
+            let height = COMPACT_HEIGHT * f64::from(text_size_percent) / 100.0;
+            frame.size.height = height;
+            height
+        } else {
+            frame.size = self.expanded_size.get();
+            MIN_EXPANDED_HEIGHT
+        };
+        frame.origin.y = top - frame.size.height;
+        self.window.setMinSize(NSSize::new(MIN_WIDTH, min_height));
+        self.window.setFrame_display(frame, true);
     }
 
     pub fn show_local_answer_endpoint(&self, visible: bool) {

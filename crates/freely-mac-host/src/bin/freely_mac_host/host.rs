@@ -153,6 +153,7 @@ struct Host {
     revision: u64,
     desired_visible: bool,
     focus_question: bool,
+    show_answer: bool,
     confirm_end: bool,
     probe_passive: bool,
     passive: Option<PassiveFocusReport>,
@@ -203,6 +204,7 @@ impl Host {
             revision: 0,
             desired_visible: false,
             focus_question: false,
+            show_answer: false,
             confirm_end: false,
             probe_passive: false,
             passive: None,
@@ -584,6 +586,7 @@ impl Host {
         self.revision += 1;
         self.desired_visible = false;
         self.focus_question = false;
+        self.show_answer = false;
         self.confirm_end = false;
         self.probe_passive = false;
         if let Some(panel) = &mut self.panel {
@@ -834,6 +837,7 @@ impl Host {
         self.start_session = false;
         self.startup_speech = None;
         self.startup_context = None;
+        self.show_answer = false;
         self.confirm_end = false;
         if let Some(session) = &mut self.session {
             session.end_requested = true;
@@ -851,9 +855,8 @@ impl Host {
             return;
         }
         self.panel_snapshot.route = Route::Answer;
-        if let Some(panel) = self.panel.as_ref().filter(|panel| panel.closing.is_none()) {
-            let _ = panel.process.send(PanelCommand::ShowAnswer);
-        }
+        self.panel_snapshot.compact = false;
+        self.show_answer = true;
         self.session_command(SessionCommand::QuickAction { action });
     }
 
@@ -1465,6 +1468,13 @@ impl Host {
                 {
                     self.confirm_end = false;
                 }
+                if self.show_answer
+                    && panel.visible
+                    && !self.session_changed
+                    && panel.process.send(PanelCommand::ShowAnswer).unwrap_or(true)
+                {
+                    self.show_answer = false;
+                }
                 if let Some(result) = &self.local_answer_result {
                     if panel
                         .process
@@ -1730,9 +1740,16 @@ impl Host {
             meeting_context_result: None,
             custom_answer_result: None,
         });
+        let mut snapshot = self.panel_snapshot.clone();
+        if self.show_answer || self.focus_question || self.confirm_end {
+            snapshot.compact = false;
+        }
+        if self.show_answer {
+            snapshot.route = Route::Answer;
+        }
         panel.process.send(PanelCommand::Show {
             revision,
-            snapshot: self.panel_snapshot.clone(),
+            snapshot,
             session: self.session_snapshot.clone(),
             session_running: self.session.is_some(),
             focus_question: false,
@@ -1814,6 +1831,7 @@ impl Host {
                 if closing.is_none() {
                     self.desired_visible = false;
                     self.focus_question = false;
+                    self.show_answer = false;
                     self.confirm_end = false;
                     self.probe_passive = false;
                     self.error = Some("Freely panel exited unexpectedly".into());
@@ -1873,6 +1891,7 @@ impl Host {
                 }
                 self.session_exit = Some(process);
                 self.session = None;
+                self.show_answer = false;
                 self.confirm_end = false;
                 self.session_changed = true;
             }

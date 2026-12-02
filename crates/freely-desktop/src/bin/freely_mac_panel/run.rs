@@ -88,6 +88,7 @@ pub enum Message {
     RefreshAppearance,
     Action(ShellAction),
     SelectRoute(Route),
+    SetCompactMeeting(bool),
     ConfirmEnd,
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
@@ -269,7 +270,21 @@ async fn serve(
     let _display_options = DisplayOptionsWatch::start(send.clone());
     let (window, panel, _window_appearance) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
-            let frame = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
+            let mut normal_size = size(px(WIDTH), px(HEIGHT));
+            if let Some([width, height]) =
+                initial.snapshot.expanded_size.filter(|[width, height]| {
+                    width.is_finite() && height.is_finite() && *width >= 520.0 && *height >= 360.0
+                })
+            {
+                if let Some(display) = cx.primary_display() {
+                    let available = display.bounds().size;
+                    normal_size = size(
+                        px(width as f32).min(available.width),
+                        px(height as f32).min(available.height),
+                    );
+                }
+            }
+            let frame = Bounds::centered(None, normal_size, cx);
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(frame)),
@@ -317,7 +332,12 @@ async fn serve(
                 let _ = watch_send.send(Message::RefreshAppearance);
             })
         })?;
-        panel.set_editor_visible(!desktop || initial.session_running);
+        let compact = window.update(cx, |view, _, _| view.compact_meeting)?;
+        if compact {
+            panel.resize_meeting(true, initial.text_size_percent);
+        } else {
+            panel.set_editor_visible(!desktop || initial.session_running);
+        }
         panel.show()?;
         Ok((window, panel, window_appearance))
     })?;
@@ -433,6 +453,9 @@ async fn serve(
                             draft: panel.question.editor.string().to_string(),
                             selection: panel.question.selection(),
                             draft_scroll: panel.question.scroll_offset(),
+                            compact: view.compact_meeting,
+                            expanded_size: desktop
+                                .then(|| panel.expanded_size(view.compact_meeting)),
                         };
                         (
                             snapshot,
@@ -471,9 +494,19 @@ async fn serve(
             Message::SetHintShortcut { expected, selected } => {
                 publish(&PanelEvent::SetHintShortcut { expected, selected })?;
             }
-            Message::Command(PanelCommand::ShowAnswer) => change_route(cx, window, Route::Answer)?,
+            Message::Command(PanelCommand::ShowAnswer) => {
+                set_meeting_compact(cx, window, &panel, false)?;
+                change_route(cx, window, Route::Answer)?;
+            }
             Message::SelectRoute(route) => change_route(cx, window, route)?,
+            Message::SetCompactMeeting(compact)
+                if desktop && session_running && panel.window.isVisible() =>
+            {
+                set_meeting_compact(cx, window, &panel, compact)?;
+            }
+            Message::SetCompactMeeting(_) => {}
             Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
+                set_meeting_compact(cx, window, &panel, false)?;
                 let revoke = window.update(cx, |view, window, cx| {
                     if view.cancel_diagnostics() {
                         export_dialog.cancel();
@@ -534,7 +567,11 @@ async fn serve(
                     reload_local_model(window, cx, &mut model, &send)?;
                 }
                 if running != session_running {
-                    panel.set_editor_visible(!desktop || running);
+                    if desktop {
+                        set_meeting_compact(cx, window, &panel, running)?;
+                    }
+                    let compact = window.update(cx, |view, _, _| view.compact_meeting)?;
+                    panel.set_editor_visible(!desktop || (running && !compact));
                     status_item = (!running).then(|| idle_status_item(mtm, send.clone(), language));
                     session_running = running;
                 }
@@ -1482,7 +1519,9 @@ async fn serve(
             }
             Message::SubmitDraft if session_running => {
                 if !panel.question.editor.hasMarkedText()
-                    && !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())?
+                    && !window.update(cx, |view, _, _| {
+                        view.compact_meeting || view.screen_picker.blocks_questions()
+                    })?
                 {
                     ask(panel.question.editor.string().to_string())?;
                 }
@@ -1535,6 +1574,30 @@ fn apply_text_size(window: &mut gpui::Window, panel: &NativePanel, percent: u8) 
     window.set_rem_size(px(DEFAULT_REM * scale));
     panel.set_text_scale(f64::from(scale));
     window.refresh();
+}
+
+fn set_meeting_compact(
+    cx: &mut AsyncApp,
+    window: WindowHandle<PanelView>,
+    panel: &NativePanel,
+    compact: bool,
+) -> anyhow::Result<()> {
+    if compact && panel.question.editor.hasMarkedText() {
+        return Ok(());
+    }
+    let resize = window.update(cx, |view, _, cx| {
+        if view.compact_meeting == compact || (compact && !view.can_collapse_meeting()) {
+            return None;
+        }
+        view.compact_meeting = compact;
+        cx.notify();
+        Some((view.text_size.saved, view.session_running && !compact))
+    })?;
+    if let Some((percent, editor_visible)) = resize {
+        panel.resize_meeting(compact, percent);
+        panel.set_editor_visible(editor_visible);
+    }
+    Ok(())
 }
 
 fn reload_local_model(
@@ -1657,6 +1720,7 @@ fn focus_question(
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
 ) -> anyhow::Result<()> {
+    set_meeting_compact(cx, window, panel, false)?;
     let revoke = window.update(cx, |view, window, cx| {
         let revoke = if matches!(view.route, Route::Transcript) {
             view.screen_picker.close_picker(window)

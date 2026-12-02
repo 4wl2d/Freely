@@ -41,6 +41,10 @@ pub struct PanelSnapshot {
     pub scroll: f32,
     #[serde(default)]
     pub draft_scroll: f64,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_size: Option<[f64; 2]>,
 }
 
 /// Coarse session-helper status for one source. No waveform data enters the panel IPC.

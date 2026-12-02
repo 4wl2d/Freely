@@ -48,9 +48,15 @@ pub(crate) enum Target {
     TextSize150,
     TextSize175,
     TextSize200,
+    MeetingTimer,
+    MeetingSources,
+    MeetingCollapse,
+    MeetingExpand,
+    MeetingEnd,
+    MeetingHide,
 }
 
-const NODE_COUNT: usize = Target::TextSize200 as usize + 1;
+const NODE_COUNT: usize = Target::MeetingHide as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -85,6 +91,12 @@ impl Target {
         Self::TextSize150,
         Self::TextSize175,
         Self::TextSize200,
+        Self::MeetingTimer,
+        Self::MeetingSources,
+        Self::MeetingCollapse,
+        Self::MeetingExpand,
+        Self::MeetingEnd,
+        Self::MeetingHide,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -130,6 +142,12 @@ impl Target {
             Self::TextSize150 => "freely-text-size-150",
             Self::TextSize175 => "freely-text-size-175",
             Self::TextSize200 => "freely-text-size-200",
+            Self::MeetingTimer => "freely-meeting-timer",
+            Self::MeetingSources => "freely-meeting-sources",
+            Self::MeetingCollapse => "freely-meeting-collapse",
+            Self::MeetingExpand => "freely-meeting-expand",
+            Self::MeetingEnd => "freely-meeting-end",
+            Self::MeetingHide => "freely-meeting-hide",
         }
     }
 
@@ -137,6 +155,8 @@ impl Target {
         matches!(
             self,
             Self::Status
+                | Self::MeetingTimer
+                | Self::MeetingSources
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -178,6 +198,29 @@ impl AnswerControl {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum MeetingPanelControl {
+    Hint,
+    Collapse,
+    Expand,
+    End,
+    Hide,
+}
+
+impl MeetingPanelControl {
+    pub(crate) fn message(self) -> Message {
+        match self {
+            Self::Hint => Message::Action(ShellAction::QuickAction {
+                action: MeetingQuickAction::Hint,
+            }),
+            Self::Collapse => Message::SetCompactMeeting(true),
+            Self::Expand => Message::SetCompactMeeting(false),
+            Self::End => Message::ConfirmEnd,
+            Self::Hide => Message::Action(ShellAction::Hide),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Press {
     Quick(MeetingQuickAction),
     Answer(AnswerControl),
@@ -185,6 +228,7 @@ enum Press {
     StartPrepared,
     Appearance(bool),
     TextSize(u8),
+    MeetingPanel(MeetingPanelControl),
 }
 
 impl Press {
@@ -196,6 +240,7 @@ impl Press {
             Self::StartPrepared => Message::RequestStartPrepared,
             Self::Appearance(open) => Message::SetAppearanceSettingsOpen(open),
             Self::TextSize(percent) => Message::ChooseTextSize(percent),
+            Self::MeetingPanel(control) => control.message(),
         }
     }
 }
@@ -418,6 +463,26 @@ impl Frame {
             AnswerControl::Retry(_) => Target::RetryAnswer,
         };
         self.sample(target, label.to_owned(), None, Some(Press::Answer(action)))
+    }
+
+    pub(crate) fn meeting_panel_marker(
+        &self,
+        label: &'static str,
+        control: MeetingPanelControl,
+    ) -> impl IntoElement + use<> {
+        let target = match control {
+            MeetingPanelControl::Hint => Target::Hint,
+            MeetingPanelControl::Collapse => Target::MeetingCollapse,
+            MeetingPanelControl::Expand => Target::MeetingExpand,
+            MeetingPanelControl::End => Target::MeetingEnd,
+            MeetingPanelControl::Hide => Target::MeetingHide,
+        };
+        self.sample(
+            target,
+            label.to_owned(),
+            None,
+            Some(Press::MeetingPanel(control)),
+        )
     }
 
     pub(crate) fn welcome_marker(
