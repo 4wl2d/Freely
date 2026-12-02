@@ -22,21 +22,30 @@ pub(super) struct EncodedFrame {
     pub(super) height: usize,
 }
 
+struct PendingEncode {
+    frame: ScreenFrame,
+    admitted: ImageAdmission,
+}
+
 pub(super) async fn encode(
     frame: ScreenFrame,
     admitted: ImageAdmission,
 ) -> Result<EncodedFrame, ScreenContextError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
+    let pending = PendingEncode { frame, admitted };
     let task = tokio::task::spawn_blocking(move || {
-        let result = if admitted() {
-            encode_frame(frame, &worker_cancelled)
+        // Capture the input as one value so an aborted queued job drops the
+        // frame before its admission.
+        let input = pending;
+        let result = if (input.admitted)() {
+            encode_frame(input.frame, &worker_cancelled)
         } else {
             Err(ScreenContextError::Stale)
         };
         // Keep the admission with the produced bytes until the caller receives
         // them or Tokio drops the result of the cancelled wait.
-        (result, admitted)
+        (result, input.admitted)
     });
     let _cancel = CancelEncode {
         cancelled,
