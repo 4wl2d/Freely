@@ -13,7 +13,7 @@ private let nanosecondsPerSecond: UInt64 = 1_000_000_000
 private let maximumFrameRate = 60
 
 private enum CaptureError: String, Error {
-    case usage = "Use --list-displays or --qa-display DISPLAY_ID SECONDS NEW_ABSOLUTE_DIRECTORY (1–60 seconds)."
+    case usage = "Use --preflight, --list-displays or --qa-display DISPLAY_ID SECONDS NEW_ABSOLUTE_DIRECTORY (1–60 seconds)."
     case permission = "Screen Recording is not already authorized for this helper."
     case display = "The explicitly selected QA display is unavailable or changed during recording."
     case geometry = "Use a QA display with even pixel dimensions, at most 3840 per side and 8,294,400 pixels."
@@ -303,7 +303,9 @@ private func capture(displayId: CGDirectDisplayID, duration: UInt32, directory: 
 
 do {
     let args = Array(CommandLine.arguments.dropFirst())
-    if args == ["--list-displays"] {
+    if args == ["--preflight"] {
+        print("screenRecordingAuthorized=\(CGPreflightScreenCaptureAccess())")
+    } else if args == ["--list-displays"] {
         try listDisplays()
     } else if args.count == 4, args[0] == "--qa-display",
         let displayId = CGDirectDisplayID(args[1]), displayId > 0,

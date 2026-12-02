@@ -217,12 +217,13 @@ Use an already authorized helper on macOS 15 or later. Sign in to the disposable
 ```sh
 xcrun swiftc -target arm64-apple-macos15.0 script/record_macos_compositor.swift \
   -o /absolute/path/to/private/record-macos-compositor
+/absolute/path/to/private/record-macos-compositor --preflight
 /absolute/path/to/private/record-macos-compositor --list-displays
 /absolute/path/to/private/record-macos-compositor --qa-display "$QA_DISPLAY_ID" 20 \
   /absolute/path/to/private/new-capture-directory
 ```
 
-Choose the numeric ID returned by `--list-displays`, then wait for `READY` before starting the timed fixture. The helper accepts 1–60 seconds, at most 60 frames per second and displays with even dimensions up to 3840 per side and 8,294,400 pixels. ScreenCaptureKit reports when the window server displayed each frame. The helper converts its Mach ticks to the same `macos_uptime_raw` clock used by the GPUI trace and keeps callback receipt time separately. [ScreenCaptureKit display time](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/displaytime) · [Apple host clock conversion](https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time)
+Run `--preflight` through the same QA launch route as the recording. It reports existing Screen Recording authorization without a prompt or a capture. Once it reports `screenRecordingAuthorized=true`, choose the numeric ID returned by `--list-displays`, then wait for `READY` before starting the timed fixture. The helper accepts 1–60 seconds, at most 60 frames per second and displays with even dimensions up to 3840 per side and 8,294,400 pixels. ScreenCaptureKit reports when the window server displayed each frame. The helper converts its Mach ticks to the same `macos_uptime_raw` clock used by the GPUI trace and keeps callback receipt time separately. [ScreenCaptureKit display time](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/displaytime) · [Apple host clock conversion](https://developer.apple.com/documentation/kernel/1462446-mach_absolute_time)
 
 Inspect `compositor.mov` frame by frame and match the frame's movie presentation timestamp to `movieTimeValue / movieTimeScale` in `compositor.json`. Use that row's `displayHostNs` for observed visibility. Measure the question or utterance end independently on the same clock. Keep both files private, copy the movie SHA-256 from `capture` and resolve its path from the observations file. The receipt is written only after the encoded track's presentation timestamps match its frame index. A failure or missing receipt is an incomplete observation. Static intervals can have sparse frames. Report the actual cadence and treat brief changes missed between recorded frames as unobserved.
 
