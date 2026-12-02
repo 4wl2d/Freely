@@ -43,6 +43,8 @@ Three headless End trials on `4015bf9` stopped a live Core ML child during loadi
 
 A paired local Clarify probe evaluated 36 responses across four English and Russian fixtures. Quoting an earlier open question helped some Russian cases and caused a question about a route that the later transcript had already confirmed. A one-question instruction improved two English cases and missed the Russian open issue. Clarify quality remains open. [Prompt probe receipt](../Benchmarks/results/local-clarify-prompt-probe.json)
 
+A paired local Summary probe recorded 92 streaming responses. Requiring explicit agreement removed invented decisions in the archived meeting and omitted a cancellation in a separate fixture. Explicit Russian headings appeared in nine of ten responses, with one response switching to Chinese. The production prompt stays in place. [Summary probe receipt](../Benchmarks/results/local-summary-prompt-probe-af037ce.json)
+
 On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%, and a Freely text-size setting from 100% to 200%. An older opacity setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
 
 ## Provider contract fixtures
