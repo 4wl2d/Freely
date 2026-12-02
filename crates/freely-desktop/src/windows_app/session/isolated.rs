@@ -195,6 +195,10 @@ pub(super) struct IsolatedMeeting {
 #[error("The previous Windows meeting's shutdown could not be confirmed.")]
 pub(in crate::windows_app) struct UnconfirmedRetirement;
 
+#[derive(Debug, thiserror::Error)]
+#[error("The ChatGPT plan transport stopped after the meeting deadline.")]
+struct PlanRetirementLate;
+
 impl IsolatedMeeting {
     #[cfg(test)]
     pub(super) fn surface_fixture() -> Self {
@@ -465,7 +469,10 @@ impl IsolatedMeeting {
         let (owner, native) = tokio::join!(owner, self.automatic.drain(deadline));
         let native_on_time = native.map_err(|_| UnconfirmedRetirement)?;
         owner.map_err(|_| UnconfirmedRetirement)?.map_err(|error| {
-            if error.is::<PreparationFailure>() || error.is::<GrokCleanupFailed>() {
+            if error.is::<PreparationFailure>()
+                || error.is::<GrokCleanupFailed>()
+                || error.is::<PlanRetirementLate>()
+            {
                 error
             } else {
                 anyhow!("The Windows meeting did not acknowledge a clean end.")
@@ -584,9 +591,13 @@ async fn supervise(
             .unwrap_or_else(|| Instant::now() + END_GRACE);
         plan.retire(deadline).await
     } else {
-        Ok(())
+        Ok(true)
     };
     let completion = match (completion, plan_cleanup) {
+        (Ok(_), Ok(false)) => {
+            mark_disconnected(slices);
+            Err(PlanRetirementLate.into())
+        }
         (Ok(_), Err(_)) => {
             mark_disconnected(slices);
             Err(anyhow!(

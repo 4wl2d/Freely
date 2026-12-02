@@ -17,6 +17,7 @@ use anyhow::{ensure, Result};
 use frames::{Reply, RESPONSE_BYTES};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_llm::LlmProviding;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::NamedPipeServer;
@@ -101,19 +102,38 @@ impl PlanOwner {
         self.admission.authorize()
     }
 
-    pub(super) async fn retire(&mut self, deadline: Instant) -> Result<()> {
+    pub(super) async fn retire(&mut self, deadline: Instant) -> Result<bool> {
         self.admission.close();
-        if let Some(task) = self.task.as_mut() {
-            // Always drain the provider, even if the relay task failed before
-            // reaching its own normal cancellation path.
-            let provider = &self.provider;
-            let (_, joined) = timeout_at(deadline, async {
-                tokio::join!(provider.cancel_all(), task)
-            })
-            .await?;
-            joined??;
+        let Some(task) = self.task.take() else {
+            return Ok(true);
+        };
+        // Always drain inference, including if the relay failed before its own
+        // cancellation path. Durable account work stays on its existing lease.
+        confirm_plan_retirement(task, self.provider.cancel_all(), deadline).await
+    }
+}
+
+async fn confirm_plan_retirement(
+    task: JoinHandle<Result<()>>,
+    drain: impl Future<Output = ()> + Send,
+    deadline: Instant,
+) -> Result<bool> {
+    let retirement = async {
+        let (_, joined) = tokio::join!(drain, task);
+        joined?
+    };
+    tokio::pin!(retirement);
+    match timeout_at(deadline, retirement.as_mut()).await {
+        Ok(result) => {
+            result?;
+            Ok(Instant::now() <= deadline)
         }
-        Ok(())
+        Err(_) => {
+            // Keep polling the same join. One branch may already have finished
+            // and cannot be awaited twice while its peer is still draining.
+            retirement.await?;
+            Ok(false)
+        }
     }
 }
 
@@ -142,4 +162,62 @@ pub(super) async fn connect(nonce: &str, panel_pid: u32) -> Result<PlanProxy> {
         "the private plan relay did not authenticate"
     );
     Ok(PlanProxy::start(pipe))
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use std::future::ready;
+    use tokio::sync::oneshot;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[tokio::test]
+    async fn a_late_end_waits_for_the_exact_relay() {
+        timeout(TEST_TIMEOUT, async {
+            let (release, blocked) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                blocked.await.unwrap();
+                Ok(())
+            });
+            let retirement =
+                confirm_plan_retirement(task, ready(()), Instant::now() - Duration::from_millis(1));
+            tokio::pin!(retirement);
+            tokio::select! {
+                biased;
+                _ = &mut retirement => panic!("the relay has not retired"),
+                _ = ready(()) => {}
+            }
+            release.send(()).unwrap();
+            assert!(!retirement.await.unwrap());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_provider_drain_does_not_poll_a_completed_relay_twice() {
+        timeout(TEST_TIMEOUT, async {
+            let (release, blocked) = oneshot::channel();
+            let task = tokio::spawn(async { Ok(()) });
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let retirement = confirm_plan_retirement(
+                task,
+                async move { blocked.await.unwrap() },
+                Instant::now() - Duration::from_millis(1),
+            );
+            tokio::pin!(retirement);
+            tokio::select! {
+                biased;
+                _ = &mut retirement => panic!("provider inference has not drained"),
+                _ = ready(()) => {}
+            }
+            release.send(()).unwrap();
+            assert!(!retirement.await.unwrap());
+        })
+        .await
+        .unwrap();
+    }
 }
