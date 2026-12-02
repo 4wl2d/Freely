@@ -226,7 +226,8 @@ From a Windows QA profile with Freely closed, launch the installed executable
 with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
 works when launched with `--resident-panel`. Prepare Parakeet or an exact
 bundled multilingual Whisper model, choose the speech language, and select a
-meeting application or explicitly choose **All system audio**. Leave answers
+meeting application, explicitly choose **All system audio**, or turn system
+audio off and keep the microphone enabled. Leave answers
 disconnected or verify an exact model on an Ollama, LM Studio or llama-server
 loopback connection. Start
 the meeting with empty temporary notes and pinned facts. These configurations
@@ -241,6 +242,10 @@ clean End deadline, the panel disables Start until it confirms the old
 session and its Job have emptied. Repeat with the selected application
 closed to verify that its source fails independently. The session does not
 switch to all-system capture when application capture fails.
+
+Repeat with only the microphone enabled while an application plays a distinct
+test tone. Verify that the session reports only the microphone as active and
+the system-audio stream stays stopped through Pause and Resume.
 
 For **All system audio**, the session excludes its authenticated, live parent
 panel and the panel's process tree. Verify this on native Windows with distinct

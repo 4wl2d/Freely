@@ -118,7 +118,9 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
         return None;
     }
     if !audio.system_audio_enabled {
-        return (cloud && audio.microphone_enabled).then_some(CaptureScope::MicrophoneOnly);
+        return audio
+            .microphone_enabled
+            .then_some(CaptureScope::MicrophoneOnly);
     }
     match audio.system_scope {
         SystemAudioScope::Application => audio
@@ -1063,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn the_child_requires_linked_local_speech_and_an_explicit_system_audio_scope() {
+    fn the_child_requires_linked_local_speech_and_an_explicit_capture_scope() {
         let mut settings = DesktopSettings::default();
         assert!(capture_scope(&settings).is_none());
 
@@ -1078,13 +1080,20 @@ mod tests {
         settings.preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;
         assert_eq!(capture_scope(&settings), Some(CaptureScope::AllSystemAudio));
         settings.preferences.audio.system_audio_enabled = false;
+        assert_eq!(capture_scope(&settings), Some(CaptureScope::MicrophoneOnly));
+        settings.preferences.audio.microphone_enabled = false;
         assert!(capture_scope(&settings).is_none());
-        settings.preferences.audio.system_audio_enabled = true;
-        settings.preferences.audio.system_scope = SystemAudioScope::Application;
-
+        settings.preferences.audio.microphone_enabled = true;
         settings.local_speech = DesktopLocalSpeechModel::Whisper {
             model_id: "whisper-base-q5_1".into(),
         };
+        assert_eq!(
+            capture_scope(&settings),
+            WHISPER_ENGINE_LINKED.then_some(CaptureScope::MicrophoneOnly)
+        );
+
+        settings.preferences.audio.system_audio_enabled = true;
+        settings.preferences.audio.system_scope = SystemAudioScope::Application;
         assert_eq!(capture_scope(&settings).is_some(), WHISPER_ENGINE_LINKED);
     }
 

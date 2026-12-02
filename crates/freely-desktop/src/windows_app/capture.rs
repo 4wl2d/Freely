@@ -367,6 +367,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn microphone_only_session_rejects_either_system_audio_scope() {
+        let capture = NativeCapture::microphone_only();
+        for selection in [
+            SystemAudioSelection::Application {
+                bundle_id: r"C:\Test\video-meeting-fixture.exe".into(),
+            },
+            SystemAudioSelection::AllSystemAudio,
+        ] {
+            assert_eq!(
+                capture.validate_system_selection(&selection),
+                Err(AudioCaptureError::NoApplication)
+            );
+        }
+    }
+
+    #[test]
     fn session_capture_cannot_widen_or_replace_selected_application() {
         let application_path = r"C:\Test\video-meeting-fixture.exe";
         let expected = SystemAudioSelection::Application {
