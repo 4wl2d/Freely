@@ -205,6 +205,8 @@ impl IsolatedMeeting {
             commands: mpsc::channel(1).0,
             visual_commands: mpsc::channel(1).0,
             visual: Arc::default(),
+            automatic_commands: mpsc::channel(1).0,
+            automatic: Arc::default(),
             answer_stop: watch::channel(None).0,
             plan_admission: None,
             revocation_event: None,
