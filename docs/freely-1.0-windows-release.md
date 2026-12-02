@@ -186,6 +186,16 @@ the MSI registrations, exact file preservation and removal of the v1 settings.
 The transcript and legacy settings files are synthetic fixtures. Keep any
 separate recording that verifies an actual meeting export with its own evidence.
 
+### Hosted unsigned upgrade
+
+The hosted `162c1bd` run passed the WiX 0.9.0 to 1.0.0 major upgrade on
+Windows 11 ARM64 and Windows Server x64. The previous MSI carried a synthetic
+native executable. Both jobs verified the candidate's installed executable and
+confirmed that the seeded Desktop settings, transcript and legacy file kept
+their hashes through upgrade and ordinary uninstall. Each job restored the
+empty QA installation and profile before ordinary startup checks.
+[ARM64 receipt and logs](https://github.com/4wl2d/Freely/actions/runs/46903478191/artifacts/15616773686) · [x64 receipt and logs](https://github.com/4wl2d/Freely/actions/runs/46903478191/artifacts/15616134490)
+
 ### Hosted panel lifecycle smoke
 
 Run this optional check with Freely closed and the candidate installed. The
