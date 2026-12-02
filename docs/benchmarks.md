@@ -437,6 +437,13 @@ was 96.8 ms at p95. With one-word matching blocks on the same cohort, p95 to the
 accepted revision was 1.496 s. The decode boundary is a point on the input
 timeline. It gives no evidence of what the listener could see. [Aggregate decomposition](../Benchmarks/results/macos-parakeet-ami-product-decomposition-aa6eb9b.json)
 
+A sequential A/B replay on the same M5 Max changed only the benchmark build's
+partial cadence, from 320 ms to 160 ms. Across the 759 remote words matched in
+both runs, p95 to the accepted revision was 1.538 s at 320 ms and 1.392 s at
+160 ms. Both runs accepted 15,050 frames per lane, with 683 stable remote word
+matches. Remote decode windows increased from 841 to 1,483. The experiment
+retains the paired timing, input and executable digests. [Cadence comparison](../Benchmarks/results/macos-parakeet-partial-cadence-ami-aa6eb9b.json)
+
 For the next profiling checkpoint, retain each decoder hypothesis before the
 empty or repeated-text filter in a private benchmark trace. Review the first
 temporal boundary and the following windows for a predeclared set of delayed
