@@ -20,7 +20,9 @@ use crate::view::grok_build_settings::{
 use crate::view::meeting_context::Action as MeetingContextAction;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
-use crate::view::{DiagnosticsOrigin, PanelView, SavedConnections, UpdateNotice};
+use crate::view::{
+    DiagnosticsOrigin, EndChoice, EndChoiceEffect, PanelView, SavedConnections, UpdateNotice,
+};
 use crate::welcome::{self, SetupPage};
 use anyhow::{bail, ensure, Context as _};
 use freely_desktop::macos_diagnostics;
@@ -29,10 +31,10 @@ use freely_desktop::updates::{self, UpdateStatus};
 use freely_diag::DiagnosticValue;
 use freely_mac_host::protocol::DiagnosticsReply;
 use freely_mac_host::protocol::{
-    read_message, write_message, AnswerRetry, ExportDocument, HintShortcutState,
-    MeetingContextSettings, MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand,
-    PanelEvent, PanelSnapshot, PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot,
-    ShellAction, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    read_message, write_message, AnswerRetry, HintShortcutState, MeetingContextSettings,
+    MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand, PanelEvent, PanelSnapshot,
+    PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot, ShellAction,
+    TranscriptExport, TranscriptExportError,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -53,6 +55,7 @@ use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
     oneshot,
 };
+use uuid::Uuid;
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 520.0;
@@ -143,8 +146,11 @@ pub enum Message {
     GrokBuildSettings(GrokBuildSettingsAction),
     CloudSpeech(CloudSpeechAction),
     CloudSpeechFinished(u64, CloudSpeechFinished),
-    ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
-    TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
+    EndChoice(Uuid, EndChoice),
+    TranscriptDestination(
+        Uuid,
+        Result<Option<TranscriptExport>, TranscriptExportError>,
+    ),
     ChooseDiagnostics(DiagnosticsOrigin),
     DiagnosticsDestination {
         request_id: u64,
@@ -862,7 +868,13 @@ async fn serve(
                     && window.update(cx, |view, _, _| view.compact_meeting)?;
                 placement.displays_changed(compact.then_some(&*panel.window));
             }
-            Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
+            request @ (Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd) => {
+                if matches!(request, Message::ConfirmEnd)
+                    && (!panel.window.isVisible()
+                        || !window.update(cx, |view, _, _| view.can_confirm_end())?)
+                {
+                    continue;
+                }
                 let mut privacy_focus_handoff = None;
                 if let Some(opened) = settings.as_ref().filter(|_| session_running) {
                     let id = opened.id();
@@ -1274,22 +1286,7 @@ async fn serve(
                 }
             }
             Message::Action(action @ (ShellAction::Hide | ShellAction::End)) => {
-                let (revoke, close_plans) = window.update(cx, |view, window, cx| {
-                    let close_plans = (
-                        view.chatgpt_settings.close(),
-                        view.grok_build_settings.close(),
-                    );
-                    view.cloud_speech.close(&panel);
-                    view.meeting_context.close(&panel);
-                    view.custom_answers.close(&panel);
-                    view.presentation_picker.close();
-                    let revoke = view.screen_picker.close(window);
-                    cx.notify();
-                    (revoke, close_plans)
-                })?;
-                close_plan_settings(close_plans)?;
-                publish_screen_request(revoke)?;
-                publish(&PanelEvent::Action(action))?;
+                publish_hide_or_end(cx, window, &panel, action)?;
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::Welcome(action) if !session_running && panel.window.isVisible() => {
@@ -1770,23 +1767,33 @@ async fn serve(
                     publish(&event)?;
                 }
             }
-            Message::ChooseTranscriptExport(document, format) => {
-                let export = window.update(cx, |view, _, cx| {
-                    let export = view.choose_export(document, format);
-                    cx.notify();
-                    export
-                })?;
-                if let Some(export) = export {
-                    if !export_dialog.show(&panel.window, mtm, export, send.clone()) {
-                        let _ = send.send(Message::TranscriptDestination(Err(
-                            TranscriptExportError::Unavailable,
-                        )));
+            Message::EndChoice(revision, choice) if panel.window.isVisible() => {
+                let effect = window.update(cx, |view, _, cx| {
+                    let effect = view.choose_end(revision, choice);
+                    if effect.is_some() {
+                        cx.notify();
                     }
+                    effect
+                })?;
+                match effect {
+                    Some(EndChoiceEffect::ChooseDestination(export)) => {
+                        if !export_dialog.show(&panel.window, mtm, revision, export, send.clone()) {
+                            let _ = send.send(Message::TranscriptDestination(
+                                revision,
+                                Err(TranscriptExportError::Unavailable),
+                            ));
+                        }
+                    }
+                    Some(EndChoiceEffect::End) => {
+                        publish_hide_or_end(cx, window, &panel, ShellAction::End)?
+                    }
+                    Some(EndChoiceEffect::Cancelled) | None => {}
                 }
             }
-            Message::TranscriptDestination(result) => {
+            Message::EndChoice(..) => {}
+            Message::TranscriptDestination(revision, result) if panel.window.isVisible() => {
                 let export = window.update(cx, |view, _, cx| {
-                    let export = view.received_destination(result);
+                    let export = view.received_destination(revision, result);
                     cx.notify();
                     export
                 })?;
@@ -1794,6 +1801,7 @@ async fn serve(
                     publish(&PanelEvent::SaveTranscriptAndEnd(export))?;
                 }
             }
+            Message::TranscriptDestination(..) => {}
             Message::ChooseDiagnostics(origin) => {
                 let Some(owner_window) =
                     diagnostics_window(origin, &panel.window, settings.as_ref())
@@ -2191,6 +2199,31 @@ fn publish_screen_request(request: Option<ScreenContextRequest>) -> io::Result<(
     if let Some(request) = request {
         publish(&PanelEvent::ScreenContext(request))?;
     }
+    Ok(())
+}
+
+fn publish_hide_or_end(
+    cx: &mut AsyncApp,
+    window: WindowHandle<PanelView>,
+    panel: &NativePanel,
+    action: ShellAction,
+) -> anyhow::Result<()> {
+    let (revoke, close_plans) = window.update(cx, |view, window, cx| {
+        let close_plans = (
+            view.chatgpt_settings.close(),
+            view.grok_build_settings.close(),
+        );
+        view.cloud_speech.close(panel);
+        view.meeting_context.close(panel);
+        view.custom_answers.close(panel);
+        view.presentation_picker.close();
+        let revoke = view.screen_picker.close(window);
+        cx.notify();
+        (revoke, close_plans)
+    })?;
+    close_plan_settings(close_plans)?;
+    publish_screen_request(revoke)?;
+    publish(&PanelEvent::Action(action))?;
     Ok(())
 }
 

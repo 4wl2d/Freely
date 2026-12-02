@@ -1,9 +1,11 @@
 use super::Message;
 use crate::settings_window::SettingsControl;
 use crate::view::meeting_context::Action as ContextAction;
-use crate::view::DiagnosticsOrigin;
+use crate::view::{DiagnosticsOrigin, EndChoice};
 use crate::welcome;
-use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
+use freely_mac_host::protocol::{
+    AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction, TranscriptExportFormat,
+};
 use freely_storage::{MeetingContextPreset, ShortcutChord};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled, WindowId};
 use objc2::rc::{Retained, Weak};
@@ -18,6 +20,7 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSS
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Target {
@@ -107,9 +110,18 @@ pub(crate) enum Target {
     SettingsChatGptOpen,
     SettingsGrokBuildSummary,
     SettingsGrokBuildOpen,
+    EndPrompt,
+    EndSummary,
+    EndStatus,
+    EndSaveTranscriptText,
+    EndSaveTranscriptMarkdown,
+    EndSaveSummaryText,
+    EndSaveSummaryMarkdown,
+    EndWithoutSaving,
+    EndCancel,
 }
 
-const NODE_COUNT: usize = Target::SettingsGrokBuildOpen as usize + 1;
+const NODE_COUNT: usize = Target::EndCancel as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -199,6 +211,15 @@ impl Target {
         Self::SettingsChatGptOpen,
         Self::SettingsGrokBuildSummary,
         Self::SettingsGrokBuildOpen,
+        Self::EndPrompt,
+        Self::EndSummary,
+        Self::EndStatus,
+        Self::EndSaveTranscriptText,
+        Self::EndSaveTranscriptMarkdown,
+        Self::EndSaveSummaryText,
+        Self::EndSaveSummaryMarkdown,
+        Self::EndWithoutSaving,
+        Self::EndCancel,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -299,6 +320,15 @@ impl Target {
             Self::SettingsChatGptOpen => "freely-settings-chatgpt-open",
             Self::SettingsGrokBuildSummary => "freely-settings-grok-build-summary",
             Self::SettingsGrokBuildOpen => "freely-settings-grok-build-open",
+            Self::EndPrompt => "freely-end-prompt",
+            Self::EndSummary => "freely-end-summary",
+            Self::EndStatus => "freely-end-status",
+            Self::EndSaveTranscriptText => "freely-end-transcript-text",
+            Self::EndSaveTranscriptMarkdown => "freely-end-transcript-markdown",
+            Self::EndSaveSummaryText => "freely-end-summary-text",
+            Self::EndSaveSummaryMarkdown => "freely-end-summary-markdown",
+            Self::EndWithoutSaving => "freely-end-without-saving",
+            Self::EndCancel => "freely-end-cancel",
         }
     }
 
@@ -319,6 +349,9 @@ impl Target {
                 | Self::SettingsGrokBuildSummary
                 | Self::DiagnosticsStatus
                 | Self::ContextStatus
+                | Self::EndPrompt
+                | Self::EndSummary
+                | Self::EndStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -404,6 +437,7 @@ enum Press {
     Settings(SettingsControl),
     Context(WindowId, ContextAction),
     Diagnostics(DiagnosticsOrigin),
+    EndChoice(Uuid, EndChoice),
 }
 
 impl Press {
@@ -425,6 +459,7 @@ impl Press {
             Self::Settings(action) => action.message(),
             Self::Context(id, action) => Message::SettingsMeetingContext(id, action),
             Self::Diagnostics(origin) => Message::ChooseDiagnostics(origin),
+            Self::EndChoice(revision, choice) => Message::EndChoice(revision, choice),
         }
     }
 }
@@ -580,7 +615,7 @@ impl MeetingAccessibility {
                 if previous.as_deref() != Some(&*value) {
                     // AXStaticText exposes its text to VoiceOver through AXValue.
                     unsafe { view.setAccessibilityValue(Some(&value)) };
-                    if matches!(target, Target::Status) && !view.isHidden() {
+                    if matches!(target, Target::Status | Target::EndStatus) && !view.isHidden() {
                         unsafe {
                             NSAccessibilityPostNotification(
                                 view,
@@ -717,6 +752,34 @@ impl Frame {
             label.to_owned(),
             None,
             Some(Press::MeetingPanel(control)),
+        )
+    }
+
+    pub(crate) fn end_choice_marker(
+        &self,
+        label: &'static str,
+        revision: Uuid,
+        choice: EndChoice,
+    ) -> impl IntoElement + use<> {
+        let target = match choice {
+            EndChoice::SaveTranscript(TranscriptExportFormat::Text) => {
+                Target::EndSaveTranscriptText
+            }
+            EndChoice::SaveTranscript(TranscriptExportFormat::Markdown) => {
+                Target::EndSaveTranscriptMarkdown
+            }
+            EndChoice::SaveSummary(TranscriptExportFormat::Text) => Target::EndSaveSummaryText,
+            EndChoice::SaveSummary(TranscriptExportFormat::Markdown) => {
+                Target::EndSaveSummaryMarkdown
+            }
+            EndChoice::EndWithoutSaving => Target::EndWithoutSaving,
+            EndChoice::Cancel => Target::EndCancel,
+        };
+        self.sample(
+            target,
+            label.to_owned(),
+            None,
+            Some(Press::EndChoice(revision, choice)),
         )
     }
 

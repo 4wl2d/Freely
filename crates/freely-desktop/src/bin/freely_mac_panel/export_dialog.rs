@@ -12,6 +12,7 @@ use objc2_foundation::{MainThreadMarker, NSArray, NSString};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
 #[derive(Default)]
 struct State {
@@ -27,6 +28,7 @@ impl ExportDialog {
         &self,
         window: &NSWindow,
         mtm: MainThreadMarker,
+        revision: Uuid,
         export: TranscriptExport,
         send: UnboundedSender<Message>,
     ) -> bool {
@@ -55,12 +57,15 @@ impl ExportDialog {
             prompt,
             export.format.extension(),
             move |result| {
-                let _ = send.send(Message::TranscriptDestination(result.map(|path| {
-                    path.map(|destination| TranscriptExport {
-                        destination,
-                        ..export.clone()
-                    })
-                })));
+                let _ = send.send(Message::TranscriptDestination(
+                    revision,
+                    result.map(|path| {
+                        path.map(|destination| TranscriptExport {
+                            destination,
+                            ..export.clone()
+                        })
+                    }),
+                ));
             },
         )
     }
