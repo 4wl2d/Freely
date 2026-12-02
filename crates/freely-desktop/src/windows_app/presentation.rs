@@ -205,9 +205,13 @@ impl SetupWindow {
         let Some(handle) = source.start().ok().and_then(|(capture, worker)| {
             // The meeting owns this worker even if the output fails to open,
             // is closed, loses its source, or is replaced.
-            live.presentation
+            for finished in live
+                .presentation
                 .workers
-                .retain(|worker| !worker.is_finished());
+                .extract_if(.., |worker| worker.is_finished())
+            {
+                let _ = finished.join();
+            }
             live.presentation.workers.push(worker);
             open_output(source.title().to_owned(), capture, language, cx)
         }) else {
