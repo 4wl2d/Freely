@@ -30,7 +30,7 @@ pub(super) enum GrokStartFailure {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("The meeting ended, but its temporary Grok Build files could not be removed.")]
+#[error("The meeting stopped. Its temporary Grok Build files could not be removed.")]
 pub(super) struct GrokCleanupFailed;
 
 impl From<DesktopGrokBuildError> for GrokStartFailure {

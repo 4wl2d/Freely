@@ -389,24 +389,24 @@ async fn supervise(
     // Every branch has either received the clean End and verified Job exit,
     // or verified that forced retirement has removed the exact Job's workers.
     let workspace_cleanup = workspace.map_or(Ok(()), GrokWorkspace::remove);
-    match completion {
-        Ok(SessionCompletion::Ended(status)) => {
-            status
-                .apply(slices)
-                .inspect_err(|_| mark_disconnected(slices))?;
-            slices.transcript.send_replace(TranscriptSlice::default());
-            slices.answer.send_replace(AnswerSlice::default());
-            Ok(())
-        }
+    let completion = match completion {
+        Ok(SessionCompletion::Ended(status)) => status
+            .apply(slices)
+            .inspect_err(|_| mark_disconnected(slices))
+            .map(|()| {
+                slices.transcript.send_replace(TranscriptSlice::default());
+                slices.answer.send_replace(AnswerSlice::default());
+            })
+            .map_err(Into::into),
         Ok(SessionCompletion::CancelledBeforeStart(deadline)) => {
             slices
                 .session_status
                 .send_replace(SessionStatusSlice::default());
-            ensure!(
-                Instant::now() <= deadline,
-                "The Windows session did not retire in time."
-            );
-            Ok(())
+            if Instant::now() <= deadline {
+                Ok(())
+            } else {
+                Err(anyhow!("The Windows session did not retire in time."))
+            }
         }
         Ok(SessionCompletion::RevokedBeforeStart) => {
             publish_revoked(slices);
@@ -425,8 +425,8 @@ async fn supervise(
             }
             Err(error)
         }
-    }
-    .and(workspace_cleanup.map_err(Into::into))
+    };
+    workspace_cleanup.map_err(Into::into).and(completion)
 }
 
 enum SessionCompletion {
