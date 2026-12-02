@@ -49,35 +49,6 @@ function Expand-PinnedTool {
     $directory
 }
 
-function Find-VisualCppRuntime {
-    param([string]$Architecture, [string]$RequiredVersion)
-
-    $programFiles32 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-    $vswhere = Join-Path $programFiles32 'Microsoft Visual Studio/Installer/vswhere.exe'
-    $visualStudios = & $vswhere -products '*' -sort -property installationPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "vswhere failed with exit code $LASTEXITCODE"
-    }
-    foreach ($visualStudio in $visualStudios) {
-        $root = Join-Path $visualStudio 'VC/Redist/MSVC'
-        if (!(Test-Path -LiteralPath $root -PathType Container)) { continue }
-        $versions = Get-ChildItem -LiteralPath $root -Directory | Where-Object {
-            $_.Name -match '^\d+\.\d+\.\d+$' -and (!$RequiredVersion -or $_.Name -eq $RequiredVersion)
-        } | Sort-Object { [version]$_.Name } -Descending
-        foreach ($version in $versions) {
-            $platform = Join-Path $version.FullName $Architecture
-            if (!(Test-Path -LiteralPath $platform -PathType Container)) { continue }
-            $runtime = Get-ChildItem -LiteralPath $platform -Directory -Filter 'Microsoft.VC*.CRT' |
-                Select-Object -First 1
-            if ($runtime) { return $runtime }
-        }
-    }
-    if ($RequiredVersion) {
-        throw "Visual C++ app-local redistributable version $RequiredVersion is missing for $Architecture"
-    }
-    throw "Could not find the $Architecture Visual C++ app-local redistributable files"
-}
-
 function Open-FreelyPackageLock {
     param([string]$Output, [string]$Name)
 

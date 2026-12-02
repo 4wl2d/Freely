@@ -43,75 +43,39 @@ through the release environment.
 
 Set FREELY_RELEASE_ARCHITECTURE to x64 or arm64 and set
 FREELY_RELEASE_VC_REDIST_VERSION to the approved version directory name for that
-host. Use a clean checkout, Python 3.11 or later and a dedicated candidate
-output directory.
+host. Pass the previously reviewed full Git commit and tree hashes from the
+release record. Use a clean checkout, Python 3.11 or later and a new absolute
+candidate path whose parent already exists. Keep the candidate path outside the
+checkout or under an ignored directory.
 
 ~~~powershell
-$ErrorActionPreference = 'Stop'
-$checkoutStatus = git status --porcelain
-if ($LASTEXITCODE -ne 0 -or $checkoutStatus) { throw 'Use the clean candidate checkout.' }
-$architecture = $env:FREELY_RELEASE_ARCHITECTURE
-$target = switch ($architecture) {
-    'x64' { 'x86_64-pc-windows-msvc' }
-    'arm64' { 'aarch64-pc-windows-msvc' }
-    default { throw 'Set FREELY_RELEASE_ARCHITECTURE to x64 or arm64.' }
-}
-./script/windows/Initialize-WhisperBuild.ps1 -Architecture $architecture
-$sdk = Join-Path $env:WindowsSdkDir 'bin/10.0.26100.0'
-$env:GPUI_FXC_PATH = Join-Path $sdk "$architecture/fxc.exe"
-if ($architecture -eq 'arm64' -and !(Test-Path -LiteralPath $env:GPUI_FXC_PATH)) {
-    $env:GPUI_FXC_PATH = Join-Path $sdk 'x64/fxc.exe'
-}
-git rev-parse HEAD
-if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate revision.' }
-$sourceTree = git rev-parse 'HEAD^{tree}'
-if ($LASTEXITCODE -ne 0) { throw 'Could not read the candidate source tree.' }
-rustc --version --verbose
-
-cargo fmt --all --check
-if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
-cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local
-if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
-cargo test --workspace --locked --features freely-desktop/whisper-local
-if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
-$whisperOutputs = @()
-cargo build --locked --release -p freely-desktop --bin freely-desktop --features freely-desktop/whisper-local --message-format=json-render-diagnostics |
-    ForEach-Object {
-        $event = ConvertFrom-Json -InputObject $_
-        if ($event.reason -eq 'build-script-executed' -and $event.package_id -match '#whisper-rs-sys@0\.15\.0$') {
-            $whisperOutputs += $event.out_dir
-        }
-    }
-if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
-if (!$whisperOutputs) { throw 'No whisper-rs-sys build evidence for the release.' }
-foreach ($output in $whisperOutputs) {
-    ./script/windows/Assert-WhisperBindings.ps1 -OutputDirectory $output
-}
-
-$package = @{
-    Architecture = $architecture
-    ReleaseDirectory = 'target/release'
-    OutputDirectory = 'dist/signed-windows'
+$release = @{
+    Architecture = $env:FREELY_RELEASE_ARCHITECTURE
+    ExpectedRevision = $env:FREELY_RELEASE_EXPECTED_REVISION
+    ExpectedSourceTree = $env:FREELY_RELEASE_EXPECTED_SOURCE_TREE
+    OutputDirectory = $env:FREELY_RELEASE_OUTPUT_DIRECTORY
     VisualCppRedistVersion = $env:FREELY_RELEASE_VC_REDIST_VERSION
     SigningCertificateThumbprint = $env:FREELY_RELEASE_CERTIFICATE_THUMBPRINT
     TimestampUrl = $env:FREELY_RELEASE_TIMESTAMP_URL
 }
-./script/windows/Package.ps1 @package
-python script/release_sbom.py --target $target --directory $package.OutputDirectory
-if ($LASTEXITCODE -ne 0) { throw 'Signed package provenance and SBOM generation failed.' }
-$provenance = Join-Path $package.OutputDirectory "Freely-1.0.0-windows-$architecture-provenance.json"
-$provenanceSha256 = (Get-FileHash -LiteralPath $provenance -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-Host "ExpectedSourceTree=$sourceTree"
-Write-Host "ExpectedProvenanceSha256=$provenanceSha256"
+./script/windows/Build-SignedRelease.ps1 @release -PreflightOnly
+./script/windows/Build-SignedRelease.ps1 @release
 ~~~
+
+Preflight checks the checkout, native toolchain, signer availability and output
+path without compiling or signing. The full run repeats the checks, runs
+formatting, Clippy and workspace tests, then uses a fresh Cargo target directory
+for the Release executable. It checks the current build's Whisper UCRT bindings,
+embedded GPUI shader output and PE architecture before packaging.
 
 The script signs the staged Freely executable and embeds that file in the MSI.
 It then signs the MSI. Both signatures use SHA-256 and RFC 3161 timestamps.
 The script verifies embedded signatures, trust, the selected certificate and
-timestamps before moving the MSI, SHA-256 receipt and component inventory to the
-output directory. The post-signing step writes `Freely-1.0.0-windows-<arch>.spdx.json`
-and `Freely-1.0.0-windows-<arch>-provenance.json` next to those files in
-`dist/signed-windows`. Keep the SignTool logs with the
+timestamps before packaging. The entrypoint publishes the completed candidate
+directory only after writing and checking the SPDX and provenance receipts.
+Its `build` subdirectory holds the transcript, Cargo build events and generated
+binding files. If a build fails, the script reports its staging path for
+diagnosis. Keep the build logs with the
 [signed release set](freely-1.0.0-release.md#build-signed-candidates).
 Save the printed source tree, provenance SHA-256 and signer thumbprint in the
 trusted release record separately from the copied package. Supply those values
