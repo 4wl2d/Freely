@@ -2560,7 +2560,7 @@ fn serve_one(stream: UnixStream, events: &EventSender) -> io::Result<()> {
     };
     events
         .send(Event::Request(request, stream))
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::other("Freely host event loop closed"))?;
     Ok(())
 }
 
