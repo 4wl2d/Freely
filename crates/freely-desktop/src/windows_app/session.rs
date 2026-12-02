@@ -1,4 +1,5 @@
 pub(super) mod cloud_consent;
+mod grok;
 pub(super) mod isolated;
 mod observation;
 mod process;
@@ -95,12 +96,13 @@ impl Meeting {
         revision: [u8; 32],
         speech: cloud_consent::SpeechStart,
         context: MeetingContext,
+        grok_build: bool,
         runtime: &Handle,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(None)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
-                revision, speech, context, runtime,
+                revision, speech, context, grok_build, runtime,
             )?),
         }))
     }

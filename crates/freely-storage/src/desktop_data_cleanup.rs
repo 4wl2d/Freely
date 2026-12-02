@@ -364,7 +364,12 @@ fn is_saved_export(
         .strip_prefix(root)
         .map_err(|_| PreferencesError::StorageUnavailable)?;
     match tree {
-        TreeKind::GrokRun if relative == Path::new("freely.md") => {
+        TreeKind::GrokRun
+            if relative.file_name().is_some_and(|name| name == "freely.md")
+                && relative.parent().is_some_and(|parent| {
+                    parent.as_os_str().is_empty() || parent.to_str().is_some_and(is_canonical_uuid)
+                }) =>
+        {
             let header = GROK_RUN_PROFILE_HEADER.as_bytes();
             Ok(read_prefix(path, header.len())? != header)
         }
@@ -503,6 +508,7 @@ mod tests {
         let model = root.join("Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1");
         let run = root.join("GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6");
         let other_run = root.join("GrokRuns/c9d319eb-e42b-432e-bad9-ffb747f954ba");
+        let owned_request = other_run.join("27cef73a-3635-45b4-85e5-1349b9b84222");
 
         let exports = [
             model.join("nested/Transcript.TXT"),
@@ -510,6 +516,7 @@ mod tests {
             run.join("work/summary.MD"),
             run.join("work/nested/freely.md"),
             other_run.join("freely.md"),
+            owned_request.join("work/summary.md"),
         ];
         for path in &exports {
             write_fixture(path);
@@ -523,15 +530,18 @@ mod tests {
             run.join("home/config.toml"),
             run.join("prompt.json"),
             run.join("freely.md"),
+            owned_request.join("freely.md"),
         ];
         for path in &owned {
             write_fixture(path);
         }
-        fs::write(
-            run.join("freely.md"),
-            format!("{GROK_RUN_PROFILE_HEADER}private scratch"),
-        )
-        .unwrap();
+        for directory in [&run, &owned_request] {
+            fs::write(
+                directory.join("freely.md"),
+                format!("{GROK_RUN_PROFILE_HEADER}private scratch"),
+            )
+            .unwrap();
+        }
 
         clear_desktop_files(&root).unwrap();
         clear_desktop_files(&root).unwrap();

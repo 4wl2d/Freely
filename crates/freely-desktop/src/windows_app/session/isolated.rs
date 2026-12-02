@@ -1,5 +1,6 @@
 use super::build_speech_engine;
 use super::cloud_consent::SpeechStart;
+use super::grok::{self, GrokCleanupFailed, GrokStartFailure, GrokWorkspace};
 use super::observation::{
     mark_disconnected, AnswerObservation, Observation, PreparationFailure, StatusObservation,
     TranscriptObservation,
@@ -18,7 +19,7 @@ use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
 use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
 use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
-    DesktopSettingsStore, SystemAudioScope,
+    DesktopSettingsStore, GrokBuildAnswerSettings, SystemAudioScope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
+use uuid::Uuid;
 
 pub(in crate::windows_app) use super::process::CHILD_FLAG;
 
@@ -43,6 +45,8 @@ const COMMAND_QUEUE: usize = 4;
 // JSON may encode one text byte as as many as six bytes.
 const OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
 const CONNECT_GRACE: Duration = Duration::from_secs(5);
+// DesktopGrokBuild bounds the native catalog probe to 20 seconds.
+const GROK_PREPARE_GRACE: Duration = Duration::from_secs(25);
 const CONTROL_GRACE: Duration = Duration::from_millis(500);
 const END_GRACE: Duration = Duration::from_secs(2);
 const FORCED_REAP_GRACE: Duration = Duration::from_secs(2);
@@ -56,8 +60,9 @@ enum Command {
         speech: SpeechStart,
         revoke_handle: Option<u64>,
         context: MeetingContext,
+        grok_workspace: Option<Uuid>,
     },
-    BeginConfirmedCloudSpeech,
+    BeginPreparedSession,
     RevokeCloudSpeech,
     TogglePause {
         was_paused: bool,
@@ -110,7 +115,10 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
     let supported = settings.local_answer.as_ref().is_none_or(|local| {
         local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
     }) && settings.chatgpt_answer.is_none()
-        && settings.grok_build_answer.is_none()
+        && settings
+            .grok_build_answer
+            .as_ref()
+            .is_none_or(|selection| GrokBuildAnswerSettings::supports_model(&selection.model))
         && (cloud
             || WHISPER_ENGINE_LINKED
             || settings.local_speech == DesktopLocalSpeechModel::Parakeet);
@@ -166,14 +174,10 @@ impl IsolatedMeeting {
         revision: [u8; 32],
         speech: SpeechStart,
         context: MeetingContext,
+        grok_build: bool,
         runtime: &Handle,
     ) -> Result<Self> {
         validate_context(&context)?;
-        let slices = Arc::new(AppStateSlices::new());
-        slices.session_status.send_replace(SessionStatusSlice {
-            phase: SessionPhase::Preparing,
-            ..SessionStatusSlice::default()
-        });
         let (commands, incoming) = mpsc::channel(COMMAND_QUEUE);
         let (answer_stop, stops) = watch::channel(None);
         let (revoke, revoking) = watch::channel(None);
@@ -182,6 +186,20 @@ impl IsolatedMeeting {
             .then(RevocationEvent::new)
             .transpose()?
             .map(Arc::new);
+        let workspace = grok_build
+            .then(|| {
+                let directory = DesktopSettingsStore::default_directory()
+                    .map_err(|_| GrokStartFailure::Unavailable)?;
+                GrokWorkspace::create(&directory).map_err(|_| GrokStartFailure::Unavailable)
+            })
+            .transpose()?;
+        let slices = Arc::new(AppStateSlices::new());
+        slices.session_status.send_replace(SessionStatusSlice {
+            phase: SessionPhase::Preparing,
+            preparation_stage: grok_build.then(|| "Verifying the Grok Build subscription…".into()),
+            ..SessionStatusSlice::default()
+        });
+        let grok_workspace = workspace.as_ref().map(GrokWorkspace::id);
         let event = revocation_event.clone();
         let observations = Arc::clone(&slices);
         let owner = runtime.spawn(async move {
@@ -189,12 +207,14 @@ impl IsolatedMeeting {
                 revision,
                 speech,
                 context,
+                workspace,
                 Controls {
                     incoming,
                     stops,
                     revoking,
                     ending,
                     event,
+                    grok_workspace,
                 },
                 &observations,
             )
@@ -288,7 +308,7 @@ impl IsolatedMeeting {
             .await
             .map_err(|_| UnconfirmedRetirement)?
             .map_err(|error| {
-                if error.is::<PreparationFailure>() {
+                if error.is::<PreparationFailure>() || error.is::<GrokCleanupFailed>() {
                     error
                 } else {
                     anyhow!("The Windows meeting did not acknowledge a clean end.")
@@ -310,6 +330,7 @@ async fn supervise(
     revision: [u8; 32],
     speech: SpeechStart,
     context: MeetingContext,
+    workspace: Option<GrokWorkspace>,
     controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<()> {
@@ -317,19 +338,28 @@ async fn supervise(
         slices
             .session_status
             .send_replace(SessionStatusSlice::default());
-        return Ok(());
+        return workspace
+            .map_or(Ok(()), GrokWorkspace::remove)
+            .map_err(Into::into);
     }
     if controls.revoking.borrow().is_some() {
         publish_revoked(slices);
-        return Ok(());
+        return workspace
+            .map_or(Ok(()), GrokWorkspace::remove)
+            .map_err(Into::into);
     }
-    let (pipe, process) = process::start().inspect_err(|_| {
-        mark_disconnected(slices);
-        if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
-            // No capture can start without the authenticated Begin command.
-            publish_revoked(slices);
+    let (pipe, process) = match process::start() {
+        Ok(owned) => owned,
+        Err(error) => {
+            mark_disconnected(slices);
+            if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
+                // No capture can start without the authenticated Begin command.
+                publish_revoked(slices);
+            }
+            let _ = workspace.map(GrokWorkspace::remove);
+            return Err(error);
         }
-    })?;
+    };
     let mut watchdog = controls.ending.clone();
     let mut ending_during_revoke = controls.ending.clone();
     let mut revoke_watchdog = controls.revoking.clone();
@@ -347,6 +377,18 @@ async fn supervise(
         } => result,
     };
 
+    if completion
+        .as_ref()
+        .is_err_and(|error| !error.is::<PreparationFailure>())
+    {
+        mark_disconnected(slices);
+    }
+    if !matches!(&completion, Ok(SessionCompletion::Ended(_))) {
+        force_and_confirm_retirement(&process).await;
+    }
+    // Every branch has either received the clean End and verified Job exit,
+    // or verified that forced retirement has removed the exact Job's workers.
+    let workspace_cleanup = workspace.map_or(Ok(()), GrokWorkspace::remove);
     match completion {
         Ok(SessionCompletion::Ended(status)) => {
             status
@@ -357,7 +399,6 @@ async fn supervise(
             Ok(())
         }
         Ok(SessionCompletion::CancelledBeforeStart(deadline)) => {
-            force_and_confirm_retirement(&process).await;
             slices
                 .session_status
                 .send_replace(SessionStatusSlice::default());
@@ -368,12 +409,10 @@ async fn supervise(
             Ok(())
         }
         Ok(SessionCompletion::RevokedBeforeStart) => {
-            force_and_confirm_retirement(&process).await;
             publish_revoked(slices);
             Ok(())
         }
         Err(error) if error.is::<PreparationFailure>() => {
-            force_and_confirm_retirement(&process).await;
             slices.session_status.send_replace(SessionStatusSlice {
                 error: Some(error.to_string()),
                 ..SessionStatusSlice::default()
@@ -381,14 +420,13 @@ async fn supervise(
             Err(error)
         }
         Err(error) => {
-            mark_disconnected(slices);
-            force_and_confirm_retirement(&process).await;
             if revoke_watchdog.borrow().is_some() {
                 publish_revoked(slices);
             }
             Err(error)
         }
     }
+    .and(workspace_cleanup.map_err(Into::into))
 }
 
 enum SessionCompletion {
@@ -403,6 +441,7 @@ struct Controls {
     revoking: watch::Receiver<Option<Instant>>,
     ending: watch::Receiver<Option<Instant>>,
     event: Option<Arc<RevocationEvent>>,
+    grok_workspace: Option<Uuid>,
 }
 
 fn publish_revoked(slices: &AppStateSlices) {
@@ -471,6 +510,7 @@ async fn run_owned(
         mut revoking,
         mut ending,
         event,
+        grok_workspace,
     } = controls;
     tokio::select! {
         biased;
@@ -494,11 +534,17 @@ async fn run_owned(
         speech,
         revoke_handle,
         context,
+        grok_workspace,
     };
-    if cloud {
+    if cloud || grok_workspace.is_some() {
+        let grace = if grok_workspace.is_some() {
+            GROK_PREPARE_GRACE
+        } else {
+            CONNECT_GRACE
+        };
         let prepare = async {
             send_command(&mut writer, start).await?;
-            read_cloud_preparation(&mut reader).await
+            read_preparation(&mut reader).await
         };
         tokio::select! {
             biased;
@@ -509,7 +555,13 @@ async fn run_owned(
                 deadline?;
                 return Ok(SessionCompletion::RevokedBeforeStart);
             }
-            prepared = timeout(CONNECT_GRACE, prepare) => prepared??,
+            prepared = timeout(grace, prepare) => match prepared {
+                Ok(receipt) => receipt?,
+                Err(_) if grok_workspace.is_some() => {
+                    return Err(PreparationFailure::GrokBuild(GrokStartFailure::Unavailable).into());
+                }
+                Err(error) => return Err(error.into()),
+            },
         }
         // Check again before sending the first capture-admission command.
         if revoking.borrow().is_some() {
@@ -524,13 +576,13 @@ async fn run_owned(
                 deadline?;
                 // A partial write cannot be reused and may have reached the
                 // child. Require forced retirement instead of a clean End.
-                return Err(anyhow!("Cloud audio admission was cancelled."));
+                return Err(anyhow!("The Windows meeting admission was cancelled."));
             }
             deadline = end_deadline(&mut revoking) => {
                 deadline?;
                 return Err(anyhow!("Cloud audio admission was revoked."));
             }
-            admitted = send_command(&mut writer, Command::BeginConfirmedCloudSpeech) => admitted?,
+            admitted = send_command(&mut writer, Command::BeginPreparedSession) => admitted?,
         }
     } else {
         send_command(&mut writer, start).await?;
@@ -596,7 +648,7 @@ async fn run_owned(
                     );
                     return Err(PreparationFailure::AnswerConnection.into());
                 }
-                Observation::CloudSpeechPrepared | Observation::PreparationFailed(_) => {
+                Observation::Prepared | Observation::PreparationFailed(_) => {
                     return Err(anyhow!("Unexpected Windows meeting preparation receipt."));
                 }
                 Observation::Ended(status) => {
@@ -626,33 +678,36 @@ async fn send_command(writer: &mut (impl AsyncWrite + Unpin), command: Command) 
     Ok(())
 }
 
-async fn read_cloud_preparation(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+async fn read_preparation(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     match read_frame(reader, COMMAND_BYTES).await? {
-        Some(Observation::CloudSpeechPrepared) => Ok(()),
+        Some(Observation::Prepared) => Ok(()),
         Some(Observation::PreparationFailed(error)) => Err(error.into()),
         _ => Err(anyhow!(
-            "The Windows session did not prepare the confirmed speech route."
+            "The Windows session did not prepare the selected connections."
         )),
     }
 }
 
-async fn await_cloud_admission(
+async fn await_admission(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-    event: &RevocationEvent,
+    event: Option<&RevocationEvent>,
 ) -> Result<()> {
-    ensure!(!event.is_signalled(), "Cloud audio admission was revoked.");
+    ensure!(
+        !event.is_some_and(RevocationEvent::is_signalled),
+        "Cloud audio admission was revoked."
+    );
     timeout(
         CONTROL_GRACE,
-        write_frame(writer, &Observation::CloudSpeechPrepared, OBSERVATION_BYTES),
+        write_frame(writer, &Observation::Prepared, COMMAND_BYTES),
     )
     .await??;
     ensure!(
         matches!(
             timeout(CONNECT_GRACE, read_frame(reader, COMMAND_BYTES)).await??,
-            Some(Command::BeginConfirmedCloudSpeech)
-        ) && !event.is_signalled(),
-        "The Windows owner did not start the prepared cloud speech route."
+            Some(Command::BeginPreparedSession)
+        ) && !event.is_some_and(RevocationEvent::is_signalled),
+        "The Windows owner did not start the prepared meeting."
     );
     Ok(())
 }
@@ -670,6 +725,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             speech,
             revoke_handle,
             context,
+            grok_workspace,
         }) = timeout(CONNECT_GRACE, read_frame(&mut reader, COMMAND_BYTES)).await??
         else {
             return Err(anyhow!("Expected an explicit Windows meeting start."));
@@ -696,13 +752,17 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 ))
             }
         };
-        let settings_lock = store.open_writer()?;
+        let mut settings_lock = Some(store.open_writer()?);
         let (mut settings, actual_revision) = store.read_with_revision()?;
         ensure!(
             actual_revision == Some(revision),
             "Windows meeting settings changed before start."
         );
         speech.validate(&settings, &revision)?;
+        ensure!(
+            settings.grok_build_answer.is_some() == grok_workspace.is_some(),
+            "The Grok Build workspace did not match the selected answer connection."
+        );
         let scope =
             capture_scope(&settings).context("The Windows meeting scope is unsupported.")?;
         let capture = Arc::new(match scope {
@@ -717,7 +777,31 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             }
         });
         let handle = Handle::current();
-        let answers = match prepare_answers(&mut settings) {
+        let prepared = if let Some(workspace) = grok_workspace {
+            // The CLI may spend up to 20 seconds checking the account. Hold
+            // the writer only to read and revalidate the committed selection.
+            drop(settings_lock.take());
+            grok::bind(&directory, &settings, workspace)
+                .await
+                .and_then(|answers| {
+                    let lock = store
+                        .open_writer()
+                        .map_err(|_| GrokStartFailure::Unavailable)?;
+                    let (_, current_revision) = store
+                        .read_with_revision()
+                        .map_err(|_| GrokStartFailure::Unavailable)?;
+                    if current_revision != Some(revision) {
+                        return Err(GrokStartFailure::SettingsChanged);
+                    }
+                    settings_lock = Some(lock);
+                    settings.preferences.ai.automatic_answers = false;
+                    Ok(answers)
+                })
+                .map_err(PreparationFailure::from)
+        } else {
+            prepare_answers(&mut settings)
+        };
+        let answers = match prepared {
             Ok(answers) => answers,
             Err(failure) => {
                 drop(settings_lock);
@@ -755,7 +839,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 .confirm(settings.preferences.audio.clone());
             // Preparing the route above does not open a provider socket.
             // Neither capture nor streaming starts before this second command.
-            await_cloud_admission(&mut reader, &mut writer, &event).await?;
+            await_admission(&mut reader, &mut writer, Some(&event)).await?;
             drop(settings_lock);
             Meeting::start_cloud(
                 capture,
@@ -766,6 +850,9 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 &handle,
             )?
         } else {
+            if grok_workspace.is_some() {
+                await_admission(&mut reader, &mut writer, None).await?;
+            }
             drop(settings_lock);
             let models_root = directory.join("Models");
             let installation =
@@ -1008,42 +1095,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_can_distinguish_a_failed_cloud_route_from_a_prepared_route() {
+    async fn owner_can_distinguish_a_failed_connection_from_a_prepared_route() {
         let (mut child, mut owner) = tokio::io::duplex(COMMAND_BYTES + 16);
         for failure in [
             PreparationFailure::CloudSpeech(CloudSpeechError::Authentication),
             PreparationFailure::AnswerConnection,
+            PreparationFailure::GrokBuild(GrokStartFailure::ModelUnavailable),
         ] {
             send_preparation_failure(&mut child, failure).await.unwrap();
-            let error = read_cloud_preparation(&mut owner).await.unwrap_err();
+            let error = read_preparation(&mut owner).await.unwrap_err();
             assert_eq!(error.downcast_ref::<PreparationFailure>(), Some(&failure));
         }
-        write_frame(&mut child, &Observation::CloudSpeechPrepared, COMMAND_BYTES)
+        write_frame(&mut child, &Observation::Prepared, COMMAND_BYTES)
             .await
             .unwrap();
-        read_cloud_preparation(&mut owner).await.unwrap();
+        read_preparation(&mut owner).await.unwrap();
     }
 
     #[tokio::test]
-    async fn a_prepared_cloud_route_needs_a_separate_begin_command() {
-        for (command, expected) in [
-            (Command::RevokeCloudSpeech, false),
-            (Command::BeginConfirmedCloudSpeech, true),
+    async fn a_prepared_route_needs_a_separate_begin_command() {
+        for (cloud, command, expected) in [
+            (true, Command::RevokeCloudSpeech, false),
+            (true, Command::BeginPreparedSession, true),
+            (false, Command::End, false),
+            (false, Command::BeginPreparedSession, true),
         ] {
             let (owner, child) = tokio::io::duplex(COMMAND_BYTES + 16);
             let (mut reader, mut writer) = tokio::io::split(child);
             let (mut owner_reader, mut owner_writer) = tokio::io::split(owner);
             let prepared = tokio::spawn(async move {
-                let event = RevocationEvent::new().unwrap();
-                await_cloud_admission(&mut reader, &mut writer, &event)
+                let event = cloud.then(|| RevocationEvent::new().unwrap());
+                await_admission(&mut reader, &mut writer, event.as_ref())
                     .await
                     .is_ok()
             });
             assert!(matches!(
-                read_frame(&mut owner_reader, OBSERVATION_BYTES)
-                    .await
-                    .unwrap(),
-                Some(Observation::CloudSpeechPrepared)
+                read_frame(&mut owner_reader, COMMAND_BYTES).await.unwrap(),
+                Some(Observation::Prepared)
             ));
             assert!(!prepared.is_finished());
             send_command(&mut owner_writer, command).await.unwrap();
@@ -1059,7 +1147,7 @@ mod tests {
         let (owner, child) = tokio::io::duplex(COMMAND_BYTES + 16);
         let (mut reader, mut writer) = tokio::io::split(child);
         let (mut owner_reader, mut owner_writer) = tokio::io::split(owner);
-        let admission = await_cloud_admission(&mut reader, &mut writer, &event);
+        let admission = await_admission(&mut reader, &mut writer, Some(&event));
         tokio::pin!(admission);
         std::future::poll_fn(|cx| {
             assert!(admission.as_mut().poll(cx).is_pending());
@@ -1068,9 +1156,9 @@ mod tests {
         .await;
         assert!(matches!(
             read_frame(&mut owner_reader, COMMAND_BYTES).await.unwrap(),
-            Some(Observation::CloudSpeechPrepared)
+            Some(Observation::Prepared)
         ));
-        send_command(&mut owner_writer, Command::BeginConfirmedCloudSpeech)
+        send_command(&mut owner_writer, Command::BeginPreparedSession)
             .await
             .unwrap();
         event.signal().unwrap();
@@ -1196,11 +1284,24 @@ mod tests {
         assert!(!settings.preferences.ai.automatic_answers);
     }
 
+    #[test]
+    fn the_child_can_admit_only_an_exact_first_party_grok_model() {
+        let mut settings = DesktopSettings::default();
+        settings.preferences.audio.microphone_enabled = true;
+        settings.grok_build_answer = Some(GrokBuildAnswerSettings {
+            model: GrokBuildAnswerSettings::FIRST_PARTY_MODELS[0].into(),
+        });
+        assert!(eligible(&settings));
+        settings.grok_build_answer.as_mut().unwrap().model = "auto".into();
+        assert!(!eligible(&settings));
+    }
+
     #[tokio::test]
     async fn start_wire_preserves_bounded_temporary_context() {
         let max_escaped = "\\\"\n".repeat(MAX_CONTEXT_FIELD_BYTES / 3);
         assert_eq!(max_escaped.len(), MAX_CONTEXT_FIELD_BYTES);
         let (mut owner, mut child) = tokio::io::duplex(COMMAND_BYTES + 8);
+        let workspace = Uuid::new_v4();
         for (notes, pinned_facts) in [
             (max_escaped.clone(), max_escaped),
             ("Meeting notes\nДоговорённости".into(), "Факт 🤝".into()),
@@ -1217,18 +1318,23 @@ mod tests {
                         notes: notes.clone(),
                         pinned_facts: pinned_facts.clone(),
                     },
+                    grok_workspace: Some(workspace),
                 },
             )
             .await
             .unwrap();
-            let Some(Command::Start { context, .. }) =
-                read_frame(&mut child, COMMAND_BYTES).await.unwrap()
+            let Some(Command::Start {
+                context,
+                grok_workspace,
+                ..
+            }) = read_frame(&mut child, COMMAND_BYTES).await.unwrap()
             else {
                 panic!("expected a Windows meeting Start");
             };
             validate_context(&context).unwrap();
             assert_eq!(context.notes, notes);
             assert_eq!(context.pinned_facts, pinned_facts);
+            assert_eq!(grok_workspace, Some(workspace));
         }
     }
 

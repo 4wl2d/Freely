@@ -1,3 +1,4 @@
+use super::grok::GrokStartFailure;
 use freely_app::{
     AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, AudioInputLevel, SessionStatusSlice,
     TranscriptSlice,
@@ -22,7 +23,7 @@ const MAX_ANSWER_TEXT_BYTES: usize = 128 * 1_024;
 // A private feed for one authenticated session. Never include these messages in diagnostics.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Observation {
-    CloudSpeechPrepared,
+    Prepared,
     PreparationFailed(PreparationFailure),
     Status(StatusObservation),
     Transcript(TranscriptObservation),
@@ -36,6 +37,8 @@ pub(super) enum PreparationFailure {
     CloudSpeech(CloudSpeechError),
     #[error("Could not open the saved answer connection. Verify it and start again.")]
     AnswerConnection,
+    #[error("{0}")]
+    GrokBuild(#[from] GrokStartFailure),
 }
 
 #[derive(Serialize, Deserialize)]

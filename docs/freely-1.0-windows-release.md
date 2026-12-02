@@ -228,10 +228,10 @@ works when launched with `--resident-panel`. Prepare Parakeet or an exact
 bundled multilingual Whisper model, choose the speech language, and select a
 meeting application, explicitly choose **All system audio**, or turn system
 audio off and keep the microphone enabled. Leave answers disconnected or
-verify an exact model on a loopback, named API-key or custom OpenAI-compatible
-connection. These configurations use the separate session process. Temporary
-notes and pinned facts are copied at Start through the authenticated channel
-and kept in meeting memory. Other answer routes use the ordinary execution path.
+verify an exact model on a loopback, named API-key, custom OpenAI-compatible
+or Grok Build connection. These configurations use the separate session process.
+Temporary notes and pinned facts are copied at Start through the authenticated
+channel and kept in meeting memory. ChatGPT plan uses the ordinary execution path.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -277,6 +277,15 @@ verifying the Start revision. The key stays in the child. Test a missing key
 after verification and confirm Start returns a connection error after the
 child exits. Custom connections send answers only on explicit request. Screen
 Context remains on the ordinary execution path.
+
+For Grok Build, use a fixture or an explicitly authorized QA subscription
+and synthetic meeting content. Confirm the child uses the dedicated Freely
+account profile and exact saved first-party model. Grok adds only the
+workspace ID to the existing Start snapshot. The child checks the
+catalog, rechecks the settings revision and waits for Begin before starting
+capture. Test cancellation during that check and removal of the workspace
+after both ordinary End and verified forced retirement. An abrupt exit of the
+panel can leave private request files for explicit Freely data cleanup.
 
 The separate session also supports a verified cloud transcription profile
 with any of the answer connections listed above. Review

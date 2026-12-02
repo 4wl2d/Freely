@@ -1615,6 +1615,7 @@ impl SetupWindow {
                 desktop.settings.local_answer.is_some()
                     || desktop.settings.api_answer.is_some()
                     || desktop.settings.custom_answer.is_some()
+                    || desktop.settings.grok_build_answer.is_some()
             },
             MeetingAnswers::has_answers,
         );
@@ -1648,7 +1649,13 @@ impl SetupWindow {
                 // The child acquires the same writer for its exact settings and
                 // scoped credential read. Release it before scheduling spawn.
                 drop(settings_lock.take());
-                Meeting::start_isolated(revision, speech, context, &desktop.runtime)
+                Meeting::start_isolated(
+                    revision,
+                    speech,
+                    context,
+                    desktop.settings.grok_build_answer.is_some(),
+                    &desktop.runtime,
+                )
             }
             (None, Some(answers), Some(grant)) => Meeting::start_cloud(
                 capture,

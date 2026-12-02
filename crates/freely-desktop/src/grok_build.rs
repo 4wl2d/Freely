@@ -58,6 +58,16 @@ impl DesktopGrokBuild {
         })
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn installed_with_owned_workspace(
+        directory: PathBuf,
+        workspace: PathBuf,
+    ) -> Result<Self, DesktopGrokBuildError> {
+        let mut client = Self::installed(directory)?;
+        client.runtime.temporary_root = workspace;
+        Ok(client)
+    }
+
     /// Invoke the official client's browser login only for an explicit sign-in
     /// action. The CLI owns the credentials.
     pub async fn sign_in(&self) -> Result<Vec<String>, DesktopGrokBuildError> {
