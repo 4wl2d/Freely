@@ -218,6 +218,12 @@ ActionTarget action_target(std::wstring_view action) {
     if (action == L"observe-recovering") {
         return {L"Cloud transcription · Reconnecting audio…", UIA_StatusBarControlTypeId, false};
     }
+    if (action == L"stop-cloud-audio") {
+        return {L"Stop cloud audio", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"observe-cloud-audio-stopped") {
+        return {L"Cloud audio stopped · Paused", UIA_StatusBarControlTypeId, false};
+    }
     if (action == L"expand-meeting") {
         return {L"Expand", UIA_ButtonControlTypeId, true};
     }

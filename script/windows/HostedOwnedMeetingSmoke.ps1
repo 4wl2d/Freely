@@ -214,6 +214,15 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.sessionStartedAtUtc = $child.StartTime.ToUniversalTime().ToString('o')
         $proof.jobBeforeEnd = $ids
 
+        $proof.stage = 'revokeCloudAudio'
+        if ($Checkpoint) { & $Checkpoint 'ownedRevokeCloudAudio' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'stop-cloud-audio' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-cloud-audio-stopped' $proof
+        if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
+            throw 'The installed session process did not survive cloud audio revocation.'
+        }
+        $proof.cloudAudioRevocation = @{ acknowledged = $true; sessionPid = $child.Id }
+
         $proof.stage = 'nextAnswerLanguage'
         if ($Checkpoint) { & $Checkpoint 'ownedNextAnswerLanguage' }
         Assert-FreelyFixturePath $settingsPath

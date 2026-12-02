@@ -216,7 +216,13 @@ finally {
         $result.jobEmpty = $false
         try {
             $result.containedBeforeStop = @($job.ProcessIds())
-            $job.Stop()
+            if ($result.containedBeforeStop.Count -ne 0) {
+                if ($result.status -ceq 'passed') {
+                    $result.status = 'failed'
+                    Write-Warning 'The hosted smoke Job contained processes at the final pre-cleanup check.'
+                }
+                $job.Stop()
+            }
             $result.jobEmpty = $true
         }
         catch { Write-Warning "Could not verify hosted smoke Job retirement. $($_.Exception.Message)" }
