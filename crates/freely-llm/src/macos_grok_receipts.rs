@@ -67,20 +67,34 @@ pub(crate) struct MacGrokWorkspace {
 }
 
 impl MacGrokWorkspace {
-    pub(crate) fn record(profile: &Path, id: Uuid, path: &Path) -> io::Result<Self> {
-        let identity = workspace_identity(profile, id, path)?;
+    pub(crate) fn create(profile: &Path, id: Uuid) -> io::Result<(PathBuf, Self)> {
+        let base = open_directory(profile)?;
+        let runs = create_private_child(&base, c"GrokRuns", false)?;
+        let managed = create_private_child(&runs, &managed_directory_name()?, false)?;
+        let name = CString::new(id.to_string()).map_err(|_| invalid_receipt())?;
+        let workspace = create_private_child(&managed, &name, true)?;
+        let identity = WorkspaceIdentity::read(&workspace.metadata()?)?;
+        let path = managed_workspace_root(profile)
+            .canonicalize()?
+            .join(id.to_string());
+        if workspace_identity(profile, id, &path)? != identity {
+            return Err(invalid_receipt());
+        }
         let root = receipt_directory(profile)?;
         let receipt = MacGrokReceipt::create(identity.receipt_path(&root, id, WORKSPACE_PREFIX))?;
         // Persist the owner before allowing any payload to reach this path.
         receipt.file.sync_all()?;
         sync_directory(&root)?;
         sync_directory(profile)?;
-        Ok(Self {
-            id,
-            profile: profile.to_path_buf(),
-            identity,
-            receipt,
-        })
+        Ok((
+            path,
+            Self {
+                id,
+                profile: profile.to_path_buf(),
+                identity,
+                receipt,
+            },
+        ))
     }
 
     pub(crate) fn verify(profile: &Path, id: Uuid, path: &Path) -> io::Result<()> {
@@ -218,8 +232,7 @@ impl WorkspaceIdentity {
 }
 
 fn open_managed_root(profile: &File) -> io::Result<Option<File>> {
-    let name =
-        CString::new(MAC_GROK_MANAGED_WORKSPACES_DIRECTORY).map_err(|_| invalid_receipt())?;
+    let name = managed_directory_name()?;
     let result = open_child_directory(profile, c"GrokRuns").and_then(|runs| {
         if !private_mode(&runs.metadata()?, 0o700) {
             return Err(invalid_receipt());
@@ -234,26 +247,34 @@ fn open_managed_root(profile: &File) -> io::Result<Option<File>> {
     }
 }
 
+fn managed_directory_name() -> io::Result<CString> {
+    CString::new(MAC_GROK_MANAGED_WORKSPACES_DIRECTORY).map_err(|_| invalid_receipt())
+}
+
 fn quarantine_directory(receipts: &File) -> io::Result<File> {
-    if !private_mode(&receipts.metadata()?, 0o700) {
+    let name = CString::new(QUARANTINE_DIRECTORY).map_err(|_| invalid_receipt())?;
+    create_private_child(receipts, &name, false)
+}
+
+fn create_private_child(parent: &File, name: &CStr, exclusive: bool) -> io::Result<File> {
+    if !private_mode(&parent.metadata()?, 0o700) {
         return Err(invalid_receipt());
     }
-    let name = CString::new(QUARANTINE_DIRECTORY).map_err(|_| invalid_receipt())?;
-    let created = unsafe { libc::mkdirat(receipts.as_raw_fd(), name.as_ptr(), 0o700) };
+    let created = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
     if created != 0 {
         let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::AlreadyExists {
+        if exclusive || error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
         }
     }
-    let quarantine = open_child_directory(receipts, &name)?;
-    if !private_mode(&quarantine.metadata()?, 0o700) {
+    let directory = open_child_directory(parent, name)?;
+    if !private_mode(&directory.metadata()?, 0o700) {
         return Err(invalid_receipt());
     }
     if created == 0 {
-        receipts.sync_all()?;
+        parent.sync_all()?;
     }
-    Ok(quarantine)
+    Ok(directory)
 }
 
 fn rename_exclusive(from: &File, source: &CStr, to: &File, target: &CStr) -> io::Result<()> {
@@ -629,18 +650,32 @@ mod tests {
 
     fn quarantine_fixture(profile: &Path) -> (MacGrokWorkspace, PathBuf, File, File) {
         let runs = managed_workspace_root(profile);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&runs)
-            .unwrap();
-        let id = Uuid::new_v4();
-        let workspace = runs.join(id.to_string());
-        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
-        let owner = MacGrokWorkspace::record(profile, id, &workspace).unwrap();
+        let (workspace, owner) = MacGrokWorkspace::create(profile, Uuid::new_v4()).unwrap();
         let receipts = open_directory(&profile.join(RECEIPT_DIRECTORY)).unwrap();
         let quarantine = quarantine_directory(&receipts).unwrap();
         (owner, workspace, open_directory(&runs).unwrap(), quarantine)
+    }
+
+    #[test]
+    fn creating_managed_workspaces_refuses_symlink_parents_without_creating_children() {
+        for managed_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = private_test_profile(&dir);
+            let outside = dir.path().join("unrelated");
+            fs::create_dir(&outside).unwrap();
+            let runs = profile.join("GrokRuns");
+            let alias = if managed_link {
+                DirBuilder::new().mode(0o700).create(&runs).unwrap();
+                managed_workspace_root(&profile)
+            } else {
+                runs
+            };
+            std::os::unix::fs::symlink(&outside, alias).unwrap();
+
+            assert!(MacGrokWorkspace::create(&profile, Uuid::new_v4()).is_err());
+            assert!(fs::read_dir(outside).unwrap().next().is_none());
+            assert!(!profile.join(RECEIPT_DIRECTORY).exists());
+        }
     }
 
     #[test]
@@ -766,25 +801,22 @@ mod tests {
             (id, path)
         };
 
-        let (owned_id, owned) = make_workspace();
-        MacGrokWorkspace::record(&profile, owned_id, &owned).unwrap();
+        let owned_id = Uuid::new_v4();
+        let (owned, _) = MacGrokWorkspace::create(&profile, owned_id).unwrap();
         fs::write(owned.join("prompt.json"), b"private test payload").unwrap();
-        let (staged_id, staged) = make_workspace();
-        MacGrokWorkspace::record(&profile, staged_id, &staged).unwrap();
+        let (staged, _) = MacGrokWorkspace::create(&profile, Uuid::new_v4()).unwrap();
         fs::write(staged.join("freely.md"), b"staged before launch").unwrap();
         let (_, legacy) = make_workspace();
         fs::write(legacy.join("freely.md"), b"unmarked").unwrap();
         std::os::unix::fs::symlink(&legacy, owned.join("outside")).unwrap();
 
-        let (replaced_id, replaced) = make_workspace();
-        MacGrokWorkspace::record(&profile, replaced_id, &replaced).unwrap();
+        let (replaced, _) = MacGrokWorkspace::create(&profile, Uuid::new_v4()).unwrap();
         let moved = runs.join("moved");
         fs::rename(&replaced, moved).unwrap();
         DirBuilder::new().mode(0o700).create(&replaced).unwrap();
         fs::write(replaced.join("personal.txt"), b"preserve").unwrap();
 
-        let (symlink_id, symlink) = make_workspace();
-        MacGrokWorkspace::record(&profile, symlink_id, &symlink).unwrap();
+        let (symlink, _) = MacGrokWorkspace::create(&profile, Uuid::new_v4()).unwrap();
         fs::remove_dir(&symlink).unwrap();
         std::os::unix::fs::symlink(&legacy, &symlink).unwrap();
 

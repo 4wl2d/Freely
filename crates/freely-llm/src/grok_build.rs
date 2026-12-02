@@ -893,6 +893,35 @@ impl GrokBuildRuntime {
     }
 
     fn create_temp_workspace(&self) -> Result<TempDirGuard, GrokBuildError> {
+        let id = Uuid::new_v4();
+        #[cfg(target_os = "macos")]
+        let (path, ownership) = if let Some(gate) = &self.launch_gate {
+            let (path, ownership) = MacGrokWorkspace::create(&gate.profile, id)
+                .map_err(|_| GrokBuildError::RequestFailed)?;
+            (path, Some(ownership))
+        } else {
+            (self.create_workspace_directory(id)?, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let path = self.create_workspace_directory(id)?;
+        let dir = TempDirGuard {
+            path,
+            removal_allowed: true,
+            #[cfg(target_os = "macos")]
+            ownership,
+        };
+        let home = dir.path.join("home");
+        let work = dir.path.join("work");
+        create_subdirectory(&home)?;
+        create_subdirectory(&work)?;
+        write_private_file(
+            &home.join("config.toml"),
+            b"[cli]\nauto_update = false\n[grok_com_config]\ndisable_api_key_auth = true\n",
+        )?;
+        Ok(dir)
+    }
+
+    fn create_workspace_directory(&self, id: Uuid) -> Result<PathBuf, GrokBuildError> {
         let mut root_builder = fs::DirBuilder::new();
         root_builder.recursive(true);
         #[cfg(unix)]
@@ -909,34 +938,12 @@ impl GrokBuildRuntime {
             .temporary_root
             .canonicalize()
             .map_err(|_| GrokBuildError::RequestFailed)?;
-        let id = Uuid::new_v4();
         let dir = root.join(id.to_string());
         #[cfg(target_os = "windows")]
         platform::create_private_dir(&dir)?;
         #[cfg(not(target_os = "windows"))]
         create_subdirectory(&dir)?;
 
-        #[cfg(target_os = "macos")]
-        let ownership = self
-            .launch_gate
-            .as_ref()
-            .map(|gate| MacGrokWorkspace::record(&gate.profile, id, &dir))
-            .transpose()
-            .map_err(|_| GrokBuildError::RequestFailed)?;
-        let dir = TempDirGuard {
-            path: dir,
-            removal_allowed: true,
-            #[cfg(target_os = "macos")]
-            ownership,
-        };
-        let home = dir.path.join("home");
-        let work = dir.path.join("work");
-        create_subdirectory(&home)?;
-        create_subdirectory(&work)?;
-        write_private_file(
-            &home.join("config.toml"),
-            b"[cli]\nauto_update = false\n[grok_com_config]\ndisable_api_key_auth = true\n",
-        )?;
         Ok(dir)
     }
 
