@@ -1081,15 +1081,14 @@ mod tests {
         use freely_storage::{CloudSpeechSettings, DesktopSettings, YandexSpeechKitRegion};
 
         let preparation = Scope::Setup(Box::new(setup::Scope::fixture(None, false)));
+        let mut saved_settings = DesktopSettings::default();
+        saved_settings.cloud_speech = Some(CloudSpeechSettings::new_yandex(
+            YandexSpeechKitRegion::Kazakhstan,
+            "ru-RU".into(),
+            "general:rc".into(),
+        ));
         let cloud = Scope::Setup(Box::new(
-            setup::Scope::fixture(None, false).with_saved_settings(DesktopSettings {
-                cloud_speech: Some(CloudSpeechSettings::new_yandex(
-                    YandexSpeechKitRegion::Kazakhstan,
-                    "ru-RU".into(),
-                    "general:rc".into(),
-                )),
-                ..DesktopSettings::default()
-            }),
+            setup::Scope::fixture(None, false).with_saved_settings(saved_settings),
         ));
         let settings = Scope::Setup(Box::new(setup::Scope::settings_fixture(
             gpui::WindowId::from(0x100000001u64),
