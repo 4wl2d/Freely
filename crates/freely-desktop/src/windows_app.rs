@@ -18,7 +18,6 @@ mod hotkey;
 mod meeting_context;
 mod panel_host;
 mod panel_process;
-mod pending_settings;
 mod presentation;
 mod resident_panel;
 mod screen_context;
@@ -40,6 +39,7 @@ use freely_core::{
 use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
+use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
@@ -56,7 +56,6 @@ use gpui::{
     ScrollHandle, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use meeting_context::{MeetingContext, MeetingContextDraft};
-use pending_settings::PendingSettingsWork;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use session::cloud_consent::SpeechStart;
 use session::{model_bytes, prepare_models, LocalModelPreparation, Meeting, MeetingAnswers};
@@ -1323,11 +1322,11 @@ impl SetupWindow {
         // A ChatGPT renewal may be updating durable credentials. Grok's start
         // only checks the installed client's catalog and can be aborted.
         let abortable = expected.grok_build_answer.is_some();
-        let durable_work = self
-            .desktop
-            .as_ref()
-            .filter(|_| !abortable)
-            .map(|desktop| desktop.pending_settings.track());
+        let Some(desktop) = self.desktop.as_ref() else {
+            return;
+        };
+        let pending_settings = desktop.pending_settings.clone();
+        let durable_work = (!abortable).then(|| pending_settings.track());
         let pending = Arc::new(());
         let job = runtime.spawn(async move {
             let _durable_work = durable_work;
@@ -1358,7 +1357,8 @@ impl SetupWindow {
                 let actor = DesktopChatGptPlan::new(store, vault)?;
                 let session = actor
                     .bind_selected_session(selection, budget.clone())
-                    .await?;
+                    .await?
+                    .with_pending_settings(pending_settings);
                 MeetingAnswers::ChatGpt { session, budget }
             };
             Ok::<_, anyhow::Error>(PreparedPlanStart { expected, answers })

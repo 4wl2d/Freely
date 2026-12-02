@@ -1,4 +1,5 @@
 use super::{refresh_due, DesktopChatGptPlan, DesktopChatGptPlanError};
+use crate::pending_settings::PendingSettingsWork;
 use freely_llm::{
     ChatGptAuthError, ChatGptPlanError, ChatGptPlanProvider, ChatGptPlanStateError, LlmError,
     LlmEventStream, LlmProviding, LlmRequest,
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 /// checks its existing registration and never resolves a different answer route.
 pub struct DesktopChatGptSession {
     route: Arc<SessionRoute>,
+    pending_settings: Option<PendingSettingsWork>,
 }
 
 struct SessionRoute {
@@ -59,7 +61,13 @@ impl DesktopChatGptSession {
                 revised: watch::channel(0).0,
                 renewals: AtomicU64::new(0),
             }),
+            pending_settings: None,
         }
+    }
+
+    pub fn with_pending_settings(mut self, pending_settings: PendingSettingsWork) -> Self {
+        self.pending_settings = Some(pending_settings);
+        self
     }
 }
 
@@ -118,6 +126,17 @@ impl SessionRoute {
     }
 }
 
+fn spawn_preparation<T: Send + 'static>(
+    pending_settings: Option<&PendingSettingsWork>,
+    prepare: impl Future<Output = Result<T, LlmError>> + Send + 'static,
+) -> JoinHandle<Result<T, LlmError>> {
+    let lease = pending_settings.map(PendingSettingsWork::track);
+    tokio::spawn(async move {
+        let _lease = lease;
+        prepare.await
+    })
+}
+
 async fn wait_for_preparation<T>(
     mut revised: watch::Receiver<u64>,
     epoch: u64,
@@ -141,9 +160,11 @@ impl LlmProviding for DesktopChatGptSession {
             let route = self.route.clone();
             let observed_renewals = route.renewals.load(Ordering::Acquire);
             // The answer coordinator polls the opening future under its
-            // generation lock. Vault and catalog work stays on a separate task.
-            let preparation =
-                tokio::spawn(async move { route.prepare(epoch, observed_renewals).await });
+            // generation lock. Register durable work before spawning so
+            // owner retirement can wait even if the answer is cancelled.
+            let preparation = spawn_preparation(self.pending_settings.as_ref(), async move {
+                route.prepare(epoch, observed_renewals).await
+            });
             wait_for_preparation(revised, epoch, preparation).await?;
             let admission = self.route.admission.lock();
             if admission.epoch != epoch || admission.drains != 0 {
@@ -187,22 +208,34 @@ fn session_error(error: DesktopChatGptPlanError) -> LlmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn cancellation_stops_waiting_without_aborting_the_token_transaction() {
+    async fn cancellation_does_not_let_the_owner_retire_during_token_preparation() {
+        let pending_settings = PendingSettingsWork::default();
         let (revised, prior_epoch) = watch::channel(0);
+        let (started, started_receipt) = oneshot::channel();
         let (finish, finishing) = oneshot::channel();
         let (committed, commit_receipt) = oneshot::channel();
-        let preparation = tokio::spawn(async move {
+        let preparation = spawn_preparation(Some(&pending_settings), async move {
+            started.send(()).unwrap();
             finishing.await.unwrap();
-            let _ = committed.send(());
+            committed.send(()).unwrap();
             Ok(42_u8)
         });
+        assert!(!pending_settings.is_idle());
         let waiting = tokio::spawn(wait_for_preparation(prior_epoch, 0, preparation));
+        started_receipt.await.unwrap();
         revised.send_replace(1);
         assert_eq!(waiting.await.unwrap(), Err(LlmError::Cancelled));
+        let mut settling = std::pin::pin!(pending_settings.settle());
+        assert!(tokio::time::timeout(Duration::ZERO, &mut settling)
+            .await
+            .is_err());
         finish.send(()).unwrap();
         commit_receipt.await.unwrap();
+        settling.await;
+        assert!(pending_settings.is_idle());
     }
 }

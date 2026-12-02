@@ -1,9 +1,9 @@
-//! Tasks that own durable Desktop writes independently of their GPUI editor.
+//! Tracks durable Desktop writes that can outlive their UI or meeting.
 
 use tokio::sync::watch;
 
 #[derive(Clone)]
-pub(super) struct PendingSettingsWork(watch::Sender<usize>);
+pub struct PendingSettingsWork(watch::Sender<usize>);
 
 impl Default for PendingSettingsWork {
     fn default() -> Self {
@@ -11,19 +11,19 @@ impl Default for PendingSettingsWork {
     }
 }
 
-pub(super) struct SettingsWorkLease(watch::Sender<usize>);
+pub struct SettingsWorkLease(watch::Sender<usize>);
 
 impl PendingSettingsWork {
-    pub(super) fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool {
         *self.0.borrow() == 0
     }
 
-    pub(super) fn track(&self) -> SettingsWorkLease {
+    pub fn track(&self) -> SettingsWorkLease {
         self.0.send_modify(|pending| *pending += 1);
         SettingsWorkLease(self.0.clone())
     }
 
-    pub(super) async fn settle(&self) {
+    pub async fn settle(&self) {
         let mut pending = self.0.subscribe();
         let _ = pending.wait_for(|pending| *pending == 0).await;
     }
