@@ -18,14 +18,15 @@ use freely_mac_host::local::{
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
-    CustomAnswerSettingsUpdate, GrokBuildSettingsEvent, GrokBuildSettingsOutput, HintShortcutError,
-    HintShortcutState, LocalAnswerSettingsUpdate, MeetingContextSave, MeetingContextSaveFailure,
-    MeetingContextSettings, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
-    MeetingQuickAction, MeetingStart, MeetingStartContext, MeetingStartId, MeetingSystemAudio,
-    PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot, PassiveFocusReport,
-    PresentationAction, PresentationFailure, PresentationReply, PresentationRequest, Route,
-    ScreenContextAction, ScreenContextFailure, ScreenContextReply, SessionCommand, SessionEvent,
-    SessionSnapshot, ShellAction, TextSizeError, TranscriptExportError, PANEL_OPACITY_CHOICES,
+    CustomAnswerSettingsUpdate, DisplayShareRecovery, GrokBuildSettingsEvent,
+    GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LocalAnswerSettingsUpdate,
+    MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
+    MeetingMicrophone, MeetingPreparation, MeetingQuickAction, MeetingStart, MeetingStartContext,
+    MeetingStartId, MeetingSystemAudio, PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot,
+    PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
+    PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
+    SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TextSizeError,
+    TranscriptExportError, PANEL_OPACITY_CHOICES,
 };
 use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
@@ -36,7 +37,7 @@ use freely_storage::{
 };
 use grok_build_settings::GrokBuildSetup;
 use hint_shortcut::{desktop_shortcuts, save_hint_shortcut};
-use quartz::Hotkeys;
+use quartz::{Hotkeys, RecoveryKey, RecoveryMode};
 use run_loop::RunLoopWake;
 use state::{DisplayShare, ShellState};
 use std::collections::VecDeque;
@@ -58,6 +59,7 @@ const CONNECTION_SETTINGS_UNCONFIRMED: &str =
 enum Event {
     Request(Request, UnixStream),
     Hotkey(HotkeyAction),
+    DisplayShareRecoveryKey(RecoveryMode, RecoveryKey),
     Panel(u32, PanelEvent),
     Session(u32, SessionEvent),
     ChatGptSettings(u32, ChatGptSettingsEvent),
@@ -93,6 +95,12 @@ enum DiagnosticsResponse {
     Result(DiagnosticsReply),
 }
 
+#[derive(Default)]
+struct DisplayShareRecoveryCheck {
+    unlock_tested: bool,
+    show_tested: bool,
+}
+
 struct Panel {
     process: Helper<PanelCommand>,
     revision: u64,
@@ -102,6 +110,8 @@ struct Panel {
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     text_size_result: Option<Result<u8, TextSizeError>>,
     display_share_failed: bool,
+    recovery_check: Option<DisplayShareRecoveryCheck>,
+    recovery_status_sent: Option<DisplayShareRecovery>,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
     last_diagnostics_request: u64,
@@ -313,6 +323,7 @@ impl Host {
                     self.action(action);
                 }
             }
+            Event::DisplayShareRecoveryKey(mode, key) => self.display_share_recovery_key(mode, key),
             Event::Panel(pid, event) => self.panel_event(pid, event),
             Event::Session(pid, event) => self.session_event(pid, event),
             Event::ChatGptSettings(pid, event) => self.chatgpt_settings_event(pid, event),
@@ -371,6 +382,10 @@ impl Host {
     }
 
     fn set_hotkeys(&mut self, enabled: bool) {
+        if !enabled && self.shell.display_share() != DisplayShare::Inactive {
+            self.error = Some("Keep recovery shortcuts enabled until Freely is shown again".into());
+            return;
+        }
         if enabled && self.shell.display_share() == DisplayShare::Active {
             self.error = Some("End display sharing before requesting hotkey access".into());
             return;
@@ -408,6 +423,40 @@ impl Host {
                 .set_display_share(DisplayShare::AwaitingShow)
                 .err()
                 .map(|error| format!("Freely display-share unlock: {error}"));
+        }
+    }
+
+    fn display_share_recovery_key(&mut self, mode: RecoveryMode, key: RecoveryKey) {
+        if self.quitting || !DESKTOP_RELEASE || !self.hotkeys.recovery_available() {
+            return;
+        }
+        match (mode, self.shell.display_share(), key) {
+            (RecoveryMode::Checking(revision), DisplayShare::Inactive, key)
+                if self.desired_visible && revision == self.revision =>
+            {
+                if let Some(check) = self
+                    .panel
+                    .as_mut()
+                    .filter(|panel| {
+                        panel.revision == revision && panel.visible && panel.closing.is_none()
+                    })
+                    .and_then(|panel| panel.recovery_check.as_mut())
+                {
+                    match key {
+                        RecoveryKey::Unlock => check.unlock_tested = true,
+                        RecoveryKey::Show => check.show_tested = true,
+                    }
+                }
+            }
+            (RecoveryMode::Locked, DisplayShare::Active, RecoveryKey::Unlock)
+                if self.display_share_pending_reason().is_none() =>
+            {
+                self.end_display_share();
+            }
+            (RecoveryMode::AwaitingShow, DisplayShare::AwaitingShow, RecoveryKey::Show) => {
+                self.action(ShellAction::Show);
+            }
+            _ => {}
         }
     }
 
@@ -951,6 +1000,17 @@ impl Host {
         }
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::TestDisplayShareRecovery { revision, enabled }
+                if DESKTOP_RELEASE
+                    && self.desired_visible
+                    && panel.visible
+                    && panel.revision == revision
+                    && self.revision == revision
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive =>
+            {
+                panel.recovery_check = enabled.then(DisplayShareRecoveryCheck::default);
+            }
             PanelEvent::PrepareDisplayShare { revision }
                 if DESKTOP_RELEASE
                     && self.desired_visible
@@ -960,7 +1020,12 @@ impl Host {
                     && !self.quitting
                     && self.shell.display_share() == DisplayShare::Inactive =>
             {
-                if !self.begin_display_share() {
+                let verified = panel
+                    .recovery_check
+                    .as_ref()
+                    .is_some_and(|check| check.unlock_tested && check.show_tested)
+                    && self.hotkeys.recovery_available();
+                if !verified || !self.begin_display_share() {
                     if let Some(panel) = &mut self.panel {
                         panel.display_share_failed = true;
                     }
@@ -1323,6 +1388,29 @@ impl Host {
     fn reconcile(&mut self) -> io::Result<()> {
         self.hotkeys.refresh();
         self.reap()?;
+        let recovery_mode = if DESKTOP_RELEASE && !self.quitting {
+            match self.shell.display_share() {
+                DisplayShare::Active => RecoveryMode::Locked,
+                DisplayShare::AwaitingShow => RecoveryMode::AwaitingShow,
+                DisplayShare::Inactive => self
+                    .panel
+                    .as_ref()
+                    .filter(|panel| {
+                        self.desired_visible
+                            && panel.visible
+                            && panel.closing.is_none()
+                            && panel.revision == self.revision
+                            && panel.recovery_check.is_some()
+                    })
+                    .map_or(RecoveryMode::Inactive, |panel| {
+                        RecoveryMode::Checking(panel.revision)
+                    }),
+            }
+        } else {
+            RecoveryMode::Inactive
+        };
+        self.hotkeys.set_recovery_mode(recovery_mode);
+        let shortcuts_available = self.hotkeys.recovery_available();
         self.reconcile_chatgpt_settings();
         self.reconcile_grok_build_settings();
         if self.start_session
@@ -1473,6 +1561,32 @@ impl Host {
                 }
             }
             if panel.closing.is_none() {
+                if DESKTOP_RELEASE
+                    && panel.visible
+                    && self.shell.display_share() == DisplayShare::Inactive
+                {
+                    if !shortcuts_available && panel.recovery_check.is_some() {
+                        panel.recovery_check = Some(DisplayShareRecoveryCheck::default());
+                    }
+                    let check = panel.recovery_check.as_ref();
+                    let status = DisplayShareRecovery {
+                        shortcuts_available,
+                        checking: check.is_some(),
+                        unlock_tested: check.is_some_and(|check| check.unlock_tested),
+                        show_tested: check.is_some_and(|check| check.show_tested),
+                    };
+                    if panel.recovery_status_sent != Some(status)
+                        && panel
+                            .process
+                            .send(PanelCommand::DisplayShareRecovery {
+                                revision: panel.revision,
+                                status,
+                            })
+                            .unwrap_or(true)
+                    {
+                        panel.recovery_status_sent = Some(status);
+                    }
+                }
                 if panel.display_share_failed
                     && panel.visible
                     && self.shell.display_share() == DisplayShare::Inactive
@@ -1805,6 +1919,8 @@ impl Host {
             panel_opacity_result: None,
             text_size_result: None,
             display_share_failed: false,
+            recovery_check: None,
+            recovery_status_sent: None,
             closing: None,
             export_failure: None,
             last_diagnostics_request: 0,

@@ -33,6 +33,8 @@ pub(super) enum SharingPreparation {
 pub(super) enum SettingsControl {
     Select(WindowId, SettingsSection),
     HideForSharing(WindowId),
+    TestPrivacyRecovery(WindowId),
+    EnablePrivacyRecovery(WindowId),
 }
 
 impl SettingsControl {
@@ -40,6 +42,8 @@ impl SettingsControl {
         match self {
             Self::Select(id, section) => Message::SelectSettingsSection(id, section),
             Self::HideForSharing(id) => Message::PrepareDisplayShare(id),
+            Self::TestPrivacyRecovery(id) => Message::TestDisplayShareRecovery(id),
+            Self::EnablePrivacyRecovery(id) => Message::EnableDisplayShareRecovery(id),
         }
     }
 }
@@ -205,6 +209,9 @@ impl SettingsWindow {
             view.cancel_settings_diagnostics(id);
             view.settings = None;
             view.hint_shortcut.open = false;
+            view.display_share_recovery.checking = false;
+            view.display_share_recovery.unlock_tested = false;
+            view.display_share_recovery.show_tested = false;
             window.remove_window();
             cx.notify();
         })?;

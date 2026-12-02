@@ -13,7 +13,7 @@ pub use diagnostics::*;
 use freely_storage::{
     ApiAnswerSettings, AudioPreferences, ChatGptPlanAnswerSettings, CloudSpeechSettings,
     CustomAnswerSettings, DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
-    PanelGeometry, DEFAULT_TEXT_SIZE_PERCENT,
+    PanelGeometry, ShortcutChord, ShortcutKey, ShortcutModifiers, DEFAULT_TEXT_SIZE_PERCENT,
 };
 pub use grok_build_settings::*;
 pub use hint_shortcut::*;
@@ -361,6 +361,29 @@ pub enum ShellAction {
     TogglePin,
 }
 
+const DISPLAY_SHARE_MODIFIERS: ShortcutModifiers = ShortcutModifiers::CONTROL
+    .union(ShortcutModifiers::OPTION)
+    .union(ShortcutModifiers::COMMAND);
+
+pub const DISPLAY_SHARE_UNLOCK_SHORTCUT: ShortcutChord =
+    ShortcutChord::from_key(ShortcutKey::U, DISPLAY_SHARE_MODIFIERS);
+pub const DISPLAY_SHARE_SHOW_SHORTCUT: ShortcutChord =
+    ShortcutChord::from_key(ShortcutKey::O, DISPLAY_SHARE_MODIFIERS);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayShareRecovery {
+    pub shortcuts_available: bool,
+    pub checking: bool,
+    pub unlock_tested: bool,
+    pub show_tested: bool,
+}
+
+impl DisplayShareRecovery {
+    pub fn verified(self) -> bool {
+        self.shortcuts_available && self.checking && self.unlock_tested && self.show_tested
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelCommand {
@@ -403,6 +426,10 @@ pub enum PanelCommand {
     },
     DisplaySharePreparationFailed {
         revision: u64,
+    },
+    DisplayShareRecovery {
+        revision: u64,
+        status: DisplayShareRecovery,
     },
     Hide {
         revision: u64,
@@ -459,6 +486,10 @@ pub enum PanelEvent {
     MovedCompactPanel(PanelGeometry),
     PrepareDisplayShare {
         revision: u64,
+    },
+    TestDisplayShareRecovery {
+        revision: u64,
+        enabled: bool,
     },
     Action(ShellAction),
     StartPrepared(MeetingStart),

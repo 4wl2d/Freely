@@ -117,6 +117,8 @@ pub enum Message {
     CloseSettingsWindow(WindowId),
     SelectSettingsSection(WindowId, SettingsSection),
     PrepareDisplayShare(WindowId),
+    TestDisplayShareRecovery(WindowId),
+    EnableDisplayShareRecovery(WindowId),
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     DownloadModel,
@@ -451,7 +453,7 @@ async fn serve(
             }
             Message::SetAppearanceSettingsOpen(false) => {
                 if window.update(cx, |view, _, _| view.can_close_settings())?
-                    && close_settings(&mut settings, cx, &export_dialog)?
+                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
                 {
                     panel.show()?;
                 }
@@ -461,7 +463,7 @@ async fn serve(
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id)
                     && window.update(cx, |view, _, _| view.can_close_settings())?
-                    && close_settings(&mut settings, cx, &export_dialog)?
+                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
                 {
                     panel.show()?;
                 }
@@ -472,26 +474,90 @@ async fn serve(
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
-                window.update(cx, |view, _, cx| {
+                let leave_privacy = window.update(cx, |view, _, cx| {
                     if view.diagnostics_in_progress() {
-                        return;
+                        return false;
                     }
                     if let Some(settings) = &mut view.settings {
                         if settings.id == id && settings.sharing != SharingPreparation::Pending {
+                            let leave_privacy = settings.section == SettingsSection::Privacy
+                                && section != SettingsSection::Privacy;
                             settings.section = section;
+                            if leave_privacy {
+                                view.display_share_recovery.checking = false;
+                                view.display_share_recovery.unlock_tested = false;
+                                view.display_share_recovery.show_tested = false;
+                            }
                             cx.notify();
+                            return leave_privacy;
                         }
                     }
+                    false
                 })?;
+                if leave_privacy {
+                    publish(&PanelEvent::TestDisplayShareRecovery {
+                        revision: initial.revision,
+                        enabled: false,
+                    })?;
+                }
             }
             Message::SelectSettingsSection(_, _) => {}
+            Message::TestDisplayShareRecovery(id)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                if window.update(cx, |view, _, _| {
+                    !view.session_running
+                        && view.settings.as_ref().is_some_and(|settings| {
+                            settings.id == id
+                                && settings.section == SettingsSection::Privacy
+                                && settings.sharing != SharingPreparation::Pending
+                        })
+                })? {
+                    publish(&PanelEvent::TestDisplayShareRecovery {
+                        revision: initial.revision,
+                        enabled: true,
+                    })?;
+                }
+            }
+            Message::TestDisplayShareRecovery(_) => {}
+            Message::EnableDisplayShareRecovery(id)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                if window.update(cx, |view, _, _| {
+                    !view.session_running
+                        && view.display_share_recovery.checking
+                        && view.settings.as_ref().is_some_and(|settings| {
+                            settings.id == id
+                                && settings.section == SettingsSection::Privacy
+                                && settings.sharing != SharingPreparation::Pending
+                        })
+                })? {
+                    publish(&PanelEvent::Action(ShellAction::EnableShortcuts))?;
+                }
+            }
+            Message::EnableDisplayShareRecovery(_) => {}
+            Message::Command(PanelCommand::DisplayShareRecovery { revision, status })
+                if revision == initial.revision =>
+            {
+                window.update(cx, |view, _, cx| {
+                    view.display_share_recovery = status;
+                    cx.notify();
+                })?;
+            }
             Message::PrepareDisplayShare(id)
                 if settings
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 let accepted = window.update(cx, |view, _, cx| {
-                    if view.session_running || view.diagnostics_in_progress() {
+                    if view.session_running
+                        || view.diagnostics_in_progress()
+                        || !view.display_share_recovery.verified()
+                    {
                         return false;
                     }
                     let Some(settings) = view.settings.as_mut().filter(|settings| {
@@ -556,11 +622,11 @@ async fn serve(
             Message::Command(PanelCommand::RevealPrimary { revision })
                 if revision == initial.revision =>
             {
-                close_settings(&mut settings, cx, &export_dialog)?;
+                close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
                 panel.show()?;
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
-                close_settings(&mut settings, cx, &export_dialog)?;
+                close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
                 let completed_compact_drag = placement.finish_drag(&panel.window);
                 ensure!(
                     export_dialog.cancel(),
@@ -703,7 +769,9 @@ async fn serve(
                 })?;
             }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
-                if running && !session_running && close_settings(&mut settings, cx, &export_dialog)?
+                if running
+                    && !session_running
+                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
                 {
                     panel.show()?;
                 }
@@ -1728,7 +1796,7 @@ async fn serve(
             Message::SubmitDraft => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
-                close_settings(&mut settings, cx, &export_dialog)?;
+                close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
                 ensure!(
                     export_dialog.cancel(),
                     "the save sheet remained visible after the host closed"
@@ -1777,6 +1845,7 @@ fn close_settings(
     settings: &mut Option<SettingsWindow>,
     cx: &mut AsyncApp,
     export_dialog: &ExportDialog,
+    revision: u64,
 ) -> anyhow::Result<bool> {
     if let Some(settings) = settings.take() {
         ensure!(
@@ -1784,6 +1853,11 @@ fn close_settings(
             "the settings save sheet remained visible"
         );
         settings.close(cx)?;
+        // ParentClosed can race cancellation. Always close the native window first.
+        let _ = publish(&PanelEvent::TestDisplayShareRecovery {
+            revision,
+            enabled: false,
+        });
         return Ok(true);
     }
     Ok(false)

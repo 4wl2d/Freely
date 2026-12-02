@@ -1,6 +1,9 @@
 use super::{Event, EventSender};
 use freely_mac_host::local::{HotkeyStatus, HotkeyTapStatus};
-use freely_mac_host::protocol::{HintShortcutAvailability, HintShortcutState, ShellAction};
+use freely_mac_host::protocol::{
+    HintShortcutAvailability, HintShortcutState, ShellAction, DISPLAY_SHARE_SHOW_SHORTCUT,
+    DISPLAY_SHARE_UNLOCK_SHORTCUT,
+};
 use freely_storage::{HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutModifiers};
 use objc2_core_foundation::{
     kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
@@ -20,6 +23,36 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 const KEYBOARD_EVENTS: u64 = (1 << CGEventType::KeyDown.0) | (1 << CGEventType::KeyUp.0);
 const DUPLICATE_BINDING: i32 = -9878;
 const UNAVAILABLE_BINDING: i32 = -9868;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryMode {
+    Inactive,
+    Checking(u64),
+    Locked,
+    AwaitingShow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryKey {
+    Unlock,
+    Show,
+}
+
+impl RecoveryMode {
+    fn key(self, chord: ShortcutChord) -> Option<RecoveryKey> {
+        if matches!(self, Self::Checking(_) | Self::Locked)
+            && chord == DISPLAY_SHARE_UNLOCK_SHORTCUT
+        {
+            return Some(RecoveryKey::Unlock);
+        }
+        if matches!(self, Self::Checking(_) | Self::AwaitingShow)
+            && chord == DISPLAY_SHARE_SHOW_SHORTCUT
+        {
+            return Some(RecoveryKey::Show);
+        }
+        None
+    }
+}
 
 struct Binding {
     action: HotkeyAction,
@@ -81,6 +114,10 @@ impl Keyboard {
         }
     }
 
+    fn has_consumed_key(&self) -> bool {
+        self.consumed.iter().any(Cell::get)
+    }
+
     fn key_down(
         &self,
         key_code: u32,
@@ -110,12 +147,30 @@ impl Keyboard {
             .get(key_code as usize)
             .is_some_and(|consumed| consumed.replace(false))
     }
+
+    fn recovery_key_down(
+        &self,
+        key_code: u32,
+        repeat: bool,
+        dispatch: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(consumed) = self.consumed.get(key_code as usize) else {
+            return false;
+        };
+        if repeat {
+            return consumed.get();
+        }
+        let accepted = dispatch();
+        consumed.set(accepted);
+        accepted
+    }
 }
 
 struct Context {
     events: EventSender,
     keyboard: Keyboard,
     hint_available: Cell<bool>,
+    recovery: Cell<RecoveryMode>,
     disabled: Cell<Option<CGEventType>>,
 }
 
@@ -188,12 +243,22 @@ unsafe extern "C-unwind" fn input(
             let modifiers = shortcut_modifiers(CGEvent::flags(event_ref));
             let repeat =
                 CGEvent::integer_value_field(event_ref, CGEventField::KeyboardEventAutorepeat) != 0;
-            context
-                .keyboard
-                .key_down(key_code, modifiers, repeat, |action| {
-                    (action != HotkeyAction::AnswerNow || context.hint_available.get())
-                        && context.events.send(Event::Hotkey(action)).is_ok()
+            let recovery = context.recovery.get();
+            if let Some(key) = recovery.key(ShortcutChord::new(key_code, modifiers)) {
+                context.keyboard.recovery_key_down(key_code, repeat, || {
+                    context
+                        .events
+                        .send(Event::DisplayShareRecoveryKey(recovery, key))
+                        .is_ok()
                 })
+            } else {
+                context
+                    .keyboard
+                    .key_down(key_code, modifiers, repeat, |action| {
+                        (action != HotkeyAction::AnswerNow || context.hint_available.get())
+                            && context.events.send(Event::Hotkey(action)).is_ok()
+                    })
+            }
         }
         CGEventType::KeyUp => context.keyboard.key_up(key_code),
         _ => false,
@@ -235,6 +300,7 @@ impl Hotkeys {
                 events,
                 keyboard: Keyboard::new(bindings),
                 hint_available: Cell::new(!freely_mac_host::local::DESKTOP_RELEASE),
+                recovery: Cell::new(RecoveryMode::Inactive),
                 disabled: Cell::new(None),
             }),
             requested: enabled,
@@ -253,7 +319,7 @@ impl Hotkeys {
         self.context.disabled.set(None);
         // An active tap uses PostEvent authorization, listed under Accessibility
         // on macOS versions that group it with Accessibility. The callback never posts events.
-        if self.context.keyboard.has_bindings() && !CGPreflightPostEventAccess() {
+        if self.needs_tap() && !CGPreflightPostEventAccess() {
             self.detach();
             CGRequestPostEventAccess();
         } else if !self.tap.as_ref().is_some_and(Tap::enabled) {
@@ -327,6 +393,21 @@ impl Hotkeys {
         self.context.hint_available.set(available);
     }
 
+    pub(super) fn set_recovery_mode(&mut self, mode: RecoveryMode) {
+        if self.context.recovery.replace(mode) != mode && self.requested {
+            self.update_tap();
+        }
+    }
+
+    pub(super) fn recovery_available(&self) -> bool {
+        self.requested && self.tap.as_ref().is_some_and(Tap::enabled)
+    }
+
+    fn needs_tap(&self) -> bool {
+        self.context.keyboard.has_bindings()
+            || self.context.recovery.get() != RecoveryMode::Inactive
+    }
+
     pub fn replace_bindings(&mut self, bindings: &[ShortcutBinding]) {
         // The callback and owner share the main run loop. Keep its key-up tracking
         // and installed tap when only the configured chords change.
@@ -355,7 +436,16 @@ impl Hotkeys {
     }
 
     fn update_tap(&mut self) {
-        if !self.context.keyboard.has_bindings() {
+        if !self.needs_tap() {
+            // Keep the last consumed key's release paired with its key-down,
+            // even if Show just turned off the last configured chord.
+            if self.tap.as_ref().is_some_and(Tap::enabled)
+                && self.context.keyboard.has_consumed_key()
+            {
+                self.next_refresh = Some(Instant::now() + HEALTH_INTERVAL);
+                return;
+            }
+            self.detach();
             self.reason = Some("no_available_shortcuts");
             self.next_refresh = None;
             return;
@@ -374,7 +464,12 @@ impl Hotkeys {
         if disabled == Some(CGEventType::TapDisabledByUserInput) {
             self.detach();
             self.reason = Some("event_tap_disabled_by_user_input");
-            self.next_refresh = None;
+            if !matches!(
+                self.context.recovery.get(),
+                RecoveryMode::Locked | RecoveryMode::AwaitingShow
+            ) {
+                self.next_refresh = None;
+            }
             return;
         }
         if let Some(tap) = &self.tap {
@@ -432,6 +527,36 @@ mod tests {
             action,
             chord: Some(ShortcutChord::new(CODE, shortcut_modifiers(FLAGS))),
         }
+    }
+
+    #[test]
+    fn recovery_routes_only_the_key_allowed_by_each_lock_stage() {
+        let unlock = DISPLAY_SHARE_UNLOCK_SHORTCUT;
+        let show = DISPLAY_SHARE_SHOW_SHORTCUT;
+        assert_eq!(RecoveryMode::Inactive.key(unlock), None);
+        assert_eq!(RecoveryMode::Inactive.key(show), None);
+        assert_eq!(
+            RecoveryMode::Checking(4).key(unlock),
+            Some(RecoveryKey::Unlock)
+        );
+        assert_eq!(RecoveryMode::Checking(4).key(show), Some(RecoveryKey::Show));
+        assert_eq!(RecoveryMode::Locked.key(unlock), Some(RecoveryKey::Unlock));
+        assert_eq!(RecoveryMode::Locked.key(show), None);
+        assert_eq!(RecoveryMode::AwaitingShow.key(unlock), None);
+        assert_eq!(
+            RecoveryMode::AwaitingShow.key(show),
+            Some(RecoveryKey::Show)
+        );
+    }
+
+    #[test]
+    fn recovery_consumes_a_single_press_until_the_key_is_released() {
+        let keyboard = Keyboard::new(&[]);
+        let code = DISPLAY_SHARE_UNLOCK_SHORTCUT.key_code;
+        assert!(keyboard.recovery_key_down(code, false, || true));
+        assert!(keyboard.recovery_key_down(code, true, || panic!("repeat dispatched")));
+        assert!(keyboard.key_up(code));
+        assert!(!keyboard.key_up(code));
     }
 
     #[test]

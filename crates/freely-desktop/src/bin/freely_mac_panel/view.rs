@@ -39,7 +39,8 @@ use freely_mac_host::protocol::{
     TranscriptExportError, TranscriptExportFormat,
 };
 use freely_mac_host::protocol::{
-    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, MeetingAudioSource,
+    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, DisplayShareRecovery,
+    MeetingAudioSource, DISPLAY_SHARE_SHOW_SHORTCUT, DISPLAY_SHARE_UNLOCK_SHORTCUT,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
@@ -107,6 +108,7 @@ pub struct PanelView {
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub(super) settings: Option<SettingsSurface>,
     pub(super) settings_error: bool,
+    pub(super) display_share_recovery: DisplayShareRecovery,
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
@@ -169,6 +171,7 @@ impl PanelView {
             accessibility: None,
             settings: None,
             settings_error: false,
+            display_share_recovery: DisplayShareRecovery::default(),
             route: snapshot.route,
             session,
             session_running,
@@ -1104,10 +1107,37 @@ impl PanelView {
                 })
             }
             SettingsSection::Privacy => {
+                let recovery = self.display_share_recovery;
+                let unlock = DISPLAY_SHARE_UNLOCK_SHORTCUT.label();
+                let show = DISPLAY_SHARE_SHOW_SHORTCUT.label();
+                let recovery_text = match language {
+                    MeetingLanguage::English => format!(
+                        "After sharing, press {unlock} to unlock Freely. Then press {show} to show its windows."
+                    ),
+                    MeetingLanguage::Russian => format!(
+                        "После показа нажмите {unlock}, чтобы снять блокировку Freely. Затем нажмите {show}, чтобы открыть его окна."
+                    ),
+                };
                 let status = match settings.sharing {
+                    SharingPreparation::Available if recovery.verified() => tr(
+                        "Both recovery shortcuts work. You can now hide Freely.",
+                        "Оба сочетания проверены. Теперь можно скрыть Freely.",
+                    ),
+                    SharingPreparation::Available
+                        if recovery.checking && recovery.shortcuts_available =>
+                    {
+                        tr(
+                            "Press both shortcuts now to test them.",
+                            "Нажмите оба сочетания, чтобы проверить их.",
+                        )
+                    }
+                    SharingPreparation::Available if recovery.checking => tr(
+                        "Enable Freely shortcuts in macOS to verify recovery.",
+                        "Разрешите горячие клавиши Freely в macOS, чтобы проверить возврат.",
+                    ),
                     SharingPreparation::Available => tr(
-                        "Hide all Freely windows before sharing your entire display. To restore them, end the Freely display sharing lock and explicitly show Freely.",
-                        "Перед показом всего экрана скройте все окна Freely. Чтобы вернуть их, завершите блокировку показа в Freely и явно откройте приложение.",
+                        "Test the recovery shortcuts before hiding Freely.",
+                        "Проверьте сочетания для возврата, прежде чем скрывать Freely.",
                     ),
                     SharingPreparation::Pending => tr("Hiding Freely…", "Скрываем Freely…"),
                     SharingPreparation::Failed => tr(
@@ -1127,25 +1157,54 @@ impl PanelView {
                                     row.child(frame.marker(
                                         Target::SettingsPrivacyStatus,
                                         status.into(),
-                                        Some(status.into()),
+                                        Some(format!("{status} {recovery_text}")),
                                     ))
                                 })
                                 .child(status),
                         )
-                        .when(settings.sharing != SharingPreparation::Pending, |pane| {
-                            pane.child(div().flex().child(settings_control(
-                                "settings-hide-for-sharing",
-                                tr(
-                                    "Hide Freely for display sharing",
-                                    "Скрыть Freely для показа экрана",
-                                ),
+                        .child(recovery_text)
+                        .when(recovery.checking && !recovery.shortcuts_available, |pane| {
+                            pane.child(settings_control(
+                                "settings-enable-sharing-recovery",
+                                tr("Enable shortcuts", "Включить горячие клавиши"),
                                 false,
-                                Some(SettingsControl::HideForSharing(id)),
-                                Target::SettingsHideForSharing,
+                                Some(SettingsControl::EnablePrivacyRecovery(id)),
+                                Target::SettingsEnablePrivacyRecovery,
                                 frame.as_ref(),
                                 cx,
-                            )))
-                        }),
+                            ))
+                        })
+                        .when(!recovery.checking, |pane| {
+                            pane.child(settings_control(
+                                "settings-test-sharing-recovery",
+                                tr(
+                                    "Test recovery shortcuts",
+                                    "Проверить сочетания для возврата",
+                                ),
+                                false,
+                                Some(SettingsControl::TestPrivacyRecovery(id)),
+                                Target::SettingsTestPrivacyRecovery,
+                                frame.as_ref(),
+                                cx,
+                            ))
+                        })
+                        .when(
+                            recovery.verified() && settings.sharing != SharingPreparation::Pending,
+                            |pane| {
+                                pane.child(div().flex().child(settings_control(
+                                    "settings-hide-for-sharing",
+                                    tr(
+                                        "Hide Freely for display sharing",
+                                        "Скрыть Freely для показа экрана",
+                                    ),
+                                    false,
+                                    Some(SettingsControl::HideForSharing(id)),
+                                    Target::SettingsHideForSharing,
+                                    frame.as_ref(),
+                                    cx,
+                                )))
+                            },
+                        ),
                 )
             }
             SettingsSection::Diagnostics => layout
