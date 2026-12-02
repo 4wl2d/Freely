@@ -6,7 +6,7 @@ use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
-use crate::settings_window::SettingsWindow;
+use crate::settings_window::{SettingsSection, SettingsWindow, SharingPreparation};
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
 };
@@ -18,9 +18,9 @@ use crate::view::grok_build_settings::{
 use crate::view::meeting_context::Action as MeetingContextAction;
 use crate::view::presentation::Action as PresentationPickerAction;
 use crate::view::screen_context::Action as ScreenPickerAction;
-use crate::view::{PanelView, SavedConnections, UpdateNotice};
+use crate::view::{DiagnosticsOrigin, PanelView, SavedConnections, UpdateNotice};
 use crate::welcome::{self, SetupPage};
-use anyhow::{bail, Context as _};
+use anyhow::{bail, ensure, Context as _};
 use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
@@ -115,6 +115,8 @@ pub enum Message {
     },
     SetAppearanceSettingsOpen(bool),
     CloseSettingsWindow(WindowId),
+    SelectSettingsSection(WindowId, SettingsSection),
+    PrepareDisplayShare(WindowId),
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     DownloadModel,
@@ -133,7 +135,7 @@ pub enum Message {
     CloudSpeechFinished(u64, CloudSpeechFinished),
     ChooseTranscriptExport(ExportDocument, TranscriptExportFormat),
     TranscriptDestination(Result<Option<TranscriptExport>, TranscriptExportError>),
-    ChooseDiagnostics,
+    ChooseDiagnostics(DiagnosticsOrigin),
     DiagnosticsDestination {
         request_id: u64,
         result: Result<Option<String>, TranscriptExportError>,
@@ -448,8 +450,8 @@ async fn serve(
                 }
             }
             Message::SetAppearanceSettingsOpen(false) => {
-                if !window.update(cx, |view, _, _| view.text_size.saving)?
-                    && close_settings(&mut settings, cx)?
+                if window.update(cx, |view, _, _| view.can_close_settings())?
+                    && close_settings(&mut settings, cx, &export_dialog)?
                 {
                     panel.show()?;
                 }
@@ -458,13 +460,70 @@ async fn serve(
                 if settings
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id)
-                    && !window.update(cx, |view, _, _| view.text_size.saving)?
-                    && close_settings(&mut settings, cx)?
+                    && window.update(cx, |view, _, _| view.can_close_settings())?
+                    && close_settings(&mut settings, cx, &export_dialog)?
                 {
                     panel.show()?;
                 }
             }
             Message::SetAppearanceSettingsOpen(_) => {}
+            Message::SelectSettingsSection(id, section)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                window.update(cx, |view, _, cx| {
+                    if view.diagnostics_in_progress() {
+                        return;
+                    }
+                    if let Some(settings) = &mut view.settings {
+                        if settings.id == id && settings.sharing != SharingPreparation::Pending {
+                            settings.section = section;
+                            cx.notify();
+                        }
+                    }
+                })?;
+            }
+            Message::SelectSettingsSection(_, _) => {}
+            Message::PrepareDisplayShare(id)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                let accepted = window.update(cx, |view, _, cx| {
+                    if view.session_running || view.diagnostics_in_progress() {
+                        return false;
+                    }
+                    let Some(settings) = view.settings.as_mut().filter(|settings| {
+                        settings.id == id
+                            && settings.section == SettingsSection::Privacy
+                            && settings.sharing != SharingPreparation::Pending
+                    }) else {
+                        return false;
+                    };
+                    settings.sharing = SharingPreparation::Pending;
+                    cx.notify();
+                    true
+                })?;
+                if accepted {
+                    publish(&PanelEvent::PrepareDisplayShare {
+                        revision: initial.revision,
+                    })?;
+                }
+            }
+            Message::PrepareDisplayShare(_) => {}
+            Message::Command(PanelCommand::DisplaySharePreparationFailed { revision })
+                if revision == initial.revision =>
+            {
+                window.update(cx, |view, _, cx| {
+                    if let Some(settings) = &mut view.settings {
+                        if settings.sharing == SharingPreparation::Pending {
+                            settings.sharing = SharingPreparation::Failed;
+                            cx.notify();
+                        }
+                    }
+                })?;
+            }
             Message::ChooseTextSize(selected)
                 if settings.as_ref().is_some_and(SettingsWindow::is_visible) =>
             {
@@ -497,13 +556,16 @@ async fn serve(
             Message::Command(PanelCommand::RevealPrimary { revision })
                 if revision == initial.revision =>
             {
-                close_settings(&mut settings, cx)?;
+                close_settings(&mut settings, cx, &export_dialog)?;
                 panel.show()?;
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
-                close_settings(&mut settings, cx)?;
+                close_settings(&mut settings, cx, &export_dialog)?;
                 let completed_compact_drag = placement.finish_drag(&panel.window);
-                export_dialog.cancel();
+                ensure!(
+                    export_dialog.cancel(),
+                    "the save sheet remained visible during Hide"
+                );
                 drop(pending_update.take());
                 if let Some(model) = &model {
                     model.cancel();
@@ -641,7 +703,8 @@ async fn serve(
                 })?;
             }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
-                if running && !session_running && close_settings(&mut settings, cx)? {
+                if running && !session_running && close_settings(&mut settings, cx, &export_dialog)?
+                {
                     panel.show()?;
                 }
                 let should_recheck_model = desktop && !running && session_running;
@@ -1506,9 +1569,14 @@ async fn serve(
                     publish(&PanelEvent::SaveTranscriptAndEnd(export))?;
                 }
             }
-            Message::ChooseDiagnostics if panel.window.isVisible() => {
+            Message::ChooseDiagnostics(origin) => {
+                let Some(owner_window) =
+                    diagnostics_window(origin, &panel.window, settings.as_ref())
+                else {
+                    continue;
+                };
                 let request = window.update(cx, |view, _, cx| {
-                    let request = view.choose_diagnostics();
+                    let request = view.choose_diagnostics(origin);
                     if request.is_some() {
                         cx.notify();
                     }
@@ -1516,7 +1584,7 @@ async fn serve(
                 })?;
                 if let Some((request_id, owner, language)) = request {
                     if !export_dialog.show_diagnostics(
-                        &panel.window,
+                        owner_window,
                         mtm,
                         request_id,
                         &owner,
@@ -1530,15 +1598,16 @@ async fn serve(
                     }
                 }
             }
-            Message::ChooseDiagnostics => {}
             Message::DiagnosticsDestination { request_id, result } => {
                 let export = window.update(cx, |view, _, cx| {
-                    let export = if panel.window.isVisible() {
-                        view.diagnostics_destination(request_id, result)
-                    } else {
-                        view.cancel_diagnostics();
-                        None
-                    };
+                    let origin = view.diagnostics_origin(request_id)?;
+                    let export =
+                        if diagnostics_window(origin, &panel.window, settings.as_ref()).is_some() {
+                            view.diagnostics_destination(request_id, result)
+                        } else {
+                            view.cancel_diagnostics();
+                            None
+                        };
                     cx.notify();
                     export
                 })?;
@@ -1550,28 +1619,30 @@ async fn serve(
                 request_id,
                 host_error,
             }) => {
-                let path = window.update(cx, |view, _, cx| {
+                let request = window.update(cx, |view, _, cx| {
                     if view.cancel_stale_diagnostics() {
                         cx.notify();
                     }
+                    let origin = view.diagnostics_origin(request_id)?;
                     view.preparation_diagnostics_path(request_id)
-                        .map(str::to_owned)
+                        .map(|path| (path.to_owned(), origin))
                 })?;
-                if let Some(path) = path {
-                    let result = if panel.window.isVisible() {
-                        macos_diagnostics::save_report(
-                            &path,
-                            [
-                                ("scope", DiagnosticValue::state("meeting_preparation")),
-                                ("phase", DiagnosticValue::state("idle")),
-                                ("hostHasError", DiagnosticValue::flag(host_error)),
-                            ]
-                            .into_iter()
-                            .collect(),
-                        )
-                    } else {
-                        Err(TranscriptExportError::Unavailable)
-                    };
+                if let Some((path, origin)) = request {
+                    let result =
+                        if diagnostics_window(origin, &panel.window, settings.as_ref()).is_some() {
+                            macos_diagnostics::save_report(
+                                &path,
+                                [
+                                    ("scope", DiagnosticValue::state("meeting_preparation")),
+                                    ("phase", DiagnosticValue::state("idle")),
+                                    ("hostHasError", DiagnosticValue::flag(host_error)),
+                                ]
+                                .into_iter()
+                                .collect(),
+                            )
+                        } else {
+                            Err(TranscriptExportError::Unavailable)
+                        };
                     window.update(cx, |view, _, cx| {
                         view.diagnostics_result(DiagnosticsReply { request_id, result });
                         cx.notify();
@@ -1657,8 +1728,11 @@ async fn serve(
             Message::SubmitDraft => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
-                close_settings(&mut settings, cx)?;
-                export_dialog.cancel();
+                close_settings(&mut settings, cx, &export_dialog)?;
+                ensure!(
+                    export_dialog.cancel(),
+                    "the save sheet remained visible after the host closed"
+                );
                 drop(pending_update.take());
                 // A lost host pipe leaves any staged key's publication uncertain.
                 window.update(cx, |view, window, _| {
@@ -1685,11 +1759,30 @@ async fn serve(
     Ok(())
 }
 
+fn diagnostics_window<'a>(
+    origin: DiagnosticsOrigin,
+    primary: &'a NSWindow,
+    settings: Option<&'a SettingsWindow>,
+) -> Option<&'a NSWindow> {
+    match origin {
+        DiagnosticsOrigin::Primary if settings.is_none() && primary.isVisible() => Some(primary),
+        DiagnosticsOrigin::Settings(id) => settings
+            .filter(|settings| settings.id() == id && settings.is_visible())
+            .map(SettingsWindow::native_window),
+        DiagnosticsOrigin::Primary => None,
+    }
+}
+
 fn close_settings(
     settings: &mut Option<SettingsWindow>,
     cx: &mut AsyncApp,
+    export_dialog: &ExportDialog,
 ) -> anyhow::Result<bool> {
     if let Some(settings) = settings.take() {
+        ensure!(
+            export_dialog.cancel(),
+            "the settings save sheet remained visible"
+        );
         settings.close(cx)?;
         return Ok(true);
     }

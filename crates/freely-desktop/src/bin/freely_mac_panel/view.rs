@@ -24,6 +24,7 @@ use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::{colors, scaled_length, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
 use crate::native::COMPACT_DRAG_HEIGHT;
+use crate::settings_window::{SettingsControl, SettingsSection, SharingPreparation};
 use crate::welcome;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
@@ -127,7 +128,7 @@ pub struct PanelView {
     pub(super) presentation_picker: PresentationPicker,
     end_confirmation: Option<EndConfirmation>,
     last_diagnostics_request: u64,
-    diagnostics_pending: Option<DiagnosticsExport>,
+    diagnostics_pending: Option<PendingDiagnostics>,
     diagnostics_result: Option<Result<(), TranscriptExportError>>,
     scroll: ScrollHandle,
     pub(super) send: UnboundedSender<Message>,
@@ -136,6 +137,19 @@ pub struct PanelView {
 pub(super) struct SettingsSurface {
     pub(super) id: WindowId,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
+    pub(super) section: SettingsSection,
+    pub(super) sharing: SharingPreparation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiagnosticsOrigin {
+    Primary,
+    Settings(WindowId),
+}
+
+struct PendingDiagnostics {
+    origin: DiagnosticsOrigin,
+    export: DiagnosticsExport,
 }
 
 impl PanelView {
@@ -224,6 +238,14 @@ impl PanelView {
             && self.hint_shortcut.state.is_some()
             && self.diagnostics_pending.is_none()
             && self.can_open_plan_settings()
+    }
+
+    pub(super) fn can_close_settings(&self) -> bool {
+        !self.text_size.saving
+            && self
+                .settings
+                .as_ref()
+                .is_none_or(|settings| settings.sharing != SharingPreparation::Pending)
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
@@ -475,8 +497,19 @@ impl PanelView {
         !running || export_expired
     }
 
-    fn diagnostics_owner(&self) -> Option<DiagnosticsOwner> {
+    fn diagnostics_owner(&self, origin: DiagnosticsOrigin) -> Option<DiagnosticsOwner> {
         let preparation = self.preparation.as_ref()?;
+        if let DiagnosticsOrigin::Settings(id) = origin {
+            return (!self.session_running
+                && !preparation.submitting
+                && self.settings.as_ref().is_some_and(|settings| {
+                    settings.id == id && settings.section == SettingsSection::Diagnostics
+                }))
+            .then_some(DiagnosticsOwner::Preparation);
+        }
+        if self.settings.is_some() {
+            return None;
+        }
         if self.session_running {
             if self.end_confirmation.is_some()
                 || self.screen_picker.is_open()
@@ -506,19 +539,23 @@ impl PanelView {
 
     pub(super) fn choose_diagnostics(
         &mut self,
+        origin: DiagnosticsOrigin,
     ) -> Option<(u64, DiagnosticsOwner, MeetingLanguage)> {
         if self.diagnostics_pending.is_some() {
             return None;
         }
-        let owner = self.diagnostics_owner()?;
+        let owner = self.diagnostics_owner(origin)?;
         let language = self.preparation.as_ref()?.choices.interface_language;
         let request_id = self.last_diagnostics_request.checked_add(1)?;
         self.last_diagnostics_request = request_id;
         self.diagnostics_result = None;
-        self.diagnostics_pending = Some(DiagnosticsExport {
-            request_id,
-            owner: owner.clone(),
-            destination: String::new(),
+        self.diagnostics_pending = Some(PendingDiagnostics {
+            origin,
+            export: DiagnosticsExport {
+                request_id,
+                owner: owner.clone(),
+                destination: String::new(),
+            },
         });
         Some((request_id, owner, language))
     }
@@ -528,11 +565,13 @@ impl PanelView {
         request_id: u64,
         result: Result<Option<String>, TranscriptExportError>,
     ) -> Option<DiagnosticsExport> {
-        let owner = self.diagnostics_owner();
+        let origin = self.diagnostics_origin(request_id)?;
+        let owner = self.diagnostics_owner(origin);
         let request = self
             .diagnostics_pending
             .as_mut()
-            .filter(|request| request.request_id == request_id && request.destination.is_empty())?;
+            .map(|request| &mut request.export)
+            .filter(|request| request.destination.is_empty())?;
         if owner.as_ref() != Some(&request.owner) {
             self.cancel_diagnostics();
             return None;
@@ -556,16 +595,33 @@ impl PanelView {
 
     pub(super) fn preparation_diagnostics_path(&self, request_id: u64) -> Option<&str> {
         let request = self.diagnostics_pending.as_ref()?;
-        (request.request_id == request_id
-            && !request.destination.is_empty()
-            && request.owner == DiagnosticsOwner::Preparation
-            && self.diagnostics_owner() == Some(DiagnosticsOwner::Preparation))
-        .then_some(request.destination.as_str())
+        let export = &request.export;
+        (export.request_id == request_id
+            && !export.destination.is_empty()
+            && export.owner == DiagnosticsOwner::Preparation
+            && self.diagnostics_owner(request.origin) == Some(DiagnosticsOwner::Preparation))
+        .then_some(export.destination.as_str())
+    }
+
+    pub(super) fn diagnostics_origin(&self, request_id: u64) -> Option<DiagnosticsOrigin> {
+        self.diagnostics_pending
+            .as_ref()
+            .and_then(|request| (request.export.request_id == request_id).then_some(request.origin))
+    }
+
+    pub(super) fn cancel_settings_diagnostics(&mut self, id: WindowId) {
+        if self
+            .diagnostics_pending
+            .as_ref()
+            .is_some_and(|request| request.origin == DiagnosticsOrigin::Settings(id))
+        {
+            self.cancel_diagnostics();
+        }
     }
 
     pub(super) fn diagnostics_result(&mut self, reply: DiagnosticsReply) {
         if self.diagnostics_pending.as_ref().is_some_and(|request| {
-            request.request_id == reply.request_id && !request.destination.is_empty()
+            request.export.request_id == reply.request_id && !request.export.destination.is_empty()
         }) {
             self.diagnostics_pending = None;
             self.diagnostics_result = Some(reply.result);
@@ -581,13 +637,18 @@ impl PanelView {
     }
 
     pub(super) fn cancel_stale_diagnostics(&mut self) -> bool {
-        self.diagnostics_pending
-            .as_ref()
-            .is_some_and(|request| self.diagnostics_owner().as_ref() != Some(&request.owner))
-            && self.cancel_diagnostics()
+        self.diagnostics_pending.as_ref().is_some_and(|request| {
+            self.diagnostics_owner(request.origin).as_ref() != Some(&request.export.owner)
+        }) && self.cancel_diagnostics()
     }
 
-    fn diagnostics_controls(&self, language: MeetingLanguage, cx: &Context<Self>) -> Div {
+    fn diagnostics_controls(
+        &self,
+        language: MeetingLanguage,
+        origin: DiagnosticsOrigin,
+        accessibility: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Div {
         let tr = |english, russian| text(language, english, russian);
         let status = self.diagnostics_result.map(|result| match result {
             Ok(()) => tr("Report saved.", "Отчёт сохранён."),
@@ -615,7 +676,12 @@ impl PanelView {
             .flex_none()
             .when_else(
                 self.diagnostics_in_progress(),
-                |row| row.child(tr("Saving diagnostics…", "Сохраняем диагностику…")),
+                |row| {
+                    row.child(diagnostics_status(
+                        tr("Saving diagnostics…", "Сохраняем диагностику…"),
+                        accessibility,
+                    ))
+                },
                 |row| {
                     row.child(
                         button(
@@ -623,13 +689,29 @@ impl PanelView {
                             tr("Save diagnostics", "Сохранить диагностику"),
                             false,
                         )
-                        .on_click(cx.listener(|view, _, _, _| {
-                            let _ = view.send.send(Message::ChooseDiagnostics);
-                        })),
+                        .on_click(cx.listener(move |view, _, _, _| {
+                            let _ = view.send.send(Message::ChooseDiagnostics(origin));
+                        }))
+                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                            if !event.is_held && preparation::activates_model_control(event) {
+                                cx.stop_propagation();
+                                let _ = view.send.send(Message::ChooseDiagnostics(origin));
+                            }
+                        }))
+                        .relative()
+                        .when_some(accessibility, |button, frame| {
+                            button.child(frame.diagnostics_marker(
+                                tr("Save diagnostics", "Сохранить диагностику"),
+                                origin,
+                            ))
+                        }),
                     )
                 },
             )
-            .when_some(status, |row, status| row.child(status))
+            .when_some(
+                status.filter(|_| !self.diagnostics_in_progress()),
+                |row, status| row.child(diagnostics_status(status, accessibility)),
+            )
     }
 
     pub(super) fn choose_export(
@@ -840,6 +922,49 @@ fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> S
     colors().style_control(control, selected)
 }
 
+fn diagnostics_status(status: &'static str, accessibility: Option<&AccessibilityFrame>) -> Div {
+    div()
+        .relative()
+        .when_some(accessibility, |row, frame| {
+            row.child(frame.marker(
+                Target::DiagnosticsStatus,
+                status.into(),
+                Some(status.into()),
+            ))
+        })
+        .child(status)
+}
+
+fn settings_control(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    action: Option<SettingsControl>,
+    target: Target,
+    accessibility: Option<&AccessibilityFrame>,
+    cx: &Context<PanelView>,
+) -> Stateful<Div> {
+    let control = button(id, label, selected)
+        .h(scaled_length(28.0))
+        .relative()
+        .when_some(accessibility, |button, frame| {
+            button.child(frame.settings_marker(target, label, action))
+        });
+    let Some(action) = action else {
+        return control.tab_stop(false).cursor_default();
+    };
+    control
+        .on_click(cx.listener(move |view, _, _, _| {
+            let _ = view.send.send(action.message());
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            if !event.is_held && preparation::activates_model_control(event) {
+                cx.stop_propagation();
+                let _ = view.send.send(action.message());
+            }
+        }))
+}
+
 fn panel_surface() -> Div {
     div()
         .flex()
@@ -875,36 +1000,7 @@ impl Render for PanelView {
             .as_ref()
             .filter(|settings| settings.id == window.window_handle().window_id())
         {
-            let accessibility = settings.accessibility.clone().map(AccessibilityFrame::new);
-            let id = settings.id;
-            let send = self.send.clone();
-            return panel_surface()
-                .bg(rgb(colors.panel))
-                .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                    let key = &event.keystroke;
-                    if !event.is_held
-                        && (key.key == "escape"
-                            || (key.key == "w"
-                                && key.modifiers.platform
-                                && !key.modifiers.shift
-                                && !key.modifiers.alt
-                                && !key.modifiers.control))
-                    {
-                        cx.stop_propagation();
-                        let _ = send.send(Message::CloseSettingsWindow(id));
-                    }
-                })
-                .when_some(self.hint_shortcut.state, |settings, state| {
-                    settings.child(hint_shortcut::render(
-                        &self.hint_shortcut,
-                        state,
-                        &self.panel_opacity,
-                        &self.text_size,
-                        self.settings_language(),
-                        accessibility.as_ref(),
-                        cx,
-                    ))
-                });
+            return self.render_settings(settings, cx);
         }
         let panel = if self.compact_meeting {
             self.render_compact_meeting(cx)
@@ -932,6 +1028,140 @@ impl Render for PanelView {
 }
 
 impl PanelView {
+    fn render_settings(&self, settings: &SettingsSurface, cx: &Context<Self>) -> Div {
+        let language = self.settings_language();
+        let tr = |english, russian| text(language, english, russian);
+        let frame = settings.accessibility.clone().map(AccessibilityFrame::new);
+        let id = settings.id;
+        let send = self.send.clone();
+        let allow_navigation =
+            settings.sharing != SharingPreparation::Pending && !self.diagnostics_in_progress();
+        let sections = [
+            (
+                "settings-interface",
+                tr("Interface", "Интерфейс"),
+                SettingsSection::Interface,
+                Target::SettingsInterface,
+            ),
+            (
+                "settings-privacy",
+                tr("Privacy", "Приватность"),
+                SettingsSection::Privacy,
+                Target::SettingsPrivacy,
+            ),
+            (
+                "settings-diagnostics",
+                tr("Diagnostics", "Диагностика"),
+                SettingsSection::Diagnostics,
+                Target::SettingsDiagnostics,
+            ),
+        ];
+        let layout = panel_surface()
+            .bg(rgb(colors().panel))
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let key = &event.keystroke;
+                if !event.is_held
+                    && (key.key == "escape"
+                        || (key.key == "w"
+                            && key.modifiers.platform
+                            && !key.modifiers.shift
+                            && !key.modifiers.alt
+                            && !key.modifiers.control))
+                {
+                    cx.stop_propagation();
+                    let _ = send.send(Message::CloseSettingsWindow(id));
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(sections.into_iter().map(|(name, label, section, target)| {
+                        settings_control(
+                            name,
+                            label,
+                            section == settings.section,
+                            allow_navigation.then_some(SettingsControl::Select(id, section)),
+                            target,
+                            frame.as_ref(),
+                            cx,
+                        )
+                    })),
+            );
+        match settings.section {
+            SettingsSection::Interface => {
+                layout.when_some(self.hint_shortcut.state, |layout, state| {
+                    layout.child(hint_shortcut::render(
+                        &self.hint_shortcut,
+                        state,
+                        &self.panel_opacity,
+                        &self.text_size,
+                        language,
+                        frame.as_ref(),
+                        cx,
+                    ))
+                })
+            }
+            SettingsSection::Privacy => {
+                let status = match settings.sharing {
+                    SharingPreparation::Available => tr(
+                        "Hide all Freely windows before sharing your entire display. To restore them, end the Freely display sharing lock and explicitly show Freely.",
+                        "Перед показом всего экрана скройте все окна Freely. Чтобы вернуть их, завершите блокировку показа в Freely и явно откройте приложение.",
+                    ),
+                    SharingPreparation::Pending => tr("Hiding Freely…", "Скрываем Freely…"),
+                    SharingPreparation::Failed => tr(
+                        "Freely could not enable the display sharing lock. Try again.",
+                        "Не удалось включить блокировку для показа экрана. Повторите попытку.",
+                    ),
+                };
+                layout.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .relative()
+                                .when_some(frame.as_ref(), |row, frame| {
+                                    row.child(frame.marker(
+                                        Target::SettingsPrivacyStatus,
+                                        status.into(),
+                                        Some(status.into()),
+                                    ))
+                                })
+                                .child(status),
+                        )
+                        .when(settings.sharing != SharingPreparation::Pending, |pane| {
+                            pane.child(div().flex().child(settings_control(
+                                "settings-hide-for-sharing",
+                                tr(
+                                    "Hide Freely for display sharing",
+                                    "Скрыть Freely для показа экрана",
+                                ),
+                                false,
+                                Some(SettingsControl::HideForSharing(id)),
+                                Target::SettingsHideForSharing,
+                                frame.as_ref(),
+                                cx,
+                            )))
+                        }),
+                )
+            }
+            SettingsSection::Diagnostics => layout
+                .child(tr(
+                    "Save a JSON report with Freely's status and timings.",
+                    "Сохраните статус и замеры Freely в формате JSON.",
+                ))
+                .child(self.diagnostics_controls(
+                    language,
+                    DiagnosticsOrigin::Settings(id),
+                    frame.as_ref(),
+                    cx,
+                )),
+        }
+    }
+
     fn meeting_panel_control(
         &self,
         id: &'static str,
@@ -1291,8 +1521,16 @@ impl PanelView {
                 )))
             })
             .when(
-                !self.session_running && self.diagnostics_owner().is_some(),
-                |panel| panel.child(self.diagnostics_controls(language, cx)),
+                !self.session_running
+                    && self.diagnostics_owner(DiagnosticsOrigin::Primary).is_some(),
+                |panel| {
+                    panel.child(self.diagnostics_controls(
+                        language,
+                        DiagnosticsOrigin::Primary,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                },
             );
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             if self.grok_build_settings.open {
@@ -1634,9 +1872,17 @@ impl PanelView {
             .when(large_text, |content| {
                 content.overflow_y_scroll().track_scroll(scroll)
             })
-            .when(self.diagnostics_owner().is_some(), |content| {
-                content.child(self.diagnostics_controls(language, cx))
-            })
+            .when(
+                self.diagnostics_owner(DiagnosticsOrigin::Primary).is_some(),
+                |content| {
+                    content.child(self.diagnostics_controls(
+                        language,
+                        DiagnosticsOrigin::Primary,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                },
+            )
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,

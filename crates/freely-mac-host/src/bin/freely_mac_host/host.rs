@@ -101,6 +101,7 @@ struct Panel {
     hint_shortcut_sent: Option<HintShortcutState>,
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
     text_size_result: Option<Result<u8, TextSizeError>>,
+    display_share_failed: bool,
     closing: Option<ClosingPanel>,
     export_failure: Option<TranscriptExportError>,
     last_diagnostics_request: u64,
@@ -350,7 +351,9 @@ impl Host {
             Request::Status => {}
             Request::EnableHotkeys => self.set_hotkeys(true),
             Request::DisableHotkeys => self.set_hotkeys(false),
-            Request::BeginDisplayShare => self.begin_display_share(),
+            Request::BeginDisplayShare => {
+                self.begin_display_share();
+            }
             Request::EndDisplayShare => self.end_display_share(),
             Request::Action(action) => self.action(action),
             Request::ProbePassive => {
@@ -384,17 +387,18 @@ impl Host {
         }
     }
 
-    fn begin_display_share(&mut self) {
+    fn begin_display_share(&mut self) -> bool {
         if self.shell.display_share() == DisplayShare::Active {
-            return;
+            return true;
         }
         if let Err(error) = self.shell.set_display_share(DisplayShare::Active) {
             self.error = Some(format!("Freely display-share lock: {error}"));
-            return;
+            return false;
         }
         self.ui_revision += 1;
         self.error = None;
         self.hide();
+        true
     }
 
     fn end_display_share(&mut self) {
@@ -947,6 +951,21 @@ impl Host {
         }
         match event {
             PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::PrepareDisplayShare { revision }
+                if DESKTOP_RELEASE
+                    && self.desired_visible
+                    && panel.visible
+                    && panel.revision == revision
+                    && self.revision == revision
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive =>
+            {
+                if !self.begin_display_share() {
+                    if let Some(panel) = &mut self.panel {
+                        panel.display_share_failed = true;
+                    }
+                }
+            }
             PanelEvent::MovedCompactPanel(geometry)
                 if panel.visible
                     && self.desired_visible
@@ -1454,6 +1473,18 @@ impl Host {
                 }
             }
             if panel.closing.is_none() {
+                if panel.display_share_failed
+                    && panel.visible
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && panel
+                        .process
+                        .send(PanelCommand::DisplaySharePreparationFailed {
+                            revision: panel.revision,
+                        })
+                        .unwrap_or(true)
+                {
+                    panel.display_share_failed = false;
+                }
                 if self.reveal_primary_revision == Some(panel.revision)
                     && panel.visible
                     && self.desired_visible
@@ -1773,6 +1804,7 @@ impl Host {
             hint_shortcut_sent: hint_shortcut,
             panel_opacity_result: None,
             text_size_result: None,
+            display_share_failed: false,
             closing: None,
             export_failure: None,
             last_diagnostics_request: 0,

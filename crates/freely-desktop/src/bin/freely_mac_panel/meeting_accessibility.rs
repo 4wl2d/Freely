@@ -1,4 +1,6 @@
 use super::Message;
+use crate::settings_window::SettingsControl;
+use crate::view::DiagnosticsOrigin;
 use crate::welcome;
 use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
 use freely_storage::ShortcutChord;
@@ -65,9 +67,16 @@ pub(crate) enum Target {
     OpacityChoice0,
     OpacityChoice1,
     OpacityChoice2,
+    SettingsInterface,
+    SettingsPrivacy,
+    SettingsDiagnostics,
+    SettingsHideForSharing,
+    SettingsPrivacyStatus,
+    DiagnosticsSave,
+    DiagnosticsStatus,
 }
 
-const NODE_COUNT: usize = Target::OpacityChoice2 as usize + 1;
+const NODE_COUNT: usize = Target::DiagnosticsStatus as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -118,6 +127,13 @@ impl Target {
         Self::OpacityChoice0,
         Self::OpacityChoice1,
         Self::OpacityChoice2,
+        Self::SettingsInterface,
+        Self::SettingsPrivacy,
+        Self::SettingsDiagnostics,
+        Self::SettingsHideForSharing,
+        Self::SettingsPrivacyStatus,
+        Self::DiagnosticsSave,
+        Self::DiagnosticsStatus,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -179,6 +195,13 @@ impl Target {
             Self::OpacityChoice0 => "freely-panel-opacity-0",
             Self::OpacityChoice1 => "freely-panel-opacity-1",
             Self::OpacityChoice2 => "freely-panel-opacity-2",
+            Self::SettingsInterface => "freely-settings-interface",
+            Self::SettingsPrivacy => "freely-settings-privacy",
+            Self::SettingsDiagnostics => "freely-settings-diagnostics",
+            Self::SettingsHideForSharing => "freely-settings-hide-for-sharing",
+            Self::SettingsPrivacyStatus => "freely-settings-privacy-status",
+            Self::DiagnosticsSave => "freely-save-diagnostics",
+            Self::DiagnosticsStatus => "freely-diagnostics-status",
         }
     }
 
@@ -190,6 +213,8 @@ impl Target {
                 | Self::MeetingSources
                 | Self::HintSetting
                 | Self::OpacitySetting
+                | Self::SettingsPrivacyStatus
+                | Self::DiagnosticsStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -270,6 +295,8 @@ enum Press {
         expected: f64,
         selected: f64,
     },
+    Settings(SettingsControl),
+    Diagnostics(DiagnosticsOrigin),
 }
 
 impl Press {
@@ -288,6 +315,8 @@ impl Press {
             Self::PanelOpacity { expected, selected } => {
                 Message::SetPanelOpacity { expected, selected }
             }
+            Self::Settings(action) => action.message(),
+            Self::Diagnostics(origin) => Message::ChooseDiagnostics(origin),
         }
     }
 }
@@ -498,6 +527,28 @@ impl Frame {
         value: Option<String>,
     ) -> impl IntoElement + use<> {
         self.sample(target, label, value, None)
+    }
+
+    pub(crate) fn settings_marker(
+        &self,
+        target: Target,
+        label: &'static str,
+        action: Option<SettingsControl>,
+    ) -> impl IntoElement + use<> {
+        self.sample(target, label.to_owned(), None, action.map(Press::Settings))
+    }
+
+    pub(crate) fn diagnostics_marker(
+        &self,
+        label: &'static str,
+        origin: DiagnosticsOrigin,
+    ) -> impl IntoElement + use<> {
+        self.sample(
+            Target::DiagnosticsSave,
+            label.to_owned(),
+            None,
+            Some(Press::Diagnostics(origin)),
+        )
     }
 
     pub(crate) fn answer_marker(

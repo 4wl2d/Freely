@@ -15,6 +15,35 @@ use objc2_foundation::MainThreadMarker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsSection {
+    Interface,
+    Privacy,
+    Diagnostics,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharingPreparation {
+    Available,
+    Pending,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SettingsControl {
+    Select(WindowId, SettingsSection),
+    HideForSharing(WindowId),
+}
+
+impl SettingsControl {
+    pub(super) fn message(self) -> Message {
+        match self {
+            Self::Select(id, section) => Message::SelectSettingsSection(id, section),
+            Self::HideForSharing(id) => Message::PrepareDisplayShare(id),
+        }
+    }
+}
+
 pub(super) struct SettingsWindow {
     handle: WindowHandle<PanelView>,
     native: Retained<NSWindow>,
@@ -66,6 +95,8 @@ impl SettingsWindow {
                         view.settings = Some(SettingsSurface {
                             id,
                             accessibility: None,
+                            section: SettingsSection::Interface,
+                            sharing: SharingPreparation::Available,
                         });
                         view.settings_error = false;
                         cx.notify();
@@ -136,6 +167,10 @@ impl SettingsWindow {
         self.native.isVisible()
     }
 
+    pub(super) fn native_window(&self) -> &NSWindow {
+        &self.native
+    }
+
     pub(super) fn id(&self) -> WindowId {
         AnyWindowHandle::from(self.handle).window_id()
     }
@@ -150,6 +185,14 @@ impl SettingsWindow {
     pub(super) fn close(self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let own_pid = std::process::id() as i32;
         let was_key = self.native.isKeyWindow();
+        let id = self.id();
+        ensure!(
+            !self
+                .native
+                .attachedSheet()
+                .is_some_and(|sheet| sheet.isVisible()),
+            "the settings window still owns a visible sheet"
+        );
         self.accessibility.clear();
         self.native
             .setAnimationBehavior(NSWindowAnimationBehavior::None);
@@ -159,6 +202,7 @@ impl SettingsWindow {
             "the settings window remained visible after close"
         );
         self.handle.update(cx, |view, window, cx| {
+            view.cancel_settings_diagnostics(id);
             view.settings = None;
             view.hint_shortcut.open = false;
             window.remove_window();

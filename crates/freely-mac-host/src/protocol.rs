@@ -401,6 +401,9 @@ pub enum PanelCommand {
     RevealPrimary {
         revision: u64,
     },
+    DisplaySharePreparationFailed {
+        revision: u64,
+    },
     Hide {
         revision: u64,
     },
@@ -454,6 +457,9 @@ pub enum PanelEvent {
         completed_compact_drag: Option<PanelGeometry>,
     },
     MovedCompactPanel(PanelGeometry),
+    PrepareDisplayShare {
+        revision: u64,
+    },
     Action(ShellAction),
     StartPrepared(MeetingStart),
     StartWithCloudSpeech {

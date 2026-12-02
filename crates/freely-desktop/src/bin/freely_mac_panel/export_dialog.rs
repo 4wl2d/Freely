@@ -147,7 +147,7 @@ impl ExportDialog {
         true
     }
 
-    pub fn cancel(&self) {
+    pub fn cancel(&self) -> bool {
         let panel = {
             let mut state = self.0.borrow_mut();
             state.revision = state.revision.wrapping_add(1);
@@ -159,6 +159,8 @@ impl ExportDialog {
                 parent.endSheet_returnCode(&panel, NSModalResponseCancel);
             }
             panel.orderOut(None);
+            return !panel.isVisible();
         }
+        true
     }
 }
