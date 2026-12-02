@@ -35,6 +35,8 @@ The intake carried forward 115 changed paths, including the existing `.gitignore
 
 The model installer makes one full request after a resume gets HTTP 416. It checks the expected length and SHA-256 before publishing. After interrupted Windows publication, it can restore a pinned, verified backup before checking download capacity. Local installer tests cover the loopback responses, recovery from a corrupt live directory, cancellation and unsafe removal paths. Native Windows recovery remains part of installer acceptance.
 
+Windows preparation shows Parakeet, the fast Whisper option and the quality profile before the user opens the complete model catalog. The recommendations use the pinned multilingual catalog and are available through the keyboard and UI Automation. A valid selected model stays visible. Cross-Clippy checked both Windows targets with the new tests included. Native selection and Narrator interaction still need a Windows client run.
+
 Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Settings exposes diagnostic report saving and its localized status through UI Automation. The shared coordinator tests cover source teardown and retry. Exercise the controls with Narrator on the Windows client.
 
 During a display change Windows makes the visible background panel temporarily ineligible for activation while GPUI handles monitor geometry and DPI. The guard restores the original enabled state for the same live window. Verify focus and geometry on a client by unplugging the monitor that holds the compact panel while another editor owns the foreground.
