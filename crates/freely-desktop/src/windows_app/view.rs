@@ -16,8 +16,8 @@ use super::screen_context;
 use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
-    can_choose_whisper_language, model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow,
-    SourceChooser, UpdateCheck,
+    can_choose_whisper_language, model_bytes, AnswerLanguageOwner, Desktop, LiveMeeting,
+    ModelState, SetupWindow, SourceChooser, UpdateCheck,
 };
 use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
@@ -526,7 +526,20 @@ fn render_settings_window(
                     body.child(render_whisper_language(desktop, accessibility, style, cx))
                 })
                 .child(render_speech_preferences(desktop, style, cx)),
-            Section::Answers => render_answer_preferences(desktop, accessibility, style, cx),
+            Section::Answers => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(render_answer_preferences(desktop, accessibility, style, cx))
+                .when_some(view.settings_answer_language(settings), |body, saved| {
+                    body.child(style.box_().child(render_answer_language(
+                        AnswerLanguageOwner::Settings(settings.handle.window_id()),
+                        saved,
+                        accessibility,
+                        style,
+                        cx,
+                    )))
+                }),
             Section::Context => style.box_().child(style.control(
                 cx,
                 "edit-context",
@@ -3044,8 +3057,8 @@ fn render_compact_meeting(
         )
 }
 
-fn render_next_answer_language(
-    session: uuid::Uuid,
+fn render_answer_language(
+    owner: AnswerLanguageOwner,
     saved: &str,
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
@@ -3105,7 +3118,7 @@ fn render_next_answer_language(
             Some(
                 style
                     .window_control(cx, id, name, selected == saved, move |view, window, cx| {
-                        view.choose_next_answer_language(session, &expected, selected, window, cx);
+                        view.choose_answer_language(owner, &expected, selected, window, cx);
                     })
                     .when_some(accessibility, |button, frame| {
                         button
@@ -3211,8 +3224,8 @@ fn render_meeting(
         )
         .child(render_answer(live, accessibility, style, cx))
         .when_some(view.next_answer_language(), |panel, (session, saved)| {
-            panel.child(render_next_answer_language(
-                session,
+            panel.child(render_answer_language(
+                AnswerLanguageOwner::Meeting(session),
                 saved,
                 accessibility,
                 style,

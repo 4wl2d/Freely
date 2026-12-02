@@ -1,5 +1,5 @@
 use super::settings_window::Section;
-use super::{MeetingFile, SetupWindow};
+use super::{AnswerLanguageOwner, MeetingFile, SetupWindow};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     TreeId, TreeInfo, TreeUpdate,
@@ -176,6 +176,7 @@ impl Target {
     fn setup_button(self) -> bool {
         self.settings_section().is_some()
             || self.whisper_language().is_some()
+            || self.next_answer_language().is_some()
             || matches!(
                 self,
                 Self::Language
@@ -313,8 +314,8 @@ enum Invocation {
         session: Uuid,
         source: AudioSource,
     },
-    NextAnswerLanguage {
-        session: Uuid,
+    AnswerLanguage {
+        owner: AnswerLanguageOwner,
         expected: String,
         selected: &'static str,
     },
@@ -438,7 +439,6 @@ impl Published {
                     || target.setup_button()
                     || target.end_button()
                     || target.retry_source().is_some()
-                    || target.next_answer_language().is_some()
                 {
                     if match scope {
                         Scope::Meeting(scope) => {
@@ -498,8 +498,8 @@ impl Published {
                 if let Some(selected) = item.next_answer_language() {
                     let expected = current.next_answer_language.as_ref()?;
                     return (previous.next_answer_language.as_ref() == Some(expected)).then(|| {
-                        Invocation::NextAnswerLanguage {
-                            session: current.session,
+                        Invocation::AnswerLanguage {
+                            owner: AnswerLanguageOwner::Meeting(current.session),
                             expected: expected.clone(),
                             selected,
                         }
@@ -517,7 +517,16 @@ impl Published {
             (Scope::Setup(previous), Scope::Setup(current))
                 if previous == current && current.allows(item) =>
             {
-                Some(Invocation::Setup(item))
+                if let Some(selected) = item.next_answer_language() {
+                    let (window, expected) = current.answer_language()?;
+                    Some(Invocation::AnswerLanguage {
+                        owner: AnswerLanguageOwner::Settings(window),
+                        expected: expected.to_owned(),
+                        selected,
+                    })
+                } else {
+                    Some(Invocation::Setup(item))
+                }
             }
             (previous @ Scope::EndDialog { .. }, current @ Scope::EndDialog { .. })
                 if previous == current && current.allows_end(item) =>
@@ -618,7 +627,7 @@ impl Bridge {
                                 action,
                                 Invocation::Setup(_)
                                     | Invocation::ResumeFailedSource { .. }
-                                    | Invocation::NextAnswerLanguage { .. }
+                                    | Invocation::AnswerLanguage { .. }
                                     | Invocation::EndWithoutSaving
                                     | Invocation::ContinueMeeting
                                     | Invocation::SaveMeetingFile { .. }
@@ -639,13 +648,13 @@ impl Bridge {
                             Some(Invocation::ResumeFailedSource { session, source }) => {
                                 view.resume_failed_source(session, source);
                             }
-                            Some(Invocation::NextAnswerLanguage {
-                                session,
+                            Some(Invocation::AnswerLanguage {
+                                owner,
                                 expected,
                                 selected,
-                            }) => view.choose_next_answer_language(
-                                session, &expected, selected, window, cx,
-                            ),
+                            }) => {
+                                view.choose_answer_language(owner, &expected, selected, window, cx)
+                            }
                             Some(Invocation::Setup(action)) => {
                                 setup::invoke(action, view, window, cx)
                             }
@@ -991,8 +1000,8 @@ mod tests {
         let id = target.id(published.generation);
         assert_eq!(
             published.invoke(id, &visible),
-            Some(Invocation::NextAnswerLanguage {
-                session: meeting.session,
+            Some(Invocation::AnswerLanguage {
+                owner: AnswerLanguageOwner::Meeting(meeting.session),
                 expected: "English".into(),
                 selected: "Russian",
             }),
@@ -1187,6 +1196,56 @@ mod tests {
         assert_eq!(published.invoke(id, &reopen), None);
         assert_eq!(published.invoke(id, &changed), None);
         assert_eq!(published.invoke(id, &editing), None);
+    }
+
+    #[test]
+    fn settings_answer_language_is_bound_to_the_window_section_and_saved_value() {
+        let window = gpui::WindowId::from(0x100000001u64);
+        let settings = |window, section, can_navigate, language: &str| {
+            let mut saved = freely_storage::DesktopSettings::default();
+            saved.preferences.ai.answer_language = language.into();
+            Scope::Setup(Box::new(
+                setup::Scope::settings_fixture(window, section, can_navigate, None)
+                    .with_saved_settings(saved),
+            ))
+        };
+        let answers = settings(window, Section::Answers, true, "English");
+        let target = Target::NextAnswerLanguageRussian;
+        let samples = || {
+            one_sample(
+                target,
+                "Answer in Russian next meeting",
+                Rect::new(1., 2., 180., 24.),
+            )
+        };
+        let mut published = Published::default();
+        published.update(Some(answers.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &answers),
+            Some(Invocation::AnswerLanguage {
+                owner: AnswerLanguageOwner::Settings(window),
+                expected: "English".into(),
+                selected: "Russian",
+            }),
+        );
+
+        let updated = settings(window, Section::Answers, true, "Russian");
+        for stale in [
+            settings(
+                gpui::WindowId::from(0x200000001u64),
+                Section::Answers,
+                true,
+                "English",
+            ),
+            settings(window, Section::Audio, true, "English"),
+            settings(window, Section::Answers, false, "English"),
+            updated.clone(),
+        ] {
+            assert_eq!(published.invoke(id, &stale), None);
+        }
+        published.update(Some(updated.clone()), samples());
+        assert_eq!(published.invoke(id, &updated), None);
     }
 
     #[cfg(feature = "whisper-local")]

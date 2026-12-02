@@ -701,6 +701,12 @@ fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerLanguageOwner {
+    Meeting(Uuid),
+    Settings(gpui::WindowId),
+}
+
 fn set_next_answer_language(
     settings: &mut DesktopSettings,
     expected: &str,
@@ -1481,18 +1487,34 @@ impl SetupWindow {
         ))
     }
 
-    fn choose_next_answer_language(
+    fn settings_answer_language(&self, settings: &settings_window::SettingsWindow) -> Option<&str> {
+        if settings.section != settings_window::Section::Answers || !self.can_open_settings() {
+            return None;
+        }
+        let desktop = self.desktop.as_ref()?;
+        Some(desktop.settings.preferences.ai.answer_language.as_str())
+    }
+
+    fn choose_answer_language(
         &mut self,
-        session: Uuid,
+        owner: AnswerLanguageOwner,
         expected: &str,
         selected: &'static str,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.primary_window(window)
-            || self.next_answer_language() != Some((session, expected))
-            || selected == expected
-        {
+        let current = match owner {
+            AnswerLanguageOwner::Meeting(session) if self.primary_window(window) => self
+                .next_answer_language()
+                .filter(|(current, _)| *current == session)
+                .map(|(_, language)| language),
+            AnswerLanguageOwner::Settings(id) if window.is_window_active() => self
+                .settings_for_window(window)
+                .filter(|settings| settings.handle.window_id() == id)
+                .and_then(|settings| self.settings_answer_language(settings)),
+            _ => None,
+        };
+        if current != Some(expected) || selected == expected {
             return;
         }
         let Some(desktop) = self.desktop.as_mut() else {

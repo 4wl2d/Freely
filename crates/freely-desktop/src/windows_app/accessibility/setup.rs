@@ -47,6 +47,7 @@ enum Page {
         section: Section,
         can_navigate: bool,
         can_save_diagnostic_report: bool,
+        can_edit_answer_language: bool,
         answers_editor: Option<(EntityId, u64)>,
         model_action: Option<Target>,
         model_job: Option<Download>,
@@ -150,6 +151,7 @@ impl Scope {
                 section: settings.section,
                 can_navigate: view.settings_chrome_visible(),
                 can_save_diagnostic_report: diagnostics && view.can_save_diagnostic_report(),
+                can_edit_answer_language: view.settings_answer_language(settings).is_some(),
                 answers_editor: view
                     .answer_setup
                     .as_ref()
@@ -231,9 +233,26 @@ impl Scope {
         })
     }
 
+    pub(super) fn answer_language(&self) -> Option<(WindowId, &str)> {
+        match &self.page {
+            Page::Settings {
+                window,
+                can_edit_answer_language: true,
+                ..
+            } => Some((
+                *window,
+                self.settings.preferences.ai.answer_language.as_str(),
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn allows(&self, target: Target) -> bool {
         if target == Target::PrepareDisplayPrivacy {
             return self.prepare_display_privacy;
+        }
+        if target.next_answer_language().is_some() {
+            return self.answer_language().is_some();
         }
         match (&self.page, target) {
             (
@@ -378,7 +397,6 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
-    #[cfg(feature = "whisper-local")]
     pub(super) fn with_saved_settings(mut self, settings: DesktopSettings) -> Self {
         self.settings = settings;
         self
@@ -411,6 +429,7 @@ impl Scope {
                 section,
                 can_navigate,
                 can_save_diagnostic_report: section == Section::Diagnostics && can_navigate,
+                can_edit_answer_language: section == Section::Answers && can_navigate,
                 answers_editor: None,
                 model_action: download.as_ref().map(|_| Target::CancelModel),
                 model_job: download.map(Download),
