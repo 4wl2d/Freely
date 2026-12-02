@@ -47,10 +47,33 @@ impl LlmProviding for ParkedProvider {
 }
 
 #[tokio::test]
+async fn an_unadmitted_plan_cannot_start_inference() {
+    timeout(TEST_TIMEOUT, async {
+        let (server, client) = tokio::io::duplex(1024);
+        let admission = Arc::new(PlanAdmission::default());
+        let fake = Arc::new(ParkedProvider::default());
+        let owner = {
+            let fake = Arc::clone(&fake);
+            tokio::spawn(async move { owner::serve(server, &admission, fake.as_ref()).await })
+        };
+        let proxy = PlanProxy::start(client);
+        let mut events = proxy.stream(text(Uuid::new_v4())).await.unwrap();
+        assert!(events.recv().await.is_none());
+        assert!(owner.await.unwrap().is_err());
+        assert!(timeout(Duration::ZERO, fake.started.notified())
+            .await
+            .is_err());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn owner_stop_is_ordered_before_provider_admission_and_drain() {
     timeout(TEST_TIMEOUT, async {
         let (server, client) = tokio::io::duplex(1024);
         let admission = Arc::new(PlanAdmission::default());
+        assert!(admission.authorize().unwrap());
         let fake = Arc::new(ParkedProvider::default());
         let owner = {
             let admission = Arc::clone(&admission);

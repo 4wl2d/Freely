@@ -1,4 +1,3 @@
-#[cfg(test)]
 mod chatgpt_relay;
 pub(super) mod cloud_consent;
 mod grok;
@@ -17,6 +16,7 @@ use freely_app::{
     AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, QuickAction, ScreenCapturing,
 };
 use freely_core::{GenerationId, ScreenContextMode};
+use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
@@ -104,12 +104,13 @@ impl Meeting {
         context: MeetingContext,
         grok_build: bool,
         api: Option<&ApiAnswerSettings>,
+        plan: Option<DesktopChatGptSession>,
         runtime: &Handle,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(api)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
-                revision, speech, context, grok_build, runtime,
+                revision, speech, context, grok_build, plan, runtime,
             )?),
         }))
     }

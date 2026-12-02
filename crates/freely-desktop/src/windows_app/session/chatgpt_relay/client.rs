@@ -175,6 +175,7 @@ async fn run(
 impl Control {
     fn apply(&self, reply: Reply) -> Result<()> {
         let (epoch, id, event, terminal) = match reply {
+            Reply::Ready => anyhow::bail!("unexpected private plan authentication receipt"),
             Reply::Drained { epoch } => {
                 let mut state = self.state.lock();
                 ensure!(

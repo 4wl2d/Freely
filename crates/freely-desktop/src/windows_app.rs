@@ -1556,13 +1556,11 @@ impl SetupWindow {
         }
         let isolated_revision =
             settings_revision.filter(|_| session::isolated::eligible(&desktop.settings));
+        let chatgpt_selected = desktop.settings.chatgpt_answer.is_some();
         let answers = match (isolated_revision, prepared_plan) {
-            (Some(_), _) => None,
-            (None, Some(prepared)) => Some(prepared.answers),
-            (None, None)
-                if desktop.settings.chatgpt_answer.is_some()
-                    || desktop.settings.grok_build_answer.is_some() =>
-            {
+            (Some(_), _) if !chatgpt_selected => None,
+            (_, Some(prepared)) => Some(prepared.answers),
+            (_, None) if chatgpt_selected || desktop.settings.grok_build_answer.is_some() => {
                 let Some(directory) = desktop.settings_store.file_path().parent() else {
                     desktop.error =
                         Some("The answer connection settings location is unavailable.".into());
@@ -1590,7 +1588,7 @@ impl SetupWindow {
                     }
                 }
             }
-            (None, None) => Some(MeetingAnswers::Desktop {
+            (_, None) => Some(MeetingAnswers::Desktop {
                 local: desktop.settings.local_answer.clone(),
                 api: desktop.settings.api_answer.clone(),
             }),
@@ -1651,7 +1649,7 @@ impl SetupWindow {
         }
         let mut settings_lock = Some(settings_lock);
         let meeting = match (isolated_revision.zip(isolated_speech), answers, grant) {
-            (Some((revision, speech)), None, None) => {
+            (Some((revision, speech)), answers, None) => {
                 if !cloud_speech_active
                     && !desktop
                         .local_model
@@ -1661,6 +1659,19 @@ impl SetupWindow {
                     cx.notify();
                     return;
                 }
+                let plan = match answers {
+                    Some(MeetingAnswers::ChatGpt { session, budget }) if chatgpt_selected => {
+                        budget.configure(preferences.ai.requests_per_minute);
+                        Some(session)
+                    }
+                    None if !chatgpt_selected => None,
+                    _ => {
+                        desktop.error =
+                            Some("The selected ChatGPT plan is not ready for this meeting.".into());
+                        cx.notify();
+                        return;
+                    }
+                };
                 // The child acquires the same writer for its exact settings and
                 // scoped credential read. Release it before scheduling spawn.
                 drop(settings_lock.take());
@@ -1674,6 +1685,7 @@ impl SetupWindow {
                         .api_answer
                         .as_ref()
                         .filter(|_| desktop.settings.local_answer.is_none()),
+                    plan,
                     &desktop.runtime,
                 )
             }
@@ -1732,6 +1744,9 @@ impl SetupWindow {
         let mut transcript = meeting.slices().subscribe_transcript();
         let mut answer = meeting.slices().subscribe_answer();
         let initial_status = status.borrow_and_update().clone();
+        let defer_plan_controls = chatgpt_selected && meeting.is_isolated();
+        let initial_has_answers =
+            has_answers && (!defer_plan_controls || initial_status.session_id.is_some());
         if initial_status.capture_started {
             self.meeting_context_draft = None;
         }
@@ -1744,14 +1759,13 @@ impl SetupWindow {
             cx.new(|cx| TextField::answer(text, cx))
         });
         let hotkey_chord = hotkey::configured_hint(&desktop.settings);
-        let (hotkey, receiver, hotkey_issue) = match hotkey_chord
-            .filter(|_| has_answers)
-            .map(hotkey::HintHotkey::register)
-        {
+        let register_hint = |chord: Option<_>| match chord.map(hotkey::HintHotkey::register) {
             Some(Ok((hotkey, receiver))) => (Some(hotkey), Some(receiver), None),
             Some(Err(issue)) => (None, None, Some(issue)),
             None => (None, None, None),
         };
+        let (hotkey, receiver, hotkey_issue) =
+            register_hint(hotkey_chord.filter(|_| initial_has_answers));
         let owner = Arc::downgrade(&meeting);
         let question = has_answers.then(|| {
             let input = cx.new(TextField::question);
@@ -1783,7 +1797,7 @@ impl SetupWindow {
             answer_text,
             presentation: presentation::Presentation::default(),
             screen_control: screen_context::ScreenControls::default(),
-            has_answers,
+            has_answers: initial_has_answers,
             hotkey,
             hotkey_chord,
             hotkey_issue,
@@ -1822,6 +1836,7 @@ impl SetupWindow {
             let status = status.borrow_and_update().clone();
             let transcript = transcript.borrow_and_update().clone();
             let answer = answer.borrow_and_update().clone();
+            let mut hint_receiver = None;
             let updated = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     let Some(desktop) = this.desktop.as_mut() else {
@@ -1842,6 +1857,15 @@ impl SetupWindow {
                     }
                     if status.capture_started {
                         this.meeting_context_draft = None;
+                    }
+                    if defer_plan_controls && !live.has_answers && status.session_id.is_some() {
+                        // The child only creates a meeting after the exact
+                        // plan endpoint was authenticated and admitted.
+                        live.has_answers = true;
+                        let (hotkey, receiver, issue) = register_hint(live.hotkey_chord);
+                        live.hotkey = hotkey;
+                        live.hotkey_issue = issue;
+                        hint_receiver = receiver;
                     }
                     if status.cloud_speech_revoked {
                         live.cloud_speech_active = false;
@@ -1874,6 +1898,9 @@ impl SetupWindow {
             });
             if !matches!(updated, Ok(Ok(true))) {
                 break;
+            }
+            if let Some(receiver) = hint_receiver {
+                let _ = this.update(cx, |this, cx| this.listen_hint_registration(receiver, cx));
             }
         })
         .detach();

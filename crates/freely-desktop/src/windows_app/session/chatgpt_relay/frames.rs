@@ -23,6 +23,7 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Reply {
+    Ready,
     Event {
         epoch: u64,
         id: Uuid,
@@ -196,7 +197,41 @@ impl Event {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Failure {
     Cancelled,
-    Account(AccountFailure),
+    Plan(#[serde(with = "WirePlanError")] ChatGptPlanError),
+}
+
+impl Failure {
+    pub(super) fn from_error(error: LlmError) -> Self {
+        match error {
+            LlmError::Cancelled => Self::Cancelled,
+            LlmError::ChatGptPlan(error) => Self::Plan(normalize_plan_error(error)),
+            _ => Self::Plan(ChatGptPlanError::SessionUnavailable),
+        }
+    }
+
+    pub(super) fn into_error(self) -> LlmError {
+        match self {
+            Self::Cancelled => LlmError::Cancelled,
+            Self::Plan(error) => normalize_plan_error(error).into(),
+        }
+    }
+}
+
+fn normalize_plan_error(mut error: ChatGptPlanError) -> ChatGptPlanError {
+    if let ChatGptPlanError::RateLimited { retry_after } = &mut error {
+        *retry_after = retry_after.filter(|delay| (0.0..=86_400.0).contains(delay));
+    }
+    error
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "ChatGptPlanError",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum WirePlanError {
+    Account(#[serde(with = "WireAuthError")] ChatGptAuthError),
     ModelUnavailable,
     ContextTooLarge,
     UnsupportedImage,
@@ -214,68 +249,13 @@ pub(super) enum Failure {
     OutputTooLarge,
 }
 
-impl Failure {
-    pub(super) fn from_error(error: LlmError) -> Self {
-        let error = match error {
-            LlmError::Cancelled => return Self::Cancelled,
-            LlmError::ChatGptPlan(error) => error,
-            _ => return Self::SessionUnavailable,
-        };
-        match error {
-            ChatGptPlanError::Account(error) => Self::Account(error.into()),
-            ChatGptPlanError::ModelUnavailable => Self::ModelUnavailable,
-            ChatGptPlanError::ContextTooLarge => Self::ContextTooLarge,
-            ChatGptPlanError::UnsupportedImage => Self::UnsupportedImage,
-            ChatGptPlanError::InvalidRequest => Self::InvalidRequest,
-            ChatGptPlanError::Unauthorized { status } => Self::Unauthorized { status },
-            ChatGptPlanError::RateLimited { retry_after } => Self::RateLimited {
-                retry_after: valid_retry_after(retry_after),
-            },
-            ChatGptPlanError::Unavailable { status } => Self::Unavailable { status },
-            ChatGptPlanError::Rejected { status } => Self::Rejected { status },
-            ChatGptPlanError::Network => Self::Network,
-            ChatGptPlanError::SessionUnavailable => Self::SessionUnavailable,
-            ChatGptPlanError::TimedOut => Self::TimedOut,
-            ChatGptPlanError::MalformedStream => Self::MalformedStream,
-            ChatGptPlanError::Interrupted => Self::Interrupted,
-            ChatGptPlanError::ProviderFailure => Self::ProviderFailure,
-            ChatGptPlanError::OutputTooLarge => Self::OutputTooLarge,
-        }
-    }
-
-    pub(super) fn into_error(self) -> LlmError {
-        let error = match self {
-            Self::Cancelled => return LlmError::Cancelled,
-            Self::Account(error) => ChatGptPlanError::Account(error.into()),
-            Self::ModelUnavailable => ChatGptPlanError::ModelUnavailable,
-            Self::ContextTooLarge => ChatGptPlanError::ContextTooLarge,
-            Self::UnsupportedImage => ChatGptPlanError::UnsupportedImage,
-            Self::InvalidRequest => ChatGptPlanError::InvalidRequest,
-            Self::Unauthorized { status } => ChatGptPlanError::Unauthorized { status },
-            Self::RateLimited { retry_after } => ChatGptPlanError::RateLimited {
-                retry_after: valid_retry_after(retry_after),
-            },
-            Self::Unavailable { status } => ChatGptPlanError::Unavailable { status },
-            Self::Rejected { status } => ChatGptPlanError::Rejected { status },
-            Self::Network => ChatGptPlanError::Network,
-            Self::SessionUnavailable => ChatGptPlanError::SessionUnavailable,
-            Self::TimedOut => ChatGptPlanError::TimedOut,
-            Self::MalformedStream => ChatGptPlanError::MalformedStream,
-            Self::Interrupted => ChatGptPlanError::Interrupted,
-            Self::ProviderFailure => ChatGptPlanError::ProviderFailure,
-            Self::OutputTooLarge => ChatGptPlanError::OutputTooLarge,
-        };
-        error.into()
-    }
-}
-
-fn valid_retry_after(delay: Option<f64>) -> Option<f64> {
-    delay.filter(|delay| (0.0..=86_400.0).contains(delay))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum AccountFailure {
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "ChatGptAuthError",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum WireAuthError {
     InvalidConfiguration,
     InvalidDiscovery,
     CallbackUnavailable,
@@ -293,54 +273,6 @@ pub(super) enum AccountFailure {
     MalformedCatalog,
     CatalogRejected { status: u16 },
     RevocationUnconfirmed,
-}
-
-impl From<ChatGptAuthError> for AccountFailure {
-    fn from(error: ChatGptAuthError) -> Self {
-        match error {
-            ChatGptAuthError::InvalidConfiguration => Self::InvalidConfiguration,
-            ChatGptAuthError::InvalidDiscovery => Self::InvalidDiscovery,
-            ChatGptAuthError::CallbackUnavailable => Self::CallbackUnavailable,
-            ChatGptAuthError::InvalidCallback => Self::InvalidCallback,
-            ChatGptAuthError::Denied => Self::Denied,
-            ChatGptAuthError::TimedOut => Self::TimedOut,
-            ChatGptAuthError::Connection => Self::Connection,
-            ChatGptAuthError::InvalidGrant => Self::InvalidGrant,
-            ChatGptAuthError::ClientRejected => Self::ClientRejected,
-            ChatGptAuthError::MalformedToken => Self::MalformedToken,
-            ChatGptAuthError::InvalidIdentity => Self::InvalidIdentity,
-            ChatGptAuthError::PlanPermissionMissing => Self::PlanPermissionMissing,
-            ChatGptAuthError::PlanApprovalRequired => Self::PlanApprovalRequired,
-            ChatGptAuthError::SessionExpired => Self::SessionExpired,
-            ChatGptAuthError::MalformedCatalog => Self::MalformedCatalog,
-            ChatGptAuthError::CatalogRejected { status } => Self::CatalogRejected { status },
-            ChatGptAuthError::RevocationUnconfirmed => Self::RevocationUnconfirmed,
-        }
-    }
-}
-
-impl From<AccountFailure> for ChatGptAuthError {
-    fn from(error: AccountFailure) -> Self {
-        match error {
-            AccountFailure::InvalidConfiguration => Self::InvalidConfiguration,
-            AccountFailure::InvalidDiscovery => Self::InvalidDiscovery,
-            AccountFailure::CallbackUnavailable => Self::CallbackUnavailable,
-            AccountFailure::InvalidCallback => Self::InvalidCallback,
-            AccountFailure::Denied => Self::Denied,
-            AccountFailure::TimedOut => Self::TimedOut,
-            AccountFailure::Connection => Self::Connection,
-            AccountFailure::InvalidGrant => Self::InvalidGrant,
-            AccountFailure::ClientRejected => Self::ClientRejected,
-            AccountFailure::MalformedToken => Self::MalformedToken,
-            AccountFailure::InvalidIdentity => Self::InvalidIdentity,
-            AccountFailure::PlanPermissionMissing => Self::PlanPermissionMissing,
-            AccountFailure::PlanApprovalRequired => Self::PlanApprovalRequired,
-            AccountFailure::SessionExpired => Self::SessionExpired,
-            AccountFailure::MalformedCatalog => Self::MalformedCatalog,
-            AccountFailure::CatalogRejected { status } => Self::CatalogRejected { status },
-            AccountFailure::RevocationUnconfirmed => Self::RevocationUnconfirmed,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -465,11 +397,17 @@ mod tests {
             ChatGptPlanError::SessionUnavailable.into()
         );
         assert_eq!(
-            Failure::RateLimited {
+            Failure::Plan(ChatGptPlanError::RateLimited {
                 retry_after: Some(f64::INFINITY)
-            }
+            })
             .into_error(),
             ChatGptPlanError::RateLimited { retry_after: None }.into()
         );
+        for payload in [
+            r#"{"plan":{"rate_limited":{"retry_after":1.0,"message":"unexpected"}}}"#,
+            r#"{"plan":{"account":{"catalog_rejected":{"status":403,"message":"unexpected"}}}}"#,
+        ] {
+            assert!(serde_json::from_str::<Failure>(payload).is_err());
+        }
     }
 }

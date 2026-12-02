@@ -8,15 +8,20 @@ mod owner;
 mod tests;
 
 use super::process::SessionProcess;
+use super::wire::{read_frame, write_frame};
 use crate::windows_app::display_share_control::{
     private_panel_listener, random_nonce, valid_nonce,
 };
 use crate::windows_app::panel_host::connect_host_process;
 use anyhow::{ensure, Result};
+use frames::{Reply, RESPONSE_BYTES};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
+use freely_llm::LlmProviding;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
+use tokio::time::{timeout, timeout_at, Instant};
 use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
 pub(super) use client::PlanProxy;
@@ -44,20 +49,79 @@ impl PlanListener {
 
     /// The caller sends this listener's nonce through the already authenticated
     /// meeting control channel and retains the exact meeting process and Job.
-    pub(super) async fn serve(
-        mut self,
-        process: &SessionProcess,
-        admission: &PlanAdmission,
-        provider: &DesktopChatGptSession,
-    ) -> Result<()> {
-        tokio::select! {
-            biased;
-            _ = admission.wait_closed() => return Ok(()),
-            connected = timeout(CONNECT_TIMEOUT, process.authenticate(&mut self.pipe)) => {
-                connected??;
-            }
+    async fn authenticate(mut self, process: &SessionProcess) -> Result<NamedPipeServer> {
+        timeout(CONNECT_TIMEOUT, process.authenticate(&mut self.pipe)).await??;
+        timeout(
+            WRITE_TIMEOUT,
+            write_frame(&mut self.pipe, &Reply::Ready, RESPONSE_BYTES),
+        )
+        .await??;
+        Ok(self.pipe)
+    }
+}
+
+/// This task is owned by the panel runtime, outside the meeting Job. The
+/// supervisor observes its inference drain separately from durable auth work.
+pub(super) struct PlanOwner {
+    provider: Arc<DesktopChatGptSession>,
+    admission: Arc<PlanAdmission>,
+    task: Option<JoinHandle<Result<()>>>,
+}
+
+impl PlanOwner {
+    pub(super) fn new(provider: DesktopChatGptSession) -> Self {
+        Self {
+            provider: Arc::new(provider),
+            admission: Arc::default(),
+            task: None,
         }
-        owner::serve(self.pipe, admission, provider).await
+    }
+
+    pub(super) fn admission(&self) -> Arc<PlanAdmission> {
+        Arc::clone(&self.admission)
+    }
+
+    pub(super) async fn prepare(
+        &mut self,
+        listener: PlanListener,
+        process: &SessionProcess,
+    ) -> Result<()> {
+        ensure!(self.task.is_none(), "private plan relay already prepared");
+        let pipe = listener.authenticate(process).await?;
+        let provider = Arc::clone(&self.provider);
+        let admission = self.admission();
+        self.task = Some(tokio::spawn(async move {
+            owner::serve(pipe, &admission, provider.as_ref()).await
+        }));
+        Ok(())
+    }
+
+    pub(super) fn begin(&self) -> Result<bool> {
+        ensure!(self.task.is_some(), "private plan relay not prepared");
+        self.admission.authorize()
+    }
+
+    pub(super) async fn retire(&mut self, deadline: Instant) -> Result<()> {
+        self.admission.close();
+        if let Some(task) = self.task.as_mut() {
+            // Always drain the provider, even if the relay task failed before
+            // reaching its own normal cancellation path.
+            let provider = &self.provider;
+            let (_, joined) = timeout_at(deadline, async {
+                tokio::join!(provider.cancel_all(), task)
+            })
+            .await?;
+            joined??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PlanOwner {
+    fn drop(&mut self) {
+        // The independent owner task drains even if its supervisor is dropped
+        // while connecting, ending or waiting for an exact Job receipt.
+        self.admission.close();
     }
 }
 
@@ -65,10 +129,17 @@ impl PlanListener {
 pub(super) async fn connect(nonce: &str, panel_pid: u32) -> Result<PlanProxy> {
     ensure!(valid_nonce(nonce.as_bytes()), "invalid private plan relay");
     let name = format!("{PIPE_PREFIX}{nonce}");
-    let (pipe, _panel) = timeout(
+    let (mut pipe, _panel) = timeout(
         CONNECT_TIMEOUT,
         connect_host_process(&name, panel_pid, PROCESS_QUERY_LIMITED_INFORMATION),
     )
     .await??;
+    ensure!(
+        matches!(
+            timeout(CONNECT_TIMEOUT, read_frame(&mut pipe, RESPONSE_BYTES)).await??,
+            Some(Reply::Ready)
+        ),
+        "the private plan relay did not authenticate"
+    );
     Ok(PlanProxy::start(pipe))
 }

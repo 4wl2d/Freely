@@ -1,4 +1,5 @@
 use super::build_speech_engine;
+use super::chatgpt_relay::{self, PlanAdmission, PlanListener, PlanOwner};
 use super::cloud_consent::SpeechStart;
 use super::grok::{self, GrokCleanupFailed, GrokStartFailure, GrokWorkspace};
 use super::observation::{
@@ -18,6 +19,7 @@ use freely_app::{
     AnswerRetry, AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice,
 };
 use freely_core::{GenerationId, SessionPhase};
+use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::scene_trace::clock_ns;
@@ -74,6 +76,8 @@ enum Command {
         revoke_handle: Option<u64>,
         context: MeetingContext,
         grok_workspace: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_nonce: Option<String>,
     },
     BeginPreparedSession,
     RevokeCloudSpeech,
@@ -128,11 +132,10 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
     let cloud = settings.cloud_speech.is_some();
     let supported = settings.local_answer.as_ref().is_none_or(|local| {
         local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
-    }) && settings.chatgpt_answer.is_none()
-        && settings
-            .grok_build_answer
-            .as_ref()
-            .is_none_or(|selection| GrokBuildAnswerSettings::supports_model(&selection.model))
+    }) && settings
+        .grok_build_answer
+        .as_ref()
+        .is_none_or(|selection| GrokBuildAnswerSettings::supports_model(&selection.model))
         && (cloud
             || WHISPER_ENGINE_LINKED
             || settings.local_speech == DesktopLocalSpeechModel::Parakeet);
@@ -175,6 +178,7 @@ pub(super) struct IsolatedMeeting {
     visual_commands: mpsc::Sender<PendingVisual>,
     visual: Arc<VisualOwner>,
     answer_stop: watch::Sender<Option<GenerationId>>,
+    plan_admission: Option<Arc<PlanAdmission>>,
     revocation_event: Option<Arc<RevocationEvent>>,
     revoke: watch::Sender<Option<Instant>>,
     end: watch::Sender<Option<Instant>>,
@@ -191,6 +195,7 @@ impl IsolatedMeeting {
         speech: SpeechStart,
         context: MeetingContext,
         grok_build: bool,
+        plan: Option<DesktopChatGptSession>,
         runtime: &Handle,
     ) -> Result<Self> {
         validate_context(&context)?;
@@ -221,12 +226,17 @@ impl IsolatedMeeting {
         let grok_workspace = workspace.as_ref().map(GrokWorkspace::id);
         let event = revocation_event.clone();
         let observations = Arc::clone(&slices);
+        let plan = plan.map(PlanOwner::new);
+        let plan_admission = plan.as_ref().map(PlanOwner::admission);
         let owner = runtime.spawn(async move {
             let result = supervise(
-                revision,
-                speech,
-                context,
+                StartSettings {
+                    revision,
+                    speech,
+                    context,
+                },
                 workspace,
+                plan,
                 Controls {
                     incoming,
                     visual_incoming,
@@ -249,6 +259,7 @@ impl IsolatedMeeting {
             visual_commands,
             visual,
             answer_stop,
+            plan_admission,
             revocation_event,
             revoke,
             end,
@@ -307,6 +318,9 @@ impl IsolatedMeeting {
     }
 
     pub(super) fn stop_answer(&self, generation: GenerationId) {
+        if let Some(plan) = &self.plan_admission {
+            plan.stop(generation.raw_value());
+        }
         self.visual
             .stop_upload(&self.slices.answer.borrow(), generation, &self.end);
         self.answer_stop.send_replace(Some(generation));
@@ -365,6 +379,9 @@ impl IsolatedMeeting {
         // End also withdraws cloud audio permission immediately. Keep this
         // signal and the End intent together for the receipt reader.
         self.end.send_modify(|requested| {
+            if let Some(plan) = &self.plan_admission {
+                plan.close();
+            }
             let deadline = stop_deadline(self.revocation_event.as_deref());
             *requested = Some(requested.map_or(deadline, |earlier| earlier.min(deadline)));
         });
@@ -383,6 +400,9 @@ impl IsolatedMeeting {
 
 impl Drop for IsolatedMeeting {
     fn drop(&mut self) {
+        if let Some(plan) = &self.plan_admission {
+            plan.close();
+        }
         self.revoke_screen();
     }
 }
@@ -396,11 +416,16 @@ fn stop_deadline(event: Option<&RevocationEvent>) -> Instant {
     }
 }
 
-async fn supervise(
+struct StartSettings {
     revision: [u8; 32],
     speech: SpeechStart,
     context: MeetingContext,
+}
+
+async fn supervise(
+    start: StartSettings,
     workspace: Option<GrokWorkspace>,
+    mut plan: Option<PlanOwner>,
     controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<()> {
@@ -422,7 +447,7 @@ async fn supervise(
         Ok(owned) => owned,
         Err(error) => {
             mark_disconnected(slices);
-            if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
+            if matches!(start.speech, SpeechStart::ConfirmedCloud { .. }) {
                 // No capture can start without the authenticated Begin command.
                 publish_revoked(slices);
             }
@@ -431,11 +456,12 @@ async fn supervise(
         }
     };
     let mut watchdog = controls.ending.clone();
+    let ending = controls.ending.clone();
     let mut ending_during_revoke = controls.ending.clone();
     let mut revoke_watchdog = controls.revoking.clone();
     let mut revoked = slices.subscribe_session_status();
     let completion = tokio::select! {
-        result = run_owned(&process, pipe, revision, speech, context, controls, slices) => result,
+        result = run_owned(&process, pipe, start, controls, slices, plan.as_mut()) => result,
         result = async {
             sleep_until(end_deadline(&mut watchdog).await?).await;
             Result::<()>::Ok(())
@@ -447,6 +473,9 @@ async fn supervise(
         } => result,
     };
 
+    if let Some(plan) = &plan {
+        plan.admission().close();
+    }
     if completion
         .as_ref()
         .is_err_and(|error| !error.is::<PreparationFailure>())
@@ -456,6 +485,23 @@ async fn supervise(
     if !matches!(&completion, Ok(SessionCompletion::Ended(_))) {
         force_and_confirm_retirement(&process).await;
     }
+    let plan_cleanup = if let Some(plan) = plan.as_mut() {
+        let deadline = ending
+            .borrow()
+            .unwrap_or_else(|| Instant::now() + END_GRACE);
+        plan.retire(deadline).await
+    } else {
+        Ok(())
+    };
+    let completion = match (completion, plan_cleanup) {
+        (Ok(_), Err(_)) => {
+            mark_disconnected(slices);
+            Err(anyhow!(
+                "The ChatGPT plan transport did not retire cleanly."
+            ))
+        }
+        (completion, _) => completion,
+    };
     // Every branch has either received the clean End and verified Job exit,
     // or verified that forced retirement has removed the exact Job's workers.
     let workspace_cleanup = workspace.map_or(Ok(()), GrokWorkspace::remove);
@@ -570,11 +616,10 @@ async fn force_and_confirm_retirement(process: &process::SessionProcess) {
 async fn run_owned(
     process: &process::SessionProcess,
     mut pipe: NamedPipeServer,
-    revision: [u8; 32],
-    speech: SpeechStart,
-    context: MeetingContext,
+    start: StartSettings,
     controls: Controls,
     slices: &AppStateSlices,
+    mut plan: Option<&mut PlanOwner>,
 ) -> Result<SessionCompletion> {
     let Controls {
         mut incoming,
@@ -602,15 +647,24 @@ async fn run_owned(
         .as_ref()
         .map(|event| event.duplicate_for_child(process))
         .transpose()?;
-    let cloud = matches!(speech, SpeechStart::ConfirmedCloud { .. });
+    let listener = plan
+        .is_some()
+        .then(PlanListener::bind)
+        .transpose()
+        .map_err(|_| PreparationFailure::AnswerConnection)?;
+    let uses_plan = listener.is_some();
+    let cloud = matches!(start.speech, SpeechStart::ConfirmedCloud { .. });
     let start = Command::Start {
-        revision,
-        speech,
+        revision: start.revision,
+        speech: start.speech,
         revoke_handle,
-        context,
+        context: start.context,
         grok_workspace,
+        plan_nonce: listener
+            .as_ref()
+            .map(|listener| listener.nonce().to_owned()),
     };
-    if cloud || grok_workspace.is_some() {
+    if cloud || grok_workspace.is_some() || uses_plan {
         let grace = if grok_workspace.is_some() {
             GROK_PREPARE_GRACE
         } else {
@@ -618,6 +672,11 @@ async fn run_owned(
         };
         let prepare = async {
             send_command(&mut writer, start).await?;
+            if let (Some(plan), Some(listener)) = (plan.as_deref_mut(), listener) {
+                plan.prepare(listener, process)
+                    .await
+                    .map_err(|_| PreparationFailure::AnswerConnection)?;
+            }
             read_preparation(&mut reader).await
         };
         tokio::select! {
@@ -634,6 +693,7 @@ async fn run_owned(
                 Err(_) if grok_workspace.is_some() => {
                     return Err(PreparationFailure::GrokBuild(GrokStartFailure::Unavailable).into());
                 }
+                Err(_) if uses_plan => return Err(PreparationFailure::AnswerConnection.into()),
                 Err(error) => return Err(error.into()),
             },
         }
@@ -656,7 +716,22 @@ async fn run_owned(
                 deadline?;
                 return Err(anyhow!("Cloud audio admission was revoked."));
             }
-            admitted = send_command(&mut writer, Command::BeginPreparedSession) => admitted?,
+            admitted = async {
+                if let Some(plan) = &plan {
+                    if !plan.begin()? {
+                        return Ok(false);
+                    }
+                }
+                send_command(&mut writer, Command::BeginPreparedSession).await?;
+                Ok::<bool, anyhow::Error>(true)
+            } => {
+                if !admitted? {
+                    if let Some(deadline) = *ending.borrow() {
+                        return Ok(SessionCompletion::CancelledBeforeStart(deadline));
+                    }
+                    return Err(PreparationFailure::AnswerConnection.into());
+                }
+            },
         }
     } else {
         send_command(&mut writer, start).await?;
@@ -833,6 +908,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             revoke_handle,
             context,
             grok_workspace,
+            plan_nonce,
         }) = timeout(CONNECT_GRACE, read_frame(&mut reader, COMMAND_BYTES)).await??
         else {
             return Err(anyhow!("Expected an explicit Windows meeting start."));
@@ -869,6 +945,10 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         ensure!(
             settings.grok_build_answer.is_some() == grok_workspace.is_some(),
             "The Grok Build workspace did not match the selected answer connection."
+        );
+        ensure!(
+            settings.chatgpt_answer.is_some() == plan_nonce.is_some(),
+            "The private plan relay did not match the selected answer connection."
         );
         let scope =
             capture_scope(&settings).context("The Windows meeting scope is unsupported.")?;
@@ -908,6 +988,11 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                     Ok(answers)
                 })
                 .map_err(PreparationFailure::from)
+        } else if let Some(nonce) = plan_nonce.as_deref() {
+            chatgpt_relay::connect(nonce, owner_pid)
+                .await
+                .map(|provider| MeetingAnswers::ChatGptRelay(Arc::new(provider)))
+                .map_err(|_| PreparationFailure::AnswerConnection)
         } else {
             prepare_answers(&mut settings)
         };
@@ -960,7 +1045,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 &handle,
             )?
         } else {
-            if grok_workspace.is_some() {
+            if grok_workspace.is_some() || plan_nonce.is_some() {
                 await_admission(&mut reader, &mut writer, None).await?;
             }
             drop(settings_lock);
@@ -998,7 +1083,9 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
 fn prepare_answers(
     settings: &mut DesktopSettings,
 ) -> std::result::Result<MeetingAnswers, PreparationFailure> {
-    if let Some(api) = &settings.api_answer {
+    if settings.chatgpt_answer.is_some() {
+        Err(PreparationFailure::AnswerConnection)
+    } else if let Some(api) = &settings.api_answer {
         MeetingAnswers::pinned_api(api).map_err(|_| PreparationFailure::AnswerConnection)
     } else if let Some(custom) = &settings.custom_answer {
         settings.preferences.ai.automatic_answers = false;
@@ -1494,6 +1581,21 @@ mod tests {
         assert!(!eligible(&settings));
     }
 
+    #[test]
+    fn a_selected_plan_cannot_open_an_answer_route_without_the_relay() {
+        let mut settings = DesktopSettings::default();
+        settings.preferences.audio.microphone_enabled = true;
+        settings.chatgpt_answer = Some(freely_storage::ChatGptPlanAnswerSettings {
+            account_id: Uuid::new_v4(),
+            model_slug: "fixture-plan-model".into(),
+        });
+        assert!(eligible(&settings));
+        assert!(matches!(
+            prepare_answers(&mut settings),
+            Err(PreparationFailure::AnswerConnection)
+        ));
+    }
+
     #[tokio::test]
     async fn start_wire_preserves_bounded_temporary_context() {
         let max_escaped = "\\\"\n".repeat(MAX_CONTEXT_FIELD_BYTES / 3);
@@ -1517,6 +1619,7 @@ mod tests {
                         pinned_facts: pinned_facts.clone(),
                     },
                     grok_workspace: Some(workspace),
+                    plan_nonce: None,
                 },
             )
             .await

@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use freely_llm::{ChatGptPlanError, LlmError, LlmProviding};
 use parking_lot::Mutex;
 use std::future::{poll_fn, Future};
+use std::io;
 use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -13,12 +14,17 @@ use uuid::Uuid;
 
 #[derive(Default)]
 struct State {
+    authorized: bool,
     epoch: u64,
     active: Option<Uuid>,
     stopped: Option<Uuid>,
     draining: bool,
     closed: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("private plan relay retired")]
+struct Retired;
 
 /// Owned by the panel, so a visible Stop or End never waits for a pipe write.
 /// Its lock orders cancellation against a poll that admits a provider request.
@@ -29,6 +35,16 @@ pub(in crate::windows_app::session) struct PlanAdmission {
 }
 
 impl PlanAdmission {
+    pub(super) fn authorize(&self) -> Result<bool> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Ok(false);
+        }
+        ensure!(!state.authorized, "unexpected private plan authorization");
+        state.authorized = true;
+        Ok(true)
+    }
+
     pub(in crate::windows_app::session) fn stop(&self, id: Uuid) {
         let mut state = self.state.lock();
         if !state.closed && state.active.is_none_or(|active| active == id) {
@@ -51,8 +67,9 @@ impl PlanAdmission {
 
     fn begin(&self, epoch: u64, id: Uuid) -> Result<()> {
         let mut state = self.state.lock();
+        ensure!(!state.closed, Retired);
         ensure!(
-            !state.closed && state.epoch == epoch && state.active.is_none(),
+            state.authorized && state.epoch == epoch && state.active.is_none(),
             "unexpected private plan request"
         );
         state.active = Some(id);
@@ -61,8 +78,9 @@ impl PlanAdmission {
 
     fn start_drain(&self, epoch: u64) -> Result<()> {
         let mut state = self.state.lock();
+        ensure!(!state.closed, Retired);
         ensure!(
-            !state.closed && !state.draining && state.epoch == epoch,
+            state.authorized && !state.draining && state.epoch == epoch,
             "unexpected private plan cancellation"
         );
         state.draining = true;
@@ -72,8 +90,9 @@ impl PlanAdmission {
 
     fn finish_drain(&self, epoch: u64) -> Result<()> {
         let mut state = self.state.lock();
+        ensure!(!state.closed, Retired);
         ensure!(
-            !state.closed && state.draining && state.epoch == epoch,
+            state.draining && state.epoch == epoch,
             "unexpected private plan cancellation receipt"
         );
         state.epoch = epoch
@@ -145,17 +164,54 @@ pub(super) async fn serve(
         }
         Ok(())
     };
-    let result = tokio::select! {
+    let urgent_stop = async {
+        let mut changed = admission.changed.subscribe();
+        let mut cancelled = None;
+        loop {
+            let stopped = {
+                let state = admission.state.lock();
+                state.stopped.filter(|id| state.active == Some(*id))
+            };
+            if stopped.is_some() && stopped != cancelled {
+                cancelled = stopped;
+                // The answer writer may be backpressured. Cancel transport
+                // even while that task finishes its already-started frame.
+                provider.cancel_all().await;
+            }
+            if changed.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let result: Result<()> = tokio::select! {
         biased;
         _ = admission.wait_closed() => Ok(()),
+        result = urgent_stop => result,
         result = inbound => result,
         result = relay => result,
     };
+    let retired = admission.state.lock().closed;
     admission.close();
     // Draining inference never waits for an auth-only renewal. The existing
     // panel retirement lease tracks that preparation on the owner's runtime.
     provider.cancel_all().await;
-    result
+    match result {
+        Err(error)
+            if error.is::<Retired>()
+                || (retired
+                    && error.downcast_ref::<io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::UnexpectedEof
+                        )
+                    })) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 async fn serve_request(

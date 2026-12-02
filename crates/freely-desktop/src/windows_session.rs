@@ -62,6 +62,7 @@ pub enum MeetingAnswers {
         session: DesktopChatGptSession,
         budget: Arc<SharedRequestBudget>,
     },
+    ChatGptRelay(Arc<dyn LlmProviding>),
     GrokBuild {
         provider: Arc<GrokBuildProvider>,
         budget: Arc<SharedRequestBudget>,
@@ -106,6 +107,7 @@ impl MeetingAnswers {
             Self::Desktop { local, api } => local.is_some() || api.is_some(),
             Self::PinnedApi { .. }
             | Self::ChatGpt { .. }
+            | Self::ChatGptRelay(_)
             | Self::GrokBuild { .. }
             | Self::Custom { .. } => true,
         }
@@ -272,6 +274,10 @@ impl Meeting {
                 let session = Arc::new(session);
                 let provider: ProviderFactory = Arc::new(move |_, _, _| session.clone());
                 (provider, WindowsScreenContext::new(None), budget)
+            }
+            MeetingAnswers::ChatGptRelay(relay) => {
+                let factory: ProviderFactory = Arc::new(move |_, _, _| relay.clone());
+                (factory, WindowsScreenContext::new(None), Arc::default())
             }
             MeetingAnswers::GrokBuild { provider, budget } => {
                 let factory: ProviderFactory = Arc::new(move |_, _, _| provider.clone());
