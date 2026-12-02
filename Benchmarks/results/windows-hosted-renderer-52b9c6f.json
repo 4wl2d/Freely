@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "pullRequestHead": "52b9c6fb47cca9bab22bfa0126a61fae580031e7",
+  "workflowCheckout": "99aab42d2dd169ddbb99ffa55ac730f5e42bc602",
+  "sourceTree": "e15901ee9a082bce4b5a66c80afaaccad3be15c8",
+  "workflowRunId": 46978370157,
+  "scope": "Hosted unsigned Windows installation and renderer observation. GPUI reports adapter fields directly. Native client hardware and Direct3D feature level require separate evidence.",
+  "windows": [
+    {
+      "architecture": "arm64",
+      "operatingSystem": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "jobId": 143812190220,
+      "artifacts": {
+        "package": 15658453159,
+        "upgrade": 15659247431,
+        "installed": 15659602384
+      },
+      "packageSha256": {
+        "installer": "0af7b3f27c1880df0d24e4db620684256745738c5244165a97d26f3a54b0c9d5",
+        "inventory": "d2d9cf4f94fc0e39a6ebb6d3354aa45fc2aee0465a552ffa800f2edb9a0f0398",
+        "sbom": "a0b54a239af16112af386e465347f98f1fe4162e218482ccb37b0dd51f568b97"
+      },
+      "verifiedCabinetPayloadFiles": 24,
+      "installedExecutableSha256": "2d093b05a0fbb3b681ead93600fb2e513bd9a35b4de93bf56cf4e838975d5462",
+      "unsignedUpgradePassed": true,
+      "endToSessionExitMs": 60,
+      "meetingJobEmpty": true,
+      "smokeCaptures": [
+        {
+          "mode": "launch",
+          "sha256": "065c8e4607dea2eeac004612180a9327c14aacbcf6edb8683188c04d803e2cd8",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.9818"
+          }
+        },
+        {
+          "mode": "hosted-panel",
+          "sha256": "065c8e4607dea2eeac004612180a9327c14aacbcf6edb8683188c04d803e2cd8",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.9818"
+          }
+        }
+      ]
+    },
+    {
+      "architecture": "x64",
+      "operatingSystem": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "jobId": 143812189808,
+      "artifacts": {
+        "package": 15661335967,
+        "upgrade": 15659408526,
+        "installed": 15661316148
+      },
+      "packageSha256": {
+        "installer": "7dcf07c4ed24ea3f34251d606ad82708b3abf059f3062aea308aa28752f622aa",
+        "inventory": "dfe1593060280f8b7c2b3e2906390c99f91e1fa24fce718e2dd8c979a911740a",
+        "sbom": "53ffd107dbc655285ab842280827831d2b66c775300b6706ee84220c8396a1b9"
+      },
+      "verifiedCabinetPayloadFiles": 25,
+      "installedExecutableSha256": "020158fc9e08517413a622ed5069102659ca570d9b4d442e77a7062020165c70",
+      "unsignedUpgradePassed": true,
+      "endToSessionExitMs": 61,
+      "meetingJobEmpty": true,
+      "smokeCaptures": [
+        {
+          "mode": "launch",
+          "sha256": "ba2fba52866b2c7ef24611e2b1e092c3e6a2e8bac436ab50bc255ee1b60ac828",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.33648"
+          }
+        },
+        {
+          "mode": "hosted-panel",
+          "sha256": "ba2fba52866b2c7ef24611e2b1e092c3e6a2e8bac436ab50bc255ee1b60ac828",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.33648"
+          }
+        }
+      ]
+    }
+  ]
+}
