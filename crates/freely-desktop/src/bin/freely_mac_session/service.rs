@@ -29,6 +29,7 @@ use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
+use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::scene_trace;
 use freely_diag::DiagnosticValue;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
@@ -210,11 +211,13 @@ pub(super) fn run() -> Result<()> {
         .name("freely-session-control".into())
         .spawn(move || read_commands(commands, authorization))?;
     let retirement = Arc::new(SessionGrokRetirement::default());
+    let plan_work = PendingSettingsWork::default();
     let session = runtime.spawn(serve(
         receive,
         power_events,
         ui.clone(),
         retirement.clone(),
+        plan_work.clone(),
     ));
     let mut tray = None;
     let mut output = PresentationDriver::new(mtm);
@@ -225,7 +228,11 @@ pub(super) fn run() -> Result<()> {
     // An AVFoundation prompt belongs to the system until the completion callback runs.
     // Keep the service's UI lease until that dialog settles if teardown races
     // the share request or the host dies before it can send its saved lock.
+    // After the meeting stops, only previously admitted ChatGPT account work
+    // may keep the runtime alive. The finished branch withdraws session UI
+    // independently; the host still waits for the actual helper exit.
     while !session.is_finished()
+        || !plan_work.is_idle()
         || ui.audio_authorization.wait_before_exit()
         || !output.is_drained()
         || fixture_output
@@ -356,6 +363,7 @@ impl PreparedSession {
         ui: &SessionUi,
         approved_speech: Option<CloudSpeechStart>,
         retirement: &SessionGrokRetirement,
+        plan_work: &PendingSettingsWork,
     ) -> Result<Self> {
         anyhow::ensure!(
             DESKTOP_RELEASE || approved_speech.is_none(),
@@ -458,7 +466,11 @@ impl PreparedSession {
                             DesktopChatGptPlan::new(DesktopSettingsStore::new(&directory), vault)?;
                         let plan: Arc<dyn LlmProviding> = Arc::new(
                             actor
-                                .bind_selected_session(selected, request_budget.clone())
+                                .bind_selected_session_with_pending_settings(
+                                    selected,
+                                    request_budget.clone(),
+                                    plan_work,
+                                )
                                 .await?,
                         );
                         let current = settings_store.read_existing()?;
@@ -782,6 +794,7 @@ async fn serve(
     mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
     ui: Arc<SessionUi>,
     retirement: Arc<SessionGrokRetirement>,
+    plan_work: PendingSettingsWork,
 ) -> Result<Option<SessionExit>> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
@@ -819,7 +832,7 @@ async fn serve(
         );
     }
     ui.request(revision, active);
-    let opening = PreparedSession::open(&ui, cloud_speech, &retirement);
+    let opening = PreparedSession::open(&ui, cloud_speech, &retirement, &plan_work);
     tokio::pin!(opening);
     let prepared = loop {
         tokio::select! {
@@ -829,11 +842,20 @@ async fn serve(
                 return Ok(None);
             }
             input = receive.recv() => match input {
-                Some(Input::Command(SessionCommand::End)) | None => return Ok(None),
+                Some(Input::Command(SessionCommand::End)) => {
+                    if !plan_work.is_idle() {
+                        pipe_closed(publish(&mut output, SessionSnapshot {
+                            status: "Stopping".into(),
+                            ..Default::default()
+                        }))?;
+                    }
+                    return Ok(None);
+                }
                 Some(Input::Disconnected(result)) => {
                     result?;
                     return Ok(None);
                 }
+                None => return Ok(None),
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                     ui.request(revision, active);
                 }

@@ -130,11 +130,10 @@ fn spawn_preparation<T: Send + 'static>(
     pending_settings: Option<&PendingSettingsWork>,
     prepare: impl Future<Output = Result<T, LlmError>> + Send + 'static,
 ) -> JoinHandle<Result<T, LlmError>> {
-    let lease = pending_settings.map(PendingSettingsWork::track);
-    tokio::spawn(async move {
-        let _lease = lease;
-        prepare.await
-    })
+    match pending_settings {
+        Some(work) => work.spawn(prepare),
+        None => tokio::spawn(prepare),
+    }
 }
 
 async fn wait_for_preparation<T>(
