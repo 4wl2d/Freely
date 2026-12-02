@@ -1,5 +1,5 @@
 use super::settings_window::Section;
-use super::SetupWindow;
+use super::{MeetingFile, SetupWindow};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     TreeId, TreeInfo, TreeUpdate,
@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 36;
+const NODE_COUNT: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -61,6 +61,10 @@ pub(super) enum Target {
     DisplayPrivacyDisclosure,
     EndWithoutSaving,
     ContinueMeeting,
+    EndSaveTranscriptText,
+    EndSaveTranscriptMarkdown,
+    EndSaveSummaryText,
+    EndSaveSummaryMarkdown,
 }
 
 impl Target {
@@ -101,6 +105,10 @@ impl Target {
         Self::DisplayPrivacyDisclosure,
         Self::EndWithoutSaving,
         Self::ContinueMeeting,
+        Self::EndSaveTranscriptText,
+        Self::EndSaveTranscriptMarkdown,
+        Self::EndSaveSummaryText,
+        Self::EndSaveSummaryMarkdown,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -144,6 +152,17 @@ impl Target {
 
     fn end_button(self) -> bool {
         matches!(self, Self::EndWithoutSaving | Self::ContinueMeeting)
+            || self.meeting_export().is_some()
+    }
+
+    pub(super) fn meeting_export(self) -> Option<(MeetingFile, bool)> {
+        match self {
+            Self::EndSaveTranscriptText => Some((MeetingFile::Transcript, false)),
+            Self::EndSaveTranscriptMarkdown => Some((MeetingFile::Transcript, true)),
+            Self::EndSaveSummaryText => Some((MeetingFile::Summary, false)),
+            Self::EndSaveSummaryMarkdown => Some((MeetingFile::Summary, true)),
+            _ => None,
+        }
     }
 
     fn settings_section(self) -> Option<Section> {
@@ -182,7 +201,30 @@ struct MeetingScope {
 enum Scope {
     Meeting(MeetingScope),
     Setup(Box<setup::Scope>),
-    EndDialog { session: Uuid, generation: u64 },
+    EndDialog {
+        session: Uuid,
+        generation: u64,
+        transcript_available: bool,
+        summary_available: bool,
+    },
+}
+
+impl Scope {
+    fn allows_end(&self, target: Target) -> bool {
+        let Self::EndDialog {
+            transcript_available,
+            summary_available,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match target.meeting_export() {
+            Some((MeetingFile::Transcript, _)) => *transcript_available,
+            Some((MeetingFile::Summary, _)) => *summary_available,
+            None => target.end_button(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,6 +233,7 @@ enum Invocation {
     Setup(Target),
     EndWithoutSaving,
     ContinueMeeting,
+    SaveMeetingFile { kind: MeetingFile, markdown: bool },
 }
 
 #[derive(PartialEq)]
@@ -291,7 +334,7 @@ impl Published {
                                     && scope.prepare_display_privacy)
                         }
                         Scope::Setup(scope) => scope.allows(target),
-                        Scope::EndDialog { .. } => target.end_button(),
+                        Scope::EndDialog { .. } => scope.allows_end(target),
                     } {
                         // The Windows adapter exposes AccessKit Click as UIA Invoke.
                         node.add_action(Action::Click);
@@ -345,12 +388,14 @@ impl Published {
                 Some(Invocation::Setup(item))
             }
             (previous @ Scope::EndDialog { .. }, current @ Scope::EndDialog { .. })
-                if previous == current =>
+                if previous == current && current.allows_end(item) =>
             {
                 match item {
                     Target::EndWithoutSaving => Some(Invocation::EndWithoutSaving),
                     Target::ContinueMeeting => Some(Invocation::ContinueMeeting),
-                    _ => None,
+                    _ => item
+                        .meeting_export()
+                        .map(|(kind, markdown)| Invocation::SaveMeetingFile { kind, markdown }),
                 }
             }
             _ => None,
@@ -442,6 +487,7 @@ impl Bridge {
                                 Invocation::Setup(_)
                                     | Invocation::EndWithoutSaving
                                     | Invocation::ContinueMeeting
+                                    | Invocation::SaveMeetingFile { .. }
                             ) && (!window.is_window_active()
                                 || bridge.published_revision.get() != bridge.frame_revision.get())
                             {
@@ -461,6 +507,9 @@ impl Bridge {
                             }
                             Some(Invocation::EndWithoutSaving) => view.end_meeting(cx),
                             Some(Invocation::ContinueMeeting) => view.continue_meeting(window, cx),
+                            Some(Invocation::SaveMeetingFile { kind, markdown }) => {
+                                view.save_meeting_file(kind, markdown, true, cx);
+                            }
                             None => {}
                         }
                     })
@@ -561,6 +610,8 @@ impl SetupWindow {
             return Some(Scope::EndDialog {
                 session: live.status.session_id?,
                 generation: live.end_dialog_generation,
+                transcript_available: live.can_export(MeetingFile::Transcript),
+                summary_available: live.can_export(MeetingFile::Summary),
             });
         }
         Some(Scope::Meeting(MeetingScope {
@@ -716,18 +767,52 @@ mod tests {
         let initial = Scope::EndDialog {
             session,
             generation: 1,
+            transcript_available: true,
+            summary_available: true,
         };
         let renewed = Scope::EndDialog {
             session,
             generation: 2,
+            transcript_available: true,
+            summary_available: true,
         };
         let different = Scope::EndDialog {
             session: Uuid::new_v4(),
             generation: 1,
+            transcript_available: true,
+            summary_available: true,
         };
         for (target, invocation) in [
             (Target::EndWithoutSaving, Invocation::EndWithoutSaving),
             (Target::ContinueMeeting, Invocation::ContinueMeeting),
+            (
+                Target::EndSaveTranscriptText,
+                Invocation::SaveMeetingFile {
+                    kind: MeetingFile::Transcript,
+                    markdown: false,
+                },
+            ),
+            (
+                Target::EndSaveTranscriptMarkdown,
+                Invocation::SaveMeetingFile {
+                    kind: MeetingFile::Transcript,
+                    markdown: true,
+                },
+            ),
+            (
+                Target::EndSaveSummaryText,
+                Invocation::SaveMeetingFile {
+                    kind: MeetingFile::Summary,
+                    markdown: false,
+                },
+            ),
+            (
+                Target::EndSaveSummaryMarkdown,
+                Invocation::SaveMeetingFile {
+                    kind: MeetingFile::Summary,
+                    markdown: true,
+                },
+            ),
         ] {
             let samples = || one_sample(target, "End dialog action", Rect::new(1., 2., 8., 9.));
             let mut published = Published::default();
@@ -739,6 +824,36 @@ mod tests {
             assert!(published.update(Some(renewed.clone()), samples()));
             assert_eq!(published.invoke(original, &renewed), None);
         }
+    }
+
+    #[test]
+    fn end_dialog_refuses_an_export_when_its_content_is_unavailable() {
+        let session = Uuid::new_v4();
+        let available = Scope::EndDialog {
+            session,
+            generation: 1,
+            transcript_available: true,
+            summary_available: true,
+        };
+        let unavailable = Scope::EndDialog {
+            session,
+            generation: 1,
+            transcript_available: true,
+            summary_available: false,
+        };
+        let target = Target::EndSaveSummaryText;
+        let samples = || one_sample(target, "Save summary as TXT", Rect::new(1., 2., 8., 9.));
+        let mut published = Published::default();
+        published.update(Some(available), samples());
+        assert_eq!(
+            published.invoke(target.id(published.generation), &unavailable),
+            None
+        );
+        published.update(Some(unavailable.clone()), samples());
+        assert_eq!(
+            published.invoke(target.id(published.generation), &unavailable),
+            None
+        );
     }
 
     #[test]

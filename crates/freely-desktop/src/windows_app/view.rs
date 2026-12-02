@@ -16,8 +16,7 @@ use super::screen_context;
 use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
-    model_bytes, Desktop, LiveMeeting, MeetingFile, ModelState, SetupWindow, SourceChooser,
-    UpdateCheck,
+    model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow, SourceChooser, UpdateCheck,
 };
 use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
@@ -3068,38 +3067,24 @@ fn render_end_confirmation(
         return card
             .child(style.muted(style.t("Saving the meeting file…", "Сохраняем файл встречи…")));
     }
-    let has_transcript = live
-        .transcript
-        .segments
-        .iter()
-        .any(|segment| segment.finality == TranscriptFinality::Final);
-    let has_summary = live.answer.completed_summary().is_some();
     let choices = [
         (
-            MeetingFile::Transcript,
-            false,
-            has_transcript,
+            AccessibilityTarget::EndSaveTranscriptText,
             style.t("Save transcript as TXT", "Сохранить транскрипт в TXT"),
         ),
         (
-            MeetingFile::Transcript,
-            true,
-            has_transcript,
+            AccessibilityTarget::EndSaveTranscriptMarkdown,
             style.t(
                 "Save transcript as Markdown",
                 "Сохранить транскрипт в Markdown",
             ),
         ),
         (
-            MeetingFile::Summary,
-            false,
-            has_summary,
+            AccessibilityTarget::EndSaveSummaryText,
             style.t("Save summary as TXT", "Сохранить итоги в TXT"),
         ),
         (
-            MeetingFile::Summary,
-            true,
-            has_summary,
+            AccessibilityTarget::EndSaveSummaryMarkdown,
             style.t("Save summary as Markdown", "Сохранить итоги в Markdown"),
         ),
     ];
@@ -3109,10 +3094,18 @@ fn render_end_confirmation(
         choices
             .into_iter()
             .enumerate()
-            .filter(|(_, (_, _, available, _))| *available)
-            .map(|(index, (kind, markdown, _, label))| {
-                style.control(cx, ("end-export", index), label, false, move |view, cx| {
-                    view.save_meeting_file(kind, markdown, true, cx);
+            .filter_map(|(index, (target, label))| {
+                let (kind, markdown) = target.meeting_export()?;
+                live.can_export(kind).then(|| {
+                    style
+                        .control(cx, ("end-export", index), label, false, move |view, cx| {
+                            view.save_meeting_file(kind, markdown, true, cx);
+                        })
+                        .when_some(accessibility, |button, frame| {
+                            button
+                                .relative()
+                                .child(frame.marker(target, label.into(), None))
+                        })
                 })
             }),
     )

@@ -562,6 +562,17 @@ struct LiveMeeting {
 }
 
 impl LiveMeeting {
+    fn can_export(&self, kind: MeetingFile) -> bool {
+        match kind {
+            MeetingFile::Transcript => self
+                .transcript
+                .segments
+                .iter()
+                .any(|segment| segment.finality == TranscriptFinality::Final),
+            MeetingFile::Summary => self.answer.completed_summary().is_some(),
+        }
+    }
+
     fn isolated_start_failed(&self, status: &SessionStatusSlice) -> bool {
         self.meeting.is_isolated()
             && status.phase == SessionPhase::Idle
@@ -615,7 +626,7 @@ impl LiveMeeting {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MeetingFile {
     Transcript,
     Summary,
