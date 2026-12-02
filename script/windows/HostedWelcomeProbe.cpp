@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cwchar>
 #include <string_view>
 #include <utility>
@@ -198,7 +199,7 @@ struct ActionTarget {
     const wchar_t* name;
     CONTROLTYPEID type;
     bool invoke;
-    bool maximize = false;
+    bool scroll_if_missing = false;
 };
 
 ActionTarget action_target(std::wstring_view action) {
@@ -209,7 +210,7 @@ ActionTarget action_target(std::wstring_view action) {
         return {L"Start meeting", UIA_ButtonControlTypeId, true, true};
     }
     if (action == L"confirm-speech") {
-        return {L"Agree and start meeting", UIA_ButtonControlTypeId, true};
+        return {L"Agree and start meeting", UIA_ButtonControlTypeId, true, true};
     }
     if (action == L"confirm-end") {
         return {L"End without saving", UIA_ButtonControlTypeId, true};
@@ -247,6 +248,28 @@ ComPtr<IUIAutomationCondition> exact_target_condition(IUIAutomation2* automation
     return condition;
 }
 
+bool scroll_exact_panel(HWND window, DWORD pid, HANDLE process) {
+    const auto previous_dpi = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+    if (!previous_dpi) {
+        return false;
+    }
+    RECT client{};
+    const bool has_client = GetClientRect(window, &client)
+        && client.right > client.left && client.bottom > client.top;
+    POINT centre{client.left + (client.right - client.left) / 2,
+        client.top + (client.bottom - client.top) / 2};
+    const bool has_screen_point = has_client && ClientToScreen(window, &centre);
+    if (!SetThreadDpiAwarenessContext(previous_dpi) || !has_screen_point
+        || centre.x < SHRT_MIN || centre.x > SHRT_MAX || centre.y < SHRT_MIN || centre.y > SHRT_MAX
+        || !matches_panel(window, pid, process) || IsIconic(window) || !panel_is_active(window, pid)) {
+        return false;
+    }
+    // One viewport scroll to this HWND, without moving the system pointer.
+    constexpr auto scroll_delta = static_cast<WORD>(-32 * WHEEL_DELTA);
+    return PostMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, scroll_delta),
+        MAKELPARAM(static_cast<WORD>(centre.x), static_cast<WORD>(centre.y))) != FALSE;
+}
+
 int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
     const auto active_panel = [&] {
         return matches_panel(window, pid, process) && !IsIconic(window)
@@ -261,7 +284,9 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
     }
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
-    bool requested_maximize = false;
+    bool active_seen = false;
+    bool target_seen = false;
+    bool scrolled = false;
     do {
         if (!matches_panel(window, pid, process)) {
             return 3;
@@ -270,14 +295,7 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
             Sleep(75);
             continue;
         }
-        if (target.maximize && !IsZoomed(window)) {
-            if (!requested_maximize && !ShowWindowAsync(window, SW_MAXIMIZE)) {
-                return 5;
-            }
-            requested_maximize = true;
-            Sleep(75);
-            continue;
-        }
+        active_seen = true;
         ComPtr<IUIAutomationElement> root;
         ComPtr<IUIAutomationElementArray> matches;
         int owner = 0;
@@ -292,6 +310,16 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                 if (count > 1) {
                     return 6;
                 }
+                if (count == 0 && target.scroll_if_missing && !scrolled) {
+                    if (!active_panel()) {
+                        return 3;
+                    }
+                    if (!scroll_exact_panel(window, pid, process)) {
+                        return 9;
+                    }
+                    scrolled = true;
+                }
+                target_seen = target_seen || count == 1;
                 ComPtr<IUIAutomationElement> element;
                 if (count == 1 && SUCCEEDED(matches->GetElement(0, element.GetAddressOf())) && element
                     && SUCCEEDED(element->get_CurrentProcessId(&owner))) {
@@ -299,7 +327,7 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                         return 3;
                     }
                     if (Clock::now() >= deadline) {
-                        return 5;
+                        return 10;
                     }
                     if (!target.invoke) {
                         return 0;
@@ -309,7 +337,7 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                             return 3;
                         }
                         if (Clock::now() >= deadline) {
-                            return 5;
+                            return 10;
                         }
                         // The request may have reached the panel even on failure.
                         return SUCCEEDED(invoke->Invoke()) ? 0 : 7;
@@ -319,7 +347,10 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
         }
         Sleep(75);
     } while (Clock::now() < deadline);
-    return 5;
+    if (!active_seen) {
+        return 8;
+    }
+    return target_seen ? 10 : 5;
 }
 
 }  // namespace
