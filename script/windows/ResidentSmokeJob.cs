@@ -41,11 +41,16 @@ namespace Freely.InstalledTests
         {
             // The executable path has already been pinned by the MSI inventory.
             // Arguments here are single internal test flags, not shell input.
-            if (argument != "--resident-panel" && argument != "--end-display-share" && argument != "--show")
+            if (argument != "" && argument != "--resident-panel" &&
+                argument != "--end-display-share" && argument != "--show")
             {
                 throw new ArgumentException("Unexpected resident smoke command.", nameof(argument));
             }
-            var command = new StringBuilder("\"" + executable + "\" " + argument);
+            var command = new StringBuilder("\"" + executable + "\"");
+            if (argument.Length != 0)
+            {
+                command.Append(' ').Append(argument);
+            }
             var startup = new StartupInfo();
             startup.Size = (uint)Marshal.SizeOf<StartupInfo>();
             ProcessInfo native;

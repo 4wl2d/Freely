@@ -121,6 +121,31 @@ test copy. Save the install, launch and uninstall logs and the run report with
 the release evidence. Use the signed candidate and exact recorded SHA-256 in
 the remaining acceptance scenarios.
 
+### Launch from a standard Windows client account
+
+Install the exact signed candidate on the matching native Windows 11 client
+using an administrator account. Sign in interactively with a fresh standard
+QA user and open native PowerShell. Keep the signed candidate files readable by
+that user and use a separate writable evidence directory. Supply the MSI hash
+and signer thumbprint from the accepted build record.
+
+~~~powershell
+$standardLaunch = @{
+    Architecture = $env:FREELY_RELEASE_ARCHITECTURE
+    PackageDirectory = 'C:/Freely-candidate'
+    ExpectedMsiSha256 = $env:FREELY_RELEASE_MSI_SHA256
+    ExpectedSigningCertificateThumbprint = $env:FREELY_RELEASE_CERTIFICATE_THUMBPRINT
+    EvidenceDirectory = 'C:/Users/FreelyQA/Documents/Freely-evidence'
+}
+./script/windows/Test-StandardClientLaunch.ps1 @standardLaunch
+~~~
+
+The script compares the installed files against the candidate inventory,
+verifies both signatures and launches the installed app with no arguments and
+only the Windows system directories in its PATH. The exact process and its
+native window must be visible, close cleanly and leave the test Job empty.
+Keep the JSON receipt with the MSI and the other acceptance files.
+
 ### Upgrade from a lower test build
 
 Use a disposable Windows 11 QA machine of the matching architecture with
