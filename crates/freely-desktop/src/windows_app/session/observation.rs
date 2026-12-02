@@ -240,8 +240,18 @@ impl TranscriptObservation {
 pub(super) struct AnswerObservation {
     displayed: Option<DisplayedAnswer>,
     stop: Option<GenerationId>,
-    retry: Option<GenerationId>,
+    retry: Option<AnswerRetryObservation>,
     summary_period: Option<(Duration, Duration)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnswerRetryObservation(#[serde(with = "WireAnswerRetry")] AnswerRetry);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AnswerRetry", rename_all = "snake_case")]
+enum WireAnswerRetry {
+    Text(GenerationId),
+    Screen(GenerationId),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -278,14 +288,10 @@ impl From<&AnswerSlice> for AnswerObservation {
                 error: answer.error.clone().map(AnswerError),
                 usage: answer.usage,
             });
-        let retry = slice.controls.retry.and_then(|retry| match retry {
-            AnswerRetry::Text(id) => Some(id),
-            AnswerRetry::Screen(_) => None,
-        });
         Self {
             displayed,
             stop: slice.controls.stop,
-            retry,
+            retry: slice.controls.retry.map(AnswerRetryObservation),
             summary_period: slice.completed_summary().map(|(period, _)| period.bounds()),
         }
     }
@@ -293,20 +299,29 @@ impl From<&AnswerSlice> for AnswerObservation {
 
 impl AnswerObservation {
     pub(super) fn apply(self, slices: &AppStateSlices) -> io::Result<()> {
-        let generation = self
-            .displayed
-            .as_ref()
-            .map(|answer| answer.identity.generation_id);
+        let retry = self.retry.map(|retry| retry.0);
         if self.stop.is_some_and(|id| {
             !self.displayed.as_ref().is_some_and(|answer| {
-                generation == Some(id)
+                answer.identity.generation_id == id
                     && matches!(
                         answer.lifecycle,
                         AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
                     )
             })
-        }) || self.retry.is_some_and(|id| generation != Some(id))
-        {
+        }) || retry.is_some_and(|retry| {
+            let generation = match retry {
+                AnswerRetry::Text(id) | AnswerRetry::Screen(id) => id,
+            };
+            !self.displayed.as_ref().is_some_and(|answer| {
+                answer.identity.generation_id == generation
+                    && matches!(
+                        answer.lifecycle,
+                        AnswerLifecycle::Interrupted
+                            | AnswerLifecycle::Failed
+                            | AnswerLifecycle::Cancelled
+                    )
+            })
+        }) {
             return Err(invalid_observation());
         }
 
@@ -368,7 +383,7 @@ impl AnswerObservation {
         }
         slice.controls = AnswerControls {
             stop: self.stop,
-            retry: self.retry.map(AnswerRetry::Text),
+            retry,
         };
         slices.answer.send_replace(slice);
         Ok(())
@@ -566,6 +581,14 @@ mod tests {
             assert_eq!(displayed.lifecycle, AnswerLifecycle::Streaming);
             assert_eq!(displayed.text, "Panel answer");
         }
+        answer.controls = AnswerControls {
+            stop: None,
+            retry: Some(AnswerRetry::Screen(identity.generation_id)),
+        };
+        assert_eq!(
+            restore(&encode(&answer)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(answer
             .presentation
             .finish(identity, AnswerLifecycle::Interrupted, None, None));
@@ -585,7 +608,15 @@ mod tests {
         );
         answer.controls.retry = Some(AnswerRetry::Screen(identity.generation_id));
         restore(&encode(&answer)).unwrap();
-        assert_eq!(slices.answer.borrow().controls.retry, None);
+        assert_eq!(
+            slices.answer.borrow().controls.retry,
+            Some(AnswerRetry::Screen(identity.generation_id))
+        );
+        answer.controls.retry = Some(AnswerRetry::Screen(GenerationId::new()));
+        assert_eq!(
+            restore(&encode(&answer)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         answer.controls.retry = Some(AnswerRetry::Text(identity.generation_id));
         restore(&encode(&answer)).unwrap();
         mark_disconnected(&slices);

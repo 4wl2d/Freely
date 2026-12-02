@@ -213,7 +213,11 @@ impl SetupWindow {
         if state.picking || !state.open || state.pending_approval.is_some() {
             return;
         }
-        if matches!(state.review, ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation))
+        // The child retains the exact retry after the old frame is revoked,
+        // even when its displayed answer disappears from the panel mirror.
+        // The child validates the bound generation again on approval.
+        if !live.meeting.is_isolated()
+            && matches!(state.review, ReviewAction::Retry(generation) if !live.meeting.can_retry_screen(generation))
         {
             state.notice = Some(Notice::RetryChanged);
             cx.notify();
@@ -463,7 +467,7 @@ impl SetupWindow {
         else {
             return;
         };
-        if action != ReviewAction::Question && !live.meeting.supports_automatic_screen() {
+        if action == ReviewAction::Automatic && !live.meeting.supports_automatic_screen() {
             return;
         }
         let state = &mut live.screen_control;
@@ -537,6 +541,7 @@ impl SetupWindow {
                             if accepted && may_finish {
                                 state.pending_approval = None;
                                 state.open = false;
+                                state.review = ReviewAction::Question;
                             } else {
                                 live.meeting.revoke_screen(&desktop.runtime);
                                 if let Some(image) = state.clear_source_for_review() {
@@ -557,7 +562,8 @@ impl SetupWindow {
                 state.source_label = None;
                 state.notice = Some(match action {
                     ReviewAction::Retry(generation)
-                        if !live.meeting.can_retry_screen(generation) =>
+                        if !live.meeting.is_isolated()
+                            && !live.meeting.can_retry_screen(generation) =>
                     {
                         Notice::RetryChanged
                     }

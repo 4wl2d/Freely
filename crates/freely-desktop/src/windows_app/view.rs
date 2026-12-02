@@ -3315,8 +3315,14 @@ fn answer_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) 
     let stop = live.answer.controls.stop;
     let retry = live.answer.controls.retry.filter(|retry| {
         screen_context::active(live.status.phase)
-            && (!matches!(retry, AnswerRetry::Screen(_))
-                || live.meeting.screen.recipient().is_some())
+            && match retry {
+                AnswerRetry::Text(_) => true,
+                AnswerRetry::Screen(generation) => {
+                    live.meeting.screen.recipient().is_some()
+                        && (!live.meeting.is_isolated()
+                            || live.meeting.can_retry_screen(*generation))
+                }
+            }
     });
     if stop.is_none() && retry.is_none() {
         return None;
