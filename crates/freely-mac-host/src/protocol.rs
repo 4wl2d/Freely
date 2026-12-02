@@ -495,6 +495,9 @@ pub enum PanelEvent {
         revision: u64,
         enabled: bool,
     },
+    EnableDisplayShareRecovery {
+        revision: u64,
+    },
     Action(ShellAction),
     StartPrepared(MeetingStart),
     StartWithCloudSpeech {

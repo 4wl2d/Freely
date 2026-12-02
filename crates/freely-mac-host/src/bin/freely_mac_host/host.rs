@@ -1052,6 +1052,18 @@ impl Host {
             {
                 panel.recovery_check = enabled.then(DisplayShareRecoveryCheck::default);
             }
+            PanelEvent::EnableDisplayShareRecovery { revision }
+                if DESKTOP_RELEASE
+                    && self.desired_visible
+                    && panel.visible
+                    && panel.revision == revision
+                    && self.revision == revision
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && panel.recovery_check.is_some() =>
+            {
+                self.set_hotkeys(true);
+            }
             PanelEvent::PrepareDisplayShare { revision }
                 if DESKTOP_RELEASE
                     && self.desired_visible

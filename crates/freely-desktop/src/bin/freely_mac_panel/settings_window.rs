@@ -34,6 +34,25 @@ pub(super) enum SettingsSection {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum SettingsScope {
+    Preparation,
+    MeetingPrivacy,
+}
+
+impl SettingsScope {
+    fn initial_section(self) -> SettingsSection {
+        match self {
+            Self::Preparation => SettingsSection::Interface,
+            Self::MeetingPrivacy => SettingsSection::Privacy,
+        }
+    }
+
+    pub(super) fn allows(self, section: SettingsSection) -> bool {
+        matches!(self, Self::Preparation) || section == SettingsSection::Privacy
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum AnswerSettingsEditor {
     Local,
     Api,
@@ -102,13 +121,17 @@ pub(super) struct SettingsWindow {
 impl SettingsWindow {
     pub(super) fn open(
         primary: WindowHandle<PanelView>,
+        scope: SettingsScope,
         cx: &mut AsyncApp,
         mtm: MainThreadMarker,
         send: &UnboundedSender<Message>,
     ) -> anyhow::Result<Option<Self>> {
         let Some((owner, language, percent)) = primary.update(cx, |view, _, cx| {
-            view.can_open_settings()
-                .then(|| (cx.entity(), view.settings_language(), view.text_size.saved))
+            let allowed = match scope {
+                SettingsScope::Preparation => view.can_open_settings(),
+                SettingsScope::MeetingPrivacy => view.can_open_meeting_privacy(),
+            };
+            allowed.then(|| (cx.entity(), view.settings_language(), view.text_size.saved))
         })?
         else {
             return Ok(None);
@@ -144,7 +167,8 @@ impl SettingsWindow {
                             id,
                             accessibility: None,
                             instructions_slot: None,
-                            section: SettingsSection::Interface,
+                            scope,
+                            section: scope.initial_section(),
                             sharing: SharingPreparation::Available,
                         });
                         view.settings_error = false;
@@ -384,5 +408,27 @@ impl InstructionsHost for SettingsWindow {
 
     fn focus_meeting_instructions(&self) {
         self.instructions.focus(&self.native);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meeting_settings_allow_only_privacy() {
+        let scope = SettingsScope::MeetingPrivacy;
+        assert!(scope.initial_section() == SettingsSection::Privacy);
+        assert!(scope.allows(SettingsSection::Privacy));
+        for section in [
+            SettingsSection::Interface,
+            SettingsSection::SoundAndSpeech,
+            SettingsSection::AnswerModels,
+            SettingsSection::ContextAndInstructions,
+            SettingsSection::Diagnostics,
+        ] {
+            assert!(!scope.allows(section));
+            assert!(SettingsScope::Preparation.allows(section));
+        }
     }
 }

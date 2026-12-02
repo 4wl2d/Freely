@@ -7,7 +7,7 @@ use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
 use crate::settings_window::{
-    AnswerSettingsEditor, SettingsSection, SettingsWindow, SharingPreparation,
+    AnswerSettingsEditor, SettingsScope, SettingsSection, SettingsWindow, SharingPreparation,
 };
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
@@ -116,6 +116,7 @@ pub enum Message {
         selected: f64,
     },
     SetAppearanceSettingsOpen(bool),
+    OpenMeetingPrivacy,
     CloseSettingsWindow(WindowId),
     SelectSettingsSection(WindowId, SettingsSection),
     RefreshSettingsSpeechSources(WindowId),
@@ -432,17 +433,29 @@ async fn serve(
                     cx.notify();
                 })?;
             }
-            Message::SetAppearanceSettingsOpen(true)
+            message @ (Message::SetAppearanceSettingsOpen(true) | Message::OpenMeetingPrivacy)
                 if desktop
-                    && !session_running
-                    && (settings.is_some() || panel.window.isVisible()) =>
+                    && match &message {
+                        Message::OpenMeetingPrivacy => {
+                            session_running
+                                && settings.is_none()
+                                && panel.window.isVisible()
+                                && !panel.question.editor.hasMarkedText()
+                        }
+                        _ => !session_running && (settings.is_some() || panel.window.isVisible()),
+                    } =>
             {
                 if let Some(settings) = &mut settings {
                     settings.focus(cx)?;
                 } else {
-                    match SettingsWindow::open(window, cx, mtm, &send) {
+                    let scope = if matches!(message, Message::OpenMeetingPrivacy) {
+                        SettingsScope::MeetingPrivacy
+                    } else {
+                        SettingsScope::Preparation
+                    };
+                    match SettingsWindow::open(window, scope, cx, mtm, &send) {
                         Ok(Some(opened)) => {
-                            // A floating preparation panel would cover a normal Settings window.
+                            // A floating panel would cover a normal Settings window.
                             panel.window.orderOut(None);
                             settings = Some(opened);
                         }
@@ -475,7 +488,7 @@ async fn serve(
                     panel.show()?;
                 }
             }
-            Message::SetAppearanceSettingsOpen(_) => {}
+            Message::SetAppearanceSettingsOpen(_) | Message::OpenMeetingPrivacy => {}
             Message::SelectSettingsSection(id, section)
                 if settings
                     .as_ref()
@@ -489,7 +502,10 @@ async fn serve(
                         return (false, false);
                     }
                     if let Some(settings) = &mut view.settings {
-                        if settings.id == id && settings.sharing != SharingPreparation::Pending {
+                        if settings.id == id
+                            && settings.scope.allows(section)
+                            && settings.sharing != SharingPreparation::Pending
+                        {
                             let leave_privacy = settings.section == SettingsSection::Privacy
                                 && section != SettingsSection::Privacy;
                             settings.section = section;
@@ -607,12 +623,11 @@ async fn serve(
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 if window.update(cx, |view, _, _| {
-                    !view.session_running
-                        && view.settings.as_ref().is_some_and(|settings| {
-                            settings.id == id
-                                && settings.section == SettingsSection::Privacy
-                                && settings.sharing != SharingPreparation::Pending
-                        })
+                    view.settings.as_ref().is_some_and(|settings| {
+                        settings.id == id
+                            && settings.section == SettingsSection::Privacy
+                            && settings.sharing != SharingPreparation::Pending
+                    })
                 })? {
                     publish(&PanelEvent::TestDisplayShareRecovery {
                         revision: initial.revision,
@@ -627,15 +642,16 @@ async fn serve(
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 if window.update(cx, |view, _, _| {
-                    !view.session_running
-                        && view.display_share_recovery.checking
+                    view.display_share_recovery.checking
                         && view.settings.as_ref().is_some_and(|settings| {
                             settings.id == id
                                 && settings.section == SettingsSection::Privacy
                                 && settings.sharing != SharingPreparation::Pending
                         })
                 })? {
-                    publish(&PanelEvent::Action(ShellAction::EnableShortcuts))?;
+                    publish(&PanelEvent::EnableDisplayShareRecovery {
+                        revision: initial.revision,
+                    })?;
                 }
             }
             Message::EnableDisplayShareRecovery(_) => {}
@@ -653,10 +669,7 @@ async fn serve(
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 let accepted = window.update(cx, |view, _, cx| {
-                    if view.session_running
-                        || view.diagnostics_in_progress()
-                        || !view.display_share_recovery.verified()
-                    {
+                    if !view.can_prepare_display_share() {
                         return false;
                     }
                     let Some(settings) = view.settings.as_mut().filter(|settings| {

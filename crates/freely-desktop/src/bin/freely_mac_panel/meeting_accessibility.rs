@@ -58,6 +58,7 @@ pub(crate) enum Target {
     MeetingExpand,
     MeetingEnd,
     MeetingHide,
+    MeetingSharingPrivacy,
     HintSetting,
     OpacitySetting,
     HintChoice0,
@@ -149,6 +150,7 @@ impl Target {
         Self::MeetingExpand,
         Self::MeetingEnd,
         Self::MeetingHide,
+        Self::MeetingSharingPrivacy,
         Self::HintSetting,
         Self::OpacitySetting,
         Self::HintChoice0,
@@ -248,6 +250,7 @@ impl Target {
             Self::MeetingExpand => "freely-meeting-expand",
             Self::MeetingEnd => "freely-meeting-end",
             Self::MeetingHide => "freely-meeting-hide",
+            Self::MeetingSharingPrivacy => "freely-meeting-sharing-privacy",
             Self::HintSetting => "freely-hint-shortcut-current",
             Self::OpacitySetting => "freely-panel-opacity-current",
             Self::HintChoice0 => "freely-hint-shortcut-0",
@@ -363,6 +366,7 @@ pub(crate) enum MeetingPanelControl {
     Expand,
     End,
     Hide,
+    SharingPrivacy,
 }
 
 impl MeetingPanelControl {
@@ -375,6 +379,7 @@ impl MeetingPanelControl {
             Self::Expand => Message::SetCompactMeeting(false),
             Self::End => Message::ConfirmEnd,
             Self::Hide => Message::Action(ShellAction::Hide),
+            Self::SharingPrivacy => Message::OpenMeetingPrivacy,
         }
     }
 }
@@ -705,6 +710,7 @@ impl Frame {
             MeetingPanelControl::Expand => Target::MeetingExpand,
             MeetingPanelControl::End => Target::MeetingEnd,
             MeetingPanelControl::Hide => Target::MeetingHide,
+            MeetingPanelControl::SharingPrivacy => Target::MeetingSharingPrivacy,
         };
         self.sample(
             target,

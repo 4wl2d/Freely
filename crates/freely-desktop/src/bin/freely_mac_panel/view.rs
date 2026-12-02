@@ -27,7 +27,7 @@ use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::{colors, scaled_length, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
 use crate::native::meeting_context_editor::InstructionsSlot;
 use crate::native::COMPACT_DRAG_HEIGHT;
-use crate::settings_window::{SettingsControl, SettingsSection, SharingPreparation};
+use crate::settings_window::{SettingsControl, SettingsScope, SettingsSection, SharingPreparation};
 use crate::welcome;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
@@ -143,6 +143,7 @@ pub(super) struct SettingsSurface {
     pub(super) id: WindowId,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub(super) instructions_slot: Option<InstructionsSlot>,
+    pub(super) scope: SettingsScope,
     pub(super) section: SettingsSection,
     pub(super) sharing: SharingPreparation,
 }
@@ -245,6 +246,16 @@ impl PanelView {
             && self.hint_shortcut.state.is_some()
             && self.diagnostics_pending.is_none()
             && self.can_open_plan_settings()
+    }
+
+    pub(super) fn can_open_meeting_privacy(&self) -> bool {
+        !self.compact_meeting && self.can_collapse_meeting() && self.can_open_plan_settings()
+    }
+
+    pub(super) fn can_prepare_display_share(&self) -> bool {
+        self.end_confirmation.is_none()
+            && !self.diagnostics_in_progress()
+            && self.display_share_recovery.verified()
     }
 
     pub(super) fn can_close_settings(&self) -> bool {
@@ -482,6 +493,9 @@ impl PanelView {
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
         if running {
             self.cloud_speech.cancel_start();
+            if !self.session_running {
+                self.settings_error = false;
+            }
         }
         self.presentation_picker
             .update_session(snapshot.presentation.as_ref().filter(|_| running));
@@ -1110,21 +1124,22 @@ impl PanelView {
                 }
             })
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(sections.into_iter().map(|(name, label, section, target)| {
-                        settings_control(
-                            name,
-                            label,
-                            section == settings.section,
-                            allow_navigation.then_some(SettingsControl::Select(id, section)),
-                            target,
-                            frame.as_ref(),
-                            cx,
-                        )
-                    })),
+                div().flex().flex_wrap().gap_2().children(
+                    sections
+                        .into_iter()
+                        .filter(|(_, _, section, _)| settings.scope.allows(*section))
+                        .map(|(name, label, section, target)| {
+                            settings_control(
+                                name,
+                                label,
+                                section == settings.section,
+                                allow_navigation.then_some(SettingsControl::Select(id, section)),
+                                target,
+                                frame.as_ref(),
+                                cx,
+                            )
+                        }),
+                ),
             );
         match settings.section {
             SettingsSection::Interface => {
@@ -1753,7 +1768,7 @@ impl PanelView {
 
         let panel = panel_surface()
             .child(header)
-            .when(self.settings_error && !self.session_running, |panel| {
+            .when(self.settings_error, |panel| {
                 panel.child(div().text_color(rgb(colors().danger)).child(tr(
                     "Could not open Settings. Try again.",
                     "Не удалось открыть настройки. Повторите попытку.",
@@ -1854,6 +1869,15 @@ impl PanelView {
                     tr("Focus question", "Поле вопроса"),
                     ShellAction::FocusQuestion,
                 ))
+                .when(self.can_open_meeting_privacy(), |controls| {
+                    controls.child(self.meeting_panel_control(
+                        "meeting-sharing-privacy",
+                        tr("Hide for display sharing", "Скрыть для показа экрана"),
+                        MeetingPanelControl::SharingPrivacy,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                })
                 .when(
                     !screen_open && self.screen_context_route().is_some(),
                     |controls| {
