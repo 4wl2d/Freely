@@ -65,10 +65,13 @@ impl DesktopGrokBuild {
         helper: PathBuf,
         directory: PathBuf,
     ) -> Self {
-        self.runtime = self
-            .runtime
-            .with_mac_retirement(retirement)
-            .with_mac_launch_gate(helper, directory);
+        self.runtime = self.runtime.with_mac_retirement(retirement);
+        self.with_mac_launch_gate(helper, directory)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_launch_gate(mut self, helper: PathBuf, directory: PathBuf) -> Self {
+        self.runtime = self.runtime.with_mac_launch_gate(helper, directory);
         self
     }
 

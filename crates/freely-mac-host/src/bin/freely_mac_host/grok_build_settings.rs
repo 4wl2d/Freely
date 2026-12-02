@@ -99,6 +99,14 @@ impl Host {
             panel.grok_build_reply = Some((request_id, Reply::Failed(Failure::Unavailable)));
             return;
         }
+        // A replacement host may have no Session handle while the prior
+        // helper still owns its role and is preparing its first Grok launch.
+        if !matches!(command, Command::Disconnect { .. })
+            && !matches!(Role::Session.is_running(&self.runtime), Ok(false))
+        {
+            panel.grok_build_reply = Some((request_id, Reply::Failed(Failure::Unavailable)));
+            return;
+        }
 
         let Ok(Some(helper)) = Helper::spawn(
             &self

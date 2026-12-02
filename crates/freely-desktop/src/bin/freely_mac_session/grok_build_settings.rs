@@ -1,5 +1,5 @@
 use freely_desktop::grok_build::{DesktopGrokBuild, DesktopGrokBuildError, VerifiedGrokBuildModel};
-use freely_llm::{GrokBuildError, LlmError};
+use freely_llm::{mac_grok_receipts_clear, GrokBuildError, LlmError};
 use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
 use freely_mac_host::protocol::{
     read_message, write_message, GrokBuildSettingsCommand as Command,
@@ -23,7 +23,7 @@ enum Change {
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
-    protect_host_lock()?;
+    let owns_role = protect_host_lock()?;
     let mut output = io::stdout().lock();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -41,7 +41,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         })?;
     let result = match application_directory() {
         Ok(directory) if DESKTOP_RELEASE => {
-            runtime.block_on(serve(directory, commands, &mut output))
+            runtime.block_on(serve(directory, owns_role, commands, &mut output))
         }
         _ => finish(&mut output, Err(Failure::Unavailable)),
     };
@@ -52,13 +52,13 @@ pub(super) fn run() -> anyhow::Result<()> {
     }
 }
 
-fn protect_host_lock() -> anyhow::Result<()> {
-    let Ok(fd) = std::env::var(GROK_BUILD_SETTINGS_LOCK_FD_ENV) else {
-        return Ok(());
+fn protect_host_lock() -> anyhow::Result<bool> {
+    let Some(fd) = std::env::var_os(GROK_BUILD_SETTINGS_LOCK_FD_ENV) else {
+        return Ok(false);
     };
     let fd = fd
-        .parse::<std::os::fd::RawFd>()
-        .ok()
+        .to_str()
+        .and_then(|fd| fd.parse::<std::os::fd::RawFd>().ok())
         .filter(|fd| *fd >= 3)
         .ok_or_else(|| anyhow::anyhow!("Grok Build settings lock is invalid"))?;
     // Keep the host lock with FreelySession and out of the CLI/browser processes.
@@ -67,17 +67,21 @@ fn protect_host_lock() -> anyhow::Result<()> {
         flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
         "Grok Build settings lock is unavailable"
     );
-    Ok(())
+    Ok(true)
 }
 
 async fn serve(
     directory: PathBuf,
+    owns_role: bool,
     mut commands: mpsc::Receiver<Input>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let Some(Input::Request(command)) = commands.recv().await else {
         return Ok(());
     };
+    if !owns_role && !matches!(command, Command::Disconnect { .. }) {
+        return finish(output, Err(Failure::Unavailable));
+    }
     let result = tokio::select! {
         biased;
         _ = commands.recv() => return Ok(()),
@@ -94,24 +98,34 @@ async fn serve(
             Ok(())
         }
         Ok(Reply::Finished(event)) => finish(output, Ok(event)),
-        Err(error) => finish(output, Err(failure(error))),
+        Err(error) => finish(output, Err(error)),
     }
 }
 
-async fn execute(directory: &Path, command: Command) -> Result<Reply, DesktopGrokBuildError> {
+fn native_owner(directory: &Path) -> Result<DesktopGrokBuild, Failure> {
+    if !matches!(mac_grok_receipts_clear(directory), Ok(true)) {
+        return Err(Failure::Unavailable);
+    }
+    let helper = std::env::current_exe().map_err(|_| Failure::Unavailable)?;
+    let directory = directory.to_path_buf();
+    let owner = DesktopGrokBuild::installed(directory.clone()).map_err(failure)?;
+    Ok(owner.with_mac_launch_gate(helper, directory))
+}
+
+async fn execute(directory: &Path, command: Command) -> Result<Reply, Failure> {
     match command {
         Command::SignIn | Command::Catalog => {
-            let owner = DesktopGrokBuild::installed(directory.to_path_buf())?;
+            let owner = native_owner(directory)?;
             let models = if matches!(command, Command::SignIn) {
-                owner.sign_in().await?
+                owner.sign_in().await.map_err(failure)?
             } else {
-                owner.models().await?
+                owner.models().await.map_err(failure)?
             };
             Ok(Reply::Finished(Event::Catalog { models }))
         }
         Command::Verify { model } => {
-            let owner = DesktopGrokBuild::installed(directory.to_path_buf())?;
-            let proof = owner.verify_model(&model).await?;
+            let owner = native_owner(directory)?;
+            let proof = owner.verify_model(&model).await.map_err(failure)?;
             Ok(Reply::Prepared(Change::Selection(owner, Box::new(proof))))
         }
         Command::Disconnect { expected } => Ok(Reply::Prepared(Change::Disconnect(expected))),
@@ -205,6 +219,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_settings_need_the_role_and_a_clear_receipt_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        for owns_role in [false, true] {
+            if owns_role {
+                std::os::unix::fs::symlink(
+                    "unrelated-path",
+                    directory.path().join("GrokGroupReceipts"),
+                )
+                .unwrap();
+            }
+            for command in [
+                Command::SignIn,
+                Command::Catalog,
+                Command::Verify {
+                    model: "grok-4.7".into(),
+                },
+            ] {
+                let (commands, receiver) = mpsc::channel(4);
+                commands.try_send(Input::Request(command)).unwrap();
+                let mut output = Vec::new();
+                serve(
+                    directory.path().to_path_buf(),
+                    owns_role,
+                    receiver,
+                    &mut output,
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    read_message::<Output>(&mut output.as_slice()).unwrap(),
+                    Some(Output::Finished(Event::Failed(Failure::Unavailable)))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn close_withdraws_a_queued_disconnect_before_publication() {
         for admit in [true, false] {
             let directory = tempfile::tempdir().unwrap();
@@ -229,7 +280,7 @@ mod tests {
                 admit,
                 disconnected: false,
             };
-            serve(directory.path().to_path_buf(), receiver, &mut host)
+            serve(directory.path().to_path_buf(), false, receiver, &mut host)
                 .await
                 .unwrap();
             assert_eq!(host.disconnected, admit);
