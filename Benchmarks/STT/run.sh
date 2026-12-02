@@ -43,6 +43,10 @@ case "$mode" in
     shift
     python3 transcript_latency.py "$@"
     ;;
+  verify-release-soak)
+    shift
+    python3 verify_release_soak.py "$@"
+    ;;
   visibility-review)
     shift
     python3 visibility_review.py "$@"
@@ -90,5 +94,5 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|answer-latency|transcript-latency|visibility-review|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|answer-latency|transcript-latency|visibility-review|verify-release-soak|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
 esac

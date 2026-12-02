@@ -1,0 +1,70 @@
+import unittest
+
+from verify_release_soak import (
+    COMPARISON_SECONDS,
+    DURATION_SECONDS,
+    FRAMES_PER_SOURCE,
+    SAMPLE_SECONDS,
+    WINDOW_SECONDS,
+    WARMUP_SECONDS,
+    measure,
+)
+
+
+def fixture(tail_bytes=108):
+    rows = [
+        {"audio_seconds": tick, "wall_seconds": tick + 0.03, "host_pid": 1, "worker_pid": 2,
+         "host": {"resident_bytes": 100},
+         "worker": {"rss_bytes": tail_bytes if tick >= WARMUP_SECONDS + COMPARISON_SECONDS else 100}}
+        for tick in range(0, DURATION_SECONDS, SAMPLE_SECONDS)
+    ]
+    source = {
+        "received_frames": FRAMES_PER_SOURCE,
+        "dropped_seconds": 0,
+        "transcript_coverage": {"last_final_end_seconds": DURATION_SECONDS - 1},
+    }
+    report = {
+        "phase": "phase2-headless-soak",
+        "duration_seconds": DURATION_SECONDS,
+        "actual_wall_seconds": DURATION_SECONDS + 0.3,
+        "expected_frames_per_source": FRAMES_PER_SOURCE,
+        "gap_events": 0,
+        "local_source": source.copy(),
+        "remote_source": source.copy(),
+        "observed_worker_pids": [2],
+        "teardown_ms": 80,
+        "passed": True,
+        "gate_checks": {"worker_reaped": True},
+        "release_memory_growth": {
+            "warmup_seconds": WARMUP_SECONDS, "window_seconds": WINDOW_SECONDS,
+            "comparison_offset_seconds": COMPARISON_SECONDS, "sample_interval_seconds": SAMPLE_SECONDS,
+            "limit_percent_exclusive": 5, "complete_same_worker": True,
+            "start_median_rss_bytes": 200, "end_median_rss_bytes": 100 + tail_bytes,
+            "growth_percent": ((100 + tail_bytes) / 200 - 1) * 100,
+        },
+    }
+    return report, rows
+
+
+class ReleaseSoakVerification(unittest.TestCase):
+    def test_recomputes_equal_windows_and_excludes_exactly_five_percent(self):
+        report, rows = fixture()
+        verified = measure(report, rows)
+        self.assertTrue(verified["passed"])
+        self.assertAlmostEqual(verified["growthPercent"], 4)
+        report, rows = fixture(110)
+        self.assertFalse(measure(report, rows)["checks"]["growth_lt_5_percent"])
+
+    def test_rejects_a_replaced_worker_even_outside_the_two_median_windows(self):
+        report, rows = fixture()
+        rows[500]["worker_pid"] = 3
+        result = measure(report, rows)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["checks"]["same_host_and_worker"])
+
+    def test_truncated_trace_and_lost_audio_cannot_pass_as_a_complete_replay(self):
+        report, rows = fixture()
+        with self.assertRaisesRegex(ValueError, "missing samples"):
+            measure(report, rows[:-1])
+        report["remote_source"]["received_frames"] -= 1
+        self.assertFalse(measure(report, rows)["checks"]["both_sources_complete_without_loss"])

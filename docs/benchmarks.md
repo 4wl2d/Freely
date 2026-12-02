@@ -44,6 +44,22 @@ caffeinate -i target/aarch64-apple-darwin/release/phase2_soak \
 - This workload exercises paced fixture audio in the Mac Core ML headless path. The installed app's four-hour scenario still requires native capture and full session acceptance.
 - Hidden idle is measured separately at +2 s and +30 s after End and Hide over ten cycles. The November Preview left only the host and recorded 8.92–9.09 MiB across both checkpoints. The installed release candidate needs its own measurement.
 
+After the replay finishes, recompute the gates from the finished report and
+sidecar for either Core ML or ONNX. Keep the result with the input hashes and
+verified process-exit evidence.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run verify-release-soak \
+  --report /absolute/path/to/result.json --trace /absolute/path/to/result.memory.jsonl \
+  --output /absolute/path/to/new-verification.json
+```
+
+The verifier checks the complete five-second schedule, the same host and
+worker across the trace, equal RSS windows, frame counts, tail transcription and
+the two-second teardown limit. It reports the fixture's own result separately
+and records both input SHA-256 values. The teardown check uses the recorded
+worker-exit evidence; confirm process retirement on the test machine.
+
 ## macOS hidden idle
 
 Use the installed signed candidate on a logged-in Apple Silicon QA profile. Complete local Parakeet setup, select both audio sources, and leave the answer provider disconnected. Close all Freely instances before starting. The observer verifies the expected signed DMG hash, Developer ID and Gatekeeper results, and compares the installed bundle with the mounted read-only image before opening the actual application.
