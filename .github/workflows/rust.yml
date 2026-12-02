@@ -120,6 +120,36 @@ jobs:
       - name: Test complete Rust workspace
         run: cargo test --workspace --locked --features freely-desktop/whisper-local
 
+      - name: Test native Windows credential storage with synthetic items
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $tests = @(
+            'chatgpt_plan_vault::windows::tests::dpapi_vault_reopens_and_rejects_cross_account_ciphertext',
+            'credentials::windows_credman::aws_transcribe::tests::native_pages_are_invisible_until_commit_and_support_retry_and_removal',
+            'isolated_native_api_key_vault_roundtrip'
+          )
+          cargo test --locked -p freely-llm --lib --test llm_tests -- --ignored --exact --color never --test-threads=1 @tests |
+            Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in $tests) {
+            $passes = @($testOutput | Where-Object { $_ -ceq "test $name ... ok" })
+            if ($passes.Count -ne 1) { throw "Expected one passing native test: $name" }
+          }
+
+      - name: Test native macOS Plan Keychain with a synthetic item
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # This exact test disables Keychain interaction before accessing the vault.
+          name=chatgpt_plan_vault::macos::tests::isolated_chatgpt_plan_keychain_roundtrip
+          log="$RUNNER_TEMP/freely-native-plan-keychain.log"
+          cargo test --locked -p freely-llm --lib "$name" -- --ignored --exact --color never --test-threads=1 |
+            tee "$log"
+          test "$(grep -Fxc "test $name ... ok" "$log")" -eq 1
+
       - name: Build and package macOS product
         if: runner.os == 'macOS'
         shell: bash
