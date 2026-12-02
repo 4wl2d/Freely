@@ -286,6 +286,13 @@ unavailable source. The hosted End action time includes UI Automation.
 Capture, transcription, provider requests and the product End latency gate
 require their own verification.
 
+On `e68bb00` the installed fixture passed on Windows 11 ARM64 and Windows
+Server x64. Both tests observed the exact owner, panel and meeting child
+before End. All three exited with code 0, and both Jobs emptied. The native
+trace identifies the same process and session for Start and End. The hosted
+End action to child exit took 63 ms on ARM64 and 61 ms on x64.
+[Verified receipt summary](../Benchmarks/results/windows-hosted-owned-smoke-e68bb00.json) · [ARM64 artifact](https://github.com/4wl2d/Freely/actions/runs/46918001546/artifacts/15627048542) · [x64 artifact](https://github.com/4wl2d/Freely/actions/runs/46918001546/artifacts/15629685340)
+
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
 **Resume** and export work as expected. Use **End** and verify the session
