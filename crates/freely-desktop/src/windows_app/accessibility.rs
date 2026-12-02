@@ -410,7 +410,9 @@ impl Published {
                     && old.retry_system_audio == new.retry_system_audio
                     && old.next_answer_language == new.next_answer_language
                     && old.next_whisper_language == new.next_whisper_language
-                    && same_labels(|target| target.whisper_language().is_some())
+                    && same_labels(|target| {
+                        target.meeting_panel_button() || target.whisper_language().is_some()
+                    })
             }
             (Some(old @ Scope::EndDialog { .. }), Some(new @ Scope::EndDialog { .. })) => {
                 old == new
@@ -1029,6 +1031,7 @@ mod tests {
             retry_microphone: false,
             retry_system_audio: false,
             next_answer_language: None,
+            next_whisper_language: None,
         };
         let compact = Scope::Meeting(meeting.clone());
         let expanded = Scope::Meeting(MeetingScope {
@@ -1194,6 +1197,7 @@ mod tests {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: false,
+            can_control_panel: true,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
