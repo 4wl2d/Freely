@@ -50,6 +50,43 @@ def verify_artifact(directory, reference, *, load=False):
     return data
 
 
+def compositor_times(recording, review):
+    clock = review.get("clock")
+    if (not isinstance(recording, dict) or recording.get("schemaVersion") != 1
+            or recording.get("method") != "composed_desktop"
+            or clock not in CLOCKS.values() or recording.get("clock") != clock):
+        raise ValueError("The reviewed frames need a composed desktop index on the same host clock")
+    frames = recording.get("frames")
+    if not isinstance(frames, list) or not frames or any(not isinstance(frame, dict) for frame in frames):
+        raise ValueError("Missing compositor frame index")
+    dates = [timestamp(frame.get("displayHostNs"), "compositor frame") for frame in frames]
+    if dates != sorted(dates):
+        raise ValueError("Reversed compositor display time")
+    question_end = timestamp(review.get("questionEndHostNs"), "question end")
+    outcome = review.get("outcome")
+    if outcome not in OUTCOMES:
+        raise ValueError("Invalid answer outcome")
+    observed = {}
+    for index_key, time_key in (
+        ("firstVisibleFrameIndex", "firstVisibleHostNs"),
+        ("completedVisibleFrameIndex", "completedVisibleHostNs"),
+    ):
+        index = review.get(index_key)
+        if index is None:
+            continue
+        if type(index) is not int or not 0 <= index < len(dates) or dates[index] < question_end:
+            raise ValueError("The reviewed frame must be inside the recording after the question")
+        observed[time_key] = dates[index]
+    if observed and outcome in ("empty", "notVisible"):
+        raise ValueError("A replay without visible output cannot select a visible frame")
+    if "completedVisibleHostNs" in observed and (
+        outcome != "completed" or "firstVisibleHostNs" not in observed
+        or review["completedVisibleFrameIndex"] < review["firstVisibleFrameIndex"]
+    ):
+        raise ValueError("The completed visible frame must follow the first visible frame")
+    return observed
+
+
 def read_trace_stages(trace, generation, clock):
     anchor = trace.get("captureClockAnchor")
     if trace.get("traceComplete") is not True or not isinstance(anchor, dict):
@@ -133,6 +170,14 @@ def measure_replay(observation, directory, clock, profile, seen):
     outcome = visible.get("outcome")
     if outcome not in OUTCOMES:
         raise ValueError("Invalid answer outcome")
+    index = visible.get("compositorIndex")
+    if index is not None:
+        recording = json.loads(verify_artifact(directory, index, load=True))
+        indexed = compositor_times(recording, visible)
+        if (digest(recording.get("capture", {}).get("sha256")) != digest(visible["capture"]["sha256"])
+                or any(visible.get(key) != indexed.get(key)
+                       for key in ("firstVisibleHostNs", "completedVisibleHostNs"))):
+            raise ValueError("The visibility record does not match its compositor index")
     question_end = timestamp(visible.get("questionEndHostNs"), "question end")
     tokens = visible.get("outputTokens")
     if tokens is not None and (type(tokens) is not int or tokens <= 0):
@@ -166,6 +211,7 @@ def measure_replay(observation, directory, clock, profile, seen):
         "anchorWidthNs": anchor_ns,
         "outputTokens": tokens,
         "captureSha256": visible["capture"]["sha256"],
+        "compositorIndexSha256": index["sha256"] if index is not None else None,
         "evidenceSha256": {key: observation[key]["sha256"] for key in ("session", "scene", "visibility")},
         "latenciesSeconds": {name: (stamp - question_end) / 1e9 for name, stamp in stages.items()},
     }
@@ -248,6 +294,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--observations", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
         plan = args.plan.read_bytes()
@@ -255,9 +302,14 @@ def main():
         report = measure(json.loads(plan), json.loads(observations), args.observations.resolve().parent)
         report["planSha256"] = hashlib.sha256(plan).hexdigest()
         report["observationsSha256"] = hashlib.sha256(observations).hexdigest()
+        if args.output is not None:
+            with args.output.open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.output is None:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["passed"] else 1
 
 

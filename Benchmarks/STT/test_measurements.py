@@ -9,6 +9,7 @@ from answer_latency import measure as measure_answer_latency
 from automatic_help import measure as measure_automatic_help, read_observed_traces
 from endpoint_analyze import score
 from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
+from visibility_review import make_visibility
 
 class MeasurementTests(unittest.TestCase):
     def test_answer_latency_requires_compositor_proof_and_keeps_planned_misses(self):
@@ -38,14 +39,19 @@ class MeasurementTests(unittest.TestCase):
                 'event': 'scene_painted', 'clock': clock, 'timestamp_ns': ns,
                 'surface': 'answer', 'generation_id': 'answer', 'completed': completed,
             }).encode() for completed, ns in [(False, 10_700_000_000), (True, 11_000_000_000)]) + b'\n'
-            visibility = {
-                'schemaVersion': 1, 'sessionId': 'session', 'generationId': 'answer',
-                'clock': clock, 'method': 'composed_desktop', 'outcome': 'completed',
-                'profile': 'fixture-model',
-                'questionEndHostNs': 10_000_000_000, 'firstVisibleHostNs': 10_800_000_000,
-                'completedVisibleHostNs': 11_200_000_000, 'outputTokens': 64,
+            recording = {
+                'schemaVersion': 1, 'clock': clock, 'method': 'composed_desktop',
                 'capture': save('synthetic-capture.bin', b'fixture recording'),
+                'frames': [{'displayHostNs': ns} for ns in (10_600_000_000, 10_800_000_000, 11_200_000_000)],
             }
+            review = {
+                'schemaVersion': 1, 'sessionId': 'session', 'generationId': 'answer',
+                'clock': clock, 'outcome': 'completed', 'profile': 'fixture-model',
+                'questionEndHostNs': 10_000_000_000, 'firstVisibleFrameIndex': 1,
+                'completedVisibleFrameIndex': 2, 'outputTokens': 64,
+            }
+            index = save('compositor.json', recording)
+            visibility = make_visibility(recording, review, root / index['path'], index['sha256'])
             replay = {'id': 'first', 'session': save('session.json', timing),
                       'scene': save('scene.jsonl', paint), 'visibility': save('visible.json', visibility)}
             plan = {'schemaVersion': 1, 'fastProfile': 'fixture-model',
@@ -62,6 +68,13 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(stages['gpuiFirstPaint']['p95Seconds'], .7)
             self.assertEqual(stages['firstVisible']['plannedP95Seconds'], .8)
             self.assertEqual(stages['completedVisible']['plannedP95Seconds'], 1.2)
+
+            visibility['firstVisibleHostNs'] = 10_750_000_000
+            replay['visibility'] = save('visible.json', visibility)
+            with self.assertRaisesRegex(ValueError, 'does not match its compositor index'):
+                measure_answer_latency(plan, observations, root)
+            visibility['firstVisibleHostNs'] = 10_800_000_000
+            replay['visibility'] = save('visible.json', visibility)
 
             plan['replays'].append({'id': 'absent', 'profile': 'fixture-model'})
             incomplete = measure_answer_latency(plan, observations, root)
@@ -84,6 +97,9 @@ class MeasurementTests(unittest.TestCase):
             (root / 'scene.jsonl').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
                 measure_answer_latency(plan, observations, root)
+            review['completedVisibleFrameIndex'] = 0
+            with self.assertRaisesRegex(ValueError, 'completed visible frame'):
+                make_visibility(recording, review, root / index['path'], index['sha256'])
 
     def test_automatic_help_matches_at_most_once_and_tracks_ambiguous_events(self):
         references = {

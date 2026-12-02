@@ -100,12 +100,26 @@ Choose the numeric ID returned by `--list-displays`, then wait for `READY` befor
 
 Inspect `compositor.mov` frame by frame and match the frame's movie presentation timestamp to `movieTimeValue / movieTimeScale` in `compositor.json`. Use that row's `displayHostNs` for observed visibility. Measure the question or utterance end independently on the same clock. Keep both files private, copy the movie SHA-256 from `capture` and resolve its path from the observations file. The receipt is written only after the encoded track's presentation timestamps match its frame index. A failure or missing receipt is an incomplete observation. Static intervals can have sparse frames. Report the actual cadence and treat brief changes missed between recorded frames as unobserved.
 
+### Bind reviewed frames to visibility
+
+Write a private review JSON with `schemaVersion: 1`, `sessionId`, `generationId`, the observed model `profile`, host `clock`, `questionEndHostNs` and `outcome`. Set `firstVisibleFrameIndex` and `completedVisibleFrameIndex` to the reviewed zero-based frame positions in the compositor index. Omit unobserved frames and include `outputTokens` when the provider reports it.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run visibility-review \
+  --compositor-index /absolute/path/to/compositor.json \
+  --review /absolute/path/to/frame-review.json \
+  --output /absolute/path/to/new-visibility.json
+```
+
+The command verifies the raw recording hash and derives visibility times from the selected frame positions. The answer scorer checks those positions, timestamps and the compositor index hash again when it reads the result. Keep the generated visibility file with the private recording and use it as the replay's visibility evidence.
+
 Score timed answers after collecting the session report, GPUI scene and independent visibility records.
 
 ```sh
 kb run project-script -- script-benchmarks-stt-run answer-latency \
   --plan /absolute/path/to/answer-plan.json \
-  --observations /absolute/path/to/answer-observations.json
+  --observations /absolute/path/to/answer-observations.json \
+  --output /absolute/path/to/new-answer-report.json
 ```
 
 Both inputs use `schemaVersion: 1`. Freeze the plan's `fastProfile` and `replays`, each with an `id` and exact provider/model `profile`. In observations record `candidateSha256`, `host` with `platform` (`macos` or `windows`), `architecture`, `osVersion`, `cpu` and `memoryBytes`, and the observed replay IDs. Each observed replay references `session`, `scene` and `visibility` files by `path` and `sha256`. Relative paths resolve from the observations file.
