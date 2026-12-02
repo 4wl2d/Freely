@@ -37,7 +37,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     ffi::OsString,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
         unix::process::CommandExt,
     },
@@ -61,11 +61,19 @@ const FORCE_EXIT_CONFIRMATION: Duration = Duration::from_millis(250);
 pub const MAC_GROK_EXEC_GATE: &str = "--owned-grok-exec";
 
 #[cfg(target_os = "macos")]
-pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+pub fn run_mac_grok_exec_gate(
+    mut args: impl Iterator<Item = OsString>,
+    verify_role: impl FnOnce(RawFd) -> io::Result<()>,
+) -> io::Result<()> {
     let cookie = args
         .next()
         .and_then(|arg| Uuid::parse_str(arg.to_str()?).ok())
         .filter(|cookie| !cookie.is_nil())
+        .ok_or_else(invalid_mac_grok_grant)?;
+    let role_fd = args
+        .next()
+        .and_then(|value| value.to_str()?.parse::<RawFd>().ok())
+        .filter(|fd| *fd > libc::STDERR_FILENO)
         .ok_or_else(invalid_mac_grok_grant)?;
     let executable = args
         .next()
@@ -121,6 +129,13 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
         return Err(io::Error::last_os_error());
     }
     read_mac_grok_grant(io::stdin().lock(), cookie)?;
+    let role_flags = unsafe { libc::fcntl(role_fd, libc::F_GETFD) };
+    if role_flags == -1
+        || unsafe { libc::fcntl(role_fd, libc::F_SETFD, role_flags | libc::FD_CLOEXEC) } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    verify_role(role_fd)?;
     let directory = freely_storage::DesktopSettingsStore::default_directory()
         .map_err(|_| invalid_mac_grok_grant())?;
     MacGrokWorkspace::verify_working_directory(&directory, cookie, &std::env::current_dir()?)?;
@@ -408,6 +423,7 @@ pub struct GrokBuildRuntime {
 struct MacGrokLaunchGate {
     helper: PathBuf,
     profile: PathBuf,
+    role: Arc<fs::File>,
 }
 
 struct CachedAccount {
@@ -438,9 +454,18 @@ impl GrokBuildRuntime {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn with_mac_launch_gate(mut self, helper: PathBuf, profile: PathBuf) -> Self {
+    pub fn with_mac_launch_gate(
+        mut self,
+        helper: PathBuf,
+        profile: PathBuf,
+        role: fs::File,
+    ) -> Self {
         self.temporary_root = managed_workspace_root(&profile);
-        self.launch_gate = Some(MacGrokLaunchGate { helper, profile });
+        self.launch_gate = Some(MacGrokLaunchGate {
+            helper,
+            profile,
+            role: Arc::new(role),
+        });
         self
     }
 
@@ -996,16 +1021,25 @@ impl GrokBuildRuntime {
                 .as_ref()
                 .ok_or(GrokBuildError::RequestFailed)?
                 .as_raw_fd();
+            let role_fd = gate.role.as_raw_fd();
             command = Command::new(&gate.helper);
             command
                 .arg(MAC_GROK_EXEC_GATE)
                 .arg(cookie.simple().to_string())
+                .arg(role_fd.to_string())
                 .arg(&self.executable)
                 .stdin(Stdio::from(OwnedFd::from(stdin)));
-            // Spawn holds the open work directory until this child-side call.
+            // Both handles stay open through spawn. Only the exact role lease
+            // crosses this exec, and the gate restores CLOEXEC on it.
             unsafe {
                 command.as_std_mut().pre_exec(move || {
                     if libc::fchdir(work_fd) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let flags = libc::fcntl(role_fd, libc::F_GETFD);
+                    if flags == -1
+                        || libc::fcntl(role_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
+                    {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())

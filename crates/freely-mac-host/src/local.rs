@@ -61,7 +61,7 @@ fn inherited_session_lock() -> io::Result<Option<RawFd>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid session lease"))
 }
 
-pub fn require_grok_session_role() -> io::Result<()> {
+pub fn require_grok_session_role() -> io::Result<File> {
     let fd = inherited_session_lock()?.ok_or_else(grok_role_unavailable)?;
     require_grok_role(HelperRole::Session, fd)
 }
@@ -306,7 +306,7 @@ pub fn plan_owner_lock_path(runtime: &Path) -> PathBuf {
 }
 
 /// Confirm the caller owns the named lease and no other Grok role can write.
-pub fn require_grok_role(role: HelperRole, fd: RawFd) -> io::Result<()> {
+pub fn require_grok_role(role: HelperRole, fd: RawFd) -> io::Result<File> {
     let other = match role {
         HelperRole::Session => HelperRole::GrokBuildSettings,
         HelperRole::GrokBuildSettings => HelperRole::Session,
@@ -327,7 +327,13 @@ pub fn require_grok_role(role: HelperRole, fd: RawFd) -> io::Result<()> {
     {
         return Err(grok_role_unavailable());
     }
-    Ok(())
+    Ok(lock)
+}
+
+pub fn verify_grok_launch_role(fd: RawFd) -> io::Result<()> {
+    require_grok_role(HelperRole::Session, fd)
+        .or_else(|_| require_grok_role(HelperRole::GrokBuildSettings, fd))
+        .map(drop)
 }
 
 fn grok_role_unavailable() -> io::Error {

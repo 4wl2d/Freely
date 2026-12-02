@@ -492,7 +492,8 @@ impl PreparedSession {
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
                         provider
                     } else if let Some(selected) = &settings.grok_build_answer {
-                        require_grok_session_role().context(GROK_RETIREMENT_UNCONFIRMED)?;
+                        let role =
+                            require_grok_session_role().context(GROK_RETIREMENT_UNCONFIRMED)?;
                         // The session role lock is already held. Delay this
                         // route until previous Grok groups are known to be gone.
                         anyhow::ensure!(
@@ -505,6 +506,7 @@ impl PreparedSession {
                                 retirement.announce()?,
                                 executable.clone(),
                                 directory.clone(),
+                                role,
                             );
                         let plan: Arc<dyn LlmProviding> = Arc::new(
                             grok.bind_selected_provider_with_preferences(

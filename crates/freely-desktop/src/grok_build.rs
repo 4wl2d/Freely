@@ -64,14 +64,20 @@ impl DesktopGrokBuild {
         retirement: freely_llm::GrokMacRetirement,
         helper: PathBuf,
         directory: PathBuf,
+        role: std::fs::File,
     ) -> Self {
         self.runtime = self.runtime.with_mac_retirement(retirement);
-        self.with_mac_launch_gate(helper, directory)
+        self.with_mac_launch_gate(helper, directory, role)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn with_mac_launch_gate(mut self, helper: PathBuf, directory: PathBuf) -> Self {
-        self.runtime = self.runtime.with_mac_launch_gate(helper, directory);
+    pub fn with_mac_launch_gate(
+        mut self,
+        helper: PathBuf,
+        directory: PathBuf,
+        role: std::fs::File,
+    ) -> Self {
+        self.runtime = self.runtime.with_mac_launch_gate(helper, directory, role);
         self
     }
 

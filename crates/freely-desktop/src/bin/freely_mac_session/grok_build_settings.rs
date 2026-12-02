@@ -10,6 +10,7 @@ use freely_mac_host::protocol::{
     GROK_BUILD_SETTINGS_LOCK_FD_ENV,
 };
 use freely_storage::{DesktopSettingsStore, GrokBuildAnswerSettings};
+use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
@@ -25,8 +26,8 @@ enum Change {
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
-    let owns_role = protect_host_lock()?
-        .is_some_and(|fd| require_grok_role(HelperRole::GrokBuildSettings, fd).is_ok());
+    let role = protect_host_lock()?
+        .and_then(|fd| require_grok_role(HelperRole::GrokBuildSettings, fd).ok());
     let mut output = io::stdout().lock();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -44,7 +45,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         })?;
     let result = match application_directory() {
         Ok(directory) if DESKTOP_RELEASE => {
-            runtime.block_on(serve(directory, owns_role, commands, &mut output))
+            runtime.block_on(serve(directory, role, commands, &mut output))
         }
         _ => finish(&mut output, Err(Failure::Unavailable)),
     };
@@ -75,20 +76,20 @@ fn protect_host_lock() -> anyhow::Result<Option<std::os::fd::RawFd>> {
 
 async fn serve(
     directory: PathBuf,
-    owns_role: bool,
+    role: Option<File>,
     mut commands: mpsc::Receiver<Input>,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let Some(Input::Request(command)) = commands.recv().await else {
         return Ok(());
     };
-    if !owns_role && !matches!(command, Command::Disconnect { .. }) {
+    if role.is_none() && !matches!(command, Command::Disconnect { .. }) {
         return finish(output, Err(Failure::Unavailable));
     }
     let result = tokio::select! {
         biased;
         _ = commands.recv() => return Ok(()),
-        result = execute(&directory, command) => result,
+        result = execute(&directory, command, role) => result,
     };
     match result {
         Ok(Reply::Prepared(change)) => {
@@ -105,20 +106,21 @@ async fn serve(
     }
 }
 
-fn native_owner(directory: &Path) -> Result<DesktopGrokBuild, Failure> {
+fn native_owner(directory: &Path, role: Option<File>) -> Result<DesktopGrokBuild, Failure> {
+    let role = role.ok_or(Failure::Unavailable)?;
     if !matches!(mac_grok_receipts_clear(directory), Ok(true)) {
         return Err(Failure::Unavailable);
     }
     let helper = std::env::current_exe().map_err(|_| Failure::Unavailable)?;
     let directory = directory.to_path_buf();
     let owner = DesktopGrokBuild::installed(directory.clone()).map_err(failure)?;
-    Ok(owner.with_mac_launch_gate(helper, directory))
+    Ok(owner.with_mac_launch_gate(helper, directory, role))
 }
 
-async fn execute(directory: &Path, command: Command) -> Result<Reply, Failure> {
+async fn execute(directory: &Path, command: Command, role: Option<File>) -> Result<Reply, Failure> {
     match command {
         Command::SignIn | Command::Catalog => {
-            let owner = native_owner(directory)?;
+            let owner = native_owner(directory, role)?;
             let models = if matches!(command, Command::SignIn) {
                 owner.sign_in().await.map_err(failure)?
             } else {
@@ -127,7 +129,7 @@ async fn execute(directory: &Path, command: Command) -> Result<Reply, Failure> {
             Ok(Reply::Finished(Event::Catalog { models }))
         }
         Command::Verify { model } => {
-            let owner = native_owner(directory)?;
+            let owner = native_owner(directory, role)?;
             let proof = owner.verify_model(&model).await.map_err(failure)?;
             Ok(Reply::Prepared(Change::Selection(owner, Box::new(proof))))
         }
@@ -224,6 +226,8 @@ mod tests {
     #[tokio::test]
     async fn native_settings_need_the_role_and_a_clear_receipt_directory() {
         let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         for owns_role in [false, true] {
             if owns_role {
                 std::os::unix::fs::symlink(
@@ -244,7 +248,7 @@ mod tests {
                 let mut output = Vec::new();
                 serve(
                     directory.path().to_path_buf(),
-                    owns_role,
+                    owns_role.then(|| File::open(directory.path()).unwrap()),
                     receiver,
                     &mut output,
                 )
@@ -283,7 +287,7 @@ mod tests {
                 admit,
                 disconnected: false,
             };
-            serve(directory.path().to_path_buf(), false, receiver, &mut host)
+            serve(directory.path().to_path_buf(), None, receiver, &mut host)
                 .await
                 .unwrap();
             assert_eq!(host.disconnected, admit);
