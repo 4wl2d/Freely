@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 43;
+const NODE_COUNT: usize = Target::ResumeSystemAudio as usize + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -55,6 +55,9 @@ pub(super) enum Target {
     SettingsInterface,
     SettingsPrivacy,
     SettingsDiagnostics,
+    DiagnosticReportDisclosure,
+    SaveDiagnosticReport,
+    DiagnosticReportStatus,
     PrepareDisplayPrivacy,
     BeginDisplayPrivacy,
     CancelDisplayPrivacy,
@@ -102,6 +105,9 @@ impl Target {
         Self::SettingsInterface,
         Self::SettingsPrivacy,
         Self::SettingsDiagnostics,
+        Self::DiagnosticReportDisclosure,
+        Self::SaveDiagnosticReport,
+        Self::DiagnosticReportStatus,
         Self::PrepareDisplayPrivacy,
         Self::BeginDisplayPrivacy,
         Self::CancelDisplayPrivacy,
@@ -158,6 +164,7 @@ impl Target {
                     | Self::ConfirmSpeechConsent
                     | Self::OpenSettings
                     | Self::CloseSettings
+                    | Self::SaveDiagnosticReport
                     | Self::PrepareDisplayPrivacy
                     | Self::BeginDisplayPrivacy
                     | Self::CancelDisplayPrivacy
@@ -337,10 +344,14 @@ impl Published {
             for (target, sample) in Target::ALL.into_iter().zip(&self.samples) {
                 let Some(sample) = sample else { continue };
                 let mut node = Node::new(match target {
-                    Target::Status | Target::ModelStatus | Target::EndStatus => Role::Status,
+                    Target::Status
+                    | Target::ModelStatus
+                    | Target::EndStatus
+                    | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
                     | Target::SpeechConsentDisclosure
+                    | Target::DiagnosticReportDisclosure
                     | Target::DisplayPrivacyDisclosure => Role::Label,
                     _ => Role::Button,
                 });
@@ -355,7 +366,10 @@ impl Published {
                     // AccessKit puts a Label's value in UI Automation's Name.
                     node.set_value(sample.label.clone());
                 }
-                if matches!(target, Target::Status | Target::EndStatus) {
+                if matches!(
+                    target,
+                    Target::Status | Target::EndStatus | Target::DiagnosticReportStatus
+                ) {
                     node.set_live(Live::Polite);
                 }
                 if target.action().is_some()
@@ -1031,6 +1045,80 @@ mod tests {
         assert_eq!(published.invoke(id, &reopen), None);
         assert_eq!(published.invoke(id, &changed), None);
         assert_eq!(published.invoke(id, &editing), None);
+    }
+
+    #[test]
+    fn settings_diagnostics_retires_save_invocation_when_the_report_starts() {
+        let window = gpui::WindowId::from(0x100000001u64);
+        let settings = |window, section, can_navigate| {
+            Scope::Setup(Box::new(setup::Scope::settings_fixture(
+                window,
+                section,
+                can_navigate,
+                None,
+            )))
+        };
+        let diagnostics = settings(window, Section::Diagnostics, true);
+        let saving = Scope::Setup(Box::new(setup::Scope::saving_diagnostic_report(
+            freely_storage::DesktopSettings::default(),
+            window,
+        )));
+        let save = Target::SaveDiagnosticReport;
+        let status = Target::DiagnosticReportStatus;
+        let bounds = Rect::new(1., 2., 280., 48.);
+        let label = "Save diagnostic report";
+        let samples = || one_sample(save, label, bounds);
+        let mut published = Published::default();
+        published.update(Some(diagnostics.clone()), samples());
+        let id = save.id(published.generation);
+        let tree = published.tree();
+        let button = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+        assert_eq!(button.role(), Role::Button);
+        assert_eq!(button.label(), Some(label));
+        assert!(button.supports_action(Action::Click));
+        assert_eq!(
+            published.invoke(id, &diagnostics),
+            Some(Invocation::Setup(save))
+        );
+
+        for blocked in [
+            settings(window, Section::Audio, true),
+            settings(window, Section::Diagnostics, false),
+            settings(
+                gpui::WindowId::from(0x200000001u64),
+                Section::Diagnostics,
+                true,
+            ),
+            saving.clone(),
+        ] {
+            assert_eq!(published.invoke(id, &blocked), None);
+        }
+
+        // Even if a marker survived the transition, the saving scope never invokes it.
+        let mut busy_samples = samples();
+        let message = "Saving report…";
+        busy_samples[status as usize] = Some(Sample {
+            bounds,
+            label: message.to_owned(),
+            value: None,
+        });
+        published.update(Some(saving.clone()), busy_samples);
+        let tree = published.tree();
+        let reading = |target: Target| {
+            let id = target.id(published.generation);
+            &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1
+        };
+        assert!(!reading(save).supports_action(Action::Click));
+        assert_eq!(reading(status).role(), Role::Status);
+        assert_eq!(reading(status).label(), Some(message));
+        assert!(!reading(status).supports_action(Action::Click));
+        assert_eq!(
+            published.invoke(save.id(published.generation), &saving),
+            None
+        );
+
+        published.update(Some(diagnostics.clone()), samples());
+        assert_eq!(published.invoke(id, &diagnostics), None);
     }
 
     #[test]

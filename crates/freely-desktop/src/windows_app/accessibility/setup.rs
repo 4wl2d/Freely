@@ -45,9 +45,13 @@ enum Page {
         window: WindowId,
         section: Section,
         can_navigate: bool,
+        can_save_diagnostic_report: bool,
         answers_editor: Option<(EntityId, u64)>,
         model_action: Option<Target>,
         model_job: Option<Download>,
+    },
+    SavingDiagnosticReport {
+        window: WindowId,
     },
 }
 
@@ -94,6 +98,7 @@ impl Scope {
         matches!(
             self.page,
             Page::Settings { .. }
+                | Page::SavingDiagnosticReport { .. }
                 | Page::DisplayPrivacy {
                     in_settings: true,
                     ..
@@ -124,8 +129,15 @@ impl Scope {
 
     pub(super) fn settings(view: &SetupWindow, settings: &SettingsWindow) -> Option<Self> {
         let desktop = view.desktop.as_ref()?;
-        if desktop.meeting.is_some() || desktop.stopping || view.native_dialog_open() {
+        if desktop.meeting.is_some() || desktop.stopping {
             return None;
+        }
+        let window = settings.handle.window_id();
+        let diagnostics = settings.section == Section::Diagnostics;
+        if view.native_dialog_open() {
+            // Keep the report status readable while all Settings actions are retired.
+            return (diagnostics && view.diagnostic_export.busy() && view.diagnostics_visible())
+                .then(|| Self::saving_diagnostic_report(desktop.settings.clone(), window));
         }
         let audio = settings.section == Section::Audio;
         Some(Self {
@@ -133,9 +145,10 @@ impl Scope {
             prepare_display_privacy: settings.section == Section::Privacy
                 && view.settings_chrome_visible(),
             page: Page::Settings {
-                window: settings.handle.window_id(),
+                window,
                 section: settings.section,
                 can_navigate: view.settings_chrome_visible(),
+                can_save_diagnostic_report: diagnostics && view.can_save_diagnostic_report(),
                 answers_editor: view
                     .answer_setup
                     .as_ref()
@@ -150,6 +163,14 @@ impl Scope {
                     .map(Download),
             },
         })
+    }
+
+    pub(super) fn saving_diagnostic_report(settings: DesktopSettings, window: WindowId) -> Self {
+        Self {
+            settings,
+            page: Page::SavingDiagnosticReport { window },
+            prepare_display_privacy: false,
+        }
     }
 
     pub(super) fn current(view: &SetupWindow, cx: &Context<SetupWindow>) -> Option<Self> {
@@ -246,6 +267,7 @@ impl Scope {
                 Page::Settings {
                     section,
                     can_navigate,
+                    can_save_diagnostic_report,
                     model_action,
                     ..
                 },
@@ -253,6 +275,7 @@ impl Scope {
             ) => {
                 *can_navigate
                     && (target.settings_section().is_some()
+                        || (target == Target::SaveDiagnosticReport && *can_save_diagnostic_report)
                         || (*section == Section::Audio && *model_action == Some(target))
                         || matches!(
                             (*section, target),
@@ -291,6 +314,7 @@ pub(in crate::windows_app) fn invoke(
         Target::CancelDisplayPrivacy => view.cancel_display_privacy(cx),
         Target::OpenSettings => view.open_settings(cx),
         Target::CloseSettings => view.close_settings(cx),
+        Target::SaveDiagnosticReport => view.save_diagnostic_report(window, cx),
         Target::Language => {
             let Some(desktop) = &view.desktop else {
                 return;
@@ -343,6 +367,7 @@ impl Scope {
                 window,
                 section,
                 can_navigate,
+                can_save_diagnostic_report: section == Section::Diagnostics && can_navigate,
                 answers_editor: None,
                 model_action: download.as_ref().map(|_| Target::CancelModel),
                 model_job: download.map(Download),

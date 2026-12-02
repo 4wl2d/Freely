@@ -1,11 +1,13 @@
+use super::accessibility::{Frame, Target};
 use super::session::diagnostics::OwnedRecording;
+use super::settings_window::Section;
 use super::view::Style;
 use super::SetupWindow;
 use freely_app::SessionStatusSlice;
 use freely_core::{SessionPhase, SourceStatus};
 use freely_diag::{DiagnosticReport, DiagnosticValue, FREELY_LOG};
 use freely_storage::{export_destination_is_managed, DesktopSettingsStore};
-use gpui::{div, prelude::*, Context, Div, FontWeight};
+use gpui::{div, prelude::*, Context, Div, FontWeight, Window};
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::Path;
@@ -56,8 +58,19 @@ impl SetupWindow {
             })
     }
 
-    fn save_diagnostic_report(&mut self, cx: &mut Context<Self>) {
-        if !self.diagnostics_visible() || self.native_dialog_open() {
+    pub(super) fn can_save_diagnostic_report(&self) -> bool {
+        self.diagnostics_visible() && !self.native_dialog_open()
+    }
+
+    pub(super) fn save_diagnostic_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_route = self.primary_window(window)
+            || self.settings_for_window(window).is_some_and(|settings| {
+                settings.section == Section::Diagnostics && self.settings_chrome_visible()
+            });
+        if !current_route
+            || !self.settings_accepts_control(window)
+            || !self.can_save_diagnostic_report()
+        {
             return;
         }
         // GPUI queues the native dialog, so take ownership before requesting it.
@@ -208,7 +221,16 @@ fn publish_report(path: &Path, bytes: &[u8]) -> Result<(), ExportFailure> {
         })
 }
 
-pub(super) fn render(view: &SetupWindow, style: Style, cx: &Context<SetupWindow>) -> Div {
+pub(super) fn render(
+    view: &SetupWindow,
+    accessibility: Option<&Frame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let disclosure = style.t(
+        "The JSON report contains versions, states, timings and error codes.",
+        "В отчёт JSON входят версии, состояния, тайминги и коды ошибок.",
+    );
     let status = match view.diagnostic_export {
         Export::Idle => None,
         Export::Saving => Some(style.t("Saving report…", "Сохраняем отчёт…")),
@@ -236,20 +258,36 @@ pub(super) fn render(view: &SetupWindow, style: Style, cx: &Context<SetupWindow>
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(style.t("Diagnostics", "Диагностика")),
         )
-        .child(style.muted(style.t(
-            "The JSON report contains versions, states, timings and error codes.",
-            "В отчёт JSON входят версии, состояния, тайминги и коды ошибок.",
-        )))
-        .when(!view.native_dialog_open(), |card| {
-            card.child(style.control(
+        .child(
+            style
+                .muted(disclosure)
+                .when_some(accessibility, |row, frame| {
+                    row.relative().child(frame.marker(
+                        Target::DiagnosticReportDisclosure,
+                        disclosure.into(),
+                        None,
+                    ))
+                }),
+        )
+        .when(view.can_save_diagnostic_report(), |card| {
+            card.child(style.setup_control(
                 cx,
+                accessibility,
+                Target::SaveDiagnosticReport,
                 "save-diagnostic-report",
                 style.t("Save diagnostic report", "Сохранить отчёт о диагностике"),
                 false,
-                SetupWindow::save_diagnostic_report,
             ))
         })
-        .when_some(status, |card, status| card.child(style.muted(status)))
+        .when_some(status, |card, status| {
+            card.child(style.muted(status).when_some(accessibility, |row, frame| {
+                row.relative().child(frame.marker(
+                    Target::DiagnosticReportStatus,
+                    status.into(),
+                    None,
+                ))
+            }))
+        })
 }
 
 #[cfg(test)]

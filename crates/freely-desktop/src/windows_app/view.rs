@@ -111,7 +111,7 @@ impl Style {
         self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
     }
 
-    fn setup_control(
+    pub(super) fn setup_control(
         self,
         cx: &Context<SetupWindow>,
         frame: Option<&AccessibilityFrame>,
@@ -579,7 +579,7 @@ fn render_settings_window(
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(diagnostics::render(view, style, cx))
+                .child(diagnostics::render(view, accessibility, style, cx))
                 .child(render_updates(&desktop.update_check, style, cx)),
         }
     };
@@ -855,7 +855,7 @@ fn render_desktop(
         .gap_3()
         .child(content)
         .when(view.diagnostics_visible(), |column| {
-            column.child(diagnostics::render(view, style, cx))
+            column.child(diagnostics::render(view, None, style, cx))
         })
         .when(
             desktop.meeting.is_none()
