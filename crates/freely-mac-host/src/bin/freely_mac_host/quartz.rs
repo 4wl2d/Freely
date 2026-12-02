@@ -403,6 +403,10 @@ impl Hotkeys {
         self.requested && self.tap.as_ref().is_some_and(Tap::enabled)
     }
 
+    pub(super) fn recovery_authorized_now(&self) -> bool {
+        self.recovery_available() && CGPreflightPostEventAccess()
+    }
+
     fn needs_tap(&self) -> bool {
         self.context.keyboard.has_bindings()
             || self.context.recovery.get() != RecoveryMode::Inactive

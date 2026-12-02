@@ -1020,11 +1020,15 @@ impl Host {
                     && !self.quitting
                     && self.shell.display_share() == DisplayShare::Inactive =>
             {
+                let authorized = self.hotkeys.recovery_authorized_now();
                 let verified = panel
                     .recovery_check
                     .as_ref()
                     .is_some_and(|check| check.unlock_tested && check.show_tested)
-                    && self.hotkeys.recovery_available();
+                    && authorized;
+                if !authorized && panel.recovery_check.is_some() {
+                    panel.recovery_check = Some(DisplayShareRecoveryCheck::default());
+                }
                 if !verified || !self.begin_display_share() {
                     if let Some(panel) = &mut self.panel {
                         panel.display_share_failed = true;
