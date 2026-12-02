@@ -275,8 +275,17 @@ answer checks and confirm the child uses the selected model and recipient.
 The child opens the scoped credential under the settings writer after
 verifying the Start revision. The key stays in the child. Test a missing key
 after verification and confirm Start returns a connection error after the
-child exits. Custom connections send answers only on explicit request. Screen
-Context remains on the ordinary execution path.
+child exits. Custom connections send answers only on explicit request.
+
+For the owned session's verified OpenAI Responses image route, approve one frame
+with an explicit question. Compare the panel preview with the PNG and recipient
+seen by the fixture. Repeat with a different selection, mixed DPI, a resized
+source, and a request delayed past the preview deadline. Close the source or
+press Stop, Hide, Pause or End during upload and verify that the sender admits
+no further HTTP body chunks. Measure already buffered transport data separately.
+Check that an answer still arrives if the image was sent before the deadline and
+the provider responds later. Automatic screen capture and retry with a new frame
+use the ordinary execution path.
 
 For Grok Build, use a fixture or an explicitly authorized QA subscription
 and synthetic meeting content. Confirm the child uses the dedicated Freely

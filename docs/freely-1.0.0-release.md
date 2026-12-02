@@ -29,6 +29,10 @@ In meeting preparation, open **Appearance and shortcuts** and choose a **Text si
 
 On macOS 15 and the current macOS candidate, use the keyboard and VoiceOver to change to 200%. Verify the selected size after Hide and a full relaunch. In EN and RU, scroll through setup, capture controls, answer and transcript, and check native field alignment, sustained typing and retained selection. Verify the draft at the same scroll position after reopening. The 520 × 360 minimum window still needs a larger frame for the longest provider forms at 200%, including Google Cloud Speech's four pinned AppKit rows. Record minimum-window and resized-window results separately.
 
+## Verify the macOS compact panel
+
+Start a meeting and verify the timer, both source states and the transition to **Listening** after audio readiness. Drag the empty top strip to a second display, expand for a hint and collapse again. Check the saved compact origin after Hide → Show and a full relaunch in the same Desktop profile. Disconnect the active display and confirm that the panel returns to a visible work area, that the other app keeps focus, and that neither audio source restarts. Check **End** and its export options from the compact panel. Repeat controls with VoiceOver and at 200% text size. Record a separate full-display sharing check before treating the restored panel as accepted.
+
 ## Remove Desktop data before uninstalling
 
 To clear the Freely Desktop profile, exit Freely and run the installed executable with `--clear-desktop-data` as the user who owns the profile. This action removes Desktop settings, managed models and stored connections. Save new meeting exports in regular folders outside the managed model and temporary workspaces so they survive model replacement.
