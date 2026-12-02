@@ -752,7 +752,9 @@ impl Host {
             return;
         }
         if self.grok_retirement_unconfirmed {
-            self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+            self.session_snapshot
+                .error
+                .get_or_insert_with(|| GROK_RETIREMENT_UNCONFIRMED.into());
             self.session_changed = true;
             return;
         }
@@ -2136,6 +2138,7 @@ impl Host {
                     self.hidden_idle_end_pid = None;
                     self.hidden_idle_attempt = None;
                     self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+                    session.annotate_end_timeout(&mut self.session_snapshot);
                 }
                 let stopped_cleanly = process.code == Some(0) && !session.grok_retirement_pending;
                 if stopped_cleanly
