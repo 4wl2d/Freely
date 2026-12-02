@@ -1224,7 +1224,7 @@ fn prepare_answers(
     if settings.chatgpt_answer.is_some() {
         Err(PreparationFailure::AnswerConnection)
     } else if let Some(api) = &settings.api_answer {
-        MeetingAnswers::pinned_api(api).map_err(|_| PreparationFailure::AnswerConnection)
+        Ok(MeetingAnswers::pinned_api(api))
     } else if let Some(custom) = &settings.custom_answer {
         settings.preferences.ai.automatic_answers = false;
         MeetingAnswers::custom(custom).map_err(|_| PreparationFailure::AnswerConnection)

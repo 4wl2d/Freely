@@ -79,14 +79,18 @@ pub enum MeetingAnswers {
 }
 
 impl MeetingAnswers {
-    /// Load the selected credential while the session owns the settings writer.
-    pub fn pinned_api(settings: &ApiAnswerSettings) -> Result<Self> {
+    /// Snapshot the selected credential while the session owns the settings writer.
+    pub fn pinned_api(settings: &ApiAnswerSettings) -> Self {
         let vault = desktop_api_credential_store(settings);
-        let key = MeetingApiKey::load_from(vault.as_ref())?;
-        Ok(Self::PinnedApi {
+        Self::pinned_api_from(settings, vault.as_ref())
+    }
+
+    fn pinned_api_from(settings: &ApiAnswerSettings, vault: &dyn CredentialStoring) -> Self {
+        let key = MeetingApiKey::load_from(vault);
+        Self::PinnedApi {
             connection: DesktopApiAnswerConnection::for_saved(settings, Arc::new(key)),
             settings: settings.clone(),
-        })
+        }
     }
 
     pub fn custom(settings: &CustomAnswerSettings) -> Result<Self> {
@@ -119,20 +123,20 @@ impl MeetingAnswers {
     }
 }
 
-struct MeetingApiKey(zeroize::Zeroizing<String>);
+struct MeetingApiKey(Result<Option<zeroize::Zeroizing<String>>, CredentialStoreError>);
 
 impl MeetingApiKey {
-    fn load_from(vault: &dyn CredentialStoring) -> Result<Self> {
-        let key = vault
-            .load()?
-            .context("The saved API answer key is missing.")?;
-        Ok(Self(zeroize::Zeroizing::new(key)))
+    fn load_from(vault: &dyn CredentialStoring) -> Self {
+        Self(vault.load().map(|key| key.map(zeroize::Zeroizing::new)))
     }
 }
 
 impl CredentialStoring for MeetingApiKey {
     fn load(&self) -> Result<Option<String>, CredentialStoreError> {
-        Ok(Some(self.0.to_string()))
+        match &self.0 {
+            Ok(key) => Ok(key.as_ref().map(|key| key.to_string())),
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn save(&self, _: &str) -> Result<(), CredentialStoreError> {
@@ -611,9 +615,10 @@ mod tests {
     #[test]
     fn meeting_api_key_does_not_reread_or_write_the_vault() {
         let vault = freely_llm::InMemoryCredentialStore::default();
-        assert!(MeetingApiKey::load_from(&vault).is_err());
+        let missing = MeetingApiKey::load_from(&vault);
         vault.save("fixture-original").unwrap();
-        let snapshot = MeetingApiKey::load_from(&vault).unwrap();
+        assert_eq!(missing.load().unwrap(), None);
+        let snapshot = MeetingApiKey::load_from(&vault);
         vault.save("fixture-replacement").unwrap();
         assert!(snapshot.save("fixture-unexpected").is_err());
         assert!(snapshot.delete().is_err());
@@ -870,6 +875,110 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_api_key_failure_keeps_local_transcription_and_fails_the_answer() {
+        use freely_core::{
+            AnswerLifecycle, SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment,
+        };
+        use freely_llm::OpenAiError;
+        use freely_storage::ApiAnswerProvider;
+
+        struct UnreadableVault;
+        impl CredentialStoring for UnreadableVault {
+            fn load(&self) -> Result<Option<String>, CredentialStoreError> {
+                Err(CredentialStoreError::Platform { status: 5 })
+            }
+
+            fn save(&self, _: &str) -> Result<(), CredentialStoreError> {
+                Err(CredentialStoreError::InvalidCredential)
+            }
+
+            fn delete(&self) -> Result<(), CredentialStoreError> {
+                Err(CredentialStoreError::InvalidCredential)
+            }
+        }
+
+        const SPOKEN: &str = "A local transcript is still available.";
+        let missing = freely_llm::InMemoryCredentialStore::default();
+        let runtime = tokio::runtime::Handle::current();
+        let selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
+        let expected_error = OpenAiError::MissingCredential.to_string();
+        for vault in [&missing as &dyn CredentialStoring, &UnreadableVault] {
+            let answers = MeetingAnswers::pinned_api_from(&selected, vault);
+            assert!(answers.has_answers());
+            let mut preferences = DesktopSettings::default().preferences;
+            preferences.ai.automatic_answers = false;
+            let meeting = Meeting::start(
+                Arc::new(TestCapture::default()),
+                Arc::new(TestEngine::default()),
+                preferences,
+                answers,
+                MeetingContext::default(),
+                &runtime,
+            )
+            .unwrap();
+            let mut status = meeting.slices().subscribe_session_status();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                status.wait_for(|state| {
+                    state.phase == SessionPhase::Running && state.capture_started
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let source = AudioSource::LocalUser;
+            let epoch = meeting.coordinator.active_epoch();
+            let stream_epoch = meeting.coordinator.current_source_epoch(source);
+            meeting.coordinator.receive_event(
+                TranscriptEvent::Insert(TranscriptSegment {
+                    id: SegmentId::new(),
+                    source,
+                    stream_epoch,
+                    sequence: 1,
+                    start_time: 0.0,
+                    end_time: 0.01,
+                    text: SPOKEN.into(),
+                    confidence: None,
+                    finality: TranscriptFinality::Final,
+                    revision: 1,
+                }),
+                source,
+                epoch,
+                stream_epoch,
+            );
+            let mut answer = meeting.slices().subscribe_answer();
+            meeting.ask_question("What did I say?", &runtime);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                answer.wait_for(|slice| {
+                    slice.presentation.displayed().is_some_and(|answer| {
+                        answer.lifecycle == AnswerLifecycle::Failed
+                            && answer
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| error.user_action == expected_error)
+                    })
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(status.borrow().phase, SessionPhase::Running);
+            assert!(meeting
+                .slices()
+                .subscribe_transcript()
+                .borrow()
+                .segments
+                .iter()
+                .any(|segment| segment.text == SPOKEN));
+            tokio::time::timeout(Duration::from_secs(3), meeting.stop())
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
