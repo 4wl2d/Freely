@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -96,7 +96,8 @@ pub struct CloudSpeechRecipient {
 pub struct CloudSpeechRoute {
     recipient: CloudSpeechRecipient,
     recognizer: Arc<dyn StreamingSpeechTranscribing>,
-    audio_admission: Option<AudioAdmission>,
+    audio_revoked: Arc<AtomicBool>,
+    audio_admission: AudioAdmission,
 }
 
 impl CloudSpeechRoute {
@@ -104,10 +105,13 @@ impl CloudSpeechRoute {
         recipient: CloudSpeechRecipient,
         recognizer: Arc<dyn StreamingSpeechTranscribing>,
     ) -> Self {
+        let audio_revoked = Arc::new(AtomicBool::new(false));
+        let revoked = Arc::clone(&audio_revoked);
         Self {
             recipient,
             recognizer,
-            audio_admission: None,
+            audio_revoked,
+            audio_admission: Arc::new(move || !revoked.load(Ordering::Acquire)),
         }
     }
 
@@ -115,14 +119,19 @@ impl CloudSpeechRoute {
         &self.recipient
     }
 
-    /// Attach a nonblocking, irreversible consent check owned by the session.
+    /// Add a nonblocking, irreversible consent check, such as a remote owner's signal.
     pub fn require_audio_admission(mut self, check: AudioAdmission) -> Self {
-        self.audio_admission = Some(check);
+        let admission = self.audio_admission;
+        self.audio_admission = Arc::new(move || admission() && check());
         self
     }
 
     fn admits_audio(&self) -> bool {
-        self.audio_admission.as_ref().is_none_or(|check| check())
+        (self.audio_admission)()
+    }
+
+    fn revoke_audio(&self) {
+        self.audio_revoked.store(true, Ordering::Release);
     }
 
     /// Call only after the user confirms this recipient and the exact audio selection.
@@ -459,9 +468,10 @@ impl SessionCoordinator {
 
     pub fn revoke_cloud_speech(self: &Arc<Self>) -> bool {
         let mut st = self.inner.lock();
-        if !matches!(st.speech, SessionSpeech::Cloud(_)) {
+        let SessionSpeech::Cloud(route) = &st.speech else {
             return false;
-        }
+        };
+        route.revoke_audio();
         st.speech = SessionSpeech::Revoked;
         self.pause_all_locked(&mut st);
         self.publish_status_locked(&st, None, self.source_error(&st));
@@ -622,12 +632,9 @@ impl SessionCoordinator {
                 return;
             }
             let ingress = Arc::new(match &st.speech {
-                SessionSpeech::Cloud(route) => route
-                    .audio_admission
-                    .as_ref()
-                    .map_or_else(AudioIngress::default, |admission| {
-                        AudioIngress::with_admission(Arc::clone(admission))
-                    }),
+                SessionSpeech::Cloud(route) => {
+                    AudioIngress::with_admission(Arc::clone(&route.audio_admission))
+                }
                 SessionSpeech::Local | SessionSpeech::Revoked => AudioIngress::default(),
             });
             st.ingresses.insert(source, Arc::clone(&ingress));
@@ -1462,6 +1469,9 @@ impl SessionCoordinator {
                 let Some(epoch) = st.lifecycle.stop() else {
                     return;
                 };
+                if let SessionSpeech::Cloud(route) = &st.speech {
+                    route.revoke_audio();
+                }
                 let stop_start = monotonic_uptime_seconds();
                 freely_diag::record(
                     DiagnosticName::SessionStopping,
@@ -1684,5 +1694,45 @@ impl SessionCoordinator {
             elapsed_seconds: elapsed,
             teardown_seconds: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_audio::{SpeechStreamFuture, StreamingSpeechIo, StreamingSpeechSource};
+
+    struct UnusedRecognizer;
+
+    impl StreamingSpeechTranscribing for UnusedRecognizer {
+        fn open(&self, _: StreamingSpeechSource, _: StreamingSpeechIo) -> SpeechStreamFuture<'_> {
+            panic!("the test uses queued PCM without a provider connection")
+        }
+    }
+
+    #[test]
+    fn direct_cloud_revocation_withholds_queued_pcm_before_ingress_close() {
+        let route = || {
+            CloudSpeechRoute::new(
+                CloudSpeechRecipient {
+                    provider: "Fixture".into(),
+                    region: "Test".into(),
+                    endpoint: "https://example.invalid".into(),
+                    model_id: "fixture".into(),
+                },
+                Arc::new(UnusedRecognizer),
+            )
+        };
+        let active = route();
+        let ingress = AudioIngress::with_admission(Arc::clone(&active.audio_admission));
+        ingress.offer(&[0.5], 16_000.0, 1.0);
+        assert!(ingress.snapshot().queued_seconds > 0.0);
+
+        active.revoke_audio();
+        drop(active);
+        ingress.offer(&[0.75], 16_000.0, 1.01);
+        assert_eq!(ingress.snapshot().received_frames, 1);
+        assert!(ingress.drain_batch().frames.is_empty());
+        assert!(route().admits_audio());
     }
 }
