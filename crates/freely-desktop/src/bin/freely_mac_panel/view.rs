@@ -44,8 +44,8 @@ use freely_mac_host::protocol::{
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
-    GrokBuildAnswerSettings, LocalAnswerSettings, DEFAULT_TEXT_SIZE_PERCENT,
-    TEXT_SIZE_PERCENT_CHOICES,
+    DesktopLocalSpeechModel, GrokBuildAnswerSettings, LocalAnswerSettings,
+    DEFAULT_TEXT_SIZE_PERCENT, TEXT_SIZE_PERCENT_CHOICES,
 };
 use gpui::{
     div, point, prelude::*, px, rgb, App, ClickEvent, Context, Div, KeyDownEvent, Render,
@@ -1047,6 +1047,12 @@ impl PanelView {
                 Target::SettingsInterface,
             ),
             (
+                "settings-sound-and-speech",
+                tr("Sound and speech", "Звук и речь"),
+                SettingsSection::SoundAndSpeech,
+                Target::SettingsSoundAndSpeech,
+            ),
+            (
                 "settings-privacy",
                 tr("Privacy", "Приватность"),
                 SettingsSection::Privacy,
@@ -1104,6 +1110,11 @@ impl PanelView {
                         frame.as_ref(),
                         cx,
                     ))
+                })
+            }
+            SettingsSection::SoundAndSpeech => {
+                layout.when_some(self.preparation.as_ref(), |layout, prep| {
+                    layout.child(self.render_settings_speech(prep, id, frame.as_ref(), cx))
                 })
             }
             SettingsSection::Privacy => {
@@ -1219,6 +1230,100 @@ impl PanelView {
                     cx,
                 )),
         }
+    }
+
+    fn render_settings_speech(
+        &self,
+        prep: &Preparation,
+        id: WindowId,
+        accessibility: Option<&AccessibilityFrame>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let language = prep.choices.interface_language;
+        let tr = |english, russian| text(language, english, russian);
+        let local = self.cloud_speech.saved.is_none();
+        let whisper = matches!(prep.local_speech, DesktopLocalSpeechModel::Whisper { .. });
+        let speech_language = prep.choices.speech_language.as_deref().unwrap_or("en");
+        let choices = [
+            (
+                "auto",
+                tr("Automatically detect", "Определять автоматически"),
+                Target::SettingsSpeechLanguageAuto,
+            ),
+            (
+                "en",
+                tr("English", "Английский"),
+                Target::SettingsSpeechLanguageEnglish,
+            ),
+            (
+                "ru",
+                tr("Russian", "Русский"),
+                Target::SettingsSpeechLanguageRussian,
+            ),
+        ];
+        div()
+            .id("settings-speech-controls")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(tr(
+                "Sources and speech language apply when you start the next meeting.",
+                "Источники и язык распознавания применятся при запуске следующей встречи.",
+            ))
+            .when(local && !whisper, |pane| {
+                pane.child(tr(
+                    "Parakeet detects the spoken language automatically.",
+                    "Parakeet автоматически определяет язык речи.",
+                ))
+            })
+            .when(local && whisper, |pane| {
+                pane.child(tr("Whisper speech language", "Язык распознавания Whisper"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(choices.into_iter().map(|(value, label, target)| {
+                                settings_control(
+                                    value,
+                                    label,
+                                    speech_language == value,
+                                    Some(SettingsControl::ChooseSpeechLanguage(id, value)),
+                                    target,
+                                    accessibility,
+                                    cx,
+                                )
+                            })),
+                    )
+            })
+            .child(preparation::sound_and_speech_options(prep, self, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(settings_control(
+                        "settings-refresh-sources",
+                        tr("Refresh sources", "Обновить источники"),
+                        false,
+                        Some(SettingsControl::RefreshSpeechSources(id)),
+                        Target::SettingsRefreshSpeechSources,
+                        accessibility,
+                        cx,
+                    ))
+                    .child(settings_control(
+                        "settings-configure-cloud-speech",
+                        tr("Configure cloud speech", "Настроить облачную речь"),
+                        false,
+                        Some(SettingsControl::ConfigureCloudSpeech(id)),
+                        Target::SettingsConfigureCloudSpeech,
+                        accessibility,
+                        cx,
+                    )),
+            )
     }
 
     fn meeting_panel_control(

@@ -1356,6 +1356,7 @@ mod tests {
             preparation: MeetingPreparation {
                 onboarding_completed: true,
                 interface_language: MeetingLanguage::English,
+                speech_language: Some("en".into()),
                 microphone: MeetingMicrophone::Device {
                     uid: "studio-mic".into(),
                 },
@@ -1392,6 +1393,14 @@ mod tests {
             .is_none());
         changed = choices.clone();
         changed.context.notes = "New notes require fresh confirmation.".into();
+        assert!(panel
+            .confirm_start(&changed.preparation, &changed.context)
+            .is_none());
+        assert!(panel
+            .prepare_start(choices.clone(), labels.clone())
+            .is_none());
+        changed = choices.clone();
+        changed.preparation.speech_language = Some("ru".into());
         assert!(panel
             .confirm_start(&changed.preparation, &changed.context)
             .is_none());

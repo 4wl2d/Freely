@@ -116,6 +116,9 @@ pub enum Message {
     SetAppearanceSettingsOpen(bool),
     CloseSettingsWindow(WindowId),
     SelectSettingsSection(WindowId, SettingsSection),
+    RefreshSettingsSpeechSources(WindowId),
+    ConfigureSpeechFromSettings(WindowId),
+    ChooseSettingsSpeechLanguage(WindowId, &'static str),
     PrepareDisplayShare(WindowId),
     TestDisplayShareRecovery(WindowId),
     EnableDisplayShareRecovery(WindowId),
@@ -474,9 +477,9 @@ async fn serve(
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
-                let leave_privacy = window.update(cx, |view, _, cx| {
+                let (leave_privacy, initialize_model) = window.update(cx, |view, _, cx| {
                     if view.diagnostics_in_progress() {
-                        return false;
+                        return (false, false);
                     }
                     if let Some(settings) = &mut view.settings {
                         if settings.id == id && settings.sharing != SharingPreparation::Pending {
@@ -488,11 +491,20 @@ async fn serve(
                                 view.display_share_recovery.unlock_tested = false;
                                 view.display_share_recovery.show_tested = false;
                             }
+                            let initialize_model = if section == SettingsSection::SoundAndSpeech {
+                                let local = view.cloud_speech.saved.is_none();
+                                view.preparation.as_mut().is_some_and(|prep| {
+                                    prep.refresh_sources();
+                                    local && prep.model.is_none()
+                                })
+                            } else {
+                                false
+                            };
                             cx.notify();
-                            return leave_privacy;
+                            return (leave_privacy, initialize_model);
                         }
                     }
-                    false
+                    (false, false)
                 })?;
                 if leave_privacy {
                     publish(&PanelEvent::TestDisplayShareRecovery {
@@ -500,8 +512,71 @@ async fn serve(
                         enabled: false,
                     })?;
                 }
+                if initialize_model {
+                    reload_local_model(window, cx, &mut model, &send)?;
+                }
             }
             Message::SelectSettingsSection(_, _) => {}
+            Message::RefreshSettingsSpeechSources(id)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                window.update(cx, |view, _, cx| {
+                    if view.settings.as_ref().is_some_and(|settings| {
+                        settings.id == id && settings.section == SettingsSection::SoundAndSpeech
+                    }) {
+                        if let Some(prep) = &mut view.preparation {
+                            prep.refresh_sources();
+                            cx.notify();
+                        }
+                    }
+                })?;
+            }
+            Message::RefreshSettingsSpeechSources(_) => {}
+            Message::ConfigureSpeechFromSettings(id)
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                if window.update(cx, |view, _, _| {
+                    view.can_close_settings()
+                        && !view.session_running
+                        && view.settings.as_ref().is_some_and(|settings| {
+                            settings.id == id && settings.section == SettingsSection::SoundAndSpeech
+                        })
+                })? && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
+                {
+                    panel.show()?;
+                    let _ = send.send(Message::CloudSpeech(CloudSpeechAction::Open));
+                }
+            }
+            Message::ConfigureSpeechFromSettings(_) => {}
+            Message::ChooseSettingsSpeechLanguage(id, language)
+                if matches!(language, "auto" | "en" | "ru")
+                    && settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
+            {
+                window.update(cx, |view, _, cx| {
+                    if view.session_running
+                        || view.cloud_speech.saved.is_some()
+                        || !view.settings.as_ref().is_some_and(|settings| {
+                            settings.id == id && settings.section == SettingsSection::SoundAndSpeech
+                        })
+                    {
+                        return;
+                    }
+                    if let Some(prep) = view.preparation.as_mut().filter(|prep| {
+                        !prep.local_speech_busy()
+                            && matches!(prep.local_speech, DesktopLocalSpeechModel::Whisper { .. })
+                    }) {
+                        prep.choices.speech_language = Some(language.to_owned());
+                        cx.notify();
+                    }
+                })?;
+            }
+            Message::ChooseSettingsSpeechLanguage(_, _) => {}
             Message::TestDisplayShareRecovery(id)
                 if settings
                     .as_ref()
@@ -1174,7 +1249,7 @@ async fn serve(
                     }
                     (next, preparing)
                 })?;
-                if preparing {
+                if preparing && model.is_none() {
                     reload_local_model(window, cx, &mut model, &send)?;
                 }
                 if let Some(next) = next {
@@ -1932,7 +2007,15 @@ fn reload_local_model(
     *model = None;
     window.update(cx, |view, _, cx| {
         let local = view.cloud_speech.saved.is_none();
-        if let Some(prep) = view.preparation.as_mut().filter(|prep| prep.is_preparing()) {
+        let speech_settings = view
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.section == SettingsSection::SoundAndSpeech);
+        if let Some(prep) = view
+            .preparation
+            .as_mut()
+            .filter(|prep| prep.is_preparing() || speech_settings)
+        {
             prep.model = if local {
                 let (controller, preview) = ModelController::open(&prep.local_speech, send.clone());
                 *model = controller;

@@ -524,7 +524,51 @@ pub(super) fn render(
         )
 }
 
-fn local_speech_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div {
+pub(super) fn sound_and_speech_options(
+    prep: &Preparation,
+    view: &PanelView,
+    cx: &Context<PanelView>,
+) -> Div {
+    let language = prep.choices.interface_language;
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_3()
+        .when_else(
+            view.cloud_speech.saved.is_some(),
+            |pane| {
+                if let Some(saved) = &view.cloud_speech.saved {
+                    pane.child(cloud_speech_ui::summary(saved, language))
+                } else {
+                    pane
+                }
+            },
+            |pane| {
+                pane.child(local_speech_options(prep, cx)).when_some(
+                    prep.model.as_ref(),
+                    |pane, model| {
+                        pane.child(model_options(
+                            model,
+                            language,
+                            view,
+                            prep.local_speech_busy(),
+                        ))
+                    },
+                )
+            },
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .when(view.uses_large_text(), |sources| sources.flex_col())
+                .child(microphone_options(prep, cx))
+                .child(system_options(prep, cx)),
+        )
+}
+
+fn local_speech_options(prep: &Preparation, cx: &Context<PanelView>) -> Div {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
     let interactive = !prep.submitting && !prep.local_speech_busy();
@@ -757,19 +801,30 @@ fn model_options(
             action.filter(|(_, action)| !selecting || matches!(action, Message::CancelModel)),
             |body, (label, action)| {
                 let send = view.send.clone();
+                let keyboard_send = view.send.clone();
+                let cancel = matches!(action, Message::CancelModel);
                 body.child(
-                    div()
-                        .flex()
-                        .child(option("local-model-action", label, false).on_click(
-                            move |_, _, _| {
-                                let message = if matches!(action, Message::CancelModel) {
+                    div().flex().child(
+                        option("local-model-action", label, false)
+                            .on_click(move |_, _, _| {
+                                let message = if cancel {
                                     Message::CancelModel
                                 } else {
                                     Message::DownloadModel
                                 };
                                 let _ = send.send(message);
-                            },
-                        )),
+                            })
+                            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                if !event.is_held && activates_model_control(event) {
+                                    cx.stop_propagation();
+                                    let _ = keyboard_send.send(if cancel {
+                                        Message::CancelModel
+                                    } else {
+                                        Message::DownloadModel
+                                    });
+                                }
+                            }),
+                    ),
                 )
             },
         )
@@ -800,7 +855,7 @@ fn model_error(error: &ModelInstallError, language: MeetingLanguage) -> String {
     }
 }
 
-fn microphone_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div {
+fn microphone_options(prep: &Preparation, cx: &Context<PanelView>) -> Div {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
     let selected = &prep.choices.microphone;
@@ -854,7 +909,7 @@ fn microphone_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div {
         )
 }
 
-fn system_options(prep: &Preparation, cx: &mut Context<PanelView>) -> Div {
+fn system_options(prep: &Preparation, cx: &Context<PanelView>) -> Div {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
     let selected = &prep.choices.system_audio;
@@ -932,13 +987,24 @@ fn microphone_option(
     selected: &MeetingMicrophone,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
+    let keyboard = choice.clone();
     let button = option(id, label, *selected == choice);
-    button.on_click(cx.listener(move |view, _, _, cx| {
-        if let Some(prep) = &mut view.preparation {
-            prep.choices.microphone = choice.clone();
-            cx.notify();
-        }
-    }))
+    button
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if let Some(prep) = &mut view.preparation {
+                prep.choices.microphone = choice.clone();
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            if !event.is_held && activates_model_control(event) {
+                cx.stop_propagation();
+                if let Some(prep) = &mut view.preparation {
+                    prep.choices.microphone = keyboard.clone();
+                    cx.notify();
+                }
+            }
+        }))
 }
 
 fn system_option(
@@ -948,13 +1014,24 @@ fn system_option(
     selected: &MeetingSystemAudio,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
+    let keyboard = choice.clone();
     let button = option(id, label, *selected == choice);
-    button.on_click(cx.listener(move |view, _, _, cx| {
-        if let Some(prep) = &mut view.preparation {
-            prep.choices.system_audio = choice.clone();
-            cx.notify();
-        }
-    }))
+    button
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if let Some(prep) = &mut view.preparation {
+                prep.choices.system_audio = choice.clone();
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            if !event.is_held && activates_model_control(event) {
+                cx.stop_propagation();
+                if let Some(prep) = &mut view.preparation {
+                    prep.choices.system_audio = keyboard.clone();
+                    cx.notify();
+                }
+            }
+        }))
 }
 
 pub(super) fn option(

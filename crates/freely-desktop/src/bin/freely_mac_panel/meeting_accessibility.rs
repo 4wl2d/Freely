@@ -76,9 +76,15 @@ pub(crate) enum Target {
     SettingsPrivacyStatus,
     DiagnosticsSave,
     DiagnosticsStatus,
+    SettingsSoundAndSpeech,
+    SettingsRefreshSpeechSources,
+    SettingsConfigureCloudSpeech,
+    SettingsSpeechLanguageAuto,
+    SettingsSpeechLanguageEnglish,
+    SettingsSpeechLanguageRussian,
 }
 
-const NODE_COUNT: usize = Target::DiagnosticsStatus as usize + 1;
+const NODE_COUNT: usize = Target::SettingsSpeechLanguageRussian as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -138,6 +144,12 @@ impl Target {
         Self::SettingsPrivacyStatus,
         Self::DiagnosticsSave,
         Self::DiagnosticsStatus,
+        Self::SettingsSoundAndSpeech,
+        Self::SettingsRefreshSpeechSources,
+        Self::SettingsConfigureCloudSpeech,
+        Self::SettingsSpeechLanguageAuto,
+        Self::SettingsSpeechLanguageEnglish,
+        Self::SettingsSpeechLanguageRussian,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -208,6 +220,12 @@ impl Target {
             Self::SettingsPrivacyStatus => "freely-settings-privacy-status",
             Self::DiagnosticsSave => "freely-save-diagnostics",
             Self::DiagnosticsStatus => "freely-diagnostics-status",
+            Self::SettingsSoundAndSpeech => "freely-settings-sound-and-speech",
+            Self::SettingsRefreshSpeechSources => "freely-settings-refresh-speech-sources",
+            Self::SettingsConfigureCloudSpeech => "freely-settings-configure-cloud-speech",
+            Self::SettingsSpeechLanguageAuto => "freely-speech-language-auto",
+            Self::SettingsSpeechLanguageEnglish => "freely-speech-language-en",
+            Self::SettingsSpeechLanguageRussian => "freely-speech-language-ru",
         }
     }
 

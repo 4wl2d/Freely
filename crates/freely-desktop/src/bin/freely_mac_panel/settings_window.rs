@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
     Interface,
+    SoundAndSpeech,
     Privacy,
     Diagnostics,
 }
@@ -35,6 +36,9 @@ pub(super) enum SettingsControl {
     HideForSharing(WindowId),
     TestPrivacyRecovery(WindowId),
     EnablePrivacyRecovery(WindowId),
+    RefreshSpeechSources(WindowId),
+    ConfigureCloudSpeech(WindowId),
+    ChooseSpeechLanguage(WindowId, &'static str),
 }
 
 impl SettingsControl {
@@ -44,6 +48,11 @@ impl SettingsControl {
             Self::HideForSharing(id) => Message::PrepareDisplayShare(id),
             Self::TestPrivacyRecovery(id) => Message::TestDisplayShareRecovery(id),
             Self::EnablePrivacyRecovery(id) => Message::EnableDisplayShareRecovery(id),
+            Self::RefreshSpeechSources(id) => Message::RefreshSettingsSpeechSources(id),
+            Self::ConfigureCloudSpeech(id) => Message::ConfigureSpeechFromSettings(id),
+            Self::ChooseSpeechLanguage(id, language) => {
+                Message::ChooseSettingsSpeechLanguage(id, language)
+            }
         }
     }
 }

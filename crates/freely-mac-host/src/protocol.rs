@@ -249,6 +249,8 @@ pub enum MeetingSystemAudio {
 pub struct MeetingPreparation {
     pub onboarding_completed: bool,
     pub interface_language: MeetingLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_language: Option<String>,
     pub microphone: MeetingMicrophone,
     pub system_audio: MeetingSystemAudio,
 }
@@ -766,6 +768,7 @@ mod tests {
         let selection = MeetingPreparation {
             onboarding_completed: false,
             interface_language: MeetingLanguage::Russian,
+            speech_language: Some("en".into()),
             microphone: MeetingMicrophone::SystemDefault,
             system_audio: MeetingSystemAudio::Application {
                 bundle_id: "org.example.Meeting".into(),

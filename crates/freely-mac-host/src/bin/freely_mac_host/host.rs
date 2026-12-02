@@ -2336,6 +2336,7 @@ fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
     MeetingPreparation {
         onboarding_completed: settings.preferences.onboarding_completed,
         interface_language,
+        speech_language: Some(audio.speech_language),
         microphone,
         system_audio,
     }
@@ -2352,6 +2353,14 @@ fn save_meeting_preparation(
         return Err(PreferencesError::CloudSpeechConsentRequired);
     }
     let audio = &mut settings.preferences.audio;
+    if let Some(language) = preparation.speech_language {
+        if language != audio.speech_language {
+            if !matches!(language.as_str(), "auto" | "en" | "ru") {
+                return Err(PreferencesError::InvalidConfiguration);
+            }
+            audio.speech_language = language;
+        }
+    }
     audio.microphone_enabled = preparation.microphone != MeetingMicrophone::Off;
     audio.microphone_device_uid = match preparation.microphone {
         MeetingMicrophone::Device { uid } if !uid.trim().is_empty() => Some(uid),
@@ -3023,6 +3032,7 @@ mod desktop_settings_tests {
         let prepare = MeetingPreparation {
             onboarding_completed: true,
             interface_language: MeetingLanguage::English,
+            speech_language: Some("ru".into()),
             microphone: MeetingMicrophone::Off,
             system_audio: MeetingSystemAudio::Application {
                 bundle_id: "org.example.Meeting".into(),
@@ -3038,6 +3048,7 @@ mod desktop_settings_tests {
             .unwrap()
             .unwrap();
         assert_eq!(grant.connection, cloud);
+        assert_eq!(grant.audio.speech_language, "ru");
         assert!(!grant.audio.microphone_enabled);
         assert!(grant.audio.system_audio_enabled);
         assert_eq!(grant.audio.system_scope, SystemAudioScope::Application);
