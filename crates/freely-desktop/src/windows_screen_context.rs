@@ -274,7 +274,7 @@ impl Selection {
         if !admitted() {
             return Err(ScreenContextError::Stale);
         }
-        let encoded = png::encode(frame).await?;
+        let encoded = png::encode(frame, Arc::clone(&admitted)).await?;
         if !admitted() {
             return Err(ScreenContextError::Stale);
         }
@@ -1200,6 +1200,46 @@ mod tests {
         let next = WindowsScreenContext::new(Some(&settings));
         select_fixture(&next, None);
         assert!(next.preview().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn end_waits_for_a_running_png_worker_after_its_caller_is_cancelled() {
+        let context = WindowsScreenContext::new(None);
+        let admission = context.reserve_still_capture(0).unwrap();
+        let (entered, worker_started) = tokio::sync::oneshot::channel();
+        let (release, worker_release) = std::sync::mpsc::channel();
+        let entered = Mutex::new(Some(entered));
+        let worker_release = Mutex::new(worker_release);
+        let admitted: ImageAdmission = Arc::new(move || {
+            let _ = entered.lock().take().unwrap().send(());
+            let _ = worker_release.lock().recv();
+            admission()
+        });
+        let frame = ScreenFrame {
+            size: ScreenSize {
+                width: 1,
+                height: 1,
+            },
+            bgra: vec![0, 0, 0, 255],
+        };
+        let mut encode = Box::pin(png::encode(frame, admitted));
+        tokio::select! {
+            _ = &mut encode => panic!("PNG worker should still be running"),
+            started = worker_started => started.unwrap(),
+        }
+
+        let deadline = TokioInstant::now() - Duration::from_millis(1);
+        context.close_capture_workers();
+        drop(encode);
+        let drained = context.drain_capture_workers(deadline);
+        tokio::pin!(drained);
+        tokio::select! {
+            biased;
+            _ = &mut drained => panic!("PNG worker should still be owned"),
+            _ = future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        assert!(!drained.await);
     }
 
     #[test]

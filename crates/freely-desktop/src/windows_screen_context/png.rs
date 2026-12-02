@@ -1,4 +1,5 @@
 use super::ScreenContextError;
+use freely_llm::ImageAdmission;
 use freely_platform_win::screen_capture::{ScreenCaptureError, ScreenFrame};
 use image::codecs::png::PngEncoder;
 use image::{imageops, ExtendedColorType, ImageEncoder, RgbaImage};
@@ -21,16 +22,30 @@ pub(super) struct EncodedFrame {
     pub(super) height: usize,
 }
 
-pub(super) async fn encode(frame: ScreenFrame) -> Result<EncodedFrame, ScreenContextError> {
+pub(super) async fn encode(
+    frame: ScreenFrame,
+    admitted: ImageAdmission,
+) -> Result<EncodedFrame, ScreenContextError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
-    let task = tokio::task::spawn_blocking(move || encode_frame(frame, &worker_cancelled));
+    let task = tokio::task::spawn_blocking(move || {
+        let result = if admitted() {
+            encode_frame(frame, &worker_cancelled)
+        } else {
+            Err(ScreenContextError::Stale)
+        };
+        // Keep the admission with the produced bytes until the caller receives
+        // them or Tokio drops the result of the cancelled wait.
+        (result, admitted)
+    });
     let _cancel = CancelEncode {
         cancelled,
         abort: task.abort_handle(),
     };
-    task.await
-        .map_err(|_| ScreenContextError::Native(ScreenCaptureError::WorkerStopped))?
+    let (result, _admitted) = task
+        .await
+        .map_err(|_| ScreenContextError::Native(ScreenCaptureError::WorkerStopped))?;
+    result
 }
 
 struct CancelEncode {
