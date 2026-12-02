@@ -22,10 +22,11 @@ pub(super) fn run(extra: Option<OsString>) -> Result<()> {
     let mut grok = GrokDataCleanup::prepare(&directory)
         .context("Could not confirm that the previous Grok Build meeting stopped")?;
     validate_desktop_cleanup_files_excluding_grok_runs(&directory, grok.excluded())?;
+    grok.reclaim_retired()
+        .context("Could not remove the previous Grok Build meeting files")?;
 
     freely_llm::windows_credman::delete_desktop_credentials()
         .context("Deleting Freely Desktop credentials")?;
-    grok.reclaim_retired();
     clear_desktop_files_excluding_grok_runs(&directory, grok.excluded())?;
     println!("Freely Desktop data was cleared.");
     Ok(())

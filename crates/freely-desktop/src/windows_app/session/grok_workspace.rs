@@ -168,14 +168,13 @@ impl GrokDataCleanup {
         &self.excluded
     }
 
-    pub(in crate::windows_app) fn reclaim_retired(&mut self) {
+    pub(in crate::windows_app) fn reclaim_retired(&mut self) -> io::Result<()> {
         if let Some(root) = &self.root {
             for (retired, receipt, file) in self.records.drain(..) {
-                if root.remove_retired(&receipt, file, retired).is_err() {
-                    tracing::warn!("Could not recover a retired Grok Build meeting workspace.");
-                }
+                root.remove_retired(&receipt, file, retired)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -451,13 +450,14 @@ mod tests {
     }
 
     #[test]
-    fn desktop_cleanup_keeps_replaced_marked_paths_excluded_after_native_reclaim() {
+    fn desktop_cleanup_reports_replacement_and_retries_under_the_same_receipt() {
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path().join("Freely/Desktop");
         fs::create_dir_all(&profile).unwrap();
         let mut workspace = GrokWorkspace::create(&profile).unwrap();
         let id = workspace.id();
-        let path = workspace.root.workspace(workspace.id());
+        let path = workspace.root.workspace(id);
+        let receipt = workspace.root.receipt(id);
         assert!(GrokDataCleanup::prepare(&profile).is_err());
         mark_retired(&mut workspace.receipt_file).unwrap();
         drop(workspace);
@@ -469,14 +469,26 @@ mod tests {
             scope.excluded(),
         )
         .unwrap();
-        fs::rename(&path, directory.path().join("original")).unwrap();
+        let original = directory.path().join("original");
+        fs::rename(&path, &original).unwrap();
         fs::create_dir(&path).unwrap();
         let replacement = path.join("private.bin");
         fs::write(&replacement, "keep").unwrap();
 
-        scope.reclaim_retired();
-        freely_storage::clear_desktop_files_excluding_grok_runs(&profile, scope.excluded())
-            .unwrap();
-        assert_eq!(fs::read(replacement).unwrap(), b"keep");
+        assert!(scope.reclaim_retired().is_err());
+        assert_eq!(scope.excluded(), &[id]);
+        assert!(receipt.is_file());
+        assert_eq!(fs::read(&replacement).unwrap(), b"keep");
+        drop(scope);
+
+        let preserved = directory.path().join("replacement");
+        fs::rename(&path, &preserved).unwrap();
+        fs::rename(original, &path).unwrap();
+        let mut retry = GrokDataCleanup::prepare(&profile).unwrap();
+        assert_eq!(retry.excluded(), &[id]);
+        retry.reclaim_retired().unwrap();
+        assert!(!path.exists());
+        assert!(!receipt.exists());
+        assert_eq!(fs::read(preserved.join("private.bin")).unwrap(), b"keep");
     }
 }
