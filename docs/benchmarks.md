@@ -84,6 +84,20 @@ The opt-in macOS meeting service and standard Windows meeting process also repor
 
 The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
 
+Score timed answers after collecting the session report, GPUI scene and independent visibility records.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run answer-latency \
+  --plan /absolute/path/to/answer-plan.json \
+  --observations /absolute/path/to/answer-observations.json
+```
+
+Both inputs use `schemaVersion: 1`. Freeze the plan's `fastProfile` and `replays`, each with an `id` and exact provider/model `profile`. In observations record `candidateSha256`, `host` with `platform` (`macos` or `windows`), `architecture`, `osVersion`, `cpu` and `memoryBytes`, and the observed replay IDs. Each observed replay references `session`, `scene` and `visibility` files by `path` and `sha256`. Relative paths resolve from the observations file.
+
+The visibility record uses schema version 1 and supplies the matching `sessionId`, `generationId`, `profile`, host `clock`, method `composed_desktop` and independent `questionEndHostNs`, `firstVisibleHostNs` and `completedVisibleHostNs` measurements. Include the raw recording as `capture` with its path and SHA-256. Set `outcome` to `completed`, `cancelled`, `failed`, `empty` or `notVisible`, omit unavailable timestamps, and record `outputTokens` from the exact provider when available. Replays without evidence stay in the denominator. The scorer verifies hashes and timing joins. The observer must verify that the recorded pixels contain the expected answer.
+
+The report gives observed p50 and p95 separately for each stage and profile. The reference path also checks p95 over the complete frozen plan, counting every missing measurement as slower than the observed results. The visible thresholds are 3 seconds to the first fragment and 8 seconds to the completed answer with 1–64 output tokens.
+
 ## Windows hidden idle
 
 Use the signed candidate installed on a native Windows 11 client and a disposable QA profile. Complete the local Parakeet download, disable cloud providers for the test, and close Freely before starting the observer. Get the expected `freely-desktop.exe` SHA-256 from the signed candidate component inventory. Use a new absolute report path in an evidence directory you control.

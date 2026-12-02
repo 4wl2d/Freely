@@ -5,11 +5,86 @@ import tempfile
 from pathlib import Path
 from analyze import edit_distance, words, percentile, summarize
 from aligned_latency import measure
+from answer_latency import measure as measure_answer_latency
 from automatic_help import measure as measure_automatic_help, read_observed_traces
 from endpoint_analyze import score
 from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
 
 class MeasurementTests(unittest.TestCase):
+    def test_answer_latency_requires_compositor_proof_and_keeps_planned_misses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def save(name, data):
+                raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+                (root / name).write_bytes(raw)
+                return {'path': name, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+            clock = 'windows_qpc'
+            timing = {
+                'schemaVersion': 1, 'sessionId': 'session', 'traceComplete': True,
+                'sessionStart': {'captureClockSeconds': 99},
+                'sessionStop': {'captureClockSeconds': 102},
+                'captureClockAnchor': {'clock': clock, 'hostBeforeNs': 10_000_000_000,
+                                       'hostAfterNs': 10_000_000_000, 'captureClockSeconds': 100},
+                'answerTiming': [
+                    {'generationId': 'answer', 'event': event, 'captureClockSeconds': captured}
+                    for event, captured in [('llm.provider_request_admitted', 100.1),
+                                           ('llm.provider_first_text', 100.5),
+                                           ('llm.first_text_published', 100.6)]
+                ],
+            }
+            paint = b'\n'.join(json.dumps({
+                'event': 'scene_painted', 'clock': clock, 'timestamp_ns': ns,
+                'surface': 'answer', 'generation_id': 'answer', 'completed': completed,
+            }).encode() for completed, ns in [(False, 10_700_000_000), (True, 11_000_000_000)]) + b'\n'
+            visibility = {
+                'schemaVersion': 1, 'sessionId': 'session', 'generationId': 'answer',
+                'clock': clock, 'method': 'composed_desktop', 'outcome': 'completed',
+                'profile': 'fixture-model',
+                'questionEndHostNs': 10_000_000_000, 'firstVisibleHostNs': 10_800_000_000,
+                'completedVisibleHostNs': 11_200_000_000, 'outputTokens': 64,
+                'capture': save('synthetic-capture.bin', b'fixture recording'),
+            }
+            replay = {'id': 'first', 'session': save('session.json', timing),
+                      'scene': save('scene.jsonl', paint), 'visibility': save('visible.json', visibility)}
+            plan = {'schemaVersion': 1, 'fastProfile': 'fixture-model',
+                    'replays': [{'id': 'first', 'profile': 'fixture-model'}]}
+            observations = {
+                'schemaVersion': 1, 'candidateSha256': 'a' * 64,
+                'host': {'platform': 'windows', 'architecture': 'arm64', 'osVersion': '25H2',
+                         'cpu': 'fixture', 'memoryBytes': 16 * 1024**3},
+                'replays': [replay],
+            }
+            measured = measure_answer_latency(plan, observations, root)
+            self.assertTrue(measured['passed'])
+            stages = measured['profiles']['fixture-model']['stages']
+            self.assertEqual(stages['gpuiFirstPaint']['p95Seconds'], .7)
+            self.assertEqual(stages['firstVisible']['plannedP95Seconds'], .8)
+            self.assertEqual(stages['completedVisible']['plannedP95Seconds'], 1.2)
+
+            plan['replays'].append({'id': 'absent', 'profile': 'fixture-model'})
+            incomplete = measure_answer_latency(plan, observations, root)
+            self.assertFalse(incomplete['passed'])
+            self.assertEqual(incomplete['profiles']['fixture-model']['outcomes']['missing'], 1)
+            plan['replays'].pop()
+
+            visibility['outputTokens'] = 65
+            replay['visibility'] = save('visible.json', visibility)
+            self.assertEqual(measure_answer_latency(plan, observations, root)['gates'],
+                             {'firstVisible': True, 'completedVisible': False})
+
+            visibility['method'] = 'window_readback'
+            replay['visibility'] = save('visible.json', visibility)
+            with self.assertRaisesRegex(ValueError, 'composed desktop'):
+                measure_answer_latency(plan, observations, root)
+
+            visibility['method'] = 'composed_desktop'
+            replay['visibility'] = save('visible.json', visibility)
+            (root / 'scene.jsonl').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                measure_answer_latency(plan, observations, root)
+
     def test_automatic_help_matches_at_most_once_and_tracks_ambiguous_events(self):
         references = {
             'schemaVersion': 1, 'maxDelaySeconds': 3, 'replays': [{

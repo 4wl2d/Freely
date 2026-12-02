@@ -35,6 +35,10 @@ case "$mode" in
     shift
     python3 automatic_help.py "$@"
     ;;
+  answer-latency)
+    shift
+    python3 answer_latency.py "$@"
+    ;;
   release-russian-scripted)
     shift
     python3 prepare_release_russian_scripted.py "$@"
@@ -78,5 +82,5 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|answer-latency|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
 esac
