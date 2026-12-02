@@ -1,5 +1,5 @@
 use super::settings_window::Section;
-use super::{AnswerLanguageOwner, MeetingFile, SetupWindow};
+use super::{AnswerLanguageOwner, MeetingFile, SetupWindow, WhisperLanguageSelection};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Rect, Role,
     TreeId, TreeInfo, TreeUpdate,
@@ -275,6 +275,7 @@ struct MeetingScope {
     retry_microphone: bool,
     retry_system_audio: bool,
     next_answer_language: Option<String>,
+    next_whisper_language: Option<WhisperLanguageSelection>,
 }
 
 impl MeetingScope {
@@ -344,6 +345,11 @@ enum Invocation {
         expected: String,
         selected: &'static str,
     },
+    NextWhisperLanguage {
+        session: Uuid,
+        expected: WhisperLanguageSelection,
+        selected: &'static str,
+    },
     Setup(Target),
     EndWithoutSaving,
     ContinueMeeting,
@@ -385,6 +391,16 @@ impl Published {
         if self.scope == scope && self.samples == samples {
             return false;
         }
+        let same_labels = |includes: fn(Target) -> bool| {
+            Target::ALL
+                .into_iter()
+                .filter(|target| includes(*target))
+                .all(|target| {
+                    let index = target as usize;
+                    self.samples[index].as_ref().map(|sample| &sample.label)
+                        == samples[index].as_ref().map(|sample| &sample.label)
+                })
+        };
         let same_generation = match (&self.scope, &scope) {
             (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => {
                 old.session == new.session
@@ -393,20 +409,14 @@ impl Published {
                     && old.retry_microphone == new.retry_microphone
                     && old.retry_system_audio == new.retry_system_audio
                     && old.next_answer_language == new.next_answer_language
+                    && old.next_whisper_language == new.next_whisper_language
+                    && same_labels(|target| target.whisper_language().is_some())
             }
             (Some(old @ Scope::EndDialog { .. }), Some(new @ Scope::EndDialog { .. })) => {
                 old == new
             }
             (Some(Scope::Setup(old)), Some(Scope::Setup(new))) => {
-                old == new
-                    && Target::ALL
-                        .iter()
-                        .filter(|target| target.setup_button())
-                        .all(|target| {
-                            let index = *target as usize;
-                            self.samples[index].as_ref().map(|sample| &sample.label)
-                                == samples[index].as_ref().map(|sample| &sample.label)
-                        })
+                old == new && same_labels(Target::setup_button)
             }
             _ => false,
         };
@@ -433,10 +443,10 @@ impl Published {
                     | Target::ModelStatus
                     | Target::WindowFeedback
                     | Target::NextAnswerLanguageStatus
+                    | Target::WhisperLanguageStatus
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
-                    | Target::WhisperLanguageStatus
                     | Target::SpeechConsentDisclosure
                     | Target::DiagnosticReportDisclosure
                     | Target::DisplayPrivacyDisclosure => Role::Label,
@@ -458,6 +468,7 @@ impl Published {
                     Target::Status
                         | Target::WindowFeedback
                         | Target::NextAnswerLanguageStatus
+                        | Target::WhisperLanguageStatus
                         | Target::DiagnosticReportStatus
                 ) {
                     node.set_live(Live::Polite);
@@ -479,6 +490,8 @@ impl Published {
                                     .is_some_and(|source| scope.can_retry_source(source))
                                 || (target.next_answer_language().is_some()
                                     && scope.next_answer_language.is_some())
+                                || (target.whisper_language().is_some()
+                                    && scope.next_whisper_language.is_some())
                         }
                         Scope::Setup(scope) => scope.allows(target),
                         Scope::EndDialog { .. } => scope.allows_end(target),
@@ -539,6 +552,16 @@ impl Published {
                             selected,
                         }
                     });
+                }
+                if let Some(selected) = item.whisper_language() {
+                    let expected = current.next_whisper_language.as_ref()?;
+                    return (previous.next_whisper_language.as_ref() == Some(expected)).then(
+                        || Invocation::NextWhisperLanguage {
+                            session: current.session,
+                            expected: expected.clone(),
+                            selected,
+                        },
+                    );
                 }
                 if !current.can_invoke || !previous.can_invoke {
                     return None;
@@ -664,6 +687,7 @@ impl Bridge {
                                     | Invocation::MeetingPanel(_)
                                     | Invocation::ResumeFailedSource { .. }
                                     | Invocation::AnswerLanguage { .. }
+                                    | Invocation::NextWhisperLanguage { .. }
                                     | Invocation::EndWithoutSaving
                                     | Invocation::ContinueMeeting
                                     | Invocation::SaveMeetingFile { .. }
@@ -694,6 +718,13 @@ impl Bridge {
                             }) => {
                                 view.choose_answer_language(owner, &expected, selected, window, cx)
                             }
+                            Some(Invocation::NextWhisperLanguage {
+                                session,
+                                expected,
+                                selected,
+                            }) => view.choose_next_whisper_language(
+                                session, &expected, selected, window, cx,
+                            ),
                             Some(Invocation::Setup(action)) => {
                                 setup::invoke(action, view, window, cx)
                             }
@@ -839,6 +870,12 @@ impl SetupWindow {
             next_answer_language: self
                 .next_answer_language()
                 .map(|(_, language)| language.to_owned()),
+            next_whisper_language: self.next_whisper_language().map(|(_, model, language)| {
+                WhisperLanguageSelection {
+                    model: model.clone(),
+                    language: language.to_owned(),
+                }
+            }),
         }))
     }
 
@@ -935,6 +972,7 @@ mod tests {
             retry_microphone: false,
             retry_system_audio: false,
             next_answer_language: None,
+            next_whisper_language: None,
         };
         let scope = Scope::Meeting(meeting.clone());
         let invoke_hint = Some(Invocation::Meeting {
@@ -1045,6 +1083,7 @@ mod tests {
             retry_microphone: false,
             retry_system_audio: true,
             next_answer_language: None,
+            next_whisper_language: None,
         };
         let scope = Scope::Meeting(meeting.clone());
         let restored = Scope::Meeting(MeetingScope {
@@ -1096,6 +1135,7 @@ mod tests {
             retry_microphone: false,
             retry_system_audio: false,
             next_answer_language: Some("English".into()),
+            next_whisper_language: None,
         };
         let visible = Scope::Meeting(meeting.clone());
         let target = Target::NextAnswerLanguageRussian;
@@ -1138,6 +1178,78 @@ mod tests {
         assert_eq!(published.invoke(id, &visible), None);
         published.update(Some(visible.clone()), samples());
         assert_eq!(published.invoke(id, &visible), None);
+    }
+
+    #[test]
+    fn next_whisper_language_invocation_retires_hidden_or_changed_controls() {
+        use freely_storage::DesktopLocalSpeechModel;
+
+        let selection = WhisperLanguageSelection {
+            model: DesktopLocalSpeechModel::Whisper {
+                model_id: "whisper-base-q5_1".into(),
+            },
+            language: "en-US".into(),
+        };
+        let meeting = MeetingScope {
+            session: Uuid::new_v4(),
+            compact: false,
+            can_invoke: false,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+            next_whisper_language: Some(selection.clone()),
+        };
+        let visible = Scope::Meeting(meeting.clone());
+        let target = Target::WhisperLanguageRussian;
+        let samples = || {
+            one_sample(
+                target,
+                "Whisper language · Russian",
+                Rect::new(1., 2., 180., 24.),
+            )
+        };
+        let mut published = Published::default();
+        published.update(Some(visible.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &visible),
+            Some(Invocation::NextWhisperLanguage {
+                session: meeting.session,
+                expected: selection.clone(),
+                selected: "ru",
+            }),
+        );
+        let changed_language = Scope::Meeting(MeetingScope {
+            next_whisper_language: Some(WhisperLanguageSelection {
+                language: "en".into(),
+                ..selection
+            }),
+            ..meeting.clone()
+        });
+        let other = Scope::Meeting(MeetingScope {
+            session: Uuid::new_v4(),
+            ..meeting.clone()
+        });
+        let ineligible = Scope::Meeting(MeetingScope {
+            next_whisper_language: None,
+            ..meeting
+        });
+        assert_eq!(published.invoke(id, &changed_language), None);
+        assert_eq!(published.invoke(id, &other), None);
+        assert_eq!(published.invoke(id, &ineligible), None);
+
+        published.update(Some(changed_language), samples());
+        published.update(Some(visible.clone()), samples());
+        assert_eq!(published.invoke(id, &visible), None);
+
+        let id = target.id(published.generation);
+        published.update(Some(visible.clone()), empty_samples());
+        published.update(Some(visible.clone()), samples());
+        assert_eq!(published.invoke(id, &visible), None);
+        assert!(published
+            .invoke(target.id(published.generation), &visible)
+            .is_some());
     }
 
     #[test]

@@ -546,6 +546,7 @@ struct LiveMeeting {
     answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
     screen_control: screen_context::ScreenControls,
+    local_whisper_model: Option<DesktopLocalSpeechModel>,
     cloud_speech_active: bool,
     cloud_speech_revoked: bool,
     cloud_speech_revocation_pending: bool,
@@ -701,6 +702,12 @@ fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
         )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WhisperLanguageSelection {
+    model: DesktopLocalSpeechModel,
+    language: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnswerLanguageOwner {
     Meeting(Uuid),
@@ -730,18 +737,20 @@ fn set_next_answer_language(
 
 fn set_whisper_language(
     settings: &mut DesktopSettings,
-    expected_model: &DesktopLocalSpeechModel,
+    expected: &WhisperLanguageSelection,
     language: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        can_choose_whisper_language(settings) && &settings.local_speech == expected_model,
+        can_choose_whisper_language(settings)
+            && settings.local_speech == expected.model
+            && settings.preferences.audio.speech_language == expected.language,
         "{}",
         match settings.interface_language {
             InterfaceLanguage::English => {
-                "The local speech selection changed. Reopen Audio and speech."
+                "The saved Whisper model or language changed. Reopen Freely to load it."
             }
             InterfaceLanguage::Russian => {
-                "Настройки локального распознавания изменились. Откройте раздел «Звук и речь» заново."
+                "Сохранённая модель Whisper или язык изменились. Откройте Freely заново."
             }
         }
     );
@@ -891,6 +900,7 @@ mod plan_start_tests {
         let mut original = DesktopSettings::default();
         original.interface_language = InterfaceLanguage::Russian;
         original.local_speech = model.clone();
+        original.preferences.audio.speech_language = "en-US".into();
         original.preferences.ai.answer_language = "French".into();
         original
             .preferences
@@ -898,27 +908,33 @@ mod plan_start_tests {
             .unwrap();
         writer.save(&original).unwrap();
 
+        let selection = WhisperLanguageSelection {
+            model,
+            language: original.preferences.audio.speech_language.clone(),
+        };
         let mut edited = store.read_existing().unwrap();
-        set_whisper_language(&mut edited, &model, "ru").unwrap();
+        set_whisper_language(&mut edited, &selection, "ru").unwrap();
         writer.save(&edited).unwrap();
         let mut expected = original.clone();
         expected.preferences.audio.speech_language = "ru".into();
         assert_eq!(store.read_existing().unwrap(), expected);
         assert!(!same_speech_selection(&original, &edited));
 
-        let mut changed_model = edited.clone();
+        let mut changed_language = original.clone();
+        changed_language.preferences.audio.speech_language = "en".into();
+        let mut changed_model = original.clone();
         changed_model.local_speech = DesktopLocalSpeechModel::Whisper {
             model_id: "whisper-large-v3-turbo".into(),
         };
-        let mut cloud = edited;
+        let mut cloud = original;
         cloud.cloud_speech = Some(CloudSpeechSettings::new(
             CloudSpeechProvider::Deepgram,
             CloudSpeechRegion::EuropeanUnion,
             "nova-3".into(),
         ));
-        for mut stale in [changed_model, cloud] {
+        for mut stale in [changed_language, changed_model, cloud] {
             let unchanged = stale.clone();
-            assert!(set_whisper_language(&mut stale, &model, "auto").is_err());
+            assert!(set_whisper_language(&mut stale, &selection, "auto").is_err());
             assert_eq!(stale, unchanged);
         }
     }
@@ -1298,9 +1314,12 @@ impl SetupWindow {
         {
             return;
         }
-        let model = desktop.settings.local_speech.clone();
+        let expected = WhisperLanguageSelection {
+            model: desktop.settings.local_speech.clone(),
+            language: desktop.settings.preferences.audio.speech_language.clone(),
+        };
         desktop.error = desktop
-            .edit_settings_checked(|settings| set_whisper_language(settings, &model, language))
+            .edit_settings_checked(|settings| set_whisper_language(settings, &expected, language))
             .err()
             .map(|error| error.to_string());
         cx.notify();
@@ -1457,7 +1476,7 @@ impl SetupWindow {
         }
     }
 
-    fn next_answer_language(&self) -> Option<(Uuid, &str)> {
+    fn meeting_for_next_preferences(&self) -> Option<(&Desktop, &LiveMeeting)> {
         if self.display_ui_hidden()
             || self.native_dialog_open()
             || self.settings_window.is_some()
@@ -1481,10 +1500,59 @@ impl SetupWindow {
         {
             return None;
         }
+        Some((desktop, live))
+    }
+
+    fn next_answer_language(&self) -> Option<(Uuid, &str)> {
+        let (desktop, live) = self.meeting_for_next_preferences()?;
         Some((
             live.status.session_id?,
-            desktop.settings.preferences.ai.answer_language.as_str(),
+            &desktop.settings.preferences.ai.answer_language,
         ))
+    }
+
+    fn next_whisper_language(&self) -> Option<(Uuid, &DesktopLocalSpeechModel, &str)> {
+        let (desktop, live) = self.meeting_for_next_preferences()?;
+        let model = live.local_whisper_model.as_ref()?;
+        if self.pending_plan_start.is_some()
+            || self.speech_consent.is_some()
+            || !desktop.pending_settings.is_idle()
+            || !can_choose_whisper_language(&desktop.settings)
+            || model != &desktop.settings.local_speech
+        {
+            return None;
+        }
+        Some((
+            live.status.session_id?,
+            model,
+            &desktop.settings.preferences.audio.speech_language,
+        ))
+    }
+
+    fn choose_next_whisper_language(
+        &mut self,
+        session: Uuid,
+        expected: &WhisperLanguageSelection,
+        selected: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.primary_window(window)
+            || !window.is_window_active()
+            || self.next_whisper_language()
+                != Some((session, &expected.model, expected.language.as_str()))
+            || selected == expected.language
+        {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        desktop.error = desktop
+            .edit_settings_checked(|settings| set_whisper_language(settings, expected, selected))
+            .err()
+            .map(|error| error.to_string());
+        cx.notify();
     }
 
     fn settings_answer_language(&self, settings: &settings_window::SettingsWindow) -> Option<&str> {
@@ -2105,6 +2173,8 @@ impl SetupWindow {
         });
         desktop.meeting = Some(LiveMeeting {
             meeting,
+            local_whisper_model: can_choose_whisper_language(&desktop.settings)
+                .then(|| desktop.settings.local_speech.clone()),
             cloud_speech_active,
             cloud_speech_revoked: false,
             cloud_speech_revocation_pending: false,

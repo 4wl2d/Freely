@@ -17,7 +17,7 @@ use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
     can_choose_whisper_language, model_bytes, AnswerLanguageOwner, Desktop, LiveMeeting,
-    ModelState, SetupWindow, SourceChooser, UpdateCheck,
+    ModelState, SetupWindow, SourceChooser, UpdateCheck, WhisperLanguageSelection,
 };
 use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
@@ -558,7 +558,13 @@ fn render_settings_window(
                     },
                 )
                 .when(can_choose_whisper_language(&desktop.settings), |body| {
-                    body.child(render_whisper_language(desktop, accessibility, style, cx))
+                    body.child(render_whisper_language(
+                        &desktop.settings.preferences.audio.speech_language,
+                        None,
+                        accessibility,
+                        style,
+                        cx,
+                    ))
                 })
                 .child(render_speech_preferences(desktop, style, cx)),
             Section::Answers => div()
@@ -1178,12 +1184,13 @@ fn render_setup(
 }
 
 fn render_whisper_language(
-    desktop: &Desktop,
+    saved: &str,
+    meeting: Option<(uuid::Uuid, &DesktopLocalSpeechModel)>,
     accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
-    let language = desktop.settings.preferences.audio.speech_language.as_str();
+    let language = saved;
     #[cfg(feature = "whisper-local")]
     let language = freely_stt::whisper_cpp::normalize_whisper_language(Some(language))
         .map_or(language, |code| code.unwrap_or("auto"));
@@ -1210,12 +1217,21 @@ fn render_whisper_language(
             (target.whisper_language() == Some(language)).then_some(*label)
         })
         .unwrap_or(language);
-    let title = format!(
-        "{} · {current}",
-        style.t("Whisper speech language", "Язык распознавания Whisper"),
-    );
-    style
-        .box_()
+    let heading = if meeting.is_some() {
+        style.t(
+            "Whisper language for the next meeting",
+            "Язык распознавания Whisper на следующей встрече",
+        )
+    } else {
+        style.t("Whisper speech language", "Язык распознавания Whisper")
+    };
+    let title = format!("{heading} · {current}");
+    let panel = if meeting.is_some() {
+        div().flex().flex_wrap().items_center().gap_2()
+    } else {
+        style.box_()
+    };
+    panel
         .child(
             div()
                 .child(title.clone())
@@ -1227,24 +1243,42 @@ fn render_whisper_language(
                     ))
                 }),
         )
-        .child(style.muted(style.t(
-            "Applies when you start the next meeting.",
-            "Применится при запуске следующей встречи.",
-        )))
+        .when(meeting.is_none(), |panel| {
+            panel.child(style.muted(style.t(
+                "Applies when you start the next meeting.",
+                "Применится при запуске следующей встречи.",
+            )))
+        })
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .children(choices.into_iter().map(|(target, id, label)| {
-                    style.setup_control(
-                        cx,
-                        accessibility,
-                        target,
-                        id,
-                        label,
-                        target.whisper_language() == Some(language),
-                    )
+                    let emphasis = target.whisper_language() == Some(language);
+                    if let Some((session, model)) = meeting {
+                        let expected = WhisperLanguageSelection {
+                            model: model.clone(),
+                            language: saved.to_owned(),
+                        };
+                        style
+                            .window_control(cx, id, label, emphasis, move |view, window, cx| {
+                                if let Some(selected) = target.whisper_language() {
+                                    view.choose_next_whisper_language(
+                                        session, &expected, selected, window, cx,
+                                    );
+                                }
+                            })
+                            .when_some(accessibility, |button, frame| {
+                                button.relative().child(frame.marker(
+                                    target,
+                                    format!("{heading} · {label}"),
+                                    None,
+                                ))
+                            })
+                    } else {
+                        style.setup_control(cx, accessibility, target, id, label, emphasis)
+                    }
                 })),
         )
 }
@@ -3263,6 +3297,18 @@ fn render_meeting(
                 cx,
             ))
         })
+        .when_some(
+            view.next_whisper_language(),
+            |panel, (session, model, saved)| {
+                panel.child(render_whisper_language(
+                    saved,
+                    Some((session, model)),
+                    accessibility,
+                    style,
+                    cx,
+                ))
+            },
+        )
         .when(!live.saving, |panel| match view.context_settings.as_ref() {
             Some(settings) => panel.child(context_settings::render(settings, style, cx)),
             None => panel.child(context_settings::entry(style, cx)),
