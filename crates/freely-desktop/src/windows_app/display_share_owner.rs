@@ -3,6 +3,7 @@ use super::display_share_control::{
     Command, ControlFailure, ControlRequest, DisplayShareControl, HiddenIdleStatus, Reason, Reply,
     Status,
 };
+use super::text_scale;
 use super::tray::{self, Tray};
 use super::SetupWindow;
 use anyhow::{bail, Result};
@@ -657,6 +658,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
     let mut native = view
         .update(cx, |view, cx| view.apply_privacy_command(command, cx))
         .map_err(|_| ControlFailure::Unavailable)??;
+    let mut shown = None;
     if let Some(hwnd) = native.reveal {
         let result = show_panel(hwnd).and_then(|()| {
             view.update(cx, |view, cx| {
@@ -676,28 +678,34 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
                 owner.clear_resident_hide_proof();
                 owner.enable_tray();
                 cx.notify();
-                Ok(())
+                Ok(view.window.downcast::<SetupWindow>())
             })
             .map_err(|_| ControlFailure::Unavailable)?
         });
-        if let Err(error) = result {
-            let _ = view.update(cx, |view, _| {
-                if let Some(guard) = view
-                    .display_share
-                    .as_ref()
-                    .and_then(|owner| owner.guard.as_ref())
-                {
-                    guard.set_blocked(true);
-                }
-            });
-            let _ = display_share::hide_owned_windows();
-            return Err(error);
+        match result {
+            Ok(primary) => shown = primary.map(|window| (window, hwnd)),
+            Err(error) => {
+                let _ = view.update(cx, |view, _| {
+                    if let Some(guard) = view
+                        .display_share
+                        .as_ref()
+                        .and_then(|owner| owner.guard.as_ref())
+                    {
+                        guard.set_blocked(true);
+                    }
+                });
+                let _ = display_share::hide_owned_windows();
+                return Err(error);
+            }
         }
         native.mode = DisplayShareMode::Inactive;
     } else if command == Command::Unlock {
         display_share::hide_owned_windows().map_err(|_| ControlFailure::Unavailable)?;
     }
     let mut status = native.verify()?;
+    if let Some((primary, hwnd)) = shown {
+        text_scale::resize_after_show(primary, hwnd, cx);
+    }
     status.hidden_idle = native.hidden_idle;
     Ok(status)
 }

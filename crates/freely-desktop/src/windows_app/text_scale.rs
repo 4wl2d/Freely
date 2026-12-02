@@ -4,6 +4,7 @@ use std::future::ready;
 use tokio::sync::mpsc;
 use windows::core::{IInspectable, Result};
 use windows::Foundation::TypedEventHandler;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
 use windows::UI::ViewManagement::UISettings;
 
@@ -96,44 +97,94 @@ pub(super) fn observe(
         while changes.recv().await.is_some() {
             let Ok(updated) = cx.update(|cx| {
                 let scale = cx.try_global::<TextScale>()?;
-                let factor =
-                    read_factor(&scale.settings).filter(|factor| *factor != scale.factor)?;
+                let previous = scale.factor;
+                let factor = read_factor(&scale.settings).filter(|factor| *factor != previous)?;
                 cx.global_mut::<TextScale>().factor = factor;
                 cx.refresh_windows();
-                Some(factor)
+                Some((previous, factor))
             }) else {
                 break;
             };
-            let Some(factor) = updated else { continue };
+            let Some((previous, factor)) = updated else {
+                continue;
+            };
             let Ok(resize) = primary.update(cx, |view, window, _| {
-                if !view.primary_window(window)
-                    || view.settings_window.is_some()
-                    || window.is_fullscreen()
-                    || view
-                        .display_share
-                        .as_ref()
-                        .is_some_and(|owner| owner.confirming)
-                    || view
+                if view.display_ui_hidden() && view.primary_window(window) {
+                    if let Some(live) = view
                         .desktop
-                        .as_ref()
-                        .is_some_and(|desktop| desktop.stopping)
-                {
+                        .as_mut()
+                        .filter(|desktop| !desktop.stopping)
+                        .and_then(|desktop| desktop.meeting.as_mut())
+                        .filter(|live| live.is_compact())
+                    {
+                        let baseline = live.compact_text_scale_before_show.unwrap_or(previous);
+                        live.compact_text_scale_before_show =
+                            (factor != baseline).then_some(baseline);
+                    }
                     return None;
                 }
-                let hwnd = compact_position::compact_window(view, window)?;
-                let height = (f32::from(COMPACT_SIZE.height) * factor * window.scale_factor())
-                    .round() as i32;
-                Some((hwnd, height))
+                compact_resize(view, window, factor)
             }) else {
                 break;
             };
-            if let Some((hwnd, height)) = resize {
-                // SetWindowPos can synchronously dispatch messages back into GPUI.
-                let _ = compact_position::resize_client_height(hwnd, height);
-            }
+            resize_client(resize);
         }
     })
     .detach();
+}
+
+pub(super) fn resize_after_show(
+    primary: WindowHandle<SetupWindow>,
+    revealed: HWND,
+    cx: &mut gpui::AsyncApp,
+) {
+    let Ok(resize) = primary.update(cx, |view, window, cx| {
+        if view.display_ui_hidden() || !view.primary_window(window) {
+            return None;
+        }
+        let current_factor = factor(cx);
+        let baseline = view
+            .desktop
+            .as_mut()?
+            .meeting
+            .as_mut()?
+            .compact_text_scale_before_show
+            .take()?;
+        if current_factor == baseline {
+            return None;
+        }
+        compact_resize(view, window, current_factor).filter(|(hwnd, _)| *hwnd == revealed)
+    }) else {
+        return;
+    };
+    resize_client(resize);
+}
+
+fn compact_resize(view: &SetupWindow, window: &Window, factor: f32) -> Option<(HWND, i32)> {
+    if !view.primary_window(window)
+        || view.settings_window.is_some()
+        || window.is_fullscreen()
+        || view
+            .display_share
+            .as_ref()
+            .is_some_and(|owner| owner.confirming)
+        || view
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.stopping)
+    {
+        return None;
+    }
+    let hwnd = compact_position::compact_window(view, window)?;
+    let height = (f32::from(COMPACT_SIZE.height) * factor * window.scale_factor()).round() as i32;
+    Some((hwnd, height))
+}
+
+fn resize_client(request: Option<(HWND, i32)>) {
+    if let Some((hwnd, height)) = request {
+        // SetWindowPos can synchronously dispatch messages back into GPUI.
+        let _ = compact_position::resize_client_height(hwnd, height);
+    }
 }
 
 pub(super) fn factor(cx: &App) -> f32 {
