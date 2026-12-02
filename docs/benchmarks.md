@@ -340,6 +340,13 @@ kb run project-script -- script-benchmarks-stt-run product-ami score \
 
 Use absolute paths for the native command. It feeds the frozen 300 seconds and a second of silence per source so the product can finalize before End. The denominator is the original 28 local and 893 remote timed word endings. The scorer checks both loaded PCM hashes against the prepared inputs. The raw trace includes the benchmark transcript and is created privately by the explicit binary built with `ami-product-benchmark`. The measurement covers accepted transcript revisions from a fixture. Live capture, foreground presentation and compositor timing require separate evidence.
 
+The December 2 run on `aa6eb9b` delivered 15,050 frames per source through
+the product coordinator and Core ML worker. Remote p95 to the first
+accepted correct word was 1.530 s across 756 matches from 893 timed words.
+Local p95 was 0.774 s across 13 of 28. The separately ranked p95 between
+observing a worker response and accepting the revision was about 0.09 ms.
+The raw trace was rescored independently. [Product-path result and digests](../Benchmarks/results/macos-parakeet-ami-product-timing-aa6eb9b.json)
+
 The packaged macOS Core ML worker from `fc027d4` recognized the final two
 reference words on 110 of 133 spontaneous AMI question windows from 11
 speakers across three meetings. Three responses were empty and 20 did not

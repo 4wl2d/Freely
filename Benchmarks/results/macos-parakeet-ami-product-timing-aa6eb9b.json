@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "scope": "Headless paired AMI through SessionCoordinator, AudioIngress, SourcePipeline and an owned Core ML worker. Captures accepted transcript revisions.",
+  "sourceRevision": "aa6eb9b0813f6d64fc3928c06bd6006616e62f26",
+  "sourceTree": "01e8cd87107ffe27e535456a03d66f7003c85650",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "hardwareModel": "Mac17,6",
+  "macOS": "26.6.2 (25G83)",
+  "recording": "AMI EN2001a",
+  "heldoutSeconds": [
+    1200,
+    1500
+  ],
+  "silenceTailSeconds": 1,
+  "framesBySource": {
+    "localUser": 15050,
+    "systemAudio": 15050
+  },
+  "referenceWordsWithExpectedEnd": 921,
+  "matchedWords": 769,
+  "coverage": 0.8349619978284474,
+  "firstCorrectWordP95Seconds": 1.5255962909998289,
+  "stableCorrectWordP95Seconds": 2.3927782910000133,
+  "perSourceLatency": [
+    {
+      "source": "localUser",
+      "fixture": "localUser-EN2001a-1200-1500",
+      "referenceWords": 28,
+      "firstMatchedWords": 13,
+      "finalStableMatchedWords": 12,
+      "partials": 14,
+      "emptyPartials": 0,
+      "referenceWordsAfterLastPartial": 0,
+      "observedInputFrames": 15050,
+      "missingInputClockReferenceWords": 0,
+      "firstCorrectWordLatencyP95Seconds": 0.774094790999925
+    },
+    {
+      "source": "systemAudio",
+      "fixture": "systemAudio-EN2001a-1200-1500",
+      "referenceWords": 893,
+      "firstMatchedWords": 756,
+      "finalStableMatchedWords": 683,
+      "partials": 623,
+      "emptyPartials": 0,
+      "referenceWordsAfterLastPartial": 0,
+      "observedInputFrames": 15050,
+      "missingInputClockReferenceWords": 0,
+      "firstCorrectWordLatencyP95Seconds": 1.5304522910000742
+    }
+  ],
+  "workerResponseToAcceptedRevision": {
+    "localUser": {
+      "acceptedRevisions": 14,
+      "p50Seconds": 7.041599997137382e-05,
+      "p95Seconds": 8.941700002651487e-05
+    },
+    "systemAudio": {
+      "acceptedRevisions": 620,
+      "p50Seconds": 3.9750000041749445e-05,
+      "p95Seconds": 8.974999991551158e-05
+    }
+  },
+  "perSourceStageTimings": {
+    "localUser": {
+      "inputFrames": 15050,
+      "lastInputBoundarySeconds": 301.0031203750001,
+      "maxInputPhaseDeviationMs": 10.055958000094734,
+      "minimumInputSpacingMs": 10.2148749999742,
+      "decodedWindows": 19,
+      "accepted": {
+        "revision": 14
+      },
+      "stagesAllSuccessfulDecodeWindows": {
+        "inputToDecodeSubmitMs": {
+          "p50": 5.258166999965397,
+          "p95": 94.80983299999934,
+          "max": 94.80983299999934
+        },
+        "submitToWorkerResponseObservedMs": {
+          "p50": 61.726874999976644,
+          "p95": 75.45100000015736,
+          "max": 75.45100000015736
+        },
+        "nativeProcessingMs": {
+          "p50": 49.99525,
+          "p95": 67.39725,
+          "max": 67.39725
+        }
+      }
+    },
+    "systemAudio": {
+      "inputFrames": 15050,
+      "lastInputBoundarySeconds": 301.0031203750001,
+      "maxInputPhaseDeviationMs": 10.055958000094734,
+      "minimumInputSpacingMs": 10.2148749999742,
+      "decodedWindows": 847,
+      "accepted": {
+        "revision": 620,
+        "retract": 3
+      },
+      "stagesAllSuccessfulDecodeWindows": {
+        "inputToDecodeSubmitMs": {
+          "p50": 7.514040999922145,
+          "p95": 20.913917000143556,
+          "max": 100.24441700011266
+        },
+        "submitToWorkerResponseObservedMs": {
+          "p50": 55.928416999904584,
+          "p95": 90.41249999995671,
+          "max": 240.87808300009783
+        },
+        "nativeProcessingMs": {
+          "p50": 55.358125,
+          "p95": 88.03925,
+          "max": 240.331125
+        }
+      }
+    }
+  },
+  "sha256": {
+    "nativeBinary": "a9807587630d75f77be24d6ad8de95acb92cad94a601bc2760875f4c7250a4a8",
+    "preparedReceipt": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+    "privateReplayTrace": "86e610489ddcd980242a4e1a0a7556d673ceaaa8a04e09e641e79f2aed604baa",
+    "independentScorerOutput": "c782deefa423894cdaf1dd58ef70e3283101e09cf06bb6433dd6a5c8b7dd3dcc",
+    "runtimeStageSummary": "6ad4a1ee26034a7ecb7564062c2b44a41ee519f4d2fe8ca75ab80775cc808dfe"
+  }
+}
