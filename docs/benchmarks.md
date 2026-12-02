@@ -63,6 +63,12 @@ It reports the fixture's own result separately and records both input SHA-256
 values. The source queue maxima, queue drain and worker exit come from the
 replay report. Confirm process retirement on the test machine.
 
+On December 2, 2026, the paced Core ML fixture on `e1af1a1` passed. The
+same host and worker delivered 724,500 frames per source with zero loss or
+gap events. Median summed RSS grew from 116.02 MiB to 118.59 MiB over the
+four-hour comparison, an increase of 2.22%. The measured teardown took
+32.24 ms and the kernel observer confirmed process exit. [Result and input digests](../Benchmarks/results/macos-parakeet-paced-4h-e1af1a1.json)
+
 ## macOS hidden idle
 
 Use the installed signed candidate on a logged-in Apple Silicon QA profile. Complete local Parakeet setup, select both audio sources, and leave the answer provider disconnected. Close all Freely instances before starting. The observer verifies the expected signed DMG hash, Developer ID and Gatekeeper results, and compares the installed bundle with the mounted read-only image before opening the actual application.

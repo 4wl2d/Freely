@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "scope": "Two-source, real-time PCM fixture replay through the native headless Core ML worker.",
+  "observedDate": "2026-12-02",
+  "sourceRevision": "e1af1a1383d450c25ec6d042b5bf9ef1ce80ec1c",
+  "sourceTree": "429c2c933517235bf14616ef943136f868fa0116",
+  "environment": {
+    "architecture": "aarch64",
+    "hardwareModel": "Mac17,6",
+    "logicalCpuCount": 18,
+    "memoryBytes": 137438953472,
+    "macOS": "26.6.2 (25G83)",
+    "rustc": "1.100.0 (0ef1bc386 2026-11-09) (Homebrew)"
+  },
+  "backend": "coreml-process-tdt-v3",
+  "exitCode": 0,
+  "startedFromPacedFixture": true,
+  "sampleCount": 2898,
+  "durationSeconds": 14490.0,
+  "wallSeconds": 14490.23,
+  "comparisonWindowSeconds": 60,
+  "firstWindowStartSeconds": 30,
+  "secondWindowStartSeconds": 14430,
+  "startMedianRssBytes": 121659392,
+  "endMedianRssBytes": 124354560,
+  "rssGrowthPercent": 2.215339034408448,
+  "maximumObservedPacingDeviationSeconds": 0.027000125000085973,
+  "receivedFramesPerSource": {
+    "local_source": 724500,
+    "remote_source": 724500
+  },
+  "maximumQueuedSecondsPerSource": {
+    "local_source": 0.2,
+    "remote_source": 0.18
+  },
+  "gapEvents": 0,
+  "droppedSecondsPerSource": {
+    "local_source": 0.0,
+    "remote_source": 0.0
+  },
+  "teardownMs": 32.24,
+  "checks": {
+    "real_time_playback": true,
+    "same_host_and_worker": true,
+    "memory_summary_agrees": true,
+    "growth_lt_5_percent": true,
+    "both_sources_complete_without_loss": true,
+    "both_sources_finalized_in_tail": true,
+    "both_source_queues_within_replay_caps": true,
+    "queues_drained_in_report": true,
+    "worker_reaped_in_report": true,
+    "teardown_le_2000_ms": true
+  },
+  "sha256": {
+    "sourceInputsManifest": "2bcbae15cb4a0b98a518f90d33306ee9cfef417e4ac87ba24052d90b1517b2f4",
+    "originalReplayReport": "c3fe0369ed3a7db5522b9af447735689b6f7793c6b9b4629beaedff7ea33020a",
+    "rawMemoryTrace": "8d8c388fba88c8d0a6d90f4b6bd9e92cd18f98288dfd8dcc0b6422f215b75202",
+    "independentVerification": "719d216dc02596fc9e5932649a14bc682fb49720e523112470392cbdb9f7f1d1",
+    "observedFirstCompletion": "09dda078fc005f76a118c1ec5cd6611c1e7ff75dde4158af53a7e7139f35545e"
+  }
+}
