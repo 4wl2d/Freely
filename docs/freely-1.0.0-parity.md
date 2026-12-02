@@ -58,6 +58,8 @@ On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opac
 
 On December 2, the ElevenLabs Scribe and Mistral Voxtral loopback tests both received a rate limit after publishing partial text. Each route retracted the partial, reported the typed limit with a generic message and stopped accepting audio. Both sockets closed without a second connection.
 
+The AssemblyAI loopback tests cover both error and close frames carrying session-expiry code `3008`. With consent still active, the adapter reopens the selected route when a fresh capture frame arrives. It retracts unfinished text, records the gap between the last fully written packet and the next capture frame, and sends no previous PCM again. [Documented session limits](https://www.assemblyai.com/docs/streaming/common-session-errors-and-closures)
+
 Record the exact model ID, region where applicable, date, and outcome for each live route on the accepted packages. Use authorized accounts and separate audio consent for every cloud speech check.
 
 ## Hosted first launch
