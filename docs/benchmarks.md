@@ -155,6 +155,14 @@ in place of `-ExpectedSigningCertificateThumbprint`. The replay receipt records
 the same section of each 300-second loop. The signed candidate replay requires
 the Mac synthetic PCM hashes above.
 
+The **Rust desktop** workflow can run this hosted replay from a manual dispatch
+on the same PR head. Enable `windows_onnx_soak` and supply the completed
+successful PR run ID plus the independently recorded SHA-256 of each
+architecture's provenance JSON. The provenance tree must match the dispatch
+checkout even when the PR package was built from a merge commit. The jobs retain
+the install and replay logs, verified measurements and AMI attribution. Audio
+and model weights stay in the runner's temporary directory.
+
 These receipts measure two-source headless replay and Windows working-set
 growth. Physical capture, full-meeting teardown and signed native client
 acceptance have separate release gates.
