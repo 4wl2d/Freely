@@ -84,6 +84,8 @@ An 8.1-second RUEG diagnostic used the MP3 linked by the released annotation for
 
 A follow-up on `cdd5ff6` ran both packaged Whisper profiles against the same 539 read Russian questions. Base q5_1 had 1,005 errors over 3,302 reference words for 30.44% WER. Small q5_1 had 526 errors for 15.93% WER. Both processed all 539 clips without empty or failed responses. In the separate RUEG excerpt, both profiles missed the full annotated English phrase with automatic language selection and with the Russian hint. These results cover the pinned read corpus and one elicited retelling. [Paired run and hashes](../results/macos-packaged-whisper-ru-profiles-cdd5ff6.json)
 
+The production installer on `52ec907` fetched and verified medium q5_0 and large-v3-turbo q5_0 in an empty temporary cache. The packaged macOS worker decoded the first three IDs from the pinned Russian Common Voice plan and the first three from the English AMI plan for each profile, with network access denied. All 12 responses contained text in the expected script. The fixture covers installation and offline decode. The full conversational accuracy and latency runs remain separate. [Model installation and worker receipts](../results/macos-packaged-whisper-large-profiles-52ec907.json)
+
 Annotate conversational negatives from continuous windows with known coverage, such as ordinary statements and questions aimed at a different interlocutor. Review quotations, rhetorical questions, and uncertain intent as ambiguous intervals. A corpus question mark or speech-act category establishes a candidate utterance. Assistance labels require the surrounding interaction.
 
 ## Score new cohorts
