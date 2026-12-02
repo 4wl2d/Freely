@@ -148,6 +148,8 @@ The `59cb14d` macOS 15 and macOS 26 jobs launched their mounted ad hoc DMGs. Bot
 
 The `59cb14d` Windows Server x64 job uploaded its MSI and passed the unsigned upgrade fixture. GitHub cancelled the installed smoke after the 65-minute job timeout. The run has no installed-smoke receipt or job log for x64. [Windows x64 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173091)
 
+The `b28b3bb` Windows 11 ARM64 MSI installed and uninstalled. The meeting owner, panel and session exited zero and their Job emptied. The outer watchdog's immediate inventory failed after the PowerShell worker exited zero. The next inventory was empty before cleanup. The watchdog now permits up to two seconds for ordinary Job retirement and records the initial and final process lists. [ARM64 job](https://github.com/4wl2d/Freely/actions/runs/46948489615/job/143703167015) · [Receipts](https://github.com/4wl2d/Freely/actions/runs/46948489615/artifacts/15644701460)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.

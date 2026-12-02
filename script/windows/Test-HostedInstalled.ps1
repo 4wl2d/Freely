@@ -79,6 +79,24 @@ function Wait-HostedSmokeWorker {
     return $true
 }
 
+function Confirm-HostedSmokeJobEmpty {
+    param($Job, [long]$Due, [long]$Frequency, $Result)
+
+    $start = [Diagnostics.Stopwatch]::GetTimestamp()
+    $retireBy = [Math]::Min($Due, $start + 2L * $Frequency)
+    $Result.jobPidsAfterWorkerExit = @($Job.ProcessIds())
+    $Result.remainingJobPids = $Result.jobPidsAfterWorkerExit
+    # Process exit can be observed before the last member disappears from the Job inventory.
+    while ($Result.remainingJobPids.Count -ne 0 -and [Diagnostics.Stopwatch]::GetTimestamp() -lt $retireBy) {
+        Start-Sleep -Milliseconds 20
+        $Result.remainingJobPids = @($Job.ProcessIds())
+    }
+    $Result.naturalJobWaitMs = [int](([Diagnostics.Stopwatch]::GetTimestamp() - $start) * 1000.0 / $Frequency)
+    if ($Result.remainingJobPids.Count -ne 0) {
+        throw 'Hosted installed smoke left test processes running.'
+    }
+}
+
 function Update-WatchdogCheckpoint {
     param($Result, [string]$Path)
 
@@ -144,6 +162,9 @@ $result = [ordered]@{
     workerBudgetMs = $null
     workerPid = $null
     workerExitCode = $null
+    jobPidsAfterWorkerExit = $null
+    remainingJobPids = $null
+    naturalJobWaitMs = $null
     containedBeforeStop = $null
     jobEmpty = $null
     lastCheckpoint = $null
@@ -178,7 +199,7 @@ try {
     }
     $result.workerExitCode = $process.ExitCode
     if ($process.ExitCode -ne 0) { throw "Hosted installed smoke worker exited $($process.ExitCode)." }
-    if (@($job.ProcessIds()).Count -ne 0) { throw 'Hosted installed smoke left test processes running.' }
+    Confirm-HostedSmokeJobEmpty $job $due $frequency $result
     $result.status = 'passed'
 }
 finally {
