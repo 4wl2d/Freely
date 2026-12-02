@@ -171,6 +171,20 @@ physical capture and live provider checks have their own scenarios.
 
 The Presentation snapshot adds a single explicit fixture approval after the successful answer. The session helper draws a two-color in-memory source and fixed approved text using the native Freely Presentation window. Readback checks the owned session executable and exact titled window, both source colors and the approved text. Removing approval, activating full-display Hide or ending the session retires the fixture output. Use the result to inspect rendering and retain separate evidence for sender capture, approval UI and receiver visibility.
 
+### Reproduce the Preview display-share lock checks
+
+Use a packaged Rust Preview, a directory containing synthetic `local.f32` and `remote.f32` PCM fixtures, and a verified Core ML model cache outside the ordinary Freely profiles. Create a fresh private directory with mode `0700` for the result.
+
+~~~sh
+kb run project-script -- script-benchmarks-macpreview-verify-display-lock \
+  "/absolute/path/to/Freely Rust Preview.app" \
+  --fixture /absolute/private/fixture-pcm \
+  --fixture-model-cache /absolute/private/verified-qa-models \
+  --output /absolute/private/new-lock-check/report.json
+~~~
+
+The check opens an isolated Preview profile and runs through native IPC. It verifies that the session, Core ML worker, transcript and fixture answer progress while the panel is hidden. After End it restarts the idle host and verifies the retained lock and explicit Show gate. Keep the executable hashes and fixture hashes with the result and the source revision used to build Preview. Use the recipient-frame procedure for visible sharing evidence.
+
 ## Review markers in recipient frames
 
 Use a separate Meet/Chrome, Zoom or Teams recipient and stage distinct synthetic phrases in the shared source, the private Freely panel and the approved answer. Put one marker on a single readable line. Record from the recipient side, then extract and hash full PNG or JPEG frames at the times selected for review. Keep the original recording, extracted frames, app/OS versions and notes about display mode and actions in a private QA directory. Include samples before and after full-display Hide and around approval or clearing of the Presentation answer, using one plan per recording timeline.
