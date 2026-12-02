@@ -1077,7 +1077,7 @@ mod tests {
     #[test]
     fn the_child_requires_linked_local_speech_and_an_explicit_capture_scope() {
         let mut settings = DesktopSettings::default();
-        assert!(capture_scope(&settings).is_none());
+        assert_eq!(capture_scope(&settings), Some(CaptureScope::MicrophoneOnly));
 
         settings.preferences.audio.system_audio_enabled = true;
         assert!(capture_scope(&settings).is_none());
