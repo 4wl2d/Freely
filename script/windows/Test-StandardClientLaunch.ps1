@@ -62,7 +62,7 @@ $inventoryHash = [Convert]::ToHexString(
 if ($inventoryHash -ine $ExpectedComponentInventorySha256) {
     throw 'Component inventory SHA-256 does not match the signed candidate record.'
 }
-$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes) | ConvertFrom-Json
+$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes).TrimStart([char]0xfeff) | ConvertFrom-Json
 if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
     $inventory.package -cne "$name.msi") {
     throw 'The component inventory does not identify the signed candidate.'

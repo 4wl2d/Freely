@@ -125,7 +125,7 @@ the remaining acceptance scenarios.
 
 Install the exact signed candidate on the matching native Windows 11 client
 using an administrator account. Sign in interactively with a fresh standard
-QA user and open native PowerShell. Keep the signed candidate files readable by
+QA user and open native PowerShell 7. Keep the signed candidate files readable by
 that user and use a separate writable evidence directory. Supply the MSI and
 component inventory hashes and signer thumbprint from the accepted build record.
 
