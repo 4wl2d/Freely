@@ -5,7 +5,7 @@ use freely_storage::{
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -39,19 +39,31 @@ pub const SESSION_LOCK_FD_ENV: &str = "FREELY_SESSION_LOCK_FD";
 
 /// Keep the inherited session lease with its owning helper across child launches.
 pub fn protect_session_lock() -> io::Result<()> {
-    let Some(value) = std::env::var_os(SESSION_LOCK_FD_ENV) else {
+    let Some(fd) = inherited_session_lock()? else {
         return Ok(());
     };
-    let fd = value
-        .to_str()
-        .and_then(|value| value.parse::<std::os::fd::RawFd>().ok())
-        .filter(|fd| *fd > libc::STDERR_FILENO)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid session lease"))?;
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn inherited_session_lock() -> io::Result<Option<RawFd>> {
+    let Some(value) = std::env::var_os(SESSION_LOCK_FD_ENV) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<RawFd>().ok())
+        .filter(|fd| *fd > libc::STDERR_FILENO)
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid session lease"))
+}
+
+pub fn require_grok_session_role() -> io::Result<()> {
+    let fd = inherited_session_lock()?.ok_or_else(grok_role_unavailable)?;
+    require_grok_role(HelperRole::Session, fd)
 }
 
 pub fn preview_evidence_id() -> Option<String> {
@@ -291,6 +303,38 @@ impl HelperRole {
 
 pub fn plan_owner_lock_path(runtime: &Path) -> PathBuf {
     runtime.join("chatgpt-plan-owner.lock")
+}
+
+/// Confirm the caller owns the named lease and no other Grok role can write.
+pub fn require_grok_role(role: HelperRole, fd: RawFd) -> io::Result<()> {
+    let other = match role {
+        HelperRole::Session => HelperRole::GrokBuildSettings,
+        HelperRole::GrokBuildSettings => HelperRole::Session,
+        _ => return Err(grok_role_unavailable()),
+    };
+    let runtime = runtime_directory()?;
+    let expected = fs::symlink_metadata(role.lock_path(&runtime))?;
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let lock = unsafe { File::from_raw_fd(duplicate) };
+    let actual = lock.metadata()?;
+    if !expected.is_file()
+        || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino())
+        || unsafe { libc::flock(duplicate, libc::LOCK_EX | libc::LOCK_NB) } != 0
+        || other.is_running(&runtime)?
+    {
+        return Err(grok_role_unavailable());
+    }
+    Ok(())
+}
+
+fn grok_role_unavailable() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Grok Build role lease is unavailable",
+    )
 }
 
 /// Hold both the launcher lock and the leases of any helpers still alive

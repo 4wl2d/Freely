@@ -1,6 +1,8 @@
 use freely_desktop::grok_build::{DesktopGrokBuild, DesktopGrokBuildError, VerifiedGrokBuildModel};
 use freely_llm::{mac_grok_receipts_clear, GrokBuildError, LlmError};
-use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
+use freely_mac_host::local::{
+    application_directory, require_grok_role, HelperRole, DESKTOP_RELEASE,
+};
 use freely_mac_host::protocol::{
     read_message, write_message, GrokBuildSettingsCommand as Command,
     GrokBuildSettingsEvent as Event, GrokBuildSettingsFailure as Failure,
@@ -23,7 +25,8 @@ enum Change {
 }
 
 pub(super) fn run() -> anyhow::Result<()> {
-    let owns_role = protect_host_lock()?;
+    let owns_role = protect_host_lock()?
+        .is_some_and(|fd| require_grok_role(HelperRole::GrokBuildSettings, fd).is_ok());
     let mut output = io::stdout().lock();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -52,9 +55,9 @@ pub(super) fn run() -> anyhow::Result<()> {
     }
 }
 
-fn protect_host_lock() -> anyhow::Result<bool> {
+fn protect_host_lock() -> anyhow::Result<Option<std::os::fd::RawFd>> {
     let Some(fd) = std::env::var_os(GROK_BUILD_SETTINGS_LOCK_FD_ENV) else {
-        return Ok(false);
+        return Ok(None);
     };
     let fd = fd
         .to_str()
@@ -67,7 +70,7 @@ fn protect_host_lock() -> anyhow::Result<bool> {
         flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
         "Grok Build settings lock is unavailable"
     );
-    Ok(true)
+    Ok(Some(fd))
 }
 
 async fn serve(

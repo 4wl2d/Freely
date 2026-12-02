@@ -41,7 +41,8 @@ use freely_llm::{
     XaiConfiguration,
 };
 use freely_mac_host::local::{
-    application_directory, protect_session_lock, read_application_preferences, DESKTOP_RELEASE,
+    application_directory, protect_session_lock, read_application_preferences,
+    require_grok_session_role, DESKTOP_RELEASE,
 };
 use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
@@ -491,6 +492,7 @@ impl PreparedSession {
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
                         provider
                     } else if let Some(selected) = &settings.grok_build_answer {
+                        require_grok_session_role().context(GROK_RETIREMENT_UNCONFIRMED)?;
                         // The session role lock is already held. Delay this
                         // route until previous Grok groups are known to be gone.
                         anyhow::ensure!(
