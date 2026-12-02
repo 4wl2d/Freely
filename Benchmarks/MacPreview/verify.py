@@ -10,7 +10,9 @@ from pathlib import Path
 import plistlib
 import pwd
 import secrets
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,7 @@ DRAFT = "draft"
 DRAFT_KEYS = (2, 15, 0, 3, 17)
 PREVIEW_EVIDENCE_ID = "FREELY_PREVIEW_EVIDENCE_ID"
 PREVIEW_EVIDENCE_MODELS = "FREELY_PREVIEW_EVIDENCE_MODELS"
+CAPTURE_HELPER = ROOT / "script/capture_macos_ci_window.swift"
 
 
 class CheckError(RuntimeError):
@@ -107,6 +110,7 @@ class Preview:
         env.pop(PREVIEW_EVIDENCE_ID, None)
         env.pop(PREVIEW_EVIDENCE_MODELS, None)
         if self.evidence_id is not None:
+            env.pop("FREELY_BENCHMARK_SCENE_DIR", None)
             env[PREVIEW_EVIDENCE_ID] = self.evidence_id
             env[PREVIEW_EVIDENCE_MODELS] = str(self.fixture_models)
             env["FREELY_PREVIEW_FIXTURE"] = str(self.fixture)
@@ -705,22 +709,89 @@ def end_session(preview):
     )
 
 
-def fixture_snapshot_inputs(app, output, model_cache):
-    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
-            "Use a disposable GitHub-hosted macOS login for the fixture snapshots")
+def fixture_login_home():
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
     require(Path.home().resolve() == home, "Use the logged-in QA user's home")
-    require(model_cache is not None and model_cache.is_dir(), "Provide an existing --fixture-model-cache")
+    return home
+
+
+def outside_freely_profiles(home, *paths):
     for name in ("Freely", "MeetingCopilot"):
         profile = (home / "Library/Application Support" / name).resolve()
-        require(not model_cache.is_relative_to(profile) and not profile.is_relative_to(model_cache),
-                "Stage fixture models outside the ordinary Freely profile")
-    expected = [(app, "local.freely.rust-preview")]
-    expected.extend((app / HELPERS / f"Freely{role.title()}.app", f"local.freely.rust-preview.{role}")
-                    for role in ("host", "panel", "session"))
-    for bundle, identifier in expected:
+        require(all(not path.is_relative_to(profile) and not profile.is_relative_to(path)
+                    for path in paths), "Keep fixture models and output outside ordinary Freely profiles")
+
+
+def private_directory_identity(path):
+    metadata = path.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.geteuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o700, "Expected an owner-private directory with mode 0700")
+    return metadata.st_dev, metadata.st_ino
+
+
+def local_fixture_output(output):
+    require(output.is_absolute(), "Use an absolute output path for local fixture screenshots")
+    private_directory_identity(output.parent)
+    parent = output.parent.resolve(strict=True)
+    outside_freely_profiles(fixture_login_home(), parent)
+    require(not any(parent.iterdir()), "Use a fresh empty directory for local fixture screenshots")
+    return parent / output.name
+
+
+def verify_local_fixture_model(app, model_cache):
+    pinned = (ROOT / "Benchmarks/STT/tdt-model-manifest.json").read_bytes()
+    require((app / "Contents/Resources/model-manifest.json").read_bytes() == pinned,
+            "The Preview bundle does not contain the pinned model manifest")
+    manifest = json.loads(pinned)
+    model = model_cache / f"{manifest['id']}-{manifest['revision']}"
+    for entry in manifest["files"]:
+        path = model / entry["path"]
+        require(path.resolve(strict=True) == path and path.is_file() and path.stat().st_size == entry["size"],
+                f"Missing or invalid separate fixture model file: {entry['path']}")
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == entry["sha256"],
+                    f"Fixture model file failed its checksum: {entry['path']}")
+
+
+def fixture_capture_command(local, *args, preview=None):
+    env = os.environ.copy()
+    env.pop("FREELY_CI_RUNNER_ENVIRONMENT", None)
+    if local:
+        for key in (PREVIEW_EVIDENCE_ID, PREVIEW_EVIDENCE_MODELS, "FREELY_PREVIEW_FIXTURE"):
+            env.pop(key, None)
+        if preview is not None:
+            env[PREVIEW_EVIDENCE_ID] = preview.evidence_id
+            env[PREVIEW_EVIDENCE_MODELS] = str(preview.fixture_models)
+            env["FREELY_PREVIEW_FIXTURE"] = str(preview.fixture)
+    else:
+        env["FREELY_CI_RUNNER_ENVIRONMENT"] = os.environ["RUNNER_ENVIRONMENT"]
+    return command("/usr/bin/swift", CAPTURE_HELPER, *args, env=env, timeout=30)
+
+
+def fixture_snapshot_inputs(app, output, model_cache, *, local=False):
+    if not local:
+        require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                "Use a disposable GitHub-hosted macOS login for the fixture snapshots")
+    home = fixture_login_home()
+    require(model_cache is not None and model_cache.is_dir(), "Provide an existing --fixture-model-cache")
+    outside_freely_profiles(home, model_cache)
+    if local:
+        outside_freely_profiles(home, app, output.parent)
+    expected = [(app, "local.freely.rust-preview", "FreelyRustPreview")]
+    expected.extend((app / HELPERS / f"Freely{role.title()}.app", f"local.freely.rust-preview.{role}",
+                     f"Freely{role.title()}") for role in ("host", "panel", "session"))
+    for bundle, identifier, name in expected:
         with (bundle / "Contents/Info.plist").open("rb") as stream:
-            require(plistlib.load(stream)["CFBundleIdentifier"] == identifier, "Expected the Preview package")
+            info = plistlib.load(stream)
+        require(info["CFBundleIdentifier"] == identifier, "Expected the Preview package")
+        if local:
+            binary = bundle / "Contents/MacOS" / name
+            require(info["CFBundleExecutable"] == name and binary.resolve(strict=True) == binary
+                    and binary.is_file() and os.access(binary, os.X_OK),
+                    "Expected the exact Preview launcher and bundled helper executables")
+    if local:
+        fixture_capture_command(True, "--local-preview-preflight")
+        verify_local_fixture_model(app, model_cache)
     images = output.with_name(output.stem + "-fixture-snapshots")
     images.mkdir(mode=0o700)
     images = images.resolve()
@@ -732,7 +803,7 @@ def fixture_snapshot_inputs(app, output, model_cache):
     return fixture, images
 
 
-def verify_fixture_windows(preview, evidence, images):
+def verify_fixture_windows(preview, evidence, images, *, local=False):
     require(preview.evidence_id is not None, "Expected the acknowledged fixture preview")
     preview.cli("start")
     try:
@@ -759,12 +830,9 @@ def verify_fixture_windows(preview, evidence, images):
             )
             require(preview.owned_helper(target_pid, target_exe), "The fixture target process is not owned")
             png = images / f"{scene}.png"
-            env = os.environ.copy()
-            env["FREELY_CI_RUNNER_ENVIRONMENT"] = "github-hosted"
-            result = json.loads(command(
-                "/usr/bin/swift", ROOT / "script/capture_macos_ci_window.swift",
-                "--preview-fixture", scene, str(target_pid), target_exe, png,
-                env=env, timeout=30,
+            result = json.loads(fixture_capture_command(
+                local, "--local-preview-fixture" if local else "--preview-fixture",
+                scene, str(target_pid), target_exe, png, preview=preview,
             ))
             after = preview.status()
             require(after["visible"] and not after["display_share"]["active"] and predicate(after)
@@ -991,6 +1059,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="path to a new JSON results file")
     parser.add_argument("--fixture", type=Path, default=ROOT / ".cache/redesign-soak-corpus")
     parser.add_argument("--fixture-model-cache", type=Path, help="verified model cache outside the ordinary profile")
+    parser.add_argument("--local-fixture-snapshots", action="store_true",
+                        help="capture only synthetic Preview windows on a permitted local login")
     parser.add_argument("--enable-hotkeys", action="store_true", help="explicitly enable hotkeys and request macOS permission")
     parser.add_argument("--suite",
                         choices=("all", "memory", "session", "desktop", "recovery", "startup", "privacy",
@@ -1003,7 +1073,15 @@ def main():
         if args.suite != "desktop":
             parser.error("session verification requires the synthetic fixture from prepare_redesign_soak.sh")
         fixture = None
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.local_fixture_snapshots:
+        if args.suite != "fixture-snapshots" or args.enable_hotkeys:
+            parser.error("--local-fixture-snapshots requires fixture-snapshots without --enable-hotkeys")
+        try:
+            args.output = local_fixture_output(args.output)
+        except (CheckError, OSError) as error:
+            parser.error(str(error))
+    else:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.output.exists() or args.output.is_symlink():
         parser.error("--output must be a new results file")
     fixture_images = None
@@ -1012,8 +1090,10 @@ def main():
         os.umask(0o077)
         try:
             fixture_models = args.fixture_model_cache.resolve() if args.fixture_model_cache else None
-            fixture, fixture_images = fixture_snapshot_inputs(app, args.output.resolve(), fixture_models)
-        except (CheckError, OSError, ValueError) as error:
+            fixture, fixture_images = fixture_snapshot_inputs(
+                app, args.output.resolve(), fixture_models, local=args.local_fixture_snapshots,
+            )
+        except (CheckError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             parser.error(str(error))
     probe = args.output.with_name(args.output.stem + "-desktop-probe")
     report = {
@@ -1025,6 +1105,8 @@ def main():
         "checks": {},
         "manual_checks": {},
     }
+    if args.local_fixture_snapshots:
+        report["fixture_environment"] = "local"
 
     staging = tempfile.TemporaryDirectory(prefix=".freely-preview-report-", dir=args.output.parent)
     staged_report = Path(staging.name) / "report.json"
@@ -1061,6 +1143,10 @@ def main():
     def prepare(evidence):
         evidence["sha256"] = package_evidence(app)
         evidence["os"] = command("/usr/bin/sw_vers", "-productVersion")
+        if args.local_fixture_snapshots:
+            help_text = command(executable(app), "--help")
+            require(help_text.splitlines()[:1] == ["Freely Rust Preview"],
+                    "The bundled launcher was not built for Freely Rust Preview")
         if fixture_images is None:
             compile_probe(probe)
 
@@ -1072,6 +1158,7 @@ def main():
     original_front = None
     original_input = None
     desktop_available = False
+    local_runtime = None
 
     def restore_receiver():
         nonlocal receiver
@@ -1110,11 +1197,22 @@ def main():
         raise CheckError("Desktop requires an unlocked console, Accessibility and input event access")
 
     def launch_preview(entry):
+        nonlocal local_runtime
         evidence_id = secrets.token_hex(16) if fixture_images is not None else None
         if evidence_id is not None:
             entry["requested_fixture_run_id"] = evidence_id
+        if args.local_fixture_snapshots:
+            runtime = Path("/tmp") / f"freely-qa-{os.geteuid()}-{evidence_id}"
+            runtime.mkdir(mode=0o700)
+            local_runtime = (runtime, private_directory_identity(runtime))
+            (runtime / "profile").mkdir(mode=0o700)
         preview.launch(evidence_id)
         entry["status"] = preview.visible()
+
+    def remove_local_runtime(_entry):
+        runtime, identity = local_runtime
+        require(private_directory_identity(runtime) == identity, "The local Preview profile changed ownership")
+        shutil.rmtree(runtime)
 
     try:
         if args.suite == "startup":
@@ -1125,7 +1223,9 @@ def main():
             return 1
 
         if fixture_images is not None:
-            check("native_fixture_windows", lambda e: verify_fixture_windows(preview, e, fixture_images))
+            check("native_fixture_windows", lambda e: verify_fixture_windows(
+                preview, e, fixture_images, local=args.local_fixture_snapshots,
+            ))
 
         if args.suite in ("all", "desktop", "privacy"):
             preflight = preview.desktop("preflight")
@@ -1219,7 +1319,9 @@ def main():
     finally:
         if original_input or receiver:
             check("restore_desktop", lambda _e: restore_desktop())
-        check("owned_process_cleanup", lambda _e: preview.cleanup())
+        cleaned = check("owned_process_cleanup", lambda _e: preview.cleanup())
+        if local_runtime is not None and cleaned:
+            check("private_profile_cleanup", remove_local_runtime)
         def unchanged(entry):
             entry["sha256"] = package_evidence(app)
             require(entry["sha256"] == report["checks"]["signed_package"]["sha256"],

@@ -43,16 +43,24 @@ private struct FixtureCapture: Encodable {
 }
 
 private enum Unavailable: String, Error {
-    case runner = "Window evidence requires a GitHub-hosted runner."
+    case runner = "Window evidence requires a GitHub-hosted runner or explicit local Preview fixture mode."
     case arguments = "Expected the authenticated panel PID, mounted helper executable and PNG path."
     case permission = "Screen Recording is not already authorized for the screenshot helper."
     case identity = "The mounted Freely panel process could not be identified."
+    case fixtureScope = "The local capture request does not identify its private Preview fixture."
+    case fixtureHost = "The private Preview host did not acknowledge this capture target."
+    case fixtureHostIdentity = "The local fixture host does not match the packaged Preview helper."
     case window = "ScreenCaptureKit did not report a unique on-screen Freely panel window."
     case geometry = "ScreenCaptureKit did not report usable Freely window dimensions."
     case content = "The captured Freely client has no visible interior detail."
     case changed = "The Freely panel process or window changed during capture."
     case state = "The captured preview did not visibly show the requested fixture state."
     case encode = "The Freely window image could not be encoded as PNG."
+}
+
+private struct NativeCaptureFailure: Error {
+    let operation: String
+    let error: NSError
 }
 
 @MainActor
@@ -67,9 +75,12 @@ private func panelLaunchDate(_ pid: pid_t, executable: URL, identifier: String) 
 
 @MainActor
 private func panelWindow(_ pid: pid_t, identifier: String, title: String) async throws -> SCWindow {
-    let content = try await SCShareableContent.excludingDesktopWindows(
-        true, onScreenWindowsOnly: true
-    )
+    let content: SCShareableContent
+    do {
+        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    } catch {
+        throw NativeCaptureFailure(operation: "Window enumeration", error: error as NSError)
+    }
     let windows = content.windows.filter {
         $0.isOnScreen && $0.title == title && $0.windowID != 0
             && $0.owningApplication?.processID == pid
@@ -77,6 +88,59 @@ private func panelWindow(_ pid: pid_t, identifier: String, title: String) async 
     }
     guard windows.count == 1, let window = windows.first else { throw Unavailable.window }
     return window
+}
+
+private func processExecutable(_ pid: pid_t) -> URL? {
+    // Swift does not import PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
+    var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    let count = buffer.withUnsafeMutableBytes {
+        proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
+    }
+    guard count > 0, let end = buffer.firstIndex(of: 0),
+          let path = String(bytes: buffer[..<end], encoding: .utf8), path.hasPrefix("/")
+    else { return nil }
+    return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+}
+
+@MainActor
+private func verifyLocalFixture(
+    scene: FixtureScene, pid: pid_t, executable: URL, destination: URL
+) throws {
+    let environment = ProcessInfo.processInfo.environment
+    let expectedFixture = destination.deletingLastPathComponent().appendingPathComponent("synthetic-pcm")
+    guard let runID = environment["FREELY_PREVIEW_EVIDENCE_ID"],
+          runID.utf8.count == 32, runID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          environment["FREELY_PREVIEW_FIXTURE"] == expectedFixture.path,
+          environment["FREELY_PREVIEW_EVIDENCE_MODELS"]?.hasPrefix("/") == true,
+          destination.lastPathComponent == "\(scene.rawValue).png"
+    else { throw Unavailable.fixtureScope }
+
+    // Read the same private Preview host's receipt without creating content or starting a GUI.
+    let helper = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let preview = helper.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let launcher = preview.appendingPathComponent("Contents/MacOS/FreelyRustPreview")
+    let host = preview.appendingPathComponent("Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost")
+    let receipt = Pipe()
+    let process = Process()
+    process.executableURL = launcher
+    process.arguments = ["--status"]
+    process.standardOutput = receipt
+    try process.run()
+    let data = receipt.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0,
+          let status = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let fixture = status["preview_evidence"] as? [String: Any],
+          fixture["run_id"] as? String == runID,
+          status["visible"] as? Bool == true,
+          let share = status["display_share"] as? [String: Any],
+          share["active"] as? Bool == false,
+          status[scene == .presentation ? "session_pid" : "panel_pid"] as? pid_t == pid,
+          let hostPID = status["host_pid"] as? pid_t
+    else { throw Unavailable.fixtureHost }
+    // The background-only host has no AppKit window-owner identity.
+    guard processExecutable(hostPID) == host.resolvingSymlinksInPath().standardizedFileURL
+    else { throw Unavailable.fixtureHostIdentity }
 }
 
 private func hasFixtureFrame(_ image: CGImage) -> Bool {
@@ -132,8 +196,17 @@ private func hasInteriorDetail(_ image: CGImage) -> Bool {
 }
 
 @MainActor
+private func captureImage(filter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
+    do {
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    } catch {
+        throw NativeCaptureFailure(operation: "Single-window capture", error: error as NSError)
+    }
+}
+
+@MainActor
 private func capturePanel(
-    pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?
+    pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?, localPreview: Bool
 ) async throws -> FixtureCapture? {
     // This process checks its own existing grant. It never asks macOS for permission.
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
@@ -144,6 +217,9 @@ private func capturePanel(
         : (fixture == nil ? "local.freely.app.panel" : "local.freely.rust-preview.panel")
     guard let launched = panelLaunchDate(pid, executable: executable, identifier: identifier) else {
         throw Unavailable.identity
+    }
+    if localPreview, let fixture {
+        try verifyLocalFixture(scene: fixture, pid: pid, executable: executable, destination: destination)
     }
     // The standalone helper must connect to the window server before creating the filter.
     _ = NSApplication.shared
@@ -174,12 +250,12 @@ private func capturePanel(
     configuration.includeChildWindows = false
     configuration.ignoreShadowsSingleWindow = true
     let deadline = clock.now + .seconds(4)
-    var image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    var image = try await captureImage(filter: filter, configuration: configuration)
     if let fixture {
         while try !fixture.isVisible(in: image) {
             guard clock.now < deadline else { throw Unavailable.state }
             try await Task.sleep(for: .milliseconds(100))
-            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            image = try await captureImage(filter: filter, configuration: configuration)
         }
     }
     guard hasInteriorDetail(image) else { throw Unavailable.content }
@@ -199,12 +275,23 @@ private func capturePanel(
     }
 }
 
-do {
-    guard ProcessInfo.processInfo.environment["FREELY_CI_RUNNER_ENVIRONMENT"] == "github-hosted"
-    else { throw Unavailable.runner }
+@MainActor
+private func run() async throws {
     var args = Array(CommandLine.arguments.dropFirst())
+    if args == ["--local-preview-preflight"] {
+        // Run in the same helper as capture without opening AppKit or enumerating windows.
+        guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
+        print("Screen Recording is already authorized for the screenshot helper.")
+        return
+    }
+    let localPreview = args.first == "--local-preview-fixture"
+    guard localPreview
+        || ProcessInfo.processInfo.environment["FREELY_CI_RUNNER_ENVIRONMENT"] == "github-hosted"
+    else { throw Unavailable.runner }
     let fixture: FixtureScene?
-    if args.count == 5, args[0] == "--preview-fixture", let requested = FixtureScene(rawValue: args[1]) {
+    if localPreview || args.first == "--preview-fixture" {
+        guard args.count == 5, let requested = FixtureScene(rawValue: args[1])
+        else { throw Unavailable.arguments }
         fixture = requested
         args.removeFirst(2)
     } else {
@@ -216,15 +303,24 @@ do {
         .resolvingSymlinksInPath().standardizedFileURL
     let destination = URL(fileURLWithPath: args[2])
     _ = alarm(15)
-    if let receipt = try await capturePanel(pid: pid, executable: executable, destination: destination, fixture: fixture) {
+    if let receipt = try await capturePanel(
+        pid: pid, executable: executable, destination: destination, fixture: fixture, localPreview: localPreview
+    ) {
         let data = try JSONEncoder().encode(receipt)
         print(String(decoding: data, as: UTF8.self))
     }
     _ = alarm(0)
+}
+
+do {
+    try await run()
 } catch let unavailable as Unavailable {
     FileHandle.standardError.write(Data((unavailable.rawValue + "\n").utf8))
     exit(EXIT_FAILURE)
 } catch {
-    FileHandle.standardError.write(Data("ScreenCaptureKit did not produce a Freely window image.\n".utf8))
+    let failure = error as? NativeCaptureFailure
+    let native = failure?.error ?? (error as NSError)
+    let operation = failure?.operation ?? "Freely window evidence"
+    FileHandle.standardError.write(Data("\(operation) failed (\(native.domain), code \(native.code)).\n".utf8))
     exit(EXIT_FAILURE)
 }
