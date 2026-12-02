@@ -132,6 +132,8 @@ The macOS 26 fixture on `b9e4ada` captured all four surfaces and reaped its proc
 
 ![macOS connection-error fixture after duplicate notice removal](assets/qa/macos-b9e4ada-macos26-connection-error.png)
 
+The hosted Windows ARM64 job on `b9e4ada` uploaded its MSI and passed the unsigned upgrade fixture. GitHub recorded loss of communication with the runner during the installed smoke step. Its installed runtime and process retirement remain unverified for this run. [ARM64 job](https://github.com/4wl2d/Freely/actions/runs/46933608225/job/143649051667) · [ARM64 upgrade receipt](https://github.com/4wl2d/Freely/actions/runs/46933608225/artifacts/15637119173)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
