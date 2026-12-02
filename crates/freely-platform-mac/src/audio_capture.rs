@@ -1,6 +1,6 @@
 use crate::audio_tap::{
     global_property, read_object_ids, AudioTapError, CaptureScope, CoreAudioProcessTap,
-    PERMISSION_ERROR,
+    QaAudioPlayer, PERMISSION_ERROR,
 };
 use block2::RcBlock;
 use freely_audio::{
@@ -365,6 +365,16 @@ impl IoProcContext {
                 .cast::<AudioBuffer>()
         };
         let buffers = unsafe { std::slice::from_raw_parts(first_buffer, buffer_count) };
+        let qa = matches!(self.clock, HostClock::Qa(_));
+        if qa
+            && (buffers.is_empty()
+                || buffers
+                    .iter()
+                    .any(|buffer| buffer.mData.is_null() || buffer.mDataByteSize == 0))
+        {
+            self.fail_realtime(RealtimeCaptureFailure::InvalidFormat);
+            return;
+        }
         if buffers
             .iter()
             .all(|buffer| buffer.mData.is_null() || buffer.mDataByteSize == 0)
@@ -382,11 +392,13 @@ impl IoProcContext {
         };
         let frame_count = unsafe {
             match self.format.encoding {
-                SampleEncoding::Float32 => mix_buffers(buffers, &mut scratch, |value: f32| value),
-                SampleEncoding::Signed16 => mix_buffers(buffers, &mut scratch, |value: i16| {
+                SampleEncoding::Float32 => {
+                    mix_buffers(buffers, &mut scratch, qa, |value: f32| value)
+                }
+                SampleEncoding::Signed16 => mix_buffers(buffers, &mut scratch, qa, |value: i16| {
                     f32::from(value) / 32_768.0
                 }),
-                SampleEncoding::Signed32 => mix_buffers(buffers, &mut scratch, |value: i32| {
+                SampleEncoding::Signed32 => mix_buffers(buffers, &mut scratch, qa, |value: i32| {
                     value as f32 / 2_147_483_648.0
                 }),
             }
@@ -407,6 +419,7 @@ impl IoProcContext {
 unsafe fn mix_buffers<T: Copy>(
     buffers: &[AudioBuffer],
     output: &mut [f32],
+    reject_nonfinite: bool,
     normalize: impl Fn(T) -> f32,
 ) -> Option<usize> {
     let active = || buffers.iter().filter(|buffer| !buffer.mData.is_null());
@@ -443,6 +456,8 @@ unsafe fn mix_buffers<T: Copy>(
                 let value = normalize(sample);
                 if value.is_finite() {
                     *output += value * scale;
+                } else if reject_nonfinite {
+                    return None;
                 }
             }
         }
@@ -622,36 +637,33 @@ impl CoreAudioInputStream {
         scope: CaptureScope,
         ingress: Arc<AudioIngress>,
     ) -> Result<Self, AudioCaptureError> {
-        Self::process_tap(scope, ingress, None)
+        let tap = CoreAudioProcessTap::create(scope).map_err(tap_capture_error)?;
+        Self::process_tap(tap, ingress, None)
     }
 
-    /// Application-only tap for QA. Packet timestamps are seconds from the returned anchor.
+    /// Exact-process tap for QA. Packet timestamps are seconds from the returned anchor.
     pub fn start_qa_process_tap(
         pid: i32,
         bundle_id: String,
         ingress: Arc<AudioIngress>,
-    ) -> Result<(Self, QaAudioClockAnchor), AudioCaptureError> {
+    ) -> Result<(Self, QaAudioClockAnchor, QaAudioPlayer), AudioCaptureError> {
         let anchor = QaAudioClockAnchor::sample()?;
-        let tap = Self::process_tap(
-            CaptureScope::Application { pid, bundle_id },
-            ingress,
-            Some(HostClock::Qa(anchor)),
-        )?;
-        Ok((tap, anchor))
+        let tap = CoreAudioProcessTap::create_qa_application(pid, bundle_id)
+            .map_err(tap_capture_error)?;
+        let player = tap
+            .qa_player()
+            .cloned()
+            .ok_or(AudioCaptureError::NoApplication)?;
+        let capture = Self::process_tap(tap, ingress, Some(HostClock::Qa(anchor)))?;
+        Ok((capture, anchor, player))
     }
 
     fn process_tap(
-        scope: CaptureScope,
+        tap: CoreAudioProcessTap,
         ingress: Arc<AudioIngress>,
         clock: Option<HostClock>,
     ) -> Result<Self, AudioCaptureError> {
-        let tap = Arc::new(
-            CoreAudioProcessTap::create(scope).map_err(|error| match error {
-                AudioTapError::TargetNotRunning => AudioCaptureError::NoApplication,
-                AudioTapError::PermissionDenied(_) => AudioCaptureError::Denied,
-                other => AudioCaptureError::Configuration(other.to_string()),
-            })?,
-        );
+        let tap = Arc::new(tap);
         let tap_id = tap.tap_id();
         let format = read_format(tap_id, kAudioTapPropertyFormat)?;
         let device = create_tap_aggregate_device(tap.tap_uid())?;
@@ -804,8 +816,23 @@ impl CoreAudioInputStream {
             "destroy the QA audio callback",
         )?;
         self.io_proc_id = None;
+        if !self
+            .aggregate
+            .as_ref()
+            .is_some_and(|device| device._tap.scope_is_current())
+        {
+            return Err(AudioCaptureError::NoApplication);
+        }
         let _settled = self.context.scratch_mono.lock();
         Ok(self.context.ingress.drain_batch())
+    }
+}
+
+fn tap_capture_error(error: AudioTapError) -> AudioCaptureError {
+    match error {
+        AudioTapError::TargetNotRunning => AudioCaptureError::NoApplication,
+        AudioTapError::PermissionDenied(_) => AudioCaptureError::Denied,
+        other => AudioCaptureError::Configuration(other.to_string()),
     }
 }
 
@@ -970,13 +997,36 @@ mod tests {
         ];
         let float = |value: f32| value;
         assert_eq!(
-            unsafe { mix_buffers(&buffers, &mut output, float) },
+            unsafe { mix_buffers(&buffers, &mut output, false, float) },
             Some(2)
         );
         assert!((output[0] - 1.0 / 6.0).abs() < 1e-6);
         assert!((output[1] - 0.5).abs() < 1e-6);
         buffers[1].mDataByteSize = 4;
-        assert_eq!(unsafe { mix_buffers(&buffers, &mut output, float) }, None);
+        assert_eq!(
+            unsafe { mix_buffers(&buffers, &mut output, false, float) },
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_float_samples_fail_only_the_qa_mix() {
+        let mut samples = [0.5f32, f32::NAN];
+        let buffers = [AudioBuffer {
+            mNumberChannels: 1,
+            mDataByteSize: 8,
+            mData: samples.as_mut_ptr().cast(),
+        }];
+        let mut output = [0.0; 2];
+        assert_eq!(
+            unsafe { mix_buffers(&buffers, &mut output, false, |sample: f32| sample) },
+            Some(2)
+        );
+        assert_eq!(output, [0.5, 0.0]);
+        assert_eq!(
+            unsafe { mix_buffers(&buffers, &mut output, true, |sample: f32| sample) },
+            None
+        );
     }
 
     #[test]

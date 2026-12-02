@@ -11,8 +11,10 @@ use objc2_core_audio::{
 };
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{NSArray, NSNumber, NSString};
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr, OsStr};
 use std::mem::{size_of, MaybeUninit};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use thiserror::Error;
 
@@ -225,21 +227,10 @@ fn matching_processes(
 fn is_descendant_of(mut pid: i32, root: i32) -> bool {
     // Walk only plausible helper processes. Bound the walk even if the process table changes.
     for _ in 0..64 {
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let bytes = size_of::<libc::proc_bsdinfo>() as i32;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                bytes,
-            )
-        };
-        if read != bytes {
+        let Some(info) = process_info(pid) else {
             return false;
-        }
-        let parent = unsafe { info.assume_init() }.pbi_ppid as i32;
+        };
+        let parent = info.pbi_ppid as i32;
         if parent == root {
             return true;
         }
@@ -249,6 +240,100 @@ fn is_descendant_of(mut pid: i32, root: i32) -> bool {
         pid = parent;
     }
     false
+}
+
+fn process_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let bytes = size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    (read == bytes).then(|| unsafe { info.assume_init() })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QaAudioPlayer {
+    pub pid: i32,
+    pub bundle_id: String,
+    pub executable: PathBuf,
+    pub started_unix_micros: u64,
+}
+
+impl QaAudioPlayer {
+    fn read(pid: i32, bundle_id: &str) -> Option<Self> {
+        let before = process_info(pid)?;
+        let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let count = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if count <= 0 || count as usize > path.len() {
+            return None;
+        }
+        let path = CStr::from_bytes_until_nul(&path).ok()?;
+        let executable = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
+        executable.to_str()?;
+        let after = process_info(pid)?;
+        if !executable.is_absolute()
+            || before.pbi_start_tvsec == 0
+            || before.pbi_start_tvsec != after.pbi_start_tvsec
+            || before.pbi_start_tvusec != after.pbi_start_tvusec
+            || before.pbi_uid != after.pbi_uid
+            || before.pbi_uid != unsafe { libc::geteuid() }
+        {
+            return None;
+        }
+        Some(Self {
+            pid,
+            bundle_id: bundle_id.to_owned(),
+            executable,
+            started_unix_micros: before
+                .pbi_start_tvsec
+                .checked_mul(1_000_000)?
+                .checked_add(before.pbi_start_tvusec)?,
+        })
+    }
+
+    fn resolve(&self, processes: &[AudioProcessEntry]) -> Result<Vec<u32>, AudioTapError> {
+        let mut ids: Vec<_> = processes
+            .iter()
+            .filter(|entry| {
+                entry.pid == self.pid && entry.bundle_id == self.bundle_id && entry.object_id != 0
+            })
+            .map(|entry| entry.object_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Err(AudioTapError::TargetNotRunning);
+        }
+        Ok(ids)
+    }
+}
+
+#[test]
+fn qa_scope_requires_an_exact_player_audio_object() {
+    let player = QaAudioPlayer {
+        pid: 42,
+        bundle_id: "local.freely.capture-fixture".into(),
+        executable: PathBuf::from("/fixture"),
+        started_unix_micros: 1,
+    };
+    let helper = AudioProcessEntry {
+        object_id: 11,
+        pid: 43,
+        bundle_id: player.bundle_id.clone(),
+    };
+    assert!(player.resolve(std::slice::from_ref(&helper)).is_err());
+    let selected = AudioProcessEntry {
+        object_id: 13,
+        pid: 42,
+        bundle_id: player.bundle_id.clone(),
+    };
+    assert_eq!(player.resolve(&[helper, selected]).unwrap(), [13]);
 }
 
 fn own_objects(processes: &[AudioProcessEntry]) -> Vec<u32> {
@@ -272,14 +357,27 @@ pub struct CoreAudioProcessTap {
     included_objects: Vec<u32>,
     excluded_objects: Vec<u32>,
     application: Option<Retained<NSRunningApplication>>,
+    qa_player: Option<QaAudioPlayer>,
 }
 
 impl CoreAudioProcessTap {
     pub fn create(scope: CaptureScope) -> Result<Self, AudioTapError> {
-        autoreleasepool(|_| Self::create_in_pool(scope))
+        autoreleasepool(|_| Self::create_in_pool(scope, None))
     }
 
-    fn create_in_pool(scope: CaptureScope) -> Result<Self, AudioTapError> {
+    pub(crate) fn create_qa_application(
+        pid: i32,
+        bundle_id: String,
+    ) -> Result<Self, AudioTapError> {
+        let player = QaAudioPlayer::read(pid, &bundle_id).ok_or(AudioTapError::TargetNotRunning)?;
+        let scope = CaptureScope::Application { pid, bundle_id };
+        autoreleasepool(|_| Self::create_in_pool(scope, Some(player)))
+    }
+
+    fn create_in_pool(
+        scope: CaptureScope,
+        qa_player: Option<QaAudioPlayer>,
+    ) -> Result<Self, AudioTapError> {
         let own_pid = std::process::id() as i32;
         let application = match &scope {
             CaptureScope::Application { pid, bundle_id } => {
@@ -297,12 +395,19 @@ impl CoreAudioProcessTap {
             CaptureScope::AllSystemAudio => None,
         };
         let processes = list_audio_processes()?;
-        let (objects, global) = match &scope {
-            CaptureScope::Application { pid, bundle_id } => (
-                resolve_target_process_objects(&processes, *pid, bundle_id, own_pid)?,
-                false,
-            ),
-            CaptureScope::AllSystemAudio => (own_objects(&processes), true),
+        let (objects, global) = if let Some(player) = &qa_player {
+            if QaAudioPlayer::read(player.pid, &player.bundle_id).as_ref() != Some(player) {
+                return Err(AudioTapError::TargetNotRunning);
+            }
+            (player.resolve(&processes)?, false)
+        } else {
+            match &scope {
+                CaptureScope::Application { pid, bundle_id } => (
+                    resolve_target_process_objects(&processes, *pid, bundle_id, own_pid)?,
+                    false,
+                ),
+                CaptureScope::AllSystemAudio => (own_objects(&processes), true),
+            }
         };
         let nums: Vec<_> = objects.iter().copied().map(NSNumber::new_u32).collect();
         let refs: Vec<_> = nums.iter().map(|number| &**number).collect();
@@ -350,6 +455,7 @@ impl CoreAudioProcessTap {
             included_objects,
             excluded_objects,
             application,
+            qa_player,
         };
         tap.tap_uid = read_tap_uid(tap_id)
             .filter(|id| !id.is_empty())
@@ -373,10 +479,24 @@ impl CoreAudioProcessTap {
         &self.included_objects
     }
 
+    pub(crate) fn qa_player(&self) -> Option<&QaAudioPlayer> {
+        self.qa_player.as_ref()
+    }
+
     pub(crate) fn scope_is_current(&self) -> bool {
         let Ok(processes) = list_audio_processes() else {
             return false;
         };
+        if let Some(player) = &self.qa_player {
+            return self
+                .application
+                .as_ref()
+                .is_some_and(|app| !app.isTerminated())
+                && QaAudioPlayer::read(player.pid, &player.bundle_id).as_ref() == Some(player)
+                && player
+                    .resolve(&processes)
+                    .is_ok_and(|ids| ids == self.included_objects);
+        }
         match &self.scope {
             CaptureScope::Application { pid, bundle_id } => {
                 self.application

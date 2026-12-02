@@ -1,6 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use freely_audio::{AudioIngress, AudioIngressBatch, CapturedAudio};
 use freely_platform_mac::audio_capture::{CoreAudioInputStream, QaAudioClockAnchor};
+use freely_platform_mac::audio_tap::QaAudioPlayer;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -126,7 +127,7 @@ pub(super) fn record(pid: i32, bundle_id: String, seconds: u64, directory: &Path
     DirBuilder::new().mode(0o700).create(&directory)?;
 
     let ingress = Arc::new(AudioIngress::default());
-    let (stream, start) =
+    let (stream, start, player) =
         CoreAudioInputStream::start_qa_process_tap(pid, bundle_id, ingress.clone())?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     eprintln!("READY: recording audio from the selected CaptureFixture.");
@@ -161,7 +162,7 @@ pub(super) fn record(pid: i32, bundle_id: String, seconds: u64, directory: &Path
         "The QA audio evidence is incomplete or silent."
     );
 
-    write_capture(&directory, pid, recording, start, end)?;
+    write_capture(&directory, player, recording, start, end)?;
     println!("{}", directory.join(INDEX_NAME).display());
     Ok(())
 }
@@ -176,7 +177,7 @@ fn create_private(path: &Path) -> Result<File> {
 
 fn write_capture(
     directory: &Path,
-    pid: i32,
+    player: QaAudioPlayer,
     recording: Recording,
     start: QaAudioClockAnchor,
     end: QaAudioClockAnchor,
@@ -199,13 +200,17 @@ fn write_capture(
         "schemaVersion": 1,
         "clock": "macos_uptime_raw",
         "source": "coreaudio_application_tap",
-        "playerPid": pid,
-        "playerBundleId": FIXTURE_BUNDLE,
+        "playerPid": player.pid,
+        "playerBundleId": player.bundle_id,
+        "playerExecutable": player.executable,
+        "playerStartedUnixMicros": player.started_unix_micros,
         "format": "f32le_mono",
         "sampleRateHz": recording.sample_rate_hz,
         "sampleCount": recording.samples.len(),
         "startAnchor": start,
         "endAnchor": end,
+        "firstObservedSampleHostNs": recording.packets.first().map(|packet| packet.first_sample_host_ns),
+        "observedEndHostNs": recording.packets.last().map(|packet| packet.end_host_ns),
         "capture": {"path": PCM_NAME, "sha256": sha256},
         "packets": recording.packets,
     });
