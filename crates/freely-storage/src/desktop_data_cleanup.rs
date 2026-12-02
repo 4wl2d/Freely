@@ -1,10 +1,17 @@
 use crate::desktop_settings::{WINDOWS_PANEL_POSITION_FILE, WINDOWS_PANEL_POSITION_STAGING};
 use crate::PreferencesError;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, Metadata};
+use std::ffi::OsString;
+use std::fs;
+#[cfg(not(target_os = "macos"))]
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
+
+#[cfg(target_os = "macos")]
+#[path = "desktop_data_cleanup_macos.rs"]
+mod macos;
 
 pub const GROK_RUN_PROFILE_HEADER: &str = "---\nname: freely\ndescription: Freely meeting answers\npromptMode: full\nagentsMd: false\ndiscoverSkills: false\n---\n\n";
 pub const MAC_GROK_MANAGED_WORKSPACES_DIRECTORY: &str = ".freely-managed-v1";
@@ -30,7 +37,7 @@ const ROOT_FILES: &[&str] = &[
 /// Checks the Desktop path before the caller acquires the platform owner lease.
 /// A missing data directory is a valid starting point.
 pub fn validate_desktop_cleanup_root(root: &Path) -> Result<(), PreferencesError> {
-    check_root(root).map(|_| ())
+    CleanupRoot::open(root).map(|_| ())
 }
 
 /// Checks every owned path while the caller holds the platform owner lease.
@@ -43,7 +50,10 @@ pub fn validate_desktop_cleanup_files_excluding_grok_runs(
     root: &Path,
     excluded: &[Uuid],
 ) -> Result<(), PreferencesError> {
-    cleanup_plan(root, excluded).map(|_| ())
+    if let Some(root) = CleanupRoot::open(root)? {
+        cleanup_plan(&root, excluded)?;
+    }
+    Ok(())
 }
 
 /// Meeting exports must outlive installer replacements and transient CLI workspaces.
@@ -112,25 +122,11 @@ pub fn clear_desktop_files_excluding_grok_runs(
     root: &Path,
     excluded: &[Uuid],
 ) -> Result<(), PreferencesError> {
-    for (path, kind) in cleanup_plan(root, excluded)? {
-        if !check_root(root)? || !parents_present(root, &path)? {
-            continue;
-        }
-        let result = match kind {
-            EntryKind::File => fs::remove_file(path),
-            EntryKind::Directory => fs::remove_dir(path),
-        };
-        match result {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error)
-                if kind == EntryKind::Directory
-                    && error.kind() == io::ErrorKind::DirectoryNotEmpty =>
-            {
-                // A child export is kept in place with its original ancestors.
-            }
-            Err(_) => return Err(PreferencesError::StorageUnavailable),
-        }
+    let Some(root) = CleanupRoot::open(root)? else {
+        return Ok(());
+    };
+    for (path, entry) in cleanup_plan(&root, excluded)? {
+        root.remove(&path, entry)?;
     }
     Ok(())
 }
@@ -141,9 +137,17 @@ enum EntryKind {
     Directory,
 }
 
-type CleanupPlan = Vec<(PathBuf, EntryKind)>;
+#[derive(Clone, Copy)]
+struct Entry {
+    kind: EntryKind,
+    len: u64,
+    #[cfg(target_os = "macos")]
+    identity: macos::Identity,
+}
 
-fn check_root(root: &Path) -> Result<bool, PreferencesError> {
+type CleanupPlan = Vec<(PathBuf, Entry)>;
+
+fn cleanup_parent(root: &Path) -> Result<&Path, PreferencesError> {
     let parent = root.parent().ok_or(PreferencesError::StorageUnavailable)?;
     if !root.is_absolute()
         || root
@@ -154,9 +158,10 @@ fn check_root(root: &Path) -> Result<bool, PreferencesError> {
     {
         return Err(PreferencesError::StorageUnavailable);
     }
-    Ok(is_existing_directory(parent)? && is_existing_directory(root)?)
+    Ok(parent)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parents_present(root: &Path, path: &Path) -> Result<bool, PreferencesError> {
     let relative = path
         .strip_prefix(root)
@@ -166,80 +171,192 @@ fn parents_present(root: &Path, path: &Path) -> Result<bool, PreferencesError> {
     let mut directory = root.to_path_buf();
     for component in relative.components() {
         directory.push(component.as_os_str());
-        if !is_existing_directory(&directory)? {
+        if !is_directory(path_metadata(&directory)?)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn cleanup_plan(root: &Path, excluded_grok_runs: &[Uuid]) -> Result<CleanupPlan, PreferencesError> {
-    let mut plan = Vec::new();
-    if !check_root(root)? {
-        return Ok(plan);
+struct CleanupRoot<'a> {
+    path: &'a Path,
+    #[cfg(target_os = "macos")]
+    anchored: macos::Root,
+}
+
+impl<'a> CleanupRoot<'a> {
+    fn open(path: &'a Path) -> Result<Option<Self>, PreferencesError> {
+        let parent = cleanup_parent(path)?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(macos::Root::open(parent)
+                .map_err(|_| PreferencesError::StorageUnavailable)?
+                .map(|anchored| Self { path, anchored }))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let present =
+                is_directory(path_metadata(parent)?)? && is_directory(path_metadata(path)?)?;
+            Ok(present.then_some(Self { path }))
+        }
     }
 
-    for name in ROOT_FILES {
-        add_file(&mut plan, root.join(name))?;
+    #[cfg(target_os = "macos")]
+    fn relative<'p>(&self, path: &'p Path) -> Result<&'p Path, PreferencesError> {
+        path.strip_prefix(self.path)
+            .map_err(|_| PreferencesError::StorageUnavailable)
     }
-    for name in read_names(root)? {
+
+    fn metadata(&self, path: &Path) -> Result<Option<Entry>, PreferencesError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.anchored
+                .metadata(self.relative(path)?)
+                .map_err(|_| PreferencesError::StorageUnavailable)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            path_metadata(path)
+        }
+    }
+
+    fn is_directory(&self, path: &Path) -> Result<bool, PreferencesError> {
+        is_directory(self.metadata(path)?)
+    }
+
+    fn read_names(&self, path: &Path) -> Result<Vec<OsString>, PreferencesError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.anchored
+                .read_names(self.relative(path)?)
+                .map_err(|_| PreferencesError::StorageUnavailable)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::read_dir(path)
+                .map_err(|_| PreferencesError::StorageUnavailable)?
+                .map(|entry| {
+                    entry
+                        .map(|entry| entry.file_name())
+                        .map_err(|_| PreferencesError::StorageUnavailable)
+                })
+                .collect()
+        }
+    }
+
+    fn read_prefix(
+        &self,
+        path: &Path,
+        entry: Entry,
+        limit: usize,
+    ) -> Result<Vec<u8>, PreferencesError> {
+        #[cfg(target_os = "macos")]
+        let file = self.anchored.open_file(self.relative(path)?, entry);
+        #[cfg(not(target_os = "macos"))]
+        let file = {
+            let _ = entry;
+            fs::File::open(path)
+        };
+        let mut bytes = Vec::new();
+        file.and_then(|file| file.take(limit as u64).read_to_end(&mut bytes))
+            .map_err(|_| PreferencesError::StorageUnavailable)?;
+        Ok(bytes)
+    }
+
+    fn remove(&self, path: &Path, entry: Entry) -> Result<(), PreferencesError> {
+        #[cfg(target_os = "macos")]
+        let result = self.anchored.remove(self.relative(path)?, entry);
+        #[cfg(not(target_os = "macos"))]
+        let result = {
+            let parent = cleanup_parent(self.path)?;
+            if !is_directory(path_metadata(parent)?)?
+                || !is_directory(path_metadata(self.path)?)?
+                || !parents_present(self.path, path)?
+            {
+                return Ok(());
+            }
+            match entry.kind {
+                EntryKind::File => fs::remove_file(path),
+                EntryKind::Directory => fs::remove_dir(path),
+            }
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error)
+                if entry.kind == EntryKind::Directory
+                    && error.kind() == io::ErrorKind::DirectoryNotEmpty =>
+            {
+                // A child export is kept in place with its original ancestors.
+                Ok(())
+            }
+            Err(_) => Err(PreferencesError::StorageUnavailable),
+        }
+    }
+}
+
+fn cleanup_plan(
+    filesystem: &CleanupRoot<'_>,
+    excluded_grok_runs: &[Uuid],
+) -> Result<CleanupPlan, PreferencesError> {
+    let root = filesystem.path;
+    let mut plan = Vec::new();
+
+    for name in ROOT_FILES {
+        add_file(filesystem, &mut plan, root.join(name))?;
+    }
+    for name in filesystem.read_names(root)? {
         if name.to_str().is_some_and(is_display_share_staging) {
-            add_file(&mut plan, root.join(name))?;
+            add_file(filesystem, &mut plan, root.join(name))?;
         }
     }
 
     let shell = root.join("Shell");
-    if is_existing_directory(&shell)? {
+    if filesystem.is_directory(&shell)? {
         for name in ["shell-state.json", "shell-state.tmp"] {
-            add_file(&mut plan, shell.join(name))?;
+            add_file(filesystem, &mut plan, shell.join(name))?;
         }
     }
     let grok_account = root.join("GrokBuildAccount");
-    if is_existing_directory(&grok_account)? {
-        add_file(&mut plan, grok_account.join("auth.json"))?;
+    if filesystem.is_directory(&grok_account)? {
+        add_file(filesystem, &mut plan, grok_account.join("auth.json"))?;
     }
     let chatgpt = root.join("ChatGptPlan");
-    if is_existing_directory(&chatgpt)? {
-        for name in read_names(&chatgpt)? {
+    if filesystem.is_directory(&chatgpt)? {
+        for name in filesystem.read_names(&chatgpt)? {
             if name.to_str().is_some_and(is_chatgpt_record) {
-                add_file(&mut plan, chatgpt.join(name))?;
+                add_file(filesystem, &mut plan, chatgpt.join(name))?;
             }
         }
     }
 
     let models = root.join("Models");
-    if is_existing_directory(&models)? {
-        add_file(&mut plan, models.join("active-model"))?;
-        for name in read_names(&models)? {
+    if filesystem.is_directory(&models)? {
+        add_file(filesystem, &mut plan, models.join("active-model"))?;
+        for name in filesystem.read_names(&models)? {
             if name.to_str().is_some_and(is_desktop_model_directory) {
-                add_tree(&mut plan, models.join(name), TreeKind::Model)?;
+                add_tree(filesystem, &mut plan, models.join(name), TreeKind::Model)?;
             }
         }
     }
     let grok_runs = root.join("GrokRuns");
-    if is_existing_directory(&grok_runs)? {
-        for name in read_names(&grok_runs)? {
+    if filesystem.is_directory(&grok_runs)? {
+        for name in filesystem.read_names(&grok_runs)? {
             if name
                 .to_str()
                 .and_then(canonical_uuid)
                 .is_some_and(|id| !excluded_grok_runs.contains(&id))
             {
-                add_tree(&mut plan, grok_runs.join(name), TreeKind::GrokRun)?;
+                add_tree(
+                    filesystem,
+                    &mut plan,
+                    grok_runs.join(name),
+                    TreeKind::GrokRun,
+                )?;
             }
         }
     }
     Ok(plan)
-}
-
-fn read_names(path: &Path) -> Result<Vec<std::ffi::OsString>, PreferencesError> {
-    fs::read_dir(path)
-        .map_err(|_| PreferencesError::StorageUnavailable)?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.file_name())
-                .map_err(|_| PreferencesError::StorageUnavailable)
-        })
-        .collect()
 }
 
 fn is_display_share_staging(name: &str) -> bool {
@@ -303,34 +420,43 @@ fn canonical_uuid(text: &str) -> Option<Uuid> {
         .filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
 }
 
-fn metadata(path: &Path) -> Result<Option<Metadata>, PreferencesError> {
+#[cfg(not(target_os = "macos"))]
+fn path_metadata(path: &Path) -> Result<Option<Entry>, PreferencesError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
+        Ok(metadata) => Ok(Some(Entry {
+            kind: entry_kind(&metadata)?,
+            len: metadata.len(),
+        })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(PreferencesError::StorageUnavailable),
     }
 }
 
-fn is_existing_directory(path: &Path) -> Result<bool, PreferencesError> {
-    let Some(metadata) = metadata(path)? else {
+fn is_directory(entry: Option<Entry>) -> Result<bool, PreferencesError> {
+    let Some(entry) = entry else {
         return Ok(false);
     };
-    if entry_kind(&metadata)? != EntryKind::Directory {
+    if entry.kind != EntryKind::Directory {
         return Err(PreferencesError::StorageUnavailable);
     }
     Ok(true)
 }
 
-fn add_file(plan: &mut CleanupPlan, path: PathBuf) -> Result<(), PreferencesError> {
-    if let Some(metadata) = metadata(&path)? {
-        if entry_kind(&metadata)? != EntryKind::File {
+fn add_file(
+    filesystem: &CleanupRoot<'_>,
+    plan: &mut CleanupPlan,
+    path: PathBuf,
+) -> Result<(), PreferencesError> {
+    if let Some(entry) = filesystem.metadata(&path)? {
+        if entry.kind != EntryKind::File {
             return Err(PreferencesError::StorageUnavailable);
         }
-        plan.push((path, EntryKind::File));
+        plan.push((path, entry));
     }
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn entry_kind(metadata: &Metadata) -> Result<EntryKind, PreferencesError> {
     #[cfg(windows)]
     {
@@ -353,43 +479,47 @@ enum TreeKind {
     GrokRun,
 }
 
-fn add_tree(plan: &mut CleanupPlan, root: PathBuf, tree: TreeKind) -> Result<(), PreferencesError> {
+fn add_tree(
+    filesystem: &CleanupRoot<'_>,
+    plan: &mut CleanupPlan,
+    root: PathBuf,
+    tree: TreeKind,
+) -> Result<(), PreferencesError> {
     let mut pending = vec![root.clone()];
     let mut directories = Vec::new();
     while let Some(directory) = pending.pop() {
-        if !is_existing_directory(&directory)? {
+        let Some(entry) = filesystem.metadata(&directory)? else {
             continue;
+        };
+        if entry.kind != EntryKind::Directory {
+            return Err(PreferencesError::StorageUnavailable);
         }
-        for name in read_names(&directory)? {
+        for name in filesystem.read_names(&directory)? {
             let child = directory.join(name);
-            let Some(info) = metadata(&child)? else {
+            let Some(info) = filesystem.metadata(&child)? else {
                 continue;
             };
-            match entry_kind(&info)? {
+            match info.kind {
                 EntryKind::Directory => pending.push(child),
                 EntryKind::File => {
-                    if !is_saved_export(&child, &root, tree, &info)? {
-                        plan.push((child, EntryKind::File));
+                    if !is_saved_export(filesystem, &child, &root, tree, info)? {
+                        plan.push((child, info));
                     }
                 }
             }
         }
-        directories.push(directory);
+        directories.push((directory, entry));
     }
-    plan.extend(
-        directories
-            .into_iter()
-            .rev()
-            .map(|path| (path, EntryKind::Directory)),
-    );
+    plan.extend(directories.into_iter().rev());
     Ok(())
 }
 
 fn is_saved_export(
+    filesystem: &CleanupRoot<'_>,
     path: &Path,
     root: &Path,
     tree: TreeKind,
-    info: &Metadata,
+    entry: Entry,
 ) -> Result<bool, PreferencesError> {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
         return Ok(false);
@@ -408,25 +538,17 @@ fn is_saved_export(
                 }) =>
         {
             let header = GROK_RUN_PROFILE_HEADER.as_bytes();
-            Ok(read_prefix(path, header.len())? != header)
+            Ok(filesystem.read_prefix(path, entry, header.len())? != header)
         }
         TreeKind::Model
-            if relative == Path::new("tokens.txt") && info.len() == PARAKEET_VOCAB_BYTES as u64 =>
+            if relative == Path::new("tokens.txt") && entry.len == PARAKEET_VOCAB_BYTES as u64 =>
         {
-            let bytes = read_prefix(path, PARAKEET_VOCAB_BYTES + 1)?;
+            let bytes = filesystem.read_prefix(path, entry, PARAKEET_VOCAB_BYTES + 1)?;
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             Ok(digest != PARAKEET_VOCAB_SHA256)
         }
         _ => Ok(true),
     }
-}
-
-fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, PreferencesError> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(limit as u64).read_to_end(&mut bytes))
-        .map_err(|_| PreferencesError::StorageUnavailable)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]
