@@ -40,6 +40,12 @@ A paired local Clarify probe evaluated 36 responses across four English and Russ
 
 On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%. An older setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
 
+## Hosted first launch
+
+On `62a1b23`, the installed Windows x64 and ARM64 packages each opened the first-run client area on a fresh hosted profile. Both native jobs captured an identical 520 × 360 PNG with `PrintWindow` in client-only mode. The PNG SHA-256 is `dd56d9c73a1ffbd9cf5fc75e3aafa0672819302b3eb31252cc8d37b0b1b50105`. Both jobs subsequently failed ordinary Close. [Native run](https://github.com/4wl2d/Freely/actions/runs/46703264384)
+
+![Installed Freely on first launch in the Windows native CI run](assets/qa/windows-first-launch-62a1b23.png)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
