@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
 pub(super) type SharedControl = Rc<RefCell<DisplayShareControl>>;
 
@@ -82,6 +82,7 @@ pub(super) struct DisplayShareOwner {
     hidden_verified_at_ns: Option<u64>,
     hide_generation: u64,
     confirmation_generation: u64,
+    tray_withdrawal: Option<u64>,
     pub(super) confirming: bool,
     pub(super) notice: Option<PrivacyNotice>,
 }
@@ -116,6 +117,7 @@ impl DisplayShareOwner {
             hidden_verified_at_ns: None,
             hide_generation: 0,
             confirmation_generation: 0,
+            tray_withdrawal: None,
             confirming: false,
             notice,
         }
@@ -173,7 +175,10 @@ impl DisplayShareOwner {
     }
 
     fn enable_tray(&self) {
-        if self.mode() == DisplayShareMode::Inactive && self.privacy.has_owner_control() {
+        if self.mode() == DisplayShareMode::Inactive
+            && self.tray_withdrawal.is_none()
+            && self.privacy.has_owner_control()
+        {
             if let Some(tray) = self.tray() {
                 tray.enable();
             }
@@ -255,7 +260,7 @@ impl SetupWindow {
         if let Some(owner) = self
             .display_share
             .as_mut()
-            .filter(|owner| !owner.mode().is_hidden())
+            .filter(|owner| !owner.mode().is_hidden() && owner.tray_withdrawal.is_none())
         {
             if dialog_open {
                 owner.notice = Some(PrivacyNotice::NativeDialogOpen);
@@ -273,6 +278,7 @@ impl SetupWindow {
     pub(super) fn cancel_display_privacy(&mut self, cx: &mut Context<Self>) {
         if let Some(owner) = self.display_share.as_mut() {
             owner.confirming = false;
+            owner.tray_withdrawal = None;
             owner.enable_tray();
             cx.notify();
         }
@@ -284,7 +290,11 @@ impl SetupWindow {
             .desktop
             .as_ref()
             .is_some_and(|desktop| desktop.meeting.is_none() && !desktop.stopping);
-        let Some(owner) = self.display_share.as_mut().filter(|owner| owner.confirming) else {
+        let Some(owner) = self
+            .display_share
+            .as_mut()
+            .filter(|owner| owner.confirming && owner.tray_withdrawal.is_none())
+        else {
             return;
         };
         if dialog_open {
@@ -306,6 +316,7 @@ impl SetupWindow {
             tray.block();
             if !tray.withdrawn() {
                 let confirmation = owner.confirmation_generation;
+                owner.tray_withdrawal = Some(confirmation);
                 // Shell calls and menu cancellation may dispatch native messages.
                 // Finish them before persisting Active, outside the GPUI borrow.
                 cx.spawn(async move |view, cx| {
@@ -313,6 +324,8 @@ impl SetupWindow {
                         view.display_share.as_ref().is_some_and(|owner| {
                             owner.mode() == DisplayShareMode::Inactive
                                 && owner.confirmation_generation() == Some(confirmation)
+                                && owner.tray_withdrawal == Some(confirmation)
+                                && owner.guard.as_ref().is_some_and(RevealGuard::is_installed)
                                 && owner.tray().is_some_and(|live| Rc::ptr_eq(&live, &tray))
                         })
                     };
@@ -321,13 +334,26 @@ impl SetupWindow {
                     }
                     let withdrawn = tray.withdraw();
                     let _ = view.update(cx, |view, cx| {
-                        if current(view) {
-                            if withdrawn {
-                                view.begin_display_privacy(cx);
-                            } else if let Some(owner) = &mut view.display_share {
-                                owner.notice = Some(PrivacyNotice::NativeUnavailable);
-                                cx.notify();
+                        if !current(view) {
+                            return;
+                        }
+                        let Some(owner) = &mut view.display_share else {
+                            return;
+                        };
+                        owner.tray_withdrawal = None;
+                        if withdrawn {
+                            view.begin_display_privacy(cx);
+                        } else {
+                            owner.notice = Some(PrivacyNotice::NativeUnavailable);
+                            // This attempt ended without persisting Active. If Explorer
+                            // restarted during the attempt, it can now accept the icon
+                            // again so a later confirmation can delete it normally.
+                            if owner.hwnd.is_some_and(|hwnd| unsafe {
+                                IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                            }) {
+                                owner.enable_tray();
                             }
+                            cx.notify();
                         }
                     });
                 })

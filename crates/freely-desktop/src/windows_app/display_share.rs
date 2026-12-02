@@ -261,6 +261,10 @@ impl RevealGuard {
         self.state.tray.get().cloned()
     }
 
+    pub(super) fn is_installed(&self) -> bool {
+        self.state.installed.get()
+    }
+
     /// A retired window may await destruction on the GPUI foreground queue.
     /// Leave its native subclass blocked until it receives WM_NCDESTROY.
     pub(super) fn retire(mut self) {
