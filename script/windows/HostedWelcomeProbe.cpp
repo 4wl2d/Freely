@@ -151,14 +151,22 @@ int confirm_russian(IUIAutomation2* automation, IUIAutomationCondition* conditio
     return 30 + missing;
 }
 
-int read_welcome(HWND window, DWORD pid, HANDLE process) {
+ComPtr<IUIAutomation2> connect_automation() {
     ComPtr<IUIAutomation2> automation;
-    ComPtr<IUIAutomationCondition> condition;
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(automation.GetAddressOf()))) || !automation
         || FAILED(automation->put_ConnectionTimeout(1000))
         || FAILED(automation->put_TransactionTimeout(1000))
-        || FAILED(automation->put_AutoSetFocus(FALSE))
+        || FAILED(automation->put_AutoSetFocus(FALSE))) {
+        return {};
+    }
+    return automation;
+}
+
+int read_welcome(HWND window, DWORD pid, HANDLE process) {
+    auto automation = connect_automation();
+    ComPtr<IUIAutomationCondition> condition;
+    if (!automation
         || FAILED(automation->CreateTrueCondition(condition.GetAddressOf())) || !condition) {
         return 4;
     }
@@ -186,10 +194,142 @@ int read_welcome(HWND window, DWORD pid, HANDLE process) {
     return missing == 0 ? 5 : 10 + missing;
 }
 
+struct ActionTarget {
+    const wchar_t* name;
+    CONTROLTYPEID type;
+    bool invoke;
+    bool maximize = false;
+};
+
+ActionTarget action_target(std::wstring_view action) {
+    if (action == L"commit-welcome") {
+        return {L"Start with local transcription", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"start-meeting") {
+        return {L"Start meeting", UIA_ButtonControlTypeId, true, true};
+    }
+    if (action == L"confirm-speech") {
+        return {L"Agree and start meeting", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"confirm-end") {
+        return {L"End without saving", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"observe-recovering") {
+        return {L"Cloud transcription · Reconnecting audio…", UIA_StatusBarControlTypeId, false};
+    }
+    return {};
+}
+
+ComPtr<IUIAutomationCondition> exact_target_condition(IUIAutomation2* automation, ActionTarget target) {
+    VARIANT name{};
+    name.vt = VT_BSTR;
+    name.bstrVal = SysAllocString(target.name);
+    if (!name.bstrVal) {
+        return {};
+    }
+    ComPtr<IUIAutomationCondition> name_condition;
+    const auto name_result = automation->CreatePropertyCondition(
+        UIA_NamePropertyId, name, name_condition.GetAddressOf());
+    SysFreeString(name.bstrVal);
+
+    VARIANT type{};
+    type.vt = VT_I4;
+    type.lVal = target.type;
+    ComPtr<IUIAutomationCondition> type_condition;
+    ComPtr<IUIAutomationCondition> condition;
+    if (FAILED(name_result) || !name_condition
+        || FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type,
+            type_condition.GetAddressOf())) || !type_condition
+        || FAILED(automation->CreateAndCondition(name_condition.Get(), type_condition.Get(),
+            condition.GetAddressOf()))) {
+        return {};
+    }
+    return condition;
+}
+
+int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
+    const auto active_panel = [&] {
+        return matches_panel(window, pid, process) && !IsIconic(window)
+            && panel_is_active(window, pid);
+    };
+    auto automation = connect_automation();
+    auto condition = automation
+        ? exact_target_condition(automation.Get(), target)
+        : ComPtr<IUIAutomationCondition>{};
+    if (!condition) {
+        return 4;
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    bool requested_maximize = false;
+    do {
+        if (!matches_panel(window, pid, process)) {
+            return 3;
+        }
+        if (!active_panel()) {
+            Sleep(75);
+            continue;
+        }
+        if (target.maximize && !IsZoomed(window)) {
+            if (!requested_maximize && !ShowWindowAsync(window, SW_MAXIMIZE)) {
+                return 5;
+            }
+            requested_maximize = true;
+            Sleep(75);
+            continue;
+        }
+        ComPtr<IUIAutomationElement> root;
+        ComPtr<IUIAutomationElementArray> matches;
+        int owner = 0;
+        int count = 0;
+        if (SUCCEEDED(automation->ElementFromHandle(window, root.GetAddressOf())) && root
+            && SUCCEEDED(root->get_CurrentProcessId(&owner))) {
+            if (static_cast<DWORD>(owner) != pid) {
+                return 3;
+            }
+            if (SUCCEEDED(root->FindAll(TreeScope_Descendants, condition.Get(), matches.GetAddressOf()))
+                && matches && SUCCEEDED(matches->get_Length(&count))) {
+                if (count > 1) {
+                    return 6;
+                }
+                ComPtr<IUIAutomationElement> element;
+                if (count == 1 && SUCCEEDED(matches->GetElement(0, element.GetAddressOf())) && element
+                    && SUCCEEDED(element->get_CurrentProcessId(&owner))) {
+                    if (static_cast<DWORD>(owner) != pid || !active_panel()) {
+                        return 3;
+                    }
+                    if (Clock::now() >= deadline) {
+                        return 5;
+                    }
+                    if (!target.invoke) {
+                        return 0;
+                    }
+                    if (auto invoke = enabled_invoke(element.Get())) {
+                        if (!active_panel()) {
+                            return 3;
+                        }
+                        if (Clock::now() >= deadline) {
+                            return 5;
+                        }
+                        // The request may have reached the panel even on failure.
+                        return SUCCEEDED(invoke->Invoke()) ? 0 : 7;
+                    }
+                }
+            }
+        }
+        Sleep(75);
+    } while (Clock::now() < deadline);
+    return 5;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) {
+    if (argc != 3 && argc != 4) {
+        return 2;
+    }
+    const auto target = argc == 4 ? action_target(argv[3]) : ActionTarget{};
+    if (argc == 4 && !target.name) {
         return 2;
     }
     const auto window_arg = decimal(argv[1]);
@@ -207,7 +347,9 @@ int wmain(int argc, wchar_t** argv) {
     int result = 3;
     if (matches_panel(window, pid, process)) {
         if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-            result = read_welcome(window, pid, process);
+            result = target.name
+                ? probe_action(window, pid, process, target)
+                : read_welcome(window, pid, process);
             CoUninitialize();
         } else {
             result = 4;

@@ -383,6 +383,7 @@ jobs:
           $setupCapture = @{}
           if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
               $setupCapture.CaptureHostedSetup = $true
+              $setupCapture.VerifyHostedOwnedMeeting = $true
               $probeDirectory = Join-Path $env:RUNNER_TEMP "freely-welcome-$([guid]::NewGuid())"
               $probe = Join-Path $probeDirectory 'HostedWelcomeProbe.exe'
               $source = Join-Path $PWD 'script/windows/HostedWelcomeProbe.cpp'

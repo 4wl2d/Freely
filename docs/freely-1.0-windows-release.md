@@ -266,6 +266,16 @@ For direct-session comparison on a disposable QA profile, launch Freely with
 for owned-session acceptance. Earlier QA invocations with the value `1` still
 exercise the owned session.
 
+Hosted Windows CI launches the installed EXE without arguments and exercises
+Welcome, Start, speech consent, recovery from an unavailable application, and
+End. The fixture disables the microphone, supplies no application and uses a
+local no-auth speech route. Its receipt binds the native child to the panel,
+checks exit codes and the empty Job, and matches Start and End records for the
+same PID and session UUID. This is installed lifecycle evidence for an
+unavailable source. The hosted End action time includes UI Automation.
+Capture, transcription, provider requests and the product End latency gate
+require their own verification.
+
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
 **Resume** and export work as expected. Use **End** and verify the session

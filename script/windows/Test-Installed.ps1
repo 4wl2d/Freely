@@ -10,6 +10,7 @@ param(
     [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck,
     [Parameter(ParameterSetName = 'CleanInstall')][switch]$CaptureHostedSetup,
     [Parameter(ParameterSetName = 'CleanInstall')][string]$HostedWelcomeProbe,
+    [Parameter(ParameterSetName = 'CleanInstall')][switch]$VerifyHostedOwnedMeeting,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')][string]$PreviousMsi,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$PreviousVersion,
@@ -31,6 +32,10 @@ Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 
 $setupCaptureReport = $null
 $welcomeReport = $null
+$ownedMeetingReport = $null
+if ($VerifyHostedOwnedMeeting -and !$HostedWelcomeProbe) {
+    throw 'The hosted owned-meeting check requires the installed window probe.'
+}
 if ($CaptureHostedSetup -or $HostedWelcomeProbe) {
     if (!$VerifyHostedPanel -or $ResidentPanelCheck -cne 'Startup' -or
         $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
@@ -227,6 +232,17 @@ try {
             $residentReport = Join-Path $evidence "freely-$Architecture-resident-panel-$([guid]::NewGuid()).json"
             Invoke-FreelyResidentSmoke -Executable $app -Directory $evidence -Report $residentReport -Mode $ResidentPanelCheck @setupArguments
         }
+        if ($VerifyHostedOwnedMeeting) {
+            . (Join-Path $PSScriptRoot 'HostedOwnedMeetingSmoke.ps1')
+            $installedExe = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
+            if ($installedExe.Count -ne 1 -or $installedExe[0].sha256 -cnotmatch '^[0-9a-f]{64}$') {
+                throw 'Owned-meeting QA requires the exact executable hash in the MSI component inventory.'
+            }
+            $ownedMeetingReport = Join-Path $evidence "freely-$Architecture-owned-meeting-$([guid]::NewGuid()).json"
+            Invoke-FreelyHostedOwnedMeetingSmoke -Executable $app -ExeSha256 ($installedExe[0].sha256) `
+                -Directory $evidence -Probe $HostedWelcomeProbe -ProfileRoot $setupProfileRoot `
+                -ProfileExisted $setupProfileExisted -Report $ownedMeetingReport
+        }
     }
     finally {
         $env:PATH = $originalPath
@@ -257,6 +273,10 @@ try {
     }
     if ($welcomeReport) {
         $receipt.hostedWelcomeReport = Split-Path -Leaf $welcomeReport
+    }
+    if ($ownedMeetingReport) {
+        $receipt.hostedOwnedMeetingReport = Split-Path -Leaf $ownedMeetingReport
+        Write-Host "Installed Freely owned meeting proof: $ownedMeetingReport"
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }
