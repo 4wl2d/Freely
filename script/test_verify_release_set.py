@@ -92,6 +92,8 @@ class VerifyReleaseSetTests(unittest.TestCase):
                 "schemaVersion": 1, "architecture": architecture, "standardInteractiveUser": True,
                 "os": {"productType": 1, "build": "26200"}, "msiSha256": installer_hash,
                 "inventorySha256": digest(inventory), "exeSha256": exe_hash, "signatures": signatures,
+                "launchPid": 101, "panelPid": 101 if architecture == "arm64" else 102,
+                "nativeVisibleWindows": 1,
                 "close": {"launchExitCode": 0, "panelExitCode": 0, "remainingJobPids": []},
             }
         self.receipts[platform] = self.write_json(f"{platform}-native.json", native)
@@ -148,6 +150,32 @@ class VerifyReleaseSetTests(unittest.TestCase):
             self.verify()
         receipt["os"]["productType"] = 3
         self.write_json("windows-x64-native.json", receipt)
+        with self.assertRaisesRegex(ValueError, "native Windows 11 client"):
+            self.verify()
+
+    def test_windows_requires_positive_native_visibility_and_process_ids(self):
+        name = "windows-x64-native.json"
+        receipt = self.read_json(name)
+        for field, invalid in (
+            ("nativeVisibleWindows", 0), ("nativeVisibleWindows", True),
+            ("launchPid", 0), ("panelPid", -1),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.write_json(name, {**receipt, field: invalid})
+                with self.assertRaisesRegex(ValueError, "windows and both process IDs"):
+                    self.verify()
+
+        for field in ("nativeVisibleWindows", "launchPid", "panelPid"):
+            with self.subTest(missing=field):
+                self.write_json(name, {key: value for key, value in receipt.items() if key != field})
+                with self.assertRaisesRegex(ValueError, "windows and both process IDs"):
+                    self.verify()
+
+    def test_windows_close_exit_codes_must_be_integers(self):
+        name = "windows-x64-native.json"
+        receipt = self.read_json(name)
+        receipt["close"]["launchExitCode"] = False
+        self.write_json(name, receipt)
         with self.assertRaisesRegex(ValueError, "native Windows 11 client"):
             self.verify()
 

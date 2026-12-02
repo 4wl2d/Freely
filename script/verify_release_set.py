@@ -100,16 +100,29 @@ def verify_windows(platform, installer_name, package, raw_inventory, native_rece
     os = native_receipt.get("os", {})
     build = str(os.get("build", ""))
     close = native_receipt.get("close", {})
+    expected_integers = (
+        (native_receipt.get("schemaVersion"), 1),
+        (os.get("productType"), 1),
+        (close.get("launchExitCode"), 0),
+        (close.get("panelExitCode"), 0),
+    )
     require(
-        native_receipt.get("schemaVersion") == 1
+        all(type(value) is int and value == expected for value, expected in expected_integers)
         and native_receipt.get("architecture") == architecture
         and native_receipt.get("standardInteractiveUser") is True
-        and os.get("productType") == 1
         and re.fullmatch(r"[0-9]+", build) is not None
         and int(build) >= 26200
-        and close.get("launchExitCode") == close.get("panelExitCode") == 0
         and close.get("remainingJobPids") == [],
         "Expected the successful standard launch receipt from the native Windows 11 client",
+    )
+    launch_observations = (
+        native_receipt.get("nativeVisibleWindows"),
+        native_receipt.get("launchPid"),
+        native_receipt.get("panelPid"),
+    )
+    require(
+        all(type(value) is int and value > 0 for value in launch_observations),
+        "Windows native launch must report visible windows and both process IDs",
     )
     require(
         native_receipt.get("msiSha256") == package["installer"]["sha256"]
