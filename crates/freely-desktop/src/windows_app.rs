@@ -318,6 +318,13 @@ fn run(
     let outcome = Rc::new(RefCell::new(None));
     let launch_outcome = Rc::clone(&outcome);
     Application::new().run(move |cx| {
+        if close_trace::is_active() {
+            cx.on_app_quit(|_| {
+                close_trace::mark("gpui-app-quit");
+                std::future::ready(())
+            })
+            .detach();
+        }
         if !is_smoke {
             text_scale::observe(cx);
         }
@@ -340,6 +347,10 @@ fn run(
                 privacy.map(|privacy| DisplayShareOwner::attach(window, privacy, recovery));
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
             view.update(cx, |view, cx| {
+                if close_trace::is_active() {
+                    cx.on_release(|_, _| close_trace::mark("gpui-root-releasing"))
+                        .detach();
+                }
                 display_share_owner::listen(requests, keys, cx);
                 contrast::observe(window, cx);
                 view.translucent_backdrop = backdrop::supports_translucency(window);
@@ -349,25 +360,29 @@ fn run(
             // GPUI can release the root view during WM_DESTROY. Its native
             // callback still owns the adapter when AccessKit receives WM_NCDESTROY.
             let native_accessibility = view.read(cx).accessibility.clone();
-            let quit_queued = Cell::new(false);
             window.on_window_should_close(cx, move |window, cx| {
                 let _keep_accessibility = &native_accessibility;
-                if quit_queued.get() {
-                    return false;
-                }
-                close_trace::mark("gpui-close-decision-entered");
-                let allowed = weak
-                    .update(cx, |view, cx| view.may_close(window, cx))
-                    .unwrap_or(true);
-                if allowed {
-                    quit_queued.set(true);
-                    close_trace::mark("gpui-close-queued-quit");
-                    // On Windows, GPUI queues WM_QUIT on its foreground executor.
-                    // App teardown then runs after the native WM_CLOSE returns.
-                    cx.quit();
-                } else {
-                    close_trace::mark("gpui-close-vetoed");
-                }
+                // GPUI queues native window destruction after removing a window.
+                // Keep its message loop running so that destruction can complete.
+                let weak = weak.clone();
+                close_trace::mark("gpui-close-queued-removal");
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = cx.update(|window, cx| {
+                            close_trace::mark("gpui-close-decision-entered");
+                            let allowed = weak
+                                .update(cx, |view, cx| view.may_close(window, cx))
+                                .unwrap_or(true);
+                            if allowed {
+                                close_trace::mark("gpui-close-removing-window");
+                                window.remove_window();
+                            } else {
+                                close_trace::mark("gpui-close-vetoed");
+                            }
+                        });
+                        close_trace::mark("gpui-close-task-returned");
+                    })
+                    .detach();
                 false
             });
             view

@@ -59,6 +59,10 @@ pub(super) fn start_for_resident_smoke() {
     mark("resident-authenticated");
 }
 
+pub(super) fn is_active() -> bool {
+    TRACE.get().is_some()
+}
+
 pub(super) fn mark(stage: &'static str) {
     record(format_args!("{stage}"));
 }
