@@ -1,18 +1,16 @@
+pub(super) use super::grok_workspace::{GrokCleanupFailed, GrokWorkspace};
 use freely_desktop::grok_build::{DesktopGrokBuild, DesktopGrokBuildError};
 use freely_desktop::windows_session::MeetingAnswers;
 use freely_llm::{GrokBuildError, SharedRequestBudget};
 use freely_storage::DesktopSettings;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
@@ -29,10 +27,6 @@ pub(super) enum GrokStartFailure {
     Unavailable,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("The meeting stopped. Its temporary Grok Build files could not be removed.")]
-pub(super) struct GrokCleanupFailed;
-
 impl From<DesktopGrokBuildError> for GrokStartFailure {
     fn from(error: DesktopGrokBuildError) -> Self {
         match error {
@@ -45,68 +39,6 @@ impl From<DesktopGrokBuildError> for GrokStartFailure {
             }
             DesktopGrokBuildError::SelectionChanged => Self::SettingsChanged,
             _ => Self::Unavailable,
-        }
-    }
-}
-
-/// A directory dedicated to one exact meeting Job. The CLI creates its
-/// owner-only request directories inside it. The panel retires the workspace
-/// after the Job empties, including forced retirement.
-pub(super) struct GrokWorkspace {
-    id: Uuid,
-    path: PathBuf,
-    _root: File,
-}
-
-impl GrokWorkspace {
-    pub(super) fn create(directory: &Path) -> io::Result<Self> {
-        let root = directory.join("GrokRuns");
-        match fs::create_dir(&root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        // Omitting share-delete keeps the checked parent at this path until
-        // the owner has retired the meeting and removed its workspace.
-        let root = OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(root)?;
-        verify_directory_metadata(&root.metadata()?)?;
-        let id = Uuid::new_v4();
-        let path = workspace_path(directory, id);
-        fs::create_dir(&path)?;
-        Ok(Self {
-            id,
-            path,
-            _root: root,
-        })
-    }
-
-    pub(super) fn id(&self) -> Uuid {
-        self.id
-    }
-
-    pub(super) fn remove(self) -> Result<(), GrokCleanupFailed> {
-        self.remove_files().map_err(|_| {
-            tracing::warn!("Could not remove the temporary Grok Build meeting workspace.");
-            GrokCleanupFailed
-        })
-    }
-
-    fn remove_files(self) -> io::Result<()> {
-        let root = self.path.parent().ok_or(io::ErrorKind::InvalidData)?;
-        for path in [root, &self.path] {
-            match verify_directory(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        }
-        match fs::remove_dir_all(self.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
         }
     }
 }
@@ -167,17 +99,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let first = GrokWorkspace::create(directory.path()).unwrap();
         let second = GrokWorkspace::create(directory.path()).unwrap();
-        assert_eq!(first.path, workspace_path(directory.path(), first.id()));
+        let first_path = workspace_path(directory.path(), first.id());
+        let second_path = workspace_path(directory.path(), second.id());
         assert_ne!(first.id(), second.id());
         assert!(freely_storage::export_destination_is_managed(
             directory.path(),
-            &first.path.join("meeting.md"),
+            &first_path.join("meeting.md"),
         )
         .unwrap());
-        fs::write(first.path.join("request.json"), "fixture").unwrap();
-        let removed = first.path.clone();
+        fs::write(first_path.join("request.json"), "fixture").unwrap();
         first.remove().unwrap();
-        assert!(!removed.exists());
-        assert!(second.path.is_dir());
+        assert!(!first_path.exists());
+        assert!(second_path.is_dir());
     }
 }

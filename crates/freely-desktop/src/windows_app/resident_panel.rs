@@ -394,6 +394,7 @@ pub(super) fn show_after_unlock(directory: &Path, owner: DisplayShareStore) -> R
 
 fn run(directory: &Path, owner: DisplayShareStore, startup: Startup) -> Result<()> {
     close_trace::mark("owner-profile-lease-acquired");
+    super::session::grok_workspace::reclaim(directory, None);
     let executable = std::env::current_exe()?.canonicalize()?;
     let _image = std::fs::OpenOptions::new()
         .read(true)
@@ -488,6 +489,7 @@ fn run(directory: &Path, owner: DisplayShareStore, startup: Startup) -> Result<(
                     if let Some(code) = panel.as_ref().and_then(ResidentPanel::finished) {
                         close_trace::panel_exit("owner-reaped", code);
                         let mut exited = panel.take().context("resident panel disappeared")?;
+                        super::session::grok_workspace::reclaim(directory, Some(exited.process.process_handle()));
                         control.store_mut().reload()?;
                         close_trace::mark("owner-profile-reloaded");
                         if exited.relay.is_none() {

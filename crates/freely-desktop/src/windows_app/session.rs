@@ -5,6 +5,7 @@ mod chatgpt_relay;
 pub(super) mod cloud_consent;
 pub(super) mod diagnostics;
 mod grok;
+pub(super) mod grok_workspace;
 pub(super) mod isolated;
 mod observation;
 mod process;
