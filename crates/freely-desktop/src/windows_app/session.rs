@@ -51,6 +51,10 @@ impl Meeting {
         }
     }
 
+    pub(super) fn is_isolated(&self) -> bool {
+        matches!(&self.backend, MeetingBackend::Isolated(_))
+    }
+
     pub(super) fn start(
         capture: Arc<dyn AudioCaptureBackend>,
         engine: Arc<dyn SpeechEngine>,

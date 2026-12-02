@@ -15,9 +15,9 @@ use freely_app::{
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
 use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase};
 use freely_llm::{
-    desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoring,
-    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider, LlmProviding,
-    SharedRequestBudget,
+    desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoreError,
+    CredentialStoring, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider,
+    LlmProviding, SharedRequestBudget,
 };
 use freely_storage::{
     ApiAnswerSettings, AppPreferences, CustomAnswerSettings, LocalAnswerSettings,
@@ -53,6 +53,10 @@ pub enum MeetingAnswers {
         local: Option<LocalAnswerSettings>,
         api: Option<ApiAnswerSettings>,
     },
+    PinnedApi {
+        connection: DesktopApiAnswerConnection,
+        settings: ApiAnswerSettings,
+    },
     ChatGpt {
         session: DesktopChatGptSession,
         budget: Arc<SharedRequestBudget>,
@@ -68,6 +72,16 @@ pub enum MeetingAnswers {
 }
 
 impl MeetingAnswers {
+    /// Load the selected credential while the session owns the settings writer.
+    pub fn pinned_api(settings: &ApiAnswerSettings) -> Result<Self> {
+        let vault = desktop_api_credential_store(settings);
+        let key = MeetingApiKey::load_from(vault.as_ref())?;
+        Ok(Self::PinnedApi {
+            connection: DesktopApiAnswerConnection::for_saved(settings, Arc::new(key)),
+            settings: settings.clone(),
+        })
+    }
+
     pub fn custom(settings: &CustomAnswerSettings) -> Result<Self> {
         let credential = desktop_custom_answer_credential_store(&settings.endpoint);
         let connection = if settings.endpoint.auth.credential_id().is_some() {
@@ -89,8 +103,36 @@ impl MeetingAnswers {
     pub fn has_answers(&self) -> bool {
         match self {
             Self::Desktop { local, api } => local.is_some() || api.is_some(),
-            Self::ChatGpt { .. } | Self::GrokBuild { .. } | Self::Custom { .. } => true,
+            Self::PinnedApi { .. }
+            | Self::ChatGpt { .. }
+            | Self::GrokBuild { .. }
+            | Self::Custom { .. } => true,
         }
+    }
+}
+
+struct MeetingApiKey(zeroize::Zeroizing<String>);
+
+impl MeetingApiKey {
+    fn load_from(vault: &dyn CredentialStoring) -> Result<Self> {
+        let key = vault
+            .load()?
+            .context("The saved API answer key is missing.")?;
+        Ok(Self(zeroize::Zeroizing::new(key)))
+    }
+}
+
+impl CredentialStoring for MeetingApiKey {
+    fn load(&self) -> Result<Option<String>, CredentialStoreError> {
+        Ok(Some(self.0.to_string()))
+    }
+
+    fn save(&self, _: &str) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::InvalidCredential)
+    }
+
+    fn delete(&self) -> Result<(), CredentialStoreError> {
+        Err(CredentialStoreError::InvalidCredential)
     }
 }
 
@@ -216,6 +258,14 @@ impl Meeting {
                     )
                 });
                 (desktop_answer_factory(local, api), screen, Arc::default())
+            }
+            MeetingAnswers::PinnedApi {
+                connection,
+                settings,
+            } => {
+                let screen = WindowsScreenContext::new(Some(&settings));
+                let provider = desktop_answer_factory(None, Some((connection, settings.model)));
+                (provider, screen, Arc::default())
             }
             MeetingAnswers::ChatGpt { session, budget } => {
                 let session = Arc::new(session);
@@ -419,6 +469,24 @@ mod tests {
     use std::pin::Pin;
     use std::time::Duration;
 
+    #[test]
+    fn meeting_api_key_does_not_reread_or_write_the_vault() {
+        let vault = freely_llm::InMemoryCredentialStore::default();
+        assert!(MeetingApiKey::load_from(&vault).is_err());
+        vault.save("fixture-original").unwrap();
+        let snapshot = MeetingApiKey::load_from(&vault).unwrap();
+        vault.save("fixture-replacement").unwrap();
+        assert!(snapshot.save("fixture-unexpected").is_err());
+        assert!(snapshot.delete().is_err());
+        assert_eq!(
+            snapshot.load().unwrap().as_deref(),
+            Some("fixture-original")
+        );
+        assert_eq!(
+            vault.load().unwrap().as_deref(),
+            Some("fixture-replacement")
+        );
+    }
     #[derive(Default)]
     struct TestCapture {
         microphone_running: AtomicBool,

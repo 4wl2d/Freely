@@ -227,12 +227,11 @@ with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
 works when launched with `--resident-panel`. Prepare Parakeet or an exact
 bundled multilingual Whisper model, choose the speech language, and select a
 meeting application, explicitly choose **All system audio**, or turn system
-audio off and keep the microphone enabled. Leave answers
-disconnected or verify an exact model on an Ollama, LM Studio or llama-server
-loopback connection. These configurations use the separate session process.
-Temporary notes and pinned facts are copied at Start through the authenticated
-channel and kept in meeting memory. The other meeting routes keep their
-ordinary execution path.
+audio off and keep the microphone enabled. Leave answers disconnected or
+verify an exact model on a loopback, named API-key or custom OpenAI-compatible
+connection. These configurations use the separate session process. Temporary
+notes and pinned facts are copied at Start through the authenticated channel
+and kept in meeting memory. Other answer routes use the ordinary execution path.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -271,8 +270,16 @@ those fields does not send them.
 Record network evidence separately when claiming that the full meeting stayed
 offline, since the selected server controls its own activity.
 
+With a verified named API-key or custom answer connection, repeat the text
+answer checks and confirm the child uses the selected model and recipient.
+The child opens the scoped credential under the settings writer after
+verifying the Start revision. The key stays in the child. Test a missing key
+after verification and confirm Start returns a connection error after the
+child exits. Custom connections send answers only on explicit request. Screen
+Context remains on the ordinary execution path.
+
 The separate session also supports a verified cloud transcription profile
-with transcription-only operation or a verified loopback answer model. Review
+with any of the answer connections listed above. Review
 the cloud audio prompt and explicitly approve the provider, model, region and
 sources for that meeting. The host passes the confirmation to the session via
 its private channel. The session resolves any required credential from

@@ -562,8 +562,8 @@ struct LiveMeeting {
 }
 
 impl LiveMeeting {
-    fn cloud_speech_start_failed(&self, status: &SessionStatusSlice) -> bool {
-        self.cloud_speech_active
+    fn isolated_start_failed(&self, status: &SessionStatusSlice) -> bool {
+        self.meeting.is_isolated()
             && status.phase == SessionPhase::Idle
             && status.session_id.is_none()
             && !status.capture_started
@@ -1461,9 +1461,8 @@ impl SetupWindow {
         let unchanged_custom = expected.custom_answer == selected.custom_answer;
         let bound_isolated_answer = isolated_requested
             && (session::isolated::eligible(expected) || session::isolated::eligible(&selected));
-        let unchanged_isolated_answer = !bound_isolated_answer
-            || (expected.local_answer == selected.local_answer
-                && expected.api_answer == selected.api_answer);
+        let unchanged_isolated_answer =
+            !bound_isolated_answer || expected.same_answer_routes(&selected);
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -1533,10 +1532,14 @@ impl SetupWindow {
                 return;
             }
         }
-        let answers = match prepared_plan {
-            Some(prepared) => prepared.answers,
-            None if desktop.settings.chatgpt_answer.is_some()
-                || desktop.settings.grok_build_answer.is_some() =>
+        let isolated_revision =
+            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings));
+        let answers = match (isolated_revision, prepared_plan) {
+            (Some(_), _) => None,
+            (None, Some(prepared)) => Some(prepared.answers),
+            (None, None)
+                if desktop.settings.chatgpt_answer.is_some()
+                    || desktop.settings.grok_build_answer.is_some() =>
             {
                 let Some(directory) = desktop.settings_store.file_path().parent() else {
                     desktop.error =
@@ -1552,12 +1555,12 @@ impl SetupWindow {
                 self.begin_plan_start(&runtime, directory, expected, consent, context, cx);
                 return;
             }
-            None if desktop.settings.custom_answer.is_some() => {
+            (None, None) if desktop.settings.custom_answer.is_some() => {
                 let Some(settings) = desktop.settings.custom_answer.as_ref() else {
                     return;
                 };
                 match MeetingAnswers::custom(settings) {
-                    Ok(answers) => answers,
+                    Ok(answers) => Some(answers),
                     Err(error) => {
                         desktop.error = Some(error.to_string());
                         cx.notify();
@@ -1565,13 +1568,11 @@ impl SetupWindow {
                     }
                 }
             }
-            None => MeetingAnswers::Desktop {
+            (None, None) => Some(MeetingAnswers::Desktop {
                 local: desktop.settings.local_answer.clone(),
                 api: desktop.settings.api_answer.clone(),
-            },
+            }),
         };
-        let isolated_revision =
-            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings));
         let (grant, isolated_speech) = match (
             desktop.settings.cloud_speech.as_ref(),
             consent,
@@ -1602,7 +1603,14 @@ impl SetupWindow {
             (None, None, None) => (None, None),
             _ => return,
         };
-        let has_answers = answers.has_answers();
+        let has_answers = answers.as_ref().map_or_else(
+            || {
+                desktop.settings.local_answer.is_some()
+                    || desktop.settings.api_answer.is_some()
+                    || desktop.settings.custom_answer.is_some()
+            },
+            MeetingAnswers::has_answers,
+        );
         let system_audio_name = audio
             .application_bundle_id
             .as_deref()
@@ -1618,60 +1626,62 @@ impl SetupWindow {
         {
             preferences.ai.automatic_answers = false;
         }
-        let mut settings_lock = Some(settings_lock);
-        let meeting = if let Some((revision, speech)) = isolated_revision.zip(isolated_speech) {
-            if !cloud_speech_active
-                && !desktop
-                    .local_model
-                    .is_ready_for(&desktop.settings.local_speech)
-            {
-                desktop.error = Some("Verify the selected local speech model.".into());
-                cx.notify();
-                return;
+        let meeting = match (isolated_revision.zip(isolated_speech), answers, grant) {
+            (Some((revision, speech)), None, None) => {
+                if !cloud_speech_active
+                    && !desktop
+                        .local_model
+                        .is_ready_for(&desktop.settings.local_speech)
+                {
+                    desktop.error = Some("Verify the selected local speech model.".into());
+                    cx.notify();
+                    return;
+                }
+                // The child acquires the same writer for its exact settings and
+                // scoped credential read. Release it before scheduling spawn.
+                drop(settings_lock);
+                Meeting::start_isolated(revision, speech, context, &desktop.runtime)
             }
-            // The child acquires the same writer for its exact settings and
-            // scoped credential read. Release it before scheduling spawn.
-            drop(settings_lock.take());
-            Meeting::start_isolated(revision, speech, context, &desktop.runtime)
-        } else if let Some(grant) = grant {
-            Meeting::start_cloud(
+            (None, Some(answers), Some(grant)) => Meeting::start_cloud(
                 capture,
                 preferences,
                 answers,
                 grant,
                 context,
                 &desktop.runtime,
-            )
-        } else {
-            let executable = match std::env::current_exe() {
-                Ok(path) => path,
-                Err(error) => {
-                    desktop.error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            };
-            let engine = match desktop.local_model.speech_engine(
-                &desktop.settings.local_speech,
-                &desktop.model_root,
-                &executable,
-                &preferences.audio.speech_language,
-            ) {
-                Ok(engine) => engine,
-                Err(error) => {
-                    desktop.error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            };
-            Meeting::start(
-                capture,
-                engine,
-                preferences,
-                answers,
-                context,
-                &desktop.runtime,
-            )
+            ),
+            (None, Some(answers), None) => {
+                let executable = match std::env::current_exe() {
+                    Ok(path) => path,
+                    Err(error) => {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                let engine = match desktop.local_model.speech_engine(
+                    &desktop.settings.local_speech,
+                    &desktop.model_root,
+                    &executable,
+                    &preferences.audio.speech_language,
+                ) {
+                    Ok(engine) => engine,
+                    Err(error) => {
+                        desktop.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                Meeting::start(
+                    capture,
+                    engine,
+                    preferences,
+                    answers,
+                    context,
+                    &desktop.runtime,
+                )
+            }
+            _ => return,
         };
         let meeting = match meeting {
             Ok(meeting) => meeting,
@@ -1751,7 +1761,7 @@ impl SetupWindow {
         if desktop
             .meeting
             .as_ref()
-            .is_some_and(|live| live.cloud_speech_start_failed(&live.status))
+            .is_some_and(|live| live.isolated_start_failed(&live.status))
         {
             self.end_meeting(cx);
             return;
@@ -1788,7 +1798,7 @@ impl SetupWindow {
                     if !std::sync::Weak::ptr_eq(&owner, &Arc::downgrade(&live.meeting)) {
                         return false;
                     }
-                    if live.cloud_speech_start_failed(&status) {
+                    if live.isolated_start_failed(&status) {
                         if !this.display_ui_hidden() {
                             window.resize(this.expanded_size);
                         }

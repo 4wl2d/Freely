@@ -1,7 +1,8 @@
 use super::build_speech_engine;
 use super::cloud_consent::SpeechStart;
 use super::observation::{
-    mark_disconnected, AnswerObservation, Observation, StatusObservation, TranscriptObservation,
+    mark_disconnected, AnswerObservation, Observation, PreparationFailure, StatusObservation,
+    TranscriptObservation,
 };
 use super::process;
 use super::revocation::RevocationEvent;
@@ -19,7 +20,6 @@ use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, SystemAudioScope,
 };
-use freely_stt::CloudSpeechError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -109,9 +109,7 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
     let cloud = settings.cloud_speech.is_some();
     let supported = settings.local_answer.as_ref().is_none_or(|local| {
         local_answer_origin(&local.endpoint).is_some() && valid_local_model_id(&local.model)
-    }) && settings.api_answer.is_none()
-        && settings.custom_answer.is_none()
-        && settings.chatgpt_answer.is_none()
+    }) && settings.chatgpt_answer.is_none()
         && settings.grok_build_answer.is_none()
         && (cloud
             || WHISPER_ENGINE_LINKED
@@ -290,7 +288,7 @@ impl IsolatedMeeting {
             .await
             .map_err(|_| UnconfirmedRetirement)?
             .map_err(|error| {
-                if error.is::<CloudSpeechError>() {
+                if error.is::<PreparationFailure>() {
                     error
                 } else {
                     anyhow!("The Windows meeting did not acknowledge a clean end.")
@@ -374,13 +372,13 @@ async fn supervise(
             publish_revoked(slices);
             Ok(())
         }
-        Ok(SessionCompletion::CloudSpeechPreparationFailed(error)) => {
+        Err(error) if error.is::<PreparationFailure>() => {
             force_and_confirm_retirement(&process).await;
             slices.session_status.send_replace(SessionStatusSlice {
                 error: Some(error.to_string()),
                 ..SessionStatusSlice::default()
             });
-            Err(error.into())
+            Err(error)
         }
         Err(error) => {
             mark_disconnected(slices);
@@ -396,7 +394,6 @@ async fn supervise(
 enum SessionCompletion {
     CancelledBeforeStart(Instant),
     RevokedBeforeStart,
-    CloudSpeechPreparationFailed(CloudSpeechError),
     Ended(StatusObservation),
 }
 
@@ -503,7 +500,7 @@ async fn run_owned(
             send_command(&mut writer, start).await?;
             read_cloud_preparation(&mut reader).await
         };
-        let failure = tokio::select! {
+        tokio::select! {
             biased;
             deadline = end_deadline(&mut ending) => {
                 return Ok(SessionCompletion::CancelledBeforeStart(deadline?));
@@ -513,9 +510,6 @@ async fn run_owned(
                 return Ok(SessionCompletion::RevokedBeforeStart);
             }
             prepared = timeout(CONNECT_GRACE, prepare) => prepared??,
-        };
-        if let Some(error) = failure {
-            return Ok(SessionCompletion::CloudSpeechPreparationFailed(error));
         }
         // Check again before sending the first capture-admission command.
         if revoking.borrow().is_some() {
@@ -592,8 +586,18 @@ async fn run_owned(
                 }
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
                 Observation::Answer(answer) => answer.apply(slices)?,
-                Observation::CloudSpeechPrepared | Observation::CloudSpeechPreparationFailed(_) => {
-                    return Err(anyhow!("Unexpected Windows cloud speech preparation."));
+                Observation::PreparationFailed(PreparationFailure::AnswerConnection) if !cloud => {
+                    let status = slices.session_status.borrow();
+                    ensure!(
+                        status.phase == SessionPhase::Preparing
+                            && status.session_id.is_none()
+                            && !status.capture_started,
+                        "Unexpected Windows answer preparation failure."
+                    );
+                    return Err(PreparationFailure::AnswerConnection.into());
+                }
+                Observation::CloudSpeechPrepared | Observation::PreparationFailed(_) => {
+                    return Err(anyhow!("Unexpected Windows meeting preparation receipt."));
                 }
                 Observation::Ended(status) => {
                     ensure!(
@@ -622,12 +626,10 @@ async fn send_command(writer: &mut (impl AsyncWrite + Unpin), command: Command) 
     Ok(())
 }
 
-async fn read_cloud_preparation(
-    reader: &mut (impl AsyncRead + Unpin),
-) -> Result<Option<CloudSpeechError>> {
+async fn read_cloud_preparation(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     match read_frame(reader, COMMAND_BYTES).await? {
-        Some(Observation::CloudSpeechPrepared) => Ok(None),
-        Some(Observation::CloudSpeechPreparationFailed(error)) => Ok(Some(error)),
+        Some(Observation::CloudSpeechPrepared) => Ok(()),
+        Some(Observation::PreparationFailed(error)) => Err(error.into()),
         _ => Err(anyhow!(
             "The Windows session did not prepare the confirmed speech route."
         )),
@@ -676,8 +678,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
 
         let directory = DesktopSettingsStore::default_directory()?;
         let store = DesktopSettingsStore::new(&directory);
-        // A cloud admission pins both the persisted revision and credential
-        // lookup under the same writer guard as the direct meeting path.
+        // Pin the persisted revision and all credential reads under the
+        // same writer guard as the direct meeting path.
         let cloud = matches!(speech, SpeechStart::ConfirmedCloud { .. });
         let revocation = match (cloud, revoke_handle) {
             (true, Some(handle)) => {
@@ -694,8 +696,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 ))
             }
         };
-        let settings_lock = cloud.then(|| store.open_writer()).transpose()?;
-        let (settings, actual_revision) = store.read_with_revision()?;
+        let settings_lock = store.open_writer()?;
+        let (mut settings, actual_revision) = store.read_with_revision()?;
         ensure!(
             actual_revision == Some(revision),
             "Windows meeting settings changed before start."
@@ -715,11 +717,15 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             }
         });
         let handle = Handle::current();
-        let has_answers = settings.local_answer.is_some();
-        let answers = MeetingAnswers::Desktop {
-            local: settings.local_answer,
-            api: None,
+        let answers = match prepare_answers(&mut settings) {
+            Ok(answers) => answers,
+            Err(failure) => {
+                drop(settings_lock);
+                send_preparation_failure(&mut writer, failure).await?;
+                return Ok(());
+            }
         };
+        let has_answers = answers.has_answers();
         let meeting = if let Some(route) = settings.cloud_speech.as_ref() {
             let event = Arc::clone(
                 revocation
@@ -736,15 +742,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 Ok(route) => route,
                 Err(error) => {
                     drop(settings_lock);
-                    timeout(
-                        CONTROL_GRACE,
-                        write_frame(
-                            &mut writer,
-                            &Observation::CloudSpeechPreparationFailed(error),
-                            COMMAND_BYTES,
-                        ),
-                    )
-                    .await??;
+                    send_preparation_failure(&mut writer, PreparationFailure::CloudSpeech(error))
+                        .await?;
                     return Ok(());
                 }
             };
@@ -767,6 +766,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 &handle,
             )?
         } else {
+            drop(settings_lock);
             let models_root = directory.join("Models");
             let installation =
                 ResolvedLocalSpeech::resolve_windows(&settings.local_speech, &models_root)?;
@@ -795,6 +795,38 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         )
         .await
     })
+}
+
+fn prepare_answers(
+    settings: &mut DesktopSettings,
+) -> std::result::Result<MeetingAnswers, PreparationFailure> {
+    if let Some(api) = &settings.api_answer {
+        MeetingAnswers::pinned_api(api).map_err(|_| PreparationFailure::AnswerConnection)
+    } else if let Some(custom) = &settings.custom_answer {
+        settings.preferences.ai.automatic_answers = false;
+        MeetingAnswers::custom(custom).map_err(|_| PreparationFailure::AnswerConnection)
+    } else {
+        Ok(MeetingAnswers::Desktop {
+            local: settings.local_answer.take(),
+            api: None,
+        })
+    }
+}
+
+async fn send_preparation_failure(
+    writer: &mut (impl AsyncWrite + Unpin),
+    failure: PreparationFailure,
+) -> Result<()> {
+    timeout(
+        CONTROL_GRACE,
+        write_frame(
+            writer,
+            &Observation::PreparationFailed(failure),
+            COMMAND_BYTES,
+        ),
+    )
+    .await??;
+    Ok(())
 }
 
 async fn run_meeting(
@@ -950,7 +982,11 @@ async fn publish(
 mod tests {
     use super::*;
     use crate::windows_app::meeting_context::MAX_CONTEXT_FIELD_BYTES;
-    use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
+    use freely_storage::{
+        ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, CustomAnswerEndpoint,
+        CustomAnswerSettings, LocalAnswerProfile, LocalAnswerSettings,
+    };
+    use freely_stt::CloudSpeechError;
 
     #[tokio::test]
     async fn end_supersedes_a_revocation_deadline_without_a_standalone_receipt() {
@@ -974,21 +1010,18 @@ mod tests {
     #[tokio::test]
     async fn owner_can_distinguish_a_failed_cloud_route_from_a_prepared_route() {
         let (mut child, mut owner) = tokio::io::duplex(COMMAND_BYTES + 16);
-        write_frame(
-            &mut child,
-            &Observation::CloudSpeechPreparationFailed(CloudSpeechError::Authentication),
-            COMMAND_BYTES,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            read_cloud_preparation(&mut owner).await.unwrap(),
-            Some(CloudSpeechError::Authentication)
-        );
+        for failure in [
+            PreparationFailure::CloudSpeech(CloudSpeechError::Authentication),
+            PreparationFailure::AnswerConnection,
+        ] {
+            send_preparation_failure(&mut child, failure).await.unwrap();
+            let error = read_cloud_preparation(&mut owner).await.unwrap_err();
+            assert_eq!(error.downcast_ref::<PreparationFailure>(), Some(&failure));
+        }
         write_frame(&mut child, &Observation::CloudSpeechPrepared, COMMAND_BYTES)
             .await
             .unwrap();
-        assert_eq!(read_cloud_preparation(&mut owner).await.unwrap(), None);
+        read_cloud_preparation(&mut owner).await.unwrap();
     }
 
     #[tokio::test]
@@ -1135,6 +1168,32 @@ mod tests {
             settings.local_answer = Some(local(endpoint));
             assert!(capture_scope(&settings).is_none());
         }
+    }
+
+    #[test]
+    fn the_child_admits_saved_api_and_custom_answers_without_starting_requests() {
+        let mut settings = DesktopSettings::default();
+        settings.preferences.audio.microphone_enabled = true;
+        settings.api_answer = Some(ApiAnswerSettings::new(
+            ApiAnswerProvider::OpenAi,
+            "fixture-model".into(),
+        ));
+        assert!(eligible(&settings));
+
+        let endpoint =
+            CustomAnswerEndpoint::new("http://127.0.0.1:9/v1", CustomAnswerAuth::None).unwrap();
+        settings
+            .select_custom_answer(Some(
+                CustomAnswerSettings::new(endpoint, "fixture-model".into()).unwrap(),
+            ))
+            .unwrap();
+        assert!(eligible(&settings));
+        settings.preferences.ai.automatic_answers = true;
+        assert!(matches!(
+            prepare_answers(&mut settings),
+            Ok(MeetingAnswers::Custom { .. })
+        ));
+        assert!(!settings.preferences.ai.automatic_answers);
     }
 
     #[tokio::test]

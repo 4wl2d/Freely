@@ -23,11 +23,19 @@ const MAX_ANSWER_TEXT_BYTES: usize = 128 * 1_024;
 #[derive(Serialize, Deserialize)]
 pub(super) enum Observation {
     CloudSpeechPrepared,
-    CloudSpeechPreparationFailed(CloudSpeechError),
+    PreparationFailed(PreparationFailure),
     Status(StatusObservation),
     Transcript(TranscriptObservation),
     Answer(AnswerObservation),
     Ended(StatusObservation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub(super) enum PreparationFailure {
+    #[error("{0}")]
+    CloudSpeech(CloudSpeechError),
+    #[error("Could not open the saved answer connection. Verify it and start again.")]
+    AnswerConnection,
 }
 
 #[derive(Serialize, Deserialize)]
