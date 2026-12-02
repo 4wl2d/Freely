@@ -46,6 +46,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const MIN_ROLLOVER_INTERVAL: Duration = Duration::from_secs(60);
 const SESSION_EXPIRED: u16 = 3008;
+const SESSION_RATE_LIMIT_REASON: &str = "Unauthorized Connection: Too many concurrent sessions";
 
 const FORCE_ENDPOINT: &str = r#"{"type":"ForceEndpoint"}"#;
 const TERMINATE: &str = r#"{"type":"Terminate"}"#;
@@ -331,7 +332,10 @@ async fn next_server_message(socket: &mut Socket) -> Result<ServerMessage, Cloud
     while let Some(message) = socket.next().await {
         match message.map_err(classify_socket_error)? {
             Message::Text(text) => match decode(&text)? {
-                ServerMessage::Error { error_code } => return Err(server_error(error_code)),
+                ServerMessage::Error {
+                    error_code,
+                    rate_limit_reason,
+                } => return Err(server_error(error_code, rate_limit_reason)),
                 message => return Ok(message),
             },
             Message::Ping(_) => socket.flush().await.map_err(classify_socket_error)?,
@@ -343,8 +347,9 @@ async fn next_server_message(socket: &mut Socket) -> Result<ServerMessage, Cloud
     Err(CloudSpeechError::Disconnected)
 }
 
-fn server_error(code: Option<u16>) -> CloudSpeechError {
+fn server_error(code: Option<u16>, rate_limit_reason: bool) -> CloudSpeechError {
     match code {
+        Some(1008) if rate_limit_reason => CloudSpeechError::RateLimited,
         Some(401 | 403 | 1008) => CloudSpeechError::Authentication,
         Some(429 | 3009) => CloudSpeechError::RateLimited,
         Some(1011..=1014 | 3005) => CloudSpeechError::Unavailable,
@@ -358,7 +363,10 @@ fn close_error(frame: Option<CloseFrame>) -> CloudSpeechError {
     frame.map_or(CloudSpeechError::Disconnected, |frame| {
         match u16::from(frame.code) {
             1000..=1001 => CloudSpeechError::Disconnected,
-            code => server_error(Some(code)),
+            code => server_error(
+                Some(code),
+                frame.reason.as_str() == SESSION_RATE_LIMIT_REASON,
+            ),
         }
     })
 }
@@ -619,10 +627,14 @@ async fn read_results(
                 }
                 ServerMessage::Error {
                     error_code: Some(SESSION_EXPIRED),
+                    ..
                 } => {
                     return Ok(ReceiveEnd::SessionExpired);
                 }
-                ServerMessage::Error { error_code } => return Err(server_error(error_code).into()),
+                ServerMessage::Error {
+                    error_code,
+                    rate_limit_reason,
+                } => return Err(server_error(error_code, rate_limit_reason).into()),
                 ServerMessage::Other => {}
                 _ => return Err(CloudSpeechError::Protocol.into()),
             },

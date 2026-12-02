@@ -1,7 +1,8 @@
+use super::SESSION_RATE_LIMIT_REASON;
 use freely_audio::StreamingSpeechSource;
 use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const CLOCK_TOLERANCE_SECONDS: f64 = 0.050;
@@ -21,9 +22,16 @@ pub(super) enum ServerMessage {
     },
     Error {
         error_code: Option<u16>,
+        #[serde(default, rename = "error", deserialize_with = "rate_limit_reason")]
+        rate_limit_reason: bool,
     },
     #[serde(other)]
     Other,
+}
+
+fn rate_limit_reason<'de, D: Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    // Retain only the protocol match, discarding the provider detail.
+    Ok(serde_json::Value::deserialize(input)?.as_str() == Some(SESSION_RATE_LIMIT_REASON))
 }
 
 #[derive(Deserialize)]

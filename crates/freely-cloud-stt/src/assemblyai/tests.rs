@@ -3,6 +3,7 @@ use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
+use freely_stt::CloudSpeechError;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -439,6 +440,88 @@ async fn connection_probe_checks_begin_and_terminates_without_audio() {
         .await
         .unwrap();
     within(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_documented_policy_violation_is_a_session_rate_limit() {
+    const RATE_REASON: &str = "Unauthorized Connection: Too many concurrent sessions";
+    let error_frame = |reason: Value| {
+        Message::Text(
+            json!({"type": "Error", "error_code": 1008, "error": reason})
+                .to_string()
+                .into(),
+        )
+    };
+    let close_frame = |reason: &'static str| {
+        Message::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: reason.into(),
+        }))
+    };
+    for (message, after_begin, expected) in [
+        (
+            error_frame(json!(RATE_REASON)),
+            false,
+            CloudSpeechError::RateLimited,
+        ),
+        (
+            error_frame(json!(RATE_REASON)),
+            true,
+            CloudSpeechError::RateLimited,
+        ),
+        (
+            close_frame(RATE_REASON),
+            false,
+            CloudSpeechError::RateLimited,
+        ),
+        (
+            close_frame("See Error message for details"),
+            false,
+            CloudSpeechError::Authentication,
+        ),
+        (
+            error_frame(json!("Unauthorized Connection: Invalid API key")),
+            false,
+            CloudSpeechError::Authentication,
+        ),
+        (
+            error_frame(json!(format!("{RATE_REASON}: private fixture detail"))),
+            false,
+            CloudSpeechError::Authentication,
+        ),
+        (
+            error_frame(json!({"private": "fixture detail"})),
+            false,
+            CloudSpeechError::Authentication,
+        ),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            if after_begin {
+                begin(&mut socket, MODEL).await;
+                audio_packet(&mut socket, [8192; 5]).await;
+            }
+            within(socket.send(message)).await.unwrap();
+            closed(&mut socket).await;
+            listener
+        });
+
+        let fixture = Fixture::new(address);
+        fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+        within(fixture.worker).await.unwrap();
+        let snapshot = fixture.pipeline.snapshot();
+        assert_eq!(snapshot.cloud_failure, Some(expected));
+        assert_eq!(snapshot.failure, Some(expected.to_string()));
+        assert!(!fixture.ingress.is_accepting());
+        let listener = within(server).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("adapter retried a rejected session"),
+            () = std::future::ready(()) => {}
+        }
+    }
 }
 
 #[tokio::test]
