@@ -312,8 +312,9 @@ jobs:
         shell: bash
         run: |
           work="$(mktemp -d "$RUNNER_TEMP/freely-preview-surfaces.XXXXXX")"
-          evidence="$RUNNER_TEMP/freely-macos-synthetic-surfaces"
-          mkdir -m 700 "$evidence" "$work/models"
+          evidence="$(mktemp -d "$RUNNER_TEMP/freely-macos-synthetic-surfaces.XXXXXX")"
+          mkdir -m 700 "$work/models"
+          printf 'evidence_dir=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
           # The synthetic suite owns a separate Preview bundle and a per-run profile.
           FREELY_SIGN_IDENTITY=- bash script/package_rust_preview.sh
           app="$PWD/dist/Freely Rust Preview.app"
@@ -326,61 +327,97 @@ jobs:
           status=0
           python3 Benchmarks/MacPreview/verify.py "$app" --suite fixture-snapshots \
             --fixture-model-cache "$work/models" --output "$report" || status=$?
-          if [[ -f "$report" ]]; then
-              cp "$report" "$evidence/receipt.json"
-          fi
-          if ((status != 0)); then exit "$status"; fi
-          # Only publish images the verifier accepted, never leftover captures
-          # from a failed state correlation, process check, or cleanup.
-          python3 - "$report" "$evidence" <<'PY'
+          archive_status=0
+          if [[ -f "$report" && ! -L "$report" ]]; then
+            # A later scene can fail after the verifier recorded earlier frames.
+            # Keep the receipt and check only its accepted image entries.
+            {
+              cp "$report" "$evidence/receipt.json" &&
+              python3 - "$report" "$evidence" "$status" <<'PY'
           import hashlib
           import json
-          import shutil
+          import struct
           import sys
+          import tempfile
           from pathlib import Path
 
           def require(condition, message):
               if not condition:
                   raise SystemExit(message)
 
-          report, output = (Path(value).resolve(strict=True) for value in sys.argv[1:])
+          def positive_integer(value):
+              return type(value) is int and value > 0
+
+          report, output = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
+          passed = int(sys.argv[3]) == 0
           receipt = json.loads(report.read_text())
           checks = receipt["checks"]
-          require(receipt["suite"] == "fixture-snapshots" and receipt["passed"] is True,
-                  "Synthetic surface suite did not pass")
-          require(checks["owned_process_cleanup"]["passed"] and checks["same_signed_release"]["passed"],
-                  "Preview cleanup or signing verification did not pass")
-          surface_check = checks["native_fixture_windows"]
-          require(surface_check["passed"], "Native window verification did not pass")
-          frames = surface_check["frames"]
-          require(set(frames) == {"meeting", "answer", "connection-error", "presentation"},
-                  "The fixture surface set is incomplete")
+          require(receipt["suite"] == "fixture-snapshots" and receipt["passed"] is passed,
+                  "Verifier exit and fixture receipt disagree")
+          require(all(checks.get(check, {}).get("passed") is True for check in
+                      ("signed_package", "launch", "owned_process_cleanup", "same_signed_release")),
+                  "Preview launch, cleanup or signing verification did not pass")
+          surface_check = checks.get("native_fixture_windows", {})
+          frames = surface_check.get("frames", {})
+          scenes = ("meeting", "answer", "presentation", "connection-error")
+          require(isinstance(frames, dict) and tuple(frames) == scenes[:len(frames)],
+                  "The fixture receipt does not list an expected sequence of verified scenes")
+          if passed:
+              require(surface_check.get("passed") is True and len(frames) == len(scenes),
+                      "The successful fixture surface set is incomplete")
+          else:
+              require(len(frames) < len(scenes), "The complete fixture run did not pass")
+
+          session_pid = surface_check.get("session_pid")
           images = report.with_name(report.stem + "-fixture-snapshots")
+          if frames:
+              require(positive_integer(session_pid) and images.is_dir() and not images.is_symlink(),
+                      "The fixture session or image directory cannot be identified")
           files = []
           for scene, frame in frames.items():
               png = images / (scene + ".png")
-              require(frame["scene"] == scene and frame["windowId"] > 0
-                      and frame["width"] > 0 and frame["height"] > 0,
+              require(frame["scene"] == scene and all(positive_integer(frame[key]) for key in
+                      ("windowId", "width", "height", "revision", "panel_pid", "window_pid")),
                       "The fixture receipt does not identify a native window")
+              require(frame["panel_pid"] != session_pid and frame["window_pid"] ==
+                      (session_pid if scene == "presentation" else frame["panel_pid"]),
+                      "The fixture window owner does not match its scene")
               require(Path(frame["path"]) == png and png.is_file() and not png.is_symlink(),
                       "The fixture receipt points outside the expected image set")
-              with png.open("rb") as reader:
-                  require(hashlib.file_digest(reader, "sha256").hexdigest() == frame["sha256"],
-                          "A fixture image changed after capture")
-              files.append(png)
-          for png in files:
-              shutil.copyfile(png, output / png.name)
+              image = png.read_bytes()
+              require(len(image) >= 24, "The fixture image is missing a PNG header")
+              signature, length, chunk, width, height = struct.unpack(">8sI4sII", image[:24])
+              require(signature == b"\x89PNG\r\n\x1a\n" and length == 13 and chunk == b"IHDR"
+                      and (width, height) == (frame["width"], frame["height"]),
+                      "The fixture PNG dimensions do not match its receipt")
+              require(hashlib.sha256(image).hexdigest() == frame["sha256"],
+                      "A fixture image changed after capture")
+              files.append((png.name, image))
+          with tempfile.TemporaryDirectory(dir=report.parent) as temporary:
+              staged = Path(temporary)
+              for name, image in files:
+                  (staged / name).write_bytes(image)
+              for name, _ in files:
+                  (staged / name).replace(output / name)
           PY
+            } || archive_status=$?
+          else
+            echo "No fixture receipt was produced."
+            archive_status=1
+          fi
+          if ((status != 0)); then exit "$status"; fi
+          exit "$archive_status"
 
       - name: Store macOS synthetic product surface evidence
         if: >-
           ${{ !cancelled() && matrix.runner == 'macos-26' &&
+              steps.macos-surface-fixture.outputs.evidence_dir != '' &&
               (steps.macos-surface-fixture.outcome == 'success' || steps.macos-surface-fixture.outcome == 'failure') }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freely-hosted-synthetic-surfaces-macos
-          path: ${{ runner.temp }}/freely-macos-synthetic-surfaces/
+          path: ${{ steps.macos-surface-fixture.outputs.evidence_dir }}
           if-no-files-found: ignore
 
       - name: Verify hosted unsigned MSI upgrade and profile retention
