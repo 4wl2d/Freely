@@ -79,6 +79,43 @@ def verify_candidate(app, dmg, expected, team):
     native("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
     verify_developer_id(app, team)
     native("/usr/sbin/spctl", "--assess", "--type", "execute", app)
+    return verify_installed_payload(app, dmg, expected)
+
+
+def verify_ad_hoc_package(app, dmg, expected):
+    require(digest(dmg) == expected, "The disk image does not match the expected SHA-256")
+    native("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+    helpers = app / "Contents/Helpers"
+    for bundle, identifier in (
+        (app, "local.freely.app"),
+        (helpers / "FreelyHost.app", "local.freely.app.host"),
+        (helpers / "FreelyPanel.app", "local.freely.app.panel"),
+        (helpers / "FreelySession.app", "local.freely.app.session"),
+    ):
+        details = native("/usr/bin/codesign", "--display", "--verbose=4", bundle).stderr.splitlines()
+        require("Signature=adhoc" in details and f"Identifier={identifier}" in details,
+                f"Expected the ad hoc Desktop code signature for {bundle.name}")
+    return verify_installed_payload(app, dmg, expected)
+
+
+def verify_ad_hoc_account(qa_name, protected_name):
+    import pwd
+
+    qa = pwd.getpwnam(qa_name)
+    protected = pwd.getpwnam(protected_name)
+    require(qa.pw_uid > 0 and protected.pw_uid > 0 and qa.pw_uid != protected.pw_uid,
+            "Provide separate non-root QA and protected accounts")
+    require(qa.pw_uid == os.getuid() == os.geteuid() == Path("/dev/console").stat().st_uid,
+            "Run the diagnostic from the logged-in QA account")
+    qa_home = Path(qa.pw_dir).resolve(strict=True)
+    protected_home = Path(protected.pw_dir).resolve(strict=True)
+    require(qa_home != protected_home and qa_home.stat().st_uid == qa.pw_uid
+            and Path.home().resolve(strict=True) == qa_home,
+            "Use the QA account's own home directory")
+    return {"qa_uid": qa.pw_uid, "protected_uid": protected.pw_uid}
+
+
+def verify_installed_payload(app, dmg, expected):
     for name in (
         "Contents/MacOS/Freely",
         "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost",
@@ -297,15 +334,19 @@ def measure(app, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path, help="installed Freely.app")
-    parser.add_argument("--dmg", required=True, type=Path, help="signed release candidate disk image")
+    parser.add_argument("--dmg", required=True, type=Path, help="matching disk image")
     parser.add_argument("--sha256", required=True, help="trusted expected disk image SHA-256")
-    parser.add_argument("--team", required=True, help="expected Developer ID team identifier")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--team", help="expected Developer ID team identifier")
+    mode.add_argument("--ad-hoc-qa", nargs=2, metavar=("QA_ACCOUNT", "PROTECTED_ACCOUNT"),
+                      help="ad hoc diagnostics in a separate macOS login")
     parser.add_argument("--output", required=True, type=Path, help="new report path")
     args = parser.parse_args()
     require(platform.system() == "Darwin" and platform.machine() == "arm64", "Run on native Apple Silicon macOS")
     require(int(platform.mac_ver()[0].split(".")[0]) >= 15, "Freely requires macOS 15 or later")
     require(re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256) is not None, "Expected a SHA-256 digest")
-    require(re.fullmatch(r"[A-Z0-9]{10}", args.team) is not None, "Expected a Developer ID team identifier")
+    if args.team is not None:
+        require(re.fullmatch(r"[A-Z0-9]{10}", args.team) is not None, "Expected a Developer ID team identifier")
     app = args.app.resolve(strict=True)
     dmg = args.dmg.resolve(strict=True)
     require(app.name == "Freely.app" and app.is_dir() and dmg.is_file(), "Expected the installed Freely app and DMG")
@@ -320,18 +361,28 @@ def main():
         "monotonic_clock": "CLOCK_MONOTONIC", "maximum_sample_lateness_ns": LATENESS_NS,
         "cycles": [], "passed": False,
     }
+    if args.ad_hoc_qa:
+        report.update(evidence_scope="ad_hoc_diagnostics", candidate_verified=False,
+                      diagnostic_artifact_verified=False, diagnostic_passed=False)
     with args.output.open("x", encoding="utf-8") as output:
         try:
             report["macos"] = native("/usr/bin/sw_vers").stdout.strip()
-            expected_inventory = verify_candidate(app, dmg, args.sha256.lower(), args.team)
-            report["candidate_verified"] = True
+            if args.ad_hoc_qa:
+                report.update(verify_ad_hoc_account(*args.ad_hoc_qa))
+                expected_inventory = verify_ad_hoc_package(app, dmg, args.sha256.lower())
+                report["diagnostic_artifact_verified"] = True
+                print("Ad hoc Desktop diagnostics. See diagnostic_passed in the report.", flush=True)
+            else:
+                expected_inventory = verify_candidate(app, dmg, args.sha256.lower(), args.team)
+                report["candidate_verified"] = True
             measure(app, report)
             require(bundle_inventory(app) == expected_inventory, "The installed app changed during the audit")
-            report["passed"] = len(report["cycles"]) == CYCLES and all(
+            measured = len(report["cycles"]) == CYCLES and all(
                 len(cycle["samples"]) == len(OFFSETS) and all(sample["passed"] for sample in cycle["samples"])
                 for cycle in report["cycles"]
             )
-            require(report["passed"], "A sample missed its checkpoint or exceeded 30 MiB RSS")
+            require(measured, "A sample missed its checkpoint or exceeded 30 MiB RSS")
+            report["diagnostic_passed" if args.ad_hoc_qa else "passed"] = True
         except (AuditError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
             report["error"] = str(error)
         finally:
@@ -340,7 +391,7 @@ def main():
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
-    return 0 if report["passed"] else 1
+    return 0 if report["passed"] or report.get("diagnostic_passed") else 1
 
 
 if __name__ == "__main__":

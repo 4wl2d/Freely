@@ -74,6 +74,17 @@ uv run --no-project python script/measure_macos_hidden_idle.py \
 
 In each of ten cycles, Start a meeting and wait until the microphone and meeting application have delivered text. Use **End** and wait for meeting preparation to return. Use ordinary **Hide** from the panel or the installed launcher’s `--hide` action. Keep Freely hidden until the observer records +2 s and +30 s, then Show it for the next cycle. The observer requires a real native capture, explicit End, clean session exit and a matching normal Hide acknowledgment. It keeps the same host identity throughout and includes its descendants and surviving helpers whose executable is in the installed bundle. Each observation records per-process RSS and the sum in bytes. Every sum must be at most 30 MiB. The host timestamps the clean panel reap on Darwin `CLOCK_MONOTONIC`. Both checkpoints use this timestamp, and the receipt records separately when the observer saw it. Each sample must complete within 125 ms of its checkpoint. Keep the receipt with the exact signed DMG and machine inventory.
 
+For a development-only check of an ad hoc Desktop build, log in to the separate QA account and use the same ten-cycle procedure. Supply the two local account names, the matching installed bundle and disk image, and the expected image SHA-256 from the build receipt.
+
+```sh
+kb run project-script -- script-script-measure-macos-hidden-idle \
+  --app "$qa_installed_app" --dmg "$ad_hoc_dmg" \
+  --sha256 "$expected_ad_hoc_sha256" \
+  --ad-hoc-qa "$qa_account" "$protected_account" --output "$new_diagnostic_report"
+```
+
+The observer verifies separate account ownership, ad hoc Desktop code signatures and matching bundle contents. A diagnostic success reports `diagnostic_passed: true` and exit zero. The release fields `candidate_verified` and `passed` are false.
+
 ## Windows ONNX memory measurement
 
 On a native Windows 11 x64 or ARM64 candidate machine, install Freely and verify the signed installer's SHA-256. Prepare the two 16 kHz little-endian mono f32 fixtures as `local.f32` and `remote.f32` in one directory. Complete the Parakeet model download in the installed app and close its meeting session. Use the `phase2_soak.exe` harness built from the same clean checkout and pinned Rust toolchain.
