@@ -23,6 +23,7 @@ use super::native::meeting_accessibility::{
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::{colors, scaled_length, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
+use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::welcome;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
@@ -1019,7 +1020,23 @@ impl PanelView {
                         row.child(tr("Screen context active", "Контекст экрана включён"))
                     }),
             );
-        panel_surface().child(strip)
+        panel_surface()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .h(px(COMPACT_DRAG_HEIGHT))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(rgb(colors().muted)),
+                    ),
+            )
+            .child(strip)
     }
 
     fn render_panel(&mut self, cx: &mut Context<Self>) -> Div {

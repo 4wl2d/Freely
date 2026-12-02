@@ -46,7 +46,13 @@ const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT a
 const TAB_KEY: u16 = 48;
 const MIN_WIDTH: f64 = 520.0;
 const MIN_EXPANDED_HEIGHT: f64 = 360.0;
-const COMPACT_HEIGHT: f64 = 112.0;
+const COMPACT_HEIGHT: f64 = 128.0;
+pub(super) const COMPACT_DRAG_HEIGHT: f32 = 16.0;
+
+struct PanelInputState {
+    editor_visible: Cell<bool>,
+    compact: Cell<bool>,
+}
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
@@ -60,7 +66,7 @@ pub struct NativePanel {
     speech_project: Option<Retained<NSTextField>>,
     meeting_context_editor: Option<MeetingContextEditor>,
     expanded_size: Cell<NSSize>,
-    editor_visible: Rc<Cell<bool>>,
+    input_state: Rc<PanelInputState>,
     previous_frontmost: Rc<Cell<Option<i32>>>,
     local_monitor: Retained<AnyObject>,
 }
@@ -150,7 +156,10 @@ impl NativePanel {
         });
 
         let previous_frontmost = Rc::new(Cell::new(None));
-        let editor_visible = Rc::new(Cell::new(true));
+        let input_state = Rc::new(PanelInputState {
+            editor_visible: Cell::new(true),
+            compact: Cell::new(false),
+        });
         remember_frontmost(&previous_frontmost);
         let local_monitor = install_local_monitor(
             &window,
@@ -166,7 +175,7 @@ impl NativePanel {
             meeting_context_editor.as_ref(),
             mtm,
             previous_frontmost.clone(),
-            editor_visible.clone(),
+            input_state.clone(),
             send,
         )
         .context("could not install panel input monitor")?;
@@ -182,7 +191,7 @@ impl NativePanel {
             speech_project,
             meeting_context_editor,
             expanded_size,
-            editor_visible,
+            input_state,
             previous_frontmost,
             local_monitor,
         })
@@ -252,7 +261,7 @@ impl NativePanel {
     }
 
     pub fn set_editor_visible(&self, visible: bool) {
-        self.editor_visible.set(visible);
+        self.input_state.editor_visible.set(visible);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
             scroll.setHidden(!visible);
         }
@@ -268,6 +277,7 @@ impl NativePanel {
     }
 
     pub(super) fn resize_meeting(&self, compact: bool, text_size_percent: u8) {
+        self.input_state.compact.set(false);
         let mut frame = self.window.frame();
         let top = frame.origin.y + frame.size.height;
         let min_height = if compact {
@@ -293,6 +303,7 @@ impl NativePanel {
         frame.origin.y = top - frame.size.height;
         self.window.setMinSize(NSSize::new(MIN_WIDTH, min_height));
         self.window.setFrame_display(frame, true);
+        self.input_state.compact.set(compact);
     }
 
     pub fn show_local_answer_endpoint(&self, visible: bool) {
@@ -516,6 +527,7 @@ impl NativePanel {
     }
 
     pub fn hide(&self) -> anyhow::Result<()> {
+        self.input_state.compact.set(false);
         if let Some(accessibility) = &self.accessibility {
             accessibility.clear();
         }
@@ -643,6 +655,14 @@ fn install_text_field(
     endpoint
 }
 
+fn compact_drag_hit(bounds: NSRect, point: NSPoint, flipped: bool) -> bool {
+    let x = point.x - bounds.origin.x;
+    let y = point.y - bounds.origin.y;
+    let top = if flipped { y } else { bounds.size.height - y };
+    (MARGIN..bounds.size.width - MARGIN).contains(&x)
+        && (MARGIN..MARGIN + f64::from(COMPACT_DRAG_HEIGHT)).contains(&top)
+}
+
 fn install_local_monitor(
     window: &NSWindow,
     gpui_view: &NSView,
@@ -650,7 +670,7 @@ fn install_local_monitor(
     meeting_context_editor: Option<&MeetingContextEditor>,
     mtm: MainThreadMarker,
     previous_frontmost: Rc<Cell<Option<i32>>>,
-    editor_visible: Rc<Cell<bool>>,
+    input_state: Rc<PanelInputState>,
     send: UnboundedSender<Message>,
 ) -> Option<Retained<AnyObject>> {
     let window = Weak::new(window);
@@ -669,8 +689,22 @@ fn install_local_monitor(
             return event.as_ptr();
         };
         if native.r#type() == NSEventType::LeftMouseDown {
+            if input_state.compact.get()
+                && window.isVisible()
+                && window.contentView().is_some_and(|content| {
+                    compact_drag_hit(
+                        content.bounds(),
+                        content.convertPoint_fromView(native.locationInWindow(), None),
+                        content.isFlipped(),
+                    )
+                })
+            {
+                // WindowServer handles the drag after the original mouse-down.
+                window.performWindowDragWithEvent(native);
+                return std::ptr::null_mut();
+            }
             remember_frontmost(&previous_frontmost);
-            if !editor_visible.get() {
+            if !input_state.editor_visible.get() {
                 let field = fields
                     .iter()
                     .filter_map(|(field, _)| field.as_ref().and_then(Weak::load))
@@ -796,4 +830,19 @@ fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_drag_region_stays_within_the_top_grip_for_both_view_coordinates() {
+        let bounds = NSRect::new(NSPoint::new(4.0, 7.0), NSSize::new(520.0, 128.0));
+        assert!(compact_drag_hit(bounds, NSPoint::new(200.0, 29.0), true));
+        assert!(compact_drag_hit(bounds, NSPoint::new(200.0, 113.0), false));
+        assert!(!compact_drag_hit(bounds, NSPoint::new(200.0, 53.0), true));
+        assert!(!compact_drag_hit(bounds, NSPoint::new(200.0, 89.0), false));
+        assert!(!compact_drag_hit(bounds, NSPoint::new(9.0, 29.0), true));
+    }
 }
