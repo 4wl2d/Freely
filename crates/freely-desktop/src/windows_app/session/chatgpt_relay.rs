@@ -1,20 +1,13 @@
 //! Private plan inference channel. The panel owns the authenticated provider
 //! and its durable renewal work; the meeting only sends text and control.
 
-mod client;
-mod frames;
-mod owner;
-#[cfg(test)]
-mod tests;
-
 use super::process::SessionProcess;
-use super::wire::{read_frame, write_frame};
 use crate::windows_app::display_share_control::{
     private_panel_listener, random_nonce, valid_nonce,
 };
 use crate::windows_app::panel_host::connect_host_process;
 use anyhow::{ensure, Result};
-use frames::{Reply, RESPONSE_BYTES};
+use freely_desktop::chatgpt_plan::relay;
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_llm::LlmProviding;
 use std::future::Future;
@@ -25,8 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, timeout_at, Instant};
 use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 
-pub(super) use client::PlanProxy;
-pub(super) use owner::PlanAdmission;
+pub(super) use freely_desktop::chatgpt_plan::relay::{PlanAdmission, PlanProxy};
 
 const PIPE_PREFIX: &str = r"\\.\pipe\Freely.Desktop.Plan.";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -52,11 +44,7 @@ impl PlanListener {
     /// meeting control channel and retains the exact meeting process and Job.
     async fn authenticate(mut self, process: &SessionProcess) -> Result<NamedPipeServer> {
         timeout(CONNECT_TIMEOUT, process.authenticate(&mut self.pipe)).await??;
-        timeout(
-            WRITE_TIMEOUT,
-            write_frame(&mut self.pipe, &Reply::Ready, RESPONSE_BYTES),
-        )
-        .await??;
+        timeout(WRITE_TIMEOUT, relay::write_ready(&mut self.pipe)).await??;
         Ok(self.pipe)
     }
 }
@@ -92,7 +80,7 @@ impl PlanOwner {
         let provider = Arc::clone(&self.provider);
         let admission = self.admission();
         self.task = Some(tokio::spawn(async move {
-            owner::serve(pipe, &admission, provider.as_ref()).await
+            relay::serve(pipe, &admission, provider.as_ref()).await
         }));
         Ok(())
     }
@@ -155,10 +143,7 @@ pub(super) async fn connect(nonce: &str, panel_pid: u32) -> Result<PlanProxy> {
     )
     .await??;
     ensure!(
-        matches!(
-            timeout(CONNECT_TIMEOUT, read_frame(&mut pipe, RESPONSE_BYTES)).await??,
-            Some(Reply::Ready)
-        ),
+        timeout(CONNECT_TIMEOUT, relay::read_ready(&mut pipe)).await??,
         "the private plan relay did not authenticate"
     );
     Ok(PlanProxy::start(pipe))

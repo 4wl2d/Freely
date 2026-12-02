@@ -1,6 +1,6 @@
-use super::super::wire::{read_frame, write_frame};
 use super::frames::{Reply, Request, TextRequest, REQUEST_BYTES, RESPONSE_BYTES};
 use super::WRITE_TIMEOUT;
+use crate::session_wire::{read_frame, write_frame};
 use anyhow::{ensure, Context, Result};
 use freely_llm::{ChatGptPlanError, LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest};
 use parking_lot::Mutex;
@@ -16,7 +16,7 @@ const STREAM_CAPACITY: usize = 256;
 
 /// The child can request one text stream and a drain. It cannot select a
 /// provider, submit credentials, or change the owner's account or model.
-pub(in crate::windows_app::session) struct PlanProxy {
+pub struct PlanProxy {
     starts: mpsc::Sender<Request>,
     control: Arc<Control>,
 }
@@ -48,7 +48,8 @@ enum Receipt {
 }
 
 impl PlanProxy {
-    pub(super) fn start(pipe: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+    /// Start reading messages after authenticating the relay and reading Ready.
+    pub fn start(pipe: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
         let (starts, queued) = mpsc::channel(1);
         let control = Arc::new(Control {
             state: Mutex::default(),

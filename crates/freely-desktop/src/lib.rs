@@ -24,6 +24,9 @@ pub mod macos_status_item;
 pub mod pending_settings;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod scene_trace;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[doc(hidden)]
+pub mod session_wire;
 pub mod updates;
 #[cfg(target_os = "windows")]
 pub mod windows_screen_context;

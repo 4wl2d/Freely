@@ -1,6 +1,6 @@
-use super::super::wire::{read_frame, write_frame};
 use super::frames::{Reply, Request, REQUEST_BYTES, RESPONSE_BYTES};
 use super::{owner, PlanAdmission, PlanProxy};
+use crate::session_wire::{read_frame, write_frame};
 use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, UploadAdmission};
 use parking_lot::Mutex;
 use std::future::{pending, Future};
@@ -13,6 +13,15 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn ready_keeps_the_original_named_pipe_frame() {
+    let expected = b"FWS\x01\x07\0\0\0\"ready\"";
+    let mut bytes = Vec::new();
+    super::write_ready(&mut bytes).await.unwrap();
+    assert_eq!(bytes.as_slice(), expected);
+    assert!(super::read_ready(&mut expected.as_slice()).await.unwrap());
+}
 
 fn text(session_id: Uuid) -> LlmRequest {
     LlmRequest::new(

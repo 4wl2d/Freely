@@ -1,8 +1,8 @@
-use super::super::wire::{read_frame, write_frame};
 use super::frames::{Event, Failure, Reply, Request, TextRequest, REQUEST_BYTES, RESPONSE_BYTES};
 use super::WRITE_TIMEOUT;
+use crate::chatgpt_plan::DesktopChatGptSession;
+use crate::session_wire::{read_frame, write_frame};
 use anyhow::{ensure, Context, Result};
-use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_llm::{
     ChatGptPlanError, LlmError, LlmEventStream, LlmProviding, LlmRequest, UploadAdmission,
 };
@@ -34,13 +34,13 @@ struct Retired;
 /// Owned by the panel, so a visible Stop or End never waits for a pipe write.
 /// Its lock orders cancellation against a poll that admits a provider request.
 #[derive(Default)]
-pub(in crate::windows_app::session) struct PlanAdmission {
+pub struct PlanAdmission {
     state: Mutex<State>,
     changed: watch::Sender<()>,
 }
 
 impl PlanAdmission {
-    pub(super) fn authorize(&self) -> Result<bool> {
+    pub fn authorize(&self) -> Result<bool> {
         let mut state = self.state.lock();
         if state.closed {
             return Ok(false);
@@ -50,7 +50,7 @@ impl PlanAdmission {
         Ok(true)
     }
 
-    pub(in crate::windows_app::session) fn stop(&self, id: Uuid) {
+    pub fn stop(&self, id: Uuid) {
         let mut state = self.state.lock();
         if !state.closed && state.active.is_none_or(|active| active == id) {
             state.stopped = Some(id);
@@ -58,7 +58,7 @@ impl PlanAdmission {
         }
     }
 
-    pub(in crate::windows_app::session) fn close(&self) {
+    pub fn close(&self) {
         self.state.lock().closed = true;
         self.changed.send_replace(());
     }

@@ -1,3 +1,4 @@
+pub mod relay;
 mod session;
 mod settings;
 #[cfg(test)]
