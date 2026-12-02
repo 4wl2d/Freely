@@ -80,6 +80,7 @@ pub(super) struct DisplayShareOwner {
     hidden_capture_end_tick: Option<u64>,
     hidden_verified_at_ns: Option<u64>,
     hide_generation: u64,
+    confirmation_generation: u64,
     pub(super) confirming: bool,
     pub(super) notice: Option<PrivacyNotice>,
 }
@@ -113,6 +114,7 @@ impl DisplayShareOwner {
             hidden_capture_end_tick: None,
             hidden_verified_at_ns: None,
             hide_generation: 0,
+            confirmation_generation: 0,
             confirming: false,
             notice,
         }
@@ -155,6 +157,10 @@ impl DisplayShareOwner {
         self.guard.is_some()
     }
 
+    pub(super) fn confirmation_generation(&self) -> Option<u64> {
+        self.confirming.then_some(self.confirmation_generation)
+    }
+
     pub(super) fn note_meeting_started(&mut self) {
         self.capture_end_tick = None;
     }
@@ -173,6 +179,29 @@ impl SetupWindow {
             .is_some_and(|owner| owner.mode().is_hidden())
     }
 
+    pub(super) fn primary_privacy_control_visible(&self) -> bool {
+        !self.display_ui_hidden()
+            && self.settings_window.is_none()
+            && self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| !owner.confirming)
+            && self.answer_setup.is_none()
+            && self.chatgpt_settings.is_none()
+            && self.grok_build_settings.is_none()
+            && self.speech_setup.is_none()
+            && self.speech_consent.is_none()
+            && self.hint_shortcut_editor.is_none()
+            && self.pending_plan_start.is_none()
+            && self.desktop.as_ref().is_some_and(|desktop| {
+                !desktop.stopping
+                    && desktop
+                        .meeting
+                        .as_ref()
+                        .is_none_or(|live| !live.is_compact() && !live.confirm_end)
+            })
+    }
+
     pub(super) fn confirm_display_privacy(&mut self, cx: &mut Context<Self>) {
         let dialog_open = self.native_dialog_open();
         if let Some(owner) = self
@@ -186,6 +215,7 @@ impl SetupWindow {
                 owner.notice = Some(PrivacyNotice::NativeUnavailable);
             } else if owner.guard.is_some() {
                 owner.notice = None;
+                owner.confirmation_generation = owner.confirmation_generation.wrapping_add(1);
                 owner.confirming = true;
             }
             cx.notify();

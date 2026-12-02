@@ -318,7 +318,9 @@ impl Render for SetupWindow {
                 "Close Freely Settings to continue meeting preparation.",
                 "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
             )),
-            (_, Some(owner), _, _) => render_display_share_confirmation(owner, style, cx),
+            (_, Some(owner), _, _) => {
+                render_display_share_confirmation(owner, accessibility.as_ref(), style, cx)
+            }
             (_, _, _, Some(live)) if compact => {
                 render_compact_meeting(live, accessibility.as_ref(), style, cx)
             }
@@ -337,37 +339,23 @@ impl Render for SetupWindow {
                 )
                 .child(style.muted("Speech is local by default. Capture is off.")),
         };
-        let privacy_action = !hidden
-            && self.settings_window.is_none()
-            && !compact
-            && !confirming_end
-            && confirmation.is_none()
-            && self.answer_setup.is_none()
-            && self.chatgpt_settings.is_none()
-            && self.grok_build_settings.is_none()
-            && self.speech_setup.is_none()
-            && self.speech_consent.is_none()
-            && self.hint_shortcut_editor.is_none()
-            && self.pending_plan_start.is_none()
-            && self
-                .desktop
-                .as_ref()
-                .is_some_and(|desktop| !desktop.stopping);
+        let privacy_action = self.primary_privacy_control_visible();
         let privacy_control = self
             .display_share
             .as_ref()
             .filter(|_| privacy_action)
             .map(|owner| {
                 div()
-                    .child(style.control(
+                    .child(style.setup_control(
                         cx,
+                        accessibility.as_ref(),
+                        AccessibilityTarget::PrepareDisplayPrivacy,
                         "display-privacy-confirm",
                         style.t(
                             "Hide Freely for full-display sharing",
                             "Скрыть Freely для показа всего экрана",
                         ),
                         false,
-                        SetupWindow::confirm_display_privacy,
                     ))
                     .when_some(owner.notice, |control, notice| {
                         control.child(style.muted(display_privacy_notice(style, notice)))
@@ -500,7 +488,7 @@ fn render_settings_window(
     ];
     let confirmation = view.display_share.as_ref().filter(|owner| owner.confirming);
     let content = if let Some(owner) = confirmation {
-        render_display_share_confirmation(owner, style, cx)
+        render_display_share_confirmation(owner, accessibility, style, cx)
     } else if let Some(editor) = &view.context_settings {
         context_settings::render(editor, style, cx)
     } else if let Some(editor) = &view.hint_shortcut_editor {
@@ -573,15 +561,16 @@ fn render_settings_window(
                 )),
             Section::Privacy => style
                 .box_()
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::PrepareDisplayPrivacy,
                     "settings-display-privacy",
                     style.t(
                         "Hide Freely for full-display sharing",
                         "Скрыть Freely при демонстрации всего экрана",
                     ),
                     false,
-                    SetupWindow::confirm_display_privacy,
                 ))
                 .when_some(
                     view.display_share.as_ref().and_then(|owner| owner.notice),
@@ -689,50 +678,83 @@ fn display_privacy_notice(style: Style, notice: PrivacyNotice) -> &'static str {
 
 fn render_display_share_confirmation(
     owner: &DisplayShareOwner,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
+    let title = style.t(
+        "Hide Freely for full-display sharing?",
+        "Скрыть Freely для показа всего экрана?",
+    );
+    let behaviour = style.t(
+        "Freely closes its Presentation and Settings windows and hides the panel. If a meeting is running, audio capture continues.",
+        "Freely закроет окна Presentation и настроек и скроет панель. Если идёт встреча, захват звука продолжится.",
+    );
+    let shortcuts = style.t(
+        "After sharing ends, press Ctrl+Alt+Shift+F8 to unlock, then Ctrl+Alt+Shift+F9 to show Freely.",
+        "После показа нажмите Ctrl+Alt+Shift+F8 для разблокировки, затем Ctrl+Alt+Shift+F9 для открытия Freely.",
+    );
+    let menu = style.t(
+        "You can also use Freely End Display Sharing and then Freely Show in the Start menu.",
+        "Также можно выбрать «Freely End Display Sharing», затем «Freely Show» в меню «Пуск».",
+    );
+    let notice = owner
+        .notice
+        .map(|notice| display_privacy_notice(style, notice));
     style
         .box_()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(style.t(
-            "Hide Freely for full-display sharing?",
-            "Скрыть Freely для показа всего экрана?",
-        )))
-        .child(style.muted(style.t(
-            "Freely closes its Presentation window and hides this panel. Your meeting keeps running.",
-            "Freely закроет окно Presentation и скроет панель. Встреча продолжится.",
-        )))
-        .when(owner.shortcuts_available(), |card| {
-            card.child(style.muted(style.t(
-                "After sharing ends, press Ctrl+Alt+Shift+F8 to unlock, then Ctrl+Alt+Shift+F9 to show Freely.",
-                "После показа нажмите Ctrl+Alt+Shift+F8 для разблокировки, затем Ctrl+Alt+Shift+F9 для открытия Freely.",
-            )))
-        })
-        .child(style.muted(style.t(
-            "You can also use Freely End Display Sharing and then Freely Show in the Start menu.",
-            "Также можно выбрать «Freely End Display Sharing», затем «Freely Show» в меню «Пуск».",
-        )))
-        .when_some(owner.notice, |card, notice| {
-            card.child(style.muted(display_privacy_notice(style, notice)))
-        })
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(style.muted(behaviour))
+                .when(owner.shortcuts_available(), |card| {
+                    card.child(style.muted(shortcuts))
+                })
+                .child(style.muted(menu))
+                .when_some(notice, |card, notice| card.child(style.muted(notice)))
+                .when_some(accessibility, |details, frame| {
+                    let label = [
+                        Some(title),
+                        Some(behaviour),
+                        owner.shortcuts_available().then_some(shortcuts),
+                        Some(menu),
+                        notice,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    details.child(frame.marker(
+                        AccessibilityTarget::DisplayPrivacyDisclosure,
+                        label,
+                        None,
+                    ))
+                }),
+        )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::BeginDisplayPrivacy,
                     "display-privacy-begin",
                     style.t("Hide Freely", "Скрыть Freely"),
                     true,
-                    SetupWindow::begin_display_privacy,
                 ))
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::CancelDisplayPrivacy,
                     "display-privacy-cancel",
                     style.t("Cancel", "Отмена"),
                     false,
-                    SetupWindow::cancel_display_privacy,
                 )),
         )
 }

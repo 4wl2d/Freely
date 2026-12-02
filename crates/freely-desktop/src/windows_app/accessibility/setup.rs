@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub(super) struct Scope {
     settings: DesktopSettings,
     page: Page,
+    prepare_display_privacy: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -20,6 +21,12 @@ enum Page {
     SpeechConsent {
         id: Uuid,
         matching_route: bool,
+    },
+    DisplayPrivacy {
+        window: WindowId,
+        generation: u64,
+        can_begin: bool,
+        in_settings: bool,
     },
     Preparation {
         model_action: Option<Target>,
@@ -84,9 +91,34 @@ fn model_action(desktop: &Desktop) -> Option<Target> {
 
 impl Scope {
     pub(super) fn settings_title(&self) -> Option<&'static str> {
-        matches!(self.page, Page::Settings { .. }).then(|| match self.settings.interface_language {
+        matches!(
+            self.page,
+            Page::Settings { .. }
+                | Page::DisplayPrivacy {
+                    in_settings: true,
+                    ..
+                }
+        )
+        .then_some(match self.settings.interface_language {
             InterfaceLanguage::English => "Freely Settings",
             InterfaceLanguage::Russian => "Настройки Freely",
+        })
+    }
+
+    pub(super) fn display_privacy(
+        view: &SetupWindow,
+        window: &Window,
+        generation: u64,
+    ) -> Option<Self> {
+        Some(Self {
+            settings: view.desktop.as_ref()?.settings.clone(),
+            page: Page::DisplayPrivacy {
+                window: Window::window_handle(window).window_id(),
+                generation,
+                can_begin: !view.native_dialog_open(),
+                in_settings: !view.primary_window(window),
+            },
+            prepare_display_privacy: false,
         })
     }
 
@@ -98,6 +130,8 @@ impl Scope {
         let audio = settings.section == Section::Audio;
         Some(Self {
             settings: desktop.settings.clone(),
+            prepare_display_privacy: settings.section == Section::Privacy
+                && view.settings_chrome_visible(),
             page: Page::Settings {
                 window: settings.handle.window_id(),
                 section: settings.section,
@@ -171,10 +205,14 @@ impl Scope {
         Some(Self {
             settings: desktop.settings.clone(),
             page,
+            prepare_display_privacy: view.primary_privacy_control_visible(),
         })
     }
 
     pub(super) fn allows(&self, target: Target) -> bool {
+        if target == Target::PrepareDisplayPrivacy {
+            return self.prepare_display_privacy;
+        }
         match (&self.page, target) {
             (
                 Page::Welcome(_),
@@ -184,6 +222,8 @@ impl Scope {
             (Page::SpeechConsent { matching_route, .. }, Target::ConfirmSpeechConsent) => {
                 *matching_route
             }
+            (Page::DisplayPrivacy { can_begin, .. }, Target::BeginDisplayPrivacy) => *can_begin,
+            (Page::DisplayPrivacy { .. }, Target::CancelDisplayPrivacy) => true,
             (
                 Page::Preparation { .. },
                 Target::Language | Target::ConnectAnswers | Target::OpenSettings,
@@ -246,6 +286,9 @@ pub(in crate::windows_app) fn invoke(
         Target::WelcomeConnectAnswers => view.finish_welcome(true, cx),
         Target::CancelSpeechConsent => view.cancel_speech_consent(cx),
         Target::ConfirmSpeechConsent => view.confirm_speech_start(window, cx),
+        Target::PrepareDisplayPrivacy => view.confirm_display_privacy(cx),
+        Target::BeginDisplayPrivacy => view.begin_display_privacy(cx),
+        Target::CancelDisplayPrivacy => view.cancel_display_privacy(cx),
         Target::OpenSettings => view.open_settings(cx),
         Target::CloseSettings => view.close_settings(cx),
         Target::Language => {
@@ -274,6 +317,19 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
+    pub(super) fn display_privacy_fixture(window: WindowId, generation: u64) -> Self {
+        Self {
+            settings: DesktopSettings::default(),
+            page: Page::DisplayPrivacy {
+                window,
+                generation,
+                can_begin: true,
+                in_settings: true,
+            },
+            prepare_display_privacy: false,
+        }
+    }
+
     pub(super) fn settings_fixture(
         window: WindowId,
         section: Section,
@@ -282,6 +338,7 @@ impl Scope {
     ) -> Self {
         Self {
             settings: DesktopSettings::default(),
+            prepare_display_privacy: section == Section::Privacy && can_navigate,
             page: Page::Settings {
                 window,
                 section,
@@ -297,6 +354,7 @@ impl Scope {
         Self {
             settings: DesktopSettings::default(),
             page: Page::SpeechConsent { id, matching_route },
+            prepare_display_privacy: false,
         }
     }
 
@@ -304,12 +362,14 @@ impl Scope {
         Self {
             settings: DesktopSettings::default(),
             page: Page::Welcome(language),
+            prepare_display_privacy: false,
         }
     }
 
     pub(super) fn fixture(download: Option<Arc<AtomicBool>>, can_start: bool) -> Self {
         Self {
             settings: DesktopSettings::default(),
+            prepare_display_privacy: false,
             page: Page::Preparation {
                 model_action: download.as_ref().map(|_| Target::CancelModel),
                 job: download.map(Download),

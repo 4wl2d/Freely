@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 30;
+const NODE_COUNT: usize = 34;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -55,6 +55,10 @@ pub(super) enum Target {
     SettingsInterface,
     SettingsPrivacy,
     SettingsDiagnostics,
+    PrepareDisplayPrivacy,
+    BeginDisplayPrivacy,
+    CancelDisplayPrivacy,
+    DisplayPrivacyDisclosure,
 }
 
 impl Target {
@@ -89,6 +93,10 @@ impl Target {
         Self::SettingsInterface,
         Self::SettingsPrivacy,
         Self::SettingsDiagnostics,
+        Self::PrepareDisplayPrivacy,
+        Self::BeginDisplayPrivacy,
+        Self::CancelDisplayPrivacy,
+        Self::DisplayPrivacyDisclosure,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -124,6 +132,9 @@ impl Target {
                     | Self::ConfirmSpeechConsent
                     | Self::OpenSettings
                     | Self::CloseSettings
+                    | Self::PrepareDisplayPrivacy
+                    | Self::BeginDisplayPrivacy
+                    | Self::CancelDisplayPrivacy
             )
     }
 
@@ -156,6 +167,7 @@ struct MeetingScope {
     session: Uuid,
     compact: bool,
     can_invoke: bool,
+    prepare_display_privacy: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -177,11 +189,24 @@ struct Sample {
     value: Option<String>,
 }
 
-#[derive(Default)]
 struct Published {
     scope: Option<Scope>,
     generation: u64,
     samples: [Option<Sample>; NODE_COUNT],
+}
+
+fn empty_samples() -> [Option<Sample>; NODE_COUNT] {
+    std::array::from_fn(|_| None)
+}
+
+impl Default for Published {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            generation: 0,
+            samples: empty_samples(),
+        }
+    }
 }
 
 impl Published {
@@ -224,9 +249,10 @@ impl Published {
                 let Some(sample) = sample else { continue };
                 let mut node = Node::new(match target {
                     Target::Status | Target::ModelStatus => Role::Status,
-                    Target::Answer | Target::WelcomeIntro | Target::SpeechConsentDisclosure => {
-                        Role::Label
-                    }
+                    Target::Answer
+                    | Target::WelcomeIntro
+                    | Target::SpeechConsentDisclosure
+                    | Target::DisplayPrivacyDisclosure => Role::Label,
                     _ => Role::Button,
                 });
                 node.set_label(sample.label.clone());
@@ -242,7 +268,11 @@ impl Published {
                 }
                 if target.action().is_some() || target.setup_button() {
                     if match scope {
-                        Scope::Meeting(scope) => scope.can_invoke && target.action().is_some(),
+                        Scope::Meeting(scope) => {
+                            scope.can_invoke && target.action().is_some()
+                                || (target == Target::PrepareDisplayPrivacy
+                                    && scope.prepare_display_privacy)
+                        }
                         Scope::Setup(scope) => scope.allows(target),
                     } {
                         // The Windows adapter exposes AccessKit Click as UIA Invoke.
@@ -272,6 +302,14 @@ impl Published {
             .find(|(item, sample)| sample.is_some() && item.id(self.generation) == target)?
             .0;
         match (self.scope.as_ref()?, current) {
+            (Scope::Meeting(previous), Scope::Meeting(current))
+                if item == Target::PrepareDisplayPrivacy
+                    && current.session == previous.session
+                    && current.prepare_display_privacy
+                    && previous.prepare_display_privacy =>
+            {
+                Some(Invocation::Setup(item))
+            }
             (Scope::Meeting(previous), Scope::Meeting(current))
                 if current.can_invoke
                     && previous.can_invoke
@@ -371,14 +409,15 @@ impl Bridge {
                             if !is_visible(bridge.hwnd) {
                                 return None;
                             }
-                            if matches!(scope, Scope::Setup(_))
+                            let action = bridge.published.borrow().invoke(target, &scope)?;
+                            if matches!(action, Invocation::Setup(_))
                                 && (!window.is_window_active()
                                     || bridge.published_revision.get()
                                         != bridge.frame_revision.get())
                             {
                                 return None;
                             }
-                            bridge.published.borrow().invoke(target, &scope)
+                            Some(action)
                         });
                         match action {
                             Some(Invocation::Meeting { compact: true, .. }) => {
@@ -411,7 +450,7 @@ impl Bridge {
 
     pub(super) fn retire(&self) {
         self.next_frame();
-        self.publish(None, Default::default());
+        self.publish(None, empty_samples());
     }
 
     pub(super) fn sync_visibility(&self) -> bool {
@@ -426,7 +465,7 @@ impl Bridge {
     fn publish(&self, scope: Option<Scope>, samples: [Option<Sample>; NODE_COUNT]) {
         self.published_revision.set(self.frame_revision.get());
         let (scope, samples) = if scope.is_some() && !is_visible(self.hwnd) {
-            (None, Default::default())
+            (None, empty_samples())
         } else {
             (scope, samples)
         };
@@ -460,12 +499,17 @@ impl SetupWindow {
     fn accessibility_scope(&self, window: &Window, cx: &Context<Self>) -> Option<Scope> {
         if self.display_ui_hidden()
             || self.hint_shortcut_editor.is_some()
-            || self
-                .display_share
-                .as_ref()
-                .is_some_and(|owner| owner.confirming)
+            || !self.settings_accepts_control(window)
         {
             return None;
+        }
+        if let Some(generation) = self
+            .display_share
+            .as_ref()
+            .and_then(|owner| owner.confirmation_generation())
+        {
+            return setup::Scope::display_privacy(self, window, generation)
+                .map(|scope| Scope::Setup(Box::new(scope)));
         }
         if let Some(settings) = self.settings_for_window(window) {
             return setup::Scope::settings(self, settings)
@@ -490,6 +534,7 @@ impl SetupWindow {
                     SessionPhase::Running | SessionPhase::Recovering
                 )
                 && !live.screen_control.blocks_questions(),
+            prepare_display_privacy: self.primary_privacy_control_visible(),
         }))
     }
 
@@ -499,7 +544,7 @@ impl SetupWindow {
             bridge: Rc::downgrade(bridge),
             revision: bridge.next_frame(),
             scope: self.accessibility_scope(window, cx),
-            samples: RefCell::new(Default::default()),
+            samples: RefCell::new(empty_samples()),
             scheduled: Cell::new(false),
         })))
     }
@@ -580,6 +625,7 @@ mod tests {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: true,
+            prepare_display_privacy: false,
         };
         let scope = Scope::Meeting(meeting);
         let invoke_hint = Some(Invocation::Meeting {
@@ -587,7 +633,7 @@ mod tests {
             action: QuickAction::Hint,
         });
         let hint = || {
-            let mut samples: [Option<Sample>; NODE_COUNT] = Default::default();
+            let mut samples = empty_samples();
             samples[Target::Hint as usize] = Some(Sample {
                 bounds: Rect::new(1., 2., 8., 9.),
                 label: "Hint".to_owned(),
@@ -604,7 +650,7 @@ mod tests {
             ..meeting
         });
         assert_eq!(published.invoke(action, &new_scope), None);
-        assert!(published.update(None, Default::default()));
+        assert!(published.update(None, empty_samples()));
         assert_eq!(published.tree().nodes.len(), 1);
         assert_eq!(published.invoke(action, &scope), None);
         assert!(published.update(Some(scope.clone()), hint()));
@@ -616,13 +662,39 @@ mod tests {
     }
 
     fn one_sample(target: Target, label: &str, bounds: Rect) -> [Option<Sample>; NODE_COUNT] {
-        let mut samples = <[Option<Sample>; NODE_COUNT]>::default();
+        let mut samples = empty_samples();
         samples[target as usize] = Some(Sample {
             bounds,
             label: label.to_owned(),
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn display_privacy_confirmation_requires_the_current_window_and_prompt() {
+        let privacy = |window, generation| {
+            Scope::Setup(Box::new(setup::Scope::display_privacy_fixture(
+                gpui::WindowId::from(window),
+                generation,
+            )))
+        };
+        let first = privacy(0x100000001u64, 1);
+        let renewed = privacy(0x100000001u64, 2);
+        let other_window = privacy(0x200000001u64, 1);
+        let mut published = Published::default();
+        let target = Target::BeginDisplayPrivacy;
+        published.update(
+            Some(first.clone()),
+            one_sample(target, "Hide Freely", Rect::new(2., 4., 36., 48.)),
+        );
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &first),
+            Some(Invocation::Setup(target))
+        );
+        assert_eq!(published.invoke(id, &renewed), None);
+        assert_eq!(published.invoke(id, &other_window), None);
     }
 
     #[test]
@@ -764,7 +836,7 @@ mod tests {
         assert_eq!(published.invoke(id, &blocked), None);
         assert_eq!(published.invoke(id, &ready), Some(Invocation::Setup(start)));
 
-        published.update(Some(ready.clone()), Default::default());
+        published.update(Some(ready.clone()), empty_samples());
         assert_eq!(published.invoke(id, &ready), None);
         published.update(Some(ready.clone()), samples());
         assert_eq!(published.invoke(id, &ready), None);
