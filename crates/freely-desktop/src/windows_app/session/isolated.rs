@@ -128,7 +128,7 @@ fn valid_question(question: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum CaptureScope<'a> {
     MicrophoneOnly,
-    Application(&'a str),
+    Application(Option<&'a str>),
     AllSystemAudio,
 }
 
@@ -153,10 +153,9 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
             .then_some(CaptureScope::MicrophoneOnly);
     }
     match audio.system_scope {
-        SystemAudioScope::Application => audio
-            .application_bundle_id
-            .as_deref()
-            .map(CaptureScope::Application),
+        SystemAudioScope::Application => Some(CaptureScope::Application(
+            audio.application_bundle_id.as_deref(),
+        )),
         SystemAudioScope::AllSystemAudio => Some(CaptureScope::AllSystemAudio),
     }
 }
@@ -1094,7 +1093,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         let capture = Arc::new(match scope {
             CaptureScope::MicrophoneOnly => NativeCapture::microphone_only(),
             CaptureScope::Application(application) => {
-                NativeCapture::selected_application_only(application.to_owned())?
+                NativeCapture::selected_application_only(application.map(str::to_owned))
             }
             CaptureScope::AllSystemAudio => {
                 let parent = ParentProcessExclusion::from_authenticated_parent(
@@ -1721,11 +1720,14 @@ mod tests {
         assert_eq!(capture_scope(&settings), Some(CaptureScope::MicrophoneOnly));
 
         settings.preferences.audio.system_audio_enabled = true;
-        assert!(capture_scope(&settings).is_none());
+        assert_eq!(
+            capture_scope(&settings),
+            Some(CaptureScope::Application(None))
+        );
         settings.preferences.audio.application_bundle_id = Some(r"C:\Apps\meeting.exe".into());
         assert_eq!(
             capture_scope(&settings),
-            Some(CaptureScope::Application(r"C:\Apps\meeting.exe"))
+            Some(CaptureScope::Application(Some(r"C:\Apps\meeting.exe")))
         );
 
         settings.preferences.audio.system_scope = SystemAudioScope::AllSystemAudio;

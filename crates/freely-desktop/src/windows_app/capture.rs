@@ -48,7 +48,7 @@ enum SystemCaptureAuthority {
     #[default]
     Direct,
     MicrophoneOnly,
-    Application(String),
+    Application(Option<String>),
     ExcludingParent(ParentProcessExclusion),
 }
 
@@ -60,19 +60,11 @@ impl NativeCapture {
         }
     }
 
-    pub(super) fn selected_application_only(
-        application_path: String,
-    ) -> Result<Self, AudioCaptureError> {
-        let selected = selected_executable_name(Path::new(&application_path))?;
-        let current = std::env::current_exe().map_err(|_| AudioCaptureError::NoApplication)?;
-        let own = selected_executable_name(&current)?;
-        if selected.eq_ignore_ascii_case(own) {
-            return Err(AudioCaptureError::NoApplication);
-        }
-        Ok(Self {
+    pub(super) fn selected_application_only(application_path: Option<String>) -> Self {
+        Self {
             system_authority: SystemCaptureAuthority::Application(application_path),
             ..Self::default()
-        })
+        }
     }
 
     pub(super) fn all_system_excluding_parent(parent: ParentProcessExclusion) -> Self {
@@ -89,9 +81,18 @@ impl NativeCapture {
                 Ok(())
             }
             (
-                SystemCaptureAuthority::Application(expected),
+                SystemCaptureAuthority::Application(Some(expected)),
                 SystemAudioSelection::Application { bundle_id },
-            ) if expected == bundle_id => Ok(()),
+            ) if expected == bundle_id => {
+                let selected = selected_executable_name(Path::new(bundle_id))?;
+                let current =
+                    std::env::current_exe().map_err(|_| AudioCaptureError::NoApplication)?;
+                let own = selected_executable_name(&current)?;
+                if selected.eq_ignore_ascii_case(own) {
+                    return Err(AudioCaptureError::NoApplication);
+                }
+                Ok(())
+            }
             _ => Err(AudioCaptureError::NoApplication),
         }
     }
@@ -388,8 +389,7 @@ mod tests {
         let expected = SystemAudioSelection::Application {
             bundle_id: application_path.to_owned(),
         };
-        let capture =
-            NativeCapture::selected_application_only(application_path.to_owned()).unwrap();
+        let capture = NativeCapture::selected_application_only(Some(application_path.to_owned()));
         assert!(capture.validate_system_selection(&expected).is_ok());
         assert_eq!(
             capture.validate_system_selection(&SystemAudioSelection::Application {
@@ -406,20 +406,28 @@ mod tests {
             .is_ok());
     }
 
-    #[test]
-    fn session_capture_rejects_own_image_and_relative_paths() {
+    #[tokio::test]
+    async fn invalid_owned_application_fails_when_system_capture_starts() {
         let own_image = std::env::current_exe()
             .unwrap()
             .into_os_string()
             .into_string()
             .unwrap();
-        assert!(matches!(
-            NativeCapture::selected_application_only(own_image),
-            Err(AudioCaptureError::NoApplication)
-        ));
-        assert!(matches!(
-            NativeCapture::selected_application_only("meeting.exe".to_owned()),
-            Err(AudioCaptureError::NoApplication)
-        ));
+        for (configured, requested) in [
+            (Some(own_image.clone()), own_image),
+            (Some("meeting.exe".to_owned()), "meeting.exe".to_owned()),
+            (None, r"C:\Apps\meeting.exe".to_owned()),
+        ] {
+            let capture = NativeCapture::selected_application_only(configured);
+            let result = capture
+                .start_system(
+                    SystemAudioSelection::Application {
+                        bundle_id: requested,
+                    },
+                    Arc::new(AudioIngress::default()),
+                )
+                .await;
+            assert_eq!(result, Err(AudioCaptureError::NoApplication));
+        }
     }
 }
