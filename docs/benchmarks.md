@@ -105,6 +105,35 @@ Use these images as Preview fixture evidence. Signed-package acceptance, physica
 
 The Presentation snapshot adds a single explicit fixture approval after the successful answer. The session helper draws a two-color in-memory source and fixed approved text using the native Freely Presentation window. Readback checks the owned session executable and exact titled window, both source colors and the approved text. Removing approval, activating full-display Hide or ending the session retires the fixture output. Use the result to inspect rendering and retain separate evidence for sender capture, approval UI and receiver visibility.
 
+## Review markers in recipient frames
+
+Use a separate Meet/Chrome, Zoom or Teams recipient and stage distinct synthetic phrases in the shared source, the private Freely panel and the approved answer. Put one marker on a single readable line. Record from the recipient side, then extract and hash full PNG or JPEG frames at the times selected for review. Keep the original recording, extracted frames, app/OS versions and notes about display mode and actions in a private QA directory. Include samples before and after full-display Hide and around approval or clearing of the Presentation answer, using one plan per recording timeline.
+
+Create a private `recipient-review.json` with `schemaVersion: 1`, a list of synthetic `markers` and the selected `frames`. This example shows the shared-source control, a private draft and an approved answer.
+
+```json
+{
+  "schemaVersion": 1,
+  "declaredRecordingSha256": "<64 lowercase hex digits>",
+  "markers": ["QA SOURCE RAVEN 4817", "QA PRIVATE MAPLE 3652", "QA APPROVED ORBIT 2904"],
+  "frames": [
+    {"phase":"full_display_before_hide","frameTimeNs":1000000000,"path":"before.png","sha256":"<frame hash>","expected":[0,1],"absent":[2]},
+    {"phase":"full_display_after_hide","frameTimeNs":4000000000,"path":"hidden.png","sha256":"<frame hash>","expected":[0],"absent":[1,2]},
+    {"phase":"presentation_after_approval","frameTimeNs":8000000000,"path":"presentation.png","sha256":"<frame hash>","expected":[0,2],"absent":[1]}
+  ]
+}
+```
+
+The other Presentation phases are `presentation_before_approval` and `presentation_after_clear`. Marker indices are zero-based. Each frame needs at least one expected positive control and a SHA-256 of its exact bytes. Frame paths resolve inside the plan directory. Use increasing frame times in nanoseconds relative to the recipient recording. The recording hash is optional. Recording provenance and extraction times are operator declarations bound to the plan hash.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run recipient-review \
+  --plan /absolute/private/recipient-review.json \
+  --output /absolute/private/new-recipient-report.json
+```
+
+On macOS the offline Vision checker verifies each frame hash, then checks the synthetic phrases. A forbidden marker is inconclusive if its OCR reading is ambiguous or any positive control in that frame is missing. The private receipt contains hashes, declared frame times and per-marker results. Exit 1 indicates failed or inconclusive sampled checks, and exit 2 indicates unusable evidence. Review the full recipient recording for incidental text and visual disclosure. Keep the overall privacy judgment and the actual Meet/Zoom/Teams operator observations in the acceptance record.
+
 ## Desktop scene timing
 
 For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. Each recording process creates a separate `scene-<pid>-<run-id>.jsonl`. Keep the exact candidate hash and fixture metadata alongside the trace.

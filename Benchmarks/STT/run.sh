@@ -51,6 +51,10 @@ case "$mode" in
     shift
     python3 visibility_review.py "$@"
     ;;
+  recipient-review)
+    shift
+    /usr/bin/swift "$STT_ROOT/../../script/review_recipient_frames.swift" "$@"
+    ;;
   release-russian-scripted)
     shift
     python3 prepare_release_russian_scripted.py "$@"
@@ -94,5 +98,5 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|answer-latency|transcript-latency|visibility-review|verify-release-soak|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|automatic-help|answer-latency|transcript-latency|visibility-review|verify-release-soak|recipient-review|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
 esac
