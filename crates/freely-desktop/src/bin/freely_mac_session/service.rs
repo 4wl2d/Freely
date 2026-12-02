@@ -37,8 +37,8 @@ use freely_llm::{
     desktop_api_keychain, desktop_custom_answer_keychain, mac_grok_receipts_clear,
     CredentialStoreError, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError,
     GrokBuildRuntime, GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest,
-    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget,
-    SubscriptionClientConfiguration, XaiConfiguration,
+    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
+    XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, protect_session_lock, read_application_preferences, DESKTOP_RELEASE,
