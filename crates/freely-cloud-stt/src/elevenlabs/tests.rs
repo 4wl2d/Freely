@@ -5,7 +5,7 @@ use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
 use freely_stt::CloudSpeechError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -343,6 +343,46 @@ async fn capture_gap_retires_the_previous_socket_and_sends_only_fresh_audio() {
     within(client.worker).await.unwrap();
     expect_disconnected(&mut second).await;
     assert!(client.pipeline.snapshot().cloud_failure.is_none());
+}
+
+#[tokio::test]
+async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = Client::start(listener.local_addr().unwrap());
+    client.offer(0.25, OFFSET);
+    let mut socket = accept_scribe(&listener).await;
+    start_session(&mut socket, MODEL).await;
+    expect_pcm(&mut socket, 8_192).await;
+    partial(&mut socket, "Незавершённый фрагмент").await;
+    let Some(TranscriptEvent::Upsert(pending)) = within(client.events.recv()).await else {
+        panic!("expected a provisional transcript before the rate limit");
+    };
+
+    send_event(
+        &mut socket,
+        json!({"message_type": "rate_limited", "error": "Fixture-private provider details"}),
+    )
+    .await;
+    expect_disconnected(&mut socket).await;
+    within(client.worker).await.unwrap();
+
+    assert!(matches!(
+        client.events.try_recv().unwrap(),
+        TranscriptEvent::Retract { id, revision, .. } if id == pending.id && revision > pending.revision
+    ));
+    assert!(matches!(
+        client.events.try_recv().unwrap(),
+        TranscriptEvent::Gap(gap) if gap.cause == DiscontinuityCause::DecodingFailure
+    ));
+    assert!(client.events.try_recv().is_err());
+    let status = client.pipeline.snapshot();
+    assert_eq!(status.cloud_failure, Some(CloudSpeechError::RateLimited));
+    assert_eq!(
+        status.failure,
+        Some(CloudSpeechError::RateLimited.to_string())
+    );
+    assert!(!client.audio.is_accepting());
+    assert!(listener.accept().now_or_never().is_none());
 }
 
 #[tokio::test]

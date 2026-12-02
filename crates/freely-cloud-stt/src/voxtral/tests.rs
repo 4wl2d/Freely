@@ -6,7 +6,7 @@ use freely_core::{
     TranscriptSegment,
 };
 use freely_stt::CloudSpeechError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -330,6 +330,48 @@ async fn live_turn_keeps_its_identity_and_late_words_after_the_end_marker() {
         capture.stop().await;
     };
     within(async { tokio::join!(server, client) }).await;
+}
+
+#[tokio::test]
+async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut capture = Capture::start(listener.local_addr().unwrap());
+    capture.offer(0.25, CAPTURE_START);
+    let (mut socket, session) = accept_update(&listener, "rated-source").await;
+    acknowledge(&mut socket, session).await;
+    expect_pcm(&mut socket, 8_192).await;
+    send_event(
+        &mut socket,
+        json!({"type": "transcription.text.delta", "text": "Незавершённый фрагмент"}),
+    )
+    .await;
+    let pending = capture.next_partial().await;
+
+    send_event(
+        &mut socket,
+        json!({"type": "error", "error": {"code": 429, "message": "Fixture-private provider details"}}),
+    )
+    .await;
+    expect_disconnected(&mut socket).await;
+    within(capture.worker).await.unwrap();
+
+    assert!(matches!(
+        capture.events.try_recv().unwrap(),
+        TranscriptEvent::Retract { id, revision, .. } if id == pending.id && revision > pending.revision
+    ));
+    assert!(matches!(
+        capture.events.try_recv().unwrap(),
+        TranscriptEvent::Gap(gap) if gap.cause == DiscontinuityCause::DecodingFailure
+    ));
+    assert!(capture.events.try_recv().is_err());
+    let status = capture.pipeline.snapshot();
+    assert_eq!(status.cloud_failure, Some(CloudSpeechError::RateLimited));
+    assert_eq!(
+        status.failure,
+        Some(CloudSpeechError::RateLimited.to_string())
+    );
+    assert!(!capture.audio.is_accepting());
+    assert!(listener.accept().now_or_never().is_none());
 }
 
 #[tokio::test]
