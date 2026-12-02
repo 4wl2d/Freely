@@ -1,7 +1,9 @@
 //! Owns picker-granted pixels and revocable screen consent for one meeting.
 
+pub mod automatic;
 mod png;
 
+use self::automatic::OwnedAutomaticCapture;
 use freely_app::{
     CapturedVisualFrame, ScreenCapture, ScreenCaptureRequest, ScreenCapturing, ScreenSelection,
 };
@@ -135,6 +137,26 @@ impl ScreenSource for ReviewedSource {
     }
 }
 
+struct OwnedAutomaticSource(Arc<OwnedAutomaticCapture>);
+
+impl ScreenSource for OwnedAutomaticSource {
+    fn is_available(&self) -> bool {
+        self.0.is_available()
+    }
+
+    fn capture(&self, _crop: Option<ScreenCrop>, _admitted: ImageAdmission) -> CaptureFuture<'_> {
+        Box::pin(async { Err(ScreenCaptureError::SourceUnavailable) })
+    }
+}
+
+struct OwnedAutomaticApproval(Arc<OwnedAutomaticCapture>);
+
+impl Drop for OwnedAutomaticApproval {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[derive(Clone)]
 struct Selection {
     source: Arc<dyn ScreenSource>,
@@ -178,13 +200,14 @@ struct StagedPreview {
 enum Approval {
     OneFrame(StagedPreview),
     Automatic,
+    OwnedAutomatic(OwnedAutomaticApproval),
 }
 
 impl Approval {
     fn mode(&self) -> ScreenContextMode {
         match self {
             Self::OneFrame(_) => ScreenContextMode::Manual,
-            Self::Automatic => ScreenContextMode::Automatic,
+            Self::Automatic | Self::OwnedAutomatic(_) => ScreenContextMode::Automatic,
         }
     }
 }
@@ -424,6 +447,56 @@ impl WindowsScreenContext {
         Ok(scope)
     }
 
+    /// Stage consent received from the owner of the exact picker scope.
+    /// The coordinator must commit the selection and then Automatic mode.
+    pub fn stage_owned_automatic(
+        &self,
+        recipient: &ScreenContextRecipient,
+        approved: ScreenSelection,
+        broker: Arc<OwnedAutomaticCapture>,
+    ) -> Result<ScreenSelection, ScreenContextError> {
+        self.require_recipient(recipient)?;
+        let source_id = approved
+            .source_id
+            .parse::<uuid::Uuid>()
+            .map_err(|_| ScreenContextError::ConfirmationRequired)?;
+        if source_id.is_nil() || broker.grant().raw_value().is_nil() {
+            return Err(ScreenContextError::ConfirmationRequired);
+        }
+        if approved.display_crop.is_some_and(|[x, y, width, height]| {
+            x < 0
+                || y < 0
+                || width < 8
+                || height < 8
+                || x.checked_add(width).is_none()
+                || y.checked_add(height).is_none()
+        }) {
+            return Err(ScreenCaptureError::InvalidCrop.into());
+        }
+
+        let mut state = self.state.lock();
+        if !broker.is_available()
+            || matches!(state.approval.as_ref(), Some(Approval::OwnedAutomatic(current))
+                if current.0.grant() == broker.grant())
+        {
+            return Err(ScreenContextError::Stale);
+        }
+        self.reset(&mut state);
+        // The authenticated grant identifies the panel's approved source and
+        // crop. Use its fresh identity for the child coordinator selection.
+        let scope = ScreenSelection {
+            source_id: broker.grant().raw_value().to_string(),
+            display_crop: approved.display_crop,
+        };
+        state.selected = Some(Selection {
+            source: Arc::new(OwnedAutomaticSource(Arc::clone(&broker))),
+            scope: scope.clone(),
+            crop: None,
+        });
+        state.approval = Some(Approval::OwnedAutomatic(OwnedAutomaticApproval(broker)));
+        Ok(scope)
+    }
+
     fn confirm(
         &self,
         id: VisualSnapshotId,
@@ -558,6 +631,56 @@ impl WindowsScreenContext {
         Arc::new(move || *revisions.borrow() == revision)
     }
 
+    fn owned_automatic_scope(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Result<Option<(Arc<OwnedAutomaticCapture>, u64)>, ScreenContextError> {
+        let mut state = self.state.lock();
+        let Some(Approval::OwnedAutomatic(approval)) = state.approval.as_ref() else {
+            return Ok(None);
+        };
+        if request.mode != ScreenContextMode::Automatic
+            || state.mode != ScreenContextMode::Automatic
+        {
+            return Err(ScreenContextError::Stale);
+        }
+        let broker = Arc::clone(&approval.0);
+        self.current_selection(&mut state)?;
+        Ok(Some((broker, state.revision)))
+    }
+
+    async fn capture_owned_automatic(
+        &self,
+        request: ScreenCaptureRequest,
+        broker: Arc<OwnedAutomaticCapture>,
+        revision: u64,
+    ) -> Result<ScreenCapture, String> {
+        let mut revisions = self.revisions.subscribe();
+        let mut capture = tokio::select! {
+            biased;
+            _ = revisions.wait_for(|current| *current != revision) => {
+                return Err(ScreenContextError::Stale.to_string());
+            }
+            capture = broker.capture(request) => capture?,
+        };
+        capture.frame.selection_revision = revision;
+        if !self.is_current(&capture.frame) {
+            return Err(ScreenContextError::Stale.to_string());
+        }
+        let upload_admission = capture
+            .upload_admission
+            .take()
+            .ok_or_else(|| ScreenContextError::ConfirmationRequired.to_string())?;
+        if !upload_admission() {
+            return Err(ScreenContextError::Stale.to_string());
+        }
+        let scope_admitted = self.capture_admission(revision);
+        capture.upload_admission = Some(Arc::new(move || {
+            scope_admitted() && broker.is_available() && upload_admission()
+        }));
+        Ok(capture)
+    }
+
     async fn await_current<T>(
         &self,
         revision: u64,
@@ -683,6 +806,14 @@ impl ScreenCapturing for WindowsScreenContext {
         request: ScreenCaptureRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ScreenCapture, String>> + Send + '_>> {
         Box::pin(async move {
+            if let Some((broker, revision)) = self
+                .owned_automatic_scope(request)
+                .map_err(|error| error.to_string())?
+            {
+                return self
+                    .capture_owned_automatic(request, broker, revision)
+                    .await;
+            }
             let frame = self
                 .capture_approved_for(request.manual, Some(request))
                 .await
@@ -760,7 +891,9 @@ fn crop_coordinates(crop: ScreenCrop) -> Result<[i32; 4], ScreenCaptureError> {
 
 #[cfg(test)]
 mod tests {
+    use super::automatic::AutomaticCaptureCredit;
     use super::*;
+    use freely_core::{GenerationIdentity, SessionEpoch};
     use freely_storage::ApiAnswerProvider;
     use std::future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -841,6 +974,126 @@ mod tests {
         assert!(WindowsScreenContext::new(Some(&settings))
             .recipient()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_automatic_requires_committed_scope_and_fences_returned_upload() {
+        let settings = verified_settings();
+        let panel = WindowsScreenContext::new(Some(&settings));
+        let (_, approved) = select_fixture(&panel, None);
+        let preview = panel.preview().await.unwrap();
+        let child = WindowsScreenContext::new(Some(&settings));
+        let epoch = SessionEpoch::new(1);
+        let grant = VisualSnapshotId::new();
+        let (broker, mut requests) = OwnedAutomaticCapture::new(
+            grant,
+            epoch,
+            Arc::new(|| true),
+            AutomaticCaptureCredit::new(1, Arc::new(|| true), Arc::new(|| {})),
+        );
+        let scope = child
+            .stage_owned_automatic(&preview.recipient, approved, Arc::clone(&broker))
+            .unwrap();
+        assert_eq!(scope.source_id, grant.raw_value().to_string());
+        let request = ScreenCaptureRequest {
+            identity: GenerationIdentity::new(epoch, QuestionId::new(), 1),
+            manual: false,
+            mode: ScreenContextMode::Automatic,
+            consent_revision: 2,
+        };
+        assert!(child.capture_for_generation(request).await.is_err());
+        child.configure(ScreenContextMode::Off, Some(scope.clone()));
+        assert!(child.capture_for_generation(request).await.is_err());
+        child.configure(ScreenContextMode::Automatic, Some(scope));
+        assert!(child
+            .capture_for_generation(ScreenCaptureRequest {
+                mode: ScreenContextMode::Manual,
+                ..request
+            })
+            .await
+            .is_err());
+        assert!(requests.try_recv().is_err());
+
+        let captured = {
+            let capture = child.capture_for_generation(request);
+            tokio::pin!(capture);
+            let issued = tokio::select! {
+                request = requests.recv() => request.unwrap(),
+                _ = &mut capture => panic!("owned Automatic must request its frame"),
+            };
+            assert_eq!(issued.identity, request.identity);
+            assert_eq!(issued.consent_revision, request.consent_revision);
+            assert_eq!(issued.grant, grant);
+            assert!(broker.fulfill(
+                issued,
+                issued.requested_at,
+                CapturedVisualFrame {
+                    png: preview.png.to_vec(),
+                    width: preview.width,
+                    height: preview.height,
+                    selection_revision: u64::MAX,
+                }
+            ));
+            capture.await.unwrap()
+        };
+        assert_eq!(
+            captured.frame.selection_revision,
+            child.state.lock().revision
+        );
+        assert_eq!(captured.frame.png, preview.png.as_ref());
+        assert!(child.is_current(&captured.frame));
+        let upload = captured.upload_admission.unwrap();
+        assert!(upload());
+        drop(child);
+        assert!(!broker.is_available());
+        assert!(!upload());
+    }
+
+    #[tokio::test]
+    async fn replacing_owned_automatic_scope_cancels_a_pending_request() {
+        let settings = verified_settings();
+        let child = WindowsScreenContext::new(Some(&settings));
+        let recipient = child.recipient().unwrap().clone();
+        let epoch = SessionEpoch::new(1);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let (broker, mut requests) = OwnedAutomaticCapture::new(
+            VisualSnapshotId::new(),
+            epoch,
+            Arc::new(|| true),
+            AutomaticCaptureCredit::new(1, Arc::new(|| true), {
+                let aborted = Arc::clone(&aborted);
+                Arc::new(move || aborted.store(true, Ordering::Release))
+            }),
+        );
+        let scope = child
+            .stage_owned_automatic(
+                &recipient,
+                ScreenSelection {
+                    source_id: VisualSnapshotId::new().raw_value().to_string(),
+                    display_crop: None,
+                },
+                Arc::clone(&broker),
+            )
+            .unwrap();
+        child.configure(ScreenContextMode::Off, Some(scope.clone()));
+        child.configure(ScreenContextMode::Automatic, Some(scope));
+
+        let capture = child.capture_for_generation(ScreenCaptureRequest {
+            identity: GenerationIdentity::new(epoch, QuestionId::new(), 1),
+            manual: false,
+            mode: ScreenContextMode::Automatic,
+            consent_revision: 1,
+        });
+        tokio::pin!(capture);
+        let issued = tokio::select! {
+            request = requests.recv() => request.unwrap(),
+            _ = &mut capture => panic!("owned Automatic must request its frame"),
+        };
+        select_fixture(&child, None);
+        assert!(capture.await.is_err());
+        assert!(aborted.load(Ordering::Acquire));
+        assert!(!broker.is_available());
+        assert!(!broker.reject(issued));
     }
 
     #[tokio::test]
