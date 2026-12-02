@@ -586,6 +586,8 @@ pub enum SessionCommand {
         cloud_speech: Option<CloudSpeechStart>,
         #[serde(default)]
         context: MeetingStartContext,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<crate::plan_owner::Scope>,
     },
     SetDisplayShare {
         revision: u64,
@@ -809,12 +811,41 @@ mod tests {
                 display_share_active: false,
                 cloud_speech: None,
                 context: start.context.clone(),
+                plan: None,
             },
         )
         .unwrap();
         assert!(matches!(
             read_message::<SessionCommand>(&mut wire.as_slice()).unwrap(),
-            Some(SessionCommand::Initialize { context, .. }) if context == start.context
+            Some(SessionCommand::Initialize { context, plan: None, .. }) if context == start.context
+        ));
+    }
+
+    #[test]
+    fn session_initialization_round_trips_the_plan_scope() {
+        let scope = crate::plan_owner::Scope {
+            lease: [1; 16],
+            revision: [2; 32],
+            selected: freely_storage::ChatGptPlanAnswerSettings {
+                account_id: "56fc9e8c-1cd1-4a18-b820-5e569df1dc92".parse().unwrap(),
+                model_slug: "fixture-model".into(),
+            },
+        };
+        let mut wire = Vec::new();
+        write_message(
+            &mut wire,
+            &SessionCommand::Initialize {
+                revision: 7,
+                display_share_active: false,
+                cloud_speech: None,
+                context: MeetingStartContext::default(),
+                plan: Some(scope.clone()),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_message::<SessionCommand>(&mut wire.as_slice()).unwrap(),
+            Some(SessionCommand::Initialize { plan: Some(plan), .. }) if plan == scope
         ));
     }
 

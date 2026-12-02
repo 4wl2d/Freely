@@ -1,9 +1,10 @@
 //! Private control frames for the independently owned macOS Plan process.
 
-use freely_storage::ChatGptPlanAnswerSettings;
+use freely_storage::{ChatGptPlanAnswerSettings, DesktopSettings};
 use serde::{Deserialize, Serialize};
 
 pub const INHERITED_FDS: &str = "FREELY_PRIVATE_PLAN_OWNER_FDS";
+pub const SESSION_FD: &str = "FREELY_PRIVATE_PLAN_SESSION_FD";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +12,14 @@ pub struct Scope {
     pub lease: [u8; 16],
     pub revision: [u8; 32],
     pub selected: ChatGptPlanAnswerSettings,
+}
+
+impl Scope {
+    pub fn matches_settings(&self, settings: &DesktopSettings, revision: Option<[u8; 32]>) -> bool {
+        self.lease != [0; 16]
+            && revision == Some(self.revision)
+            && settings.chatgpt_answer.as_ref() == Some(&self.selected)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -59,6 +59,8 @@ impl Host {
             || self.quitting
             || self.start_session
             || self.session.is_some()
+            || self.plan_owner.is_some()
+            || self.plan_launching.is_some()
             || self.shell.display_share() != super::DisplayShare::Inactive
         {
             return None;

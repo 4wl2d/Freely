@@ -1,8 +1,7 @@
 //! Private launch and retirement for the installed, headless Plan process.
 //! The host's scoped meeting transaction will retain this handle.
 
-use super::{spawn_with_inherited_fds, EventSender};
-use freely_llm::macos_plan_admission::verify_plan_owner_child;
+use super::{spawn_with_inherited_fds, verify_plan_child, EventSender};
 use freely_mac_host::local::{plan_owner_lock_path, try_lock_file, ProcessExit};
 use freely_mac_host::plan_owner::{Command, Receipt, Scope, INHERITED_FDS};
 use freely_mac_host::protocol::{read_message, write_message};
@@ -64,7 +63,6 @@ impl Phase {
 }
 
 pub(in crate::host) struct PlanOwnerProcess {
-    pid: u32,
     scope: Scope,
     phase: Phase,
     control: UnixStream,
@@ -74,6 +72,8 @@ pub(in crate::host) struct PlanOwnerProcess {
     exit: Receiver<io::Result<ProcessExit>>,
     control_drained: bool,
     receipt_failed: bool,
+    headless_verified: bool,
+    finished: bool,
 }
 
 impl PlanOwnerProcess {
@@ -115,6 +115,7 @@ impl PlanOwnerProcess {
                 INHERITED_FDS,
                 format!("{lock_fd},{data_fd},{end_fd},{control_fd}"),
             )
+            .env_remove(freely_mac_host::plan_owner::SESSION_FD)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         let mut child = spawn_with_inherited_fds(
@@ -126,13 +127,8 @@ impl PlanOwnerProcess {
                 child_control.into(),
             ],
         )?;
+        verify_plan_child(&mut child)?;
         let pid = child.id();
-        if let Err(error) = verify_plan_owner_child(pid) {
-            // No Init or credential scope has been sent to this exact child.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
         let (report, replies) = mpsc::sync_channel(5);
         let (reaped, exit) = mpsc::sync_channel(1);
         let wake = main.wake.clone();
@@ -166,8 +162,7 @@ impl PlanOwnerProcess {
             drop(report);
             read_wake.signal();
         });
-        let mut owner = Self {
-            pid,
+        Ok(Self {
             scope,
             phase: Phase::Starting,
             control,
@@ -177,16 +172,16 @@ impl PlanOwnerProcess {
             exit,
             control_drained: false,
             receipt_failed: false,
-        };
-        let initialize = Command::Initialize {
-            scope: owner.scope.clone(),
-        };
-        write_message(&mut owner.control, &initialize)?;
-        Ok(owner)
+            headless_verified: false,
+            finished: false,
+        })
     }
 
-    pub(in crate::host) fn pid(&self) -> u32 {
-        self.pid
+    pub(in crate::host) fn initialize(&mut self) -> io::Result<()> {
+        let initialize = Command::Initialize {
+            scope: self.scope.clone(),
+        };
+        write_message(&mut self.control, &initialize)
     }
 
     /// Drain the receipt reader before accepting the exact child's exit.
@@ -195,7 +190,10 @@ impl PlanOwnerProcess {
             match self.replies.try_recv() {
                 Ok(receipt) => {
                     match receipt.and_then(|frame| self.phase.accept(&self.scope, frame)) {
-                        Ok(phase) => self.phase = phase,
+                        Ok(phase) => {
+                            self.phase = phase;
+                            self.headless_verified |= phase == Phase::Headless;
+                        }
                         Err(error) => {
                             self.receipt_failed = true;
                             self.end();
@@ -215,35 +213,50 @@ impl PlanOwnerProcess {
             return Ok(None);
         }
         match self.exit.try_recv() {
-            Ok(result) => result.and_then(|exit| {
-                if !self.receipt_failed && exit.code == Some(0) && self.phase == Phase::AuthSettled
-                {
-                    Ok(Some(exit))
-                } else {
-                    Err(io::Error::other(
-                        "The Plan owner exited without successful retirement",
-                    ))
-                }
-            }),
+            Ok(result) => {
+                self.finished = true;
+                result.and_then(|exit| {
+                    if !self.receipt_failed
+                        && exit.code == Some(0)
+                        && self.phase == Phase::AuthSettled
+                    {
+                        Ok(Some(exit))
+                    } else {
+                        Err(io::Error::other(
+                            "The Plan owner exited without successful retirement",
+                        ))
+                    }
+                })
+            }
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
+                self.finished = true;
                 Err(io::Error::other("The Plan owner exit was not available"))
             }
         }
     }
 
     pub(in crate::host) fn permits_hidden_ui(&self) -> bool {
-        self.end.is_some()
-            && matches!(
-                self.phase,
-                Phase::Headless | Phase::Prepared | Phase::Beginning | Phase::Running
-            )
+        self.headless_verified && !self.receipt_failed
     }
 
-    /// Only called by the future Start transaction after its own UI privacy
-    /// checks. The data endpoint stays here until the owner confirms Begin.
+    pub(in crate::host) fn is_live(&self) -> bool {
+        self.end.is_some() && !self.inference_drained()
+    }
+
+    pub(in crate::host) fn begun(&self) -> bool {
+        self.is_live() && self.phase == Phase::Running
+    }
+
+    pub(in crate::host) fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Only called after the meeting process has inherited the data endpoint
+    /// and its installed code has been attested. No inference is admitted
+    /// during that launch.
     pub(in crate::host) fn begin(&mut self) -> io::Result<()> {
-        if self.end.is_none() || self.phase != Phase::Prepared {
+        if self.end.is_none() || self.phase != Phase::Prepared || self.data.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "The Plan owner is not prepared",
@@ -261,8 +274,8 @@ impl PlanOwnerProcess {
         Ok(())
     }
 
-    pub(in crate::host) fn take_relay(&mut self) -> Option<UnixStream> {
-        if self.end.is_none() || self.phase != Phase::Running {
+    pub(in crate::host) fn take_prepared_relay(&mut self) -> Option<UnixStream> {
+        if !self.is_live() || self.phase != Phase::Prepared {
             return None;
         }
         self.data.take()

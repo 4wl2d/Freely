@@ -50,9 +50,7 @@ fn check_scope(
     revision: Option<[u8; 32]>,
 ) -> Result<()> {
     ensure!(
-        scope.lease != [0; 16]
-            && revision == Some(scope.revision)
-            && settings.chatgpt_answer.as_ref() == Some(&scope.selected),
+        scope.matches_settings(settings, revision),
         "The saved ChatGPT plan changed before the meeting"
     );
     Ok(())

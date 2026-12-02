@@ -4,14 +4,13 @@ use freely_mac_host::protocol::{read_message, write_message, GROK_BUILD_SETTINGS
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
-#[cfg(feature = "desktop-release")]
-#[allow(dead_code)] // Activated by the host's scoped meeting start transaction.
 #[path = "plan_owner.rs"]
 pub(super) mod plan_owner;
 
@@ -66,13 +65,36 @@ impl<C: Serialize + Send + 'static> Helper<C> {
         main: &EventSender,
         event: fn(u32, E) -> Event,
     ) -> io::Result<Option<Self>> {
+        Self::spawn_with_endpoint(path, runtime, role, main, event, None)
+    }
+
+    pub fn spawn_plan_session<E: DeserializeOwned + 'static>(
+        path: &Path,
+        runtime: &Path,
+        main: &EventSender,
+        event: fn(u32, E) -> Event,
+        data: UnixStream,
+    ) -> io::Result<Option<Self>> {
+        Self::spawn_with_endpoint(path, runtime, Role::Session, main, event, Some(data.into()))
+    }
+
+    fn spawn_with_endpoint<E: DeserializeOwned + 'static>(
+        path: &Path,
+        runtime: &Path,
+        role: Role,
+        main: &EventSender,
+        event: fn(u32, E) -> Event,
+        data: Option<OwnedFd>,
+    ) -> io::Result<Option<Self>> {
         let Some(lock) = try_lock_file(&role.lock_path(runtime))? else {
             return Ok(None);
         };
         let fd = lock.as_raw_fd();
         let mut command = Command::new(path);
         // Only the dedicated launcher can supply the private role capability.
-        command.env_remove(freely_mac_host::plan_owner::INHERITED_FDS);
+        command
+            .env_remove(freely_mac_host::plan_owner::INHERITED_FDS)
+            .env_remove(freely_mac_host::plan_owner::SESSION_FD);
         match role {
             Role::ChatGptSettings => {
                 command.arg("--chatgpt-settings");
@@ -87,7 +109,17 @@ impl<C: Serialize + Send + 'static> Helper<C> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // The helper keeps the lock even if its host dies. A replacement host
         // can wait for orphaned UI to disappear without guessing from PIDs.
-        let mut child = spawn_with_inherited_fds(command, [lock.into()])?;
+        let mut child = if let Some(data) = data {
+            command.env(
+                freely_mac_host::plan_owner::SESSION_FD,
+                data.as_raw_fd().to_string(),
+            );
+            let mut child = spawn_with_inherited_fds(command, [lock.into(), data])?;
+            verify_plan_child(&mut child)?;
+            child
+        } else {
+            spawn_with_inherited_fds(command, [lock.into()])?
+        };
         let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
@@ -163,6 +195,22 @@ impl<C: Serialize + Send + 'static> Helper<C> {
     pub fn kill(&mut self) -> io::Result<()> {
         self.child.kill()
     }
+}
+
+fn verify_plan_child(child: &mut Child) -> io::Result<()> {
+    #[cfg(feature = "desktop-release")]
+    let proof = freely_llm::macos_plan_admission::verify_plan_owner_child(child.id());
+    #[cfg(not(feature = "desktop-release"))]
+    let proof = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Plan requires Freely Desktop",
+    ));
+    if proof.is_err() {
+        // The exact child has not received any control or been admitted.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    proof
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 mod fixture;
 #[path = "native_capture.rs"]
 mod native_capture;
+#[path = "plan_relay.rs"]
+mod plan_relay;
 #[path = "power.rs"]
 mod power;
 #[path = "presentation.rs"]
@@ -21,7 +23,6 @@ use freely_core::{
     AnswerLifecycle, AudioSource, GenerationId, SessionEpoch, SessionPhase, SourceStatus,
     TranscriptFinality,
 };
-use freely_desktop::chatgpt_plan::{ChatGptPlanVaultFactory, DesktopChatGptPlan};
 use freely_desktop::cloud_speech::{cloud_speech_keychain, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
 use freely_desktop::local_speech::ResolvedLocalSpeech;
@@ -29,20 +30,19 @@ use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_model::bundled_speech_model;
 use freely_desktop::macos_screen_context::{MacScreenContext, ScreenContextRecipient};
 use freely_desktop::macos_status_item::StatusItem;
-use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::scene_trace;
 use freely_diag::DiagnosticValue;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
     CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError, GrokBuildRuntime,
-    GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest, MacChatGptPlanVault,
-    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
-    XaiConfiguration,
+    GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest, OAuthTokenClient,
+    SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
 };
+use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
     read_message, write_message, AnswerControls, AnswerRetry, AnswerSceneIdentity,
     AudioSourceActivity, CloudSpeechStart, MeetingQuickAction, MeetingStartContext, SessionCommand,
@@ -64,9 +64,11 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSBundle, NSDate, NSDefaultRunLoopMode, NSString};
 use parking_lot::Mutex;
+use plan_relay::PlanEndpoint;
 use power::{PowerEvent, PowerPause, PowerWatch};
 use presentation::{PresentationBridge, PresentationDriver, PresentationSession};
 use screen_context::ScreenContextSession;
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
@@ -193,7 +195,8 @@ impl SessionUi {
     }
 }
 
-pub(super) fn run() -> Result<()> {
+pub(super) fn run(plan_fd: Option<&OsStr>) -> Result<()> {
+    let plan_endpoint = plan_fd.map(PlanEndpoint::adopt).transpose()?;
     let mtm = MainThreadMarker::new().context("Session status item requires the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     set_accessory_activation_policy(mtm);
@@ -211,13 +214,12 @@ pub(super) fn run() -> Result<()> {
         .name("freely-session-control".into())
         .spawn(move || read_commands(commands, authorization))?;
     let retirement = Arc::new(SessionGrokRetirement::default());
-    let plan_work = PendingSettingsWork::default();
     let session = runtime.spawn(serve(
         receive,
         power_events,
         ui.clone(),
         retirement.clone(),
-        plan_work.clone(),
+        plan_endpoint,
     ));
     let mut tray = None;
     let mut output = PresentationDriver::new(mtm);
@@ -228,11 +230,7 @@ pub(super) fn run() -> Result<()> {
     // An AVFoundation prompt belongs to the system until the completion callback runs.
     // Keep the service's UI lease until that dialog settles if teardown races
     // the share request or the host dies before it can send its saved lock.
-    // After the meeting stops, only previously admitted ChatGPT account work
-    // may keep the runtime alive. The finished branch withdraws session UI
-    // independently; the host still waits for the actual helper exit.
     while !session.is_finished()
-        || !plan_work.is_idle()
         || ui.audio_authorization.wait_before_exit()
         || !output.is_drained()
         || fixture_output
@@ -372,12 +370,18 @@ impl PreparedSession {
         ui: &SessionUi,
         approved_speech: Option<CloudSpeechStart>,
         retirement: &SessionGrokRetirement,
-        plan_work: &PendingSettingsWork,
+        plan_endpoint: Option<PlanEndpoint>,
+        plan_scope: Option<PlanScope>,
     ) -> Result<Self> {
         anyhow::ensure!(
             DESKTOP_RELEASE || approved_speech.is_none(),
             "Cloud speech requires Freely Desktop"
         );
+        let plan = match (plan_endpoint, plan_scope) {
+            (None, None) => None,
+            (Some(endpoint), Some(scope)) if DESKTOP_RELEASE => Some((endpoint, scope)),
+            _ => anyhow::bail!("The meeting is missing a matching ChatGPT Plan relay"),
+        };
         let executable = std::env::current_exe()?;
         let directory = application_directory()?;
         let (stopping, stopped) = watch::channel(false);
@@ -408,9 +412,28 @@ impl PreparedSession {
                 let (preferences, provider, use_grok_build, transcription_only) = if DESKTOP_RELEASE
                 {
                     let settings_store = DesktopSettingsStore::new(&directory);
-                    let settings = settings_store
-                        .read_existing()
-                        .context("Could not load Freely settings")?;
+                    let (settings, revision) = if plan.is_some() {
+                        settings_store.read_with_revision()
+                    } else {
+                        settings_store
+                            .read_existing()
+                            .map(|settings| (settings, None))
+                    }
+                    .context("Could not load Freely settings")?;
+                    let plan = match plan {
+                        Some((endpoint, scope)) => Some(
+                            endpoint
+                                .connect(scope, &settings_store, &settings, revision)
+                                .await?,
+                        ),
+                        None => {
+                            anyhow::ensure!(
+                                settings.chatgpt_answer.is_none(),
+                                "The selected ChatGPT Plan requires an authenticated meeting relay"
+                            );
+                            None
+                        }
+                    };
                     anyhow::ensure!(
                         settings.cloud_speech.as_ref()
                             == approved_speech.as_ref().map(|grant| &grant.connection),
@@ -460,37 +483,7 @@ impl PreparedSession {
                         && settings.chatgpt_answer.is_none()
                         && settings.grok_build_answer.is_none()
                         && settings.custom_answer.is_none();
-                    let provider = if let Some(selected) = &settings.chatgpt_answer {
-                        let vault_directory = directory.clone();
-                        let interaction = ui.keychain_interaction.clone();
-                        let vault: ChatGptPlanVaultFactory = Arc::new(move |account_id| {
-                            let vault = MacChatGptPlanVault::open(
-                                &vault_directory,
-                                account_id,
-                                interaction.clone(),
-                            )?;
-                            Ok(Box::new(vault))
-                        });
-                        let actor =
-                            DesktopChatGptPlan::new(DesktopSettingsStore::new(&directory), vault)?;
-                        let plan: Arc<dyn LlmProviding> = Arc::new(
-                            actor
-                                .bind_selected_session_with_pending_settings(
-                                    selected,
-                                    request_budget.clone(),
-                                    plan_work,
-                                )
-                                .await?,
-                        );
-                        let current = settings_store.read_existing()?;
-                        anyhow::ensure!(
-                            current.chatgpt_answer == settings.chatgpt_answer
-                                && current.cloud_speech == settings.cloud_speech
-                                && (cloud_speech.is_some()
-                                    || current.local_speech == settings.local_speech)
-                                && current.preferences.audio == settings.preferences.audio,
-                            "Meeting settings changed. Review the sources and start again."
-                        );
+                    let provider = if let Some(plan) = plan {
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
                         provider
                     } else if let Some(selected) = &settings.grok_build_answer {
@@ -803,7 +796,7 @@ async fn serve(
     mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
     ui: Arc<SessionUi>,
     retirement: Arc<SessionGrokRetirement>,
-    plan_work: PendingSettingsWork,
+    plan_endpoint: Option<PlanEndpoint>,
 ) -> Result<Option<SessionExit>> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
@@ -815,16 +808,18 @@ async fn serve(
         }
         initial = receive.recv() => initial,
     };
-    let (revision, active, cloud_speech, context) = match initial {
+    let (revision, active, cloud_speech, context, plan_scope) = match initial {
         Some(Input::Command(SessionCommand::Initialize {
             revision,
             display_share_active,
             cloud_speech,
             context,
-        })) => (revision, display_share_active, cloud_speech, context),
+            plan,
+        })) => (revision, display_share_active, cloud_speech, context, plan),
         Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
-            (revision, active, None, MeetingStartContext::default())
+            (revision, active, None, MeetingStartContext::default(), None)
         }
+        Some(Input::Command(SessionCommand::End)) => return Ok(None),
         Some(Input::Disconnected(result)) => {
             result?;
             return Ok(None);
@@ -841,24 +836,14 @@ async fn serve(
         );
     }
     ui.request(revision, active);
-    let opening = PreparedSession::open(&ui, cloud_speech, &retirement, &plan_work);
+    let opening = PreparedSession::open(&ui, cloud_speech, &retirement, plan_endpoint, plan_scope);
     tokio::pin!(opening);
     let prepared = loop {
         let interrupted = tokio::select! {
             biased;
             power = power_events.recv() => Some(interrupted_preparation(&mut output, power)),
             input = receive.recv() => match input {
-                Some(Input::Command(SessionCommand::End)) => {
-                    let result = if plan_work.is_idle() {
-                        Ok(())
-                    } else {
-                        pipe_closed(publish(&mut output, SessionSnapshot {
-                            status: "Stopping".into(),
-                            ..Default::default()
-                        }))
-                    };
-                    Some(result.map_err(anyhow::Error::from))
-                }
+                Some(Input::Command(SessionCommand::End)) => Some(Ok(())),
                 Some(Input::Disconnected(result)) => Some(result.map_err(anyhow::Error::from)),
                 None => Some(Ok(())),
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {

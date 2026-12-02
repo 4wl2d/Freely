@@ -9,12 +9,14 @@ mod run_loop;
 mod state;
 
 use chatgpt_settings::ChatGptSetup;
+use child::plan_owner::PlanOwnerProcess;
 use child::{Helper, Role};
 use freely_mac_host::local::{
-    application_directory, read_application_preferences, runtime_directory, DisplayShareStatus,
-    HiddenIdleProof, HostStatus, LocalServer, PanelExit, ProcessExit, Request, DESKTOP_RELEASE,
-    DISPLAY_SHARE_TIMEOUT,
+    application_directory, plan_owner_lock_path, read_application_preferences, runtime_directory,
+    try_lock_file, DisplayShareStatus, HiddenIdleProof, HostStatus, LocalServer, PanelExit,
+    ProcessExit, Request, DESKTOP_RELEASE, DISPLAY_SHARE_TIMEOUT,
 };
+use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
     read_message, write_message, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
@@ -51,6 +53,7 @@ use std::time::{Duration, Instant};
 const HIDE_TIMEOUT: Duration = Duration::from_secs(2);
 const END_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const PLAN_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_RETRY: Duration = Duration::from_millis(50);
 const CONNECTION_SETTINGS_UNAVAILABLE: &str =
     "Return to meeting preparation before changing the connection.";
@@ -65,6 +68,7 @@ enum Event {
     Session(u32, SessionEvent),
     ChatGptSettings(u32, ChatGptSettingsEvent),
     GrokBuildSettings(u32, GrokBuildSettingsOutput),
+    PlanOwnerLaunched([u8; 16], io::Result<PlanOwnerProcess>),
     Drained(Role, u32),
 }
 
@@ -145,6 +149,10 @@ struct Session {
     screen_revoke_pending: bool,
     presentation_revoke: Option<(u64, PresentationRequest)>,
     startup_speech: Option<CloudSpeechStart>,
+    startup_plan: Option<PlanScope>,
+    plan_drained: bool,
+    plan_failure: Option<&'static str>,
+    uses_plan: bool,
     startup_context: MeetingStartContext,
     start_request: Option<MeetingStartId>,
     revoke_cloud_speech: bool,
@@ -200,6 +208,10 @@ struct Host {
     grok_retirement_unconfirmed: bool,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
+    startup_plan: Option<PlanScope>,
+    plan_startup_until: Option<Instant>,
+    plan_launching: Option<[u8; 16]>,
+    plan_owner: Option<PlanOwnerProcess>,
     startup_context: Option<(MeetingStartId, MeetingStartContext)>,
     meeting_ready: Option<MeetingStartId>,
     session_exit: Option<ProcessExit>,
@@ -253,6 +265,10 @@ impl Host {
             grok_retirement_unconfirmed: false,
             start_session: false,
             startup_speech: None,
+            startup_plan: None,
+            plan_startup_until: None,
+            plan_launching: None,
+            plan_owner: None,
             startup_context: None,
             meeting_ready: None,
             session_exit: None,
@@ -359,6 +375,9 @@ impl Host {
             Event::Session(pid, event) => self.session_event(pid, event),
             Event::ChatGptSettings(pid, event) => self.chatgpt_settings_event(pid, event),
             Event::GrokBuildSettings(pid, event) => self.grok_build_settings_event(pid, event),
+            Event::PlanOwnerLaunched(lease, launched) => {
+                self.plan_owner_launched(lease, launched);
+            }
             Event::Drained(Role::Panel, pid) => {
                 if let Some(panel) = self
                     .panel
@@ -437,6 +456,13 @@ impl Host {
         if self.shell.display_share() == DisplayShare::Active {
             return true;
         }
+        if self.plan_privacy_pending_reason().is_some() {
+            self.error = Some(
+                "Wait for ChatGPT Plan and the meeting to finish preparing before hiding Freely."
+                    .into(),
+            );
+            return false;
+        }
         if let Err(error) = self.shell.set_display_share(DisplayShare::Active) {
             self.error = Some(format!("Freely display-share lock: {error}"));
             return false;
@@ -506,6 +532,9 @@ impl Host {
     }
 
     fn display_share_pending_reason(&self) -> Option<&'static str> {
+        if let Some(reason) = self.plan_privacy_pending_reason() {
+            return Some(reason);
+        }
         if DESKTOP_RELEASE {
             if self.grok_build_setup.is_some() {
                 return Some("waiting_for_grok_build_settings_exit");
@@ -540,6 +569,28 @@ impl Host {
                 Ok(false) => None,
                 Err(_) => Some("service_state_unavailable"),
             },
+        }
+    }
+
+    fn plan_privacy_pending_reason(&self) -> Option<&'static str> {
+        if !DESKTOP_RELEASE {
+            return None;
+        }
+        if self.session.as_ref().is_some_and(|session| {
+            session.uses_plan && !session.end_requested && !self.session_snapshot.capture_ready
+        }) {
+            return Some("waiting_for_chatgpt_plan_meeting");
+        }
+        if self.startup_plan.is_some() || self.plan_launching.is_some() {
+            return Some("waiting_for_chatgpt_plan_meeting");
+        }
+        if let Some(owner) = &self.plan_owner {
+            return (!owner.permits_hidden_ui()).then_some("waiting_for_chatgpt_plan_headless");
+        }
+        match try_lock_file(&plan_owner_lock_path(&self.runtime)) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("waiting_for_previous_chatgpt_plan_exit"),
+            Err(_) => Some("chatgpt_plan_state_unavailable"),
         }
     }
 
@@ -779,15 +830,29 @@ impl Host {
             self.session_changed = true;
             return;
         }
-        self.startup_speech =
-            match save_meeting_preparation(store, start.preparation, confirmed_speech) {
-                Ok(startup_speech) => startup_speech,
-                Err(error) => {
-                    self.session_snapshot.error = Some(error.to_string());
-                    self.session_changed = true;
-                    return;
-                }
-            };
+        let preparation = match save_meeting_preparation(store, start.preparation, confirmed_speech)
+        {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                self.session_snapshot.error = Some(error.to_string());
+                self.session_changed = true;
+                return;
+            }
+        };
+        if preparation.plan.is_some()
+            && (self.plan_owner.is_some() || self.plan_launching.is_some())
+        {
+            self.session_snapshot.error =
+                Some("Wait for the previous ChatGPT Plan session to finish.".into());
+            self.session_changed = true;
+            return;
+        }
+        self.startup_speech = preparation.speech;
+        self.startup_plan = preparation.plan;
+        self.plan_startup_until = self
+            .startup_plan
+            .as_ref()
+            .map(|_| Instant::now() + PLAN_STARTUP_TIMEOUT);
         self.startup_context = Some((start.request_id, start.context));
         self.hidden_idle_end_pid = None;
         self.start_session = true;
@@ -938,8 +1003,13 @@ impl Host {
     }
 
     fn end(&mut self) {
+        if let Some(owner) = &mut self.plan_owner {
+            owner.end();
+        }
         self.start_session = false;
         self.startup_speech = None;
+        self.startup_plan = None;
+        self.plan_startup_until = None;
         self.startup_context = None;
         self.show_answer = false;
         self.confirm_end = false;
@@ -1341,7 +1411,14 @@ impl Host {
         };
         match event {
             SessionEvent::Snapshot(mut snapshot) => {
-                if snapshot.capture_ready {
+                if let Some(error) = session.plan_failure {
+                    snapshot.status = "Failed".into();
+                    snapshot.error = Some(error.into());
+                } else if session.end_requested && session.uses_plan && snapshot.status == "Stopped"
+                {
+                    snapshot.status = "Stopping".into();
+                }
+                if snapshot.capture_ready && !session.end_requested {
                     if let Some(request_id) = session.start_request.take() {
                         self.meeting_ready = Some(request_id);
                     }
@@ -1360,6 +1437,9 @@ impl Host {
             SessionEvent::GrokRetirementConfirmed => session.grok_retirement_pending = false,
             SessionEvent::Action(action) => self.action(action),
             SessionEvent::TranscriptExportResult(Ok(())) => {
+                if let Some(owner) = &mut self.plan_owner {
+                    owner.end();
+                }
                 self.start_session = false;
                 self.confirm_end = false;
                 session.request_end();
@@ -1448,6 +1528,12 @@ impl Host {
     fn reconcile(&mut self) -> io::Result<()> {
         self.hotkeys.refresh();
         self.reap()?;
+        if self
+            .plan_startup_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.fail_plan("ChatGPT Plan did not become ready in time.");
+        }
         let recovery_mode = if DESKTOP_RELEASE && !self.quitting {
             match self.shell.display_share() {
                 DisplayShare::Active => RecoveryMode::Locked,
@@ -1499,7 +1585,13 @@ impl Host {
             );
         }
         if let Some(session) = &mut self.session {
-            if session.ui_sent != Some(self.ui_revision) {
+            let plan_ready = !session.uses_plan
+                || session.ui_sent.is_some()
+                || self
+                    .plan_owner
+                    .as_ref()
+                    .is_some_and(PlanOwnerProcess::begun);
+            if plan_ready && !session.end_requested && session.ui_sent != Some(self.ui_revision) {
                 let active = self.shell.display_share() != DisplayShare::Inactive;
                 let command = if session.ui_sent.is_none() {
                     SessionCommand::Initialize {
@@ -1507,6 +1599,7 @@ impl Host {
                         display_share_active: active,
                         cloud_speech: session.startup_speech.clone(),
                         context: session.startup_context.clone(),
+                        plan: session.startup_plan.clone(),
                     }
                 } else {
                     SessionCommand::SetDisplayShare {
@@ -1517,6 +1610,8 @@ impl Host {
                 if session.process.send(command).unwrap_or(false) {
                     session.ui_sent = Some(self.ui_revision);
                     session.startup_speech = None;
+                    session.startup_plan = None;
+                    self.plan_startup_until = None;
                     session.startup_context = MeetingStartContext::default();
                 }
             }
@@ -2036,15 +2131,43 @@ impl Host {
     }
 
     fn launch_session(&mut self) -> bool {
-        match Helper::spawn(
-            &self
-                .helpers
-                .join("FreelySession.app/Contents/MacOS/FreelySession"),
-            &self.runtime,
-            Role::Session,
-            &self.events,
-            Event::Session,
-        ) {
+        let helper = self
+            .helpers
+            .join("FreelySession.app/Contents/MacOS/FreelySession");
+        let uses_plan = self.startup_plan.is_some();
+        let launched = if let Some(scope) = self.startup_plan.clone() {
+            match Role::Session.is_running(&self.runtime) {
+                Ok(true) => return false,
+                Err(_) => {
+                    self.fail_plan("Could not verify the previous Freely meeting exited.");
+                    return true;
+                }
+                Ok(false) => {}
+            }
+            if self.plan_owner.is_none() {
+                if self.plan_launching.is_none() {
+                    return self.launch_plan_owner(helper, scope);
+                }
+                return false;
+            }
+            let Some(relay) = self
+                .plan_owner
+                .as_mut()
+                .and_then(PlanOwnerProcess::take_prepared_relay)
+            else {
+                return false;
+            };
+            Helper::spawn_plan_session(&helper, &self.runtime, &self.events, Event::Session, relay)
+        } else {
+            Helper::spawn(
+                &helper,
+                &self.runtime,
+                Role::Session,
+                &self.events,
+                Event::Session,
+            )
+        };
+        match launched {
             Ok(Some(process)) => {
                 self.session_exit = None;
                 self.session_snapshot = idle_snapshot("Preparing");
@@ -2067,13 +2190,32 @@ impl Host {
                     screen_revoke_pending: false,
                     presentation_revoke: None,
                     startup_speech: self.startup_speech.take(),
+                    startup_plan: self.startup_plan.take(),
+                    uses_plan,
+                    plan_drained: false,
+                    plan_failure: None,
                     startup_context,
                     start_request,
                     revoke_cloud_speech: false,
-                })
+                });
+                if uses_plan
+                    && self
+                        .plan_owner
+                        .as_mut()
+                        .is_none_or(|owner| owner.begin().is_err())
+                {
+                    self.fail_plan("Could not start the authenticated ChatGPT Plan session.");
+                }
+            }
+            Ok(None) if uses_plan => {
+                self.fail_plan("Could not reserve the Freely meeting process.")
             }
             Ok(None) => return false,
             Err(error) => {
+                if uses_plan {
+                    self.fail_plan("Could not start the authenticated ChatGPT Plan session.");
+                    return true;
+                }
                 self.startup_speech = None;
                 self.startup_context = None;
                 self.session_snapshot.status = "Failed".into();
@@ -2084,9 +2226,95 @@ impl Host {
         true
     }
 
+    fn launch_plan_owner(&mut self, helper: PathBuf, scope: PlanScope) -> bool {
+        let lease = scope.lease;
+        let runtime = self.runtime.clone();
+        let events = self.events.clone();
+        let launched = thread::Builder::new()
+            .name("freely-plan-owner-launch".into())
+            .spawn(move || {
+                let owner = PlanOwnerProcess::spawn(&helper, &runtime, scope, &events);
+                let _ = events.send(Event::PlanOwnerLaunched(lease, owner));
+            });
+        if launched.is_err() {
+            self.fail_plan("Could not launch the ChatGPT Plan owner.");
+            return true;
+        }
+        self.plan_launching = Some(lease);
+        false
+    }
+
+    fn plan_owner_launched(&mut self, lease: [u8; 16], launched: io::Result<PlanOwnerProcess>) {
+        if self.plan_launching != Some(lease) {
+            return;
+        }
+        self.plan_launching = None;
+        if !self.start_session
+            || self
+                .startup_plan
+                .as_ref()
+                .is_none_or(|scope| scope.lease != lease)
+            || self
+                .plan_startup_until
+                .is_none_or(|until| Instant::now() >= until)
+        {
+            return;
+        }
+        match launched.and_then(|mut owner| {
+            owner.initialize()?;
+            Ok(owner)
+        }) {
+            Ok(owner) => self.plan_owner = Some(owner),
+            Err(_) => self.fail_plan("Could not authenticate the installed ChatGPT Plan owner."),
+        }
+    }
+
+    fn fail_plan(&mut self, error: &'static str) {
+        self.end();
+        if let Some(session) = self.session.as_mut().filter(|session| session.uses_plan) {
+            session.plan_failure = Some(error);
+        }
+        self.session_snapshot.status = "Failed".into();
+        self.session_snapshot.error = Some(error.into());
+        self.session_changed = true;
+    }
+
+    fn reap_plan_owner(&mut self) {
+        let Some(owner) = &mut self.plan_owner else {
+            return;
+        };
+        let result = owner.poll();
+        let drained = owner.inference_drained();
+        let live = owner.is_live();
+        let finished = owner.finished();
+        if let Some(session) = self.session.as_mut().filter(|session| session.uses_plan) {
+            session.plan_drained |= drained;
+        }
+        if finished {
+            self.plan_owner = None;
+        }
+        // The relay can reach EOF before the Session reader delivers a
+        // successful Save and End receipt. Let that exact export finish first.
+        if !live
+            && (self.startup_plan.is_some()
+                || self.session.as_ref().is_some_and(|session| {
+                    session.uses_plan
+                        && !session.end_requested
+                        && session.export_panel_revision.is_none()
+                }))
+        {
+            self.fail_plan("The authenticated ChatGPT Plan owner disconnected.");
+        } else if result.is_err() {
+            self.error.get_or_insert_with(|| {
+                "Could not confirm retirement of the ChatGPT Plan owner.".into()
+            });
+        }
+    }
+
     fn reap(&mut self) -> io::Result<()> {
         self.reap_chatgpt_settings()?;
         self.reap_grok_build_settings()?;
+        self.reap_plan_owner();
         if let Some(panel) = &mut self.panel {
             if let Some(process) = panel.process.try_wait()? {
                 let closing = panel.closing.take();
@@ -2143,6 +2371,21 @@ impl Host {
                 self.session_changed = true;
             }
             if let Some(process) = process? {
+                if session.uses_plan {
+                    self.plan_startup_until = None;
+                    if let Some(owner) = &mut self.plan_owner {
+                        owner.end();
+                    }
+                    if !session.plan_drained && session.end_deadline_error.is_none() {
+                        session.request_end();
+                        return Ok(());
+                    }
+                    if !session.plan_drained {
+                        self.session_snapshot.error.get_or_insert_with(|| {
+                            "Could not confirm that ChatGPT Plan stopped sending requests.".into()
+                        });
+                    }
+                }
                 // The helper reader drains all owner events before try_wait returns.
                 if session.grok_retirement_pending {
                     self.grok_retirement_unconfirmed = true;
@@ -2152,7 +2395,11 @@ impl Host {
                     self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
                     session.annotate_end_timeout(&mut self.session_snapshot);
                 }
-                let stopped_cleanly = process.code == Some(0) && !session.grok_retirement_pending;
+                let stopped_cleanly = process.code == Some(0)
+                    && !session.grok_retirement_pending
+                    && session.plan_failure.is_none()
+                    && (!session.uses_plan
+                        || (session.plan_drained && session.export_panel_revision.is_none()));
                 if stopped_cleanly
                     && session.hidden_idle_end_ack
                     && session.end_deadline_error.is_none()
@@ -2239,6 +2486,8 @@ impl Host {
                 .and_then(GrokBuildSetup::close_deadline)
                 .map(|until| until.saturating_duration_since(now)),
             share_deadline.map(|until| until.saturating_duration_since(now)),
+            self.plan_startup_until
+                .map(|until| until.saturating_duration_since(now)),
             self.hotkeys
                 .next_wake()
                 .map(|until| until.saturating_duration_since(now)),
@@ -2434,11 +2683,17 @@ fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct CommittedMeetingPreparation {
+    speech: Option<CloudSpeechStart>,
+    plan: Option<PlanScope>,
+}
+
 fn save_meeting_preparation(
     store: &DesktopSettingsStore,
     preparation: MeetingPreparation,
     confirmed_speech: Option<CloudSpeechSettings>,
-) -> Result<Option<CloudSpeechStart>, PreferencesError> {
+) -> Result<CommittedMeetingPreparation, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
     if settings.cloud_speech != confirmed_speech {
@@ -2487,10 +2742,28 @@ fn save_meeting_preparation(
     };
     settings.preferences.onboarding_completed = true;
     writer.save(&settings)?;
-    Ok(confirmed_speech.map(|connection| CloudSpeechStart {
+    let plan = if let Some(selected) = settings.chatgpt_answer {
+        // Capture the exact committed document under the same settings writer.
+        let (saved, revision) = store.read_with_revision()?;
+        let revision = revision.ok_or(PreferencesError::InvalidConfiguration)?;
+        if saved.chatgpt_answer.as_ref() != Some(&selected) {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        let mut lease = [0_u8; 16];
+        unsafe { libc::arc4random_buf(lease.as_mut_ptr().cast(), lease.len()) };
+        Some(PlanScope {
+            lease,
+            revision,
+            selected,
+        })
+    } else {
+        None
+    };
+    let speech = confirmed_speech.map(|connection| CloudSpeechStart {
         connection,
         audio: settings.preferences.audio,
-    }))
+    });
+    Ok(CommittedMeetingPreparation { speech, plan })
 }
 
 fn save_local_speech_model(
@@ -3114,6 +3387,54 @@ mod desktop_settings_tests {
     }
 
     #[test]
+    fn plan_scope_pins_the_bytes_committed_by_meeting_start() {
+        use freely_storage::{
+            ChatGptPendingRegistration, ChatGptPlanAnswerSettings, ChatGptPlanMetadata,
+        };
+        let fixture = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&fixture);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut settings = DesktopSettings::default();
+        let mut accounts =
+            ChatGptPlanMetadata::new("0e563bef-2c84-4c76-aa5f-9fe11eadfce2".parse().unwrap())
+                .unwrap();
+        let pending = ChatGptPendingRegistration {
+            account_id: "b4b3a6c7-56e9-4183-aa31-89986826c2d2".parse().unwrap(),
+            issued_client_id: "oaiapp_Fixture.V1".into(),
+        };
+        accounts.set_pending_registration(pending.clone()).unwrap();
+        accounts
+            .finish_pending_registration(&pending, "Fixture:Account".into())
+            .unwrap();
+        settings.chatgpt = Some(accounts);
+        settings.chatgpt_answer = Some(ChatGptPlanAnswerSettings {
+            account_id: pending.account_id,
+            model_slug: "Plan:Exact/V1".into(),
+        });
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let (_, previous) = store.read_with_revision().unwrap();
+
+        let committed = save_meeting_preparation(
+            &store,
+            MeetingPreparation {
+                onboarding_completed: true,
+                interface_language: MeetingLanguage::Russian,
+                speech_language: Some("ru".into()),
+                microphone: MeetingMicrophone::SystemDefault,
+                system_audio: MeetingSystemAudio::Off,
+            },
+            None,
+        )
+        .unwrap();
+        let (current, revision) = store.read_with_revision().unwrap();
+        let scope = committed.plan.unwrap();
+        assert_ne!(previous, revision);
+        assert!(scope.matches_settings(&current, revision));
+        assert!(!scope.matches_settings(&current, previous));
+        assert_eq!(current.interface_language, InterfaceLanguage::Russian);
+    }
+
+    #[test]
     fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
         let fixture = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
         let directory = TestDirectory::for_connection(&fixture);
@@ -3148,6 +3469,7 @@ mod desktop_settings_tests {
         approved.speech_language = Some("en".into());
         let grant = save_meeting_preparation(&store, approved, Some(cloud.clone()))
             .unwrap()
+            .speech
             .unwrap();
         assert_eq!(grant.connection, cloud);
         assert_eq!(grant.audio.speech_language, "en");
@@ -3160,7 +3482,9 @@ mod desktop_settings_tests {
         );
         save_cloud_speech(&store, None).unwrap();
         assert_eq!(
-            save_meeting_preparation(&store, prepare, None).unwrap(),
+            save_meeting_preparation(&store, prepare, None)
+                .unwrap()
+                .speech,
             None
         );
         assert_eq!(
