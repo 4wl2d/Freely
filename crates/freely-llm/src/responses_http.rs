@@ -519,8 +519,12 @@ impl ResponsesHttpExecution {
         let (limit, timeout) = progress.watchdog(deadline, config);
         check_image_admission(admission)?;
         let response = timeout_at(limit, request.send()).await;
-        // A revoked body surfaces as a transport error in Reqwest.
-        check_image_admission(admission)?;
+        // A revoked upload surfaces as a transport error in Reqwest. Once a
+        // request body has been sent, its upload deadline must not cut off
+        // a valid response. The generation separately checks source scope.
+        if !matches!(&response, Ok(Ok(_))) {
+            check_image_admission(admission)?;
+        }
         let mut response = response.map_err(|_| timeout)?.map_err(redact_reqwest)?;
         let status = response.status().as_u16();
         freely_diag::record(
@@ -568,7 +572,9 @@ impl ResponsesHttpExecution {
         loop {
             let (limit, timeout) = progress.watchdog(deadline, config);
             let chunk = timeout_at(limit, response.chunk()).await;
-            check_image_admission(admission)?;
+            if !matches!(&chunk, Ok(Ok(_))) {
+                check_image_admission(admission)?;
+            }
             let chunk = chunk.map_err(|_| timeout)?.map_err(redact_reqwest)?;
             let Some(chunk) = chunk else { break };
             output.check_cancelled()?;

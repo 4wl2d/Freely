@@ -1,6 +1,6 @@
 use super::revocation::RevocationEvent;
-use freely_app::ScreenSelection;
-use freely_core::VisualSnapshotId;
+use freely_app::{AnswerSlice, ScreenSelection};
+use freely_core::{GenerationId, VisualSnapshotId};
 use freely_desktop::scene_trace::clock_ns;
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenContextRecipient, ScreenPreview, ScreenSize, WindowsScreenSource,
@@ -29,16 +29,15 @@ pub(super) struct VisualQuestion {
     display_crop: Option<[i32; 4]>,
     source_size: [u32; 2],
     encoded_size: [u32; 2],
-    expires_at: u64,
+    pub(super) expires_at: u64,
     pub(super) image_bytes: usize,
     pub(super) revoke_handle: u64,
+    pub(super) stop_upload_handle: u64,
 }
 
 impl VisualQuestion {
     pub(super) fn remaining(&self) -> Option<Duration> {
-        let elapsed = clock_ns()?;
-        let remaining = self.expires_at.checked_sub(elapsed)?;
-        (remaining != 0 && remaining <= MAX_PREVIEW_NS).then(|| Duration::from_nanos(remaining))
+        upload_remaining(self.expires_at, clock_ns())
     }
 
     pub(super) fn into_preview(self, png: Vec<u8>) -> Option<ScreenPreview> {
@@ -96,6 +95,11 @@ impl VisualQuestion {
     }
 }
 
+pub(super) fn upload_remaining(expires_at: u64, now: Option<u64>) -> Option<Duration> {
+    let remaining = expires_at.checked_sub(now?)?;
+    (remaining != 0 && remaining <= MAX_PREVIEW_NS).then(|| Duration::from_nanos(remaining))
+}
+
 fn bounded_source(width: u32, height: u32) -> bool {
     width != 0
         && height != 0
@@ -109,11 +113,13 @@ pub(super) struct PendingVisual {
     pub(super) question: String,
     pub(super) png: Arc<[u8]>,
     pub(super) event: Arc<RevocationEvent>,
+    pub(super) stop_upload: Arc<RevocationEvent>,
 }
 
 struct ActiveVisual {
     id: VisualSnapshotId,
     event: Arc<RevocationEvent>,
+    stop_upload: Arc<RevocationEvent>,
     receipt: Option<oneshot::Sender<bool>>,
     _closed: ScreenSourceClosedSubscription,
 }
@@ -140,6 +146,7 @@ impl VisualOwner {
             return Err(ScreenContextError::Stale);
         }
         let event = Arc::new(RevocationEvent::new().map_err(|_| ScreenContextError::Stale)?);
+        let stop_upload = Arc::new(RevocationEvent::new().map_err(|_| ScreenContextError::Stale)?);
         let closed = source.subscribe_closed({
             let event = event.clone();
             let end = end.clone();
@@ -167,12 +174,14 @@ impl VisualOwner {
             expires_at,
             image_bytes: preview.png.len(),
             revoke_handle: 0,
+            stop_upload_handle: 0,
         };
         let (receipt, received) = oneshot::channel();
         let mut active = self.0.lock();
         if let Some(previous) = active.replace(ActiveVisual {
             id: request.id,
             event: event.clone(),
+            stop_upload: stop_upload.clone(),
             receipt: Some(receipt),
             _closed: closed,
         }) {
@@ -184,6 +193,7 @@ impl VisualOwner {
                 question: question.to_owned(),
                 png: preview.png,
                 event,
+                stop_upload,
             },
             received,
         ))
@@ -203,6 +213,22 @@ impl VisualOwner {
         }
     }
 
+    pub(super) fn stop_upload(
+        &self,
+        answer: &AnswerSlice,
+        generation: GenerationId,
+        end: &watch::Sender<Option<Instant>>,
+    ) {
+        if let Some(active) = self
+            .0
+            .lock()
+            .as_ref()
+            .filter(|current| stop_matches_review(answer, generation, current.id))
+        {
+            signal(&active.stop_upload, end);
+        }
+    }
+
     pub(super) fn disconnected(&self) {
         // Supervision has confirmed Job retirement or never started a child.
         // Drop the pending receipt and source subscription in either case.
@@ -210,9 +236,67 @@ impl VisualOwner {
     }
 }
 
+fn stop_matches_review(
+    answer: &AnswerSlice,
+    generation: GenerationId,
+    review: VisualSnapshotId,
+) -> bool {
+    answer.controls.stop == Some(generation)
+        && answer.presentation.displayed().is_some_and(|displayed| {
+            displayed.identity.generation_id == generation
+                && displayed.identity.question_id.raw_value() == review.raw_value()
+        })
+}
+
 fn signal(event: &RevocationEvent, end: &watch::Sender<Option<Instant>>) {
     if event.signal().is_err() {
         // Losing the native visual fence requires immediate owned Job retirement.
         end.send_replace(Some(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freely_core::{GenerationIdentity, QuestionId, QuestionState, SessionEpoch};
+
+    #[test]
+    fn absolute_upload_deadline_denies_new_chunks_at_expiry() {
+        let deadline = MAX_PREVIEW_NS + 10;
+        assert_eq!(
+            upload_remaining(deadline, Some(10)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            upload_remaining(deadline, Some(deadline - 1)),
+            Some(Duration::from_nanos(1))
+        );
+        assert!(upload_remaining(deadline, Some(deadline)).is_none());
+        assert!(upload_remaining(deadline, Some(deadline + 1)).is_none());
+        assert!(upload_remaining(deadline, Some(9)).is_none());
+        assert!(upload_remaining(deadline, None).is_none());
+    }
+
+    #[test]
+    fn stop_matches_only_the_displayed_generation_and_its_review() {
+        let current = VisualSnapshotId::new();
+        let replacement = VisualSnapshotId::new();
+        let generation = GenerationId::new();
+        let mut question = QuestionState::manual("Reviewed frame");
+        question.id = QuestionId::from_uuid(current.raw_value());
+        let identity = GenerationIdentity {
+            session_epoch: SessionEpoch::new(1),
+            generation_id: generation,
+            question_id: question.id,
+            question_revision: question.revision,
+        };
+        let mut answer = AnswerSlice::default();
+        answer.presentation.begin(identity, question);
+        answer.controls.stop = Some(generation);
+        assert!(stop_matches_review(&answer, generation, current));
+        assert!(!stop_matches_review(&answer, generation, replacement));
+        assert!(!stop_matches_review(&answer, GenerationId::new(), current));
+        answer.controls.stop = None;
+        assert!(!stop_matches_review(&answer, generation, current));
     }
 }

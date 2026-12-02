@@ -112,11 +112,14 @@ impl ScreenSource for WindowsScreenSource {
     }
 }
 
-struct ReviewedSource(Arc<dyn Fn() -> bool + Send + Sync>);
+struct ReviewedSource {
+    available: ImageAdmission,
+    upload: ImageAdmission,
+}
 
 impl ScreenSource for ReviewedSource {
     fn is_available(&self) -> bool {
-        (self.0)()
+        (self.available)()
     }
 
     fn capture(&self, _crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
@@ -124,7 +127,9 @@ impl ScreenSource for ReviewedSource {
     }
 
     fn image_admission(&self) -> Option<ImageAdmission> {
-        Some(Arc::clone(&self.0))
+        let available = Arc::clone(&self.available);
+        let upload = Arc::clone(&self.upload);
+        Some(Arc::new(move || available() && upload()))
     }
 }
 
@@ -364,14 +369,15 @@ impl WindowsScreenContext {
         &self,
         preview: ScreenPreview,
         remaining: Duration,
-        available: Arc<dyn Fn() -> bool + Send + Sync>,
+        available: ImageAdmission,
+        upload: ImageAdmission,
     ) -> Result<ScreenSelection, ScreenContextError> {
         self.require_recipient(&preview.recipient)?;
         if remaining.is_zero() || remaining > PREVIEW_LIFETIME {
             return Err(ScreenContextError::ConfirmationRequired);
         }
         let expires_at = Instant::now() + remaining;
-        let source = Arc::new(ReviewedSource(available));
+        let source = Arc::new(ReviewedSource { available, upload });
         let mut state = self.state.lock();
         if !source.is_available() {
             return Err(ScreenContextError::Stale);
@@ -783,11 +789,14 @@ mod tests {
 
         let admitted = Arc::new(AtomicBool::new(true));
         let child_gate = admitted.clone();
+        let upload = Arc::new(AtomicBool::new(true));
+        let upload_gate = upload.clone();
         let child_scope = child
             .stage_owned_frame(
                 reviewed,
                 remaining,
                 Arc::new(move || child_gate.load(Ordering::Acquire)),
+                Arc::new(move || upload_gate.load(Ordering::Acquire)),
             )
             .unwrap();
         assert_ne!(child_scope.source_id, panel_scope.source_id);
@@ -800,6 +809,12 @@ mod tests {
         let captured = child.capture_approved(true).await.unwrap();
         assert_eq!(captured.png, preview.png.as_ref());
         assert_eq!(source.calls.load(Ordering::Acquire), 1);
+        assert!(child.is_current(&captured));
+        let body_gate = child.image_admission(&captured).unwrap();
+        assert!(body_gate());
+        upload.store(false, Ordering::Release);
+        assert!(!body_gate());
+        // Losing permission to send bytes does not invalidate a displayed reply.
         assert!(child.is_current(&captured));
         assert!(matches!(
             child.capture_approved(true).await,

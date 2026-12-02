@@ -7,7 +7,9 @@ use super::observation::{
 };
 use super::process;
 use super::revocation::RevocationEvent;
-use super::vision::{PendingVisual, VisualOwner, VisualQuestion, MAX_IMAGE_BYTES};
+use super::vision::{
+    upload_remaining, PendingVisual, VisualOwner, VisualQuestion, MAX_IMAGE_BYTES,
+};
 use super::wire::{read_frame, read_visual_image, write_frame, write_visual_image};
 use crate::windows_app::capture::NativeCapture;
 use crate::windows_app::text_field::valid_meeting_context;
@@ -16,10 +18,12 @@ use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, T
 use freely_core::{GenerationId, SessionPhase};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
+use freely_desktop::scene_trace::clock_ns;
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenPreview, WindowsScreenSource,
 };
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
+use freely_llm::ImageAdmission;
 use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
 use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
@@ -301,6 +305,8 @@ impl IsolatedMeeting {
     }
 
     pub(super) fn stop_answer(&self, generation: GenerationId) {
+        self.visual
+            .stop_upload(&self.slices.answer.borrow(), generation, &self.end);
         self.answer_stop.send_replace(Some(generation));
     }
 
@@ -762,8 +768,10 @@ async fn send_visual_question(
         question,
         png,
         event,
+        stop_upload,
     } = pending;
     request.revoke_handle = event.duplicate_for_child(process)?;
+    request.stop_upload_handle = stop_upload.duplicate_for_child(process)?;
     timeout(CONTROL_GRACE, async {
         write_frame(writer, &Command::VisualQuestion(request), COMMAND_BYTES).await?;
         write_frame(writer, &question, COMMAND_BYTES).await?;
@@ -1132,6 +1140,7 @@ async fn receive_visual_question(
     // The authenticated owner sent this handle from its exact, owned process
     // table. Take it once even if the reviewed frame is already stale.
     let event = Arc::new(unsafe { RevocationEvent::from_child_handle(request.revoke_handle) }?);
+    let stop_upload = unsafe { RevocationEvent::from_child_handle(request.stop_upload_handle) }?;
     let (question, png) = timeout(CONTROL_GRACE, async {
         let question: String = read_frame(reader, COMMAND_BYTES)
             .await?
@@ -1140,9 +1149,10 @@ async fn receive_visual_question(
         Ok::<_, anyhow::Error>((question, png))
     })
     .await??;
-    if !valid_question(&question) || event.is_signalled() {
+    if !valid_question(&question) || event.is_signalled() || stop_upload.is_signalled() {
         return Ok(None);
     }
+    let expires_at = request.expires_at;
     let checked_at = std::time::Instant::now();
     let Some(remaining) = request.remaining() else {
         return Ok(None);
@@ -1153,7 +1163,7 @@ async fn receive_visual_question(
     let Some(remaining) = remaining.checked_sub(checked_at.elapsed()) else {
         return Ok(None);
     };
-    let available: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new({
+    let available: ImageAdmission = Arc::new({
         let event = Arc::clone(&event);
         let owner = Arc::clone(owner);
         move || {
@@ -1162,8 +1172,11 @@ async fn receive_visual_question(
                     == WAIT_TIMEOUT
         }
     });
+    let upload: ImageAdmission = Arc::new(move || {
+        !stop_upload.is_signalled() && upload_remaining(expires_at, clock_ns()).is_some()
+    });
     Ok(meeting
-        .submit_owned_screen_question(frame, remaining, available, &question, runtime)
+        .submit_owned_screen_question(frame, remaining, available, upload, &question, runtime)
         .is_ok()
         .then_some(event))
 }

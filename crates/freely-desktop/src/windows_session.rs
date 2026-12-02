@@ -17,7 +17,7 @@ use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase};
 use freely_llm::{
     desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoreError,
     CredentialStoring, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider,
-    LlmProviding, SharedRequestBudget,
+    ImageAdmission, LlmProviding, SharedRequestBudget,
 };
 use freely_storage::{
     ApiAnswerSettings, AppPreferences, CustomAnswerSettings, LocalAnswerSettings,
@@ -366,17 +366,22 @@ impl Meeting {
         &self,
         preview: ScreenPreview,
         remaining: Duration,
-        available: Arc<dyn Fn() -> bool + Send + Sync>,
+        available: ImageAdmission,
+        upload: ImageAdmission,
         question: &str,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), ScreenContextError> {
         let _runtime = runtime.enter();
-        if !self.screen_request_ready() {
+        if !self.screen_request_ready() || !upload() {
             return Err(ScreenContextError::Stale);
         }
-        let scope = self
-            .screen
-            .stage_owned_frame(preview, remaining, Arc::clone(&available))?;
+        let reviewed = preview.id;
+        let scope = self.screen.stage_owned_frame(
+            preview,
+            remaining,
+            Arc::clone(&available),
+            Arc::clone(&upload),
+        )?;
         let selection = self.coordinator.prepare_screen_selection(Some(scope));
         if !self.coordinator.commit_screen_intent(selection) {
             self.revoke_screen(runtime);
@@ -388,11 +393,14 @@ impl Meeting {
         if !self.coordinator.commit_screen_intent(consent)
             || !self.screen_request_ready()
             || !available()
+            || !upload()
+            || !self
+                .coordinator
+                .answer_reviewed_screen_question(question, reviewed)
         {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);
         }
-        self.coordinator.answer_now(question, true, false);
         Ok(())
     }
 

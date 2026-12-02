@@ -11,9 +11,9 @@ use freely_audio::{
 use freely_core::{
     AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
     ContextTask, ConversationEngine, ConversationUpdate, DiscontinuityCause, GenerationId,
-    MeetingPeriod, QuestionState, QuestionTrigger, ReconciliationResult, ScreenContextMode,
-    SessionEpoch, SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus, TranscriptEvent,
-    TranscriptFinality,
+    MeetingPeriod, QuestionId, QuestionState, QuestionTrigger, ReconciliationResult,
+    ScreenContextMode, SessionEpoch, SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus,
+    TranscriptEvent, TranscriptFinality, VisualSnapshotId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -1098,6 +1098,22 @@ impl SessionCoordinator {
         if let Some(g) = &st.generation {
             g.request(question, true, capture_visual, detailed);
         }
+    }
+
+    /// Bind an approved frame to the mirrored question for generation-specific Stop.
+    pub fn answer_reviewed_screen_question(&self, text: &str, reviewed: VisualSnapshotId) -> bool {
+        let trimmed = text.trim();
+        let st = self.inner.lock();
+        if trimmed.is_empty() || !self.can_request_answer(&st) {
+            return false;
+        }
+        let Some(generation) = &st.generation else {
+            return false;
+        };
+        let mut question = QuestionState::manual(trimmed);
+        question.id = QuestionId::from_uuid(reviewed.raw_value());
+        generation.request(question, true, true, false);
+        true
     }
 
     pub fn quick_action(&self, action: QuickAction) {

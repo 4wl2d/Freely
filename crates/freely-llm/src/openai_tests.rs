@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -199,6 +199,46 @@ async fn openai_sends_the_exact_model_id_and_api_key_payload_and_streams_text() 
         );
         assert_eq!(stream.recv().await, Some(Ok(LlmEvent::Completed)));
         assert_eq!(stream.recv().await, None);
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn openai_accepts_a_valid_reply_after_its_image_upload_deadline() {
+    within(async {
+        let listener = listen().await;
+        let mut configuration = OpenAiConfiguration::new(MODEL);
+        configuration.vision_supported = true;
+        let provider = OpenAiResponsesProvider::with_test_endpoint(
+            Arc::new(InMemoryCredentialStore::new(Some(API_KEY.into()))),
+            configuration,
+            Arc::new(SharedRequestBudget::default()),
+            format!("http://{}/v1/responses", listener.local_addr().unwrap()),
+        );
+        let upload_allowed = Arc::new(AtomicBool::new(true));
+        let server_gate = Arc::clone(&upload_allowed);
+        let server = tokio::spawn(async move {
+            let (mut socket, body) = accept_request(&listener).await;
+            assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+            // The whole image has already been received at this point.
+            server_gate.store(false, Ordering::Release);
+            let events = [DELTA, COMPLETED].concat();
+            respond_sse(&mut socket, &events, events.len()).await;
+        });
+        let png = image_probe::challenge_png([0, 7, 5, 8, 2, 4, 3, 1]).unwrap();
+        let mut image_request = request();
+        image_request.image = Some(
+            LlmImage::new(png, LlmImageFormat::Png)
+                .with_admission(Arc::new(move || upload_allowed.load(Ordering::Acquire))),
+        );
+        let mut stream = provider.stream(image_request).await.unwrap();
+        assert_eq!(
+            stream.recv().await,
+            Some(Ok(LlmEvent::TextDelta("Ответ".into())))
+        );
+        assert!(matches!(stream.recv().await, Some(Ok(LlmEvent::Usage(_)))));
+        assert_eq!(stream.recv().await, Some(Ok(LlmEvent::Completed)));
         server.await.unwrap();
     })
     .await;
