@@ -78,6 +78,86 @@ function Find-VisualCppRuntime {
     throw "Could not find the $Architecture Visual C++ app-local redistributable files"
 }
 
+function Open-FreelyPackageLock {
+    param([string]$Output, [string]$Name)
+
+    # Reuse the same lock file across runs. Closing the handle releases the lock.
+    $path = Join-Path $Output ".$($Name.ToLowerInvariant()).package.lock"
+    [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+function Assert-FreelyPackageOutputsAbsent {
+    param([string]$Output, [string]$Name)
+
+    foreach ($file in @("$Name-components.json", "$Name.msi", "$Name.msi.sha256")) {
+        $path = Join-Path $Output $file
+        if (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue) {
+            throw "Refusing to replace an existing package output: $path"
+        }
+    }
+}
+
+function Publish-FreelyPackageFiles {
+    param(
+        [string]$Output, [string]$Inventory, [string]$Receipt,
+        [string]$Candidate, [string]$MsiSha256
+    )
+
+    # Keep the completed outputs beside their final paths so each move stays on one volume.
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $Output ".freely-package-$([guid]::NewGuid())")).FullName
+    try {
+        # The installed smoke opens the MSI before looking for its sidecars.
+        $entries = foreach ($source in @($Inventory, $Receipt, $Candidate)) {
+            $file = [IO.Path]::GetFileName($source)
+            $staged = Join-Path $stage $file
+            [IO.File]::Copy($source, $staged, $false)
+            $sha = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
+            if ($source -ceq $Candidate -and $sha -ine $MsiSha256) {
+                throw 'The staged MSI does not match the package checksum.'
+            }
+            @{
+                Staged = $staged
+                Target = Join-Path $Output $file
+                Sha256 = $sha
+            }
+        }
+        $published = @()
+        try {
+            foreach ($entry in $entries) {
+                [IO.File]::Move($entry.Staged, $entry.Target, $false)
+                $published += $entry
+            }
+        }
+        catch {
+            [array]::Reverse($published)
+            foreach ($entry in $published) {
+                try {
+                    $item = Get-Item -LiteralPath $entry.Target -Force -ErrorAction SilentlyContinue
+                    if (!$item) { continue }
+                    if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                        (Get-FileHash -LiteralPath $entry.Target -Algorithm SHA256).Hash -cne $entry.Sha256) {
+                        Write-Warning "Package rollback left a changed path intact: $($entry.Target)" -WarningAction Continue
+                        continue
+                    }
+                    [IO.File]::Delete($entry.Target)
+                }
+                catch {
+                    Write-Warning "Package rollback failed for $($entry.Target). $($_.Exception.Message)" -WarningAction Continue
+                }
+            }
+            throw
+        }
+    }
+    finally {
+        try {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+        catch {
+            Write-Warning "Could not remove package staging directory $stage. $($_.Exception.Message)" -WarningAction Continue
+        }
+    }
+}
+
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
 if (!$OutputDirectory) {
@@ -85,10 +165,13 @@ if (!$OutputDirectory) {
 }
 $output = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $name = "Freely-$Version-windows-$Architecture"
-$scratch = Join-Path ([IO.Path]::GetTempPath()) "freely-package-$([guid]::NewGuid())"
-New-Item -ItemType Directory -Path $scratch | Out-Null
+$lock = Open-FreelyPackageLock -Output $output -Name $name
+$scratch = $null
 
 try {
+    Assert-FreelyPackageOutputsAbsent -Output $output -Name $name
+    $scratchPath = Join-Path ([IO.Path]::GetTempPath()) "freely-package-$([guid]::NewGuid())"
+    $scratch = (New-Item -ItemType Directory -Path $scratchPath).FullName
     $payload = New-Item -ItemType Directory -Path (Join-Path $scratch 'payload')
     $licenses = New-Item -ItemType Directory -Path (Join-Path $payload 'Resources/Licenses')
     $models = New-Item -ItemType Directory -Path (Join-Path $payload 'Resources/Models')
@@ -166,8 +249,14 @@ try {
     $receiptPath = Join-Path $scratch "$name.msi.sha256"
     $inventory | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 $inventoryPath
     [IO.File]::WriteAllText($receiptPath, "$msiSha  $name.msi`n", [Text.Encoding]::ASCII)
-    Move-Item -LiteralPath $inventoryPath, $candidate, $receiptPath -Destination $output -Force
+    Publish-FreelyPackageFiles -Output $output -Inventory $inventoryPath -Receipt $receiptPath `
+        -Candidate $candidate -MsiSha256 $msiSha
 }
 finally {
-    Remove-Item -LiteralPath $scratch -Recurse -Force
+    try {
+        if ($scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    }
+    finally {
+        $lock.Dispose()
+    }
 }
