@@ -31,7 +31,10 @@ use parking_lot::Mutex;
 use std::{
     cell::RefCell,
     sync::{Arc, Weak},
+    time::{Duration, Instant},
 };
+
+const STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
@@ -41,7 +44,9 @@ enum Phase {
     Starting,
     Live,
     Stopping,
-    StopFailed,
+    StopFailed {
+        retry_at: Instant,
+    },
     Draining,
 }
 
@@ -144,7 +149,22 @@ impl PresentationStream {
         retire_capture(&self.owner, self.mtm, generation, false);
     }
 
-    /// False includes a failed native stop, which may be retried with `stop`.
+    /// Retry a failed stop of the retained stream while AppKit is being pumped.
+    pub fn retry_failed_stop(&mut self) {
+        let generation = {
+            let state = self.owner.state.get(self.mtm).borrow();
+            let Phase::StopFailed { retry_at } = state.phase else {
+                return;
+            };
+            if Instant::now() < retry_at {
+                return;
+            }
+            state.generation
+        };
+        retire_capture(&self.owner, self.mtm, generation, false);
+    }
+
+    /// A failed stop still owns the native capture until its stop is confirmed.
     pub fn is_drained(&self) -> bool {
         self.owner.state.get(self.mtm).borrow().phase == Phase::Idle
     }
@@ -348,7 +368,7 @@ fn retire_capture(
             *state = State::default();
             return;
         }
-        if !matches!(state.phase, Phase::Live | Phase::StopFailed) {
+        if !matches!(state.phase, Phase::Live | Phase::StopFailed { .. }) {
             return;
         }
         state.phase = Phase::Stopping;
@@ -370,8 +390,9 @@ fn retire_capture(
                 if stopped || owner.state.get(mtm).borrow().native_stopped {
                     drain_capture(owner, mtm, generation);
                 } else {
-                    owner.state.get(mtm).borrow_mut().phase = Phase::StopFailed;
-                    // Never acknowledge a failed stop. The generation is already retired.
+                    owner.state.get(mtm).borrow_mut().phase = Phase::StopFailed {
+                        retry_at: Instant::now() + STOP_RETRY_DELAY,
+                    };
                 }
             });
         });

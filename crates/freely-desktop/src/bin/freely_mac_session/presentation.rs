@@ -561,6 +561,7 @@ impl PresentationDriver {
         bridge: &PresentationBridge,
         visibility_revision: Option<u64>,
     ) {
+        self.stream.retry_failed_stop();
         let (status, invalidate_approval) = {
             // The writer cannot advance the intent during a native draw. This
             // also orders a racing display-lock request before any later draw.

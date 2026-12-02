@@ -49,6 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const HIDE_TIMEOUT: Duration = Duration::from_secs(2);
+const END_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HELPER_RETRY: Duration = Duration::from_millis(50);
 const CONNECTION_SETTINGS_UNAVAILABLE: &str =
@@ -134,6 +135,8 @@ struct Session {
     hidden_idle_end_ack: bool,
     end_requested: bool,
     end_sent: bool,
+    end_deadline: Option<Instant>,
+    end_deadline_error: Option<&'static str>,
     ui_sent: Option<u64>,
     ui_applied: Option<u64>,
     export_panel_revision: Option<u64>,
@@ -144,6 +147,24 @@ struct Session {
     startup_context: MeetingStartContext,
     start_request: Option<MeetingStartId>,
     revoke_cloud_speech: bool,
+}
+
+impl Session {
+    fn request_end(&mut self) {
+        if !self.end_requested {
+            self.end_requested = true;
+            self.end_deadline = Some(Instant::now() + END_TIMEOUT);
+        }
+    }
+
+    fn annotate_end_timeout(&self, snapshot: &mut SessionSnapshot) {
+        if let Some(message) = self.end_deadline_error {
+            snapshot.error = Some(match snapshot.error.take() {
+                Some(error) => format!("{message}\n{error}"),
+                None => message.into(),
+            });
+        }
+    }
 }
 
 struct Host {
@@ -910,7 +931,7 @@ impl Host {
         self.show_answer = false;
         self.confirm_end = false;
         if let Some(session) = &mut self.session {
-            session.end_requested = true;
+            session.request_end();
             session.startup_context = MeetingStartContext::default();
         }
     }
@@ -1294,12 +1315,13 @@ impl Host {
             return;
         };
         match event {
-            SessionEvent::Snapshot(snapshot) => {
+            SessionEvent::Snapshot(mut snapshot) => {
                 if snapshot.capture_ready {
                     if let Some(request_id) = session.start_request.take() {
                         self.meeting_ready = Some(request_id);
                     }
                 }
+                session.annotate_end_timeout(&mut snapshot);
                 self.session_snapshot = snapshot;
                 self.session_changed = true;
             }
@@ -1313,7 +1335,7 @@ impl Host {
             SessionEvent::TranscriptExportResult(Ok(())) => {
                 self.start_session = false;
                 self.confirm_end = false;
-                session.end_requested = true;
+                session.request_end();
                 session.end_sent = true;
                 session.export_panel_revision = None;
             }
@@ -2007,6 +2029,8 @@ impl Host {
                     hidden_idle_end_ack: false,
                     end_requested: false,
                     end_sent: false,
+                    end_deadline: None,
+                    end_deadline_error: None,
                     ui_sent: None,
                     ui_applied: None,
                     export_panel_revision: None,
@@ -2067,9 +2091,29 @@ impl Host {
             }
         }
         if let Some(session) = &mut self.session {
+            if session
+                .end_deadline
+                .is_some_and(|until| Instant::now() >= until)
+            {
+                session.end_deadline = None;
+                let language = self
+                    .desktop_settings
+                    .as_ref()
+                    .and_then(|store| store.read_existing().ok())
+                    .map(|settings| settings.interface_language);
+                session.end_deadline_error = Some(match language {
+                    Some(InterfaceLanguage::Russian) => {
+                        "Завершение встречи заняло больше двух секунд."
+                    }
+                    _ => "Meeting cleanup exceeded two seconds.",
+                });
+                session.annotate_end_timeout(&mut self.session_snapshot);
+                self.session_changed = true;
+            }
             if let Some(process) = session.process.try_wait()? {
                 if process.code == Some(0)
                     && session.hidden_idle_end_ack
+                    && session.end_deadline_error.is_none()
                     && !self.quitting
                     && self.desired_visible
                     && self
@@ -2145,6 +2189,10 @@ impl Host {
             draining.then_some(Duration::from_millis(10)),
             checking_previous_helper.then_some(HELPER_RETRY),
             panel_deadline.map(|until| until.saturating_duration_since(now)),
+            self.session
+                .as_ref()
+                .and_then(|session| session.end_deadline)
+                .map(|until| until.saturating_duration_since(now)),
             self.chatgpt_setup
                 .as_ref()
                 .and_then(ChatGptSetup::close_deadline)

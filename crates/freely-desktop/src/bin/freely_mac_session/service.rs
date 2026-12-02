@@ -266,7 +266,23 @@ pub(super) fn run() -> Result<()> {
         });
     }
     drop(tray);
-    runtime.block_on(session)?
+    // The worker can finish before ScreenCaptureKit and the AppKit callbacks drain.
+    if let Some(exit) = runtime.block_on(session)?? {
+        let mut output = io::stdout();
+        let write = publish(&mut output, exit.terminal);
+        if write.as_ref().is_err_and(is_broken_pipe) {
+            ui.audio_authorization.disconnect();
+        }
+        if exit.hidden_idle_end && exit.command_result.is_ok() && write.is_ok() {
+            pipe_closed(write_message(
+                &mut output,
+                &SessionEvent::HiddenIdleCaptureEnded,
+            ))?;
+        }
+        pipe_closed(exit.command_result)?;
+        pipe_closed(write)?;
+    }
+    Ok(())
 }
 
 fn read_commands(send: mpsc::Sender<Input>, authorization: Arc<AudioAuthorization>) {
@@ -696,16 +712,25 @@ impl LlmProviding for UnavailableProvider {
     }
 }
 
+struct SessionExit {
+    terminal: SessionSnapshot,
+    hidden_idle_end: bool,
+    command_result: io::Result<()>,
+}
+
 async fn serve(
     mut receive: mpsc::Receiver<Input>,
     mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
     ui: Arc<SessionUi>,
-) -> Result<()> {
+) -> Result<Option<SessionExit>> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
     let initial = tokio::select! {
         biased;
-        power = power_events.recv() => return interrupted_preparation(&mut output, power),
+        power = power_events.recv() => {
+            interrupted_preparation(&mut output, power)?;
+            return Ok(None);
+        }
         initial = receive.recv() => initial,
     };
     let (revision, active, cloud_speech, context) = match initial {
@@ -718,8 +743,11 @@ async fn serve(
         Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
             (revision, active, None, MeetingStartContext::default())
         }
-        Some(Input::Disconnected(result)) => return Ok(result?),
-        None => return Ok(()),
+        Some(Input::Disconnected(result)) => {
+            result?;
+            return Ok(None);
+        }
+        None => return Ok(None),
         _ => anyhow::bail!("Freely host omitted session initialization"),
     };
     anyhow::ensure!(context.is_valid(), "Invalid meeting context");
@@ -736,10 +764,16 @@ async fn serve(
     let prepared = loop {
         tokio::select! {
             biased;
-            power = power_events.recv() => return interrupted_preparation(&mut output, power),
+            power = power_events.recv() => {
+                interrupted_preparation(&mut output, power)?;
+                return Ok(None);
+            }
             input = receive.recv() => match input {
-                Some(Input::Command(SessionCommand::End)) | None => return Ok(()),
-                Some(Input::Disconnected(result)) => return Ok(result?),
+                Some(Input::Command(SessionCommand::End)) | None => return Ok(None),
+                Some(Input::Disconnected(result)) => {
+                    result?;
+                    return Ok(None);
+                }
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                     ui.request(revision, active);
                 }
@@ -762,7 +796,7 @@ async fn serve(
                     ..Default::default()
                 },
             )?;
-            return Ok(());
+            return Ok(None);
         }
     };
     let PreparedSession {
@@ -776,7 +810,8 @@ async fn serve(
         cloud_speech,
     } = prepared;
     if let Ok(power) = power_events.try_recv() {
-        return interrupted_preparation(&mut output, Some(power));
+        interrupted_preparation(&mut output, Some(power))?;
+        return Ok(None);
     }
     let hidden_idle_eligible = DESKTOP_RELEASE && speech.is_some() && transcription_only;
     if let Some(grant) = cloud_speech {
@@ -864,19 +899,11 @@ async fn serve(
         && terminal.capture_ready
         && terminal.status == "Stopped"
         && terminal.error.is_none();
-    let write = publish(&mut output, terminal);
-    if write.as_ref().is_err_and(is_broken_pipe) {
-        ui.audio_authorization.disconnect();
-    }
-    if hidden_idle_end && process.is_ok() && write.is_ok() {
-        pipe_closed(write_message(
-            &mut output,
-            &SessionEvent::HiddenIdleCaptureEnded,
-        ))?;
-    }
-    pipe_closed(process)?;
-    pipe_closed(write)?;
-    Ok(())
+    Ok(Some(SessionExit {
+        terminal,
+        hidden_idle_end,
+        command_result: process,
+    }))
 }
 
 fn interrupted_preparation(output: &mut impl Write, event: Option<PowerEvent>) -> Result<()> {
