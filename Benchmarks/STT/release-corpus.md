@@ -79,8 +79,8 @@ Annotate conversational negatives from continuous windows with known coverage, s
 Use the `unicode` word profile for WER on Russian and mixed input. It preserves Cyrillic and normalized Unicode spellings, including the distinction between е and ё. For the recommended engine, the new corpus targets are WER ≤20% on clean speech and ≤30% on noisy meetings.
 
 ```sh
-kb run script-benchmarks-stt-analyze -- /absolute/path/to/samples.jsonl --word-profile unicode
-kb run script-benchmarks-stt-aligned-latency -- /absolute/path/to/samples.jsonl /absolute/path/to/timed-fixtures.json --word-profile unicode --expected-replays /absolute/path/to/replay-plan.json
+kb run project-script -- script-benchmarks-stt-analyze /absolute/path/to/samples.jsonl --word-profile unicode
+kb run project-script -- script-benchmarks-stt-aligned-latency /absolute/path/to/samples.jsonl /absolute/path/to/timed-fixtures.json --word-profile unicode --expected-replays /absolute/path/to/replay-plan.json
 ```
 
 The replay plan is a JSON list of source and fixture pairs, for example `[{"source":"systemAudio","fixture":"meeting-01"}]`. Each referenced fixture supplies a fixed `duration`, `sourceStart`, and timed `words`. With the plan, words whose reference end falls inside a planned window stay in the coverage denominator when partials stop early or never appear. The report records matched and reference word counts, missing replays and empty partials. The historical AMI calculation retains its original defaults when no replay plan is supplied.
@@ -92,7 +92,7 @@ The aligned scorer computes latency from the recorded emission clock. For first-
 Freeze the replay IDs, labels and maximum matching delay before testing. Review the full replay for negative and ambiguous cases and include enough playback after the last question for its complete matching window. Store the corpus, annotation and observation receipts with the result.
 
 ```sh
-kb run script-benchmarks-stt-run -- automatic-help \
+kb run project-script -- script-benchmarks-stt-run automatic-help \
   --references /absolute/path/to/help-plan.json \
   --observations /absolute/path/to/help-observations.json
 ```

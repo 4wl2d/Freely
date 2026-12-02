@@ -40,6 +40,9 @@ def verify_artifact(directory, reference, *, load=False):
         raise ValueError("Each evidence file needs a path and SHA-256")
     path = directory / reference["path"]
     with path.open("rb") as stream:
+        if not stream.read(1):
+            raise ValueError(f"Empty evidence file {path.name}")
+        stream.seek(0)
         data = stream.read() if load else None
         actual = (hashlib.sha256(data) if load else hashlib.file_digest(stream, "sha256")).hexdigest()
     if actual != digest(reference.get("sha256")):
