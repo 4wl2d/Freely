@@ -8,10 +8,28 @@ from aligned_latency import measure
 from answer_latency import measure as measure_answer_latency
 from automatic_help import measure as measure_automatic_help, read_observed_traces
 from endpoint_analyze import score
+from prepare_release_ami import listening_windows, uncovered_audio
 from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
 from visibility_review import make_visibility
 
 class MeasurementTests(unittest.TestCase):
+    def test_ami_review_keeps_uncovered_audio_in_the_listening_plan(self):
+        spans = [
+            {'startSeconds': 60, 'endSeconds': 80},
+            {'startSeconds': None, 'endSeconds': None},
+            {'startSeconds': 10, 'endSeconds': 70},
+            {'startSeconds': 80, 'endSeconds': 100},
+        ]
+        duration = 120.0625
+        self.assertEqual(uncovered_audio(spans, duration), [
+            {'startSeconds': 0.0, 'endSeconds': 10},
+            {'startSeconds': 100, 'endSeconds': duration},
+        ])
+        self.assertEqual(listening_windows(duration), [
+            {'startSeconds': start, 'endSeconds': end, 'reviewed': False, 'acousticCondition': None}
+            for start, end in [(0, 60), (60, 120), (120, duration)]
+        ])
+
     def test_answer_latency_requires_compositor_proof_and_keeps_planned_misses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

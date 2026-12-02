@@ -14,6 +14,7 @@ from zipfile import ZipFile
 MANIFEST = Path(__file__).with_name("release-ami-manifest.json")
 NITE = "{http://nite.sourceforge.net/}"
 HREF_IDS = re.compile(r"\bid\(([^)]+)\)")
+LISTENING_WINDOW_SECONDS = 60
 
 
 def verify_asset(path, size, digests):
@@ -128,6 +129,63 @@ def review_spans(archive, meeting, speakers, duration, dialogue_types, question_
     ))
 
 
+def uncovered_audio(spans, duration):
+    """Complement the union of valid act spans across all channels."""
+    covered_until = 0.0
+    gaps = []
+    intervals = sorted(
+        (span["startSeconds"], span["endSeconds"])
+        for span in spans if span["startSeconds"] is not None
+    )
+    for start, end in intervals:
+        if start > covered_until:
+            gaps.append({"startSeconds": covered_until, "endSeconds": start})
+        covered_until = max(covered_until, end)
+    if covered_until < duration:
+        gaps.append({"startSeconds": covered_until, "endSeconds": duration})
+    return gaps
+
+
+def listening_windows(duration):
+    return [
+        {
+            "startSeconds": start,
+            "endSeconds": min(start + LISTENING_WINDOW_SECONDS, duration),
+            "reviewed": False,
+            "acousticCondition": None,
+        }
+        for start in range(0, math.ceil(duration), LISTENING_WINDOW_SECONDS)
+    ]
+
+
+def question_adjacencies(archive, meeting, spans, question_ids, adjacency_types):
+    """Provide publisher-linked context across speakers for the pinned questions."""
+    by_id = {span["id"]: span for span in spans}
+    pairs = read_xml(archive, f"dialogueActs/{meeting}.adjacency-pairs.xml")
+    links = []
+    for pair in pairs.findall("adjacency-pair"):
+        pointers = {
+            pointer.attrib["role"]: pointer.attrib["href"]
+            for pointer in pair.findall(NITE + "pointer")
+        }
+        source_ref = HREF_IDS.search(pointers.get("source", ""))
+        target_ref = HREF_IDS.search(pointers.get("target", ""))
+        if source_ref is None or target_ref is None or source_ref[1] not in question_ids:
+            continue
+        source, target = by_id[source_ref[1]], by_id.get(target_ref[1])
+        kind = adjacency_types.get(pointers.get("type"))
+        if (target is None or kind is None or target["startSeconds"] is None
+                or source["channel"] == target["channel"]):
+            continue
+        links.append({
+            "questionId": source["id"],
+            "targetActId": target["id"],
+            "pairId": pair.attrib[NITE + "id"],
+            "sourceRelation": kind,
+        })
+    return sorted(links, key=lambda link: (link["questionId"], link["targetActId"], link["pairId"]))
+
+
 def build_cohort(manifest, data_dir, include_review):
     annotations = manifest["annotations"]
     archive_path = data_dir / annotations["file"]
@@ -149,6 +207,10 @@ def build_cohort(manifest, data_dir, include_review):
             f"da-types.xml#id({item.attrib[NITE + 'id']})": item.attrib["name"]
             for item in ontology.findall("./da-type/da-type")
         }
+        adjacency_types = {
+            f"ap-types.xml#id({item.attrib[NITE + 'id']})": item.attrib["name"]
+            for item in read_xml(archive, "ontologies/ap-types.xml").iter("ap-type")
+        } if include_review else {}
         for asset in manifest["recordings"]:
             path = data_dir / asset["file"]
             verify_asset(path, asset["bytes"], {asset["sha256"]})
@@ -166,13 +228,20 @@ def build_cohort(manifest, data_dir, include_review):
             recordings.append({"meeting": meeting, "file": asset["file"], "durationSeconds": duration})
             questions.extend(selected)
             if include_review:
+                question_ids = {question["id"] for question in selected}
+                spans = review_spans(
+                    archive, meeting, meetings[meeting].findall("speaker"), duration,
+                    dialogue_types, question_ids,
+                )
                 review_recordings.append({
                     **recordings[-1],
                     "audioSha256": asset["sha256"],
                     "negativeReviewComplete": False,
-                    "spans": review_spans(
-                        archive, meeting, meetings[meeting].findall("speaker"), duration,
-                        dialogue_types, {question["id"] for question in selected},
+                    "listeningWindows": listening_windows(duration),
+                    "uncoveredAudio": uncovered_audio(spans, duration),
+                    "spans": spans,
+                    "questionAdjacencies": question_adjacencies(
+                        archive, meeting, spans, question_ids, adjacency_types,
                     ),
                 })
 
