@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "5e167e16689fc03fed8c8d9eab4e2a27e04996f1",
+  "sourceTree": "1fa04b119bd0def18e3a0b5ca6f1f2cc81d03533",
+  "startedAtUtc": "2026-12-02T21:21:46.013893+00:00",
+  "scope": "Isolated idle native Preview host via IPC, without audio, desktop recording, or physical input.",
+  "bundleExecutableSha256": {
+    "Contents/MacOS/FreelyRustPreview": "2b100cdeaec3df1ea5c75431681d5d1f72b104dfe61ed984733f0aff2299290f",
+    "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "b3e282c19206ae5d9a254dfcadc8f0720cd59bde9ee4d0411b28516b549b4289",
+    "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "0a6be70811fdeccab372d8a52aba162018d59e78a8d0a3bd241124eade4a22d2",
+    "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "f3cb30a6dd7714077cbb195d57284f70d30586fe50839b5c26fb5403cb7071f2"
+  },
+  "checks": {
+    "panelCleanlyRetiredBeforeDisplayShareReady": true,
+    "showStayedHiddenWhileLocked": true,
+    "replacementHostPreservedLock": true,
+    "toggleAndFocusStayedHiddenAfterUnlock": true,
+    "explicitShowRestoredANewOwnedPanel": true,
+    "allOwnedProcessesRetired": true
+  },
+  "rawReceiptSha256": "e441e377576a6df605273d4a3546f2c25e1c9465d5f495f41fe5a0aa9b5902c8",
+  "result": "passed"
+}
