@@ -60,6 +60,8 @@ The macOS 15 hosted job for `d6e69fa` passed workspace checks and opened Freely 
 
 ![New Freely welcome from the mounted macOS 15 package](assets/qa/macos-welcome-d6e69fa-macos15.png)
 
+On `b16e90d`, macOS 15 and macOS 26 both passed the Rust workspace checks and launched Freely from the mounted DMG. Both first-run screenshots show the two English actions. The macOS 15 capture matches the attached PNG byte for byte. The macOS 26 capture is 720 × 520 with SHA-256 `5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b`. [macOS 15 job](https://github.com/4wl2d/Freely/actions/runs/46883720580/job/143469297648) · [macOS 26 job](https://github.com/4wl2d/Freely/actions/runs/46883720580/job/143469296812)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
