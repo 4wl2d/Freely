@@ -1,19 +1,25 @@
 function Invoke-FreelyHostedMeetingAction {
-    param([string]$Probe, $Initial, [string]$Action)
+    param([string]$Probe, $Initial, [string]$Action, $Proof)
 
     $start = [Diagnostics.ProcessStartInfo]::new($Probe)
     $start.UseShellExecute = $false
     $start.ArgumentList.Add($Initial.Window.ToInt64().ToString([Globalization.CultureInfo]::InvariantCulture))
     $start.ArgumentList.Add($Initial.Process.Id.ToString([Globalization.CultureInfo]::InvariantCulture))
     $start.ArgumentList.Add($Action)
-    $actionProcess = [Diagnostics.Process]::Start($start)
+    try { $actionProcess = [Diagnostics.Process]::Start($start) }
+    catch {
+        $Proof.failedProbe = @{ action = $Action; status = 'couldNotStart' }
+        throw
+    }
     try {
         if (!$actionProcess.WaitForExit(12000)) {
+            $Proof.failedProbe = @{ action = $Action; status = 'timedOut' }
             if (!$actionProcess.HasExited) { $actionProcess.Kill() }
             [void]$actionProcess.WaitForExit(2000)
             throw "The hosted owned-meeting action $Action timed out."
         }
         if ($actionProcess.ExitCode -ne 0) {
+            $Proof.failedProbe = @{ action = $Action; status = 'exited'; exitCode = $actionProcess.ExitCode }
             throw "The hosted owned-meeting action $Action failed with exit $($actionProcess.ExitCode)."
         }
     }
@@ -139,7 +145,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $processes.Add($welcome)
         $initial = Wait-FreelyResidentPanel $job $welcome $Executable $Directory 0
         $processes.Add($initial.Process)
-        Invoke-FreelyHostedMeetingAction $Probe $initial 'commit-welcome'
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'commit-welcome' $proof
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (!(Test-Path -LiteralPath $settingsPath -PathType Leaf) -and
             !$initial.Process.HasExited -and $wait.ElapsedMilliseconds -lt 5000) {
@@ -163,10 +169,13 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.ownerPid = $owner.Id
         $proof.panelPid = $panel.Id
 
-        $proof.stage = 'start'
-        Invoke-FreelyHostedMeetingAction $Probe $initial 'start-meeting'
-        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-speech'
-        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering'
+        $proof.stage = 'startMeeting'
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'start-meeting' $proof
+        $proof.stage = 'confirmSpeech'
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-speech' $proof
+        $proof.stage = 'observeRecovering'
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering' $proof
+        $proof.stage = 'bindSession'
         $ids = @($job.ProcessIds())
         $childIds = @($ids | Where-Object { $_ -ne $owner.Id -and $_ -ne $panel.Id })
         if ($ids.Count -ne 3 -or $childIds.Count -ne 1 -or $ids -notcontains $owner.Id -or $ids -notcontains $panel.Id) {
@@ -192,7 +201,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
             throw 'Could not open the exact panel End confirmation.'
         }
         $endAction = [Diagnostics.Stopwatch]::StartNew()
-        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-end'
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-end' $proof
         if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) {
             throw 'End did not cleanly exit the exact installed session child.'
         }
