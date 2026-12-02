@@ -262,6 +262,9 @@ impl Published {
                     node.set_label(value.clone());
                     node.set_description(sample.label.clone());
                     node.set_value(value.clone());
+                } else if node.role() == Role::Label {
+                    // AccessKit puts a Label's value in UI Automation's Name.
+                    node.set_value(sample.label.clone());
                 }
                 if matches!(target, Target::Status) {
                     node.set_live(Live::Polite);
@@ -779,6 +782,27 @@ mod tests {
         );
         assert_eq!(published.invoke(first, &reopened), None);
         assert_eq!(published.invoke(first, &changed), None);
+    }
+
+    #[test]
+    fn welcome_disclosure_supplies_full_read_only_uia_text() {
+        let scope = Scope::Setup(Box::new(setup::Scope::welcome_fixture(
+            freely_storage::InterfaceLanguage::English,
+        )));
+        let target = Target::WelcomeIntro;
+        let text = "Welcome to Freely. Local audio stays on this PC. Cloud audio needs approval.";
+        let mut published = Published::default();
+        published.update(
+            Some(scope.clone()),
+            one_sample(target, text, Rect::new(2., 4., 280., 110.)),
+        );
+        let id = target.id(published.generation);
+        let tree = published.tree();
+        let node = &tree.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+        assert_eq!(node.role(), Role::Label);
+        assert_eq!(node.value(), Some(text));
+        assert!(!node.supports_action(Action::Click));
+        assert_eq!(published.invoke(id, &scope), None);
     }
 
     #[test]
