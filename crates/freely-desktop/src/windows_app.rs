@@ -656,6 +656,12 @@ fn same_speech_selection(expected: &DesktopSettings, committed: &DesktopSettings
         && (committed.cloud_speech.is_some() || expected.local_speech == committed.local_speech)
 }
 
+fn same_answer_start_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
+    expected.same_answer_routes(committed)
+        && expected.preferences.ai == committed.preferences.ai
+        && expected.preferences.selected_profile() == committed.preferences.selected_profile()
+}
+
 fn same_grok_build_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
     expected.grok_build_answer == committed.grok_build_answer
         && (committed.grok_build_answer.is_none()
@@ -669,6 +675,33 @@ mod plan_start_tests {
         ChatGptPendingRegistration, ChatGptPlanAnswerSettings, ChatGptPlanMetadata,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn a_meeting_rejects_an_answer_route_policy_or_selected_preset_change() {
+        use freely_storage::{ApiAnswerProvider, ApiAnswerSettings, UserProfile};
+
+        let mut expected = DesktopSettings::default();
+        expected.api_answer = Some(ApiAnswerSettings::new(
+            ApiAnswerProvider::OpenAi,
+            "reviewed-model".into(),
+        ));
+        let profile = UserProfile::new("Meeting profile");
+        expected.preferences.selected_profile_id = Some(profile.id);
+        expected.preferences.profiles.push(profile);
+        assert!(same_answer_start_selection(&expected, &expected.clone()));
+
+        let mut destination = expected.clone();
+        destination.api_answer.as_mut().unwrap().model = "another-model".into();
+        assert!(!same_answer_start_selection(&expected, &destination));
+
+        let mut automatic = expected.clone();
+        automatic.preferences.ai.automatic_answers = !expected.preferences.ai.automatic_answers;
+        assert!(!same_answer_start_selection(&expected, &automatic));
+
+        let mut instructions = expected.clone();
+        instructions.preferences.profiles[0].custom_instructions = "Use another scope.".into();
+        assert!(!same_answer_start_selection(&expected, &instructions));
+    }
 
     fn plan_settings(host: Uuid, account_id: Uuid, subject: &str) -> DesktopSettings {
         let registration = ChatGptPendingRegistration {
@@ -1423,16 +1456,29 @@ impl SetupWindow {
             }
         };
         let isolated_requested = session::isolated::requested();
-        let read_settings = if isolated_requested {
-            desktop.settings_store.read_with_revision()
-        } else {
-            desktop
-                .settings_store
-                .read_existing()
-                .map(|settings| (settings, None))
-        };
-        let (selected, settings_revision) = match read_settings {
-            Ok(selected) => selected,
+        let (selected, settings_revision) = match desktop.settings_store.read_with_revision() {
+            Ok((settings, Some(revision))) => (settings, revision),
+            Ok((defaults, None)) => {
+                drop(settings_lock);
+                let language = desktop.settings.interface_language;
+                desktop.settings = defaults;
+                desktop.welcome_language = Some(language);
+                desktop.chooser = None;
+                desktop.sync_local_model();
+                desktop.error = Some(
+                    match language {
+                        InterfaceLanguage::English => {
+                            "Saved meeting settings are missing. Set up Freely again before starting."
+                        }
+                        InterfaceLanguage::Russian => {
+                            "Сохранённые настройки встречи не найдены. Настройте Freely заново перед запуском."
+                        }
+                    }
+                    .into(),
+                );
+                cx.notify();
+                return;
+            }
             Err(error) => {
                 desktop.error = Some(error.to_string());
                 cx.notify();
@@ -1445,10 +1491,7 @@ impl SetupWindow {
         let unchanged_plan = same_chatgpt_selection(expected, &selected);
         let unchanged_grok = same_grok_build_selection(expected, &selected);
         let unchanged_custom = expected.custom_answer == selected.custom_answer;
-        let bound_isolated_answer = isolated_requested
-            && (session::isolated::eligible(expected) || session::isolated::eligible(&selected));
-        let unchanged_isolated_answer =
-            !bound_isolated_answer || expected.same_answer_routes(&selected);
+        let unchanged_answers = same_answer_start_selection(expected, &selected);
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -1481,9 +1524,18 @@ impl SetupWindow {
             cx.notify();
             return;
         }
-        if !unchanged_isolated_answer {
-            desktop.error =
-                Some("The answer connection changed. Review it and start again.".into());
+        if !unchanged_answers {
+            desktop.error = Some(
+                match desktop.settings.interface_language {
+                    InterfaceLanguage::English => {
+                        "The answer settings changed. Review them and start again."
+                    }
+                    InterfaceLanguage::Russian => {
+                        "Настройки ответов изменились. Проверьте их и запустите встречу снова."
+                    }
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -1518,8 +1570,22 @@ impl SetupWindow {
                 return;
             }
         }
-        let isolated_revision =
-            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings));
+        if isolated_requested && !session::isolated::eligible(&desktop.settings) {
+            desktop.error = Some(
+                match desktop.settings.interface_language {
+                    InterfaceLanguage::English => {
+                        "The saved meeting configuration is unavailable. Review the audio and answer settings."
+                    }
+                    InterfaceLanguage::Russian => {
+                        "Сохранённая конфигурация встречи недоступна. Проверьте настройки звука и ответов."
+                    }
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let isolated_revision = isolated_requested.then_some(settings_revision);
         let chatgpt_selected = desktop.settings.chatgpt_answer.is_some();
         let answers = match (isolated_revision, prepared_plan) {
             (Some(_), _) if !chatgpt_selected => None,

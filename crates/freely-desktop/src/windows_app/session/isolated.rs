@@ -35,7 +35,7 @@ use freely_llm::ImageAdmission;
 use freely_platform_win::wasapi_loopback::ParentProcessExclusion;
 use freely_storage::{
     local_answer_origin, valid_local_model_id, DesktopLocalSpeechModel, DesktopSettings,
-    DesktopSettingsStore, GrokBuildAnswerSettings, SystemAudioScope,
+    DesktopSettingsStore, DesktopSettingsWriter, GrokBuildAnswerSettings, SystemAudioScope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -770,9 +770,8 @@ async fn run_owned(
         let prepare = async {
             send_command(&mut writer, start).await?;
             if let (Some(plan), Some(listener)) = (plan.as_deref_mut(), listener) {
-                plan.prepare(listener, process)
-                    .await
-                    .map_err(|_| PreparationFailure::AnswerConnection)?;
+                return read_preparation_with_plan(&mut reader, plan.prepare(listener, process))
+                    .await;
             }
             read_preparation(&mut reader).await
         };
@@ -912,15 +911,18 @@ async fn run_owned(
                 Observation::AutomaticCaptureRequested(request) => {
                     automatic.accept_request(request, automatic_completed.clone())?;
                 }
-                Observation::PreparationFailed(PreparationFailure::AnswerConnection) if !cloud => {
+                Observation::PreparationFailed(
+                    failure @ (PreparationFailure::SettingsChanged
+                    | PreparationFailure::AnswerConnection),
+                ) if !cloud => {
                     let status = slices.session_status.borrow();
                     ensure!(
                         status.phase == SessionPhase::Preparing
                             && status.session_id.is_none()
                             && !status.capture_started,
-                        "Unexpected Windows answer preparation failure."
+                        "Unexpected Windows meeting preparation failure."
                     );
-                    return Err(PreparationFailure::AnswerConnection.into());
+                    return Err(failure.into());
                 }
                 Observation::Prepared | Observation::PreparationFailed(_) => {
                     return Err(anyhow!("Unexpected Windows meeting preparation receipt."));
@@ -1005,6 +1007,31 @@ async fn read_preparation(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     }
 }
 
+async fn read_preparation_with_plan(
+    reader: &mut (impl AsyncRead + Unpin),
+    relay: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let receipt = read_preparation(reader);
+    tokio::pin!(receipt, relay);
+    // The child can reject an old settings revision before it opens the plan pipe.
+    let (prepared, connected) = tokio::select! {
+        biased;
+        prepared = &mut receipt => {
+            if prepared.as_ref().is_err_and(|error| error.is::<PreparationFailure>()) {
+                return prepared;
+            }
+            (prepared, relay.await)
+        }
+        connected = &mut relay => (receipt.await, connected),
+    };
+    match prepared {
+        Err(error) if error.is::<PreparationFailure>() => Err(error),
+        prepared => connected
+            .map_err(|_| PreparationFailure::AnswerConnection.into())
+            .and(prepared),
+    }
+}
+
 async fn await_admission(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -1071,12 +1098,14 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 ))
             }
         };
-        let mut settings_lock = Some(store.open_writer()?);
-        let (mut settings, actual_revision) = store.read_with_revision()?;
-        ensure!(
-            actual_revision == Some(revision),
-            "Windows meeting settings changed before start."
-        );
+        let (lock, mut settings) = match read_start_settings(&store, revision) {
+            Ok(snapshot) => snapshot,
+            Err(failure) => {
+                send_preparation_failure(&mut writer, failure).await?;
+                return Ok(());
+            }
+        };
+        let mut settings_lock = Some(lock);
         speech.validate(&settings, &revision)?;
         ensure!(
             settings.grok_build_answer.is_some() == grok_workspace.is_some(),
@@ -1214,6 +1243,22 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         )
         .await
     })
+}
+
+fn read_start_settings(
+    store: &DesktopSettingsStore,
+    revision: [u8; 32],
+) -> Result<(DesktopSettingsWriter<'_>, DesktopSettings), PreparationFailure> {
+    let writer = store
+        .open_writer()
+        .map_err(|_| PreparationFailure::SettingsChanged)?;
+    let (settings, actual_revision) = store
+        .read_with_revision()
+        .map_err(|_| PreparationFailure::SettingsChanged)?;
+    if actual_revision != Some(revision) {
+        return Err(PreparationFailure::SettingsChanged);
+    }
+    Ok((writer, settings))
 }
 
 fn prepare_answers(
@@ -1615,6 +1660,7 @@ mod tests {
     async fn owner_can_distinguish_a_failed_connection_from_a_prepared_route() {
         let (mut child, mut owner) = tokio::io::duplex(COMMAND_BYTES + 16);
         for failure in [
+            PreparationFailure::SettingsChanged,
             PreparationFailure::CloudSpeech(CloudSpeechError::Authentication),
             PreparationFailure::AnswerConnection,
             PreparationFailure::GrokBuild(GrokStartFailure::ModelUnavailable),
@@ -1627,6 +1673,51 @@ mod tests {
             .await
             .unwrap();
         read_preparation(&mut owner).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stale_settings_receipt_does_not_wait_for_the_unopened_plan_relay() {
+        let (mut child, mut owner) = tokio::io::duplex(COMMAND_BYTES + 16);
+        send_preparation_failure(&mut child, PreparationFailure::SettingsChanged)
+            .await
+            .unwrap();
+        let error = timeout(
+            CONTROL_GRACE,
+            read_preparation_with_plan(&mut owner, std::future::pending()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<PreparationFailure>(),
+            Some(&PreparationFailure::SettingsChanged)
+        );
+    }
+
+    #[test]
+    fn a_missing_or_replaced_document_cannot_satisfy_the_start_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(directory.path());
+        assert!(matches!(
+            read_start_settings(&store, [0; 32]),
+            Err(PreparationFailure::SettingsChanged)
+        ));
+        assert!(!store.file_path().exists());
+
+        let mut settings = DesktopSettings::default();
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let revision = store.read_with_revision().unwrap().1.unwrap();
+        let (lock, pinned) = read_start_settings(&store, revision).unwrap();
+        assert_eq!(pinned, settings);
+        drop(lock);
+
+        settings.preferences.audio.system_audio_enabled = true;
+        store.open_writer().unwrap().save(&settings).unwrap();
+        assert!(matches!(
+            read_start_settings(&store, revision),
+            Err(PreparationFailure::SettingsChanged)
+        ));
+        assert_eq!(store.read_existing().unwrap(), settings);
     }
 
     #[tokio::test]

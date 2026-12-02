@@ -43,6 +43,8 @@ pub(super) enum Observation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub(super) enum PreparationFailure {
+    #[error("Could not confirm the saved meeting settings. Review them and start again.")]
+    SettingsChanged,
     #[error("{0}")]
     CloudSpeech(CloudSpeechError),
     #[error("Could not open the saved answer connection. Verify it and start again.")]
