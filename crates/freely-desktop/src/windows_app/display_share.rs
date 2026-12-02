@@ -239,9 +239,15 @@ impl Drop for RevealGuard {
         let native_ref = Rc::as_ptr(&self.state);
         // On failed removal the live callback stays blocked until WM_NCDESTROY.
         self.state.blocked.set(true);
+        close_trace::mark("reveal-guard-removing");
         let removed =
             unsafe { RemoveWindowSubclass(self.hwnd, Some(guard_reveal), native_ref as usize) }
                 .as_bool();
+        close_trace::mark(if removed {
+            "reveal-guard-removed"
+        } else {
+            "reveal-guard-removal-failed"
+        });
         if removed && self.state.installed.replace(false) {
             unsafe { drop(Rc::from_raw(native_ref)) };
         }

@@ -344,18 +344,26 @@ fn run(
             // GPUI can release the root view during WM_DESTROY. Its native
             // callback still owns the adapter when AccessKit receives WM_NCDESTROY.
             let native_accessibility = view.read(cx).accessibility.clone();
+            let quit_queued = Cell::new(false);
             window.on_window_should_close(cx, move |window, cx| {
                 let _keep_accessibility = &native_accessibility;
+                if quit_queued.get() {
+                    return false;
+                }
                 close_trace::mark("gpui-close-decision-entered");
                 let allowed = weak
                     .update(cx, |view, cx| view.may_close(window, cx))
                     .unwrap_or(true);
-                close_trace::mark(if allowed {
-                    "gpui-close-allowed"
+                if allowed {
+                    quit_queued.set(true);
+                    close_trace::mark("gpui-close-queued-quit");
+                    // On Windows, GPUI queues WM_QUIT on its foreground executor.
+                    // App teardown then runs after the native WM_CLOSE returns.
+                    cx.quit();
                 } else {
-                    "gpui-close-vetoed"
-                });
-                allowed
+                    close_trace::mark("gpui-close-vetoed");
+                }
+                false
             });
             view
         }) {
