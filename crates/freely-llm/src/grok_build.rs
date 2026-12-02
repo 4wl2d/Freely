@@ -1,7 +1,7 @@
 use crate::credentials::CredentialStoring;
 use crate::jobs::{RequestJobs, RequestOutput};
 #[cfg(target_os = "macos")]
-use crate::macos_grok_receipts::MacGrokReceipt;
+use crate::macos_grok_receipts::{MacGrokReceipt, MacGrokWorkspace};
 use crate::request::ResponsesRequest;
 use crate::subscription::OAuthTokenClient;
 use crate::types::{
@@ -119,6 +119,15 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
     read_mac_grok_grant(io::stdin().lock(), cookie)?;
     let directory = freely_storage::DesktopSettingsStore::default_directory()
         .map_err(|_| invalid_mac_grok_grant())?;
+    let work = std::env::current_dir()?;
+    if work.file_name() != Some(std::ffi::OsStr::new("work")) {
+        return Err(invalid_mac_grok_grant());
+    }
+    MacGrokWorkspace::verify(
+        &directory,
+        cookie,
+        work.parent().ok_or_else(invalid_mac_grok_grant)?,
+    )?;
     MacGrokReceipt::verify(&directory, group, cookie)?;
     if unsafe { libc::getppid() } != parent {
         return Err(invalid_mac_grok_grant());
@@ -899,15 +908,25 @@ impl GrokBuildRuntime {
             .temporary_root
             .canonicalize()
             .map_err(|_| GrokBuildError::RequestFailed)?;
-        let dir = root.join(Uuid::new_v4().to_string());
+        let id = Uuid::new_v4();
+        let dir = root.join(id.to_string());
         #[cfg(target_os = "windows")]
         platform::create_private_dir(&dir)?;
         #[cfg(not(target_os = "windows"))]
         create_subdirectory(&dir)?;
 
+        #[cfg(target_os = "macos")]
+        let ownership = self
+            .launch_gate
+            .as_ref()
+            .map(|gate| MacGrokWorkspace::record(&gate.profile, id, &dir))
+            .transpose()
+            .map_err(|_| GrokBuildError::RequestFailed)?;
         let dir = TempDirGuard {
             path: dir,
             removal_allowed: true,
+            #[cfg(target_os = "macos")]
+            ownership,
         };
         let home = dir.path.join("home");
         let work = dir.path.join("work");
@@ -947,7 +966,11 @@ impl GrokBuildRuntime {
         #[cfg(target_os = "macos")]
         let mut grant = if let Some(gate) = &self.launch_gate {
             let (grant, stdin) = UnixStream::pair().map_err(|_| GrokBuildError::RequestFailed)?;
-            let cookie = Uuid::new_v4();
+            let cookie = workspace
+                .ownership
+                .as_ref()
+                .ok_or(GrokBuildError::RequestFailed)?
+                .id;
             command = Command::new(&gate.helper);
             command
                 .arg(MAC_GROK_EXEC_GATE)
@@ -1160,21 +1183,31 @@ async fn read_bounded_output(
 struct TempDirGuard {
     path: PathBuf,
     removal_allowed: bool,
+    #[cfg(target_os = "macos")]
+    ownership: Option<MacGrokWorkspace>,
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.removal_allowed {
-            let _ = fs::remove_dir_all(&self.path);
-        } else {
-            freely_diag::record(
-                DiagnosticName::GrokWorkspaceCleanupIncomplete,
-                DiagnosticLevel::Warning,
-                DiagnosticScope::default(),
-                &[],
-                None,
-            );
+            #[cfg(target_os = "macos")]
+            let cleanup = match self.ownership.take() {
+                Some(record) => record.reclaim(&self.path),
+                None => fs::remove_dir_all(&self.path),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let cleanup = fs::remove_dir_all(&self.path);
+            if cleanup.is_ok() {
+                return;
+            }
         }
+        freely_diag::record(
+            DiagnosticName::GrokWorkspaceCleanupIncomplete,
+            DiagnosticLevel::Warning,
+            DiagnosticScope::default(),
+            &[],
+            None,
+        );
     }
 }
 

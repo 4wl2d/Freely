@@ -1,13 +1,16 @@
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
 const RECEIPT_DIRECTORY: &str = "GrokGroupReceipts";
 const RECEIPT_PREFIX: &str = "v1.";
+const WORKSPACE_PREFIX: &str = "workspace.v1.";
 
 /// This file deliberately outlives an owner that never proves group retirement.
 pub(crate) struct MacGrokReceipt {
@@ -17,16 +20,11 @@ pub(crate) struct MacGrokReceipt {
 
 impl MacGrokReceipt {
     pub(crate) fn record(profile: &Path, group: libc::pid_t, cookie: Uuid) -> io::Result<Self> {
-        validate_directory(profile)?;
-        let root = profile.join(RECEIPT_DIRECTORY);
-        match DirBuilder::new().mode(0o700).create(&root) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        validate_directory(&root)?;
+        Self::create(receipt_path(&receipt_directory(profile)?, group, cookie)?)
+    }
+
+    fn create(path: PathBuf) -> io::Result<Self> {
         // An empty, exclusive file publishes the complete record atomically.
-        let path = receipt_path(&root, group, cookie)?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -50,6 +48,234 @@ impl MacGrokReceipt {
     }
 }
 
+/// Published before the first file in a new Desktop Grok request workspace.
+pub(crate) struct MacGrokWorkspace {
+    pub(crate) id: Uuid,
+    identity: WorkspaceIdentity,
+    receipt: MacGrokReceipt,
+}
+
+impl MacGrokWorkspace {
+    pub(crate) fn record(profile: &Path, id: Uuid, path: &Path) -> io::Result<Self> {
+        let identity = workspace_identity(profile, id, path)?;
+        let root = receipt_directory(profile)?;
+        let receipt = MacGrokReceipt::create(identity.receipt_path(&root, id))?;
+        // Persist the owner before allowing any payload to reach this path.
+        receipt.file.sync_all()?;
+        sync_directory(&root)?;
+        sync_directory(profile)?;
+        Ok(Self {
+            id,
+            identity,
+            receipt,
+        })
+    }
+
+    pub(crate) fn verify(profile: &Path, id: Uuid, path: &Path) -> io::Result<()> {
+        let identity = workspace_identity(profile, id, path)?;
+        let root = profile.join(RECEIPT_DIRECTORY);
+        validate_directory(&root)?;
+        validate_file(&fs::symlink_metadata(identity.receipt_path(&root, id))?)
+    }
+
+    pub(crate) fn reclaim(self, path: &Path) -> io::Result<()> {
+        if !self.identity.remove(path)? {
+            return Err(invalid_receipt());
+        }
+        self.receipt.forget()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkspaceIdentity {
+    device: u64,
+    inode: u64,
+    birth_ns: u128,
+}
+
+impl WorkspaceIdentity {
+    fn read(metadata: &Metadata) -> io::Result<Self> {
+        let birth_ns = metadata
+            .created()?
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| invalid_receipt())?
+            .as_nanos();
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            birth_ns,
+        })
+    }
+
+    fn receipt_path(&self, root: &Path, id: Uuid) -> PathBuf {
+        root.join(format!(
+            "{WORKSPACE_PREFIX}{id}.{}.{}.{}",
+            self.device, self.inode, self.birth_ns
+        ))
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<bool> {
+        let profile = path
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(invalid_receipt)?;
+        let profile = open_directory(profile)?;
+        let runs = match open_child_directory(&profile, c"GrokRuns") {
+            Ok(runs) => runs,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                profile.sync_all()?;
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        };
+        let name = CString::new(path.file_name().ok_or_else(invalid_receipt)?.as_bytes())
+            .map_err(|_| invalid_receipt())?;
+        let workspace = match open_child_directory(&runs, &name) {
+            Ok(workspace) => workspace,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                runs.sync_all()?;
+                return Ok(true);
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if !self.matches(&workspace.metadata()?)? {
+            return Ok(false);
+        }
+        // The descriptor pins the verified root even if its name is replaced.
+        clear_directory(&workspace, self.device)?;
+        let named = open_child_directory(&runs, &name)?;
+        if !self.matches(&named.metadata()?)? {
+            return Ok(false);
+        }
+        unlink_child(&runs, &name, libc::AT_REMOVEDIR)?;
+        runs.sync_all()?;
+        Ok(true)
+    }
+
+    fn matches(&self, metadata: &Metadata) -> io::Result<bool> {
+        Ok(metadata.is_dir() && private_mode(metadata, 0o700) && *self == Self::read(metadata)?)
+    }
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !private_mode(&directory.metadata()?, 0o700) {
+        return Err(invalid_receipt());
+    }
+    Ok(directory)
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    open_directory(path)?.sync_all()
+}
+
+fn open_child_directory(parent: &File, name: &CStr) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+struct DirectoryStream(*mut libc::DIR);
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn clear_directory(directory: &File, device: u64) -> io::Result<()> {
+    let fd = directory.try_clone()?;
+    let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = fd.into_raw_fd(); // closedir now owns the duplicate.
+    let stream = DirectoryStream(stream);
+    loop {
+        let entry = unsafe {
+            *libc::__error() = 0;
+            libc::readdir(stream.0)
+        };
+        if entry.is_null() {
+            let error = unsafe { *libc::__error() };
+            return if error == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(error))
+            };
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name == c"." || name == c".." {
+            continue;
+        }
+        match open_child_directory(directory, name) {
+            Ok(child) => {
+                if child.metadata()?.dev() != device {
+                    return Err(invalid_receipt());
+                }
+                clear_directory(&child, device)?;
+                unlink_child(directory, name, libc::AT_REMOVEDIR)?;
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                unlink_child(directory, name, 0)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn unlink_child(parent: &File, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(error)
+}
+
+fn workspace_identity(profile: &Path, id: Uuid, path: &Path) -> io::Result<WorkspaceIdentity> {
+    validate_directory(profile)?;
+    let runs = profile.join("GrokRuns");
+    validate_directory(&runs)?;
+    if id.get_version_num() != 4 || runs.canonicalize()?.join(id.to_string()) != path {
+        return Err(invalid_receipt());
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || !private_mode(&metadata, 0o700) {
+        return Err(invalid_receipt());
+    }
+    WorkspaceIdentity::read(&metadata)
+}
+
+fn receipt_directory(profile: &Path) -> io::Result<PathBuf> {
+    validate_directory(profile)?;
+    let path = profile.join(RECEIPT_DIRECTORY);
+    match DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    validate_directory(&path)?;
+    Ok(path)
+}
+
 fn receipt_path(root: &Path, group: libc::pid_t, cookie: Uuid) -> io::Result<PathBuf> {
     if group <= 1 || cookie.get_version_num() != 4 {
         return Err(invalid_receipt());
@@ -58,8 +284,7 @@ fn receipt_path(root: &Path, group: libc::pid_t, cookie: Uuid) -> io::Result<Pat
     Ok(root.join(format!("{RECEIPT_PREFIX}{boot}.{group}.{cookie}")))
 }
 
-/// Resolve group receipts after acquiring the session ownership lock.
-/// Only completed receipts are removed. Their workspaces remain in place.
+/// Resolve group receipts under the Desktop Session or Grok Settings role lease.
 pub fn mac_grok_receipts_clear(profile: &Path) -> io::Result<bool> {
     if !directory_exists(profile)? {
         return Ok(true);
@@ -69,7 +294,60 @@ pub fn mac_grok_receipts_clear(profile: &Path) -> io::Result<bool> {
         return Ok(true);
     }
     let boot = boot_session()?;
-    receipts_clear(&root, boot, group_exists)
+    reclaim_retired_workspaces(profile, &root, boot, group_exists)
+}
+
+fn reclaim_retired_workspaces(
+    profile: &Path,
+    root: &Path,
+    boot: Uuid,
+    group_exists: impl FnMut(libc::pid_t) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !receipts_clear(root, boot, group_exists)? {
+        return Ok(false);
+    }
+    reclaim_workspaces(profile, root)?;
+    Ok(true)
+}
+
+fn reclaim_workspaces(profile: &Path, root: &Path) -> io::Result<()> {
+    let runs = profile.join("GrokRuns");
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Some((id, identity)) = parse_workspace_receipt(&entry.file_name())? else {
+            continue;
+        };
+        let receipt = entry.path();
+        if receipt != identity.receipt_path(root, id) {
+            return Err(invalid_receipt());
+        }
+        let metadata = fs::symlink_metadata(&receipt)?;
+        validate_file(&metadata)?;
+        if identity.remove(&runs.join(id.to_string()))? {
+            remove_proven_receipt(&receipt, &metadata)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_workspace_receipt(name: &OsStr) -> io::Result<Option<(Uuid, WorkspaceIdentity)>> {
+    let Some(fields) = name.as_bytes().strip_prefix(WORKSPACE_PREFIX.as_bytes()) else {
+        return Ok(None);
+    };
+    let fields = std::str::from_utf8(fields).map_err(|_| invalid_receipt())?;
+    let (id, fields) = fields.split_once('.').ok_or_else(invalid_receipt)?;
+    let (device, fields) = fields.split_once('.').ok_or_else(invalid_receipt)?;
+    let (inode, birth_ns) = fields.split_once('.').ok_or_else(invalid_receipt)?;
+    let id = parse_uuid(id)?;
+    if id.get_version_num() != 4 {
+        return Err(invalid_receipt());
+    }
+    let identity = WorkspaceIdentity {
+        device: device.parse().map_err(|_| invalid_receipt())?,
+        inode: inode.parse().map_err(|_| invalid_receipt())?,
+        birth_ns: birth_ns.parse().map_err(|_| invalid_receipt())?,
+    };
+    Ok(Some((id, identity)))
 }
 
 fn receipts_clear(
@@ -207,6 +485,72 @@ fn invalid_receipt() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_uses_the_verified_open_directory_after_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("candidate");
+        let moved = root.path().join("moved");
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(path.join("prompt.json"), b"private test payload").unwrap();
+        let owned = open_directory(&path).unwrap();
+        let device = owned.metadata().unwrap().dev();
+        fs::rename(&path, &moved).unwrap();
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        fs::write(path.join("personal.txt"), b"preserve").unwrap();
+        clear_directory(&owned, device).unwrap();
+        assert!(!moved.join("prompt.json").exists());
+        assert!(path.join("personal.txt").is_file());
+    }
+
+    #[test]
+    fn recovery_reclaims_only_retired_and_still_owned_workspaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().canonicalize().unwrap();
+        let runs = profile.join("GrokRuns");
+        DirBuilder::new().mode(0o700).create(&runs).unwrap();
+        let make_workspace = || {
+            let id = Uuid::new_v4();
+            let path = runs.join(id.to_string());
+            DirBuilder::new().mode(0o700).create(&path).unwrap();
+            (id, path)
+        };
+
+        let (owned_id, owned) = make_workspace();
+        MacGrokWorkspace::record(&profile, owned_id, &owned).unwrap();
+        fs::write(owned.join("prompt.json"), b"private test payload").unwrap();
+        let (staged_id, staged) = make_workspace();
+        MacGrokWorkspace::record(&profile, staged_id, &staged).unwrap();
+        fs::write(staged.join("freely.md"), b"staged before launch").unwrap();
+        let (_, legacy) = make_workspace();
+        fs::write(legacy.join("freely.md"), b"unmarked").unwrap();
+        std::os::unix::fs::symlink(&legacy, owned.join("outside")).unwrap();
+
+        let (replaced_id, replaced) = make_workspace();
+        MacGrokWorkspace::record(&profile, replaced_id, &replaced).unwrap();
+        let moved = runs.join("moved");
+        fs::rename(&replaced, moved).unwrap();
+        DirBuilder::new().mode(0o700).create(&replaced).unwrap();
+        fs::write(replaced.join("personal.txt"), b"preserve").unwrap();
+
+        let (symlink_id, symlink) = make_workspace();
+        MacGrokWorkspace::record(&profile, symlink_id, &symlink).unwrap();
+        fs::remove_dir(&symlink).unwrap();
+        std::os::unix::fs::symlink(&legacy, &symlink).unwrap();
+
+        let root = profile.join(RECEIPT_DIRECTORY);
+        let boot = Uuid::new_v4();
+        MacGrokReceipt::create(root.join(format!("{RECEIPT_PREFIX}{boot}.42.{owned_id}"))).unwrap();
+        assert!(!reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(true)).unwrap());
+        assert!(owned.join("prompt.json").is_file());
+        assert!(staged.join("freely.md").is_file());
+        assert!(reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(false)).unwrap());
+        assert!(!owned.exists());
+        assert!(!staged.exists());
+        assert!(legacy.join("freely.md").is_file());
+        assert!(replaced.join("personal.txt").is_file());
+        assert!(fs::symlink_metadata(symlink).unwrap().is_symlink());
+    }
 
     #[test]
     fn receipt_names_only_accept_unambiguous_group_ids() {
