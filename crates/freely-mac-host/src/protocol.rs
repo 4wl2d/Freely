@@ -398,6 +398,9 @@ pub enum PanelCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meeting_context: Option<MeetingContextSettings>,
     },
+    RevealPrimary {
+        revision: u64,
+    },
     Hide {
         revision: u64,
     },

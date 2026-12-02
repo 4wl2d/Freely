@@ -104,13 +104,11 @@ impl SettingsWindow {
                 return Err(error);
             }
         };
-        let previous_frontmost =
-            frontmost_app_pid().filter(|pid| *pid != std::process::id() as i32);
-        let settings = Self {
+        let mut settings = Self {
             handle,
             native,
             accessibility,
-            previous_frontmost,
+            previous_frontmost: None,
         };
         if let Err(error) = settings.focus(cx) {
             let _ = settings.close(cx);
@@ -119,8 +117,12 @@ impl SettingsWindow {
         Ok(Some(settings))
     }
 
-    pub(super) fn focus(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    pub(super) fn focus(&mut self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         // Only a direct Settings action calls this method.
+        if let Some(previous) = frontmost_app_pid().filter(|pid| *pid != std::process::id() as i32)
+        {
+            self.previous_frontmost = Some(previous);
+        }
         cx.update(|cx| cx.activate(false))?;
         self.native.makeKeyAndOrderFront(None);
         ensure!(

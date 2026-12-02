@@ -152,6 +152,7 @@ struct Host {
     share_replies: Vec<(Instant, UnixStream)>,
     revision: u64,
     desired_visible: bool,
+    reveal_primary_revision: Option<u64>,
     focus_question: bool,
     show_answer: bool,
     confirm_end: bool,
@@ -203,6 +204,7 @@ impl Host {
             share_replies: Vec::new(),
             revision: 0,
             desired_visible: false,
+            reveal_primary_revision: None,
             focus_question: false,
             show_answer: false,
             confirm_end: false,
@@ -483,7 +485,14 @@ impl Host {
         }
         match action {
             ShellAction::Show => {
-                self.show(true);
+                if self.show(true) {
+                    self.reveal_primary_revision = self.panel.as_ref().and_then(|panel| {
+                        (panel.visible
+                            && panel.closing.is_none()
+                            && panel.revision == self.revision)
+                            .then_some(panel.revision)
+                    });
+                }
             }
             ShellAction::Hide => self.hide_explicitly(),
             ShellAction::Toggle => {
@@ -578,6 +587,7 @@ impl Host {
     }
 
     fn hide(&mut self) {
+        self.reveal_primary_revision = None;
         if !self.desired_visible {
             return;
         }
@@ -1444,6 +1454,20 @@ impl Host {
                 }
             }
             if panel.closing.is_none() {
+                if self.reveal_primary_revision == Some(panel.revision)
+                    && panel.visible
+                    && self.desired_visible
+                    && self.revision == panel.revision
+                    && self.shell.display_share() == DisplayShare::Inactive
+                    && panel
+                        .process
+                        .send(PanelCommand::RevealPrimary {
+                            revision: panel.revision,
+                        })
+                        .unwrap_or(true)
+                {
+                    self.reveal_primary_revision = None;
+                }
                 if self.focus_question
                     && panel.visible
                     && panel
@@ -1856,6 +1880,7 @@ impl Host {
                 let closing = panel.closing.take();
                 if closing.is_none() {
                     self.desired_visible = false;
+                    self.reveal_primary_revision = None;
                     self.focus_question = false;
                     self.show_answer = false;
                     self.confirm_end = false;

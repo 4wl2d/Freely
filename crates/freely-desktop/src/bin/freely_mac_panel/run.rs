@@ -426,7 +426,7 @@ async fn serve(
                     && !session_running
                     && (settings.is_some() || panel.window.isVisible()) =>
             {
-                if let Some(settings) = &settings {
+                if let Some(settings) = &mut settings {
                     settings.focus(cx)?;
                 } else {
                     match SettingsWindow::open(window, cx, mtm, &send) {
@@ -493,6 +493,12 @@ async fn serve(
                 if let (Some(settings), Ok(percent)) = (&settings, result) {
                     settings.set_text_size(cx, percent)?;
                 }
+            }
+            Message::Command(PanelCommand::RevealPrimary { revision })
+                if revision == initial.revision =>
+            {
+                close_settings(&mut settings, cx)?;
+                panel.show()?;
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 close_settings(&mut settings, cx)?;
@@ -1011,13 +1017,6 @@ async fn serve(
                 close_plan_settings(close_plans)?;
                 publish_screen_request(revoke)?;
                 publish(&PanelEvent::Action(action))?;
-            }
-            Message::Action(ShellAction::Show) if settings.is_some() => {
-                if !window.update(cx, |view, _, _| view.text_size.saving)? {
-                    close_settings(&mut settings, cx)?;
-                    panel.show()?;
-                    publish(&PanelEvent::Action(ShellAction::Show))?;
-                }
             }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::Welcome(action) if !session_running && panel.window.isVisible() => {
