@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from aligned_latency import has_paced_replay_clock, observed_input_clocks
 from analyze import edit_distance, percentile
 from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS, recognizes_tail, technical_tokens, words
 
@@ -10,6 +11,8 @@ TERMS = ['XML', 'API', 'Java', 'database', 'interface', 'specification', 'protot
 
 def score(path, *, word_profile=AMI_WORD_PROFILE):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    if has_paced_replay_clock(rows):
+        observed_input_clocks(rows, enforce_pace=True)
     result = []
     for ending in [r for r in rows if r['event'] == 'end']:
         source = ending['source']

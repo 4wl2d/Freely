@@ -386,6 +386,44 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Non-monotonic'):
             measure(rows, corpus, expected_replays=plan, require_input_clock=True)
 
+    def test_paced_clock_rejects_drift_and_short_bursts_in_both_scorers(self):
+        marker = {
+            'event': 'clock', 'clock': 'monotonic', 'unit': 'seconds',
+            'origin': 'before_paced_input', 'sampleRate': 16000,
+        }
+        plan = [{'source': 'systemAudio', 'fixture': 'remote'}]
+        corpus = [{'id': 'remote', 'sourceStart': 0, 'duration': 300, 'words': []}]
+
+        def tape(frames):
+            return [marker, *[{
+                'event': 'input', 'source': 'systemAudio', 'fixture': 'remote',
+                'frameIndex': frame, 'endSample': frame * 320,
+                'fixtureEnd': frame / 50, 'wallElapsed': wall,
+            } for frame, wall in frames]]
+
+        restored = tape([(1, .047), (2, .057), (3, .067), (4, .080)])
+        report = measure(restored, corpus, expected_replays=plan, require_input_clock=True)
+        self.assertEqual(report['observedInputFrames'], 4)
+        with self.assertRaisesRegex(ValueError, 'requires --require-input-clock'):
+            measure(restored, corpus, expected_replays=plan)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'input.jsonl'
+            cases = [
+                ([(12795, 360.25)], 'absolute cadence'),
+                ([(1, .019)], 'absolute cadence'),
+                ([(1, .045), (2, .050)], 'catch-up burst'),
+                ([(1, .020), (3, .060)], 'skipped an input frame'),
+            ]
+            for frames, failure in cases:
+                with self.subTest(frames=frames):
+                    rows = tape(frames)
+                    with self.assertRaisesRegex(ValueError, failure):
+                        measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+                    path.write_text('\n'.join(map(json.dumps, rows)))
+                    with self.assertRaisesRegex(ValueError, failure):
+                        score(path)
+
     def test_annotation_acronyms_preserve_case_and_compound_question_tails(self):
         self.assertEqual(technical_tokens('X_M_L_ and X. M. L. and xml'),['XML','and','XML','and','xml'])
         self.assertTrue(recognizes_tail('Some work is happening offline.','stuff that is happening off-line'))

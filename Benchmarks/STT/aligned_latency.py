@@ -16,6 +16,9 @@ from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS
 
 INPUT_FRAMES_PER_SECOND = 50
 INPUT_SAMPLES_PER_FRAME = 320
+MIN_PACED_INPUT_SPACING_SECONDS = .010
+MAX_PACED_INPUT_LATENESS_SECONDS = .040
+CLOCK_ROUNDING_TOLERANCE_SECONDS = 1e-8
 
 def aligned_matches(reference, hypothesis, minimum_block=2):
     matcher = difflib.SequenceMatcher(a=reference, b=hypothesis, autojunk=False)
@@ -40,7 +43,18 @@ def planned_replays(manifest, fixtures, groups):
     return replays
 
 
-def observed_input_clocks(rows):
+def has_paced_replay_clock(rows):
+    markers = [row for row in rows
+               if row["event"] == "clock" and row.get("origin") == "before_paced_input"]
+    if markers and (len(markers) != 1 or any(
+        markers[0].get(key) != value
+        for key, value in {"clock": "monotonic", "unit": "seconds", "sampleRate": 16000}.items()
+    )):
+        raise ValueError("Invalid paced replay clock marker")
+    return bool(markers)
+
+
+def observed_input_clocks(rows, *, enforce_pace=False):
     clocks = defaultdict(dict)
     for row in rows:
         if row["event"] != "input":
@@ -55,10 +69,20 @@ def observed_input_clocks(rows):
                 or type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0):
             raise ValueError(f"Invalid observed input clock row for {group!r}")
         clock = clocks[group]
+        if enforce_pace:
+            lateness = elapsed - frame / INPUT_FRAMES_PER_SECOND
+            if not (-CLOCK_ROUNDING_TOLERANCE_SECONDS <= lateness
+                    <= MAX_PACED_INPUT_LATENESS_SECONDS + CLOCK_ROUNDING_TOLERANCE_SECONDS):
+                raise ValueError(f"Paced input exceeds its absolute cadence at {group!r} frame {frame}: {lateness:.6f} s")
+            if frame != len(clock) + 1:
+                raise ValueError(f"Paced input skipped an input frame at {group!r} frame {frame}")
         if clock:
             previous_frame = next(reversed(clock))
             if frame <= previous_frame or elapsed <= clock[previous_frame]:
                 raise ValueError(f"Non-monotonic observed input clock for {group!r}")
+            if enforce_pace:
+                if elapsed - clock[previous_frame] < MIN_PACED_INPUT_SPACING_SECONDS - CLOCK_ROUNDING_TOLERANCE_SECONDS:
+                    raise ValueError(f"Paced input contains a catch-up burst at {group!r} frame {frame}")
         clock[frame] = elapsed
     return clocks
 
@@ -66,9 +90,12 @@ def observed_input_clocks(rows):
 def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=None, require_input_clock=False):
     fixtures = {r['id']: r for r in corpus}
     strict = expected_replays is not None
+    paced = has_paced_replay_clock(rows)
+    if paced and not require_input_clock:
+        raise ValueError("Paced benchmark requires --require-input-clock")
     if require_input_clock and not strict:
         raise ValueError("Observed input clock requires an explicit replay plan")
-    clocks = observed_input_clocks(rows) if require_input_clock else {}
+    clocks = observed_input_clocks(rows, enforce_pace=paced) if require_input_clock else {}
     groups = defaultdict(list)
     for row in rows:
         if row['event'] == 'partial':
