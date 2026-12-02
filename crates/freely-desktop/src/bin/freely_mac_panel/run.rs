@@ -3,6 +3,7 @@ use crate::appearance::{self, DisplayOptionsWatch, DEFAULT_REM};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState};
+use crate::native::meeting_accessibility::MeetingAudioControl;
 use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
@@ -105,6 +106,7 @@ pub enum Message {
     PollCompactDrag(u64),
     DisplaysChanged,
     ConfirmEnd,
+    MeetingAudio(MeetingAudioControl),
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
     SubmitDraft,
@@ -1812,11 +1814,26 @@ async fn serve(
                 }
             }
             Message::GrokBuildSettings(_) => {}
-            Message::CloudSpeech(CloudSpeechAction::Revoke) if session_running => {
-                if window.update(cx, |view, _, _| view.session.cloud_speech_active)? {
-                    publish(&PanelEvent::RevokeCloudSpeech)?;
+            Message::MeetingAudio(control)
+                if session_running
+                    && settings.is_none()
+                    && panel.window.isVisible()
+                    && !panel
+                        .window
+                        .attachedSheet()
+                        .is_some_and(|sheet| sheet.isVisible()) =>
+            {
+                if window.update(cx, |view, _, _| {
+                    view.meeting_audio_control(control.action) == Some(control)
+                })? {
+                    publish(&PanelEvent::MeetingAudio {
+                        revision: initial.revision,
+                        session_id: control.session.to_string(),
+                        action: control.action,
+                    })?;
                 }
             }
+            Message::MeetingAudio(_) => {}
             Message::CloudSpeech(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
                     if view.plan_settings_open()

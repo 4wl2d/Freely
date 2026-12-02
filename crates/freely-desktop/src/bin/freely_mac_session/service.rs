@@ -1153,15 +1153,19 @@ async fn drive(
                         reply: DiagnosticsReply { request_id: export.request_id, result },
                     })?;
                 }
-                Some(Input::Command(SessionCommand::TogglePause)) if power_pause.interrupted() => {
-                    if power_pause.can_resume(pausing.is_none()) {
+                Some(Input::Command(command @ (SessionCommand::TogglePause
+                    | SessionCommand::TogglePauseIf { .. }))) if power_pause.interrupted() => {
+                    let resume = matches!(&command, SessionCommand::TogglePause)
+                        || (matches!(&command, SessionCommand::TogglePauseIf { was_paused: true })
+                            && coordinator.phase() == SessionPhase::Paused);
+                    if resume && power_pause.can_resume(pausing.is_none()) {
                         match power_pause.active_sources() {
                             Some(sources) => {
                                 for &source in sources {
                                     coordinator.toggle_source(source);
                                 }
                             }
-                            None => coordinator.pause_or_resume(),
+                            None => handle(coordinator, command),
                         }
                         if coordinator.phase() != SessionPhase::Paused {
                             power_pause.resumed();
@@ -1280,6 +1284,7 @@ fn handle(coordinator: &Arc<SessionCoordinator>, command: SessionCommand) {
             coordinator.retry_answer(GenerationId::from_uuid(Uuid::from_bytes(generation)), None);
         }
         SessionCommand::TogglePause => coordinator.pause_or_resume(),
+        SessionCommand::TogglePauseIf { was_paused } => coordinator.pause_or_resume_if(was_paused),
         SessionCommand::ToggleMicrophone => coordinator.toggle_source(AudioSource::LocalUser),
         SessionCommand::ToggleSystemAudio => coordinator.toggle_source(AudioSource::SystemAudio),
         SessionCommand::ClearAnswer => coordinator.clear_answer(),

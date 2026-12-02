@@ -154,6 +154,37 @@ impl SessionSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingAudioAction {
+    Pause,
+    Resume,
+    RevokeCloudSpeech,
+}
+
+impl MeetingAudioAction {
+    pub fn session_id(self, snapshot: &SessionSnapshot) -> Option<&str> {
+        let allowed = match self {
+            Self::Pause => matches!(
+                snapshot.status.as_str(),
+                "Preparing" | "Running" | "Recovering"
+            ),
+            Self::Resume => snapshot.status == "Paused",
+            Self::RevokeCloudSpeech => {
+                snapshot.cloud_speech_active
+                    && matches!(
+                        snapshot.status.as_str(),
+                        "Preparing" | "Running" | "Paused" | "Recovering"
+                    )
+            }
+        };
+        snapshot
+            .diagnostics_session_id
+            .as_deref()
+            .filter(|_| allowed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryExport {
     pub session_id: String,
@@ -560,7 +591,11 @@ pub enum PanelEvent {
         selected: WhisperLanguage,
     },
     SaveMeetingContext(MeetingContextSave),
-    RevokeCloudSpeech,
+    MeetingAudio {
+        revision: u64,
+        session_id: String,
+        action: MeetingAudioAction,
+    },
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     SetCustomAnswerSettings(CustomAnswerSettingsRequest),
@@ -692,6 +727,9 @@ pub enum SessionCommand {
         generation: AnswerGenerationId,
     },
     TogglePause,
+    TogglePauseIf {
+        was_paused: bool,
+    },
     ToggleMicrophone,
     ToggleSystemAudio,
     RetryAudioSource(AudioSourceRetry),

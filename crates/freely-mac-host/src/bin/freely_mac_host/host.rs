@@ -22,7 +22,7 @@ use freely_mac_host::protocol::{
     ChatGptSettingsEvent, CloudSpeechSettingsUpdate, CloudSpeechStart, CustomAnswerSettingsRequest,
     CustomAnswerSettingsUpdate, DisplayShareRecovery, GrokBuildSettingsEvent,
     GrokBuildSettingsOutput, HintShortcutError, HintShortcutState, LanguageSaveError,
-    LocalAnswerSettingsUpdate, MeetingContextSave, MeetingContextSaveFailure,
+    LocalAnswerSettingsUpdate, MeetingAudioAction, MeetingContextSave, MeetingContextSaveFailure,
     MeetingContextSettings, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
     MeetingQuickAction, MeetingStart, MeetingStartContext, MeetingStartId, MeetingSystemAudio,
     PanelCommand, PanelEvent, PanelOpacityError, PanelSnapshot, PassiveFocusReport,
@@ -1350,13 +1350,33 @@ impl Host {
                     panel.whisper_language_result = Some((request_id, result));
                 }
             }
-            PanelEvent::RevokeCloudSpeech if panel.visible => {
-                if let Some(session) = self
-                    .session
-                    .as_mut()
-                    .filter(|session| !session.end_requested)
-                {
-                    session.revoke_cloud_speech = true;
+            PanelEvent::MeetingAudio {
+                revision,
+                session_id,
+                action,
+            } if panel.visible
+                && panel.closing.is_none()
+                && self.desired_visible
+                && panel.revision == revision
+                && self.revision == revision
+                && self.shell.display_share() == DisplayShare::Inactive
+                && action.session_id(&self.session_snapshot) == Some(session_id.as_str()) =>
+            {
+                match action {
+                    MeetingAudioAction::Pause | MeetingAudioAction::Resume => {
+                        self.session_command(SessionCommand::TogglePauseIf {
+                            was_paused: action == MeetingAudioAction::Resume,
+                        });
+                    }
+                    MeetingAudioAction::RevokeCloudSpeech => {
+                        if let Some(session) = self
+                            .session
+                            .as_mut()
+                            .filter(|session| !session.end_requested)
+                        {
+                            session.revoke_cloud_speech = true;
+                        }
+                    }
                 }
             }
             PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
@@ -3475,6 +3495,47 @@ mod desktop_settings_tests {
             Err(TextSizeError::InvalidSelection)
         );
         assert_eq!(store.read_existing().unwrap(), settings);
+    }
+
+    #[test]
+    fn meeting_audio_requests_match_only_the_visible_action_phase_and_active_cloud_grant() {
+        let mut snapshot = SessionSnapshot {
+            status: "Preparing".into(),
+            diagnostics_session_id: Some("owned-session".into()),
+            cloud_speech_active: true,
+            ..SessionSnapshot::default()
+        };
+        for status in ["Preparing", "Running", "Recovering"] {
+            snapshot.status = status.into();
+            assert_eq!(
+                MeetingAudioAction::Pause.session_id(&snapshot),
+                Some("owned-session")
+            );
+            assert!(MeetingAudioAction::Resume.session_id(&snapshot).is_none());
+            assert_eq!(
+                MeetingAudioAction::RevokeCloudSpeech.session_id(&snapshot),
+                Some("owned-session")
+            );
+        }
+        snapshot.status = "Paused".into();
+        assert!(MeetingAudioAction::Pause.session_id(&snapshot).is_none());
+        assert_eq!(
+            MeetingAudioAction::Resume.session_id(&snapshot),
+            Some("owned-session")
+        );
+        snapshot.cloud_speech_active = false;
+        assert!(MeetingAudioAction::RevokeCloudSpeech
+            .session_id(&snapshot)
+            .is_none());
+        snapshot.status = "Stopping".into();
+        snapshot.cloud_speech_active = true;
+        for action in [
+            MeetingAudioAction::Pause,
+            MeetingAudioAction::Resume,
+            MeetingAudioAction::RevokeCloudSpeech,
+        ] {
+            assert!(action.session_id(&snapshot).is_none());
+        }
     }
 
     #[test]

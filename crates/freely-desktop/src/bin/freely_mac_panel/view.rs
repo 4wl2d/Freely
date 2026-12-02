@@ -23,7 +23,8 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::model::{ModelControl, ModelControlOrigin};
 use super::native::meeting_accessibility::{
-    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingPanelControl, Target,
+    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingAudioControl,
+    MeetingPanelControl, Target,
 };
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
@@ -41,10 +42,10 @@ use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     AnswerGenerationId, AnswerRetry, AnswerRouteSelection, AudioSourceActivity, ExportDocument,
-    HintShortcutAvailability, HintShortcutState, MeetingContextSettings, MeetingLanguage,
-    MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus,
-    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TextSizeError, TranscriptExport,
-    TranscriptExportError, TranscriptExportFormat, WhisperLanguage,
+    HintShortcutAvailability, HintShortcutState, MeetingAudioAction, MeetingContextSettings,
+    MeetingLanguage, MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase,
+    PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TextSizeError,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat, WhisperLanguage,
 };
 use freely_mac_host::protocol::{
     DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, DisplayShareRecovery,
@@ -152,6 +153,7 @@ pub struct PanelView {
     pub session: SessionSnapshot,
     pub session_running: bool,
     pub(super) compact_meeting: bool,
+    meeting_audio_revision: u64,
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
@@ -218,6 +220,7 @@ impl PanelView {
             session,
             session_running,
             compact_meeting: snapshot.compact && session_running && preparation.is_some(),
+            meeting_audio_revision: 0,
             probe_tick: None,
             local_answers: preparation
                 .as_ref()
@@ -511,6 +514,25 @@ impl PanelView {
             && !self.presentation_picker.is_open()
     }
 
+    pub(super) fn meeting_audio_control(
+        &self,
+        action: MeetingAudioAction,
+    ) -> Option<MeetingAudioControl> {
+        if !self.session_running
+            || self.settings.is_some()
+            || (action != MeetingAudioAction::RevokeCloudSpeech
+                && (self.compact_meeting || !self.can_collapse_meeting()))
+        {
+            return None;
+        }
+        Some(MeetingAudioControl {
+            session: action.session_id(&self.session)?.parse().ok()?,
+            action,
+            revision: self.meeting_audio_revision,
+            compact: self.compact_meeting,
+        })
+    }
+
     fn can_control_answer(&self) -> bool {
         self.session_running
             && matches!(self.route, Route::Answer)
@@ -682,6 +704,12 @@ impl PanelView {
         }
         if !running && self.session_running && self.preparation.is_some() {
             self.select_route(Route::Answer);
+        }
+        if self.session.diagnostics_session_id != snapshot.diagnostics_session_id
+            || self.session.status != snapshot.status
+            || self.session.cloud_speech_active != snapshot.cloud_speech_active
+        {
+            self.meeting_audio_revision = self.meeting_audio_revision.wrapping_add(1);
         }
         self.session = snapshot;
         self.session_running = running;
@@ -1776,22 +1804,41 @@ impl PanelView {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_3()
-                    .text_sm()
-                    .text_color(rgb(colors().muted))
-                    .relative()
-                    .when_some(accessibility.as_ref(), |row, frame| {
-                        row.child(frame.marker(
-                            Target::MeetingSources,
-                            tr("Audio sources", "Источники звука").into(),
-                            Some(sources),
-                        ))
-                    })
-                    .child(microphone)
-                    .child(system)
-                    .when(self.screen_picker.has_automatic(), |row| {
-                        row.child(tr("Screen context active", "Контекст экрана включён"))
-                    }),
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .text_sm()
+                            .text_color(rgb(colors().muted))
+                            .relative()
+                            .when_some(accessibility.as_ref(), |row, frame| {
+                                row.child(frame.marker(
+                                    Target::MeetingSources,
+                                    tr("Audio sources", "Источники звука").into(),
+                                    Some(sources),
+                                ))
+                            })
+                            .child(microphone)
+                            .child(system)
+                            .when(self.screen_picker.has_automatic(), |row| {
+                                row.child(tr("Screen context active", "Контекст экрана включён"))
+                            }),
+                    )
+                    .when_some(
+                        self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
+                        |row, control| {
+                            row.child(self.meeting_panel_control(
+                                "compact-stop-cloud-audio",
+                                tr("Stop sending audio", "Остановить передачу аудио"),
+                                MeetingPanelControl::Audio(control),
+                                accessibility.as_ref(),
+                                cx,
+                            ))
+                        },
+                    ),
             );
         panel_surface()
             .child(
@@ -1991,14 +2038,14 @@ impl PanelView {
                     ))
                 },
             )
-            .when(
-                self.session_running && self.session.cloud_speech_active,
-                |header| {
-                    header.child(cloud_speech_ui::control(
+            .when_some(
+                self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
+                |header, control| {
+                    header.child(self.meeting_panel_control(
                         "speech-revoke",
                         tr("Stop sending audio", "Остановить передачу аудио"),
-                        false,
-                        cloud_speech_ui::Action::Revoke,
+                        MeetingPanelControl::Audio(control),
+                        accessibility.as_ref(),
                         cx,
                     ))
                 },
@@ -2171,16 +2218,24 @@ impl PanelView {
                 )
                 .when(self.session_running, |controls| {
                     let send = self.send.clone();
+                    let (action, label) = if self.session.status == "Paused" {
+                        (MeetingAudioAction::Resume, tr("Resume", "Продолжить"))
+                    } else {
+                        (MeetingAudioAction::Pause, tr("Pause", "Пауза"))
+                    };
                     controls
-                        .child(self.action(
-                            "pause",
-                            if self.session.status == "Paused" {
-                                tr("Resume", "Продолжить")
-                            } else {
-                                tr("Pause", "Пауза")
-                            },
-                            ShellAction::TogglePause,
-                        ))
+                        .when_some(self.meeting_audio_control(action), |controls, control| {
+                            controls.child(self.meeting_panel_control(
+                                "pause",
+                                label,
+                                MeetingPanelControl::Audio(control),
+                                accessibility.as_ref(),
+                                cx,
+                            ))
+                        })
+                        .when(self.preparation.is_none(), |controls| {
+                            controls.child(self.action("pause", label, ShellAction::TogglePause))
+                        })
                         .when(!self.screen_picker.blocks_questions(), |controls| {
                             controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
                                 move |_, _, _| {

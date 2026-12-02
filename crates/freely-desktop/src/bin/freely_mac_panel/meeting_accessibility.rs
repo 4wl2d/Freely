@@ -5,7 +5,8 @@ use crate::view::meeting_context::Action as ContextAction;
 use crate::view::{DiagnosticsOrigin, EndChoice};
 use crate::welcome;
 use freely_mac_host::protocol::{
-    AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction, TranscriptExportFormat,
+    AnswerGenerationId, AnswerRetry, MeetingAudioAction, MeetingQuickAction, ShellAction,
+    TranscriptExportFormat,
 };
 use freely_storage::{MeetingContextPreset, ShortcutChord};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled, WindowId};
@@ -127,9 +128,12 @@ pub(crate) enum Target {
     SettingsAnswerLanguageRussian,
     MeetingNextAnswerLanguage,
     SettingsSpeechLanguageStatus,
+    MeetingPause,
+    MeetingResume,
+    MeetingStopCloudAudio,
 }
 
-const NODE_COUNT: usize = Target::SettingsSpeechLanguageStatus as usize + 1;
+const NODE_COUNT: usize = Target::MeetingStopCloudAudio as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -235,6 +239,9 @@ impl Target {
         Self::SettingsAnswerLanguageRussian,
         Self::MeetingNextAnswerLanguage,
         Self::SettingsSpeechLanguageStatus,
+        Self::MeetingPause,
+        Self::MeetingResume,
+        Self::MeetingStopCloudAudio,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -351,6 +358,9 @@ impl Target {
             Self::SettingsAnswerLanguageRussian => "freely-settings-answer-language-ru",
             Self::MeetingNextAnswerLanguage => "freely-meeting-next-answer-language",
             Self::SettingsSpeechLanguageStatus => "freely-settings-speech-language-status",
+            Self::MeetingPause => "freely-meeting-pause",
+            Self::MeetingResume => "freely-meeting-resume",
+            Self::MeetingStopCloudAudio => "freely-meeting-stop-cloud-audio",
         }
     }
 
@@ -417,6 +427,14 @@ impl AnswerControl {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeetingAudioControl {
+    pub(crate) session: Uuid,
+    pub(crate) action: MeetingAudioAction,
+    pub(crate) revision: u64,
+    pub(crate) compact: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum MeetingPanelControl {
     Hint,
@@ -426,6 +444,7 @@ pub(crate) enum MeetingPanelControl {
     Hide,
     SharingPrivacy,
     NextAnswerLanguage,
+    Audio(MeetingAudioControl),
 }
 
 impl MeetingPanelControl {
@@ -440,6 +459,7 @@ impl MeetingPanelControl {
             Self::Hide => Message::Action(ShellAction::Hide),
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
             Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
+            Self::Audio(control) => Message::MeetingAudio(control),
         }
     }
 }
@@ -556,6 +576,10 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
             previous,
             Some(Press::Settings(SettingsControl::ChooseNextWhisperLanguage(current)))
                 if current == control
+        ),
+        Some(Press::MeetingPanel(MeetingPanelControl::Audio(control))) => !matches!(
+            previous,
+            Some(Press::MeetingPanel(MeetingPanelControl::Audio(current))) if current == control
         ),
         _ => false,
     }
@@ -850,6 +874,11 @@ impl Frame {
             MeetingPanelControl::Hide => Target::MeetingHide,
             MeetingPanelControl::SharingPrivacy => Target::MeetingSharingPrivacy,
             MeetingPanelControl::NextAnswerLanguage => Target::MeetingNextAnswerLanguage,
+            MeetingPanelControl::Audio(control) => match control.action {
+                MeetingAudioAction::Pause => Target::MeetingPause,
+                MeetingAudioAction::Resume => Target::MeetingResume,
+                MeetingAudioAction::RevokeCloudSpeech => Target::MeetingStopCloudAudio,
+            },
         };
         self.sample(
             target,
@@ -1039,6 +1068,35 @@ mod tests {
         let frame = cocoa_frame(bounds, 520.0);
         assert_eq!(frame.origin, NSPoint::new(24.0, 432.0));
         assert_eq!(frame.size, NSSize::new(83.0, 28.0));
+    }
+
+    #[test]
+    fn meeting_audio_retires_retained_ax_actions_when_their_owner_changes() {
+        let control = MeetingAudioControl {
+            session: Uuid::new_v4(),
+            action: MeetingAudioAction::RevokeCloudSpeech,
+            revision: 1,
+            compact: true,
+        };
+        let press = |control| Some(Press::MeetingPanel(MeetingPanelControl::Audio(control)));
+        assert!(!replace_action_view(press(control), press(control)));
+        for current in [
+            MeetingAudioControl {
+                compact: false,
+                ..control
+            },
+            MeetingAudioControl {
+                revision: 2,
+                ..control
+            },
+            MeetingAudioControl {
+                session: Uuid::new_v4(),
+                ..control
+            },
+        ] {
+            assert!(replace_action_view(press(control), press(current)));
+        }
+        assert!(replace_action_view(None, press(control)));
     }
 
     #[test]

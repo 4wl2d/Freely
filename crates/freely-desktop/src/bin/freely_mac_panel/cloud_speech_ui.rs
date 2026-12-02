@@ -45,7 +45,6 @@ pub enum Action {
     UseLocal,
     ConfirmStart,
     CancelStart,
-    Revoke,
 }
 
 enum Status {
