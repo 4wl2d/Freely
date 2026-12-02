@@ -533,6 +533,7 @@ struct LiveMeeting {
     expanded: bool,
     panel_scroll: ScrollHandle,
     confirm_end: bool,
+    end_dialog_generation: u64,
     saving: bool,
 }
 
@@ -1838,6 +1839,7 @@ impl SetupWindow {
             expanded: false,
             panel_scroll: ScrollHandle::new(),
             confirm_end: false,
+            end_dialog_generation: 0,
             saving: false,
         });
         if desktop
@@ -2260,7 +2262,10 @@ impl SetupWindow {
             if active.is_compact() {
                 window.resize(self.expanded_size);
             }
-            active.confirm_end = true;
+            if !active.confirm_end {
+                active.end_dialog_generation += 1;
+                active.confirm_end = true;
+            }
             cx.notify();
         }
     }

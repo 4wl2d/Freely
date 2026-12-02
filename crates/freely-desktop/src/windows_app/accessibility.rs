@@ -21,7 +21,7 @@ mod setup;
 pub(super) use setup::invoke as invoke_setup;
 
 const ROOT: NodeId = NodeId(0);
-const NODE_COUNT: usize = 34;
+const NODE_COUNT: usize = 36;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -59,6 +59,8 @@ pub(super) enum Target {
     BeginDisplayPrivacy,
     CancelDisplayPrivacy,
     DisplayPrivacyDisclosure,
+    EndWithoutSaving,
+    ContinueMeeting,
 }
 
 impl Target {
@@ -97,6 +99,8 @@ impl Target {
         Self::BeginDisplayPrivacy,
         Self::CancelDisplayPrivacy,
         Self::DisplayPrivacyDisclosure,
+        Self::EndWithoutSaving,
+        Self::ContinueMeeting,
     ];
 
     fn action(self) -> Option<QuickAction> {
@@ -138,6 +142,10 @@ impl Target {
             )
     }
 
+    fn end_button(self) -> bool {
+        matches!(self, Self::EndWithoutSaving | Self::ContinueMeeting)
+    }
+
     fn settings_section(self) -> Option<Section> {
         match self {
             Self::SettingsAudio => Some(Section::Audio),
@@ -174,12 +182,15 @@ struct MeetingScope {
 enum Scope {
     Meeting(MeetingScope),
     Setup(Box<setup::Scope>),
+    EndDialog { session: Uuid, generation: u64 },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Meeting { compact: bool, action: QuickAction },
     Setup(Target),
+    EndWithoutSaving,
+    ContinueMeeting,
 }
 
 #[derive(PartialEq)]
@@ -216,6 +227,9 @@ impl Published {
         }
         let same_generation = match (&self.scope, &scope) {
             (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => old.session == new.session,
+            (Some(old @ Scope::EndDialog { .. }), Some(new @ Scope::EndDialog { .. })) => {
+                old == new
+            }
             (Some(Scope::Setup(old)), Some(Scope::Setup(new))) => {
                 old == new
                     && Target::ALL
@@ -269,7 +283,7 @@ impl Published {
                 if matches!(target, Target::Status) {
                     node.set_live(Live::Polite);
                 }
-                if target.action().is_some() || target.setup_button() {
+                if target.action().is_some() || target.setup_button() || target.end_button() {
                     if match scope {
                         Scope::Meeting(scope) => {
                             scope.can_invoke && target.action().is_some()
@@ -277,6 +291,7 @@ impl Published {
                                     && scope.prepare_display_privacy)
                         }
                         Scope::Setup(scope) => scope.allows(target),
+                        Scope::EndDialog { .. } => target.end_button(),
                     } {
                         // The Windows adapter exposes AccessKit Click as UIA Invoke.
                         node.add_action(Action::Click);
@@ -328,6 +343,15 @@ impl Published {
                 if previous == current && current.allows(item) =>
             {
                 Some(Invocation::Setup(item))
+            }
+            (previous @ Scope::EndDialog { .. }, current @ Scope::EndDialog { .. })
+                if previous == current =>
+            {
+                match item {
+                    Target::EndWithoutSaving => Some(Invocation::EndWithoutSaving),
+                    Target::ContinueMeeting => Some(Invocation::ContinueMeeting),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -413,10 +437,13 @@ impl Bridge {
                                 return None;
                             }
                             let action = bridge.published.borrow().invoke(target, &scope)?;
-                            if matches!(action, Invocation::Setup(_))
-                                && (!window.is_window_active()
-                                    || bridge.published_revision.get()
-                                        != bridge.frame_revision.get())
+                            if matches!(
+                                action,
+                                Invocation::Setup(_)
+                                    | Invocation::EndWithoutSaving
+                                    | Invocation::ContinueMeeting
+                            ) && (!window.is_window_active()
+                                || bridge.published_revision.get() != bridge.frame_revision.get())
                             {
                                 return None;
                             }
@@ -432,6 +459,8 @@ impl Bridge {
                             Some(Invocation::Setup(action)) => {
                                 setup::invoke(action, view, window, cx)
                             }
+                            Some(Invocation::EndWithoutSaving) => view.end_meeting(cx),
+                            Some(Invocation::ContinueMeeting) => view.continue_meeting(window, cx),
                             None => {}
                         }
                     })
@@ -525,8 +554,14 @@ impl SetupWindow {
         let Some(live) = desktop.meeting.as_ref() else {
             return setup::Scope::current(self, cx).map(|scope| Scope::Setup(Box::new(scope)));
         };
-        if live.confirm_end || live.saving {
+        if live.saving {
             return None;
+        }
+        if live.confirm_end {
+            return Some(Scope::EndDialog {
+                session: live.status.session_id?,
+                generation: live.end_dialog_generation,
+            });
         }
         Some(Scope::Meeting(MeetingScope {
             session: live.status.session_id?,
@@ -673,6 +708,37 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn end_dialog_controls_require_the_current_session_and_confirmation() {
+        let session = Uuid::new_v4();
+        let initial = Scope::EndDialog {
+            session,
+            generation: 1,
+        };
+        let renewed = Scope::EndDialog {
+            session,
+            generation: 2,
+        };
+        let different = Scope::EndDialog {
+            session: Uuid::new_v4(),
+            generation: 1,
+        };
+        for (target, invocation) in [
+            (Target::EndWithoutSaving, Invocation::EndWithoutSaving),
+            (Target::ContinueMeeting, Invocation::ContinueMeeting),
+        ] {
+            let samples = || one_sample(target, "End dialog action", Rect::new(1., 2., 8., 9.));
+            let mut published = Published::default();
+            assert!(published.update(Some(initial.clone()), samples()));
+            let original = target.id(published.generation);
+            assert_eq!(published.invoke(original, &initial), Some(invocation));
+            assert_eq!(published.invoke(original, &different), None);
+            assert_eq!(published.invoke(original, &renewed), None);
+            assert!(published.update(Some(renewed.clone()), samples()));
+            assert_eq!(published.invoke(original, &renewed), None);
+        }
     }
 
     #[test]

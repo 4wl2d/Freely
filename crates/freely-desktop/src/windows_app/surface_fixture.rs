@@ -267,6 +267,7 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
         expanded,
         panel_scroll: ScrollHandle::new(),
         confirm_end: false,
+        end_dialog_generation: 0,
         saving: false,
     }
 }

@@ -2861,7 +2861,7 @@ fn render_meeting(
     cx: &Context<SetupWindow>,
 ) -> Div {
     if live.confirm_end {
-        return render_end_confirmation(live, style, cx);
+        return render_end_confirmation(live, accessibility, style, cx);
     }
     let status = &live.status;
     let pause_label = if status.phase == SessionPhase::Paused {
@@ -3052,7 +3052,12 @@ fn render_meeting(
         )
 }
 
-fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_end_confirmation(
+    live: &LiveMeeting,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let card = style.box_().child(
         div()
             .text_xl()
@@ -3098,6 +3103,8 @@ fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupW
             style.t("Save summary as Markdown", "Сохранить итоги в Markdown"),
         ),
     ];
+    let end = style.t("End without saving", "Завершить без сохранения");
+    let stay = style.t("Continue meeting", "Продолжить встречу");
     card.children(
         choices
             .into_iter()
@@ -3114,20 +3121,34 @@ fn render_end_confirmation(live: &LiveMeeting, style: Style, cx: &Context<SetupW
             .flex()
             .flex_wrap()
             .gap_2()
-            .child(style.control(
-                cx,
-                "end-discard",
-                style.t("End without saving", "Завершить без сохранения"),
-                true,
-                SetupWindow::end_meeting,
-            ))
-            .child(style.window_control(
-                cx,
-                "end-continue",
-                style.t("Continue meeting", "Продолжить встречу"),
-                false,
-                SetupWindow::continue_meeting,
-            )),
+            .child(
+                style
+                    .control(cx, "end-discard", end, true, SetupWindow::end_meeting)
+                    .when_some(accessibility, |button, frame| {
+                        button.relative().child(frame.marker(
+                            AccessibilityTarget::EndWithoutSaving,
+                            end.into(),
+                            None,
+                        ))
+                    }),
+            )
+            .child(
+                style
+                    .window_control(
+                        cx,
+                        "end-continue",
+                        stay,
+                        false,
+                        SetupWindow::continue_meeting,
+                    )
+                    .when_some(accessibility, |button, frame| {
+                        button.relative().child(frame.marker(
+                            AccessibilityTarget::ContinueMeeting,
+                            stay.into(),
+                            None,
+                        ))
+                    }),
+            ),
     )
 }
 
