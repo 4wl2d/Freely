@@ -2,9 +2,28 @@
 
 Use the same clean Git tree to build and accept the three installers. Archive the Git revision and tree, the Rust toolchain, the installer SHA-256 receipts, native payload inventories, Cargo SBOMs, and the acceptance results.
 
+## Prepare trusted signing hosts
+
+Use the publisher's verified registration for both certificates. The macOS signing host needs a Developer ID Application identity and a notarization keychain profile for the approved Apple team. The Windows signing hosts need a publicly trusted Authenticode identity accessible through their certificate store. Verify the installed packages from separate QA profiles. [Apple Developer ID](https://developer.apple.com/help/account/certificates/create-developer-id-certificates) · [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+
+Keep credential-bearing signing runners attached only to a private release control repository. Its workflow dispatch selects the Freely candidate by the reviewed full Git revision and source tree. Use the read-only preflight first. Run the signing mode after the native tools and signing identities are ready. The workflow builds and archives the candidate. Release publication remains an independent step after acceptance.
+
+Configure the notarization profile through the signing host's keychain. With app-specific password authentication, `notarytool store-credentials` can prompt for the password instead of receiving it on the command line. Set `FREELY_SIGN_IDENTITY` and `FREELY_NOTARY_PROFILE` in the signing session. [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+
+The [native Windows 11 x64 QA setup](freely-1.0-windows-release.md#provision-a-native-x64-qa-client-on-azure) provisions a private client on eligible Azure subscriptions. Keep cloud networking and client QA separate from running public PR code on a signing host.
+
 ## Build signed candidates
 
-- For macOS ARM64, run `script/package.sh --notarize --output-dir dist` from the approved checkout with Xcode, CMake, a Developer ID Application identity, and the notarization keychain profile configured. The script builds the CPU Whisper engine with Xcode's libclang, signs the helpers and app, submits the disk image, staples it, verifies the mounted app and stable identifiers, and checks Gatekeeper.
+- For macOS ARM64, run the following from the approved clean checkout with Xcode, CMake, Developer ID Application and the notarization profile configured. The entry point checks the reviewed Git revision and tree before calling the existing package builder. The builder builds the CPU Whisper engine, signs the helpers and app, notarizes and staples the disk image, verifies the mounted app and checks Gatekeeper.
+
+~~~sh
+kb run project-script -- script-script-build-signed-macos-release \
+  --revision "$FREELY_ACCEPTED_GIT_REVISION" --tree "$FREELY_ACCEPTED_GIT_TREE" --preflight
+kb run project-script -- script-script-build-signed-macos-release \
+  --revision "$FREELY_ACCEPTED_GIT_REVISION" --tree "$FREELY_ACCEPTED_GIT_TREE" \
+  --output-dir /absolute/path/to/new-macos-candidate
+~~~
+
 - Retain the macOS signed build log in the trusted release record. Its `Signed candidate SHA-256` line pairs the final stapled DMG digest with the digest of the original Apple response. Use both values for the [signed macOS acceptance run](benchmarks.md#macos-hidden-idle).
 - For native Windows x64 and ARM64, build `freely-desktop` in Release with the pinned Windows SDK and run the [Windows package and signature procedure](freely-1.0-windows-release.md) on each architecture.
 
@@ -14,7 +33,7 @@ Use the same clean Git tree to build and accept the three installers. Archive th
 | Windows x64 | `Freely-1.0.0-windows-x64.msi` |
 | Windows ARM64 | `Freely-1.0.0-windows-arm64.msi` |
 
-Run `python3 script/release_sbom.py --target aarch64-apple-darwin` on macOS. The [Windows signed build procedure](freely-1.0-windows-release.md#build-and-sign-each-architecture) records provenance and the SBOM in its signed MSI output directory. This step records the Cargo runtime and build graph and binds it to the installer receipt and native component inventory. Run it in the checkout that built the package. Existing byte-identical receipts can be reused. Write evidence for a different package to its own output directory.
+Both signed build entry points record provenance and the SBOM in their candidate output directories. The provenance binds the Cargo build graph and toolchain to the installer and native payload inventory. Use a new output directory for a different candidate.
 
 ## Accept and publish the same bytes
 

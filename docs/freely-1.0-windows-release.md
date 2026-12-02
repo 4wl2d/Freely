@@ -41,6 +41,11 @@ through the release environment.
 [Windows certificate stores](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/about/about_certificate_provider)
 [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
 
+Set the endpoint to an approved HTTPS RFC 3161 service. A synthetic SHA-256
+request to `https://timestamp.sectigo.com/rfc3161` returned a timestamp whose
+token and trust chain verified on the setup host. The release entry point
+verifies the actual Authenticode signatures and timestamp trust on Windows.
+
 Set FREELY_RELEASE_ARCHITECTURE to x64 or arm64 and set
 FREELY_RELEASE_VC_REDIST_VERSION to the approved version directory name for that
 host. Pass the previously reviewed full Git commit and tree hashes from the
