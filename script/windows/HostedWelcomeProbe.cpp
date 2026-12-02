@@ -218,6 +218,15 @@ ActionTarget action_target(std::wstring_view action) {
     if (action == L"observe-recovering") {
         return {L"Cloud transcription · Reconnecting audio…", UIA_StatusBarControlTypeId, false};
     }
+    if (action == L"expand-meeting") {
+        return {L"Expand", UIA_ButtonControlTypeId, true};
+    }
+    if (action == L"choose-russian-next-meeting") {
+        return {L"Answer in Russian next meeting", UIA_ButtonControlTypeId, true, true};
+    }
+    if (action == L"observe-russian-next-meeting") {
+        return {L"Answer language for the next meeting · Russian", UIA_StatusBarControlTypeId, false, true};
+    }
     return {};
 }
 

@@ -151,6 +151,25 @@ impl Style {
         })
     }
 
+    fn meeting_panel_button(
+        self,
+        cx: &Context<SetupWindow>,
+        frame: Option<&AccessibilityFrame>,
+        target: AccessibilityTarget,
+        id: &'static str,
+        label: &'static str,
+        emphasis: bool,
+    ) -> Stateful<Div> {
+        self.window_control(cx, id, label, emphasis, move |view, window, cx| {
+            view.invoke_meeting_panel_button(target, window, cx);
+        })
+        .when_some(frame, |button, frame| {
+            button
+                .relative()
+                .child(frame.marker(target, label.into(), None))
+        })
+    }
+
     fn model_status(self, frame: Option<&AccessibilityFrame>, label: impl Into<String>) -> Div {
         let label = label.into();
         self.muted(label.clone()).when_some(frame, |row, frame| {
@@ -3037,12 +3056,13 @@ fn render_compact_meeting(
                         SetupWindow::open_hint_shortcuts,
                     ))
                 })
-                .child(style.window_control(
+                .child(style.meeting_panel_button(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::ExpandMeeting,
                     "expand-meeting",
                     style.t("Expand", "Развернуть"),
                     false,
-                    SetupWindow::expand_meeting,
                 ))
                 .when(
                     live.cloud_speech_active && !live.cloud_speech_revocation_pending,
@@ -3056,12 +3076,13 @@ fn render_compact_meeting(
                         ))
                     },
                 )
-                .child(style.window_control(
+                .child(style.meeting_panel_button(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::OfferEndMeeting,
                     "compact-end",
                     style.t("End", "Завершить"),
                     false,
-                    SetupWindow::offer_end,
                 )),
         )
 }
@@ -3184,12 +3205,13 @@ fn render_meeting(
                         .gap_2()
                         .child(elapsed_label(status))
                         .when(!live.saving, |actions| {
-                            actions.child(style.window_control(
+                            actions.child(style.meeting_panel_button(
                                 cx,
+                                accessibility,
+                                AccessibilityTarget::CollapseMeeting,
                                 "collapse-meeting",
                                 style.t("Collapse", "Свернуть"),
                                 false,
-                                SetupWindow::collapse_meeting,
                             ))
                         }),
                 ),
@@ -3324,12 +3346,13 @@ fn render_meeting(
                         ))
                     },
                 )
-                .child(style.window_control(
+                .child(style.meeting_panel_button(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::OfferEndMeeting,
                     "end",
                     style.t("End meeting", "Завершить встречу"),
                     true,
-                    SetupWindow::offer_end,
                 )),
         )
         .child(

@@ -78,6 +78,9 @@ pub(super) enum Target {
     WindowFeedback,
     ResumeMicrophone,
     ResumeSystemAudio,
+    ExpandMeeting,
+    CollapseMeeting,
+    OfferEndMeeting,
     ChooseLocalParakeet,
     ChooseLocalWhisperFast,
     ChooseLocalWhisperQuality,
@@ -138,6 +141,9 @@ impl Target {
         Self::WindowFeedback,
         Self::ResumeMicrophone,
         Self::ResumeSystemAudio,
+        Self::ExpandMeeting,
+        Self::CollapseMeeting,
+        Self::OfferEndMeeting,
         Self::ChooseLocalParakeet,
         Self::ChooseLocalWhisperFast,
         Self::ChooseLocalWhisperQuality,
@@ -159,6 +165,13 @@ impl Target {
             Self::NextAnswerLanguageRussian => Some("Russian"),
             _ => None,
         }
+    }
+
+    fn meeting_panel_button(self) -> bool {
+        matches!(
+            self,
+            Self::ExpandMeeting | Self::CollapseMeeting | Self::OfferEndMeeting
+        )
     }
 
     fn retry_source(self) -> Option<AudioSource> {
@@ -257,6 +270,7 @@ struct MeetingScope {
     session: Uuid,
     compact: bool,
     can_invoke: bool,
+    can_control_panel: bool,
     prepare_display_privacy: bool,
     retry_microphone: bool,
     retry_system_audio: bool,
@@ -264,6 +278,16 @@ struct MeetingScope {
 }
 
 impl MeetingScope {
+    fn allows_panel_button(&self, target: Target) -> bool {
+        self.can_control_panel
+            && match target {
+                Target::ExpandMeeting => self.compact,
+                Target::CollapseMeeting => !self.compact,
+                Target::OfferEndMeeting => true,
+                _ => false,
+            }
+    }
+
     fn can_retry_source(&self, source: AudioSource) -> bool {
         match source {
             AudioSource::LocalUser => self.retry_microphone,
@@ -310,6 +334,7 @@ enum Invocation {
         compact: bool,
         action: QuickAction,
     },
+    MeetingPanel(Target),
     ResumeFailedSource {
         session: Uuid,
         source: AudioSource,
@@ -363,6 +388,8 @@ impl Published {
         let same_generation = match (&self.scope, &scope) {
             (Some(Scope::Meeting(old)), Some(Scope::Meeting(new))) => {
                 old.session == new.session
+                    && old.compact == new.compact
+                    && old.can_control_panel == new.can_control_panel
                     && old.retry_microphone == new.retry_microphone
                     && old.retry_system_audio == new.retry_system_audio
                     && old.next_answer_language == new.next_answer_language
@@ -438,11 +465,13 @@ impl Published {
                 if target.action().is_some()
                     || target.setup_button()
                     || target.end_button()
+                    || target.meeting_panel_button()
                     || target.retry_source().is_some()
                 {
                     if match scope {
                         Scope::Meeting(scope) => {
                             scope.can_invoke && target.action().is_some()
+                                || scope.allows_panel_button(target)
                                 || (target == Target::PrepareDisplayPrivacy
                                     && scope.prepare_display_privacy)
                                 || target
@@ -484,6 +513,12 @@ impl Published {
             (Scope::Meeting(previous), Scope::Meeting(current))
                 if current.session == previous.session =>
             {
+                if item.meeting_panel_button() {
+                    return (previous.compact == current.compact
+                        && previous.allows_panel_button(item)
+                        && current.allows_panel_button(item))
+                    .then_some(Invocation::MeetingPanel(item));
+                }
                 if item == Target::PrepareDisplayPrivacy {
                     return (current.prepare_display_privacy && previous.prepare_display_privacy)
                         .then_some(Invocation::Setup(item));
@@ -626,6 +661,7 @@ impl Bridge {
                             if matches!(
                                 action,
                                 Invocation::Setup(_)
+                                    | Invocation::MeetingPanel(_)
                                     | Invocation::ResumeFailedSource { .. }
                                     | Invocation::AnswerLanguage { .. }
                                     | Invocation::EndWithoutSaving
@@ -644,6 +680,9 @@ impl Bridge {
                             }
                             Some(Invocation::Meeting { action, .. }) => {
                                 view.request_quick_action(action, cx);
+                            }
+                            Some(Invocation::MeetingPanel(target)) => {
+                                view.invoke_meeting_panel_button(target, window, cx);
                             }
                             Some(Invocation::ResumeFailedSource { session, source }) => {
                                 view.resume_failed_source(session, source);
@@ -721,6 +760,20 @@ fn is_visible(hwnd: HWND) -> bool {
 }
 
 impl SetupWindow {
+    pub(super) fn invoke_meeting_panel_button(
+        &mut self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            Target::ExpandMeeting => self.expand_meeting(window, cx),
+            Target::CollapseMeeting => self.collapse_meeting(window, cx),
+            Target::OfferEndMeeting => self.offer_end(window, cx),
+            _ => {}
+        }
+    }
+
     fn accessibility_bridge(&self, window: &Window) -> Option<&Rc<Bridge>> {
         if self.primary_window(window) {
             self.accessibility.as_ref()
@@ -771,6 +824,7 @@ impl SetupWindow {
         Some(Scope::Meeting(MeetingScope {
             session: live.status.session_id?,
             compact: live.is_compact(),
+            can_control_panel: !desktop.stopping && !self.native_dialog_open(),
             can_invoke: live.has_answers
                 && matches!(
                     live.status.phase,
@@ -876,6 +930,7 @@ mod tests {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: true,
+            can_control_panel: true,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,
@@ -926,11 +981,66 @@ mod tests {
     }
 
     #[test]
+    fn meeting_panel_buttons_follow_the_current_layout_and_session() {
+        let meeting = MeetingScope {
+            session: Uuid::new_v4(),
+            compact: true,
+            can_invoke: false,
+            can_control_panel: true,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+        };
+        let compact = Scope::Meeting(meeting.clone());
+        let expanded = Scope::Meeting(MeetingScope {
+            compact: false,
+            ..meeting.clone()
+        });
+        let suspended = Scope::Meeting(MeetingScope {
+            can_control_panel: false,
+            ..meeting.clone()
+        });
+        let other_meeting = Scope::Meeting(MeetingScope {
+            session: Uuid::new_v4(),
+            ..meeting
+        });
+        let end_dialog = Scope::EndDialog {
+            session: Uuid::new_v4(),
+            generation: 1,
+            saving: false,
+            transcript_available: false,
+            summary_available: false,
+        };
+        let samples = |target| one_sample(target, "Meeting control", Rect::new(1., 2., 8., 9.));
+        let mut published = Published::default();
+        for (target, scope, other_layout) in [
+            (Target::ExpandMeeting, &compact, &expanded),
+            (Target::CollapseMeeting, &expanded, &compact),
+            (Target::OfferEndMeeting, &expanded, &compact),
+        ] {
+            assert!(published.update(Some(scope.clone()), samples(target)));
+            let id = target.id(published.generation);
+            assert_eq!(
+                published.invoke(id, scope),
+                Some(Invocation::MeetingPanel(target))
+            );
+            for stale in [other_layout, &suspended, &other_meeting, &end_dialog] {
+                assert_eq!(published.invoke(id, stale), None);
+            }
+            published.update(Some(other_layout.clone()), empty_samples());
+            published.update(Some(scope.clone()), samples(target));
+            assert_eq!(published.invoke(id, scope), None);
+        }
+    }
+
+    #[test]
     fn source_retry_uia_only_invokes_the_current_failed_source() {
         let meeting = MeetingScope {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: false,
+            can_control_panel: true,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: true,
@@ -981,6 +1091,7 @@ mod tests {
             session: Uuid::new_v4(),
             compact: false,
             can_invoke: false,
+            can_control_panel: true,
             prepare_display_privacy: false,
             retry_microphone: false,
             retry_system_audio: false,

@@ -49,6 +49,7 @@ function Set-FreelyHostedUnavailableApplication {
     [void]$audio.Remove('applicationBundleID')
     [void]$audio.Remove('microphoneDeviceUID')
     $settings['preferences']['ai']['automaticAnswers'] = $false
+    $settings['preferences']['ai']['answerLanguage'] = 'English'
     $settings['cloudSpeech'] = [ordered]@{
         provider = 'openAiCompatibleTranscription'
         region = 'customEndpoint'
@@ -66,6 +67,19 @@ function Set-FreelyHostedUnavailableApplication {
     }
     finally {
         if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged }
+    }
+    (Get-FileHash -LiteralPath $SettingsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Confirm-FreelyHostedNextAnswerLanguage {
+    param([string]$SettingsPath, [string]$BeforeText)
+
+    Assert-FreelyFixturePath $SettingsPath
+    $expected = [System.Text.Json.Nodes.JsonNode]::Parse($BeforeText)
+    $expected['preferences']['ai']['answerLanguage'] = [System.Text.Json.Nodes.JsonValue]::Create[string]('Russian')
+    $actual = [System.Text.Json.Nodes.JsonNode]::Parse((Get-Content -LiteralPath $SettingsPath -Raw))
+    if (![System.Text.Json.Nodes.JsonNode]::DeepEquals($expected, $actual)) {
+        throw 'The hosted language control did not persist Russian as the only settings change.'
     }
     (Get-FileHash -LiteralPath $SettingsPath -Algorithm SHA256).Hash.ToLowerInvariant()
 }
@@ -200,6 +214,24 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.sessionStartedAtUtc = $child.StartTime.ToUniversalTime().ToString('o')
         $proof.jobBeforeEnd = $ids
 
+        $proof.stage = 'nextAnswerLanguage'
+        if ($Checkpoint) { & $Checkpoint 'ownedNextAnswerLanguage' }
+        Assert-FreelyFixturePath $settingsPath
+        $beforeLanguage = Get-Content -LiteralPath $settingsPath -Raw
+        if ((Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.settingsSha256) {
+            throw 'The fixture settings changed before the hosted language control.'
+        }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'expand-meeting' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-russian-next-meeting' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-russian-next-meeting' $proof
+        $updatedSettings = Confirm-FreelyHostedNextAnswerLanguage $settingsPath $beforeLanguage
+        if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
+            throw 'The installed session process did not survive the next-meeting language change.'
+        }
+        $proof.answerLanguageChange = @{
+            before = 'English'; after = 'Russian'; settingsSha256 = $updatedSettings
+        }
+
         $proof.stage = 'end'
         if ($Checkpoint) { & $Checkpoint 'ownedEnd' }
         $panel.Refresh()
@@ -229,8 +261,8 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         if ($Checkpoint) { & $Checkpoint 'ownedTrace' }
         $proof.trace = Get-FreelyHostedMeetingTrace $traceDirectory $child.Id
         if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExeSha256 -or
-            (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.settingsSha256) {
-            throw 'The installed executable or fixture settings changed during the owned-meeting smoke.'
+            (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $updatedSettings) {
+            throw 'The installed executable or saved language settings changed during the remainder of the smoke.'
         }
         $proof.status = 'passed'
         $proof.stage = 'finished'
