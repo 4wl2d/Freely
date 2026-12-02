@@ -13,6 +13,10 @@ mod service;
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
+    if let Some(descriptors) = std::env::var_os(freely_mac_host::plan_owner::INHERITED_FDS) {
+        anyhow::ensure!(args.next().is_none(), "unexpected Plan owner arguments");
+        return freely_desktop::chatgpt_plan::relay::run_inherited(&descriptors);
+    }
     match args.next() {
         None => service::run(),
         Some(flag) if flag == "--chatgpt-settings" => {

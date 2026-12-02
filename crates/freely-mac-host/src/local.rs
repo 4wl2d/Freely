@@ -271,14 +271,19 @@ impl HelperRole {
     }
 }
 
+pub fn plan_owner_lock_path(runtime: &Path) -> PathBuf {
+    runtime.join("chatgpt-plan-owner.lock")
+}
+
 /// Hold both the launcher lock and the leases of any helpers still alive
 /// after a host crash. Cleanup never terminates those helpers.
 #[cfg(feature = "desktop-release")]
 pub fn acquire_desktop_cleanup_lease(runtime: &Path) -> io::Result<Vec<File>> {
-    std::iter::once(HOST_LOCK)
-        .chain(HelperRole::ALL.map(HelperRole::lock_name))
-        .map(|filename| {
-            try_lock_file(&runtime.join(filename))?.ok_or_else(|| {
+    std::iter::once(runtime.join(HOST_LOCK))
+        .chain(HelperRole::ALL.map(|role| role.lock_path(runtime)))
+        .chain(std::iter::once(plan_owner_lock_path(runtime)))
+        .map(|path| {
+            try_lock_file(&path)?.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "Freely is running. End the meeting and quit Freely before clearing its data.",

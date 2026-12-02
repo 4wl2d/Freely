@@ -10,6 +10,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 
+#[cfg(feature = "desktop-release")]
+#[allow(dead_code)] // Activated by the host's scoped meeting start transaction.
+#[path = "plan_owner.rs"]
+pub(super) mod plan_owner;
+
 pub use freely_mac_host::local::HelperRole as Role;
 
 /// Make the selected owned descriptors inheritable for this exec. Callers open
@@ -66,6 +71,8 @@ impl<C: Serialize + Send + 'static> Helper<C> {
         };
         let fd = lock.as_raw_fd();
         let mut command = Command::new(path);
+        // Only the dedicated launcher can supply the private role capability.
+        command.env_remove(freely_mac_host::plan_owner::INHERITED_FDS);
         match role {
             Role::ChatGptSettings => {
                 command.arg("--chatgpt-settings");

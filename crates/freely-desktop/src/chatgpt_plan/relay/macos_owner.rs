@@ -1,5 +1,5 @@
-//! Staged adapter for the separate, headless Plan helper. No executable role
-//! is registered until the host owns both descriptors and the typed control.
+//! The separate, headless Plan helper only accepts its signed host's inherited
+//! channels. Its role never initializes AppKit or performs interactive login.
 
 use super::super::{ChatGptPlanVaultFactory, DesktopChatGptPlan, DesktopChatGptSession};
 use super::{owner, write_ready, PlanAdmission, WRITE_TIMEOUT};
@@ -11,11 +11,20 @@ use freely_llm::{
     LlmError, LlmEventStream, LlmProviding, LlmRequest, MacChatGptPlanVault, SharedRequestBudget,
     UploadAdmission,
 };
-use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
-use freely_storage::{ChatGptPlanAnswerSettings, DesktopSettings, DesktopSettingsStore};
+use freely_mac_host::local::{
+    application_directory, plan_owner_lock_path, runtime_directory, DESKTOP_RELEASE,
+};
+use freely_mac_host::plan_owner::{Command, Receipt, Scope};
+use freely_mac_host::protocol::{read_message, write_message};
+#[cfg(test)]
+use freely_storage::ChatGptPlanAnswerSettings;
+use freely_storage::{DesktopSettings, DesktopSettingsStore};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::future::{poll_fn, Future};
-use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::io::{self, BufReader};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::Path;
 use std::pin::Pin;
@@ -26,40 +35,114 @@ use tokio::io::Interest;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+#[cfg(test)]
 use uuid::Uuid;
 
-/// The host will carry this scope and Begin on the helper's authenticated
-/// control channel. Neither approval changes nor interactive login occur here.
-struct PlanScope {
-    lease: Uuid,
-    revision: [u8; 32],
-    selected: ChatGptPlanAnswerSettings,
+fn read_scope(scope: &Scope, store: &DesktopSettingsStore) -> Result<DesktopSettings> {
+    let (settings, revision) = store.read_with_revision()?;
+    check_scope(scope, &settings, revision)?;
+    Ok(settings)
 }
 
-impl PlanScope {
-    fn check(&self, settings: &DesktopSettings, revision: Option<[u8; 32]>) -> Result<()> {
+fn check_scope(
+    scope: &Scope,
+    settings: &DesktopSettings,
+    revision: Option<[u8; 32]>,
+) -> Result<()> {
+    ensure!(
+        scope.lease != [0; 16]
+            && revision == Some(scope.revision)
+            && settings.chatgpt_answer.as_ref() == Some(&scope.selected),
+        "The saved ChatGPT plan changed before the meeting"
+    );
+    Ok(())
+}
+
+pub fn run_inherited(descriptors: &OsStr) -> Result<()> {
+    ensure!(DESKTOP_RELEASE, "Plan owner requires Freely Desktop");
+    let [lock, data, end, control] = take_launch_fds(descriptors)?;
+    let (parent, data, end, control) = PlanParent::authenticate_owner_channels(data, end, control)?;
+    let _lock = verify_role_lock(lock)?;
+    let mut output = control.try_clone()?;
+    output.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    control.set_read_timeout(Some(WRITE_TIMEOUT))?;
+    let mut input = BufReader::new(control);
+    let Some(Command::Initialize { scope }) = read_message(&mut input)? else {
+        anyhow::bail!("Plan owner did not receive its private initialization");
+    };
+    input.get_ref().set_read_timeout(None)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (authorizer, begin) = oneshot::channel();
+    let (replies, mut observed) = mpsc::channel(5);
+    std::thread::Builder::new()
+        .name("freely-plan-owner-input".into())
+        .spawn(move || {
+            if let Ok(Some(command)) = read_message(&mut input) {
+                let _ = authorizer.send(command);
+            }
+        })?;
+    let writer = std::thread::Builder::new()
+        .name("freely-plan-owner-receipts".into())
+        .spawn(move || -> io::Result<()> {
+            while let Some(receipt) = observed.blocking_recv() {
+                write_message(&mut output, &receipt)?;
+            }
+            Ok(())
+        })?;
+    let result = runtime.block_on(run(parent, data, end, scope, begin, replies));
+    let delivered = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("Plan owner receipt writer stopped"))?;
+    result.and(delivered.map_err(Into::into))
+}
+
+fn take_launch_fds(value: &OsStr) -> Result<[OwnedFd; 4]> {
+    let invalid = || anyhow::anyhow!("Plan owner requires its private launch descriptors");
+    let fields = value.to_str().ok_or_else(invalid)?;
+    let numbers: Vec<RawFd> = fields
+        .splitn(5, ',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    let numbers: [RawFd; 4] = numbers.try_into().map_err(|_| invalid())?;
+    for (index, &fd) in numbers.iter().enumerate() {
         ensure!(
-            !self.lease.is_nil()
-                && revision == Some(self.revision)
-                && settings.chatgpt_answer.as_ref() == Some(&self.selected),
-            "The saved ChatGPT plan changed before the meeting"
+            fd >= 3 && !numbers[..index].contains(&fd),
+            "Invalid Plan owner descriptor"
         );
-        Ok(())
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        ensure!(
+            flags != -1 && flags & libc::FD_CLOEXEC == 0,
+            "Plan owner descriptor was not inherited"
+        );
     }
-
-    fn read(&self, store: &DesktopSettingsStore) -> Result<DesktopSettings> {
-        let (settings, revision) = store.read_with_revision()?;
-        self.check(&settings, revision)?;
-        Ok(settings)
+    // Exec transferred each distinct, live descriptor. No worker is running
+    // yet, and this function claims each descriptor exactly once.
+    let owned = numbers.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    for fd in &owned {
+        ensure!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+            "Plan owner descriptor could not be protected"
+        );
     }
+    Ok(owned)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Receipt {
-    HeadlessReady { lease: Uuid },
-    Prepared { lease: Uuid, revision: [u8; 32] },
-    InferenceDrained { lease: Uuid },
-    AuthSettled { lease: Uuid },
+fn verify_role_lock(lock: OwnedFd) -> Result<File> {
+    let lock = File::from(lock);
+    let inherited = lock.metadata()?;
+    let installed = std::fs::symlink_metadata(plan_owner_lock_path(&runtime_directory()?))?;
+    ensure!(
+        installed.is_file()
+            && installed.uid() == unsafe { libc::geteuid() }
+            && installed.mode() & 0o077 == 0
+            && installed.dev() == inherited.dev()
+            && installed.ino() == inherited.ino()
+            && unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "Plan owner role lock is unavailable"
+    );
+    Ok(lock)
 }
 
 /// Only the host holds the writer of this lifetime socket. Any received
@@ -157,23 +240,20 @@ impl owner::RelayPlanProvider for LeasedPlan {
     }
 }
 
-/// The future executable role must call this only with its inherited control
-/// receiver and descriptor allowlist. It does not launch or own a meeting.
 async fn run(
-    data: OwnedFd,
-    end: OwnedFd,
-    scope: PlanScope,
-    begin: oneshot::Receiver<Uuid>,
+    parent: PlanParent,
+    data: StdUnixStream,
+    end: StdUnixStream,
+    scope: Scope,
+    begin: oneshot::Receiver<Command>,
     replies: mpsc::Sender<Receipt>,
 ) -> Result<()> {
-    ensure!(DESKTOP_RELEASE, "Plan owner requires Freely Desktop");
-    let (parent, data, end) = PlanParent::authenticate_with_end(data, end)?;
     let end = Arc::new(EndLease::new(end)?);
     data.set_nonblocking(true)?;
     let mut data = UnixStream::from_std(data)?;
     let directory = application_directory()?;
     let store = DesktopSettingsStore::new(&directory);
-    scope.read(&store)?;
+    read_scope(&scope, &store)?;
     let pending = PendingSettingsWork::default();
     let result = async {
         if !end.is_open() {
@@ -195,7 +275,7 @@ async fn run(
             return Ok(());
         }
         parent.check_current()?;
-        scope.read(&store)?;
+        read_scope(&scope, &store)?;
         tokio::select! {
             biased;
             // A partial Ready is never reused when End closes the stream.
@@ -221,16 +301,20 @@ async fn run(
             biased;
             _ = end.wait_for_end() => Ok(false),
             received = begin => match received {
-                Ok(lease) => (|| {
-                    ensure!(lease == scope.lease, "Unexpected Plan Begin");
+                Ok(Command::Begin { lease, revision }) => (|| {
+                    ensure!(
+                        lease == scope.lease && revision == scope.revision,
+                        "Unexpected Plan Begin"
+                    );
                     parent.check_current()?;
-                    scope.read(&store)?;
+                    read_scope(&scope, &store)?;
                     if end.is_open() {
                         admission.authorize()
                     } else {
                         Ok(false)
                     }
                 })(),
+                Ok(Command::Initialize { .. }) => Err(anyhow::anyhow!("Unexpected Plan initialization")),
                 Err(_) => Ok(false),
             },
             result = &mut relay => return result,
@@ -239,6 +323,17 @@ async fn run(
             admission.close();
             let drained = relay.await;
             return begin_result.map(|_| ()).and(drained);
+        }
+        if let Err(error) = report(
+            &replies,
+            Receipt::Begun {
+                lease: scope.lease,
+                revision: scope.revision,
+            },
+        ) {
+            admission.close();
+            let _ = relay.await;
+            return Err(error);
         }
         tokio::select! {
             biased;
@@ -258,7 +353,7 @@ async fn run(
 }
 
 async fn report_retirement(
-    lease: Uuid,
+    lease: [u8; 16],
     replies: &mpsc::Sender<Receipt>,
     pending: &PendingSettingsWork,
 ) -> Result<()> {
@@ -273,12 +368,12 @@ async fn bind_plan(
     end: &EndLease,
     directory: &Path,
     store: &DesktopSettingsStore,
-    scope: &PlanScope,
+    scope: &Scope,
     interaction: Arc<KeychainInteraction>,
     pending: &PendingSettingsWork,
 ) -> Result<DesktopChatGptSession> {
     let writer = store.open_writer()?;
-    let expected = scope.read(store)?;
+    let expected = read_scope(scope, store)?;
     parent.check_current()?;
     let vault_directory = directory.to_owned();
     let factory: ChatGptPlanVaultFactory = Arc::new(move |account_id| {
@@ -294,24 +389,16 @@ async fn bind_plan(
         end.is_open(),
         "The headless Plan lease closed before binding"
     );
-    let mut bind = Box::pin(async move { plan.bind_selected_session(&selection, budget).await });
+    let mut bind =
+        Box::pin(plan.bind_selected_session_with_pending_settings(&selection, budget, pending));
     // The first poll opens the exact vault while this revision is locked.
     // Keep that lock out of discovery, refresh and catalog network waits.
     let first = poll_fn(|cx| Poll::Ready(bind.as_mut().poll(cx))).await;
     drop(writer);
-    let session = match first {
-        Poll::Ready(result) => result?,
-        Poll::Pending => {
-            let lease = pending.track();
-            tokio::spawn(async move {
-                let _lease = lease;
-                bind.await
-            })
-            .await
-            .context("The saved ChatGPT plan binding stopped")??
-        }
-    };
-    Ok(session.with_pending_settings(pending.clone()))
+    match first {
+        Poll::Ready(result) => Ok(result?),
+        Poll::Pending => bind.await.context("The saved ChatGPT plan binding stopped"),
+    }
 }
 
 fn report(replies: &mpsc::Sender<Receipt>, receipt: Receipt) -> Result<()> {
@@ -320,6 +407,7 @@ fn report(replies: &mpsc::Sender<Receipt>, receipt: Receipt) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("The headless Plan control receiver is unavailable"))
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn closing_the_host_endpoint_fences_before_observation() {
     let (host, receiver) = StdUnixStream::pair().unwrap();
@@ -330,6 +418,7 @@ async fn closing_the_host_endpoint_fences_before_observation() {
     timeout(WRITE_TIMEOUT, lease.wait_for_end()).await.unwrap();
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn any_data_on_the_lifetime_socket_permanently_denies_upload() {
     use std::io::Write;
@@ -347,57 +436,50 @@ async fn any_data_on_the_lifetime_socket_permanently_denies_upload() {
     assert!(!lease.is_open());
 }
 
+#[cfg(test)]
 #[test]
 fn preparation_requires_exact_revision_and_selected_account_and_model() {
     let selection = ChatGptPlanAnswerSettings {
         account_id: Uuid::new_v4(),
         model_slug: "fixture-exact-model".into(),
     };
-    let scope = PlanScope {
-        lease: Uuid::new_v4(),
+    let scope = Scope {
+        lease: Uuid::new_v4().into_bytes(),
         revision: [17; 32],
         selected: selection.clone(),
     };
     let mut settings = DesktopSettings::default();
     settings.chatgpt_answer = Some(selection);
-    assert!(scope.check(&settings, Some([17; 32])).is_ok());
-    assert!(scope.check(&settings, None).is_err());
-    assert!(scope.check(&settings, Some([18; 32])).is_err());
+    assert!(check_scope(&scope, &settings, Some([17; 32])).is_ok());
+    assert!(check_scope(&scope, &settings, None).is_err());
+    assert!(check_scope(&scope, &settings, Some([18; 32])).is_err());
     settings.chatgpt_answer.as_mut().unwrap().model_slug = "other".into();
-    assert!(scope.check(&settings, Some([17; 32])).is_err());
+    assert!(check_scope(&scope, &settings, Some([17; 32])).is_err());
     settings.chatgpt_answer = Some(ChatGptPlanAnswerSettings {
         account_id: Uuid::new_v4(),
         model_slug: scope.selected.model_slug.clone(),
     });
-    assert!(scope.check(&settings, Some([17; 32])).is_err());
+    assert!(check_scope(&scope, &settings, Some([17; 32])).is_err());
 }
 
-#[tokio::test]
-async fn a_standalone_adapter_cannot_publish_headless_readiness() {
+#[cfg(test)]
+#[test]
+fn a_standalone_role_cannot_authenticate_private_channels() {
     let (_client, data) = StdUnixStream::pair().unwrap();
     let (_host, end) = StdUnixStream::pair().unwrap();
-    let (_authorizer, begin) = oneshot::channel();
-    let (replies, mut observed) = mpsc::channel(4);
-    let scope = PlanScope {
-        lease: Uuid::new_v4(),
-        revision: [17; 32],
-        selected: ChatGptPlanAnswerSettings {
-            account_id: Uuid::new_v4(),
-            model_slug: "fixture-model".into(),
-        },
-    };
-    assert!(run(data.into(), end.into(), scope, begin, replies)
-        .await
-        .is_err());
-    assert_eq!(observed.recv().await, None);
+    let (_writer, control) = StdUnixStream::pair().unwrap();
+    assert!(
+        PlanParent::authenticate_owner_channels(data.into(), end.into(), control.into()).is_err()
+    );
 }
 
+#[cfg(test)]
 #[tokio::test]
 async fn inference_drained_does_not_wait_for_durable_auth() {
     let pending = PendingSettingsWork::default();
     let unfinished_rotation = pending.track();
     let (replies, mut observed) = mpsc::channel(2);
-    let lease = Uuid::new_v4();
+    let lease = Uuid::new_v4().into_bytes();
     let retirement =
         tokio::spawn(async move { report_retirement(lease, &replies, &pending).await });
     assert_eq!(

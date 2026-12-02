@@ -4,7 +4,7 @@
 
 mod client;
 mod frames;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod macos_owner;
 mod owner;
 #[cfg(test)]
@@ -19,6 +19,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use client::PlanProxy;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos_owner::run_inherited;
 pub use owner::PlanAdmission;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);

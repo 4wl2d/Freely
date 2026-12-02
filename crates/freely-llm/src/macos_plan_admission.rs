@@ -57,6 +57,16 @@ impl PlanParent {
         Ok((Self::verify_host()?, data, end))
     }
 
+    pub fn authenticate_owner_channels(
+        data: OwnedFd,
+        end: OwnedFd,
+        control: OwnedFd,
+    ) -> io::Result<(Self, UnixStream, UnixStream, UnixStream)> {
+        let control = private_channel(control)?;
+        let (parent, data, end) = Self::authenticate_with_end(data, end)?;
+        Ok((parent, data, end, control))
+    }
+
     fn verify_host() -> io::Result<Self> {
         let parent = ParentProcess::current()?;
         let session = std::env::current_exe()?.canonicalize()?;
@@ -71,7 +81,7 @@ impl PlanParent {
         let identity = Self {
             parent,
             executable: expected_executable,
-            requirement: installed_host_requirement(&host_app)?,
+            requirement: installed_sibling_requirement(SESSION_ID, HOST_ID, &host_app)?,
         };
         identity.check_current()?;
         Ok(identity)
@@ -89,6 +99,43 @@ impl PlanParent {
         success(unsafe { host.check_validity(SecCSFlags::DefaultFlags, Some(&requirement)) })?;
         self.parent.check_current()
     }
+}
+
+/// Verify the still-owned child before sending Init or using its receipts.
+/// The host must retain its Child handle without reaping it during this check.
+pub fn verify_plan_owner_child(child_pid: u32) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(child_pid).map_err(|_| denied())?;
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let host_app = executable.ancestors().nth(3).ok_or_else(denied)?;
+    let helpers = host_app.parent().ok_or_else(denied)?;
+    if host_app.file_name() != Some(OsStr::new(HOST_APP))
+        || executable != host_app.join(HOST_EXECUTABLE)
+        || helpers.file_name() != Some(OsStr::new("Helpers"))
+        || helpers.parent().and_then(Path::file_name) != Some(OsStr::new("Contents"))
+    {
+        return Err(denied());
+    }
+    let expected = helpers.join(SESSION_EXECUTABLE);
+    let before = process_info(pid)?;
+    let host_pid = unsafe { libc::getpid() } as u32;
+    if before.pbi_ppid != host_pid
+        || expected.canonicalize()? != expected
+        || process_executable(pid)?.canonicalize()? != expected
+    {
+        return Err(denied());
+    }
+    let app = expected.ancestors().nth(3).ok_or_else(denied)?;
+    let requirement = parse_requirement(&installed_sibling_requirement(HOST_ID, SESSION_ID, app)?)?;
+    let child = guest_code(pid)?;
+    success(unsafe { child.check_validity(SecCSFlags::DefaultFlags, Some(&requirement)) })?;
+    let after = process_info(pid)?;
+    if after.pbi_ppid != host_pid
+        || before.pbi_start_tvsec != after.pbi_start_tvsec
+        || before.pbi_start_tvusec != after.pbi_start_tvusec
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 fn host_app_for_session(session: &Path) -> Option<PathBuf> {
@@ -155,27 +202,8 @@ impl ParentProcess {
         if pid <= 1 {
             return Err(denied());
         }
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let count = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if count != size {
-            return Err(denied());
-        }
-        // proc_pidinfo filled the entire structure for the successful call.
-        let info = unsafe { info.assume_init() };
-        if info.pbi_pid != pid as u32
-            || info.pbi_uid != unsafe { libc::geteuid() }
-            || info.pbi_start_tvsec == 0
-            || unsafe { libc::getppid() } != pid
-        {
+        let info = process_info(pid)?;
+        if unsafe { libc::getppid() } != pid {
             return Err(denied());
         }
         Ok(Self {
@@ -192,22 +220,55 @@ impl ParentProcess {
     }
 
     fn executable(&self) -> io::Result<PathBuf> {
-        let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        let count =
-            unsafe { libc::proc_pidpath(self.pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        if count <= 0 || count as usize > path.len() {
-            return Err(denied());
-        }
-        let path = CStr::from_bytes_until_nul(&path).map_err(|_| denied())?;
-        let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
-        if !path.is_absolute() {
-            return Err(denied());
-        }
-        Ok(path)
+        process_executable(self.pid)
     }
 }
 
-fn installed_host_requirement(host_app: &Path) -> io::Result<String> {
+fn process_info(pid: libc::pid_t) -> io::Result<libc::proc_bsdinfo> {
+    let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let count = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if count != size {
+        return Err(denied());
+    }
+    // proc_pidinfo filled the entire structure for the successful call.
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid as u32
+        || info.pbi_uid != unsafe { libc::geteuid() }
+        || info.pbi_start_tvsec == 0
+    {
+        return Err(denied());
+    }
+    Ok(info)
+}
+
+fn process_executable(pid: libc::pid_t) -> io::Result<PathBuf> {
+    let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let count = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if count <= 0 || count as usize > path.len() {
+        return Err(denied());
+    }
+    let path = CStr::from_bytes_until_nul(&path).map_err(|_| denied())?;
+    let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
+    if !path.is_absolute() {
+        return Err(denied());
+    }
+    Ok(path)
+}
+
+fn installed_sibling_requirement(
+    own_id: &str,
+    sibling_id: &str,
+    sibling_app: &Path,
+) -> io::Result<String> {
     let mut own = ptr::null_mut();
     let own = unsafe {
         let status = SecCode::copy_self(SecCSFlags::DefaultFlags, NonNull::from(&mut own));
@@ -224,34 +285,34 @@ fn installed_host_requirement(host_app: &Path) -> io::Result<String> {
         .and_then(|team| team.downcast::<CFString>().ok())
         .ok_or_else(denied)?
         .to_string();
-    let own_requirement = parse_requirement(&requirement_text(SESSION_ID, &team, None)?)?;
+    let own_requirement = parse_requirement(&requirement_text(own_id, &team, None)?)?;
     success(unsafe { own.check_validity(SecCSFlags::DefaultFlags, Some(&own_requirement)) })?;
 
-    let url = CFURL::from_directory_path(host_app).ok_or_else(denied)?;
-    let mut host_static = ptr::null();
-    let host_static = unsafe {
+    let url = CFURL::from_directory_path(sibling_app).ok_or_else(denied)?;
+    let mut sibling_static = ptr::null();
+    let sibling_static = unsafe {
         let status = SecStaticCode::create_with_path(
             &url,
             SecCSFlags::DefaultFlags,
-            NonNull::from(&mut host_static),
+            NonNull::from(&mut sibling_static),
         );
-        adopt_code(status, host_static)?
+        adopt_code(status, sibling_static)?
     };
-    let host_requirement = parse_requirement(&requirement_text(HOST_ID, &team, None)?)?;
+    let sibling_requirement = parse_requirement(&requirement_text(sibling_id, &team, None)?)?;
     success(unsafe {
-        host_static.check_validity(
+        sibling_static.check_validity(
             SecCSFlags::from_bits_retain(kSecCSStrictValidate),
-            Some(&host_requirement),
+            Some(&sibling_requirement),
         )
     })?;
-    let expected_hash = signing_information(&host_static)?
+    let expected_hash = signing_information(&sibling_static)?
         .get(unsafe { kSecCodeInfoUnique })
         .and_then(|hash| hash.downcast::<CFData>().ok())
         .ok_or_else(denied)?
         .to_vec();
     // Apply the exact sibling cdhash to running code, not to a second
-    // reading of the parent's on-disk signature.
-    requirement_text(HOST_ID, &team, Some(&expected_hash))
+    // reading of the sibling's on-disk signature.
+    requirement_text(sibling_id, &team, Some(&expected_hash))
 }
 
 fn guest_code(parent_pid: libc::pid_t) -> io::Result<CFRetained<SecCode>> {
