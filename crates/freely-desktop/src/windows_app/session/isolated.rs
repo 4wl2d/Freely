@@ -316,6 +316,7 @@ async fn supervise(
         }
     })?;
     let mut watchdog = controls.ending.clone();
+    let mut ending_during_revoke = controls.ending.clone();
     let mut revoke_watchdog = controls.revoking.clone();
     let mut revoked = slices.subscribe_session_status();
     let completion = tokio::select! {
@@ -326,9 +327,7 @@ async fn supervise(
         } => result.and(Err(anyhow!("The Windows meeting did not stop before its deadline."))),
         result = async {
             let deadline = end_deadline(&mut revoke_watchdog).await?;
-            timeout_at(deadline, revoked.wait_for(|status| status.cloud_speech_revoked))
-                .await
-                .context("Cloud speech did not stop before its deadline.")??;
+            wait_for_revocation_or_end(deadline, &mut revoked, &mut ending_during_revoke).await?;
             std::future::pending::<Result<SessionCompletion>>().await
         } => result,
     };
@@ -401,6 +400,29 @@ fn publish_revoked(slices: &AppStateSlices) {
 
 async fn end_deadline(ending: &mut watch::Receiver<Option<Instant>>) -> Result<Instant> {
     (*ending.wait_for(Option::is_some).await?).context("The Windows meeting owner closed.")
+}
+
+async fn wait_for_revocation_or_end(
+    deadline: Instant,
+    status: &mut watch::Receiver<SessionStatusSlice>,
+    ending: &mut watch::Receiver<Option<Instant>>,
+) -> Result<()> {
+    let receipt = tokio::select! {
+        biased;
+        end = end_deadline(ending) => {
+            end?;
+            return Ok(());
+        }
+        receipt = timeout_at(deadline, status.wait_for(|status| status.cloud_speech_revoked)) => {
+            receipt
+        }
+    };
+    // End uses the same signalled event and owns the deadline for the session
+    // acknowledgment and Job retirement. It may supersede a standalone receipt.
+    if ending.borrow().is_none() {
+        receipt.context("Cloud speech did not stop before its deadline.")??;
+    }
+    Ok(())
 }
 
 async fn force_and_confirm_retirement(process: &process::SessionProcess) {
@@ -917,6 +939,25 @@ async fn publish(
 mod tests {
     use super::*;
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
+
+    #[tokio::test]
+    async fn end_supersedes_a_revocation_deadline_without_a_standalone_receipt() {
+        let (end, mut ending) = watch::channel(None);
+        let (_publish, mut status) = watch::channel(SessionStatusSlice::default());
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert!(
+            wait_for_revocation_or_end(expired, &mut status, &mut ending)
+                .await
+                .is_err()
+        );
+
+        end.send_replace(Some(Instant::now() + END_GRACE));
+        assert!(
+            wait_for_revocation_or_end(expired, &mut status, &mut ending)
+                .await
+                .is_ok()
+        );
+    }
 
     #[tokio::test]
     async fn owner_can_distinguish_a_failed_cloud_route_from_a_prepared_route() {
