@@ -46,7 +46,7 @@ private enum Unavailable: String, Error {
     case runner = "Window evidence requires a GitHub-hosted runner or explicit local Preview fixture mode."
     case arguments = "Expected the authenticated panel PID, mounted helper executable and PNG path."
     case permission = "Screen Recording is not already authorized for the screenshot helper."
-    case identity = "The mounted Freely panel process could not be identified."
+    case identity = "The exact Freely window owner could not be identified."
     case fixtureScope = "The local capture request does not identify its private Preview fixture."
     case fixtureHost = "The private Preview host did not acknowledge this capture target."
     case fixtureHostIdentity = "The local fixture host does not match the packaged Preview helper."
@@ -100,6 +100,39 @@ private func processExecutable(_ pid: pid_t) -> URL? {
           let path = String(bytes: buffer[..<end], encoding: .utf8), path.hasPrefix("/")
     else { return nil }
     return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+}
+
+private enum CaptureProcessStart: Equatable {
+    case panel(Date)
+    case presentation(seconds: UInt64, microseconds: UInt64)
+}
+
+private func presentationProcessStart(_ pid: pid_t) -> CaptureProcessStart? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+          info.pbi_pid == UInt32(pid),
+          info.pbi_uid == geteuid(),
+          info.pbi_start_tvsec > 0,
+          info.pbi_start_tvusec < 1_000_000
+    else { return nil }
+    return .presentation(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+}
+
+@MainActor
+private func captureProcessStart(
+    _ pid: pid_t, executable: URL, identifier: String, isPresentation: Bool
+) -> CaptureProcessStart? {
+    guard isPresentation else {
+        return panelLaunchDate(pid, executable: executable, identifier: identifier).map(CaptureProcessStart.panel)
+    }
+    // The private fixture spawns its nested session helper directly. Its kernel
+    // identity is available independently of the AppKit application registry.
+    guard let started = presentationProcessStart(pid),
+          processExecutable(pid) == executable,
+          presentationProcessStart(pid) == started
+    else { return nil }
+    return started
 }
 
 @MainActor
@@ -215,7 +248,9 @@ private func capturePanel(
     let identifier = isPresentation
         ? "local.freely.rust-preview.session"
         : (fixture == nil ? "local.freely.app.panel" : "local.freely.rust-preview.panel")
-    guard let launched = panelLaunchDate(pid, executable: executable, identifier: identifier) else {
+    guard let launched = captureProcessStart(
+        pid, executable: executable, identifier: identifier, isPresentation: isPresentation
+    ) else {
         throw Unavailable.identity
     }
     if localPreview, let fixture {
@@ -263,7 +298,8 @@ private func capturePanel(
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
     let currentWindow = try await panelWindow(pid, identifier: identifier, title: title)
     guard currentWindow.windowID == window.windowID,
-          panelLaunchDate(pid, executable: executable, identifier: identifier) == launched
+          captureProcessStart(pid, executable: executable, identifier: identifier, isPresentation: isPresentation)
+              == launched
     else { throw Unavailable.changed }
     guard let encoder = CGImageDestinationCreateWithURL(
         destination as CFURL, UTType.png.identifier as CFString, 1, nil

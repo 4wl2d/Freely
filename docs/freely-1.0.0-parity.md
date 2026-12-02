@@ -104,6 +104,8 @@ The `e68bb00` macOS 26 retry passed Clippy, workspace tests, the synthetic Plan 
 
 ![First-run Freely panel from the mounted macOS 26 package](assets/qa/macos-welcome-e68bb00-macos26.png)
 
+The required `e68bb00` matrix passed. The separate macOS Preview fixture recorded meeting and answer frames and stopped while authenticating the Presentation process. Cleanup passed. The workflow archived only the receipt for that attempt. [Required result](https://github.com/4wl2d/Freely/actions/runs/46918001546/job/143630913228) · [Preview receipt](https://github.com/4wl2d/Freely/actions/runs/46918001546/artifacts/15631868778)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
