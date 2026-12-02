@@ -2091,9 +2091,12 @@ impl Host {
             }
         }
         if let Some(session) = &mut self.session {
+            let process = session.process.try_wait();
+            // Sample after polling so a late exit cannot certify the deadline.
+            let observed_at = Instant::now();
             if session
                 .end_deadline
-                .is_some_and(|until| Instant::now() >= until)
+                .is_some_and(|until| observed_at >= until)
             {
                 session.end_deadline = None;
                 let language = self
@@ -2110,7 +2113,7 @@ impl Host {
                 session.annotate_end_timeout(&mut self.session_snapshot);
                 self.session_changed = true;
             }
-            if let Some(process) = session.process.try_wait()? {
+            if let Some(process) = process? {
                 if process.code == Some(0)
                     && session.hidden_idle_end_ack
                     && session.end_deadline_error.is_none()
