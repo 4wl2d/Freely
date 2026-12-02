@@ -25,6 +25,10 @@ pub(super) struct SessionProcess {
 }
 
 impl SessionProcess {
+    pub(super) fn pid(&self) -> u32 {
+        self.process.pid()
+    }
+
     pub(super) fn process_handle(&self) -> HANDLE {
         self.process.process_handle()
     }

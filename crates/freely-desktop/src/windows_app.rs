@@ -824,6 +824,7 @@ struct Desktop {
     error: Option<String>,
     chooser: Option<SourceChooser>,
     meeting: Option<LiveMeeting>,
+    owned_session_diagnostics: Option<Arc<session::diagnostics::OwnerDiagnostics>>,
     stopping: bool,
     close_after_stop: Option<AnyWindowHandle>,
 }
@@ -854,6 +855,7 @@ impl Desktop {
             error: None,
             chooser: None,
             meeting: None,
+            owned_session_diagnostics: None,
             stopping: false,
             close_after_stop: None,
         })
@@ -1769,6 +1771,7 @@ impl SetupWindow {
             }
         };
         drop(settings_lock);
+        desktop.owned_session_diagnostics = meeting.owned_diagnostics();
         self.local_model_options_open = false;
         let mut status = meeting.slices().subscribe_session_status();
         let mut transcript = meeting.slices().subscribe_transcript();

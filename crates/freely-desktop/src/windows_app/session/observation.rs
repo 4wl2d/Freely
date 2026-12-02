@@ -1,4 +1,5 @@
 use super::automatic_wire::AutomaticDemand;
+use super::diagnostics::Recording;
 use super::grok::GrokStartFailure;
 use freely_app::{
     AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, AudioInputLevel, SessionStatusSlice,
@@ -38,7 +39,14 @@ pub(super) enum Observation {
         accepted: bool,
     },
     AutomaticCaptureRequested(AutomaticDemand),
-    Ended(StatusObservation),
+    Diagnostics {
+        request_id: Uuid,
+        recording: Box<Recording>,
+    },
+    Ended {
+        status: StatusObservation,
+        diagnostics: Option<Box<Recording>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -132,6 +140,10 @@ impl From<&SessionStatusSlice> for StatusObservation {
 }
 
 impl StatusObservation {
+    pub(super) fn session_id(&self) -> Option<Uuid> {
+        self.session_id
+    }
+
     pub(super) fn cloud_speech_revoked(&self) -> bool {
         self.cloud_speech_revoked
     }

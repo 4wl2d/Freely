@@ -1,3 +1,4 @@
+use super::session::diagnostics::OwnedRecording;
 use super::view::Style;
 use super::SetupWindow;
 use freely_app::SessionStatusSlice;
@@ -79,13 +80,28 @@ impl SetupWindow {
                                     + u8::from(audio.system_audio_enabled),
                                 desktop.settings.cloud_speech.is_some(),
                             );
-                            Some((desktop.runtime.clone(), state))
+                            Some((
+                                desktop.runtime.clone(),
+                                state,
+                                desktop.meeting.as_ref().map(|live| live.meeting.clone()),
+                                desktop.owned_session_diagnostics.clone(),
+                            ))
                         })
                         .ok()
                         .flatten();
-                    if let Some((runtime, state)) = picked {
+                    if let Some((runtime, state, meeting, owned)) = picked {
                         match runtime
-                            .spawn_blocking(move || write_report(&path, state))
+                            .spawn(async move {
+                                if let Some(meeting) = meeting {
+                                    meeting.refresh_owned_diagnostics().await;
+                                }
+                                tokio::task::spawn_blocking(move || {
+                                    let recording = owned.as_ref().and_then(|owner| owner.latest());
+                                    write_report(&path, state, recording)
+                                })
+                                .await
+                                .map_err(|_| ExportFailure::Save)?
+                            })
                             .await
                         {
                             Ok(Ok(())) => Export::Saved,
@@ -153,15 +169,27 @@ fn report_state(
 fn write_report(
     path: &Path,
     state: BTreeMap<&'static str, DiagnosticValue>,
+    owned_meeting_recording: Option<OwnedRecording>,
 ) -> Result<(), ExportFailure> {
     let directory = DesktopSettingsStore::default_directory().map_err(|_| ExportFailure::Save)?;
     if export_destination_is_managed(&directory, path).map_err(|_| ExportFailure::Save)? {
         return Err(ExportFailure::ManagedDestination);
     }
-    let bytes = DiagnosticReport::new(&FREELY_LOG, state)
-        .to_json_bytes()
-        .map_err(|_| ExportFailure::Save)?;
+    let report = WindowsDiagnosticReport {
+        panel: DiagnosticReport::new(&FREELY_LOG, state),
+        owned_meeting_recording,
+    };
+    let bytes = serde_json::to_vec_pretty(&report).map_err(|_| ExportFailure::Save)?;
     publish_report(path, &bytes)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsDiagnosticReport {
+    #[serde(flatten)]
+    panel: DiagnosticReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owned_meeting_recording: Option<OwnedRecording>,
 }
 
 fn publish_report(path: &Path, bytes: &[u8]) -> Result<(), ExportFailure> {
@@ -255,13 +283,18 @@ mod tests {
             elapsed_seconds: 6.5,
             ..Default::default()
         };
-        let report = DiagnosticReport::new(
+        let panel = DiagnosticReport::new(
             &DiagnosticRecorder::new(16, false),
             report_state(Some(&status), 2, false),
-        )
-        .to_json_bytes()
+        );
+        let expected = serde_json::to_value(&panel).unwrap();
+        let report = serde_json::to_vec_pretty(&WindowsDiagnosticReport {
+            panel,
+            owned_meeting_recording: None,
+        })
         .unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(parsed, expected);
         assert_eq!(parsed["schemaVersion"], 1);
         assert_eq!(
             parsed["state"],

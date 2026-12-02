@@ -3,6 +3,7 @@ mod automatic_owner;
 mod automatic_wire;
 mod chatgpt_relay;
 pub(super) mod cloud_consent;
+pub(super) mod diagnostics;
 mod grok;
 pub(super) mod isolated;
 mod observation;
@@ -75,6 +76,19 @@ impl Meeting {
 
     pub(super) fn is_isolated(&self) -> bool {
         matches!(&self.backend, MeetingBackend::Isolated(_))
+    }
+
+    pub(super) fn owned_diagnostics(&self) -> Option<Arc<diagnostics::OwnerDiagnostics>> {
+        match &self.backend {
+            MeetingBackend::Direct(_) => None,
+            MeetingBackend::Isolated(meeting) => Some(meeting.diagnostics()),
+        }
+    }
+
+    pub(super) async fn refresh_owned_diagnostics(&self) {
+        if let MeetingBackend::Isolated(meeting) = &self.backend {
+            meeting.refresh_diagnostics().await;
+        }
     }
 
     pub(super) fn start(

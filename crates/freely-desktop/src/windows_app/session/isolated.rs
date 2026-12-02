@@ -105,6 +105,10 @@ enum Command {
     VisualQuestion(VisualQuestion),
     EnableAutomatic(AutomaticGrant),
     AutomaticResult(AutomaticResult),
+    ReadDiagnostics {
+        request_id: Uuid,
+        session_id: Uuid,
+    },
     End,
 }
 
@@ -178,6 +182,7 @@ fn validate_context(context: &MeetingContext) -> Result<()> {
 
 pub(super) struct IsolatedMeeting {
     slices: Arc<AppStateSlices>,
+    diagnostics: Arc<super::diagnostics::OwnerDiagnostics>,
     commands: mpsc::Sender<Command>,
     visual_commands: mpsc::Sender<PendingVisual>,
     visual: Arc<VisualOwner>,
@@ -205,6 +210,7 @@ impl IsolatedMeeting {
         // No reader, worker, or capture process is started for visual fixtures.
         Self {
             slices: Arc::new(AppStateSlices::new()),
+            diagnostics: Arc::default(),
             commands: mpsc::channel(1).0,
             visual_commands: mpsc::channel(1).0,
             visual: Arc::default(),
@@ -258,6 +264,8 @@ impl IsolatedMeeting {
         let grok_workspace = workspace.as_ref().map(GrokWorkspace::id);
         let event = revocation_event.clone();
         let observations = Arc::clone(&slices);
+        let diagnostics = Arc::<super::diagnostics::OwnerDiagnostics>::default();
+        let diagnostic_owner = Arc::clone(&diagnostics);
         let plan = plan.map(PlanOwner::new);
         let plan_admission = plan.as_ref().map(PlanOwner::admission);
         let owner = runtime.spawn(async move {
@@ -280,6 +288,7 @@ impl IsolatedMeeting {
                     ending,
                     event,
                     grok_workspace,
+                    diagnostics: diagnostic_owner,
                 },
                 &observations,
             )
@@ -289,6 +298,7 @@ impl IsolatedMeeting {
         });
         Ok(Self {
             slices,
+            diagnostics,
             commands,
             visual_commands,
             visual,
@@ -305,6 +315,31 @@ impl IsolatedMeeting {
 
     pub(super) fn slices(&self) -> &AppStateSlices {
         &self.slices
+    }
+
+    pub(super) fn diagnostics(&self) -> Arc<super::diagnostics::OwnerDiagnostics> {
+        Arc::clone(&self.diagnostics)
+    }
+
+    pub(super) async fn refresh_diagnostics(&self) {
+        let session_id = self.slices.session_status.borrow().session_id;
+        let Some(session_id) = session_id.filter(|_| self.end.borrow().is_none()) else {
+            return;
+        };
+        let Some((request_id, wait)) = self.diagnostics.begin_request(session_id) else {
+            return;
+        };
+        if self
+            .commands
+            .try_send(Command::ReadDiagnostics {
+                request_id,
+                session_id,
+            })
+            .is_ok()
+        {
+            let _ = timeout(CONTROL_GRACE, wait).await;
+        }
+        self.diagnostics.cancel_request(request_id);
     }
 
     pub(super) fn toggle_pause(&self, was_paused: bool, requested_at: Option<u64>) {
@@ -666,6 +701,7 @@ struct Controls {
     ending: watch::Receiver<Option<Instant>>,
     event: Option<Arc<RevocationEvent>>,
     grok_workspace: Option<Uuid>,
+    diagnostics: Arc<super::diagnostics::OwnerDiagnostics>,
 }
 
 fn publish_revoked(slices: &AppStateSlices) {
@@ -738,6 +774,7 @@ async fn run_owned(
         mut ending,
         event,
         grok_workspace,
+        diagnostics,
     } = controls;
     tokio::select! {
         biased;
@@ -902,6 +939,7 @@ async fn run_owned(
         }
     };
     let receive_observations = async {
+        let mut session_id = None;
         while let Some(observation) = read_frame(&mut reader, OBSERVATION_BYTES).await? {
             match observation {
                 Observation::Status(status) => {
@@ -911,6 +949,13 @@ async fn run_owned(
                             || end_requested.borrow().is_some(),
                         "The Windows session sent an unexpected speech revoke acknowledgment."
                     );
+                    if let Some(id) = status.session_id() {
+                        ensure!(
+                            session_id.is_none_or(|expected| expected == id),
+                            "The Windows meeting changed its session identity."
+                        );
+                        session_id = Some(id);
+                    }
                     status.apply(slices)?;
                 }
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
@@ -938,25 +983,40 @@ async fn run_owned(
                 Observation::Prepared | Observation::PreparationFailed(_) => {
                     return Err(anyhow!("Unexpected Windows meeting preparation receipt."));
                 }
-                Observation::Ended(status) => {
+                Observation::Diagnostics {
+                    request_id,
+                    recording,
+                } => {
+                    if let Some(id) = session_id {
+                        diagnostics.accept_reply(request_id, process.pid(), id, *recording);
+                    }
+                }
+                Observation::Ended {
+                    status,
+                    diagnostics,
+                } => {
                     ensure!(
                         end_sent.load(Ordering::Acquire) && status.is_ended(),
                         "The Windows meeting sent an unexpected end acknowledgment."
                     );
-                    return Ok(status);
+                    return Ok((status, session_id, diagnostics));
                 }
             }
         }
         Err(anyhow!("The Windows meeting channel closed."))
     };
 
-    let (deadline, status) = tokio::try_join!(send_controls, receive_observations)?;
+    let (deadline, (status, session_id, final_diagnostics)) =
+        tokio::try_join!(send_controls, receive_observations)?;
     let code = process.wait_for_retirement().await?;
     ensure!(code == 0, "The Windows session exited with status {code}.");
     ensure!(
         Instant::now() <= deadline,
         "The Windows session did not retire in time."
     );
+    if let (Some(session_id), Some(recording)) = (session_id, final_diagnostics) {
+        diagnostics.retain_after_child_end(process.pid(), session_id, *recording);
+    }
     Ok(SessionCompletion::Ended(status))
 }
 
@@ -1426,6 +1486,19 @@ async fn run_meeting(
                 Some(Command::AutomaticResult(result)) => {
                     ChildAutomatic::receive_result(automatic.as_ref(), &mut reader, result).await?;
                 }
+                Some(Command::ReadDiagnostics {
+                    request_id,
+                    session_id,
+                }) => {
+                    if meeting.slices().session_status.borrow().session_id == Some(session_id) {
+                        let recording = super::diagnostics::Recording::take(session_id);
+                        // A busy observation writer must not delay End for diagnostics.
+                        let _ = visual_receipts.try_send(Observation::Diagnostics {
+                            request_id,
+                            recording: Box::new(recording),
+                        });
+                    }
+                }
                 Some(Command::End) => return Ok(()),
                 _ => {
                     return Err(anyhow!(
@@ -1445,11 +1518,18 @@ async fn run_meeting(
             return result.and(Err(anyhow!("The Windows meeting output ended before its owner.")));
         }
     };
+    let session_id = meeting.slices().session_status.borrow().session_id;
     meeting.clone().stop().await?;
     controls?;
     let final_status = StatusObservation::from(&*meeting.slices().session_status.borrow());
+    let diagnostics = session_id
+        .map(super::diagnostics::Recording::take)
+        .map(Box::new);
     ending
-        .send(final_status)
+        .send(Observation::Ended {
+            status: final_status,
+            diagnostics,
+        })
         .map_err(|_| anyhow!("The Windows meeting acknowledgment channel closed."))?;
     output.await
 }
@@ -1536,7 +1616,7 @@ async fn receive_control(
 async fn publish(
     meeting: &Meeting,
     mut writer: impl AsyncWrite + Unpin,
-    mut ended: oneshot::Receiver<StatusObservation>,
+    mut ended: oneshot::Receiver<Observation>,
     mut receipts: mpsc::Receiver<Observation>,
 ) -> Result<()> {
     let mut status = meeting.slices().subscribe_session_status();
@@ -1555,8 +1635,7 @@ async fn publish(
         let observation = tokio::select! {
             biased;
             final_status = &mut ended => {
-                let final_frame = Observation::Ended(final_status?);
-                write_frame(&mut writer, &final_frame, OBSERVATION_BYTES).await?;
+                write_frame(&mut writer, &final_status?, OBSERVATION_BYTES).await?;
                 return Ok(());
             }
             Some(receipt) = receipts.recv() => receipt,

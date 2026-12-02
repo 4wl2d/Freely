@@ -164,6 +164,7 @@ fn fixture_desktop(root: &Path, runtime: Handle) -> Desktop {
         error: None,
         chooser: None,
         meeting: None,
+        owned_session_diagnostics: None,
         stopping: false,
         close_after_stop: None,
     }
