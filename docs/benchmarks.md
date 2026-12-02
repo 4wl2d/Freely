@@ -98,6 +98,38 @@ if ($LASTEXITCODE -ne 0) { throw "The Windows speech replay failed: $LASTEXITCOD
 
 All paths in the example are absolute. `--model-root` can be omitted to use the Desktop profile's standard `Models` root. The harness opens the installed executable in headless replay mode. Its worker comes from the same installed executable, verifies the shipped model manifests and loads the adjacent ONNX Runtime. Preserve the report, its memory JSONL sidecar, the installer and benchmark hashes, the fixture hashes and a machine inventory with the Windows version and architecture.
 
+For an operator run, install the exact candidate in Program Files. Use the
+reviewed harness checkout with native PowerShell, uv and an installed Python.
+Stage the two PCM files
+from the protected Mac synthetic fixture and both Windows model installations
+identified by the candidate's shipped manifests. The adapter verifies the PCM
+hashes shared with the Core ML run, pins the installed files and model inputs
+for the measurement, and starts the existing packaged `--speech-soak` entry.
+It retains the exact host and worker process identities, raw replay output
+and the independent gate verification in a new evidence directory.
+
+```powershell
+./script/windows/Test-InstalledSpeechSoak.ps1 -Architecture arm64 `
+    -PackageDirectory $candidateFiles -ExpectedSourceTree $candidateTree `
+    -ExpectedProvenanceSha256 $verifiedProvenanceHash `
+    -ExpectedSigningCertificateThumbprint $candidateSigner `
+    -CorpusDirectory $stagedMacPcm -ModelRoot $verifiedWindowsModels `
+    -EvidenceDirectory $existingEvidenceDirectory
+```
+
+Supply the independently recorded provenance hash and Git tree for the
+candidate. The receipt records the built source revision separately, including
+when GitHub built a PR merge commit with the same tree. The signed-client lane
+requires Windows 11 25H2 or newer. On an explicitly provisioned GitHub standard
+runner, `-HostedComponent` selects the unsigned component lane. The ARM64
+runner must report Windows 11 client, and the x64 runner must report Windows
+Server 2025 or newer. The adapter allows 4 hours 30 minutes after launch for
+the 14,490-second replay.
+
+These receipts measure synthetic two-source headless replay and Windows
+working-set growth. Physical capture, full-meeting teardown and signed native
+client acceptance have separate release gates.
+
 The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
 ## macOS Preview window fixtures
