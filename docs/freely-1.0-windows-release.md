@@ -126,14 +126,15 @@ the remaining acceptance scenarios.
 Install the exact signed candidate on the matching native Windows 11 client
 using an administrator account. Sign in interactively with a fresh standard
 QA user and open native PowerShell. Keep the signed candidate files readable by
-that user and use a separate writable evidence directory. Supply the MSI hash
-and signer thumbprint from the accepted build record.
+that user and use a separate writable evidence directory. Supply the MSI and
+component inventory hashes and signer thumbprint from the accepted build record.
 
 ~~~powershell
 $standardLaunch = @{
     Architecture = $env:FREELY_RELEASE_ARCHITECTURE
     PackageDirectory = 'C:/Freely-candidate'
     ExpectedMsiSha256 = $env:FREELY_RELEASE_MSI_SHA256
+    ExpectedComponentInventorySha256 = $env:FREELY_RELEASE_COMPONENT_INVENTORY_SHA256
     ExpectedSigningCertificateThumbprint = $env:FREELY_RELEASE_CERTIFICATE_THUMBPRINT
     EvidenceDirectory = 'C:/Users/FreelyQA/Documents/Freely-evidence'
 }

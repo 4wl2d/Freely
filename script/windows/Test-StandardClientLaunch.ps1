@@ -4,6 +4,7 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedMsiSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedComponentInventorySha256,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
     [Parameter(Mandatory)][string]$EvidenceDirectory
 )
@@ -47,10 +48,19 @@ if ($msiHash -ine $ExpectedMsiSha256 -or
     (Get-Content -LiteralPath "$package.sha256" -Raw).Trim() -cne "$msiHash  $name.msi") {
     throw 'MSI SHA-256 does not match the signed candidate record.'
 }
-$inventory = Get-Content -LiteralPath (Join-Path $directory "$name-components.json") -Raw | ConvertFrom-Json
+$inventoryPath = Join-Path $directory "$name-components.json"
+$inventoryHash = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($inventoryHash -ine $ExpectedComponentInventorySha256) {
+    throw 'Component inventory SHA-256 does not match the signed candidate record.'
+}
+$inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
 if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
     $inventory.package -cne "$name.msi") {
     throw 'The component inventory does not identify the signed candidate.'
+}
+$expectedExecutable = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
+if ($expectedExecutable.Count -ne 1 -or $expectedExecutable[0].sha256 -notmatch '^[0-9a-f]{64}$') {
+    throw 'The component inventory must pin the installed executable hash.'
 }
 $signer = @{ ExpectedThumbprint = $ExpectedSigningCertificateThumbprint }
 $msiSignature = Get-FreelyAuthenticodeEvidence @signer -Path $package
@@ -123,6 +133,10 @@ try {
     if (@($job.ProcessIds()).Count -ne 0) {
         throw 'The ordinary launch Job still owns processes after Close.'
     }
+    $exeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($exeHash -cne $expectedExecutable[0].sha256) {
+        throw 'The installed executable changed during the standard client launch check.'
+    }
     $report = Join-Path $evidence "freely-$Architecture-standard-launch-$([guid]::NewGuid()).json"
     Write-FreelyResidentEvidence $report ([ordered]@{
         schemaVersion = 1
@@ -130,7 +144,8 @@ try {
         os = @{ caption = $os.Caption; version = $os.Version; build = $os.BuildNumber; productType = $os.ProductType }
         standardInteractiveUser = $true
         msiSha256 = $msiHash
-        exeSha256 = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant()
+        inventorySha256 = $inventoryHash
+        exeSha256 = $exeHash
         signatures = @{ installer = $msiSignature; executable = $appSignature }
         launchPid = $launch.Id
         panelPid = $panel.Id
