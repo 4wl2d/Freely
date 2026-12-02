@@ -1,6 +1,6 @@
 use super::{SetupWindow, Target};
 use crate::windows_app::settings_window::{Section, SettingsWindow};
-use crate::windows_app::{Desktop, ModelState, SourceChooser};
+use crate::windows_app::{can_choose_whisper_language, Desktop, ModelState, SourceChooser};
 use freely_storage::{DesktopSettings, InterfaceLanguage};
 use gpui::{Context, EntityId, Window, WindowId};
 use sha2::{Digest, Sha256};
@@ -276,7 +276,10 @@ impl Scope {
                 *can_navigate
                     && (target.settings_section().is_some()
                         || (target == Target::SaveDiagnosticReport && *can_save_diagnostic_report)
-                        || (*section == Section::Audio && *model_action == Some(target))
+                        || (*section == Section::Audio
+                            && (*model_action == Some(target)
+                                || (target.whisper_language().is_some()
+                                    && can_choose_whisper_language(&self.settings))))
                         || matches!(
                             (*section, target),
                             (Section::Interface, Target::Language)
@@ -334,6 +337,8 @@ pub(in crate::windows_app) fn invoke(
         _ => {
             if let Some(section) = target.settings_section() {
                 view.choose_settings_section(section, cx);
+            } else if let Some(language) = target.whisper_language() {
+                view.choose_whisper_language(language, window, cx);
             }
         }
     }
@@ -341,6 +346,12 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
+    #[cfg(feature = "whisper-local")]
+    pub(super) fn with_saved_settings(mut self, settings: DesktopSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
     pub(super) fn display_privacy_fixture(window: WindowId, generation: u64) -> Self {
         Self {
             settings: DesktopSettings::default(),

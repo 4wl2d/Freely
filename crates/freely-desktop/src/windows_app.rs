@@ -692,6 +692,36 @@ fn same_speech_selection(expected: &DesktopSettings, committed: &DesktopSettings
         && (committed.cloud_speech.is_some() || expected.local_speech == committed.local_speech)
 }
 
+fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
+    freely_desktop::local_speech::WHISPER_ENGINE_LINKED
+        && settings.cloud_speech.is_none()
+        && matches!(
+            settings.local_speech,
+            DesktopLocalSpeechModel::Whisper { .. }
+        )
+}
+
+fn set_whisper_language(
+    settings: &mut DesktopSettings,
+    expected_model: &DesktopLocalSpeechModel,
+    language: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        can_choose_whisper_language(settings) && &settings.local_speech == expected_model,
+        "{}",
+        match settings.interface_language {
+            InterfaceLanguage::English => {
+                "The local speech selection changed. Reopen Audio and speech."
+            }
+            InterfaceLanguage::Russian => {
+                "Настройки локального распознавания изменились. Откройте раздел «Звук и речь» заново."
+            }
+        }
+    );
+    settings.preferences.audio.speech_language = language.to_owned();
+    Ok(())
+}
+
 fn same_answer_start_selection(expected: &DesktopSettings, committed: &DesktopSettings) -> bool {
     expected.same_answer_routes(committed)
         && expected.preferences.ai == committed.preferences.ai
@@ -820,6 +850,52 @@ mod plan_start_tests {
         assert!(same_speech_selection(&original, &quantized));
     }
 
+    #[cfg(feature = "whisper-local")]
+    #[test]
+    fn whisper_language_edit_preserves_the_rest_of_the_saved_configuration() {
+        use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(root.path());
+        let mut writer = store.open_writer().unwrap();
+        let model = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        let mut original = DesktopSettings::default();
+        original.interface_language = InterfaceLanguage::Russian;
+        original.local_speech = model.clone();
+        original.preferences.ai.answer_language = "French".into();
+        original
+            .preferences
+            .select_meeting_preset(freely_storage::MeetingContextPreset::WorkMeeting)
+            .unwrap();
+        writer.save(&original).unwrap();
+
+        let mut edited = store.read_existing().unwrap();
+        set_whisper_language(&mut edited, &model, "ru").unwrap();
+        writer.save(&edited).unwrap();
+        let mut expected = original.clone();
+        expected.preferences.audio.speech_language = "ru".into();
+        assert_eq!(store.read_existing().unwrap(), expected);
+        assert!(!same_speech_selection(&original, &edited));
+
+        let mut changed_model = edited.clone();
+        changed_model.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-large-v3-turbo".into(),
+        };
+        let mut cloud = edited;
+        cloud.cloud_speech = Some(CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "nova-3".into(),
+        ));
+        for mut stale in [changed_model, cloud] {
+            let unchanged = stale.clone();
+            assert!(set_whisper_language(&mut stale, &model, "auto").is_err());
+            assert_eq!(stale, unchanged);
+        }
+    }
+
     #[test]
     fn grok_start_requires_the_exact_saved_model_and_ai_preferences() {
         use freely_storage::GrokBuildAnswerSettings;
@@ -898,9 +974,19 @@ impl Desktop {
     }
 
     fn edit_settings(&mut self, edit: impl FnOnce(&mut DesktopSettings)) -> Result<()> {
+        self.edit_settings_checked(|settings| {
+            edit(settings);
+            Ok(())
+        })
+    }
+
+    fn edit_settings_checked(
+        &mut self,
+        edit: impl FnOnce(&mut DesktopSettings) -> Result<()>,
+    ) -> Result<()> {
         let mut writer = self.settings_store.open_writer()?;
         let mut settings = self.settings_store.read_existing()?;
-        edit(&mut settings);
+        edit(&mut settings)?;
         writer.save(&settings)?;
         self.settings = settings;
         Ok(())
@@ -1130,6 +1216,43 @@ impl SetupWindow {
             return;
         }
         self.prepare_model(false, cx);
+    }
+
+    fn choose_whisper_language(
+        &mut self,
+        language: &'static str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_accepts_control(window)
+            || !self
+                .settings_for_window(window)
+                .is_some_and(|settings| settings.section == settings_window::Section::Audio)
+            || !self.settings_chrome_visible()
+            || self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming)
+            || self.pending_plan_start.is_some()
+            || self.speech_consent.is_some()
+        {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        if desktop.meeting.is_some()
+            || desktop.stopping
+            || !can_choose_whisper_language(&desktop.settings)
+        {
+            return;
+        }
+        let model = desktop.settings.local_speech.clone();
+        desktop.error = desktop
+            .edit_settings_checked(|settings| set_whisper_language(settings, &model, language))
+            .err()
+            .map(|error| error.to_string());
+        cx.notify();
     }
 
     fn toggle_local_model_options(&mut self, cx: &mut Context<Self>) {

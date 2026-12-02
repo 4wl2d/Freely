@@ -50,6 +50,10 @@ pub(super) enum Target {
     OpenSettings,
     CloseSettings,
     SettingsAudio,
+    WhisperLanguageStatus,
+    WhisperLanguageAuto,
+    WhisperLanguageEnglish,
+    WhisperLanguageRussian,
     SettingsAnswers,
     SettingsContext,
     SettingsInterface,
@@ -100,6 +104,10 @@ impl Target {
         Self::OpenSettings,
         Self::CloseSettings,
         Self::SettingsAudio,
+        Self::WhisperLanguageStatus,
+        Self::WhisperLanguageAuto,
+        Self::WhisperLanguageEnglish,
+        Self::WhisperLanguageRussian,
         Self::SettingsAnswers,
         Self::SettingsContext,
         Self::SettingsInterface,
@@ -147,6 +155,7 @@ impl Target {
 
     fn setup_button(self) -> bool {
         self.settings_section().is_some()
+            || self.whisper_language().is_some()
             || matches!(
                 self,
                 Self::Language
@@ -194,6 +203,15 @@ impl Target {
             Self::SettingsInterface => Some(Section::Interface),
             Self::SettingsPrivacy => Some(Section::Privacy),
             Self::SettingsDiagnostics => Some(Section::Diagnostics),
+            _ => None,
+        }
+    }
+
+    pub(super) fn whisper_language(self) -> Option<&'static str> {
+        match self {
+            Self::WhisperLanguageAuto => Some("auto"),
+            Self::WhisperLanguageEnglish => Some("en"),
+            Self::WhisperLanguageRussian => Some("ru"),
             _ => None,
         }
     }
@@ -350,6 +368,7 @@ impl Published {
                     | Target::DiagnosticReportStatus => Role::Status,
                     Target::Answer
                     | Target::WelcomeIntro
+                    | Target::WhisperLanguageStatus
                     | Target::SpeechConsentDisclosure
                     | Target::DiagnosticReportDisclosure
                     | Target::DisplayPrivacyDisclosure => Role::Label,
@@ -1045,6 +1064,59 @@ mod tests {
         assert_eq!(published.invoke(id, &reopen), None);
         assert_eq!(published.invoke(id, &changed), None);
         assert_eq!(published.invoke(id, &editing), None);
+    }
+
+    #[cfg(feature = "whisper-local")]
+    #[test]
+    fn whisper_speech_language_invoke_is_bound_to_the_current_local_audio_settings() {
+        use freely_storage::{DesktopLocalSpeechModel, DesktopSettings};
+
+        let mut whisper = DesktopSettings::default();
+        whisper.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        let settings = |window, section, can_navigate, saved: &DesktopSettings| {
+            Scope::Setup(Box::new(
+                setup::Scope::settings_fixture(
+                    gpui::WindowId::from(window),
+                    section,
+                    can_navigate,
+                    None,
+                )
+                .with_saved_settings(saved.clone()),
+            ))
+        };
+        let window = 0x100000001u64;
+        let audio = settings(window, Section::Audio, true, &whisper);
+        let target = Target::WhisperLanguageRussian;
+        let samples = || one_sample(target, "Russian", Rect::new(1., 2., 80., 24.));
+        let mut published = Published::default();
+        published.update(Some(audio.clone()), samples());
+        let id = target.id(published.generation);
+        assert_eq!(
+            published.invoke(id, &audio),
+            Some(Invocation::Setup(target))
+        );
+        assert_eq!(target.whisper_language(), Some("ru"));
+
+        let mut changed = whisper.clone();
+        changed.preferences.audio.speech_language = "auto".into();
+        for stale in [
+            settings(window, Section::Audio, false, &whisper),
+            settings(window, Section::Interface, true, &whisper),
+            settings(0x200000001u64, Section::Audio, true, &whisper),
+            settings(window, Section::Audio, true, &DesktopSettings::default()),
+            settings(window, Section::Audio, true, &changed),
+        ] {
+            assert_eq!(published.invoke(id, &stale), None);
+        }
+
+        let parakeet = settings(window, Section::Audio, true, &DesktopSettings::default());
+        published.update(Some(parakeet.clone()), samples());
+        assert_eq!(
+            published.invoke(target.id(published.generation), &parakeet),
+            None
+        );
     }
 
     #[test]

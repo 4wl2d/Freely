@@ -16,7 +16,8 @@ use super::screen_context;
 use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
-    model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow, SourceChooser, UpdateCheck,
+    can_choose_whisper_language, model_bytes, Desktop, LiveMeeting, ModelState, SetupWindow,
+    SourceChooser, UpdateCheck,
 };
 use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
@@ -520,6 +521,9 @@ fn render_settings_window(
                         ))
                     },
                 )
+                .when(can_choose_whisper_language(&desktop.settings), |body| {
+                    body.child(render_whisper_language(desktop, accessibility, style, cx))
+                })
                 .child(render_speech_preferences(desktop, style, cx)),
             Section::Answers => render_answer_preferences(desktop, accessibility, style, cx),
             Section::Context => style.box_().child(style.control(
@@ -1125,6 +1129,78 @@ fn render_setup(
                 true,
             ))
         })
+}
+
+fn render_whisper_language(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let language = desktop.settings.preferences.audio.speech_language.as_str();
+    #[cfg(feature = "whisper-local")]
+    let language = freely_stt::whisper_cpp::normalize_whisper_language(Some(language))
+        .map_or(language, |code| code.unwrap_or("auto"));
+    let choices = [
+        (
+            AccessibilityTarget::WhisperLanguageAuto,
+            "whisper-language-auto",
+            style.t("Automatically detect", "Определять автоматически"),
+        ),
+        (
+            AccessibilityTarget::WhisperLanguageEnglish,
+            "whisper-language-english",
+            style.t("English", "Английский"),
+        ),
+        (
+            AccessibilityTarget::WhisperLanguageRussian,
+            "whisper-language-russian",
+            style.t("Russian", "Русский"),
+        ),
+    ];
+    let current = choices
+        .iter()
+        .find_map(|(target, _, label)| {
+            (target.whisper_language() == Some(language)).then_some(*label)
+        })
+        .unwrap_or(language);
+    let title = format!(
+        "{} · {current}",
+        style.t("Whisper speech language", "Язык распознавания Whisper"),
+    );
+    style
+        .box_()
+        .child(
+            div()
+                .child(title.clone())
+                .when_some(accessibility, |row, frame| {
+                    row.relative().child(frame.marker(
+                        AccessibilityTarget::WhisperLanguageStatus,
+                        title,
+                        None,
+                    ))
+                }),
+        )
+        .child(style.muted(style.t(
+            "Applies when you start the next meeting.",
+            "Применится при запуске следующей встречи.",
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(choices.into_iter().map(|(target, id, label)| {
+                    style.setup_control(
+                        cx,
+                        accessibility,
+                        target,
+                        id,
+                        label,
+                        target.whisper_language() == Some(language),
+                    )
+                })),
+        )
 }
 
 fn render_speech_preferences(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
