@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub const GROK_RUN_PROFILE_HEADER: &str = "---\nname: freely\ndescription: Freely meeting answers\npromptMode: full\nagentsMd: false\ndiscoverSkills: false\n---\n\n";
+pub const MAC_GROK_MANAGED_WORKSPACES_DIRECTORY: &str = ".freely-managed-v1";
+pub const MAC_GROK_GROUP_RECEIPTS_DIRECTORY: &str = "GrokGroupReceipts";
 
 // The published Parakeet ONNX manifest is the only model asset with an
 // export extension. Only its exact vocabulary bytes belong to the installer.
@@ -75,7 +77,16 @@ fn is_managed_export_tree(root: &Path, path: &Path) -> bool {
         return false;
     };
     let mut parts = relative.components();
-    let (Some(tree), Some(name)) = (parts.next(), parts.next()) else {
+    let Some(tree) = parts.next() else {
+        return false;
+    };
+    if tree
+        .as_os_str()
+        .eq_ignore_ascii_case(MAC_GROK_GROUP_RECEIPTS_DIRECTORY)
+    {
+        return true;
+    }
+    let Some(name) = parts.next() else {
         return false;
     };
     let Some(name) = name.as_os_str().to_str().map(str::to_ascii_lowercase) else {
@@ -84,7 +95,7 @@ fn is_managed_export_tree(root: &Path, path: &Path) -> bool {
     if tree.as_os_str().eq_ignore_ascii_case("Models") {
         is_desktop_model_directory(&name)
     } else if tree.as_os_str().eq_ignore_ascii_case("GrokRuns") {
-        is_canonical_uuid(&name)
+        is_canonical_uuid(&name) || name == MAC_GROK_MANAGED_WORKSPACES_DIRECTORY
     } else {
         false
     }
@@ -456,6 +467,9 @@ mod tests {
             "Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
             "Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1",
             "GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work",
+            "GrokRuns/.freely-managed-v1/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work",
+            "GrokGroupReceipts",
+            "GrokGroupReceipts/QuarantineV2/36d93a35-0789-4ce7-aeae-655dd68b6ec6",
         ] {
             let managed = root.join(managed);
             fs::create_dir_all(&managed).unwrap();

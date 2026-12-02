@@ -1,3 +1,6 @@
+use freely_storage::{
+    MAC_GROK_GROUP_RECEIPTS_DIRECTORY as RECEIPT_DIRECTORY, MAC_GROK_MANAGED_WORKSPACES_DIRECTORY,
+};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
@@ -8,9 +11,16 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
-const RECEIPT_DIRECTORY: &str = "GrokGroupReceipts";
 const RECEIPT_PREFIX: &str = "v1.";
-const WORKSPACE_PREFIX: &str = "workspace.v1.";
+const WORKSPACE_PREFIX: &str = "workspace.v2.";
+const LEGACY_WORKSPACE_PREFIX: &str = "workspace.v1.";
+const QUARANTINE_DIRECTORY: &str = "QuarantineV2";
+
+pub(crate) fn managed_workspace_root(profile: &Path) -> PathBuf {
+    profile
+        .join("GrokRuns")
+        .join(MAC_GROK_MANAGED_WORKSPACES_DIRECTORY)
+}
 
 /// This file deliberately outlives an owner that never proves group retirement.
 pub(crate) struct MacGrokReceipt {
@@ -51,6 +61,7 @@ impl MacGrokReceipt {
 /// Published before the first file in a new Desktop Grok request workspace.
 pub(crate) struct MacGrokWorkspace {
     pub(crate) id: Uuid,
+    profile: PathBuf,
     identity: WorkspaceIdentity,
     receipt: MacGrokReceipt,
 }
@@ -59,13 +70,14 @@ impl MacGrokWorkspace {
     pub(crate) fn record(profile: &Path, id: Uuid, path: &Path) -> io::Result<Self> {
         let identity = workspace_identity(profile, id, path)?;
         let root = receipt_directory(profile)?;
-        let receipt = MacGrokReceipt::create(identity.receipt_path(&root, id))?;
+        let receipt = MacGrokReceipt::create(identity.receipt_path(&root, id, WORKSPACE_PREFIX))?;
         // Persist the owner before allowing any payload to reach this path.
         receipt.file.sync_all()?;
         sync_directory(&root)?;
         sync_directory(profile)?;
         Ok(Self {
             id,
+            profile: profile.to_path_buf(),
             identity,
             receipt,
         })
@@ -75,11 +87,15 @@ impl MacGrokWorkspace {
         let identity = workspace_identity(profile, id, path)?;
         let root = profile.join(RECEIPT_DIRECTORY);
         validate_directory(&root)?;
-        validate_file(&fs::symlink_metadata(identity.receipt_path(&root, id))?)
+        validate_file(&fs::symlink_metadata(identity.receipt_path(
+            &root,
+            id,
+            WORKSPACE_PREFIX,
+        ))?)
     }
 
-    pub(crate) fn reclaim(self, path: &Path) -> io::Result<()> {
-        if !self.identity.remove(path)? {
+    pub(crate) fn reclaim(self) -> io::Result<()> {
+        if !self.identity.remove(&self.profile, self.id)? {
             return Err(invalid_receipt());
         }
         self.receipt.forget()
@@ -107,32 +123,21 @@ impl WorkspaceIdentity {
         })
     }
 
-    fn receipt_path(&self, root: &Path, id: Uuid) -> PathBuf {
+    fn receipt_path(&self, root: &Path, id: Uuid, prefix: &str) -> PathBuf {
         root.join(format!(
-            "{WORKSPACE_PREFIX}{id}.{}.{}.{}",
+            "{prefix}{id}.{}.{}.{}",
             self.device, self.inode, self.birth_ns
         ))
     }
 
-    fn remove(&self, path: &Path) -> io::Result<bool> {
-        let profile = path
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(invalid_receipt)?;
+    fn remove(&self, profile: &Path, id: Uuid) -> io::Result<bool> {
         let profile = open_directory(profile)?;
-        let receipts = open_child_directory(&profile, c"GrokGroupReceipts")?;
+        let receipts_name = CString::new(RECEIPT_DIRECTORY).map_err(|_| invalid_receipt())?;
+        let receipts = open_child_directory(&profile, &receipts_name)?;
         let quarantine = quarantine_directory(&receipts)?;
-        let runs = match open_child_directory(&profile, c"GrokRuns") {
-            Ok(runs) if private_mode(&runs.metadata()?, 0o700) => Some(runs),
-            Ok(_) => return Err(invalid_receipt()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let name = CString::new(path.file_name().ok_or_else(invalid_receipt)?.as_bytes())
-            .map_err(|_| invalid_receipt())?;
-        if let Some(result) =
-            self.retire_quarantined(&profile, &quarantine, runs.as_ref(), &name)?
-        {
+        let runs = open_managed_root(&profile)?;
+        let name = CString::new(id.to_string()).map_err(|_| invalid_receipt())?;
+        if let Some(result) = self.retire_quarantined(&quarantine, runs.as_ref(), &name)? {
             return Ok(result);
         }
         let Some(runs) = runs else {
@@ -167,13 +172,12 @@ impl WorkspaceIdentity {
             }
             Err(error) => return Err(error),
         }
-        self.retire_quarantined(&profile, &quarantine, Some(&runs), &name)
+        self.retire_quarantined(&quarantine, Some(&runs), &name)
             .map(|result| result.unwrap_or(false))
     }
 
     fn retire_quarantined(
         &self,
-        profile: &File,
         quarantine: &File,
         runs: Option<&File>,
         name: &CStr,
@@ -196,14 +200,7 @@ impl WorkspaceIdentity {
                 clear_directory(&moved, self.device)?;
                 unlink_child(quarantine, name, libc::AT_REMOVEDIR)?;
                 quarantine.sync_all()?;
-                // Keep the durable exclusion if a different entry occupies
-                // the visible UUID when the original quarantine is retired.
-                let occupied = match open_child_directory(profile, c"GrokRuns") {
-                    Ok(visible) => child_exists(&visible, name)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error),
-                };
-                return Ok(Some(!occupied));
+                return Ok(Some(true));
             }
         }
         if let Some(runs) = runs {
@@ -220,18 +217,36 @@ impl WorkspaceIdentity {
     }
 }
 
+fn open_managed_root(profile: &File) -> io::Result<Option<File>> {
+    let name =
+        CString::new(MAC_GROK_MANAGED_WORKSPACES_DIRECTORY).map_err(|_| invalid_receipt())?;
+    let result = open_child_directory(profile, c"GrokRuns").and_then(|runs| {
+        if !private_mode(&runs.metadata()?, 0o700) {
+            return Err(invalid_receipt());
+        }
+        open_child_directory(&runs, &name)
+    });
+    match result {
+        Ok(managed) if private_mode(&managed.metadata()?, 0o700) => Ok(Some(managed)),
+        Ok(_) => Err(invalid_receipt()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn quarantine_directory(receipts: &File) -> io::Result<File> {
     if !private_mode(&receipts.metadata()?, 0o700) {
         return Err(invalid_receipt());
     }
-    let created = unsafe { libc::mkdirat(receipts.as_raw_fd(), c"Quarantine".as_ptr(), 0o700) };
+    let name = CString::new(QUARANTINE_DIRECTORY).map_err(|_| invalid_receipt())?;
+    let created = unsafe { libc::mkdirat(receipts.as_raw_fd(), name.as_ptr(), 0o700) };
     if created != 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
         }
     }
-    let quarantine = open_child_directory(receipts, c"Quarantine")?;
+    let quarantine = open_child_directory(receipts, &name)?;
     if !private_mode(&quarantine.metadata()?, 0o700) {
         return Err(invalid_receipt());
     }
@@ -284,26 +299,6 @@ fn open_child_directory(parent: &File, name: &CStr) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn child_exists(parent: &File, name: &CStr) -> io::Result<bool> {
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-    if unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            metadata.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        return Ok(false);
-    }
-    Err(error)
 }
 
 struct DirectoryStream(*mut libc::DIR);
@@ -369,9 +364,10 @@ fn unlink_child(parent: &File, name: &CStr, flags: libc::c_int) -> io::Result<()
 
 fn workspace_identity(profile: &Path, id: Uuid, path: &Path) -> io::Result<WorkspaceIdentity> {
     validate_directory(profile)?;
-    let runs = profile.join("GrokRuns");
-    validate_directory(&runs)?;
-    if id.get_version_num() != 4 || runs.canonicalize()?.join(id.to_string()) != path {
+    validate_directory(&profile.join("GrokRuns"))?;
+    let managed = managed_workspace_root(profile);
+    validate_directory(&managed)?;
+    if id.get_version_num() != 4 || managed.canonicalize()?.join(id.to_string()) != path {
         return Err(invalid_receipt());
     }
     let metadata = fs::symlink_metadata(path)?;
@@ -433,29 +429,40 @@ fn reclaim_retired_workspaces(
 }
 
 fn reclaim_workspaces(profile: &Path, root: &Path) -> io::Result<Vec<Uuid>> {
-    let runs = profile.join("GrokRuns");
-    let mut owned_ids = Vec::new();
+    let mut legacy_exclusions = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let Some((id, identity)) = parse_workspace_receipt(&entry.file_name())? else {
+        let Some((prefix, id, identity)) = parse_workspace_receipt(&entry.file_name())? else {
             continue;
         };
         let receipt = entry.path();
-        if receipt != identity.receipt_path(root, id) {
+        if receipt != identity.receipt_path(root, id, prefix) {
             return Err(invalid_receipt());
         }
         let metadata = fs::symlink_metadata(&receipt)?;
         validate_file(&metadata)?;
-        owned_ids.push(id);
-        if identity.remove(&runs.join(id.to_string()))? {
+        if prefix == LEGACY_WORKSPACE_PREFIX {
+            // Keep prior markers for the top-level UUID layout out of the
+            // generic reset. New workspaces are independently isolated.
+            legacy_exclusions.push(id);
+        } else if identity.remove(profile, id)? {
             remove_proven_receipt(&receipt, &metadata)?;
         }
     }
-    Ok(owned_ids)
+    Ok(legacy_exclusions)
 }
 
-fn parse_workspace_receipt(name: &OsStr) -> io::Result<Option<(Uuid, WorkspaceIdentity)>> {
-    let Some(fields) = name.as_bytes().strip_prefix(WORKSPACE_PREFIX.as_bytes()) else {
+fn parse_workspace_receipt(
+    name: &OsStr,
+) -> io::Result<Option<(&'static str, Uuid, WorkspaceIdentity)>> {
+    let Some((prefix, fields)) = [WORKSPACE_PREFIX, LEGACY_WORKSPACE_PREFIX]
+        .into_iter()
+        .find_map(|prefix| {
+            name.as_bytes()
+                .strip_prefix(prefix.as_bytes())
+                .map(|fields| (prefix, fields))
+        })
+    else {
         return Ok(None);
     };
     let fields = std::str::from_utf8(fields).map_err(|_| invalid_receipt())?;
@@ -471,7 +478,7 @@ fn parse_workspace_receipt(name: &OsStr) -> io::Result<Option<(Uuid, WorkspaceId
         inode: inode.parse().map_err(|_| invalid_receipt())?,
         birth_ns: birth_ns.parse().map_err(|_| invalid_receipt())?,
     };
-    Ok(Some((id, identity)))
+    Ok(Some((prefix, id, identity)))
 }
 
 fn receipts_clear(
@@ -610,9 +617,23 @@ fn invalid_receipt() -> io::Error {
 mod tests {
     use super::*;
 
+    fn private_test_profile(directory: &tempfile::TempDir) -> PathBuf {
+        let profile = directory.path().join("Freely").join("Desktop");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&profile)
+            .unwrap();
+        profile.canonicalize().unwrap()
+    }
+
     fn quarantine_fixture(profile: &Path) -> (MacGrokWorkspace, PathBuf, File, File) {
-        let runs = profile.join("GrokRuns");
-        DirBuilder::new().mode(0o700).create(&runs).unwrap();
+        let runs = managed_workspace_root(profile);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&runs)
+            .unwrap();
         let id = Uuid::new_v4();
         let workspace = runs.join(id.to_string());
         DirBuilder::new().mode(0o700).create(&workspace).unwrap();
@@ -625,35 +646,55 @@ mod tests {
     #[test]
     fn recovery_preserves_replaced_uuid_across_an_interrupted_explicit_reset() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().canonicalize().unwrap();
+        let profile = private_test_profile(&dir);
         let (owner, workspace, runs, quarantine) = quarantine_fixture(&profile);
         let id = owner.id;
         let name = CString::new(id.to_string()).unwrap();
+        let receipt = owner.receipt.path.clone();
         fs::write(workspace.join("prompt.json"), b"prior private payload").unwrap();
         rename_exclusive(&runs, &name, &quarantine, &name).unwrap();
-        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
-        fs::write(workspace.join("personal.json"), b"replacement").unwrap();
-        let legacy = workspace.with_file_name(Uuid::new_v4().to_string());
+        let legacy_runs = profile.join("GrokRuns");
+        let legacy = legacy_runs.join(Uuid::new_v4().to_string());
         fs::create_dir_all(legacy.join("work")).unwrap();
         fs::write(legacy.join("work/cache.json"), b"legacy data").unwrap();
+        let prior_id = Uuid::new_v4();
+        let prior = legacy_runs.join(prior_id.to_string());
+        DirBuilder::new().mode(0o700).create(&prior).unwrap();
+        fs::write(prior.join("personal.json"), b"earlier marked data").unwrap();
+        let prior_identity =
+            WorkspaceIdentity::read(&fs::symlink_metadata(&prior).unwrap()).unwrap();
+        MacGrokReceipt::create(prior_identity.receipt_path(
+            &profile.join(RECEIPT_DIRECTORY),
+            prior_id,
+            LEGACY_WORKSPACE_PREFIX,
+        ))
+        .unwrap();
         drop(owner);
 
         let first_reset = mac_grok_cleanup_exclusions(&profile).unwrap().unwrap();
-        assert!(first_reset.contains(&id));
+        assert_eq!(first_reset, [prior_id]);
         drop(first_reset); // The first cleanup stops before applying its plan.
+        assert!(!receipt.exists());
         assert!(!profile
             .join(RECEIPT_DIRECTORY)
-            .join("Quarantine")
+            .join(QUARANTINE_DIRECTORY)
             .join(id.to_string())
             .exists());
+        // The name was vacant when the receipt was removed.
+        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+        fs::write(workspace.join("personal.json"), b"replacement").unwrap();
         let retry = mac_grok_cleanup_exclusions(&profile).unwrap().unwrap();
-        assert!(retry.contains(&id));
+        assert_eq!(retry, [prior_id]);
         freely_storage::validate_desktop_cleanup_files_excluding_grok_runs(&profile, &retry)
             .unwrap();
         freely_storage::clear_desktop_files_excluding_grok_runs(&profile, &retry).unwrap();
         assert_eq!(
             fs::read(workspace.join("personal.json")).unwrap(),
             b"replacement"
+        );
+        assert_eq!(
+            fs::read(prior.join("personal.json")).unwrap(),
+            b"earlier marked data"
         );
         assert!(!legacy.join("work/cache.json").exists());
     }
@@ -662,7 +703,7 @@ mod tests {
     fn mismatched_move_is_restored_only_without_clobbering() {
         for occupied in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let profile = dir.path().canonicalize().unwrap();
+            let profile = private_test_profile(&dir);
             let (owner, workspace, runs, quarantine) = quarantine_fixture(&profile);
             let name = CString::new(owner.id.to_string()).unwrap();
             let original = workspace.with_file_name("moved-original");
@@ -676,12 +717,12 @@ mod tests {
                 fs::write(workspace.join("new.txt"), b"new racing path").unwrap();
             }
 
-            assert!(!owner.identity.remove(&workspace).unwrap());
+            assert!(!owner.identity.remove(&profile, owner.id).unwrap());
             assert!(original.is_dir());
             if occupied {
                 let staged = profile
                     .join(RECEIPT_DIRECTORY)
-                    .join("Quarantine")
+                    .join(QUARANTINE_DIRECTORY)
                     .join(owner.id.to_string());
                 assert!(staged.join("personal.txt").is_file());
                 assert!(workspace.join("new.txt").is_file());
@@ -711,9 +752,13 @@ mod tests {
     #[test]
     fn recovery_reclaims_only_retired_and_still_owned_workspaces() {
         let directory = tempfile::tempdir().unwrap();
-        let profile = directory.path().canonicalize().unwrap();
-        let runs = profile.join("GrokRuns");
-        DirBuilder::new().mode(0o700).create(&runs).unwrap();
+        let profile = private_test_profile(&directory);
+        let runs = managed_workspace_root(&profile);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&runs)
+            .unwrap();
         let make_workspace = || {
             let id = Uuid::new_v4();
             let path = runs.join(id.to_string());
@@ -756,9 +801,7 @@ mod tests {
         let excluded = reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(false))
             .unwrap()
             .unwrap();
-        for id in [owned_id, staged_id, replaced_id, symlink_id] {
-            assert!(excluded.contains(&id));
-        }
+        assert!(excluded.is_empty());
         assert!(!owned.exists());
         assert!(!staged.exists());
         assert!(legacy.join("freely.md").is_file());

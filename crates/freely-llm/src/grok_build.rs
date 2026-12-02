@@ -1,7 +1,7 @@
 use crate::credentials::CredentialStoring;
 use crate::jobs::{RequestJobs, RequestOutput};
 #[cfg(target_os = "macos")]
-use crate::macos_grok_receipts::{MacGrokReceipt, MacGrokWorkspace};
+use crate::macos_grok_receipts::{managed_workspace_root, MacGrokReceipt, MacGrokWorkspace};
 use crate::request::ResponsesRequest;
 use crate::subscription::OAuthTokenClient;
 use crate::types::{
@@ -443,6 +443,7 @@ impl GrokBuildRuntime {
 
     #[cfg(target_os = "macos")]
     pub fn with_mac_launch_gate(mut self, helper: PathBuf, profile: PathBuf) -> Self {
+        self.temporary_root = managed_workspace_root(&profile);
         self.launch_gate = Some(MacGrokLaunchGate { helper, profile });
         self
     }
@@ -1192,7 +1193,7 @@ impl Drop for TempDirGuard {
         if self.removal_allowed {
             #[cfg(target_os = "macos")]
             let cleanup = match self.ownership.take() {
-                Some(record) => record.reclaim(&self.path),
+                Some(record) => record.reclaim(),
                 None => fs::remove_dir_all(&self.path),
             };
             #[cfg(not(target_os = "macos"))]
