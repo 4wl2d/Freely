@@ -23,6 +23,25 @@ For the macOS upgrade test, use the public 0.2.0 preview ARM64 ZIP in a disposab
 
 Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
 
+## Audit the archived release set offline
+
+Gather the three canonical 1.0.0 installers and their hash receipts, native inventories, SPDX documents and provenance in one directory. Include the macOS notary result. Use the macOS hidden-idle report that verified the final DMG and Developer ID team, plus the [standard client launch reports](freely-1.0-windows-release.md#launch-from-a-standard-windows-client-account) on Windows x64 and ARM64. Supply the accepted Git tree and expected signing identities from the trusted release record.
+
+~~~sh
+kb run --offline project-script -- script-script-verify-release-set \
+  --directory dist \
+  --tree "$FREELY_ACCEPTED_GIT_TREE" \
+  --macos-team "$FREELY_MACOS_RELEASE_TEAM" \
+  --macos-receipt /absolute/path/to/macos-hidden-idle.json \
+  --windows-x64-signer "$FREELY_WINDOWS_X64_RELEASE_SIGNER" \
+  --windows-x64-receipt /absolute/path/to/windows-x64-standard-launch.json \
+  --windows-arm64-signer "$FREELY_WINDOWS_ARM64_RELEASE_SIGNER" \
+  --windows-arm64-receipt /absolute/path/to/windows-arm64-standard-launch.json \
+  --output /absolute/path/to/new-release-set-audit.json
+~~~
+
+The audit checks the archived bytes and ties them to the recorded native checks. Use the platform commands to establish signature and timestamp trust. In the macOS report, `candidate_verified` records the native candidate check and `passed` records the memory result separately.
+
 ## Verify text size on macOS
 
 In meeting preparation, open **Appearance and shortcuts** and choose a **Text size** from 100% through 200%. Freely saves this choice to its Desktop profile. The control applies to the GPUI panel and its AppKit input fields. Apple exposes a preferred reading size in Accessibility settings for the desktop, sidebars and listed apps. The public AppKit interface provides styled fonts and display accessibility notifications. Freely uses its own saved percentage. [Apple Mac Help](https://support.apple.com/guide/mac-help/mchld786f2cd/mac) · [AppKit display options](https://developer.apple.com/documentation/appkit/nsworkspace/accessibilitydisplayoptionsdidchangenotification)
