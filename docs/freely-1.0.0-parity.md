@@ -126,6 +126,10 @@ The required `af037ce` matrix passed. The macOS 26 Preview used synthetic audio 
 
 ![Separate macOS Presentation with a synthetic source and approved answer](assets/qa/macos-af037ce-macos26-presentation.png)
 
+The macOS 26 fixture on `b9e4ada` captured all four surfaces and reaped its processes. The connection-error frame shows one interruption notice and the Retry action. [Frames and receipt](https://github.com/4wl2d/Freely/actions/runs/46933608225/artifacts/15635657585)
+
+![macOS connection-error fixture after duplicate notice removal](assets/qa/macos-b9e4ada-macos26-connection-error.png)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.

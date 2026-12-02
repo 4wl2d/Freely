@@ -93,6 +93,8 @@ kb run project-script -- script-script-measure-macos-hidden-idle \
 
 The observer verifies separate account ownership, ad hoc Desktop code signatures and matching bundle contents. A diagnostic success reports `diagnostic_passed: true` and exit zero. The release fields `candidate_verified` and `passed` are false.
 
+An isolated Rust Preview on `b9dcbf5` completed ten synthetic PCM sessions with the native Core ML worker. The same host was the only process at all 20 samples after End and Hide. Its RSS was 7.30–7.84 MiB. The largest sampling delay was 74.26 ms and the longest observed End-to-session-exit interval was 155.21 ms. The Preview observer anchored each sample to the kernel notification for the retired panel. The signed release measurement still requires the installed Desktop candidate and both real audio sources. [Preview diagnostic receipt](../Benchmarks/results/macos-preview-hidden-idle-b9dcbf5.json)
+
 ## Windows ONNX memory measurement
 
 On a native Windows 11 x64 or ARM64 candidate machine, install Freely and verify the signed installer's SHA-256. Prepare the two 16 kHz little-endian mono f32 fixtures as `local.f32` and `remote.f32` in one directory. Complete the Parakeet model download in the installed app and close its meeting session. Use the `phase2_soak.exe` harness built from the same clean checkout and pinned Rust toolchain.
