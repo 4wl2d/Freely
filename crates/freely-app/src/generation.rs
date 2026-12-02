@@ -721,8 +721,9 @@ impl GenerationCoordinator {
         self.trace_automatic_help(identity, question);
         if !st.speculative_text.is_empty() {
             let buffered = std::mem::take(&mut st.speculative_text);
-            let _ = st.presentation.append(&buffered, identity);
-            self.mark_first_publication_locked(st, identity);
+            if st.presentation.append(&buffered, identity) && !buffered.trim().is_empty() {
+                self.mark_first_publication_locked(st, identity);
+            }
         }
         if st.speculative_completed {
             let core_u = st.speculative_usage.and_then(Self::core_usage);
@@ -1019,7 +1020,18 @@ impl GenerationCoordinator {
                         st.visual_answers.push(identity);
                     }
                     st.diagnostics.status = "Waiting for response".to_string();
-                    st.diagnostics.submitted_at = Some(monotonic_uptime_seconds());
+                    let now = monotonic_uptime_seconds();
+                    st.diagnostics.submitted_at = Some(now);
+                    self.trace(
+                        DiagnosticName::GenerationProviderRequestAdmitted,
+                        identity,
+                        DiagnosticLevel::Info,
+                        &[(
+                            DiagnosticField::CaptureClockSeconds,
+                            DiagnosticValue::number(now),
+                        )],
+                        None,
+                    );
                     self.publish_answer(&st);
                     opening = Some(self.provider.stream(request));
                 }
@@ -1032,6 +1044,7 @@ impl GenerationCoordinator {
                     .map_err(RunError::Llm)
             })
             .await?;
+            let mut first_provider_text = true;
             let mut flush_tick = tokio::time::interval(Duration::from_millis(40));
             loop {
                 let event = tokio::select! {
@@ -1070,6 +1083,19 @@ impl GenerationCoordinator {
                 let speculative = intent.speculative && !st.speculation_confirmed;
                 match event.map_err(RunError::Llm)? {
                     LlmEvent::TextDelta(text) => {
+                        if first_provider_text && !text.trim().is_empty() {
+                            first_provider_text = false;
+                            self.trace(
+                                DiagnosticName::GenerationProviderFirstText,
+                                identity,
+                                DiagnosticLevel::Info,
+                                &[(
+                                    DiagnosticField::CaptureClockSeconds,
+                                    DiagnosticValue::number(monotonic_uptime_seconds()),
+                                )],
+                                None,
+                            );
+                        }
                         let buffer = if speculative {
                             &mut st.speculative_text
                         } else {
@@ -1441,7 +1467,7 @@ impl GenerationCoordinator {
         if let Some(id) = st
             .presentation
             .displayed()
-            .filter(|d| !d.text.is_empty())
+            .filter(|d| !d.text.trim().is_empty())
             .map(|d| d.identity)
         {
             self.mark_first_publication_locked(&mut st, id);
@@ -1653,16 +1679,22 @@ impl GenerationCoordinator {
         {
             return;
         }
+        let Some(submitted_at) = st.diagnostics.submitted_at else {
+            return;
+        };
         let now = monotonic_uptime_seconds();
-        st.diagnostics.first_text_seconds = st.diagnostics.submitted_at.map(|s| (now - s).max(0.0));
+        st.diagnostics.first_text_seconds = Some((now - submitted_at).max(0.0));
         self.trace(
             DiagnosticName::GenerationFirstText,
             identity,
             DiagnosticLevel::Info,
-            &[],
+            &[(
+                DiagnosticField::CaptureClockSeconds,
+                DiagnosticValue::number(now),
+            )],
             st.diagnostics.first_text_seconds,
         );
-        st.diagnostics.end_to_visible_seconds = st
+        st.diagnostics.end_to_publication_seconds = st
             .active_question_end
             .map(|end| (now - self.session_origin - end).max(0.0));
     }

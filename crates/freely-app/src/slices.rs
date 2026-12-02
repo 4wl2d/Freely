@@ -19,7 +19,7 @@ pub struct GenerationDiagnostics {
     pub input_estimate: usize,
     pub submitted_at: Option<f64>,
     pub first_text_seconds: Option<f64>,
-    pub end_to_visible_seconds: Option<f64>,
+    pub end_to_publication_seconds: Option<f64>,
     pub usage: Option<LlmUsage>,
     pub uses_visual: bool,
     pub context_limited: bool,

@@ -2,6 +2,8 @@
 
 For Rust Desktop on macOS, the Codex **Run and verify** action checks the development host and visible panel. Use **Save diagnostics** in Freely to export an application report. [Build and run commands](../CONTRIBUTING.md#build-and-test-on-macos)
 
+Rust answer diagnostics correlate `llm.provider_request_admitted`, `llm.provider_first_text`, and `llm.first_text_published` by generation ID and the capture clock. They mark the first call into the provider, the first nonblank provider text accepted by the coordinator, and publication to the answer state. The opt-in `scene_painted` trace records the corresponding GPUI paint. Compositor and recipient checks measure when the pixels become visible.
+
 ## Swift preview diagnostics
 
 In the Swift preview, open **Actions → Diagnostics** or use Command–K to search for Diagnostics. Overview, Events, Timings and Environment live inside the same panel. Expand enlarges that panel.

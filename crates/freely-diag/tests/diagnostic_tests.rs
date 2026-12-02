@@ -5,6 +5,37 @@ use std::thread;
 use uuid::Uuid;
 
 #[test]
+fn answer_timing_names_distinguish_provider_and_publication() {
+    let stages = [
+        (
+            DiagnosticName::GenerationProviderRequestAdmitted,
+            "llm.provider_request_admitted",
+        ),
+        (
+            DiagnosticName::GenerationProviderFirstText,
+            "llm.provider_first_text",
+        ),
+        (
+            DiagnosticName::GenerationFirstText,
+            "llm.first_text_published",
+        ),
+    ];
+    for (event, wire_name) in stages {
+        assert_eq!(event.raw_value(), wire_name);
+        let encoded = serde_json::json!(wire_name);
+        assert_eq!(serde_json::to_value(event).unwrap(), encoded);
+        assert_eq!(
+            serde_json::from_value::<DiagnosticName>(encoded).unwrap(),
+            event
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<DiagnosticName>(r#""llm.first_visible_text""#).unwrap(),
+        DiagnosticName::GenerationFirstText
+    );
+}
+
+#[test]
 fn ring_retains_newest_events_and_accounts_for_eviction() {
     let recorder = DiagnosticRecorder::new(3, false);
     for index in 0..8 {

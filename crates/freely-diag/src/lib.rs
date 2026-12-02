@@ -94,7 +94,11 @@ pub enum DiagnosticName {
     GenerationStarted,
     #[serde(rename = "llm.automatic_help_admitted")]
     AutomaticHelpAdmitted,
-    #[serde(rename = "llm.first_visible_text")]
+    #[serde(rename = "llm.provider_request_admitted")]
+    GenerationProviderRequestAdmitted,
+    #[serde(rename = "llm.provider_first_text")]
+    GenerationProviderFirstText,
+    #[serde(rename = "llm.first_text_published", alias = "llm.first_visible_text")]
     GenerationFirstText,
     #[serde(rename = "llm.generation_completed")]
     GenerationCompleted,
@@ -177,7 +181,9 @@ impl DiagnosticName {
             Self::SummaryFinished => "context.summary_finished",
             Self::GenerationStarted => "llm.generation_started",
             Self::AutomaticHelpAdmitted => "llm.automatic_help_admitted",
-            Self::GenerationFirstText => "llm.first_visible_text",
+            Self::GenerationProviderRequestAdmitted => "llm.provider_request_admitted",
+            Self::GenerationProviderFirstText => "llm.provider_first_text",
+            Self::GenerationFirstText => "llm.first_text_published",
             Self::GenerationCompleted => "llm.generation_completed",
             Self::GenerationIncomplete => "llm.generation_incomplete",
             Self::GenerationCancelled => "llm.generation_cancelled",
