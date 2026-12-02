@@ -144,7 +144,7 @@ impl SettingsWindow {
                 MeetingAccessibility::install(&content, native_view, mtm, send.clone());
             let mut instructions =
                 MeetingContextEditor::install(&content, native_view, mtm, NSSize::new(0.0, 0.0));
-            let instructions_slot = instructions.measured_slot(native_view);
+            let instructions_slot = instructions.measured_slot(&content, native_view);
             instructions.text.setFont(Some(&NSFont::systemFontOfSize(
                 14.0 * f64::from(percent) / 100.0,
             )));

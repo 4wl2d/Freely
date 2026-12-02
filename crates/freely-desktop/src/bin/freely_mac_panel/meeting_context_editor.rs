@@ -81,12 +81,17 @@ impl MeetingContextEditor {
         }
     }
 
-    pub(crate) fn measured_slot(&mut self, gpui_view: &NSView) -> InstructionsSlot {
+    pub(crate) fn measured_slot(
+        &mut self,
+        content: &NSView,
+        gpui_view: &NSView,
+    ) -> InstructionsSlot {
         self.measured = true;
         self.scroll
             .setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         InstructionsSlot {
             scroll: Weak::from_retained(&self.scroll),
+            content: Weak::new(content),
             gpui_view: Weak::new(gpui_view),
             active: Rc::clone(&self.active),
             generation: Rc::clone(&self.generation),
@@ -138,6 +143,7 @@ impl MeetingContextEditor {
 #[derive(Clone)]
 pub(crate) struct InstructionsSlot {
     scroll: Weak<NSScrollView>,
+    content: Weak<NSView>,
     gpui_view: Weak<NSView>,
     active: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
@@ -164,10 +170,23 @@ impl InstructionsSlot {
         if !self.active.get() || self.generation.get() != generation {
             return;
         }
-        let (Some(scroll), Some(gpui_view)) = (self.scroll.load(), self.gpui_view.load()) else {
+        let (Some(scroll), Some(content), Some(gpui_view)) = (
+            self.scroll.load(),
+            self.content.load(),
+            self.gpui_view.load(),
+        ) else {
             return;
         };
-        if !scroll.window().is_some_and(|window| window.isVisible()) {
+        let Some(window) = scroll.window().filter(|window| window.isVisible()) else {
+            return;
+        };
+        if !content
+            .window()
+            .is_some_and(|owner| Retained::as_ptr(&owner) == Retained::as_ptr(&window))
+            || !gpui_view
+                .window()
+                .is_some_and(|owner| Retained::as_ptr(&owner) == Retained::as_ptr(&window))
+        {
             return;
         }
         // An AppKit overlay does not inherit GPUI clipping. Hide it until the
@@ -180,11 +199,8 @@ impl InstructionsSlot {
             scroll.setHidden(true);
             return;
         }
-        let Some(parent) = scroll.superview() else {
-            return;
-        };
         let frame_in_view = native_frame(bounds, gpui_view.bounds(), gpui_view.isFlipped());
-        let frame = gpui_view.convertRect_toView(frame_in_view, Some(&parent));
+        let frame = gpui_view.convertRect_toView(frame_in_view, Some(&content));
         if frame != scroll.frame() {
             scroll.setFrame(frame);
         }
