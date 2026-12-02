@@ -346,6 +346,15 @@ impl SessionGrokRetirement {
         Ok(self.groups.clone())
     }
 
+    async fn cancel_preparation(&self, opening: impl Future) {
+        if self.announced.load(Ordering::Acquire) {
+            // The selected Grok catalog owns its native group until it retires.
+            // Keep polling it after cancellation so it can confirm that exit.
+            self.groups.cancel_preparation();
+            let _ = opening.await;
+        }
+    }
+
     fn confirm(&self) -> Result<()> {
         if self.announced.load(Ordering::Acquire) {
             anyhow::ensure!(self.groups.seal(), GROK_RETIREMENT_UNCONFIRMED);
@@ -835,36 +844,40 @@ async fn serve(
     let opening = PreparedSession::open(&ui, cloud_speech, &retirement, &plan_work);
     tokio::pin!(opening);
     let prepared = loop {
-        tokio::select! {
+        let interrupted = tokio::select! {
             biased;
-            power = power_events.recv() => {
-                interrupted_preparation(&mut output, power)?;
-                return Ok(None);
-            }
+            power = power_events.recv() => Some(interrupted_preparation(&mut output, power)),
             input = receive.recv() => match input {
                 Some(Input::Command(SessionCommand::End)) => {
-                    if !plan_work.is_idle() {
+                    let result = if plan_work.is_idle() {
+                        Ok(())
+                    } else {
                         pipe_closed(publish(&mut output, SessionSnapshot {
                             status: "Stopping".into(),
                             ..Default::default()
-                        }))?;
-                    }
-                    return Ok(None);
+                        }))
+                    };
+                    Some(result.map_err(anyhow::Error::from))
                 }
-                Some(Input::Disconnected(result)) => {
-                    result?;
-                    return Ok(None);
-                }
-                None => return Ok(None),
+                Some(Input::Disconnected(result)) => Some(result.map_err(anyhow::Error::from)),
+                None => Some(Ok(())),
                 Some(Input::Command(SessionCommand::SetDisplayShare { revision, active })) => {
                     ui.request(revision, active);
+                    None
                 }
                 Some(Input::Tray(action)) if !ui.hidden_for_display_share() => {
-                    write_message(&mut output, &SessionEvent::Action(action))?;
+                    write_message(&mut output, &SessionEvent::Action(action))
+                        .err()
+                        .map(|error| Err(error.into()))
                 }
-                _ => {}
+                _ => None,
             },
             result = &mut opening => break result,
+        };
+        if let Some(result) = interrupted {
+            retirement.cancel_preparation(opening.as_mut()).await;
+            result?;
+            return Ok(None);
         }
     };
     let prepared = match prepared {

@@ -225,8 +225,11 @@ impl GrokBuildAccount {
 
 /// Tracks native process groups without changing cancellation results for callers.
 #[cfg(target_os = "macos")]
-#[derive(Clone, Default)]
-pub struct GrokMacRetirement(Arc<Mutex<GrokMacRetirementState>>);
+#[derive(Clone)]
+pub struct GrokMacRetirement {
+    state: Arc<Mutex<GrokMacRetirementState>>,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
@@ -236,18 +239,33 @@ struct GrokMacRetirementState {
 }
 
 #[cfg(target_os = "macos")]
+impl Default for GrokMacRetirement {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            cancelled: tokio::sync::watch::channel(false).0,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl GrokMacRetirement {
+    /// Stop a pending preparation while its caller still awaits retirement.
+    pub fn cancel_preparation(&self) {
+        self.cancelled.send_replace(true);
+    }
+
     /// Close native launch admission and report whether every admitted group retired.
     /// Once sealed, the terminal outcome stays fixed even if a late task finishes.
     pub fn seal(&self) -> bool {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let confirmed = state.pending == 0;
         *state.sealed.get_or_insert(confirmed)
     }
 
     fn admit(&self) -> Result<(), LlmError> {
-        let mut state = self.0.lock();
-        if state.sealed.is_some() {
+        let mut state = self.state.lock();
+        if state.sealed.is_some() || *self.cancelled.borrow() {
             return Err(LlmError::Cancelled);
         }
         state.pending += 1;
@@ -255,7 +273,12 @@ impl GrokMacRetirement {
     }
 
     fn retired(&self) {
-        self.0.lock().pending -= 1;
+        self.state.lock().pending -= 1;
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.cancelled.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
     }
 }
 
@@ -427,7 +450,7 @@ impl GrokBuildRuntime {
         let deadline = deadline.min(Instant::now() + Duration::from_secs(20));
         let _lookup = tokio::select! {
             biased;
-            _ = wait_for_cancellation(output) => return Err(LlmError::Cancelled),
+            _ = self.wait_for_cancellation(output) => return Err(LlmError::Cancelled),
             result = tokio::time::timeout_at(deadline.into(), self.account_lookup.lock()) => {
                 result.map_err(|_| GrokBuildError::TimedOut)?
             }
@@ -866,7 +889,7 @@ impl GrokBuildRuntime {
         };
         let result = tokio::select! {
             biased;
-            _ = wait_for_cancellation(output) => Err(LlmError::Cancelled),
+            _ = self.wait_for_cancellation(output) => Err(LlmError::Cancelled),
             result = tokio::time::timeout_at(deadline.into(), run) => {
                 result.unwrap_or_else(|_| Err(GrokBuildError::TimedOut.into()))
             }
@@ -898,6 +921,18 @@ impl GrokBuildRuntime {
         }
         result
     }
+
+    async fn wait_for_cancellation(&self, output: Option<&RequestOutput>) {
+        #[cfg(target_os = "macos")]
+        if let Some(retirement) = &self.retirement {
+            tokio::select! {
+                _ = retirement.cancelled() => (),
+                _ = wait_for_request_cancellation(output) => (),
+            }
+            return;
+        }
+        wait_for_request_cancellation(output).await;
+    }
 }
 
 fn process_error(error: LlmError) -> GrokBuildError {
@@ -907,7 +942,7 @@ fn process_error(error: LlmError) -> GrokBuildError {
     }
 }
 
-async fn wait_for_cancellation(output: Option<&RequestOutput>) {
+async fn wait_for_request_cancellation(output: Option<&RequestOutput>) {
     match output {
         Some(output) => output.cancelled().await,
         None => std::future::pending().await,
@@ -1380,6 +1415,46 @@ mod desktop_account_tests {
         clean.retired();
         assert!(clean.seal());
         assert!(matches!(clean.admit(), Err(LlmError::Cancelled)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelling_preparation_retires_the_catalog_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("grok");
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf 'ready\\n'\nexec /bin/sleep 10\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let retirement = GrokMacRetirement::default();
+        let runtime = GrokBuildRuntime::new(
+            executable,
+            root.path().join("auth.json"),
+            root.path().join("runs"),
+        )
+        .with_mac_retirement(retirement.clone());
+        let result = runtime
+            .run_with_cancellation(
+                &["models".into()],
+                Instant::now() + Duration::from_secs(5),
+                None,
+                |line| {
+                    assert_eq!(line, b"ready");
+                    retirement.cancel_preparation();
+                    Ok(())
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(LlmError::Cancelled)));
+        assert!(matches!(retirement.admit(), Err(LlmError::Cancelled)));
+        assert!(retirement.seal());
+        assert_eq!(fs::read_dir(&runtime.temporary_root).unwrap().count(), 0);
     }
 
     #[test]
