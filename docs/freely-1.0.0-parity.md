@@ -67,6 +67,10 @@ The same `b16e90d` matrix passed both Windows installed jobs and the required ag
 
 The `ab02609` required result passed on all four hosted targets. Both macOS jobs opened the mounted ad hoc DMGs and collected first-run PNGs. Both Windows MSIs passed ordinary no-argument launch, duplicate launch, English welcome UI Automation and process retirement. The four Windows synthetic product surfaces opened their exact native windows; the readback failed to produce usable images on either architecture. [Required result](https://github.com/4wl2d/Freely/actions/runs/46891262079/job/143518320442) · [Windows ARM64 capture receipts](https://github.com/4wl2d/Freely/actions/runs/46891262079/artifacts/15611357644) · [Windows x64 capture receipts](https://github.com/4wl2d/Freely/actions/runs/46891262079/artifacts/15611815843)
 
+On `fc027d4`, the installed Windows 11 ARM64 welcome passed in English and Russian. The probe switched language in the same panel and verified the full disclosure and both invokable actions. Two ordinary close rounds and the welcome-probe instance exited with panel and owner code 0 and empty Jobs. The 520 × 360 Russian snapshot has SHA-256 `865c1b28d25f64007aad8a80ce03b1ce84d1c53b14d117dbb4d54b073a2068b1`. [Windows ARM64 capture and receipts](https://github.com/4wl2d/Freely/actions/runs/46897806232/artifacts/15612334684)
+
+![Russian first-run welcome from the installed Windows 11 ARM64 MSI](assets/qa/windows-welcome-fc027d4-ru-arm64.png)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
