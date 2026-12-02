@@ -211,7 +211,7 @@ async fn custom_no_auth_stream_rejects_a_different_model_before_emitting_its_tex
 }
 
 #[tokio::test]
-async fn custom_api_key_catalogue_rejects_redirects_without_sending_to_the_target() {
+async fn custom_catalogue_and_generation_keep_the_key_and_context_on_the_selected_origin() {
     within(async {
         let listener = listen().await;
         let redirect_target = listen().await;
@@ -220,18 +220,27 @@ async fn custom_api_key_catalogue_rejects_redirects_without_sending_to_the_targe
             CustomAnswerAuth::new_api_key(),
         ).unwrap();
         let connection = CustomAnswerConnection::with_api_key(&endpoint, KEY).unwrap();
+        let saved = CustomAnswerSettings::new(endpoint, MODEL.into()).unwrap();
+        let provider = connection.answer_provider(&saved, Arc::default()).unwrap();
         let location = format!("Location: http://{}/target\r\n", redirect_target.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut socket, _) = accept(&listener, "GET", "/origin/v1/models").await;
+            respond(&mut socket, 307, &location, "", 0).await;
+            let (mut socket, body) = accept(&listener, "POST", "/origin/v1/chat/completions").await;
+            assert_eq!(body["model"], MODEL);
+            assert_eq!(body["messages"][1]["content"], CONTEXT);
             respond(&mut socket, 307, &location, "", 0).await;
         });
         tokio::select! {
             biased;
             result = redirect_target.accept() => panic!("custom endpoint followed redirect: {result:?}"),
-            result = connection.models() => assert_eq!(
-                result,
-                Err(LlmError::CustomAnswer(CompatibleChatError::Rejected { status: 307 }))
-            ),
+            () = async {
+                let rejected = LlmError::CustomAnswer(CompatibleChatError::Rejected { status: 307 });
+                assert_eq!(connection.models().await, Err(rejected.clone()));
+                let outcome = collect(provider.stream(request()).await).await;
+                assert!(outcome.text.is_empty());
+                assert_eq!(outcome.terminal, Some(Err(rejected)));
+            } => {}
         }
         server.await.unwrap();
     }).await;
