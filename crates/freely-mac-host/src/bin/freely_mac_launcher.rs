@@ -106,6 +106,12 @@ fn main() -> std::io::Result<()> {
             let mut environment = OsString::from("FREELY_PREVIEW_FIXTURE=");
             environment.push(fixture);
             launch.arg("--env").arg(environment);
+            if let Some(id) = freely_mac_host::local::preview_evidence_id() {
+                launch.arg("--env").arg(format!(
+                    "{}={id}",
+                    freely_mac_host::local::PREVIEW_EVIDENCE_ID_ENV
+                ));
+            }
         }
         if let Some(path) = std::env::var_os("FREELY_BENCHMARK_SCENE_DIR")
             .filter(|path| std::path::Path::new(path).is_absolute())

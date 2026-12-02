@@ -1,12 +1,12 @@
 use anyhow::{ensure, Context};
 use freely_app::{AudioCaptureBackend, SystemAudioSelection};
 use freely_audio::{monotonic_uptime_seconds, AudioCaptureError, AudioIngress};
-use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest};
+use freely_llm::{LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, XaiError};
 use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,6 +133,16 @@ impl AudioCaptureBackend for FixtureCapture {
 #[derive(Default)]
 pub(super) struct FixtureProvider {
     stream: Mutex<Option<JoinHandle<()>>>,
+    network_error_marker: Option<PathBuf>,
+}
+
+impl FixtureProvider {
+    pub(super) fn new(network_error_marker: Option<PathBuf>) -> Self {
+        Self {
+            network_error_marker,
+            ..Self::default()
+        }
+    }
 }
 
 impl LlmProviding for FixtureProvider {
@@ -142,6 +152,13 @@ impl LlmProviding for FixtureProvider {
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
         Box::pin(async {
             self.cancel_all().await;
+            if self
+                .network_error_marker
+                .as_ref()
+                .is_some_and(|marker| marker.is_file())
+            {
+                return Err(XaiError::Network.into());
+            }
             let (send, receive) = mpsc::channel(4);
             *self.stream.lock() = Some(tokio::spawn(async move {
                 let mut tail = " finished.".to_string();

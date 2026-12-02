@@ -72,6 +72,20 @@ All paths in the example are absolute. `--model-root` can be omitted to use the 
 
 The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
+## macOS Preview window fixtures
+
+Use a separately packaged **Freely Rust Preview** build on a disposable GitHub-hosted macOS login with Screen Recording already authorized. Stage the verified Parakeet model in that login's Preview model cache before the run. The suite refuses a login with an existing Freely preferences or Desktop settings file and checks the Preview bundle identifiers before invoking its launcher.
+
+```sh
+kb run project-script -- script-benchmarks-macpreview-verify \
+  "/absolute/path/to/Freely Rust Preview.app" \
+  --suite fixture-snapshots --output /absolute/private/fixture-snapshots.json
+```
+
+The suite creates private silent PCM tracks, binds a fresh run ID to the exact Preview host and waits for capture readiness. It drives one meeting through the ordinary Preview launcher and presents an answer and a deterministic connection failure through the actual GPUI panel. The fixture provider handles both requests locally. Native readback verifies the panel executable, owner PID and window ID, and recognizes the expected visible text before saving each PNG. The report records PNG hashes and the suite ends the session and retires its host. The mounted-release first-run screenshot keeps its original gate.
+
+Use these images as Preview fixture evidence. Signed-package acceptance, physical capture and live provider checks have their own scenarios.
+
 ## Desktop scene timing
 
 For a synthetic acceptance run, start the candidate from a fresh process with `FREELY_BENCHMARK_SCENE_DIR` set to an existing absolute directory. On macOS, use the packaged launcher from the environment where the variable is set. Each recording process creates a separate `scene-<pid>-<run-id>.jsonl`. Keep the exact candidate hash and fixture metadata alongside the trace.

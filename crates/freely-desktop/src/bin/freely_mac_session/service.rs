@@ -590,7 +590,10 @@ fn fixture_provider(
     _: Arc<SharedRequestBudget>,
     _: bool,
 ) -> Arc<dyn LlmProviding> {
-    Arc::new(fixture::FixtureProvider::default())
+    let network_error_marker = freely_mac_host::local::preview_evidence_id()
+        .and_then(|_| std::env::var_os("FREELY_PREVIEW_FIXTURE"))
+        .map(|directory| Path::new(&directory).join("network-error"));
+    Arc::new(fixture::FixtureProvider::new(network_error_marker))
 }
 
 fn live_provider(

@@ -5,8 +5,39 @@ import Foundation
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+import Vision
 
-private let panelBundleIdentifier = "local.freely.app.panel"
+private enum FixtureScene: String, Encodable {
+    case meeting
+    case answer
+    case connectionError = "connection-error"
+
+    func isVisible(in image: CGImage) throws -> Bool {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        let lines = (request.results ?? []).compactMap {
+            $0.topCandidates(1).first?.string.lowercased()
+        }
+        let text = lines.joined(separator: " ")
+        switch self {
+        case .meeting:
+            return text.contains("listening") && (lines.contains("end") || text.contains("end meeting"))
+        case .answer:
+            return text.contains("preview fixture answer") || text.contains("preview fixture row")
+        case .connectionError:
+            return text.contains("connection was interrupted")
+        }
+    }
+}
+
+private struct FixtureCapture: Encodable {
+    let windowId: CGWindowID
+    let width: Int
+    let height: Int
+    let scene: FixtureScene
+}
 
 private enum Unavailable: String, Error {
     case runner = "Window evidence requires a GitHub-hosted runner."
@@ -17,28 +48,29 @@ private enum Unavailable: String, Error {
     case geometry = "ScreenCaptureKit did not report usable Freely window dimensions."
     case content = "The captured Freely client has no visible interior detail."
     case changed = "The Freely panel process or window changed during capture."
+    case state = "The captured preview did not visibly show the requested fixture state."
     case encode = "The Freely window image could not be encoded as PNG."
 }
 
 @MainActor
-private func panelLaunchDate(_ pid: pid_t, executable: URL) -> Date? {
+private func panelLaunchDate(_ pid: pid_t, executable: URL, identifier: String) -> Date? {
     guard let running = NSRunningApplication(processIdentifier: pid),
           !running.isTerminated,
-          running.bundleIdentifier == panelBundleIdentifier,
+          running.bundleIdentifier == identifier,
           running.executableURL?.resolvingSymlinksInPath().standardizedFileURL == executable
     else { return nil }
     return running.launchDate
 }
 
 @MainActor
-private func panelWindow(_ pid: pid_t) async throws -> SCWindow {
+private func panelWindow(_ pid: pid_t, identifier: String) async throws -> SCWindow {
     let content = try await SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: true
     )
     let windows = content.windows.filter {
         $0.isOnScreen && $0.title == "Freely" && $0.windowID != 0
             && $0.owningApplication?.processID == pid
-            && $0.owningApplication?.bundleIdentifier == panelBundleIdentifier
+            && $0.owningApplication?.bundleIdentifier == identifier
     }
     guard windows.count == 1, let window = windows.first else { throw Unavailable.window }
     return window
@@ -75,15 +107,18 @@ private func hasInteriorDetail(_ image: CGImage) -> Bool {
 }
 
 @MainActor
-private func capturePanel(pid: pid_t, executable: URL, destination: URL) async throws {
+private func capturePanel(
+    pid: pid_t, executable: URL, destination: URL, fixture: FixtureScene?
+) async throws -> FixtureCapture? {
     // This process checks its own existing grant. It never asks macOS for permission.
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
-    guard let launched = panelLaunchDate(pid, executable: executable) else {
+    let identifier = fixture == nil ? "local.freely.app.panel" : "local.freely.rust-preview.panel"
+    guard let launched = panelLaunchDate(pid, executable: executable, identifier: identifier) else {
         throw Unavailable.identity
     }
     // The standalone helper must connect to the window server before creating the filter.
     _ = NSApplication.shared
-    let window = try await panelWindow(pid)
+    let window = try await panelWindow(pid, identifier: identifier)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let scale = CGFloat(filter.pointPixelScale)
     let width = (filter.contentRect.width * scale).rounded(.up)
@@ -99,34 +134,54 @@ private func capturePanel(pid: pid_t, executable: URL, destination: URL) async t
     configuration.capturesAudio = false
     configuration.includeChildWindows = false
     configuration.ignoreShadowsSingleWindow = true
-    let image = try await SCScreenshotManager.captureImage(
-        contentFilter: filter, configuration: configuration
-    )
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(4)
+    var image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    if let fixture {
+        while try !fixture.isVisible(in: image) {
+            guard clock.now < deadline else { throw Unavailable.state }
+            try await Task.sleep(for: .milliseconds(100))
+            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        }
+    }
     guard hasInteriorDetail(image) else { throw Unavailable.content }
 
     guard CGPreflightScreenCaptureAccess() else { throw Unavailable.permission }
-    let currentWindow = try await panelWindow(pid)
+    let currentWindow = try await panelWindow(pid, identifier: identifier)
     guard currentWindow.windowID == window.windowID,
-          panelLaunchDate(pid, executable: executable) == launched
+          panelLaunchDate(pid, executable: executable, identifier: identifier) == launched
     else { throw Unavailable.changed }
     guard let encoder = CGImageDestinationCreateWithURL(
         destination as CFURL, UTType.png.identifier as CFString, 1, nil
     ) else { throw Unavailable.encode }
     CGImageDestinationAddImage(encoder, image, nil)
     guard CGImageDestinationFinalize(encoder) else { throw Unavailable.encode }
+    return fixture.map {
+        FixtureCapture(windowId: window.windowID, width: image.width, height: image.height, scene: $0)
+    }
 }
 
 do {
     guard ProcessInfo.processInfo.environment["FREELY_CI_RUNNER_ENVIRONMENT"] == "github-hosted"
     else { throw Unavailable.runner }
-    guard CommandLine.arguments.count == 4,
-          let pid = pid_t(CommandLine.arguments[1]), pid > 0
+    var args = Array(CommandLine.arguments.dropFirst())
+    let fixture: FixtureScene?
+    if args.count == 5, args[0] == "--preview-fixture", let requested = FixtureScene(rawValue: args[1]) {
+        fixture = requested
+        args.removeFirst(2)
+    } else {
+        fixture = nil
+    }
+    guard args.count == 3, let pid = pid_t(args[0]), pid > 0
     else { throw Unavailable.arguments }
-    let executable = URL(fileURLWithPath: CommandLine.arguments[2])
+    let executable = URL(fileURLWithPath: args[1])
         .resolvingSymlinksInPath().standardizedFileURL
-    let destination = URL(fileURLWithPath: CommandLine.arguments[3])
+    let destination = URL(fileURLWithPath: args[2])
     _ = alarm(15)
-    try await capturePanel(pid: pid, executable: executable, destination: destination)
+    if let receipt = try await capturePanel(pid: pid, executable: executable, destination: destination, fixture: fixture) {
+        let data = try JSONEncoder().encode(receipt)
+        print(String(decoding: data, as: UTF8.self))
+    }
     _ = alarm(0)
 } catch let unavailable as Unavailable {
     FileHandle.standardError.write(Data((unavailable.rawValue + "\n").utf8))

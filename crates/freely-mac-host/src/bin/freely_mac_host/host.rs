@@ -252,6 +252,13 @@ impl Host {
             panel_exit: self.panel_exit.clone(),
             session_pid: self.session.as_ref().map(|session| session.process.pid()),
             session_exit: self.session_exit.clone(),
+            #[cfg(not(feature = "desktop-release"))]
+            preview_evidence: freely_mac_host::local::preview_evidence_id().map(|run_id| {
+                freely_mac_host::local::PreviewEvidenceStatus {
+                    run_id,
+                    capture_ready: self.session_snapshot.capture_ready,
+                }
+            }),
             hidden_idle: self.hidden_idle_attempt.filter(|proof| {
                 proof.acknowledged_monotonic_ns.is_some()
                     && !self.desired_visible

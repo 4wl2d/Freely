@@ -33,6 +33,20 @@ pub const APPLICATION_NAME: &str = if DESKTOP_RELEASE {
     "Freely Rust Preview"
 };
 
+pub const PREVIEW_EVIDENCE_ID_ENV: &str = "FREELY_PREVIEW_EVIDENCE_ID";
+
+pub fn preview_evidence_id() -> Option<String> {
+    if DESKTOP_RELEASE
+        || !std::env::var_os("FREELY_PREVIEW_FIXTURE")
+            .is_some_and(|path| Path::new(&path).is_absolute())
+    {
+        return None;
+    }
+    std::env::var(PREVIEW_EVIDENCE_ID_ENV)
+        .ok()
+        .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 pub fn application_directory() -> Result<PathBuf, PreferencesError> {
     if DESKTOP_RELEASE {
         DesktopSettingsStore::default_directory()
@@ -120,6 +134,9 @@ pub struct HostStatus {
     pub panel_exit: Option<PanelExit>,
     pub session_pid: Option<u32>,
     pub session_exit: Option<ProcessExit>,
+    #[cfg(not(feature = "desktop-release"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_evidence: Option<PreviewEvidenceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_idle: Option<HiddenIdleProof>,
     pub hotkeys: Vec<HotkeyStatus>,
@@ -139,6 +156,13 @@ pub struct HostStatus {
     pub generation_status: String,
     pub passive: Option<PassiveFocusReport>,
     pub error: Option<String>,
+}
+
+#[cfg(not(feature = "desktop-release"))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PreviewEvidenceStatus {
+    pub run_id: String,
+    pub capture_ready: bool,
 }
 
 pub fn runtime_directory() -> io::Result<PathBuf> {

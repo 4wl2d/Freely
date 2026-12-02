@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
+import secrets
 import signal
 import subprocess
 import sys
@@ -23,6 +25,7 @@ RUSSIAN = "com.apple.keylayout.Russian"
 HELPERS = Path("Contents/Helpers")
 DRAFT = "draft"
 DRAFT_KEYS = (2, 15, 0, 3, 17)
+PREVIEW_EVIDENCE_ID = "FREELY_PREVIEW_EVIDENCE_ID"
 
 
 class CheckError(RuntimeError):
@@ -94,6 +97,7 @@ class Preview:
         self.panel_exe = executable(app / HELPERS / "FreelyPanel.app")
         self.session_exe = executable(app / HELPERS / "FreelySession.app")
         self.fixture = fixture
+        self.evidence_id = None
 
     def cli(self, action, *values, env=None, timeout=6):
         return json.loads(command(self.exe, "--" + action, *values, env=env, timeout=timeout))
@@ -104,15 +108,28 @@ class Preview:
     def status(self):
         status = self.cli("status")
         require(status.get("host_pid") == self.host, "Preview host PID changed unexpectedly")
+        if self.evidence_id is not None:
+            require((status.get("preview_evidence") or {}).get("run_id") == self.evidence_id,
+                    "Fixture host identity changed")
         return status
 
-    def launch(self):
+    def launch(self, evidence_id=None):
         require(not process_snapshot(self.app), "An existing Freely process would interfere with this run")
         env = os.environ.copy()
         env.pop("FREELY_PREVIEW_FIXTURE", None)
+        env.pop(PREVIEW_EVIDENCE_ID, None)
         if self.fixture:
             env["FREELY_PREVIEW_FIXTURE"] = str(self.fixture)
+        if evidence_id is not None:
+            env[PREVIEW_EVIDENCE_ID] = evidence_id
         status = self.cli("show", env=env)
+        if evidence_id is not None:
+            require(isinstance(status, dict) and (status.get("preview_evidence") or {}).get("run_id") == evidence_id,
+                    "The launched preview did not acknowledge the isolated evidence fixture")
+            require(any(p["pid"] == status["host_pid"] and Path(p["image"]) == self.host_exe
+                        for p in process_snapshot(self.app)),
+                    "The fixture host executable did not match the preview bundle")
+        self.evidence_id = evidence_id
         self.host = status["host_pid"]
 
     def visible(self, previous_pid=None):
@@ -656,6 +673,86 @@ def end_session(preview):
     )
 
 
+def fixture_snapshot_inputs(app, output):
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "Use a disposable GitHub-hosted macOS login for the fixture snapshots")
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    require(Path.home().resolve() == home, "Use the logged-in QA user's home")
+    profile = home / "Library/Application Support/Freely"
+    for path in (profile / "preferences.json", profile / "Desktop/settings.json"):
+        require(not path.exists() and not path.is_symlink(), "A Freely preferences file already exists")
+    expected = [(app, "local.freely.rust-preview")]
+    expected.extend((app / HELPERS / f"Freely{role.title()}.app", f"local.freely.rust-preview.{role}")
+                    for role in ("host", "panel", "session"))
+    for bundle, identifier in expected:
+        with (bundle / "Contents/Info.plist").open("rb") as stream:
+            require(plistlib.load(stream)["CFBundleIdentifier"] == identifier, "Expected the Preview package")
+    images = output.with_name(output.stem + "-fixture-snapshots")
+    images.mkdir(mode=0o700)
+    images = images.resolve()
+    fixture = images / "synthetic-pcm"
+    fixture.mkdir(mode=0o700)
+    silence = bytes(16_000 * 4 * 2)
+    for source in ("local", "remote"):
+        (fixture / f"{source}.f32").write_bytes(silence)
+    return fixture, images
+
+
+def verify_fixture_windows(preview, evidence, images):
+    require(preview.evidence_id is not None, "Expected the acknowledged fixture preview")
+    preview.cli("start")
+    try:
+        running = wait_for(
+            preview.status, lambda s: (
+                s["session_status"] == "Running" and s["session_pid"] and s["preview_evidence"]["capture_ready"]
+            ),
+            60, "running fixture meeting",
+        )
+        session = running["session_pid"]
+        evidence["session_pid"] = session
+        evidence["frames"] = {}
+
+        def take(scene, predicate):
+            snapshot = wait_for(
+                preview.status, lambda s: s["visible"] and s["session_pid"] == session and predicate(s),
+                12, f"visible fixture {scene}",
+            )
+            panel = snapshot["panel_pid"]
+            require(panel and preview.owned_panel(panel) and not snapshot["display_share"]["active"],
+                    "The fixture panel could not be authenticated for capture")
+            png = images / f"{scene}.png"
+            env = os.environ.copy()
+            env["FREELY_CI_RUNNER_ENVIRONMENT"] = "github-hosted"
+            result = json.loads(command(
+                "/usr/bin/swift", ROOT / "script/capture_macos_ci_window.swift",
+                "--preview-fixture", scene, str(panel), preview.panel_exe, png,
+                env=env, timeout=30,
+            ))
+            after = preview.status()
+            require(after["visible"] and not after["display_share"]["active"] and predicate(after)
+                    and all(after[key] == snapshot[key] for key in ("revision", "panel_pid", "session_pid"))
+                    and preview.owned_panel(panel),
+                    "The fixture panel or session state changed during capture")
+            require(result.get("scene") == scene and result.get("windowId", 0) > 0,
+                    "The capture did not identify the requested fixture window")
+            with png.open("rb") as stream:
+                result["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            evidence["frames"][scene] = {**result, "path": str(png), "panel_pid": panel,
+                                         "revision": snapshot["revision"]}
+
+        take("meeting", lambda s: s["preview_evidence"]["capture_ready"] and not s["session_error"])
+        preview.cli("ask", "How should the fictional team organize its fixture data?")
+        take("answer", lambda s: s["generation_status"] == "Completed" and not s["session_error"])
+        (preview.fixture / "network-error").touch(exist_ok=False)
+        preview.cli("ask", "What is the preview connection test?")
+        take("connection-error",
+             lambda s: "connection was interrupted" in (s["session_error"] or "").lower())
+    finally:
+        stopped = end_session(preview)
+        exit_status = stopped["session_exit"]
+        require(exit_status and exit_status["code"] == 0, "Fixture session did not end cleanly")
+
+
 def surfaces(preview, menu_owner):
     pids = [info["pid"] for info in process_snapshot(preview.app)]
     require(preview.host in pids, "Missing Preview host while observing surfaces")
@@ -849,7 +946,8 @@ def main():
     parser.add_argument("--fixture", type=Path, default=ROOT / ".cache/redesign-soak-corpus")
     parser.add_argument("--enable-hotkeys", action="store_true", help="explicitly enable hotkeys and request macOS permission")
     parser.add_argument("--suite",
-                        choices=("all", "memory", "session", "desktop", "recovery", "startup", "privacy"),
+                        choices=("all", "memory", "session", "desktop", "recovery", "startup", "privacy",
+                                 "fixture-snapshots"),
                         default="all")
     args = parser.parse_args()
     app = args.app.resolve(strict=True)
@@ -861,6 +959,14 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.output.exists():
         parser.error("--output must be a new results file")
+    fixture_images = None
+    if args.suite == "fixture-snapshots":
+        os.umask(0o077)
+        try:
+            require(not args.output.is_symlink(), "Expected a new private results file")
+            fixture, fixture_images = fixture_snapshot_inputs(app, args.output.resolve())
+        except (CheckError, OSError, ValueError) as error:
+            parser.error(str(error))
     probe = args.output.with_name(args.output.stem + "-desktop-probe")
     report = {
         "schema": 2,
@@ -894,7 +1000,8 @@ def main():
     def prepare(evidence):
         evidence["sha256"] = package_evidence(app)
         evidence["os"] = command("/usr/bin/sw_vers", "-productVersion")
-        compile_probe(probe)
+        if fixture_images is None:
+            compile_probe(probe)
 
     if not check("signed_package", prepare):
         return 1
@@ -945,8 +1052,14 @@ def main():
             check("launchservices_open_and_reopen", lambda e: verify_launchservices(preview, e))
             sample_path = args.output.with_name(args.output.stem + "-hidden-host-sample.txt")
             check("hidden_host_without_appkit", lambda e: verify_hidden_images(preview, e, sample_path))
-        elif not check("launch", lambda e: (preview.launch(), e.update(status=preview.visible()))):
+        elif not check("launch", lambda e: (
+            preview.launch(secrets.token_hex(16) if fixture_images is not None else None),
+            e.update(status=preview.visible()),
+        )):
             return 1
+
+        if fixture_images is not None:
+            check("native_fixture_windows", lambda e: verify_fixture_windows(preview, e, fixture_images))
 
         if args.suite in ("all", "desktop", "privacy"):
             preflight = preview.desktop("preflight")
