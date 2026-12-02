@@ -4,6 +4,8 @@
 
 mod client;
 mod frames;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_owner;
 mod owner;
 #[cfg(test)]
 mod tests;

@@ -43,6 +43,21 @@ impl PlanParent {
     /// Ad-hoc QA signatures cannot authorize the eventual credential owner.
     pub fn authenticate(inherited: OwnedFd) -> io::Result<(Self, UnixStream)> {
         let channel = private_channel(inherited)?;
+        Ok((Self::verify_host()?, channel))
+    }
+
+    /// Adopt the data endpoint and the independent host-owned End endpoint.
+    /// Both become close-on-exec before any Security framework operation.
+    pub fn authenticate_with_end(
+        data: OwnedFd,
+        end: OwnedFd,
+    ) -> io::Result<(Self, UnixStream, UnixStream)> {
+        let data = private_channel(data)?;
+        let end = private_channel(end)?;
+        Ok((Self::verify_host()?, data, end))
+    }
+
+    fn verify_host() -> io::Result<Self> {
         let parent = ParentProcess::current()?;
         let session = std::env::current_exe()?.canonicalize()?;
         let host_app = host_app_for_session(&session).ok_or_else(denied)?;
@@ -59,7 +74,7 @@ impl PlanParent {
             requirement: installed_host_requirement(&host_app)?,
         };
         identity.check_current()?;
-        Ok((identity, channel))
+        Ok(identity)
     }
 
     pub fn check_current(&self) -> io::Result<()> {
