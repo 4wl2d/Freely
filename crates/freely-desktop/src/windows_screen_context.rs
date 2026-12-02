@@ -96,7 +96,7 @@ type CaptureFuture<'a> =
 
 trait ScreenSource: Send + Sync {
     fn is_available(&self) -> bool;
-    fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_>;
+    fn capture(&self, crop: Option<ScreenCrop>, admitted: ImageAdmission) -> CaptureFuture<'_>;
     fn image_admission(&self) -> Option<ImageAdmission> {
         None
     }
@@ -107,8 +107,8 @@ impl ScreenSource for WindowsScreenSource {
         WindowsScreenSource::is_available(self)
     }
 
-    fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
-        Box::pin(self.capture_still(crop))
+    fn capture(&self, crop: Option<ScreenCrop>, admitted: ImageAdmission) -> CaptureFuture<'_> {
+        Box::pin(self.capture_still_while(crop, move || admitted()))
     }
 }
 
@@ -122,7 +122,7 @@ impl ScreenSource for ReviewedSource {
         (self.available)()
     }
 
-    fn capture(&self, _crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
+    fn capture(&self, _crop: Option<ScreenCrop>, _admitted: ImageAdmission) -> CaptureFuture<'_> {
         Box::pin(async { Err(ScreenCaptureError::SourceUnavailable) })
     }
 
@@ -141,8 +141,14 @@ struct Selection {
 }
 
 impl Selection {
-    async fn capture(&self) -> Result<(ScreenSize, png::EncodedFrame), ScreenContextError> {
-        let frame = self.source.capture(self.crop).await?;
+    async fn capture(
+        &self,
+        admitted: ImageAdmission,
+    ) -> Result<(ScreenSize, png::EncodedFrame), ScreenContextError> {
+        let frame = self
+            .source
+            .capture(self.crop, Arc::clone(&admitted))
+            .await?;
         if self
             .crop
             .is_some_and(|crop| frame.size.width != crop.width || frame.size.height != crop.height)
@@ -150,7 +156,11 @@ impl Selection {
             return Err(ScreenCaptureError::InvalidFrame.into());
         }
         let source_size = self.crop.map_or(frame.size, |crop| crop.preview_size);
-        Ok((source_size, png::encode(frame).await?))
+        let encoded = png::encode(frame).await?;
+        if !admitted() {
+            return Err(ScreenContextError::Stale);
+        }
+        Ok((source_size, encoded))
     }
 }
 
@@ -276,7 +286,12 @@ impl WindowsScreenContext {
             (selection, state.revision)
         };
         let _lease = PreviewLease { context: self, id };
-        let (source_size, encoded) = self.await_current(revision, selection.capture()).await?;
+        let (source_size, encoded) = self
+            .await_current(
+                revision,
+                selection.capture(self.capture_admission(revision)),
+            )
+            .await?;
         let frame = ScreenPreview {
             id,
             recipient,
@@ -486,7 +501,12 @@ impl WindowsScreenContext {
             let frame = preview.frame;
             (frame.png.to_vec(), frame.width, frame.height)
         } else {
-            let (_, encoded) = self.await_current(revision, selection.capture()).await?;
+            let (_, encoded) = self
+                .await_current(
+                    revision,
+                    selection.capture(self.capture_admission(revision)),
+                )
+                .await?;
             (encoded.png, encoded.width, encoded.height)
         };
         let captured = CapturedVisualFrame {
@@ -499,6 +519,11 @@ impl WindowsScreenContext {
             return Err(ScreenContextError::Stale);
         }
         Ok(captured)
+    }
+
+    fn capture_admission(&self, revision: u64) -> ImageAdmission {
+        let revisions = self.revisions.subscribe();
+        Arc::new(move || *revisions.borrow() == revision)
     }
 
     async fn await_current<T>(
@@ -696,6 +721,7 @@ mod tests {
         calls: AtomicUsize,
         closed: AtomicBool,
         stalled: AtomicBool,
+        worker_admission: Mutex<Option<ImageAdmission>>,
     }
 
     impl ScreenSource for FixtureSource {
@@ -703,10 +729,14 @@ mod tests {
             !self.closed.load(Ordering::Acquire)
         }
 
-        fn capture(&self, crop: Option<ScreenCrop>) -> CaptureFuture<'_> {
+        fn capture(&self, crop: Option<ScreenCrop>, admitted: ImageAdmission) -> CaptureFuture<'_> {
             Box::pin(async move {
+                if !admitted() {
+                    return Err(ScreenCaptureError::Cancelled);
+                }
                 let marker = self.calls.fetch_add(1, Ordering::AcqRel) as u8;
                 if self.stalled.load(Ordering::Acquire) {
+                    *self.worker_admission.lock() = Some(admitted);
                     return future::pending().await;
                 }
                 let size = crop.map_or(
@@ -911,7 +941,12 @@ mod tests {
             _ = &mut pending => panic!("fixture should wait for revocation"),
             _ = future::ready(()) => {}
         }
+        let worker_admission = source.worker_admission.lock().take().unwrap();
+        assert!(worker_admission());
         context.clear();
+        // The native worker sees revocation even before the outer future
+        // has been polled again and dropped its cancellation guard.
+        assert!(!worker_admission());
         assert_eq!(pending.await.unwrap_err(), ScreenContextError::Stale);
         assert!(!context.is_current(&fresh));
     }
