@@ -644,6 +644,7 @@ impl Host {
             }
             ShellAction::Start => self.start(),
             ShellAction::End => self.end(),
+            ShellAction::ConfirmEnd if self.start_pending() => self.end(),
             ShellAction::ConfirmEnd => {
                 if DESKTOP_RELEASE
                     && self
@@ -656,10 +657,11 @@ impl Host {
                 }
             }
             ShellAction::ToggleSession => {
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| !session.end_requested)
+                if self.start_pending()
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.end_requested)
                 {
                     self.end();
                 } else {
@@ -1002,7 +1004,12 @@ impl Host {
         }
     }
 
+    fn start_pending(&self) -> bool {
+        self.start_session && self.session.is_none()
+    }
+
     fn end(&mut self) {
+        let cancelled_start = self.start_pending();
         if let Some(owner) = &mut self.plan_owner {
             owner.end();
         }
@@ -1016,6 +1023,10 @@ impl Host {
         if let Some(session) = &mut self.session {
             session.request_end();
             session.startup_context = MeetingStartContext::default();
+        } else if cancelled_start {
+            // Return the original preparation panel to its idle controls.
+            self.session_snapshot = idle_snapshot("Idle");
+            self.session_changed = true;
         }
     }
 
@@ -2249,23 +2260,36 @@ impl Host {
             return;
         }
         self.plan_launching = None;
-        if !self.start_session
-            || self
+        let current = !self.quitting
+            && self.start_pending()
+            && self
                 .startup_plan
                 .as_ref()
-                .is_none_or(|scope| scope.lease != lease)
-            || self
+                .is_some_and(|scope| scope.lease == lease);
+        let admit = current
+            && self
                 .plan_startup_until
-                .is_none_or(|until| Instant::now() >= until)
-        {
-            return;
+                .is_some_and(|until| Instant::now() < until);
+        if current && !admit {
+            self.fail_plan("ChatGPT Plan did not become ready in time.");
         }
-        match launched.and_then(|mut owner| {
-            owner.initialize()?;
-            Ok(owner)
-        }) {
-            Ok(owner) => self.plan_owner = Some(owner),
-            Err(_) => self.fail_plan("Could not authenticate the installed ChatGPT Plan owner."),
+        match launched {
+            Ok(mut owner) => {
+                let initialized = if admit {
+                    owner.initialize()
+                } else {
+                    owner.end();
+                    Ok(())
+                };
+                self.plan_owner = Some(owner);
+                if initialized.is_err() {
+                    self.fail_plan("Could not authenticate the installed ChatGPT Plan owner.");
+                }
+            }
+            Err(_) if admit => {
+                self.fail_plan("Could not authenticate the installed ChatGPT Plan owner.")
+            }
+            Err(_) => {}
         }
     }
 
@@ -3017,6 +3041,8 @@ pub fn run() -> io::Result<()> {
             && host.panel.is_none()
             && host.session.is_none()
             && host.chatgpt_setup.is_none()
+            && host.plan_owner.is_none()
+            && host.plan_launching.is_none()
             && host.grok_build_settings_exited()
         {
             return Ok(());

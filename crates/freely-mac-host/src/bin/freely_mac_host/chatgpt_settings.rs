@@ -1,6 +1,8 @@
 use super::{Event, Helper, Host, Role, HIDE_TIMEOUT};
 use freely_mac_host::local::DESKTOP_RELEASE;
-use freely_mac_host::protocol::{ChatGptSettingsCommand, ChatGptSettingsEvent, PanelCommand};
+use freely_mac_host::protocol::{
+    ChatGptSettingsCommand, ChatGptSettingsEvent, PanelCommand, CHATGPT_PLAN_FINISHING,
+};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -59,8 +61,6 @@ impl Host {
             || self.quitting
             || self.start_session
             || self.session.is_some()
-            || self.plan_owner.is_some()
-            || self.plan_launching.is_some()
             || self.shell.display_share() != super::DisplayShare::Inactive
         {
             return None;
@@ -115,6 +115,17 @@ impl Host {
             return;
         }
         panel.last_chatgpt_request = request_id;
+        if self.plan_owner.is_some() || self.plan_launching.is_some() {
+            // This visible panel can retry once the account lease is released.
+            panel.chatgpt_replies.retain(|(id, _)| *id == request_id);
+            self.push_chatgpt_reply(
+                request_id,
+                ChatGptSettingsEvent::Failed {
+                    message: CHATGPT_PLAN_FINISHING.into(),
+                },
+            );
+            return;
+        }
         if self.chatgpt_setup.is_none() {
             match Helper::spawn(
                 &self

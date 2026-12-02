@@ -3,7 +3,7 @@ use crate::preparation::{option, text};
 use crate::Message;
 use freely_mac_host::protocol::{
     ChatGptSettingsCommand as Command, ChatGptSettingsEvent as Event, ChatGptSettingsModel,
-    ChatGptSettingsSelection, MeetingLanguage, PanelEvent,
+    ChatGptSettingsSelection, MeetingLanguage, PanelEvent, CHATGPT_PLAN_FINISHING,
 };
 use freely_storage::ChatGptPlanAnswerSettings;
 use gpui::{
@@ -103,6 +103,7 @@ enum Failure {
     ApprovalRequired,
     RateLimited,
     Unavailable,
+    PlanFinishing,
     Changed,
     Other,
 }
@@ -548,6 +549,7 @@ impl Failure {
             "The selected account or answer route changed. Reload the settings and try again." => {
                 Self::Changed
             }
+            CHATGPT_PLAN_FINISHING => Self::PlanFinishing,
             _ => Self::Other,
         }
     }
@@ -592,6 +594,10 @@ fn notice_label(notice: Notice, language: MeetingLanguage) -> &'static str {
         Notice::Failed(Failure::Unavailable) => tr(
             "The ChatGPT connection or credential store is unavailable.",
             "Подключение ChatGPT или хранилище учётных данных недоступно.",
+        ),
+        Notice::Failed(Failure::PlanFinishing) => tr(
+            "ChatGPT is finishing work from the previous meeting. Refresh accounts in a moment.",
+            "ChatGPT завершает работу с предыдущей встречей. Обновите аккаунты через несколько секунд.",
         ),
         Notice::Failed(Failure::Changed) => tr(
             "The account or answer connection changed. Refresh and retry.",
@@ -787,6 +793,38 @@ mod tests {
 
     fn browser(url: &str) -> Event {
         Event::BrowserAuthorization { url: url.into() }
+    }
+
+    #[test]
+    fn only_the_current_busy_reply_releases_inspect_for_retry() {
+        let mut panel = ChatGptSettingsPanel::default();
+        let Some(PanelEvent::ChatGptSettings {
+            request_id: id,
+            command: Command::Inspect,
+        }) = panel.action(Action::Open)
+        else {
+            panic!("expected the initial inspect request");
+        };
+        let busy = || Event::Failed {
+            message: CHATGPT_PLAN_FINISHING.into(),
+        };
+        assert!(matches!(
+            panel.received(id + 1, busy(), true),
+            Received::Ignored
+        ));
+        assert!(panel.action(Action::Refresh).is_none());
+        assert!(matches!(
+            panel.received(id, busy(), true),
+            Received::Updated
+        ));
+        assert!(matches!(
+            panel.notice,
+            Some(Notice::Failed(Failure::PlanFinishing))
+        ));
+        assert!(matches!(
+            panel.action(Action::Refresh),
+            Some(PanelEvent::ChatGptSettings { request_id, command: Command::Inspect }) if request_id > id
+        ));
     }
 
     #[test]

@@ -65,8 +65,10 @@ pub fn run_inherited(descriptors: &OsStr) -> Result<()> {
     output.set_write_timeout(Some(WRITE_TIMEOUT))?;
     control.set_read_timeout(Some(WRITE_TIMEOUT))?;
     let mut input = BufReader::new(control);
-    let Some(Command::Initialize { scope }) = read_message(&mut input)? else {
-        anyhow::bail!("Plan owner did not receive its private initialization");
+    let scope = match read_message(&mut input)? {
+        Some(Command::Initialize { scope }) => scope,
+        None => return Ok(()),
+        Some(_) => anyhow::bail!("Plan owner did not receive its private initialization"),
     };
     input.get_ref().set_read_timeout(None)?;
     let runtime = tokio::runtime::Builder::new_current_thread()

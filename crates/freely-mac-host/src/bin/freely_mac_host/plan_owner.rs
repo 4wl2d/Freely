@@ -65,6 +65,7 @@ impl Phase {
 pub(in crate::host) struct PlanOwnerProcess {
     scope: Scope,
     phase: Phase,
+    initialization_started: bool,
     control: UnixStream,
     end: Option<UnixStream>,
     data: Option<UnixStream>,
@@ -165,6 +166,7 @@ impl PlanOwnerProcess {
         Ok(Self {
             scope,
             phase: Phase::Starting,
+            initialization_started: false,
             control,
             end: Some(end),
             data: Some(data),
@@ -178,6 +180,14 @@ impl PlanOwnerProcess {
     }
 
     pub(in crate::host) fn initialize(&mut self) -> io::Result<()> {
+        if self.initialization_started || self.end.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid Plan owner initialization",
+            ));
+        }
+        // Once writing starts, retirement still requires the owner's receipt.
+        self.initialization_started = true;
         let initialize = Command::Initialize {
             scope: self.scope.clone(),
         };
@@ -216,10 +226,11 @@ impl PlanOwnerProcess {
             Ok(result) => {
                 self.finished = true;
                 result.and_then(|exit| {
-                    if !self.receipt_failed
-                        && exit.code == Some(0)
-                        && self.phase == Phase::AuthSettled
-                    {
+                    // Without Init the exact process exit is sufficient. It
+                    // may have seen the End socket close before the handshake.
+                    let cancelled = !self.initialization_started && self.phase == Phase::Starting;
+                    let settled = self.phase == Phase::AuthSettled && exit.code == Some(0);
+                    if !self.receipt_failed && (cancelled || settled) {
                         Ok(Some(exit))
                     } else {
                         Err(io::Error::other(
@@ -286,6 +297,10 @@ impl PlanOwnerProcess {
     pub(in crate::host) fn end(&mut self) {
         self.end.take();
         self.data.take();
+        if !self.initialization_started {
+            // Cancel an uninitialized launch without sending a settings scope.
+            let _ = self.control.shutdown(Shutdown::Write);
+        }
     }
 
     pub(in crate::host) fn inference_drained(&self) -> bool {
@@ -355,6 +370,48 @@ mod tests {
                 .unwrap(),
             Phase::Running
         );
+    }
+
+    #[test]
+    fn cancelling_before_init_closes_control_but_still_waits_for_the_child() {
+        use std::io::Read;
+
+        let (control, mut helper) = UnixStream::pair().unwrap();
+        helper
+            .set_read_timeout(Some(CONTROL_WRITE_TIMEOUT))
+            .unwrap();
+        let (report, replies) = mpsc::sync_channel(1);
+        let (reaped, exit) = mpsc::sync_channel(1);
+        let (end, _end_peer) = UnixStream::pair().unwrap();
+        let mut owner = PlanOwnerProcess {
+            scope: scope(),
+            phase: Phase::Starting,
+            initialization_started: false,
+            control,
+            end: Some(end),
+            data: None,
+            replies,
+            exit,
+            control_drained: false,
+            receipt_failed: false,
+            headless_verified: false,
+            finished: false,
+        };
+        owner.end();
+        assert_eq!(helper.read(&mut [0; 1]).unwrap(), 0);
+        assert!(owner.initialize().is_err());
+        drop(report);
+        assert!(owner.poll().unwrap().is_none());
+        assert!(!owner.finished());
+        reaped
+            .send(Ok(ProcessExit {
+                pid: 123,
+                code: Some(1),
+                signal: None,
+            }))
+            .unwrap();
+        assert_eq!(owner.poll().unwrap().unwrap().pid, 123);
+        assert!(owner.finished());
     }
 
     #[test]

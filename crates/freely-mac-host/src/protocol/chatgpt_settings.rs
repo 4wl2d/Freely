@@ -2,6 +2,8 @@ use freely_storage::CustomAnswerSettings;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub const CHATGPT_PLAN_FINISHING: &str = "ChatGPT Plan is still finishing the previous meeting.";
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatGptSettingsCommand {

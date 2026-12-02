@@ -13,7 +13,7 @@ use crate::welcome::SetupPage;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingStart,
-    MeetingSystemAudio,
+    MeetingSystemAudio, ShellAction,
 };
 use freely_platform_mac::audio_capture::{
     default_input_device_id, list_audio_applications, list_microphones, AudioApplication,
@@ -494,6 +494,20 @@ pub(super) fn render(
                     false,
                     GrokBuildSettingsAction::Open,
                 )))
+                .when(prep.submitting && !view.cloud_speech.awaiting_consent(), |actions| {
+                    actions.child(
+                        option("cancel-prepared-meeting", tr("Cancel start", "Отменить запуск"), false)
+                            .on_click(cx.listener(|view, _, _, _| {
+                                let _ = view.send.send(Message::Action(ShellAction::End));
+                            }))
+                            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                                if !event.is_held && activates_model_control(event) {
+                                    cx.stop_propagation();
+                                    let _ = view.send.send(Message::Action(ShellAction::End));
+                                }
+                            })),
+                    )
+                })
                 .child(if prep.can_start(view.cloud_speech.saved.is_some()) && !view.answer_settings_require_reload() && !view.cloud_speech.blocks_start() && !view.meeting_context.blocks_start() {
                     let label = tr("Start meeting", "Начать встречу");
                     option("start-prepared-meeting", label, true)
