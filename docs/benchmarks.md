@@ -303,6 +303,8 @@ Five supplemental system-voice framework fixtures produced TDT WER 25.27% and ex
 
 On December 1, the Rust `ami-heldout` replay at revision `25ed97cce09fa7317c54adafb9fd19cb7f1aff99` met the 24% English regression threshold on the same frozen AMI EN2001a remote source. The verified Core ML Parakeet TDT v3 model (`7dd20fe6b1797d35f5e3307e8b1732d9a178edfe`) processed 300 s and 15,000 frames per source on the Mac listed above. The whole-source [endpoint scorer](../Benchmarks/STT/endpoint_analyze.py) counted 210 errors over 894 remote reference words (23.49%) and 14 over 28 microphone reference words (50.00%). The executable SHA-256 is `73bc3102aa231a9521c9822f583c7cc4d0871acf6a51dc7d676b506fe9b32c19`. The unpaced direct Core ML replay covers this accuracy regression. Installed-app recognition, other languages and visible latency require separate evidence.
 
+The December 2 run on `162c1bd` reproduced 210 errors across 894 remote reference words, for 23.49% WER. The local channel had 14 errors across 28 words. Cargo confirmed the exact replay executable hash and the model check verified all 21 files. The raw hypotheses were rescored independently. [Result and input digests](../Benchmarks/results/macos-parakeet-ami-heldout-162c1bd.json)
+
 Use the opt-in `ami-heldout-paced` mode of the same benchmark binary for direct Core ML component timing. Use the exact verified model and paired AMI cache and a fresh output directory.
 
 ```sh
