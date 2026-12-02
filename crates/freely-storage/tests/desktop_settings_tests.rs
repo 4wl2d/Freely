@@ -4,8 +4,8 @@ use freely_storage::{
     CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopLocalSpeechModel,
     DesktopSettings, DesktopSettingsStore, GrokBuildAnswerSettings, InterfaceLanguage,
     LocalAnswerProfile, LocalAnswerSettings, MeetingContextPreset, PreferencesError,
-    SystemAudioScope, UserProfile, DEFAULT_TEXT_SIZE_PERCENT, DESKTOP_SETTINGS_FORMAT,
-    DESKTOP_SETTINGS_SCHEMA_VERSION,
+    SystemAudioScope, UserProfile, WindowsPanelPosition, DEFAULT_TEXT_SIZE_PERCENT,
+    DESKTOP_SETTINGS_FORMAT, DESKTOP_SETTINGS_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,31 @@ fn desktop_revision_binds_to_the_committed_bytes_of_the_parsed_snapshot() {
     let (loaded, new_revision) = store.read_with_revision().unwrap();
     assert_eq!(loaded, changed);
     assert_ne!(revision, new_revision);
+}
+
+#[test]
+fn windows_panel_position_does_not_create_or_change_the_meeting_settings_revision() {
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    assert_eq!(store.read_windows_panel_position().unwrap(), None);
+
+    let position = WindowsPanelPosition { x: -1100, y: 210 };
+    store.save_windows_panel_position(position).unwrap();
+    assert_eq!(store.read_with_revision().unwrap().1, None);
+    assert_eq!(store.read_windows_panel_position().unwrap(), Some(position));
+
+    store
+        .open_writer()
+        .unwrap()
+        .save(&DesktopSettings::default())
+        .unwrap();
+    let existing = store.read_with_revision().unwrap();
+    let moved = WindowsPanelPosition { x: 140, y: -300 };
+    store.save_windows_panel_position(moved).unwrap();
+
+    let reopened = DesktopSettingsStore::new(root.path());
+    assert_eq!(reopened.read_windows_panel_position().unwrap(), Some(moved));
+    assert_eq!(reopened.read_with_revision().unwrap(), existing);
 }
 
 #[test]

@@ -28,6 +28,16 @@ pub const TEXT_SIZE_PERCENT_CHOICES: [u8; 5] = [DEFAULT_TEXT_SIZE_PERCENT, 125, 
 const SETTINGS_FILE: &str = "settings.json";
 const SETTINGS_STAGING_FILE: &str = ".settings.json.tmp";
 const SETTINGS_LOCK_FILE: &str = ".settings.lock";
+pub(crate) const WINDOWS_PANEL_POSITION_FILE: &str = "windows-panel-position-v1.json";
+pub(crate) const WINDOWS_PANEL_POSITION_STAGING: &str = ".windows-panel-position-v1.tmp";
+
+/// Compact-panel origin in the Windows virtual desktop coordinate space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsPanelPosition {
+    pub x: i32,
+    pub y: i32,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterfaceLanguage {
@@ -467,6 +477,34 @@ impl DesktopSettingsStore {
 
     pub fn file_path(&self) -> &Path {
         &self.file_path
+    }
+
+    pub fn read_windows_panel_position(
+        &self,
+    ) -> Result<Option<WindowsPanelPosition>, PreferencesError> {
+        read_configuration(&self.directory.join(WINDOWS_PANEL_POSITION_FILE))?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|_| PreferencesError::CorruptConfiguration)
+            })
+            .transpose()
+    }
+
+    /// The Windows display owner serializes these writes. The separate file
+    /// keeps panel movement independent of the meeting's settings revision.
+    pub fn save_windows_panel_position(
+        &self,
+        position: WindowsPanelPosition,
+    ) -> Result<(), PreferencesError> {
+        create_private_dir(&self.directory)?;
+        let staging = self.directory.join(WINDOWS_PANEL_POSITION_STAGING);
+        remove_file_if_present(&staging)?;
+        let data =
+            serde_json::to_vec(&position).map_err(|_| PreferencesError::InvalidConfiguration)?;
+        replace_private_file(
+            &self.directory.join(WINDOWS_PANEL_POSITION_FILE),
+            &staging,
+            &data,
+        )
     }
 
     /// Readers may inspect the last committed document while the host writes.

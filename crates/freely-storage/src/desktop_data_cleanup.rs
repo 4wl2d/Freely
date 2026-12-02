@@ -1,3 +1,4 @@
+use crate::desktop_settings::{WINDOWS_PANEL_POSITION_FILE, WINDOWS_PANEL_POSITION_STAGING};
 use crate::PreferencesError;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata};
@@ -20,6 +21,8 @@ const ROOT_FILES: &[&str] = &[
     ".settings.json.tmp",
     "display-share.json",
     "display-share-control-v1",
+    WINDOWS_PANEL_POSITION_FILE,
+    WINDOWS_PANEL_POSITION_STAGING,
 ];
 
 /// Checks the Desktop path before the caller acquires the platform owner lease.
@@ -450,6 +453,8 @@ mod tests {
             "ChatGptPlan/36d93a35-0789-4ce7-aeae-655dd68b6ec6.staging",
             "display-share.json",
             "display-share-control-v1",
+            WINDOWS_PANEL_POSITION_FILE,
+            WINDOWS_PANEL_POSITION_STAGING,
             ".display-share-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
             ".display-share-control-v1-0123456789abcdef0123456789abcdef.tmp",
         ];

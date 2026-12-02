@@ -4,6 +4,7 @@ mod backdrop;
 mod capture;
 mod chatgpt_settings;
 mod close_trace;
+mod compact_position;
 mod context_settings;
 mod contrast;
 mod data_cleanup;
@@ -47,7 +48,7 @@ use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
     DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareMode,
-    DisplayShareStore, InterfaceLanguage, PreferencesError, SystemAudioScope,
+    DisplayShareStore, InterfaceLanguage, PreferencesError, SystemAudioScope, WindowsPanelPosition,
 };
 use freely_stt::ModelInstallError;
 use gpui::{
@@ -343,8 +344,10 @@ fn run(
         };
         let handle = match cx.open_window(options, |window, cx| {
             let handle = Window::window_handle(window);
-            let privacy =
-                privacy.map(|privacy| DisplayShareOwner::attach(window, privacy, recovery));
+            let (position_events, positions) = tokio::sync::mpsc::channel(8);
+            let privacy = privacy.map(|privacy| {
+                DisplayShareOwner::attach(window, privacy, recovery, position_events)
+            });
             let view = cx.new(|cx| SetupWindow::new(desktop, handle, privacy, cx));
             view.update(cx, |view, cx| {
                 if close_trace::is_active() {
@@ -353,6 +356,7 @@ fn run(
                 }
                 display_share_owner::listen(requests, keys, cx);
                 contrast::observe(window, cx);
+                compact_position::observe(window, cx, positions);
                 view.translucent_backdrop = backdrop::supports_translucency(window);
                 view.accessibility = accessibility::Bridge::attach(window, cx);
             });
@@ -803,6 +807,7 @@ mod plan_start_tests {
 struct Desktop {
     settings_store: DesktopSettingsStore,
     settings: DesktopSettings,
+    compact_position: Option<WindowsPanelPosition>,
     welcome_language: Option<InterfaceLanguage>,
     runtime: Handle,
     pending_settings: PendingSettingsWork,
@@ -825,12 +830,14 @@ impl Desktop {
         let model_root = directory.join("Models");
         let settings_store = DesktopSettingsStore::new(directory);
         let (settings, revision) = settings_store.read_with_revision()?;
+        let compact_position = settings_store.read_windows_panel_position().ok().flatten();
         // Earlier Windows builds saved configuration without setting onboarding_completed.
         let welcome_language = revision.is_none().then_some(settings.interface_language);
         let local_model = LocalModelPreparation::new(settings.local_speech.clone(), &model_root);
         Ok(Self {
             settings_store,
             settings,
+            compact_position,
             welcome_language,
             runtime,
             pending_settings,
@@ -1771,7 +1778,7 @@ impl SetupWindow {
             owner.note_meeting_started();
         }
         self.remember_expanded_size(window);
-        resize_to_compact(window, text_scale::factor(cx));
+        resize_to_compact(window, cx);
         if let Some(receiver) = receiver {
             self.listen_hint_registration(receiver, cx);
         }
@@ -1882,7 +1889,7 @@ impl SetupWindow {
                 question.input.update(cx, TextField::deactivate_tsf);
             }
             self.remember_expanded_size(window);
-            resize_to_compact(window, text_scale::factor(cx));
+            resize_to_compact(window, cx);
             cx.notify();
         }
     }
@@ -2158,7 +2165,7 @@ impl SetupWindow {
                 active.confirm_end = false;
                 desktop.close_after_stop = None;
                 if active.is_compact() {
-                    resize_to_compact(window, text_scale::factor(cx));
+                    resize_to_compact(window, cx);
                 }
                 cx.notify();
             }
@@ -2301,7 +2308,7 @@ impl SetupWindow {
     }
 }
 
-fn resize_to_compact(window: &mut Window, text_scale: f32) {
+fn resize_to_compact(window: &mut Window, cx: &Context<SetupWindow>) {
     if window.is_maximized() {
         // GPUI's Windows zoom API only maximizes. Queue restore before the resize.
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
@@ -2311,7 +2318,11 @@ fn resize_to_compact(window: &mut Window, text_scale: f32) {
             }
         }
     }
-    window.resize(size(COMPACT_SIZE.width, COMPACT_SIZE.height * text_scale));
+    window.resize(size(
+        COMPACT_SIZE.width,
+        COMPACT_SIZE.height * text_scale::factor(cx),
+    ));
+    compact_position::restore(window, cx);
 }
 
 fn format_summary(period: freely_core::MeetingPeriod, answer: &str, markdown: bool) -> String {

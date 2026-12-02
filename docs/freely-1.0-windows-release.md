@@ -366,6 +366,16 @@ the guest for installation, native process and worker IPC, credential storage an
 Verify rendering, physical-device capture and latency on a Windows 11 client
 with working Direct3D. Record x64 emulation on ARM separately from native x64.
 
+### Compact panel position
+
+On native Windows with two monitors at different DPI, drag the compact
+meeting panel by its title bar to the secondary monitor. Expand and collapse
+the panel, then restart Freely and start another meeting. Verify the saved
+position on the secondary monitor. With another app in the foreground,
+disconnect that monitor and check the compact panel remains in a visible work
+area and focus stays with the other app. Repeat the disconnect during the
+full-display lock and confirm Freely stays hidden until explicit Show.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,

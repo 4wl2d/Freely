@@ -16,16 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY,
-};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW,
-};
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 pub(super) type SharedControl = Rc<RefCell<DisplayShareControl>>;
 
@@ -103,11 +96,12 @@ impl DisplayShareOwner {
         window: &Window,
         privacy: PanelPrivacy,
         shortcuts: Option<RecoveryHotkeys>,
+        position_events: mpsc::Sender<super::compact_position::Event>,
     ) -> Self {
         let blocked =
             privacy.mode().is_hidden() || matches!(&privacy, PanelPrivacy::Resident { .. });
         let hwnd = hwnd(window);
-        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked).ok());
+        let guard = hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked, position_events).ok());
         let notice = guard.is_none().then_some(PrivacyNotice::NativeUnavailable);
         Self {
             privacy,
@@ -630,30 +624,9 @@ fn status(mode: DisplayShareMode, ready: bool, reason: Option<Reason>, count: us
 
 fn show_panel(hwnd: HWND) -> Result<(), ControlFailure> {
     // Called on GPUI's foreground outside the App borrow.
-    let mut bounds = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut bounds) }.map_err(|_| ControlFailure::Unavailable)?;
-    let mut flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
-    let (x, y) = if unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) }
-        .0
-        .is_null()
-    {
-        // While locked we suppress the GPUI monitor-change handler that reveals
-        // hidden windows. Recover a usable location only on explicit Show.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if monitor.0.is_null() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return Err(ControlFailure::Unavailable);
-        }
-        (info.rcWork.left, info.rcWork.top)
-    } else {
-        flags |= SWP_NOMOVE;
-        (0, 0)
-    };
-    unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, flags) }
-        .map_err(|_| ControlFailure::Unavailable)?;
+    // A hidden panel may still be at its former monitor's coordinates.
+    super::compact_position::place_in_work_area(hwnd, None, true)
+        .ok_or(ControlFailure::Unavailable)?;
     if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return Err(ControlFailure::Unavailable);
     }
