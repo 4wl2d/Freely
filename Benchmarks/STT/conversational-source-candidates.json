@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "status": "unreviewed-source-candidates",
+  "metadataCheckedUtc": "2026-12-02",
+  "wikiVoices": {
+    "collectionUrl": "https://commons.wikimedia.org/wiki/Category:Oral_History_(videos)",
+    "sourceMediaLicense": "CC0-1.0",
+    "russian": [
+      {
+        "archiveId": 1453,
+        "commonsPageId": 81757819,
+        "commonsPageRevision": 1145367296,
+        "mediaBytes": 178548800,
+        "publisherMediaSha1": "62455800d7d455bdd886998d248287e75c93e015"
+      },
+      {
+        "archiveId": 1465,
+        "commonsPageId": 81696153,
+        "commonsPageRevision": 1241832344,
+        "mediaBytes": 171529128,
+        "publisherMediaSha1": "8d0d79b9865e883f42123ae9fda27a3f46a1911f"
+      },
+      {
+        "archiveId": 1565,
+        "commonsPageId": 81696354,
+        "commonsPageRevision": 1232707962,
+        "mediaBytes": 188509448,
+        "publisherMediaSha1": "32412ec642486e9cc618b40b420a099161d444c9"
+      },
+      {
+        "archiveId": 1599,
+        "commonsPageId": 81767225,
+        "commonsPageRevision": 1168621667,
+        "mediaBytes": 285425857,
+        "publisherMediaSha1": "402540c0aab684bd72a0c4ffeac8104cc3934b1a"
+      },
+      {
+        "archiveId": 1621,
+        "commonsPageId": 36973962,
+        "commonsPageRevision": 1233001274,
+        "mediaBytes": 640213606,
+        "publisherMediaSha1": "c246222bddb9066156e3ebf289cd82c4f840c3d4"
+      },
+      {
+        "archiveId": 1629,
+        "commonsPageId": 36973966,
+        "commonsPageRevision": 1068058381,
+        "mediaBytes": 790473815,
+        "publisherMediaSha1": "cb1c7fe456aab34121c22724bb6bbc959c26240f"
+      },
+      {
+        "archiveId": 1669,
+        "commonsPageId": 49137975,
+        "commonsPageRevision": 744085266,
+        "mediaBytes": 291075862,
+        "publisherMediaSha1": "2fbd150aa8f6a2fdde8a53f624a0a1cc0e2380ba"
+      },
+      {
+        "archiveId": 1677,
+        "commonsPageId": 81758611,
+        "commonsPageRevision": 1102356786,
+        "mediaBytes": 230099883,
+        "publisherMediaSha1": "26d57e90768667a35e1d1b7be4080f9f08848f08"
+      },
+      {
+        "archiveId": 1748,
+        "commonsPageId": 81487567,
+        "commonsPageRevision": 1152352944,
+        "mediaBytes": 174291657,
+        "publisherMediaSha1": "d4619e1b4f624c123cc4c8d98ec40dbae330d1c2"
+      },
+      {
+        "archiveId": 1779,
+        "commonsPageId": 48203614,
+        "commonsPageRevision": 877540388,
+        "mediaBytes": 259564367,
+        "publisherMediaSha1": "022b6d410aa65b53a5b84136e6c8077830aae74f"
+      },
+      {
+        "archiveId": 1819,
+        "commonsPageId": 81486263,
+        "commonsPageRevision": 1219548123,
+        "mediaBytes": 145541248,
+        "publisherMediaSha1": "c34c75995e220ae53f1a5171519731c8b69c3e45"
+      },
+      {
+        "archiveId": 1852,
+        "commonsPageId": 48203599,
+        "commonsPageRevision": 981373488,
+        "mediaBytes": 254842562,
+        "publisherMediaSha1": "b186f56778cdc6bd70c0975aa96d0cd97a30630c"
+      }
+    ],
+    "mixedSeed": {
+      "archiveId": 1532,
+      "commonsPageId": 38440269,
+      "commonsPageRevision": 483524248,
+      "mediaBytes": 563497417,
+      "publisherMediaSha1": "72a87fc097c87c245697b512f6ea1fdbe60c4d37",
+      "publisherTranscriptUrl": "https://oralhistory.ru/talks/orh-1532.pdf#page=2"
+    }
+  },
+  "dataHiveRussian": {
+    "datasetUrl": "https://huggingface.co/datasets/datahiveai/russian-conversations-sample",
+    "revision": "1d22534f5a9ef4a377bc42faeb456d456ce29850",
+    "license": "CC-BY-4.0",
+    "metadataPath": "preview/metadata.jsonl",
+    "metadataBytes": 5037,
+    "metadataSha256": "c5118393782ae5988165f6fb705ddbdb1ff1713a914b703336a6517be2c593e9",
+    "callCount": 20,
+    "totalDurationSeconds": 10876.224
+  }
+}
