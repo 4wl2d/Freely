@@ -987,7 +987,8 @@ impl PanelView {
     }
 
     pub(super) fn start_prepared(&mut self) {
-        if self.plan_settings_open()
+        if self.hint_shortcut.open
+            || self.plan_settings_open()
             || self.custom_answers.open
             || self.answer_settings_require_reload()
             || self.cloud_speech.blocks_start()

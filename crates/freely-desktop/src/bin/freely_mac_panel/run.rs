@@ -6,6 +6,7 @@ use crate::model::{ModelController, ModelState};
 use crate::native::NativePanel;
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
+use crate::settings_window::SettingsWindow;
 use crate::view::chatgpt_settings::{
     Action as ChatGptSettingsAction, Received as ChatGptSettingsReceived,
 };
@@ -38,7 +39,7 @@ use freely_storage::{DesktopLocalSpeechModel, PanelGeometry, ShortcutChord};
 use freely_stt::ModelInstallProgress;
 use gpui::{
     px, size, App, AppContext, Application, AsyncApp, Bounds, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
 };
 use objc2::rc::{autoreleasepool, Weak};
 use objc2_app_kit::{NSTextInputClient, NSWindow};
@@ -59,6 +60,7 @@ const UPDATE_CADENCE: Duration = Duration::from_millis(40);
 #[derive(Clone)]
 enum IdleMenuAction {
     Shell(ShellAction),
+    Settings,
     CheckUpdates,
 }
 
@@ -72,6 +74,7 @@ const IDLE_MENU: &[(&str, IdleMenuAction)] = &[
 ];
 const DESKTOP_IDLE_MENU_EN: &[(&str, IdleMenuAction)] = &[
     ("Prepare meeting", IdleMenuAction::Shell(ShellAction::Show)),
+    ("Settings…", IdleMenuAction::Settings),
     ("Check for Updates…", IdleMenuAction::CheckUpdates),
     ("Hide Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
@@ -80,6 +83,7 @@ const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
         "Подготовка к встрече",
         IdleMenuAction::Shell(ShellAction::Show),
     ),
+    ("Настройки…", IdleMenuAction::Settings),
     ("Проверить обновления…", IdleMenuAction::CheckUpdates),
     ("Скрыть Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
@@ -110,6 +114,7 @@ pub enum Message {
         selected: f64,
     },
     SetAppearanceSettingsOpen(bool),
+    CloseSettingsWindow(WindowId),
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     DownloadModel,
@@ -353,6 +358,7 @@ async fn serve(
     })?;
 
     let mut session_running = initial.session_running;
+    let mut settings: Option<SettingsWindow> = None;
     let export_dialog = ExportDialog::default();
     let mut update_revision = 0u64;
     let mut pending_update = None;
@@ -388,9 +394,22 @@ async fn serve(
                     }
                 })?;
             }
-            Message::SetPanelOpacity { expected, selected } => {
-                publish(&PanelEvent::SetPanelOpacity { expected, selected })?;
+            Message::SetPanelOpacity { expected, selected }
+                if !session_running
+                    && settings.as_ref().is_some_and(SettingsWindow::is_visible) =>
+            {
+                let accepted = window.update(cx, |view, _, cx| {
+                    if !view.panel_opacity.begin_save(expected, selected) {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })?;
+                if accepted {
+                    publish(&PanelEvent::SetPanelOpacity { expected, selected })?;
+                }
             }
+            Message::SetPanelOpacity { .. } => {}
             Message::Command(PanelCommand::PanelOpacityResult(result)) => {
                 window.update(cx, |view, _, cx| {
                     view.panel_opacity.saving = false;
@@ -402,15 +421,53 @@ async fn serve(
                     cx.notify();
                 })?;
             }
-            Message::SetAppearanceSettingsOpen(open) if panel.window.isVisible() => {
-                window.update(cx, |view, _, cx| {
-                    if view.set_appearance_settings_open(open) {
-                        cx.notify();
+            Message::SetAppearanceSettingsOpen(true)
+                if desktop
+                    && !session_running
+                    && (settings.is_some() || panel.window.isVisible()) =>
+            {
+                if let Some(settings) = &settings {
+                    settings.focus(cx)?;
+                } else {
+                    match SettingsWindow::open(window, cx, mtm, &send) {
+                        Ok(Some(opened)) => {
+                            // A floating preparation panel would cover a normal Settings window.
+                            panel.window.orderOut(None);
+                            settings = Some(opened);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            window.update(cx, |view, _, cx| {
+                                view.settings = None;
+                                view.hint_shortcut.open = false;
+                                view.settings_error = true;
+                                cx.notify();
+                            })?;
+                        }
                     }
-                })?;
+                }
+            }
+            Message::SetAppearanceSettingsOpen(false) => {
+                if !window.update(cx, |view, _, _| view.text_size.saving)?
+                    && close_settings(&mut settings, cx)?
+                {
+                    panel.show()?;
+                }
+            }
+            Message::CloseSettingsWindow(id) => {
+                if settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.id() == id)
+                    && !window.update(cx, |view, _, _| view.text_size.saving)?
+                    && close_settings(&mut settings, cx)?
+                {
+                    panel.show()?;
+                }
             }
             Message::SetAppearanceSettingsOpen(_) => {}
-            Message::ChooseTextSize(selected) if panel.window.isVisible() => {
+            Message::ChooseTextSize(selected)
+                if settings.as_ref().is_some_and(SettingsWindow::is_visible) =>
+            {
                 let expected = window.update(cx, |view, _, cx| {
                     let expected = view.choose_text_size(selected);
                     if expected.is_some() {
@@ -433,8 +490,12 @@ async fn serve(
                     }
                     cx.notify();
                 })?;
+                if let (Some(settings), Ok(percent)) = (&settings, result) {
+                    settings.set_text_size(cx, percent)?;
+                }
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
+                close_settings(&mut settings, cx)?;
                 let completed_compact_drag = placement.finish_drag(&panel.window);
                 export_dialog.cancel();
                 drop(pending_update.take());
@@ -509,9 +570,22 @@ async fn serve(
                     cx.notify();
                 })?;
             }
-            Message::SetHintShortcut { expected, selected } => {
-                publish(&PanelEvent::SetHintShortcut { expected, selected })?;
+            Message::SetHintShortcut { expected, selected }
+                if !session_running
+                    && settings.as_ref().is_some_and(SettingsWindow::is_visible) =>
+            {
+                let accepted = window.update(cx, |view, _, cx| {
+                    if !view.hint_shortcut.begin_save(expected, selected) {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })?;
+                if accepted {
+                    publish(&PanelEvent::SetHintShortcut { expected, selected })?;
+                }
             }
+            Message::SetHintShortcut { .. } => {}
             Message::Command(PanelCommand::ShowAnswer) => {
                 set_meeting_compact(cx, window, &panel, &mut placement, false)?;
                 change_route(cx, window, Route::Answer)?;
@@ -561,6 +635,9 @@ async fn serve(
                 })?;
             }
             Message::Command(PanelCommand::Session { running, snapshot }) => {
+                if running && !session_running && close_settings(&mut settings, cx)? {
+                    panel.show()?;
+                }
                 let should_recheck_model = desktop && !running && session_running;
                 let mut language = None;
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
@@ -935,6 +1012,13 @@ async fn serve(
                 publish_screen_request(revoke)?;
                 publish(&PanelEvent::Action(action))?;
             }
+            Message::Action(ShellAction::Show) if settings.is_some() => {
+                if !window.update(cx, |view, _, _| view.text_size.saving)? {
+                    close_settings(&mut settings, cx)?;
+                    panel.show()?;
+                    publish(&PanelEvent::Action(ShellAction::Show))?;
+                }
+            }
             Message::Action(action) => publish(&PanelEvent::Action(action))?,
             Message::Welcome(action) if !session_running && panel.window.isVisible() => {
                 let (next, preparing) = window.update(cx, |view, _, cx| {
@@ -977,7 +1061,8 @@ async fn serve(
             Message::RequestStartPrepared => {}
             Message::StartPrepared(start) if !session_running && panel.window.isVisible() => {
                 let event = window.update(cx, |view, _, cx| {
-                    if view.plan_settings_open()
+                    if view.hint_shortcut.open
+                        || view.plan_settings_open()
                         || view.answer_settings_require_reload()
                         || view.meeting_context.blocks_start()
                         || view.custom_answers.open
@@ -1573,6 +1658,7 @@ async fn serve(
             Message::SubmitDraft => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
+                close_settings(&mut settings, cx)?;
                 export_dialog.cancel();
                 drop(pending_update.take());
                 // A lost host pipe leaves any staged key's publication uncertain.
@@ -1598,6 +1684,17 @@ async fn serve(
         }
     }
     Ok(())
+}
+
+fn close_settings(
+    settings: &mut Option<SettingsWindow>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<bool> {
+    if let Some(settings) = settings.take() {
+        settings.close(cx)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn finish_hide(
@@ -1696,6 +1793,7 @@ fn idle_status_item(
     StatusItem::new(mtm, "Freely", menu, move |action| {
         let _ = send.send(match action {
             IdleMenuAction::Shell(action) => Message::Action(action),
+            IdleMenuAction::Settings => Message::SetAppearanceSettingsOpen(true),
             IdleMenuAction::CheckUpdates => Message::CheckUpdates,
         });
     })

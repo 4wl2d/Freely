@@ -1,6 +1,7 @@
 use super::Message;
 use crate::welcome;
 use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
+use freely_storage::ShortcutChord;
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled};
 use objc2::rc::{Retained, Weak};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
@@ -54,9 +55,19 @@ pub(crate) enum Target {
     MeetingExpand,
     MeetingEnd,
     MeetingHide,
+    HintSetting,
+    OpacitySetting,
+    HintChoice0,
+    HintChoice1,
+    HintChoice2,
+    HintChoice3,
+    HintChoice4,
+    OpacityChoice0,
+    OpacityChoice1,
+    OpacityChoice2,
 }
 
-const NODE_COUNT: usize = Target::MeetingHide as usize + 1;
+const NODE_COUNT: usize = Target::OpacityChoice2 as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -97,6 +108,16 @@ impl Target {
         Self::MeetingExpand,
         Self::MeetingEnd,
         Self::MeetingHide,
+        Self::HintSetting,
+        Self::OpacitySetting,
+        Self::HintChoice0,
+        Self::HintChoice1,
+        Self::HintChoice2,
+        Self::HintChoice3,
+        Self::HintChoice4,
+        Self::OpacityChoice0,
+        Self::OpacityChoice1,
+        Self::OpacityChoice2,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -148,6 +169,16 @@ impl Target {
             Self::MeetingExpand => "freely-meeting-expand",
             Self::MeetingEnd => "freely-meeting-end",
             Self::MeetingHide => "freely-meeting-hide",
+            Self::HintSetting => "freely-hint-shortcut-current",
+            Self::OpacitySetting => "freely-panel-opacity-current",
+            Self::HintChoice0 => "freely-hint-shortcut-0",
+            Self::HintChoice1 => "freely-hint-shortcut-1",
+            Self::HintChoice2 => "freely-hint-shortcut-2",
+            Self::HintChoice3 => "freely-hint-shortcut-3",
+            Self::HintChoice4 => "freely-hint-shortcut-4",
+            Self::OpacityChoice0 => "freely-panel-opacity-0",
+            Self::OpacityChoice1 => "freely-panel-opacity-1",
+            Self::OpacityChoice2 => "freely-panel-opacity-2",
         }
     }
 
@@ -157,6 +188,8 @@ impl Target {
             Self::Status
                 | Self::MeetingTimer
                 | Self::MeetingSources
+                | Self::HintSetting
+                | Self::OpacitySetting
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -229,6 +262,14 @@ enum Press {
     Appearance(bool),
     TextSize(u8),
     MeetingPanel(MeetingPanelControl),
+    HintShortcut {
+        expected: Option<ShortcutChord>,
+        selected: Option<ShortcutChord>,
+    },
+    PanelOpacity {
+        expected: f64,
+        selected: f64,
+    },
 }
 
 impl Press {
@@ -241,6 +282,12 @@ impl Press {
             Self::Appearance(open) => Message::SetAppearanceSettingsOpen(open),
             Self::TextSize(percent) => Message::ChooseTextSize(percent),
             Self::MeetingPanel(control) => control.message(),
+            Self::HintShortcut { expected, selected } => {
+                Message::SetHintShortcut { expected, selected }
+            }
+            Self::PanelOpacity { expected, selected } => {
+                Message::SetPanelOpacity { expected, selected }
+            }
         }
     }
 }
@@ -301,7 +348,7 @@ define_class!(
 );
 
 impl MeetingAccessibility {
-    pub(super) fn install(
+    pub(crate) fn install(
         content: &NSView,
         gpui_view: &NSView,
         mtm: MainThreadMarker,
@@ -352,7 +399,7 @@ impl MeetingAccessibility {
         group
     }
 
-    pub(super) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.publish(std::array::from_fn(|_| None));
     }
 
@@ -482,6 +529,48 @@ impl Frame {
             label.to_owned(),
             None,
             Some(Press::MeetingPanel(control)),
+        )
+    }
+
+    pub(crate) fn hint_shortcut_marker(
+        &self,
+        index: usize,
+        label: String,
+        expected: Option<ShortcutChord>,
+        selected: Option<ShortcutChord>,
+    ) -> impl IntoElement + use<> {
+        let target = [
+            Target::HintChoice0,
+            Target::HintChoice1,
+            Target::HintChoice2,
+            Target::HintChoice3,
+            Target::HintChoice4,
+        ][index];
+        self.sample(
+            target,
+            label,
+            None,
+            Some(Press::HintShortcut { expected, selected }),
+        )
+    }
+
+    pub(crate) fn opacity_marker(
+        &self,
+        index: usize,
+        label: String,
+        expected: f64,
+        selected: f64,
+    ) -> impl IntoElement + use<> {
+        let target = [
+            Target::OpacityChoice0,
+            Target::OpacityChoice1,
+            Target::OpacityChoice2,
+        ][index];
+        self.sample(
+            target,
+            label,
+            None,
+            Some(Press::PanelOpacity { expected, selected }),
         )
     }
 

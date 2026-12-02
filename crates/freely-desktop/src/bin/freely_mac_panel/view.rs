@@ -47,7 +47,7 @@ use freely_storage::{
 };
 use gpui::{
     div, point, prelude::*, px, rgb, App, ClickEvent, Context, Div, KeyDownEvent, Render,
-    ScrollHandle, SharedString, Stateful, Window,
+    ScrollHandle, SharedString, Stateful, Window, WindowId,
 };
 use grok_build_settings::GrokBuildSettingsPanel;
 use hint_shortcut::HintShortcutPanel;
@@ -104,6 +104,8 @@ impl Default for TextSizeSettings {
 
 pub struct PanelView {
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
+    pub(super) settings: Option<SettingsSurface>,
+    pub(super) settings_error: bool,
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
@@ -131,6 +133,11 @@ pub struct PanelView {
     pub(super) send: UnboundedSender<Message>,
 }
 
+pub(super) struct SettingsSurface {
+    pub(super) id: WindowId,
+    pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
+}
+
 impl PanelView {
     pub fn new(
         snapshot: &PanelSnapshot,
@@ -146,6 +153,8 @@ impl PanelView {
         scroll.set_offset(point(px(0.0), px(snapshot.scroll.min(0.0))));
         Self {
             accessibility: None,
+            settings: None,
+            settings_error: false,
             route: snapshot.route,
             session,
             session_running,
@@ -202,19 +211,24 @@ impl PanelView {
         self.text_size.saved > DEFAULT_TEXT_SIZE_PERCENT
     }
 
-    pub(super) fn set_appearance_settings_open(&mut self, open: bool) -> bool {
-        if self.session_running || self.hint_shortcut.open == open {
-            return false;
-        }
-        if (open && !self.can_open_plan_settings()) || (!open && self.text_size.saving) {
-            return false;
-        }
-        self.hint_shortcut.open = open;
-        true
+    pub(super) fn settings_language(&self) -> MeetingLanguage {
+        self.preparation
+            .as_ref()
+            .map_or(MeetingLanguage::English, |prep| {
+                prep.choices.interface_language
+            })
+    }
+
+    pub(super) fn can_open_settings(&self) -> bool {
+        !self.session_running
+            && self.hint_shortcut.state.is_some()
+            && self.diagnostics_pending.is_none()
+            && self.can_open_plan_settings()
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
-        !self.plan_settings_open()
+        !self.hint_shortcut.open
+            && !self.plan_settings_open()
             && !self.custom_answers.open
             && !self.custom_answers.busy()
             && !self.meeting_context.is_open()
@@ -854,8 +868,44 @@ fn panel_surface() -> Div {
 }
 
 impl Render for PanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = colors();
+        if let Some(settings) = self
+            .settings
+            .as_ref()
+            .filter(|settings| settings.id == window.window_handle().window_id())
+        {
+            let accessibility = settings.accessibility.clone().map(AccessibilityFrame::new);
+            let id = settings.id;
+            let send = self.send.clone();
+            return panel_surface()
+                .bg(rgb(colors.panel))
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    let key = &event.keystroke;
+                    if !event.is_held
+                        && (key.key == "escape"
+                            || (key.key == "w"
+                                && key.modifiers.platform
+                                && !key.modifiers.shift
+                                && !key.modifiers.alt
+                                && !key.modifiers.control))
+                    {
+                        cx.stop_propagation();
+                        let _ = send.send(Message::CloseSettingsWindow(id));
+                    }
+                })
+                .when_some(self.hint_shortcut.state, |settings, state| {
+                    settings.child(hint_shortcut::render(
+                        &self.hint_shortcut,
+                        state,
+                        &self.panel_opacity,
+                        &self.text_size,
+                        self.settings_language(),
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                });
+        }
         let panel = if self.compact_meeting {
             self.render_compact_meeting(cx)
         } else {
@@ -1193,32 +1243,15 @@ impl PanelView {
                     cx,
                 ))
             })
-            .when(
-                self.hint_shortcut.state.is_some()
-                    && preparing
-                    && !self.session_running
-                    && !self.hint_shortcut.open
-                    && !self.cloud_speech.open
-                    && !self.meeting_context.is_open()
-                    && !self.cloud_speech.awaiting_consent()
-                    && !self.plan_settings_open()
-                    && !self.custom_answers.open
-                    && answer_settings.is_none()
-                    && api_settings.is_none(),
-                |header| {
-                    header.child(hint_shortcut::appearance_button(
-                        "hint-shortcut-settings",
-                        if large_text {
-                            tr("Appearance", "Вид")
-                        } else {
-                            tr("Appearance and shortcuts", "Вид и клавиши")
-                        },
-                        true,
-                        accessibility.as_ref(),
-                        cx,
-                    ))
-                },
-            )
+            .when(preparing && self.can_open_settings(), |header| {
+                header.child(hint_shortcut::appearance_button(
+                    "hint-shortcut-settings",
+                    tr("Settings", "Настройки"),
+                    true,
+                    accessibility.as_ref(),
+                    cx,
+                ))
+            })
             .when(
                 preparing
                     && !self.session_running
@@ -1249,22 +1282,19 @@ impl PanelView {
             )
             .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
 
-        let panel = panel_surface().child(header).when(
-            !self.session_running && self.diagnostics_owner().is_some(),
-            |panel| panel.child(self.diagnostics_controls(language, cx)),
-        );
+        let panel = panel_surface()
+            .child(header)
+            .when(self.settings_error && !self.session_running, |panel| {
+                panel.child(div().text_color(rgb(colors().danger)).child(tr(
+                    "Could not open Settings. Try again.",
+                    "Не удалось открыть настройки. Повторите попытку.",
+                )))
+            })
+            .when(
+                !self.session_running && self.diagnostics_owner().is_some(),
+                |panel| panel.child(self.diagnostics_controls(language, cx)),
+            );
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
-            if let Some(state) = self.hint_shortcut.state.filter(|_| self.hint_shortcut.open) {
-                return panel.child(hint_shortcut::render(
-                    &self.hint_shortcut,
-                    state,
-                    &self.panel_opacity,
-                    &self.text_size,
-                    language,
-                    accessibility.as_ref(),
-                    cx,
-                ));
-            }
             if self.grok_build_settings.open {
                 return panel.child(grok_build_settings::render(
                     &self.grok_build_settings,

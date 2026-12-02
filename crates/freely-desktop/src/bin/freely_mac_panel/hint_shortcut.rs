@@ -1,12 +1,12 @@
 use super::{preparation, PanelOpacitySettings, PanelView, TextSizeSettings};
 use crate::appearance::colors;
-use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
+use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
 use crate::Message;
 use freely_mac_host::protocol::{
     HintShortcutAvailability, HintShortcutError, HintShortcutState, MeetingLanguage,
     PanelOpacityError, TextSizeError, HINT_SHORTCUT_CHOICES, PANEL_OPACITY_CHOICES,
 };
-use freely_storage::TEXT_SIZE_PERCENT_CHOICES;
+use freely_storage::{ShortcutChord, TEXT_SIZE_PERCENT_CHOICES};
 use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful};
 
 pub(crate) struct HintShortcutPanel {
@@ -19,6 +19,19 @@ pub(crate) struct HintShortcutPanel {
 impl PanelOpacitySettings {
     fn can_save(&self) -> bool {
         !self.saving && self.error != Some(PanelOpacityError::ReloadRequired)
+    }
+
+    pub(crate) fn begin_save(&mut self, expected: f64, selected: f64) -> bool {
+        if !self.can_save()
+            || self.saved != Some(expected)
+            || expected == selected
+            || !PANEL_OPACITY_CHOICES.contains(&selected)
+        {
+            return false;
+        }
+        self.saving = true;
+        self.error = None;
+        true
     }
 }
 
@@ -34,6 +47,24 @@ impl HintShortcutPanel {
 
     fn available(&self) -> bool {
         !self.saving && self.error != Some(HintShortcutError::ReloadRequired)
+    }
+
+    pub(crate) fn begin_save(
+        &mut self,
+        expected: Option<ShortcutChord>,
+        selected: Option<ShortcutChord>,
+    ) -> bool {
+        if !self.open
+            || !self.available()
+            || self.state.is_none_or(|state| state.chord != expected)
+            || expected == selected
+            || !HINT_SHORTCUT_CHOICES.contains(&selected)
+        {
+            return false;
+        }
+        self.saving = true;
+        self.error = None;
+        true
     }
 }
 
@@ -88,6 +119,9 @@ pub(super) fn render(
             "Сочетание недоступно. Включите горячие клавиши или нажмите «Подсказать».",
         ),
     };
+    let current_hint = state
+        .chord
+        .map_or_else(|| tr("Off", "Выключено").to_owned(), |chord| chord.label());
     div()
         .id("appearance-and-shortcuts")
         .flex()
@@ -99,18 +133,30 @@ pub(super) fn render(
         .child(
             div()
                 .text_xl()
-                .child(tr("Appearance and shortcuts", "Вид и клавиши")),
+                .child(tr("Interface and shortcuts", "Интерфейс и клавиши")),
         )
         .child(render_text_size(text_size, language, accessibility, cx))
         .when_some(opacity.saved, |panel, saved| {
-            panel.child(render_opacity(opacity, saved, language, cx))
+            panel.child(render_opacity(opacity, saved, language, accessibility, cx))
         })
         .child(
             div()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .child(tr("Hint shortcut", "Клавиша подсказки")),
         )
-        .child(div().text_sm().child(status))
+        .child(
+            div()
+                .text_sm()
+                .relative()
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::HintSetting,
+                        tr("Hint shortcut", "Клавиша подсказки").into(),
+                        Some(format!("{current_hint}. {status}")),
+                    ))
+                })
+                .child(status),
+        )
         .when_some(state.chord, |panel, chord| {
             panel.child(div().text_sm().child(format!(
                 "{} · {}",
@@ -130,31 +176,37 @@ pub(super) fn render(
                         );
                         let button = preparation::option(
                             ("hint-shortcut-choice", index),
-                            label,
+                            label.clone(),
                             state.chord == choice,
                         );
                         if !settings.available() || state.chord == choice {
                             return button.tab_stop(false).cursor_default();
                         }
-                        button.on_click(cx.listener(move |view, _, _, cx| {
-                            let hint = &mut view.hint_shortcut;
-                            if view.session_running
-                                || !hint.open
-                                || !hint.available()
-                                || hint.state != Some(state)
-                            {
-                                return;
-                            }
-                            hint.saving = view
-                                .send
-                                .send(Message::SetHintShortcut {
+                        button
+                            .on_click(cx.listener(move |view, _, _, _| {
+                                let _ = view.send.send(Message::SetHintShortcut {
                                     expected: state.chord,
                                     selected: choice,
-                                })
-                                .is_ok();
-                            hint.error = None;
-                            cx.notify();
-                        }))
+                                });
+                            }))
+                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                                if !event.is_held && preparation::activates_model_control(event) {
+                                    cx.stop_propagation();
+                                    let _ = view.send.send(Message::SetHintShortcut {
+                                        expected: state.chord,
+                                        selected: choice,
+                                    });
+                                }
+                            }))
+                            .relative()
+                            .when_some(accessibility, |button, frame| {
+                                button.child(frame.hint_shortcut_marker(
+                                    index,
+                                    label,
+                                    state.chord,
+                                    choice,
+                                ))
+                            })
                     }),
             ),
         )
@@ -193,7 +245,7 @@ pub(super) fn render(
         })
         .child(div().flex().child(appearance_button(
             "hint-shortcut-back",
-            tr("Back", "Назад"),
+            tr("Done", "Готово"),
             false,
             accessibility,
             cx,
@@ -282,52 +334,76 @@ fn render_opacity(
     settings: &PanelOpacitySettings,
     saved: f64,
     language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Div {
     let tr = |english, russian| preparation::text(language, english, russian);
+    let current = format!(
+        "{} · {:.0}%",
+        tr("Backdrop opacity", "Непрозрачность фона"),
+        saved * 100.0,
+    );
     div()
         .flex()
         .flex_col()
         .flex_none()
         .gap_2()
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!(
-            "{} · {:.0}%",
-            tr("Backdrop opacity", "Непрозрачность фона"),
-            saved * 100.0,
-        )))
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .relative()
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::OpacitySetting,
+                        tr("Backdrop opacity", "Непрозрачность фона").into(),
+                        Some(current.clone()),
+                    ))
+                })
+                .child(current),
+        )
         .child(
             div().flex().flex_wrap().gap_2().children(
                 PANEL_OPACITY_CHOICES
                     .into_iter()
                     .enumerate()
                     .map(|(index, selected)| {
+                        let label = format!("{:.0}%", selected * 100.0);
                         let button = preparation::option(
                             ("panel-opacity-choice", index),
-                            format!("{:.0}%", selected * 100.0),
+                            label.clone(),
                             saved == selected,
                         );
                         if saved == selected || !settings.can_save() {
                             return button.tab_stop(false).cursor_default();
                         }
-                        button.on_click(cx.listener(move |view, _, _, cx| {
-                            let opacity = &mut view.panel_opacity;
-                            if view.session_running
-                                || !view.hint_shortcut.open
-                                || opacity.saved != Some(saved)
-                                || !opacity.can_save()
-                            {
-                                return;
-                            }
-                            opacity.saving = view
-                                .send
-                                .send(Message::SetPanelOpacity {
+                        button
+                            .on_click(cx.listener(move |view, _, _, _| {
+                                let _ = view.send.send(Message::SetPanelOpacity {
                                     expected: saved,
                                     selected,
-                                })
-                                .is_ok();
-                            opacity.error = None;
-                            cx.notify();
-                        }))
+                                });
+                            }))
+                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                                if !event.is_held && preparation::activates_model_control(event) {
+                                    cx.stop_propagation();
+                                    let _ = view.send.send(Message::SetPanelOpacity {
+                                        expected: saved,
+                                        selected,
+                                    });
+                                }
+                            }))
+                            .relative()
+                            .when_some(accessibility, |button, frame| {
+                                button.child(frame.opacity_marker(
+                                    index,
+                                    format!(
+                                        "{} · {label}",
+                                        tr("Backdrop opacity", "Непрозрачность фона")
+                                    ),
+                                    saved,
+                                    selected,
+                                ))
+                            })
                     }),
             ),
         )
@@ -362,4 +438,36 @@ fn render_opacity(
                     .child(message),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_selection_requires_an_open_editor_and_its_current_value() {
+        let original = HINT_SHORTCUT_CHOICES[0];
+        let selected = HINT_SHORTCUT_CHOICES[1];
+        let mut editor = HintShortcutPanel::new(Some(HintShortcutState {
+            chord: original,
+            availability: HintShortcutAvailability::Available,
+        }));
+        assert!(!editor.begin_save(original, selected));
+        editor.open = true;
+        assert!(!editor.begin_save(None, selected));
+        assert!(editor.begin_save(original, selected));
+        assert!(!editor.begin_save(original, HINT_SHORTCUT_CHOICES[2]));
+    }
+
+    #[test]
+    fn opacity_selection_rejects_a_stale_or_duplicate_choice() {
+        let mut editor = PanelOpacitySettings {
+            saved: Some(0.94),
+            saving: false,
+            error: None,
+        };
+        assert!(!editor.begin_save(1.0, 0.85));
+        assert!(editor.begin_save(0.94, 0.85));
+        assert!(!editor.begin_save(0.94, 1.0));
+    }
 }

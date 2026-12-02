@@ -31,6 +31,9 @@ mod placement;
 #[path = "freely_mac_panel/preparation.rs"]
 mod preparation;
 #[cfg(target_os = "macos")]
+#[path = "freely_mac_panel/settings_window.rs"]
+mod settings_window;
+#[cfg(target_os = "macos")]
 #[path = "freely_mac_panel/view.rs"]
 mod view;
 #[cfg(target_os = "macos")]
