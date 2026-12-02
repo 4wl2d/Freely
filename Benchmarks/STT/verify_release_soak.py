@@ -58,7 +58,9 @@ def measure(report, rows):
     worker_pids = {positive_integer(row.get("worker_pid"), "worker PID") for row in rows}
     wall = [finite_number(row.get("wall_seconds"), "sample wall time") for row in rows]
     elapsed = finite_number(report.get("actual_wall_seconds"), "report wall time")
+    pacing_deviation = max(abs(actual - expected) for actual, expected in zip(wall, ticks))
     paced = (wall[0] >= 0 and all(next_ > prior for prior, next_ in zip(wall, wall[1:]))
+             and pacing_deviation < SAMPLE_SECONDS
              and elapsed >= max(wall[-1], DURATION_SECONDS))
 
     first, last = [], []
@@ -118,7 +120,7 @@ def measure(report, rows):
         "growthPercent": percent,
         "teardownMs": teardown,
         "actualWallSeconds": elapsed,
-        "maximumObservedPacingDeviationSeconds": max(abs(actual - expected) for actual, expected in zip(wall, ticks)),
+        "maximumObservedPacingDeviationSeconds": pacing_deviation,
         "receivedFrames": {name: source["received_frames"] for name, source in sources.items()},
         "maxQueuedSeconds": queue_peaks,
     }

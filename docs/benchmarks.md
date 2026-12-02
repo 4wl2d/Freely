@@ -54,9 +54,11 @@ kb run project-script -- script-benchmarks-stt-run verify-release-soak \
   --output /absolute/path/to/new-verification.json
 ```
 
-The verifier checks the complete five-second schedule, the same host and
-worker across the trace, equal RSS windows, frame counts, tail transcription,
-the replay's two-second source queue caps and the two-second teardown limit.
+The verifier checks the complete five-second schedule, with each wall-clock
+sample less than one sampling interval from its audio timestamp. It also
+checks the same host and worker across the trace, equal RSS windows, frame
+counts, tail transcription, the two-second source queue caps and the
+two-second teardown limit.
 It reports the fixture's own result separately and records both input SHA-256
 values. The source queue maxima, queue drain and worker exit come from the
 replay report. Confirm process retirement on the test machine.

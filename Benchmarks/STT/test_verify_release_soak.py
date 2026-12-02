@@ -78,3 +78,12 @@ class ReleaseSoakVerification(unittest.TestCase):
         self.assertFalse(result["checks"]["both_source_queues_within_replay_caps"])
         self.assertFalse(result["checks"]["queues_drained_in_report"])
         self.assertFalse(result["passed"])
+
+    def test_accelerated_audio_followed_by_idle_time_cannot_pass(self):
+        report, rows = fixture()
+        for row in rows:
+            row["wall_seconds"] /= 2
+        result = measure(report, rows)
+        self.assertFalse(result["checks"]["real_time_playback"])
+        self.assertGreater(result["maximumObservedPacingDeviationSeconds"], SAMPLE_SECONDS)
+        self.assertFalse(result["passed"])
