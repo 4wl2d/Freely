@@ -39,6 +39,10 @@ Windows preparation shows Parakeet, the fast Whisper option and the quality prof
 
 Answer Models in Settings offers English and Russian before the first meeting on both platforms. The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
 
+The expanded Windows panel can also save Auto, English, or Russian for the next meeting when it is using the selected local Whisper model. It verifies the saved model and language before writing the preference. The active worker keeps its original configuration.
+
+Windows exposes Expand, Collapse, and the command to open the End dialog through UI Automation. The hosted installed smoke expands the meeting, selects Russian for the next answer, verifies that no other setting changed, and checks that the same session process remains alive. Narrator and native Windows client interaction remain part of candidate acceptance.
+
 Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Settings exposes diagnostic report saving and its localized status through UI Automation. The shared coordinator tests cover source teardown and retry. Exercise the controls with Narrator on the Windows client.
 
 During a display change Windows makes the visible background panel temporarily ineligible for activation while GPUI handles monitor geometry and DPI. The guard restores the original enabled state for the same live window. Verify focus and geometry on a client by unplugging the monitor that holds the compact panel while another editor owns the foreground.
