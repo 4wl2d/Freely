@@ -414,8 +414,15 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                             RecoveryAction::Unlock => Command::Unlock,
                             RecoveryAction::Show => Command::Show,
                         };
-                        let _ = apply_command(&mut control, &mut panel, &executable,
-                            shortcuts_available(), &mut retired, command, None).await;
+                        let cold_show = command == Command::Show && panel.is_none()
+                            && control.store().mode() == DisplayShareMode::AwaitingShow;
+                        let operation = apply_command(&mut control, &mut panel, &executable,
+                            shortcuts_available(), &mut retired, command, None);
+                        if cold_show {
+                            let _ = wait_for_hotkey_show(operation, &mut requests, &mut requests_open).await;
+                        } else {
+                            let _ = operation.await;
+                        }
                     }
                     None
                 }
@@ -470,6 +477,27 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
     })
 }
 
+async fn wait_for_hotkey_show(
+    show: impl std::future::Future<Output = Reply>,
+    requests: &mut mpsc::Receiver<ControlRequest>,
+    requests_open: &mut bool,
+) -> Reply {
+    tokio::pin!(show);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut show => return result,
+            request = requests.recv(), if *requests_open => {
+                if let Some(request) = request {
+                    let _ = request.reply.send(Err(ControlFailure::Busy));
+                } else {
+                    *requests_open = false;
+                }
+            }
+        }
+    }
+}
+
 async fn apply_command(
     control: &mut DisplayShareControl,
     panel: &mut Option<ResidentPanel>,
@@ -512,6 +540,11 @@ async fn apply_command(
         // The audit must wait for the exact child and its Job to finish.
         status.ready = false;
         return Ok(status);
+    }
+    if command == Command::HiddenIdleStatus
+        && control.store().mode() == DisplayShareMode::AwaitingShow
+    {
+        return Err(ControlFailure::Busy);
     }
     if let Some(retired) = retired.as_ref().filter(|_| {
         control.store().mode() == DisplayShareMode::Active
@@ -766,6 +799,92 @@ async fn foreground_reply(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn resident_audit_waits_between_unlock_and_show() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = DisplayShareStore::open(directory.path()).unwrap();
+        assert!(store.begin().unwrap());
+        let (mut control, _requests) =
+            DisplayShareControl::bind(directory.path(), store, &tokio::runtime::Handle::current())
+                .unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut panel = None;
+        let mut retired = None;
+        let status = apply_command(
+            &mut control,
+            &mut panel,
+            &executable,
+            false,
+            &mut retired,
+            Command::HiddenIdleStatus,
+            None,
+        )
+        .await;
+        assert_eq!(status, Err(ControlFailure::Unavailable));
+
+        retired = Some(RetiredPanel {
+            proof: Some(HiddenIdleStatus {
+                owner_pid: 123,
+                capture_end_tick: Some(7_000),
+                hide_generation: 1,
+                verified_at_ns: Some(8_000_000_000),
+            }),
+        });
+        let unlocked = apply_command(
+            &mut control,
+            &mut panel,
+            &executable,
+            false,
+            &mut retired,
+            Command::Unlock,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unlocked.mode, DisplayShareMode::AwaitingShow);
+        assert!(retired.is_none());
+        let status = apply_command(
+            &mut control,
+            &mut panel,
+            &executable,
+            false,
+            &mut retired,
+            Command::HiddenIdleStatus,
+            None,
+        )
+        .await;
+        assert_eq!(status, Err(ControlFailure::Busy));
+    }
+
+    #[tokio::test]
+    async fn hotkey_show_returns_busy_while_its_cold_panel_is_starting() {
+        let (request, mut requests) = mpsc::channel(1);
+        let (finish_show, show_result) = oneshot::channel();
+        let mut requests_open = true;
+        let show = wait_for_hotkey_show(
+            async { show_result.await.unwrap() },
+            &mut requests,
+            &mut requests_open,
+        );
+        let observer = async {
+            let (reply, status) = oneshot::channel();
+            let sent = request
+                .send(ControlRequest {
+                    command: Command::HiddenIdleStatus,
+                    reply,
+                    deadline_ns: None,
+                })
+                .await;
+            assert!(sent.is_ok());
+            assert_eq!(status.await.unwrap(), Err(ControlFailure::Busy));
+            finish_show.send(Err(ControlFailure::Rejected)).unwrap();
+        };
+        let (result, ()) = timeout(COMMAND_TIMEOUT, async { tokio::join!(show, observer) })
+            .await
+            .unwrap();
+        assert_eq!(result, Err(ControlFailure::Rejected));
+    }
 
     #[tokio::test]
     async fn panel_waits_for_owner_to_store_the_original_retirement_proof() {
