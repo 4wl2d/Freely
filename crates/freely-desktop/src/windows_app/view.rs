@@ -2493,17 +2493,17 @@ fn render_model(
             true,
         )),
         ModelState::Failed(error) => {
-            card.child(style.muted(error.clone()))
-                .when(installation.is_some(), |card| {
-                    card.child(style.setup_control(
-                        cx,
-                        accessibility,
-                        AccessibilityTarget::RetryModel,
-                        "retry-download",
-                        style.t("Retry model preparation", "Повторить подготовку модели"),
-                        true,
-                    ))
-                })
+            let status = style.model_status(accessibility, error.clone());
+            card.child(status).when(installation.is_some(), |card| {
+                card.child(style.setup_control(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::RetryModel,
+                    "retry-download",
+                    style.t("Retry model preparation", "Повторить подготовку модели"),
+                    true,
+                ))
+            })
         }
     }
 }
