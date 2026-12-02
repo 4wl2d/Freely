@@ -26,7 +26,7 @@ use freely_mac_host::protocol::{
     PassiveFocusReport, PresentationAction, PresentationFailure, PresentationReply,
     PresentationRequest, Route, ScreenContextAction, ScreenContextFailure, ScreenContextReply,
     SessionCommand, SessionEvent, SessionSnapshot, ShellAction, TextSizeError,
-    TranscriptExportError, PANEL_OPACITY_CHOICES,
+    TranscriptExportError, GROK_RETIREMENT_UNCONFIRMED, PANEL_OPACITY_CHOICES,
 };
 use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
 use freely_storage::{
@@ -133,6 +133,7 @@ struct Panel {
 struct Session {
     process: Helper<SessionCommand>,
     hidden_idle_end_ack: bool,
+    grok_retirement_pending: bool,
     end_requested: bool,
     end_sent: bool,
     end_deadline: Option<Instant>,
@@ -196,6 +197,7 @@ struct Host {
     chatgpt_setup: Option<ChatGptSetup>,
     grok_build_setup: Option<GrokBuildSetup>,
     session: Option<Session>,
+    grok_retirement_unconfirmed: bool,
     start_session: bool,
     startup_speech: Option<CloudSpeechStart>,
     startup_context: Option<(MeetingStartId, MeetingStartContext)>,
@@ -248,6 +250,7 @@ impl Host {
             chatgpt_setup: None,
             grok_build_setup: None,
             session: None,
+            grok_retirement_unconfirmed: false,
             start_session: false,
             startup_speech: None,
             startup_context: None,
@@ -724,6 +727,9 @@ impl Host {
             }
             return;
         }
+        if self.grok_retirement_unconfirmed {
+            return;
+        }
         if self
             .session
             .as_ref()
@@ -743,6 +749,11 @@ impl Host {
             || self.session.is_some()
             || self.shell.display_share() != DisplayShare::Inactive
         {
+            return;
+        }
+        if self.grok_retirement_unconfirmed {
+            self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+            self.session_changed = true;
             return;
         }
         if self.connection_settings_unconfirmed {
@@ -1331,6 +1342,8 @@ impl Host {
                     && self.session_snapshot.status == "Stopped"
                     && self.session_snapshot.error.is_none();
             }
+            SessionEvent::GrokRetirementPending => session.grok_retirement_pending = true,
+            SessionEvent::GrokRetirementConfirmed => session.grok_retirement_pending = false,
             SessionEvent::Action(action) => self.action(action),
             SessionEvent::TranscriptExportResult(Ok(())) => {
                 self.start_session = false;
@@ -1447,6 +1460,7 @@ impl Host {
         self.reconcile_chatgpt_settings();
         self.reconcile_grok_build_settings();
         if self.start_session
+            && !self.grok_retirement_unconfirmed
             && self.session.is_none()
             && self.chatgpt_setup.is_none()
             && self.grok_build_settings_exited()
@@ -2027,6 +2041,7 @@ impl Host {
                 self.session = Some(Session {
                     process,
                     hidden_idle_end_ack: false,
+                    grok_retirement_pending: false,
                     end_requested: false,
                     end_sent: false,
                     end_deadline: None,
@@ -2114,7 +2129,16 @@ impl Host {
                 self.session_changed = true;
             }
             if let Some(process) = process? {
-                if process.code == Some(0)
+                // The helper reader drains all owner events before try_wait returns.
+                if session.grok_retirement_pending {
+                    self.grok_retirement_unconfirmed = true;
+                    self.start_session = false;
+                    self.hidden_idle_end_pid = None;
+                    self.hidden_idle_attempt = None;
+                    self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+                }
+                let stopped_cleanly = process.code == Some(0) && !session.grok_retirement_pending;
+                if stopped_cleanly
                     && session.hidden_idle_end_ack
                     && session.end_deadline_error.is_none()
                     && !self.quitting
@@ -2127,7 +2151,7 @@ impl Host {
                     self.hidden_idle_end_generation += 1;
                     self.hidden_idle_end_pid = Some(process.pid);
                 }
-                if process.code != Some(0) {
+                if !stopped_cleanly {
                     self.session_snapshot.status = "Failed".into();
                     self.session_snapshot
                         .error
@@ -2136,12 +2160,7 @@ impl Host {
                 if self.desktop_settings.is_some() {
                     self.panel_snapshot = PanelSnapshot::default();
                     self.session_snapshot = SessionSnapshot {
-                        status: if process.code == Some(0) {
-                            "Stopped"
-                        } else {
-                            "Failed"
-                        }
-                        .into(),
+                        status: if stopped_cleanly { "Stopped" } else { "Failed" }.into(),
                         error: self.session_snapshot.error.take(),
                         ..Default::default()
                     };

@@ -223,6 +223,42 @@ impl GrokBuildAccount {
     }
 }
 
+/// Tracks native process groups without changing cancellation results for callers.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Default)]
+pub struct GrokMacRetirement(Arc<Mutex<GrokMacRetirementState>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct GrokMacRetirementState {
+    pending: usize,
+    sealed: Option<bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl GrokMacRetirement {
+    /// Close native launch admission and report whether every admitted group retired.
+    /// Once sealed, the terminal outcome stays fixed even if a late task finishes.
+    pub fn seal(&self) -> bool {
+        let mut state = self.0.lock();
+        let confirmed = state.pending == 0;
+        *state.sealed.get_or_insert(confirmed)
+    }
+
+    fn admit(&self) -> Result<(), LlmError> {
+        let mut state = self.0.lock();
+        if state.sealed.is_some() {
+            return Err(LlmError::Cancelled);
+        }
+        state.pending += 1;
+        Ok(())
+    }
+
+    fn retired(&self) {
+        self.0.lock().pending -= 1;
+    }
+}
+
 /// Isolated Grok Build CLI runtime with **session-scoped `grok models` cache**
 /// (eliminating the ~572 ms cold preflight spawn on every turn, invalidating on model/auth error).
 #[derive(Clone)]
@@ -233,6 +269,8 @@ pub struct GrokBuildRuntime {
     desktop_account: bool,
     cached_account: Arc<Mutex<Option<CachedAccount>>>,
     account_lookup: Arc<AsyncMutex<()>>,
+    #[cfg(target_os = "macos")]
+    retirement: Option<GrokMacRetirement>,
 }
 
 struct CachedAccount {
@@ -249,7 +287,15 @@ impl GrokBuildRuntime {
             desktop_account: false,
             cached_account: Arc::new(Mutex::new(None)),
             account_lookup: Arc::new(AsyncMutex::new(())),
+            #[cfg(target_os = "macos")]
+            retirement: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_retirement(mut self, retirement: GrokMacRetirement) -> Self {
+        self.retirement = Some(retirement);
+        self
     }
 
     pub fn installed() -> Result<Self, GrokBuildError> {
@@ -769,10 +815,18 @@ impl GrokBuildRuntime {
         let mut child = {
             // Keep launch separate from async pipe registration so a launch
             // failure cannot leave the staged request behind.
-            let child = command
-                .as_std_mut()
-                .spawn()
-                .map_err(|_| GrokBuildError::NotInstalled)?;
+            if let Some(retirement) = &self.retirement {
+                retirement.admit()?;
+            }
+            let child = match command.as_std_mut().spawn() {
+                Ok(child) => child,
+                Err(_) => {
+                    if let Some(retirement) = &self.retirement {
+                        retirement.retired();
+                    }
+                    return Err(GrokBuildError::NotInstalled.into());
+                }
+            };
             workspace.removal_allowed = false;
             MacGrokChild(Some(child))
         };
@@ -822,6 +876,11 @@ impl GrokBuildRuntime {
         let result = {
             let (result, group_retired) = process_group.finish(&mut child, result, deadline).await;
             workspace.removal_allowed = group_retired;
+            if group_retired {
+                if let Some(retirement) = &self.retirement {
+                    retirement.retired();
+                }
+            }
             result
         };
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -1235,9 +1294,17 @@ impl SelectedLlmProvider {
         budget: Arc<SharedRequestBudget>,
     ) -> Result<Self, LlmError> {
         let runtime = GrokBuildRuntime::installed_in(temporary_root)?;
-        Ok(Self {
+        Ok(Self::with_grok_runtime(runtime, configuration, budget))
+    }
+
+    pub fn with_grok_runtime(
+        runtime: GrokBuildRuntime,
+        configuration: XaiConfiguration,
+        budget: Arc<SharedRequestBudget>,
+    ) -> Self {
+        Self {
             inner: Arc::new(GrokBuildProvider::new(runtime, configuration, budget)),
-        })
+        }
     }
 
     pub fn build(
@@ -1293,6 +1360,27 @@ impl LlmProviding for SelectedLlmProvider {
 #[cfg(all(test, any(unix, target_os = "windows")))]
 mod desktop_account_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_stop_requires_proof_for_each_admitted_group() {
+        let retirement = GrokMacRetirement::default();
+        let request = retirement.clone();
+        retirement.admit().unwrap();
+        request.admit().unwrap();
+        request.retired();
+
+        assert!(!retirement.seal());
+        assert!(matches!(request.admit(), Err(LlmError::Cancelled)));
+        request.retired();
+        assert!(!retirement.seal());
+
+        let clean = GrokMacRetirement::default();
+        clean.admit().unwrap();
+        clean.retired();
+        assert!(clean.seal());
+        assert!(matches!(clean.admit(), Err(LlmError::Cancelled)));
+    }
 
     #[test]
     fn desktop_requires_its_own_cli_credentials_in_ephemeral_workspaces() {

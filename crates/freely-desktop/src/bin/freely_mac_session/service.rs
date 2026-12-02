@@ -34,9 +34,10 @@ use freely_diag::DiagnosticValue;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, desktop_custom_answer_keychain, CredentialStoreError,
-    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError, LlmError, LlmEventStream,
-    LlmProviding, LlmRequest, MacChatGptPlanVault, OAuthTokenClient, SelectedLlmProvider,
-    SharedRequestBudget, SubscriptionClientConfiguration, XaiConfiguration,
+    CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildError, GrokBuildRuntime,
+    GrokMacRetirement, LlmError, LlmEventStream, LlmProviding, LlmRequest, MacChatGptPlanVault,
+    OAuthTokenClient, SelectedLlmProvider, SharedRequestBudget, SubscriptionClientConfiguration,
+    XaiConfiguration,
 };
 use freely_mac_host::local::{
     application_directory, read_application_preferences, DESKTOP_RELEASE,
@@ -45,7 +46,7 @@ use freely_mac_host::protocol::{
     read_message, write_message, AnswerControls, AnswerRetry, AnswerSceneIdentity,
     AudioSourceActivity, CloudSpeechStart, MeetingQuickAction, MeetingStartContext, SessionCommand,
     SessionEvent, SessionSnapshot, ShellAction, TranscriptExportError, TranscriptLine,
-    TranscriptSceneIdentity,
+    TranscriptSceneIdentity, GROK_RETIREMENT_UNCONFIRMED,
 };
 use freely_mac_host::protocol::{
     AudioSourceRetry, DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, MeetingAudioSource,
@@ -208,7 +209,13 @@ pub(super) fn run() -> Result<()> {
     std::thread::Builder::new()
         .name("freely-session-control".into())
         .spawn(move || read_commands(commands, authorization))?;
-    let session = runtime.spawn(serve(receive, power_events, ui.clone()));
+    let retirement = Arc::new(SessionGrokRetirement::default());
+    let session = runtime.spawn(serve(
+        receive,
+        power_events,
+        ui.clone(),
+        retirement.clone(),
+    ));
     let mut tray = None;
     let mut output = PresentationDriver::new(mtm);
     let mut fixture_output = fixture::FixturePresentation::new();
@@ -267,7 +274,14 @@ pub(super) fn run() -> Result<()> {
     }
     drop(tray);
     // The worker can finish before ScreenCaptureKit and the AppKit callbacks drain.
-    if let Some(exit) = runtime.block_on(session)?? {
+    let session = runtime.block_on(session)?;
+    let confirmation = retirement.confirm();
+    if let Some(mut exit) = session? {
+        if confirmation.is_err() {
+            exit.terminal.status = "Failed".into();
+            exit.terminal.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+            exit.hidden_idle_end = false;
+        }
         let mut output = io::stdout();
         let write = publish(&mut output, exit.terminal);
         if write.as_ref().is_err_and(is_broken_pipe) {
@@ -282,7 +296,7 @@ pub(super) fn run() -> Result<()> {
         pipe_closed(exit.command_result)?;
         pipe_closed(write)?;
     }
-    Ok(())
+    confirmation
 }
 
 fn read_commands(send: mpsc::Sender<Input>, authorization: Arc<AudioAuthorization>) {
@@ -312,8 +326,37 @@ struct PreparedSession {
     cloud_speech: Option<CloudSpeechGrant>,
 }
 
+#[derive(Default)]
+struct SessionGrokRetirement {
+    groups: GrokMacRetirement,
+    announced: AtomicBool,
+}
+
+impl SessionGrokRetirement {
+    fn announce(&self) -> io::Result<GrokMacRetirement> {
+        write_message(&mut io::stdout(), &SessionEvent::GrokRetirementPending)?;
+        self.announced.store(true, Ordering::Release);
+        Ok(self.groups.clone())
+    }
+
+    fn confirm(&self) -> Result<()> {
+        if self.announced.load(Ordering::Acquire) {
+            anyhow::ensure!(self.groups.seal(), GROK_RETIREMENT_UNCONFIRMED);
+            pipe_closed(write_message(
+                &mut io::stdout(),
+                &SessionEvent::GrokRetirementConfirmed,
+            ))?;
+        }
+        Ok(())
+    }
+}
+
 impl PreparedSession {
-    async fn open(ui: &SessionUi, approved_speech: Option<CloudSpeechStart>) -> Result<Self> {
+    async fn open(
+        ui: &SessionUi,
+        approved_speech: Option<CloudSpeechStart>,
+        retirement: &SessionGrokRetirement,
+    ) -> Result<Self> {
         anyhow::ensure!(
             DESKTOP_RELEASE || approved_speech.is_none(),
             "Cloud speech requires Freely Desktop"
@@ -430,7 +473,8 @@ impl PreparedSession {
                         let provider: ProviderFactory = Arc::new(move |_, _, _| plan.clone());
                         provider
                     } else if let Some(selected) = &settings.grok_build_answer {
-                        let grok = DesktopGrokBuild::installed(directory.clone())?;
+                        let grok = DesktopGrokBuild::installed(directory.clone())?
+                            .with_mac_retirement(retirement.announce()?);
                         let plan: Arc<dyn LlmProviding> = Arc::new(
                             grok.bind_selected_provider_with_preferences(
                                 selected,
@@ -488,7 +532,8 @@ impl PreparedSession {
                         &bundle,
                         &directory,
                         ui.keychain_interaction.clone(),
-                    );
+                        retirement,
+                    )?;
                     (preferences, provider, use_grok_build, false)
                 };
                 (
@@ -631,7 +676,8 @@ fn live_provider(
     bundle: &Path,
     directory: &Path,
     keychain_interaction: Arc<KeychainInteraction>,
-) -> (ProviderFactory, bool) {
+    retirement: &SessionGrokRetirement,
+) -> Result<(ProviderFactory, bool)> {
     let method = preferences.connection_method;
     let grok_build_connected = preferences.grok_build_connected;
     let client_id = if !DESKTOP_RELEASE && method == ConnectionMethod::Subscription {
@@ -644,6 +690,11 @@ fn live_provider(
         String::new()
     };
     let use_grok_build = method == ConnectionMethod::Subscription && client_id.is_empty();
+    let grok_retirement = if use_grok_build && grok_build_connected {
+        Some(retirement.announce()?)
+    } else {
+        None
+    };
     let credentials = if DESKTOP_RELEASE {
         KeychainCredentialStore::desktop_xai()
     } else {
@@ -653,15 +704,23 @@ fn live_provider(
     let grok_workspace = directory.join("GrokRuns");
     let factory: ProviderFactory = Arc::new(move |ai, budget, grok_build| {
         let configuration = XaiConfiguration::from(ai);
-        let provider = match (method, DESKTOP_RELEASE || grok_build, grok_build_connected) {
+        let provider = match (method, DESKTOP_RELEASE || grok_build, &grok_retirement) {
             (ConnectionMethod::ApiKey, _, _) => {
                 SelectedLlmProvider::build(credentials.clone(), false, configuration, budget)
             }
-            (ConnectionMethod::Subscription, true, false) => {
+            (ConnectionMethod::Subscription, true, None) => {
                 Err(GrokBuildError::SignInRequired.into())
             }
-            (ConnectionMethod::Subscription, true, true) => {
-                SelectedLlmProvider::build_grok(grok_workspace.clone(), configuration, budget)
+            (ConnectionMethod::Subscription, true, Some(retirement)) => {
+                GrokBuildRuntime::installed_in(grok_workspace.clone())
+                    .map(|runtime| {
+                        SelectedLlmProvider::with_grok_runtime(
+                            runtime.with_mac_retirement(retirement.clone()),
+                            configuration,
+                            budget,
+                        )
+                    })
+                    .map_err(LlmError::from)
             }
             (ConnectionMethod::Subscription, false, _) => {
                 OAuthTokenClient::with_keychain_interaction(
@@ -682,7 +741,7 @@ fn live_provider(
             Err(error) => Arc::new(UnavailableProvider(error)),
         }
     });
-    (factory, use_grok_build)
+    Ok((factory, use_grok_build))
 }
 
 fn bundled_client_id(bundle: &Path) -> String {
@@ -722,6 +781,7 @@ async fn serve(
     mut receive: mpsc::Receiver<Input>,
     mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
     ui: Arc<SessionUi>,
+    retirement: Arc<SessionGrokRetirement>,
 ) -> Result<Option<SessionExit>> {
     let mut output = io::stdout();
     let mut applied = ui.applied.subscribe();
@@ -759,7 +819,7 @@ async fn serve(
         );
     }
     ui.request(revision, active);
-    let opening = PreparedSession::open(&ui, cloud_speech);
+    let opening = PreparedSession::open(&ui, cloud_speech, &retirement);
     tokio::pin!(opening);
     let prepared = loop {
         tokio::select! {

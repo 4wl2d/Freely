@@ -58,6 +58,12 @@ impl DesktopGrokBuild {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn with_mac_retirement(mut self, retirement: freely_llm::GrokMacRetirement) -> Self {
+        self.runtime = self.runtime.with_mac_retirement(retirement);
+        self
+    }
+
     #[cfg(target_os = "windows")]
     pub fn installed_with_owned_workspace(
         directory: PathBuf,

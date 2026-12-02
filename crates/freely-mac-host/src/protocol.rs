@@ -632,6 +632,8 @@ pub enum SessionCommand {
 pub enum SessionEvent {
     Snapshot(SessionSnapshot),
     HiddenIdleCaptureEnded,
+    GrokRetirementPending,
+    GrokRetirementConfirmed,
     Action(ShellAction),
     DisplayShareApplied {
         revision: u64,
@@ -651,6 +653,8 @@ pub enum SessionEvent {
         reply: PresentationReply,
     },
 }
+
+pub const GROK_RETIREMENT_UNCONFIRMED: &str = "Could not confirm that Grok Build stopped.";
 
 pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> io::Result<Option<T>> {
     let mut line = Vec::new();
