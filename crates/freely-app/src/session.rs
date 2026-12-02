@@ -812,7 +812,6 @@ impl SessionCoordinator {
         {
             return;
         }
-        let now = (monotonic_uptime_seconds() - st.session_origin).max(0.0);
         let session_id = st.lifecycle.session_id().map(|id| id.raw_value());
 
         let (ev_src, ev_ep) = match &event {
@@ -832,15 +831,27 @@ impl SessionCoordinator {
             return;
         }
 
-        let is_final_seg = match &event {
-            TranscriptEvent::Upsert(s)
-            | TranscriptEvent::Insert(s)
-            | TranscriptEvent::Update(s)
-            | TranscriptEvent::Finalize(s)
-            | TranscriptEvent::Revise(s)
-                if s.finality == TranscriptFinality::Final =>
-            {
-                Some((s.id.raw_value(), s.revision))
+        let revision = match &event {
+            TranscriptEvent::Upsert(segment)
+            | TranscriptEvent::Insert(segment)
+            | TranscriptEvent::Update(segment)
+            | TranscriptEvent::Finalize(segment)
+            | TranscriptEvent::Revise(segment) => {
+                let name = match segment.finality {
+                    TranscriptFinality::Final => Some(DiagnosticName::TranscriptFinal),
+                    TranscriptFinality::Partial if freely_diag::FREELY_LOG.is_verbose() => {
+                        Some(DiagnosticName::TranscriptPartial)
+                    }
+                    TranscriptFinality::Partial => None,
+                };
+                name.map(|name| {
+                    (
+                        name,
+                        segment.id.raw_value(),
+                        segment.revision,
+                        segment.end_time,
+                    )
+                })
             }
             _ => None,
         };
@@ -853,11 +864,13 @@ impl SessionCoordinator {
             _ => None,
         };
 
+        let received_at = monotonic_uptime_seconds();
+        let now = (received_at - st.session_origin).max(0.0);
         let update = self.conversation.lock().apply(event, epoch, now);
         if update.result == ReconciliationResult::Accepted {
-            if let Some((seg_id, rev)) = is_final_seg {
+            if let Some((name, seg_id, rev, end_time)) = revision {
                 freely_diag::record(
-                    DiagnosticName::TranscriptFinal,
+                    name,
                     DiagnosticLevel::Debug,
                     DiagnosticScope {
                         session: session_id,
@@ -870,6 +883,14 @@ impl SessionCoordinator {
                         (
                             DiagnosticField::Epoch,
                             DiagnosticValue::int(source_epoch.raw_value()),
+                        ),
+                        (
+                            DiagnosticField::CaptureClockSeconds,
+                            DiagnosticValue::number(received_at),
+                        ),
+                        (
+                            DiagnosticField::AudioEndSessionSeconds,
+                            DiagnosticValue::number(end_time),
                         ),
                     ],
                     None,

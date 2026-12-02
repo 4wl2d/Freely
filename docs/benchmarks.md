@@ -80,6 +80,8 @@ The probe timestamps answer text and transcript revisions when their original GP
 
 After End, the session report `automatic-help-<pid>-<session-id>.json` includes `answerTiming` with the request admitted by the coordinator, the first nonblank text received from the provider and the first text published to the answer state. Join those events to the scene by generation ID and use the report's capture clock anchor to align timestamps. Retain incomplete or cancelled answers as separate outcomes and retain transport timing where the adapter records it.
 
+The opt-in macOS meeting service and standard Windows meeting process also report `transcriptTiming` for each accepted partial or final revision. Join the segment ID and revision to the separate scene record. `captureClockSeconds` is sampled before reconciliation, and `audioEndSessionSeconds` is the segment's reported end relative to session start. Measure heard audio against independently clocked fixture playback. Keep revisions that were superseded or never painted as misses for the corresponding stage. Use bounded fixture runs and require `traceComplete: true` with both session boundaries retained. Verbose session diagnostics share the bounded ring.
+
 The app trace measures CPU scene construction. For the visible-word and visible-answer release thresholds, record the composed desktop with the same host clock calibration and match the expected fixture words or answer against the pixels. Check scroll clipping, occlusion and capture exclusion. GPUI scene timestamps and application-only window readbacks cannot establish when the compositor displayed the content.
 
 ## Windows hidden idle

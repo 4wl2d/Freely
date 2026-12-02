@@ -477,6 +477,7 @@ impl PreparedSession {
                 Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
             }),
         };
+        scene_trace::enable_session_diagnostics();
         let coordinator = SessionCoordinator::new(
             Arc::new(AppStateSlices::new()),
             capture,

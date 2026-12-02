@@ -1,4 +1,5 @@
 use super::{DiagnosticEvent, DiagnosticField, DiagnosticName, DiagnosticRecorder};
+use freely_core::AudioSource;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -12,6 +13,8 @@ pub struct AutomaticHelpTrace {
     session_stop: Option<CaptureBoundary>,
     automatic_help: Vec<Admission>,
     answer_timing: Vec<AnswerTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_timing: Option<Vec<TranscriptTiming>>,
 }
 
 #[derive(Serialize)]
@@ -40,9 +43,22 @@ struct AnswerTiming {
     boundary: CaptureBoundary,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptTiming {
+    segment_id: Uuid,
+    revision: u64,
+    source: AudioSource,
+    event: DiagnosticName,
+    audio_end_session_seconds: f64,
+    #[serde(flatten)]
+    boundary: CaptureBoundary,
+}
+
 impl DiagnosticRecorder {
     /// Extract a single ended session without exporting the general diagnostic ring.
     pub fn automatic_help_trace(&self, session_id: Uuid) -> AutomaticHelpTrace {
+        let state = self.state.lock();
         let mut trace = AutomaticHelpTrace {
             schema_version: 1,
             session_id,
@@ -51,11 +67,11 @@ impl DiagnosticRecorder {
             session_stop: None,
             automatic_help: Vec::new(),
             answer_timing: Vec::new(),
+            transcript_timing: state.verbose.then_some(Vec::new()),
         };
         let mut valid = true;
-        let state = self.state.lock();
         // Retention is a contiguous suffix. With both boundaries present,
-        // no matching Info-level event inside the interval was evicted.
+        // no recorded event inside the interval was evicted.
         let (earlier, later) = state.ring.split_at(state.cursor);
         for event in later
             .iter()
@@ -83,6 +99,14 @@ impl DiagnosticRecorder {
                     Some(timing) => trace.answer_timing.push(timing),
                     None => valid = false,
                 },
+                DiagnosticName::TranscriptPartial | DiagnosticName::TranscriptFinal => {
+                    if let Some(timings) = &mut trace.transcript_timing {
+                        match transcript_timing(event) {
+                            Some(timing) => timings.push(timing),
+                            None => valid = false,
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -110,6 +134,12 @@ impl DiagnosticRecorder {
                                 timing.boundary.capture_clock_seconds,
                             )
                         })
+                        && trace.transcript_timing.iter().flatten().all(|timing| {
+                            within_session(
+                                timing.boundary.record_id,
+                                timing.boundary.capture_clock_seconds,
+                            )
+                        })
                 });
         trace
     }
@@ -126,6 +156,28 @@ fn answer_timing(event: &DiagnosticEvent) -> Option<AnswerTiming> {
     Some(AnswerTiming {
         generation_id: event.scope.request?,
         event: event.name,
+        boundary: capture_boundary(event)?,
+    })
+}
+
+fn transcript_timing(event: &DiagnosticEvent) -> Option<TranscriptTiming> {
+    Some(TranscriptTiming {
+        segment_id: event
+            .fields
+            .get(DiagnosticField::SegmentId.raw_value())?
+            .parse()
+            .ok()?,
+        revision: event
+            .fields
+            .get(DiagnosticField::Revision.raw_value())?
+            .parse()
+            .ok()?,
+        source: event.scope.source?,
+        event: event.name,
+        audio_end_session_seconds: nonnegative_number(
+            event,
+            DiagnosticField::AudioEndSessionSeconds,
+        )?,
         boundary: capture_boundary(event)?,
     })
 }
@@ -149,11 +201,11 @@ fn admission(event: &DiagnosticEvent) -> Option<Admission> {
 }
 
 fn capture_clock(event: &DiagnosticEvent) -> Option<f64> {
-    let seconds: f64 = event
-        .fields
-        .get(DiagnosticField::CaptureClockSeconds.raw_value())?
-        .parse()
-        .ok()?;
+    nonnegative_number(event, DiagnosticField::CaptureClockSeconds)
+}
+
+fn nonnegative_number(event: &DiagnosticEvent, field: DiagnosticField) -> Option<f64> {
+    let seconds: f64 = event.fields.get(field.raw_value())?.parse().ok()?;
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
@@ -197,6 +249,7 @@ mod tests {
         let trace = recorder.automatic_help_trace(session);
         assert!(trace.trace_complete);
         let encoded = serde_json::to_value(trace).unwrap();
+        assert!(encoded.get("transcriptTiming").is_none());
         assert_eq!(encoded["sessionStart"]["captureClockSeconds"], 1000.0);
         assert_eq!(encoded["sessionStop"]["captureClockSeconds"], 1001.0);
         assert_eq!(
@@ -266,5 +319,59 @@ mod tests {
                 { "recordId": 5, "generationId": generation, "event": "llm.first_text_published", "captureClockSeconds": 1000.4 },
             ]),
         );
+    }
+
+    #[test]
+    fn exports_partial_and_final_transcript_revisions_with_session_clock_bounds() {
+        use DiagnosticLevel::{Debug, Info};
+        use DiagnosticName::{SessionStarted, SessionStopped, TranscriptFinal, TranscriptPartial};
+
+        let recorder = DiagnosticRecorder::new(8, true);
+        let session = Uuid::from_u128(1);
+        let other_session = Uuid::from_u128(2);
+        let segment = Uuid::from_u128(0xabcd);
+        let record = |name, level, owner, clock, revision, audio_end| {
+            recorder.record(
+                name,
+                level,
+                DiagnosticScope {
+                    session: Some(owner),
+                    request: None,
+                    source: Some(AudioSource::SystemAudio),
+                },
+                &[
+                    (DiagnosticField::SegmentId, DiagnosticValue::id(segment)),
+                    (DiagnosticField::Revision, DiagnosticValue::int(revision)),
+                    (
+                        DiagnosticField::CaptureClockSeconds,
+                        DiagnosticValue::number(clock),
+                    ),
+                    (
+                        DiagnosticField::AudioEndSessionSeconds,
+                        DiagnosticValue::number(audio_end),
+                    ),
+                ],
+                None,
+            );
+        };
+        record(SessionStarted, Info, session, 1000.0, 0, 0.0);
+        record(TranscriptPartial, Debug, session, 1000.4, 1, 0.2);
+        record(TranscriptFinal, Debug, other_session, 1000.6, 2, 0.3);
+        record(TranscriptFinal, Debug, session, 1000.8, 2, 0.4);
+        record(SessionStopped, Info, session, 1001.0, 0, 0.0);
+
+        let trace = recorder.automatic_help_trace(session);
+        assert!(trace.trace_complete);
+        let report = serde_json::to_value(trace).unwrap();
+        assert_eq!(
+            report["transcriptTiming"],
+            serde_json::json!([
+                { "recordId": 2, "segmentId": segment, "revision": 1, "source": "systemAudio", "event": "transcript.partial", "captureClockSeconds": 1000.4, "audioEndSessionSeconds": 0.2 },
+                { "recordId": 4, "segmentId": segment, "revision": 2, "source": "systemAudio", "event": "transcript.final", "captureClockSeconds": 1000.8, "audioEndSessionSeconds": 0.4 },
+            ]),
+        );
+
+        record(TranscriptFinal, Debug, session, 1001.1, 3, 0.4);
+        assert!(!recorder.automatic_help_trace(session).trace_complete);
     }
 }

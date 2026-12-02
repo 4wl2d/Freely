@@ -82,6 +82,8 @@ pub enum DiagnosticName {
     DecodeCompleted,
     #[serde(rename = "stt.decode_failed")]
     DecodeFailed,
+    #[serde(rename = "transcript.partial")]
+    TranscriptPartial,
     #[serde(rename = "transcript.final")]
     TranscriptFinal,
     #[serde(rename = "context.prepared")]
@@ -175,6 +177,7 @@ impl DiagnosticName {
             Self::AudioGap => "audio.gap",
             Self::DecodeCompleted => "stt.decode_completed",
             Self::DecodeFailed => "stt.decode_failed",
+            Self::TranscriptPartial => "transcript.partial",
             Self::TranscriptFinal => "transcript.final",
             Self::ContextPrepared => "context.prepared",
             Self::ContextInvalidated => "context.invalidated",
@@ -243,6 +246,7 @@ pub enum DiagnosticField {
     DelaySeconds,
     DurationSeconds,
     CaptureClockSeconds,
+    AudioEndSessionSeconds,
     Failure,
     TranscriptionOnly,
     SegmentId,
@@ -282,6 +286,7 @@ impl DiagnosticField {
             Self::DelaySeconds => "delaySeconds",
             Self::DurationSeconds => "durationSeconds",
             Self::CaptureClockSeconds => "captureClockSeconds",
+            Self::AudioEndSessionSeconds => "audioEndSessionSeconds",
             Self::Failure => "failure",
             Self::TranscriptionOnly => "transcriptionOnly",
             Self::SegmentId => "segmentID",
@@ -666,6 +671,10 @@ impl DiagnosticRecorder {
 
     pub fn set_verbose(&self, enabled: bool) {
         self.state.lock().verbose = enabled;
+    }
+
+    pub fn is_verbose(&self) -> bool {
+        self.state.lock().verbose
     }
 
     pub fn record(

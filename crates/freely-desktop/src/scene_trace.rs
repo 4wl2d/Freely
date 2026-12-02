@@ -31,6 +31,12 @@ pub fn enabled() -> bool {
     DIRECTORY.is_some()
 }
 
+pub fn enable_session_diagnostics() {
+    if enabled() {
+        freely_diag::FREELY_LOG.set_verbose(true);
+    }
+}
+
 /// Write the ended session's admission evidence on a worker, outside GPUI.
 pub async fn export_automatic_help(session_id: Option<Uuid>) {
     let (Some(session_id), Some(directory)) = (session_id, DIRECTORY.as_ref()) else {

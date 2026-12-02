@@ -231,6 +231,7 @@ impl Meeting {
             }
         };
         let screen = Arc::new(screen);
+        scene_trace::enable_session_diagnostics();
         let coordinator = SessionCoordinator::new(
             Arc::default(),
             capture,
