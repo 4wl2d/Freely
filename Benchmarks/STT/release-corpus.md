@@ -82,6 +82,8 @@ Keep the recordings and working transcripts outside Git. Verify the selected med
 
 An 8.1-second RUEG diagnostic used the MP3 linked by the released annotation for `USbi74MR_isR`. Its final communication unit contains the English phrase “in the back”, transcribed in Cyrillic in the normalized tier. The packaged macOS Parakeet and Whisper base q5_1 workers both produced Russian text and lost the full English phrase. The excerpt is a single elicited retelling. Mixed dialogue with timed question labels and speaker coverage needs separate evaluation. [Artifact and hashes](../results/macos-packaged-rueg-switch.json)
 
+A follow-up on `cdd5ff6` ran both packaged Whisper profiles against the same 539 read Russian questions. Base q5_1 had 1,005 errors over 3,302 reference words for 30.44% WER. Small q5_1 had 526 errors for 15.93% WER. Both processed all 539 clips without empty or failed responses. In the separate RUEG excerpt, both profiles missed the full annotated English phrase with automatic language selection and with the Russian hint. These results cover the pinned read corpus and one elicited retelling. [Paired run and hashes](../results/macos-packaged-whisper-ru-profiles-cdd5ff6.json)
+
 Annotate conversational negatives from continuous windows with known coverage, such as ordinary statements and questions aimed at a different interlocutor. Review quotations, rhetorical questions, and uncertain intent as ambiguous intervals. A corpus question mark or speech-act category establishes a candidate utterance. Assistance labels require the surrounding interaction.
 
 ## Score new cohorts
