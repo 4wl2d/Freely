@@ -681,8 +681,8 @@ fn render_welcome(
         "После нажатия «Начать встречу» Freely захватывает звук с выбранного микрофона и из выбранного приложения.",
     );
     let privacy = style.t(
-        "Local transcription keeps audio on this PC. A connected answer model receives conversation context for answers. Cloud transcription requires separate approval to send audio.",
-        "При локальной расшифровке звук остаётся на компьютере. Подключённая модель получает контекст разговора для подготовки ответов. Для отправки звука на облачную расшифровку нужно отдельное согласие.",
+        "Local transcription keeps audio on this PC. Cloud transcription needs separate approval to send audio. The selected AI receives conversation context for requested answers and automatic hints when enabled.",
+        "При локальной расшифровке звук остаётся на компьютере. Для облачной расшифровки нужно отдельное согласие на отправку звука. Выбранный ИИ получает контекст разговора для ответов по запросу и для автоматических подсказок, если они включены.",
     );
     div()
         .flex()

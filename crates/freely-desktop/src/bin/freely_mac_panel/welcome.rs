@@ -124,8 +124,8 @@ pub(super) fn render(
         "Выберите микрофон и приложение встречи. В настройке можно выбрать весь системный звук. Захват начнётся после нажатия «Начать встречу».",
     );
     let data = tr(
-        "Transcription runs on this Mac by default. Cloud transcription requires your permission to send audio. When you ask AI for an answer, the selected connection receives the context for that request.",
-        "По умолчанию звук расшифровывается на этом Mac. Облачная расшифровка требует согласия на отправку звука. Когда вы просите ИИ дать ответ, выбранное подключение получает контекст этого запроса.",
+        "Transcription stays on this Mac by default. Cloud transcription needs separate approval to send audio. The selected AI receives conversation context for requested answers and automatic hints when enabled.",
+        "По умолчанию звук расшифровывается на этом Mac. Для облачной расшифровки нужно отдельное согласие на отправку звука. Выбранный ИИ получает контекст разговора для ответов по запросу и для автоматических подсказок, если они включены.",
     );
     let language_button = |target, label, selected| {
         button(
