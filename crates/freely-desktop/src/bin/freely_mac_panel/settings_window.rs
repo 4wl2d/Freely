@@ -177,7 +177,7 @@ impl SettingsWindow {
             instructions.text.setFont(Some(&NSFont::systemFontOfSize(
                 14.0 * f64::from(percent) / 100.0,
             )));
-            let id = window.window_handle().window_id();
+            let id = gpui::Window::window_handle(window).window_id();
             let context_send = send.clone();
             let instructions_keys = InstructionsKeyMonitor::install(
                 &native,

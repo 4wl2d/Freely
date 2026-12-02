@@ -352,8 +352,11 @@ mod tests {
                     "fixture-token".into(),
                     Instant::now() + Duration::from_secs(60),
                 ));
-                let gate = approval.clone();
-                let failure_gate = approval.clone();
+                let gate = PlanOutput {
+                    approval: approval.clone(),
+                    upload: None,
+                };
+                let failure_gate = gate.clone();
                 let jobs = RequestJobs::default();
                 let (ready, prepared_to_publish) = oneshot::channel();
                 let (resume, may_publish) = oneshot::channel();
