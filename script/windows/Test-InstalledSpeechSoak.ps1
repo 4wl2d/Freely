@@ -9,11 +9,15 @@ param(
     [Parameter(Mandatory)][string]$CorpusDirectory,
     [Parameter(Mandatory)][string]$ModelRoot,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
-    [switch]$HostedComponent
+    [switch]$HostedComponent,
+    [switch]$HostedAmiFixture
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($HostedAmiFixture -and (!$HostedComponent -or $ExpectedSigningCertificateThumbprint)) {
+    throw 'The public AMI fixture requires the unsigned hosted component lane.'
+}
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
 . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
@@ -162,15 +166,30 @@ try {
         }
     }
 
-    $receipt.fixtures = @(foreach ($fixture in @(
+    $fixtures = @(
         @{ name = 'local.f32'; size = 1943104; sha256 = '51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b' }
         @{ name = 'remote.f32'; size = 2183644; sha256 = 'fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6' }
-    )) {
+    )
+    $fixtureDescription = 'two-source Mac replay fixture'
+    if ($HostedAmiFixture) {
+        $fixtureManifestPath = Join-Path $PSScriptRoot '../../Benchmarks/STT/hosted-soak-ami-manifest.json'
+        Open-FreelySoakInput $fixtureManifestPath $handles
+        $fixtureManifest = Get-Content -LiteralPath $fixtureManifestPath -Raw | ConvertFrom-Json -AsHashtable
+        if ($fixtureManifest.schemaVersion -ne 1 -or $fixtureManifest.fixtureProfile -cne 'ami-public-300s-v1' -or
+            ($fixtureManifest.fixtures.name -join ',') -cne 'local.f32,remote.f32') {
+            throw 'Unexpected manifest for the public AMI replay fixture.'
+        }
+        $fixtures = $fixtureManifest.fixtures
+        $fixtureDescription = 'public AMI replay fixture'
+        $receipt.fixtureProfile = $fixtureManifest.fixtureProfile
+        $receipt.fixtureManifestSha256 = Get-FreelySoakHash $fixtureManifestPath
+    }
+    $receipt.fixtures = @(foreach ($fixture in $fixtures) {
         $path = Join-Path $corpus $fixture.name
         Open-FreelySoakInput $path $handles
         if ((Get-Item -LiteralPath $path).Length -ne $fixture.size -or
             (Get-FreelySoakHash $path) -cne $fixture.sha256) {
-            throw 'The staged PCM did not match the pinned two-source Mac replay fixture.'
+            throw "The staged PCM did not match the pinned $fixtureDescription."
         }
         $fixture
     })

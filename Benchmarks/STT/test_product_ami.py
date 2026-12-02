@@ -1,8 +1,11 @@
+import hashlib
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 import product_ami
 
@@ -36,6 +39,46 @@ def revision(frame, segment, sequence, revision_number, text, final=False):
 
 
 class ProductAmiTests(unittest.TestCase):
+    def test_hosted_soak_publishes_verified_little_endian_pair(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "soak.json"
+            source_manifest = root / "recordings.json"
+            input_samples = (-32768, -1, 0, 1, 32767)
+            tail = bytes((16000 - len(input_samples)) * 2)
+            expected = struct.pack("<5f", -1, -1 / 32768, 0, 1 / 32768, 32767 / 32768) + bytes(2 * len(tail))
+            expected_sha256 = hashlib.sha256(expected).hexdigest()
+            fixtures, recordings = [], []
+            for source in ("local", "remote"):
+                wav = root / f"{source}.wav"
+                with wave.open(str(wav), "wb") as output:
+                    output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    output.writeframes(bytes(32000) + struct.pack("<5h", *input_samples) + tail)
+                recordings.append({"meeting": source, "file": wav.name, "bytes": wav.stat().st_size,
+                                   "sha256": product_ami.sha256(wav)})
+                fixtures.append({"meeting": source, "name": f"{source}.f32", "size": len(expected),
+                                 "sha256": expected_sha256})
+            product_ami.write_json(manifest, {"cutStartSeconds": 1, "loopSeconds": 1, "fixtures": fixtures})
+            product_ami.write_json(source_manifest, {
+                "license": "CC-BY-4.0", "licenseSource": "test", "attribution": "test", "recordings": recordings,
+            })
+            output = root / "prepared"
+            with (patch.object(product_ami, "HOSTED_SOAK_MANIFEST", manifest),
+                  patch.object(product_ami, "RELEASE_AMI_MANIFEST", source_manifest)):
+                product_ami.prepare_hosted_soak(root, output)
+                for fixture in fixtures:
+                    self.assertEqual((output / fixture["name"]).read_bytes(), expected)
+                receipt = json.loads((output / "prepared.json").read_text())
+                self.assertEqual([entry["recording"] for entry in receipt["fixtures"]], recordings)
+                with self.assertRaisesRegex(ValueError, "Output already exists"):
+                    product_ami.prepare_hosted_soak(root, output)
+                wav = root / "remote.wav"
+                wav.write_bytes(wav.read_bytes()[:-1] + b"\x01")
+                rejected = root / "rejected"
+                with self.assertRaisesRegex(ValueError, "Pinned AMI WAV size or SHA-256 mismatch"):
+                    product_ami.prepare_hosted_soak(root, rejected)
+                self.assertFalse(rejected.exists())
+
     def test_scorer_reconstructs_revisions_and_removes_retracted_text(self):
         rows = [
             *input_rows(4),

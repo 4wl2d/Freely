@@ -29,10 +29,10 @@ function New-Candidate {
 }
 
 function Assert-PreflightError {
-    param([hashtable]$Arguments, [string]$Expected)
+    param([hashtable]$Arguments, [string]$Expected, [string]$Script = $installed)
 
     try {
-        & $installed @Arguments
+        & $Script @Arguments
     }
     catch {
         if ($_.Exception.Message -ceq $Expected) { return }
@@ -78,6 +78,22 @@ try {
     $wrongSchema = 'Component inventory does not apply to this MSI'
     Assert-PreflightError $signed $wrongSchema
     Assert-PreflightError @{ Architecture = 'x64'; PackageDirectory = $alternate.Directory } $wrongSchema
+    $soakScript = Join-Path $PSScriptRoot 'Test-InstalledSpeechSoak.ps1'
+    $soak = @{
+        Architecture = 'x64'
+        PackageDirectory = $alternate.Directory
+        ExpectedSourceTree = '1' * 40
+        ExpectedProvenanceSha256 = '2' * 64
+        ExpectedSigningCertificateThumbprint = $signer
+        CorpusDirectory = $fixture
+        ModelRoot = $fixture
+        EvidenceDirectory = $fixture
+        HostedAmiFixture = $true
+    }
+    $wrongLane = 'The public AMI fixture requires the unsigned hosted component lane.'
+    Assert-PreflightError $soak $wrongLane $soakScript
+    $soak.HostedComponent = $true
+    Assert-PreflightError $soak $wrongLane $soakScript
     Write-Host 'All installed candidate binding checks passed.'
 }
 finally {

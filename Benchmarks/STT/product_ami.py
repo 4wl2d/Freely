@@ -6,10 +6,15 @@ from collections import defaultdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import wave
 
 from aligned_latency import has_paced_replay_clock, measure, observed_input_clocks
 from analyze import percentile
+from prepare_release_ami import MANIFEST as RELEASE_AMI_MANIFEST
 from text_metrics import words
 
 
@@ -23,6 +28,7 @@ FRAME_RATE = 50
 SAMPLES_PER_FRAME = SAMPLE_RATE // FRAME_RATE
 FRAMES_PER_SOURCE = (CUT_END - CUT_START + PADDING_SECONDS) * FRAME_RATE
 CHECKSUMS_SHA256 = "51f1d044682bae04550c601db9201d339eaa48f87933d8d9923e528642172d21"
+HOSTED_SOAK_MANIFEST = Path(__file__).with_name("hosted-soak-ami-manifest.json")
 EPSILON = 1e-8
 
 
@@ -38,6 +44,46 @@ def sha256(path):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def prepare_hosted_soak(cache, output):
+    manifest = json.loads(HOSTED_SOAK_MANIFEST.read_text(encoding="utf-8"))
+    upstream = json.loads(RELEASE_AMI_MANIFEST.read_text(encoding="utf-8"))
+    recordings = {recording["meeting"]: recording for recording in upstream["recordings"]}
+    cut_start = manifest["cutStartSeconds"] * SAMPLE_RATE
+    loop_seconds = manifest["loopSeconds"]
+    check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
+    with TemporaryDirectory(dir=output.parent) as temp:
+        staged = Path(temp) / "pcm"
+        staged.mkdir()
+        sources = []
+        for fixture in manifest["fixtures"]:
+            recording = recordings[fixture["meeting"]]
+            wav = cache / recording["file"]
+            pcm = staged / fixture["name"]
+            with wav.open("rb") as source:
+                check(os.fstat(source.fileno()).st_size == recording["bytes"]
+                      and hashlib.file_digest(source, "sha256").hexdigest() == recording["sha256"],
+                      f"Pinned AMI WAV size or SHA-256 mismatch: {wav}")
+                source.seek(0)
+                with wave.open(source, "rb") as audio, pcm.open("xb") as target:
+                    check((audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getcomptype())
+                          == (1, 2, SAMPLE_RATE, "NONE"), f"Unexpected AMI WAV format: {wav}")
+                    audio.setpos(cut_start)
+                    for _ in range(loop_seconds):
+                        samples = audio.readframes(SAMPLE_RATE)
+                        check(len(samples) == SAMPLE_RATE * 2, f"Incomplete AMI cut: {wav}")
+                        target.write(struct.pack(f"<{SAMPLE_RATE}f", *(
+                            sample / 32768 for (sample,) in struct.iter_unpack("=h", samples))))
+            check(pcm.stat().st_size == fixture["size"] and sha256(pcm) == fixture["sha256"],
+                  f"Derived AMI PCM size or SHA-256 mismatch: {fixture['name']}")
+            sources.append({**fixture, "recording": recording})
+        write_json(staged / "prepared.json", {
+            **manifest, "sampleRate": SAMPLE_RATE, "fixtures": sources,
+            **{key: upstream[key] for key in ("license", "licenseSource", "attribution")},
+        })
+        check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
+        staged.rename(output)
 
 
 def fixture_id(source):
@@ -261,7 +307,8 @@ def score(trace, prepared, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, arguments in (("prepare", ("cache",)), ("score", ("trace", "prepared"))):
+    for name, arguments in (("prepare", ("cache",)), ("score", ("trace", "prepared")),
+                            ("prepare-hosted-soak", ("cache",))):
         command = commands.add_parser(name)
         for argument in (*arguments, "output"):
             command.add_argument(f"--{argument}", required=True, type=Path)
@@ -272,9 +319,11 @@ def main():
     try:
         if args.command == "prepare":
             prepare(args.cache, args.checksums, args.output)
+        elif args.command == "prepare-hosted-soak":
+            prepare_hosted_soak(args.cache, args.output)
         else:
             score(args.trace, args.prepared, args.output)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.error(str(error))
 
 

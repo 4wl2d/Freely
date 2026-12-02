@@ -139,9 +139,25 @@ runner must report Windows 11 client, and the x64 runner must report Windows
 Server 2025 or newer. The adapter allows 4 hours 30 minutes after launch for
 the 14,490-second replay.
 
-These receipts measure synthetic two-source headless replay and Windows
-working-set growth. Physical capture, full-meeting teardown and signed native
-client acceptance have separate release gates.
+For a hosted component check using only public data, stage the ES2004d and
+TS3003d WAVs from `Benchmarks/STT/release-ami-manifest.json` in `$amiCache`.
+Prepare the two 300-second cuts from the pinned WAVs into a new `$stagedAmiPcm`
+directory. This command verifies both inputs and outputs locally.
+
+```powershell
+uv run --no-project --offline --no-python-downloads python Benchmarks/STT/product_ami.py `
+    prepare-hosted-soak --cache $amiCache --output $stagedAmiPcm
+```
+
+Use `$stagedAmiPcm` for `-CorpusDirectory` and pass `-HostedComponent -HostedAmiFixture`
+in place of `-ExpectedSigningCertificateThumbprint`. The replay receipt records
+`ami-public-300s-v1` and the fixture manifest hash. Both RSS windows exercise
+the same section of each 300-second loop. The signed candidate replay requires
+the Mac synthetic PCM hashes above.
+
+These receipts measure two-source headless replay and Windows working-set
+growth. Physical capture, full-meeting teardown and signed native client
+acceptance have separate release gates.
 
 The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
