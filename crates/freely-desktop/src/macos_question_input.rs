@@ -43,8 +43,13 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn handle_key_down(&self, event: &NSEvent) {
+            let modifiers = event.modifierFlags()
+                & (NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Control
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Shift);
             if matches!(event.keyCode(), RETURN_KEY | KEYPAD_ENTER_KEY)
-                && !event.modifierFlags().contains(NSEventModifierFlags::Shift)
+                && modifiers.is_empty()
                 && !self.hasMarkedText()
             {
                 if !event.isARepeat() {
