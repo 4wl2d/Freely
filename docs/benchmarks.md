@@ -376,6 +376,11 @@ Local p95 was 0.774 s across 13 of 28. The separately ranked p95 between
 observing a worker response and accepting the revision was about 0.09 ms.
 The raw trace was rescored independently. [Product-path result and digests](../Benchmarks/results/macos-parakeet-ami-product-timing-aa6eb9b.json)
 
+Among the 67 remote words first matched after 1.2 s, 65 first appeared in
+partial revisions and two in final revisions. These timings start at each
+word ending. The final-revision target requires independently annotated
+utterance ends and the corresponding displayed text.
+
 The packaged macOS Core ML worker from `fc027d4` recognized the final two
 reference words on 110 of 133 spontaneous AMI question windows from 11
 speakers across three meetings. Three responses were empty and 20 did not
