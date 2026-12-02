@@ -28,6 +28,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "speech-benchmark")]
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -210,6 +212,10 @@ impl CoordinatorInner {
     }
 }
 
+/// Receives a transcript event and its acceptance time in parent-process uptime seconds.
+#[cfg(feature = "speech-benchmark")]
+pub type BenchmarkTranscriptObserver = dyn Fn(TranscriptEvent, f64) + Send + Sync;
+
 /// Owns session lifecycle, per-source audio pipelines, and generation coordination.
 /// Publishes processing telemetry separately from changes to displayed input levels.
 pub struct SessionCoordinator {
@@ -221,6 +227,8 @@ pub struct SessionCoordinator {
     make_transcriber: TranscriberFactory,
     make_provider: ProviderFactory,
     transcriber_acquisition: tokio::sync::Mutex<()>,
+    #[cfg(feature = "speech-benchmark")]
+    benchmark_transcript_observer: OnceLock<Arc<BenchmarkTranscriptObserver>>,
     inner: Mutex<CoordinatorInner>,
 }
 
@@ -246,6 +254,8 @@ impl SessionCoordinator {
             make_transcriber,
             make_provider,
             transcriber_acquisition: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "speech-benchmark")]
+            benchmark_transcript_observer: OnceLock::new(),
             inner: Mutex::new(CoordinatorInner {
                 lifecycle: SessionLifecycle::new(),
                 capture_started: false,
@@ -269,6 +279,16 @@ impl SessionCoordinator {
                 last_question: None,
             }),
         })
+    }
+
+    /// Registers an inline benchmark observer before starting the session.
+    /// Use a nonblocking observer independent of the coordinator.
+    #[cfg(feature = "speech-benchmark")]
+    pub fn set_benchmark_transcript_observer(
+        &self,
+        observer: Arc<BenchmarkTranscriptObserver>,
+    ) -> bool {
+        self.benchmark_transcript_observer.set(observer).is_ok()
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -864,10 +884,19 @@ impl SessionCoordinator {
             _ => None,
         };
 
+        #[cfg(feature = "speech-benchmark")]
+        let benchmark_event = self
+            .benchmark_transcript_observer
+            .get()
+            .map(|observer| (observer, event.clone()));
         let received_at = monotonic_uptime_seconds();
         let now = (received_at - st.session_origin).max(0.0);
         let update = self.conversation.lock().apply(event, epoch, now);
         if update.result == ReconciliationResult::Accepted {
+            #[cfg(feature = "speech-benchmark")]
+            if let Some((observer, event)) = benchmark_event {
+                observer(event, monotonic_uptime_seconds());
+            }
             if let Some((name, seg_id, rev, end_time)) = revision {
                 freely_diag::record(
                     name,

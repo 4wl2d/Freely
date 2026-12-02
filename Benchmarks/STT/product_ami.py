@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Prepare frozen AMI PCM or score a private product transcript timing trace."""
+
+import argparse
+from collections import defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+
+from aligned_latency import has_paced_replay_clock, measure, observed_input_clocks
+from analyze import percentile
+from text_metrics import words
+
+
+SOURCES = {"localUser": ("local.f32", 28), "systemAudio": ("remote.f32", 893)}
+CUT_START = 1200
+CUT_END = 1500
+CLIP_SECONDS = 15
+PADDING_SECONDS = 1
+SAMPLE_RATE = 16000
+FRAME_RATE = 50
+SAMPLES_PER_FRAME = SAMPLE_RATE // FRAME_RATE
+FRAMES_PER_SOURCE = (CUT_END - CUT_START + PADDING_SECONDS) * FRAME_RATE
+CHECKSUMS_SHA256 = "51f1d044682bae04550c601db9201d339eaa48f87933d8d9923e528642172d21"
+EPSILON = 1e-8
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def fixture_id(source):
+    return f"{source}-EN2001a-{CUT_START}-{CUT_END}"
+
+
+def fixture_plan():
+    return [{"source": source, "fixture": fixture_id(source)} for source in SOURCES]
+
+
+def prepare(cache, checksums, output):
+    check(sha256(checksums) == CHECKSUMS_SHA256, "Expected the pinned AMI input checksum receipt")
+    hashes = dict(line.split("  ", 1)[::-1] for line in checksums.read_text().splitlines())
+    check(len(hashes) == 49, "Expected 49 distinct input checksum entries")
+    paired = cache / "paired-corpus-v1"
+    output.mkdir(mode=0o700)
+    fixtures, verified_pcm = [], {}
+    for source, (filename, expected_words) in SOURCES.items():
+        metadata = paired / f"{source}-endpoint-heldout.json"
+        check(sha256(metadata) == hashes[metadata.name], f"AMI fixture metadata changed for {source}")
+        clips = json.loads(metadata.read_text())
+        starts = range(CUT_START, CUT_END, CLIP_SECONDS)
+        check(len(clips) == len(starts), f"Unexpected clip count for {source}")
+        reference = []
+        with (output / filename).open("xb") as stream:
+            for first, clip in zip(starts, clips):
+                expected = f"{source}-EN2001a-{first}-{first + CLIP_SECONDS}.f32"
+                check(clip["file"] == expected and clip["sourceStart"] == first
+                      and clip["duration"] == CLIP_SECONDS and clip["split"] == "heldout"
+                      and clip["sha256"] == hashes[expected], f"Unexpected cut for {expected}")
+                pcm = (paired / expected).read_bytes()
+                check(len(pcm) == CLIP_SECONDS * SAMPLE_RATE * 4
+                      and hashlib.sha256(pcm).hexdigest() == hashes[expected], f"PCM changed for {expected}")
+                stream.write(pcm)
+                reference.extend(word for word in clip["words"] if CUT_START < word["end"] <= CUT_END)
+        reference.sort(key=lambda item: (item["start"], item["channel"]))
+        check(sum(len(words(item["text"])) for item in reference) == expected_words,
+              f"Unexpected heldout timed reference denominator for {source}")
+        fixtures.append({
+            "id": fixture_id(source), "sourceStart": CUT_START,
+            "duration": CUT_END - CUT_START + PADDING_SECONDS, "words": reference,
+        })
+        verified_pcm[filename] = sha256(output / filename)
+    write_json(output / "timed-fixtures.json", fixtures)
+    write_json(output / "replay-plan.json", fixture_plan())
+    write_json(output / "prepared.json", {
+        "upstreamChecksumReceiptSha256": CHECKSUMS_SHA256,
+        "audioSecondsPerSource": CUT_END - CUT_START,
+        "runtimeSilenceSecondsPerSource": PADDING_SECONDS,
+        "timedReferenceWords": {source: count for source, (_, count) in SOURCES.items()},
+        "filesSha256": {
+            **verified_pcm,
+            **{name: sha256(output / name) for name in ("timed-fixtures.json", "replay-plan.json")},
+        },
+    })
+
+
+def elapsed(row, field):
+    value = row[field]
+    check(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+          f"Invalid {field} on {row['event']} row")
+    return value
+
+
+def segment_identity(row):
+    epoch, segment = row["streamEpoch"], row["segmentId"]
+    check(type(epoch) is int and epoch >= 0 and isinstance(segment, str) and segment,
+          f"Invalid segment identity for {row['source']}")
+    return row["source"], epoch, segment
+
+
+def identity(row, revision_field):
+    source, epoch, segment = segment_identity(row)
+    revision = row[revision_field]
+    check(type(revision) is int and revision > 0, f"Invalid revision for {row['source']} segment {segment}")
+    return source, epoch, segment, revision
+
+
+def derive_observations(rows):
+    check(has_paced_replay_clock(rows), "Missing observed monotonic input clock")
+    clocks = observed_input_clocks(rows, enforce_pace=True)
+    expected = {(source, fixture_id(source)) for source in SOURCES}
+    check(set(clocks) == expected and all(len(clock) == FRAMES_PER_SOURCE for clock in clocks.values()),
+          f"Expected {FRAMES_PER_SOURCE} paced input frames for each source")
+
+    ended, decodes, accepted, epochs = set(), {}, [], {}
+    for row in rows:
+        event = row["event"]
+        if event == "clock":
+            continue
+        source, fixture = row["source"], row["fixture"]
+        check((source, fixture) in expected and source not in ended,
+              f"Unexpected or already ended source {source!r}")
+        if event == "input":
+            continue
+        if event == "end":
+            check(row["passed"] is True and type(row["frames20ms"]) is int
+                  and row["frames20ms"] == FRAMES_PER_SOURCE,
+                  f"Source {source} did not finish cleanly")
+            ended.add(source)
+        elif event == "decode":
+            _, epoch, _ = segment_identity(row)
+            check(epochs.setdefault(source, epoch) == epoch, f"Source epoch changed during replay for {source}")
+            boundary = elapsed(row, "representedEndSeconds")
+            frame = round(boundary * FRAME_RATE)
+            clock = clocks[(source, fixture)]
+            check(frame in clock and abs(boundary - frame / FRAME_RATE) <= EPSILON,
+                  f"Decode has no exact observed input boundary for {source}")
+            submitted = elapsed(row, "submittedWallElapsed")
+            returned = elapsed(row, "returnedWallElapsed")
+            elapsed(row, "nativeProcessingMilliseconds")
+            check(clock[frame] <= submitted + EPSILON and submitted <= returned + EPSILON,
+                  f"Impossible input, decode submit or worker response order for {source}")
+            check(type(row["isFinal"]) is bool, f"Invalid decode finality for {source}")
+            if row["emittedRevision"] is not None:
+                key = identity(row, "emittedRevision")
+                check(key not in decodes, f"Duplicate decode for emitted revision {key!r}")
+                decodes[key] = (frame, row)
+        elif event == "accepted":
+            check(row["kind"] in ("revision", "retract"),
+                  f"Unscorable accepted transcript event {row['kind']!r} on {source}")
+            elapsed(row, "wallElapsed")
+            accepted.append(row)
+        else:
+            raise ValueError(f"Unexpected benchmark event {event!r}")
+    check(ended == set(SOURCES), "Missing clean completion for a source")
+
+    segments, last_revisions, boundaries = defaultdict(dict), {}, {}
+    response_to_acceptance = defaultdict(list)
+    observations = [row for row in rows if row["event"] in ("clock", "input")]
+    for row in sorted(accepted, key=lambda item: item["wallElapsed"]):
+        source, epoch, segment, revision = key = identity(row, "revision")
+        check(epochs.setdefault(source, epoch) == epoch, f"Source epoch changed during replay for {source}")
+        segment_key = source, epoch, segment
+        check(revision > last_revisions.get(segment_key, 0), f"Non-increasing revision {key!r}")
+        last_revisions[segment_key] = revision
+        lane = segments[source]
+        previous = lane.get(segment)
+        if row["kind"] == "retract":
+            check(previous is not None, f"Retract refers to unknown segment {key!r}")
+            del lane[segment]
+            frame = boundaries[source]
+            decode = None
+        else:
+            check(key in decodes, f"No observed decode for accepted revision {key!r}")
+            frame, decode = decodes.pop(key)
+            check(type(row["sequence"]) is int and row["sequence"] >= 0
+                  and type(row["final"]) is bool and row["final"] == decode["isFinal"]
+                  and isinstance(row["text"], str) and row["text"],
+                  f"Invalid accepted transcript revision {key!r}")
+            check(previous is None or row["sequence"] == previous["sequence"],
+                  f"Sequence changed within segment {key!r}")
+            check(previous is not None or all(item["sequence"] != row["sequence"] for item in lane.values()),
+                  f"Duplicate live sequence for {key!r}")
+            check(frame >= boundaries.get(source, 0) and decode["returnedWallElapsed"] <= row["wallElapsed"] + EPSILON,
+                  f"Accepted revision precedes its decode or audio boundary {key!r}")
+            lane[segment] = row
+            boundaries[source] = frame
+            response_to_acceptance[source].append(max(0.0, row["wallElapsed"] - decode["returnedWallElapsed"]))
+        observation = {
+            "event": "partial", "source": source, "fixture": row["fixture"],
+            "streamEpoch": epoch, "segmentId": segment, "revision": revision, "kind": row["kind"],
+            "sourceEnd": frame / FRAME_RATE, "fixtureEnd": frame / FRAME_RATE, "wallElapsed": row["wallElapsed"],
+            "text": " ".join(item["text"] for item in sorted(lane.values(), key=lambda item: item["sequence"])),
+        }
+        if decode is not None:
+            observation.update(
+                submittedWallElapsed=decode["submittedWallElapsed"], returnedWallElapsed=decode["returnedWallElapsed"],
+                nativeProcessingMilliseconds=decode["nativeProcessingMilliseconds"], final=row["final"],
+            )
+        observations.append(observation)
+    check(not decodes, "An emitted decode did not reach accepted transcript state")
+    return observations, response_to_acceptance
+
+
+def score(trace, prepared, output):
+    receipt = json.loads((prepared / "prepared.json").read_text())
+    files = receipt["filesSha256"]
+    check(set(files) == {"local.f32", "remote.f32", "timed-fixtures.json", "replay-plan.json"}
+          and receipt["upstreamChecksumReceiptSha256"] == CHECKSUMS_SHA256,
+          "Unexpected prepared AMI receipt")
+    for name, digest in files.items():
+        check(sha256(prepared / name) == digest, f"Prepared input hash changed for {name}")
+    fixtures = json.loads((prepared / "timed-fixtures.json").read_text())
+    plan = json.loads((prepared / "replay-plan.json").read_text())
+    check(plan == fixture_plan(), "Unexpected prepared AMI replay plan")
+    for fixture in fixtures:
+        check(fixture["sourceStart"] == CUT_START and fixture["duration"] == CUT_END - CUT_START + PADDING_SECONDS
+              and all(CUT_START < word["end"] <= CUT_END for word in fixture["words"]),
+              "Prepared plan includes reference words outside the scored audio cut")
+    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+    clock = next((row for row in rows if row["event"] == "clock"), {})
+    check(clock.get("mode") == "macos_session_coreml_component"
+          and clock.get("pcmSha256") == {source: files[filename] for source, (filename, _) in SOURCES.items()},
+          "Native trace does not match the prepared AMI two-source PCM hashes")
+    observations, response_wait = derive_observations(rows)
+    report = measure(observations, fixtures, expected_replays=plan, require_input_clock=True)
+    check({item["source"]: item["referenceWords"] for item in report["perFixture"]}
+          == {source: count for source, (_, count) in SOURCES.items()}, "Timed reference denominator changed")
+    report.update({
+        "scope": "Private headless paired AMI benchmark through the native product transcript path",
+        "method": report["method"] + " Hypothesis timestamps are the coordinator's actual revision acceptance.",
+        "notMeasured": "Physical audio capture, GPUI/compositor visibility, and question-answer latency.",
+        "traceSha256": sha256(trace),
+        "preparedReceiptSha256": sha256(prepared / "prepared.json"),
+        "workerResponseToAcceptedRevision": {
+            source: {
+                "acceptedRevisions": len(response_wait[source]),
+                "p50Seconds": percentile(response_wait[source], .5),
+                "p95Seconds": percentile(response_wait[source], .95),
+            } for source in SOURCES
+        },
+    })
+    output.mkdir(mode=0o700)
+    with (output / "accepted-observations.jsonl").open("x", encoding="utf-8") as stream:
+        for row in observations:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    write_json(output / "report.json", report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, arguments in (("prepare", ("cache",)), ("score", ("trace", "prepared"))):
+        command = commands.add_parser(name)
+        for argument in (*arguments, "output"):
+            command.add_argument(f"--{argument}", required=True, type=Path)
+        if name == "prepare":
+            command.add_argument("--checksums", type=Path,
+                                 default=Path(__file__).with_name("product-ami-heldout.sha256"))
+    args = parser.parse_args()
+    try:
+        if args.command == "prepare":
+            prepare(args.cache, args.checksums, args.output)
+        else:
+            score(args.trace, args.prepared, args.output)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

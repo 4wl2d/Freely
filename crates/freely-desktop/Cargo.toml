@@ -5,11 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+ami-product-benchmark = ["freely-app/speech-benchmark"]
 whisper-local = [
     "freely-stt/whisper",
     "freely-platform-mac/whisper-local",
     "freely-platform-win/whisper-local",
 ]
+
+[[bin]]
+name = "ami_product_timing"
+path = "src/bin/ami_product_timing.rs"
+required-features = ["ami-product-benchmark"]
 
 [dependencies]
 freely-core = { path = "../freely-core" }

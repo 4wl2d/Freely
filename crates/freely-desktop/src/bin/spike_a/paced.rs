@@ -10,13 +10,13 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, TrySendError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+#[path = "../benchmark_support/frame_clock.rs"]
+mod frame_clock;
 
 const FRAME_RATE: usize = SAMPLE_RATE / FRAME_SAMPLES;
 const FRAMES: usize = HELDOUT_SECONDS * FRAME_RATE;
-const FRAME_INTERVAL: Duration = Duration::from_millis(20);
-const MIN_INPUT_SPACING: Duration = Duration::from_millis(10);
-const MAX_INPUT_LATENESS: Duration = Duration::from_millis(40);
 const MAX_QUEUED_FRAMES: usize = 2 * FRAME_RATE;
 
 #[derive(Clone, Copy)]
@@ -138,23 +138,7 @@ pub(super) fn replay(
         let feeder = scope.spawn(move || -> Result<()> {
             let mut previous = started;
             for frame in 1..=FRAMES {
-                let nominal = started + FRAME_INTERVAL * frame as u32;
-                let target = nominal.max(previous + MIN_INPUT_SPACING);
-                if let Some(wait) = target.checked_duration_since(Instant::now()) {
-                    thread::sleep(wait);
-                }
-                let available = Instant::now();
-                ensure!(
-                    available >= target,
-                    "paced audio frame {frame} woke before its target"
-                );
-                let late = available.saturating_duration_since(nominal);
-                ensure!(
-                    late <= MAX_INPUT_LATENESS,
-                    "paced audio frame {frame} was {:.3} ms late (limit {} ms)",
-                    late.as_secs_f64() * 1000.0,
-                    MAX_INPUT_LATENESS.as_millis()
-                );
+                let available = frame_clock::wait_for_frame(started, previous, frame as u32)?;
                 match send.try_send((frame, (available - started).as_secs_f64())) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {

@@ -76,6 +76,21 @@ impl SourceProcessingMetrics {
     }
 }
 
+/// Parent-process clock readings for a completed windowed decode in a speech benchmark.
+#[cfg(feature = "speech-benchmark")]
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkDecodeTiming {
+    pub source: AudioSource,
+    pub stream_epoch: SourceEpoch,
+    pub segment_id: SegmentId,
+    pub represented_end_uptime_seconds: f64,
+    pub submitted_uptime_seconds: f64,
+    pub returned_uptime_seconds: f64,
+    pub inference_milliseconds: f64,
+    pub emitted_revision: Option<u64>,
+    pub is_final: bool,
+}
+
 pub trait SpeechTranscribing: Send + Sync {
     fn transcribe(
         &self,
@@ -92,6 +107,9 @@ pub trait SpeechTranscribing: Send + Sync {
     }
 
     fn stop(&self) {}
+
+    #[cfg(feature = "speech-benchmark")]
+    fn observe_benchmark_decode(&self, _timing: BenchmarkDecodeTiming) {}
 }
 
 /// Bridges a `SourcePipeline` onto the shared `SingleModelWorker` (one model for both sources!).
@@ -640,14 +658,18 @@ impl SourcePipeline {
         let Recognizer::Windowed(transcriber) = &self.recognizer else {
             unreachable!("window decoding requires a windowed recognizer");
         };
-        let transcriber = Arc::clone(transcriber);
+        let decode_transcriber = Arc::clone(transcriber);
         let cancel = Arc::clone(&self.cancelled);
         let samples = Arc::new(std::mem::take(&mut window.samples));
         let worker_samples = Arc::clone(&samples);
+        #[cfg(feature = "speech-benchmark")]
+        let submitted_uptime_seconds = monotonic_uptime_seconds();
         let result = tokio::task::spawn_blocking(move || {
-            transcriber.transcribe_shared(worker_samples, &cancel)
+            decode_transcriber.transcribe_shared(worker_samples, &cancel)
         })
         .await;
+        #[cfg(feature = "speech-benchmark")]
+        let returned_uptime_seconds = monotonic_uptime_seconds();
         window.samples = Arc::unwrap_or_clone(samples);
         if self.cancelled.load(Ordering::Acquire) {
             return Err(PipelineError::Cancelled);
@@ -697,6 +719,7 @@ impl SourcePipeline {
         };
 
         let inference = start.elapsed().as_secs_f64();
+        let empty = hypothesis.text.is_empty();
         freely_diag::record(
             DiagnosticName::DecodeCompleted,
             DiagnosticLevel::Debug,
@@ -711,10 +734,7 @@ impl SourcePipeline {
                     DiagnosticValue::id(segment_id.raw_value()),
                 ),
                 (DiagnosticField::Final, DiagnosticValue::flag(is_final)),
-                (
-                    DiagnosticField::Empty,
-                    DiagnosticValue::flag(hypothesis.text.is_empty()),
-                ),
+                (DiagnosticField::Empty, DiagnosticValue::flag(empty)),
                 (
                     DiagnosticField::Epoch,
                     DiagnosticValue::int(self.stream_epoch.raw_value()),
@@ -740,8 +760,26 @@ impl SourcePipeline {
         }
         *last_decode_end = captured_end;
 
-        if hypothesis.text.is_empty() {
-            if is_final && *revision > 0 {
+        let emitted_revision = if empty || (!is_final && hypothesis.text == *last_text) {
+            None
+        } else {
+            Some(revision.wrapping_add(1))
+        };
+        #[cfg(feature = "speech-benchmark")]
+        transcriber.observe_benchmark_decode(BenchmarkDecodeTiming {
+            source: self.source,
+            stream_epoch: self.stream_epoch,
+            segment_id,
+            represented_end_uptime_seconds: captured_end + self.session_origin,
+            submitted_uptime_seconds,
+            returned_uptime_seconds,
+            inference_milliseconds: hypothesis.processing_ms,
+            emitted_revision,
+            is_final,
+        });
+
+        let Some(next_revision) = emitted_revision else {
+            if empty && is_final && *revision > 0 {
                 on_event(TranscriptEvent::Retract {
                     id: segment_id,
                     source: self.source,
@@ -751,12 +789,8 @@ impl SourcePipeline {
                 });
             }
             return Ok(WindowDecode::Continue);
-        }
-
-        if !is_final && hypothesis.text == *last_text {
-            return Ok(WindowDecode::Continue);
-        }
-        *revision = revision.wrapping_add(1);
+        };
+        *revision = next_revision;
         *last_text = hypothesis.text.clone();
 
         let segment = TranscriptSegment {

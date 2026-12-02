@@ -322,6 +322,24 @@ An independent feeder follows absolute 20 ms deadlines for the paired PCM frames
 
 On December 2, `c3c244a` delivered all 30,000 paired input frames in 300.00549 seconds. The maximum observed input-clock deviation was 12.34 ms. Remote first-correct-word p95 was 1.503 s over 759 matched words from 893 timed reference words. The local channel matched 15 of 28 words at p95 0.414 s. These times end at observed Core ML hypotheses. [Paced result and trace digests](../Benchmarks/results/macos-parakeet-ami-paced-c3c244a.json)
 
+### macOS product-path AMI timing
+
+Use the same fixed paired AMI data and prepare outside the checkout. This opt-in benchmark feeds both production source pipelines through a headless SessionCoordinator and one Core ML child. The response timestamp records when the source task receives the worker result. The accepted revision time follows conversation reconciliation and precedes transcript watch publication.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run product-ami prepare \
+  --cache "$ami_cache" --output "$prepared_ami"
+kb run project-cargo -- cargo-build --locked --offline --release \
+  --target aarch64-apple-darwin \
+  --features freely-mac-host/desktop-release,freely-desktop/whisper-local,freely-desktop/ami-product-benchmark \
+  -p freely-desktop --bin ami_product_timing
+"$ami_product_timing" "$prepared_ami" "$model_dir" "$new_private_trace"
+kb run project-script -- script-benchmarks-stt-run product-ami score \
+  --trace "$new_private_trace" --prepared "$prepared_ami" --output "$new_component_report"
+```
+
+Use absolute paths for the native command. It feeds the frozen 300 seconds and a second of silence per source so the product can finalize before End. The denominator is the original 28 local and 893 remote timed word endings. The scorer checks both loaded PCM hashes against the prepared inputs. The raw trace includes the benchmark transcript and is created privately by the explicit binary built with `ami-product-benchmark`. The measurement covers accepted transcript revisions from a fixture. Live capture, foreground presentation and compositor timing require separate evidence.
+
 The packaged macOS Core ML worker from `fc027d4` recognized the final two
 reference words on 110 of 133 spontaneous AMI question windows from 11
 speakers across three meetings. Three responses were empty and 20 did not

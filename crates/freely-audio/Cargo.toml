@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+speech-benchmark = []
+
 [dependencies]
 freely-core = { path = "../freely-core" }
 freely-diag = { path = "../freely-diag" }

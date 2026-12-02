@@ -441,6 +441,42 @@ fn silent_model() -> TranscriberFactory {
     })
 }
 
+#[cfg(feature = "speech-benchmark")]
+#[tokio::test]
+async fn benchmark_observer_receives_only_accepted_transcript_events() {
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(MockScreen::default()),
+        MockProvider::new(vec![], 0),
+        silent_model(),
+    );
+    let (accepted, mut observations) = mpsc::unbounded_channel();
+    assert!(
+        coordinator.set_benchmark_transcript_observer(Arc::new(move |event, accepted_at| {
+            accepted.send((event, accepted_at)).unwrap();
+        }))
+    );
+    coordinator.start(microphone_only(), String::new(), String::new(), true, false);
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+
+    let source = AudioSource::LocalUser;
+    let stream = coordinator.current_source_epoch(source);
+    let mut segment = final_segment(source, stream, 1, "Benchmark transcript");
+    segment.start_time = 0.0;
+    segment.end_time = 0.000_001;
+    let event = TranscriptEvent::Upsert(segment.clone());
+    let epoch = coordinator.active_epoch();
+    let submitted = freely_audio::monotonic_uptime_seconds();
+    coordinator.receive_event(event.clone(), source, epoch, stream);
+    coordinator.receive_event(event, source, epoch, stream);
+    let (observed, accepted_at) = observations.try_recv().unwrap();
+    assert!(matches!(observed, TranscriptEvent::Upsert(value) if value == segment));
+    assert!(submitted <= accepted_at && accepted_at <= freely_audio::monotonic_uptime_seconds());
+    assert!(observations.try_recv().is_err());
+
+    coordinator.stop().await;
+}
+
 fn microphone_only() -> AppPreferences {
     let mut preferences = AppPreferences::default();
     preferences.audio.microphone_enabled = true;

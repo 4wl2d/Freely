@@ -8,6 +8,8 @@ pub use ingress::{
     AudioCaptureError, AudioIngress, AudioIngressBatch, AudioIngressSnapshot, CapturedAudio,
     CapturedAudioLoss, RealtimeCaptureFailure,
 };
+#[cfg(feature = "speech-benchmark")]
+pub use pipeline::BenchmarkDecodeTiming;
 pub use pipeline::{
     monotonic_uptime_seconds, SourcePipeline, SourceProcessingMetrics, SpeechStreamFuture,
     SpeechTranscribing, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,

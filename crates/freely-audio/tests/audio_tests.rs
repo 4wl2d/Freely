@@ -383,6 +383,93 @@ impl SpeechTranscribing for ScriptedTranscriber {
     }
 }
 
+#[cfg(feature = "speech-benchmark")]
+#[tokio::test]
+async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
+    struct ObservedTranscriber {
+        decoder: ScriptedTranscriber,
+        timings: tokio::sync::mpsc::UnboundedSender<BenchmarkDecodeTiming>,
+    }
+
+    impl SpeechTranscribing for ObservedTranscriber {
+        fn transcribe(
+            &self,
+            samples: &[f32],
+            cancel: &AtomicBool,
+        ) -> Result<SpeechHypothesis, SttError> {
+            self.decoder.transcribe(samples, cancel)
+        }
+
+        fn observe_benchmark_decode(&self, timing: BenchmarkDecodeTiming) {
+            self.timings.send(timing).unwrap();
+        }
+    }
+
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::default());
+    let (timings, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::SystemAudio,
+        SourceEpoch::new(2),
+        Arc::clone(&ingress),
+        Arc::new(ObservedTranscriber {
+            decoder: ScriptedTranscriber(Mutex::new(VecDeque::from([
+                Ok("first"),
+                Ok("first"),
+                Ok(""),
+                Ok("final"),
+            ]))),
+            timings,
+        }),
+        origin,
+        None,
+    ));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let running = Arc::clone(&pipeline);
+    let task = tokio::spawn(async move {
+        running.run(|event| events.send(event).unwrap()).await;
+    });
+
+    let mut previous_end = origin;
+    for (batch, revision) in [Some(1), None, None, Some(2)].into_iter().enumerate() {
+        let is_final = batch == 3;
+        let amplitude = if is_final { 0.0 } else { 0.1 };
+        for frame in batch * 25..(batch + 1) * 25 {
+            ingress.offer(&[amplitude; 320], 16_000.0, origin + frame as f64 / 50.0);
+        }
+        let timing = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timing.source, AudioSource::SystemAudio);
+        assert_eq!(timing.stream_epoch, SourceEpoch::new(2));
+        assert_eq!(timing.is_final, is_final);
+        assert_eq!(timing.emitted_revision, revision);
+        assert!(timing.submitted_uptime_seconds <= timing.returned_uptime_seconds);
+        assert!(timing.represented_end_uptime_seconds > previous_end);
+        previous_end = timing.represented_end_uptime_seconds;
+        if let Some(revision) = revision {
+            let segment = match next_decode_event(&mut received).await {
+                TranscriptEvent::Upsert(segment) if !is_final => segment,
+                TranscriptEvent::Finalize(segment) if is_final => segment,
+                event => panic!("unexpected event {event:?}"),
+            };
+            assert_eq!(segment.id, timing.segment_id);
+            assert_eq!(segment.revision, revision);
+            if is_final {
+                assert!(timing.represented_end_uptime_seconds > origin + segment.end_time);
+            }
+        }
+    }
+
+    pipeline.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio() {
     let origin = monotonic_uptime_seconds() - 100.0;
