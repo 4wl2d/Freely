@@ -122,14 +122,24 @@ impl LlmProviding for NoAnswer {
 }
 
 enum Event {
-    Input { frame: u32, available: f64 },
-    Decode(BenchmarkDecodeTiming),
-    Accepted { event: TranscriptEvent, at: f64 },
+    Input {
+        frame: u32,
+        available: f64,
+    },
+    Decode {
+        timing: BenchmarkDecodeTiming,
+        pre_suppression_hypothesis: Option<String>,
+    },
+    Accepted {
+        event: TranscriptEvent,
+        at: f64,
+    },
 }
 
 struct Trace {
     clock_origin: OnceLock<f64>,
     events: Mutex<Vec<Event>>,
+    record_decoder_hypotheses: bool,
 }
 
 struct ObservedTranscriber {
@@ -158,8 +168,14 @@ impl SpeechTranscribing for ObservedTranscriber {
         self.adapter.stop();
     }
 
-    fn observe_benchmark_decode(&self, timing: BenchmarkDecodeTiming) {
-        self.trace.events.lock().push(Event::Decode(timing));
+    fn observe_benchmark_decode(&self, timing: BenchmarkDecodeTiming, hypothesis: &str) {
+        self.trace.events.lock().push(Event::Decode {
+            timing,
+            pre_suppression_hypothesis: self
+                .trace
+                .record_decoder_hypotheses
+                .then(|| hypothesis.to_owned()),
+        });
     }
 }
 
@@ -400,9 +416,11 @@ fn write_trace(
                     )?;
                 }
             }
-            Event::Decode(timing) => emit(
-                file,
-                json!({
+            Event::Decode {
+                timing,
+                pre_suppression_hypothesis,
+            } => {
+                let mut row = json!({
                     "event": "decode", "source": timing.source, "fixture": fixture(timing.source),
                     "segmentId": timing.segment_id.raw_value(), "streamEpoch": timing.stream_epoch.raw_value(),
                     "representedEndSeconds": timing.represented_end_uptime_seconds - origin,
@@ -410,8 +428,12 @@ fn write_trace(
                     "returnedWallElapsed": timing.returned_uptime_seconds - origin,
                     "nativeProcessingMilliseconds": timing.inference_milliseconds,
                     "emittedRevision": timing.emitted_revision, "isFinal": timing.is_final,
-                }),
-            )?,
+                });
+                if let Some(hypothesis) = pre_suppression_hypothesis {
+                    row["preSuppressionHypothesis"] = Value::String(hypothesis);
+                }
+                emit(file, row)?;
+            }
             Event::Accepted { event, at } => emit(file, accepted(event, at - origin))?,
         }
     }
@@ -428,7 +450,12 @@ fn write_trace(
     Ok(())
 }
 
-async fn measure(fixture_dir: &Path, model_dir: &Path, path: &Path) -> Result<()> {
+async fn measure(
+    fixture_dir: &Path,
+    model_dir: &Path,
+    path: &Path,
+    record_decoder_hypotheses: bool,
+) -> Result<()> {
     let (local, local_hash) = read_pcm(&fixture_dir.join("local.f32"))?;
     let (remote, remote_hash) = read_pcm(&fixture_dir.join("remote.f32"))?;
     let model = ModelManifest::from_json_bytes(include_bytes!(
@@ -451,6 +478,7 @@ async fn measure(fixture_dir: &Path, model_dir: &Path, path: &Path) -> Result<()
     let trace = Arc::new(Trace {
         clock_origin: OnceLock::new(),
         events: Mutex::new(Vec::with_capacity(TOTAL_FRAMES as usize + 5_000)),
+        record_decoder_hypotheses,
     });
     let capture = Arc::new(Capture::default());
     let slices = Arc::new(AppStateSlices::new());
@@ -525,9 +553,9 @@ async fn measure(fixture_dir: &Path, model_dir: &Path, path: &Path) -> Result<()
 
 pub(super) fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let first = args
-        .next()
-        .context("usage: ami_product_timing PREPARED_PCM MODEL_DIR NEW_TRACE")?;
+    let first = args.next().context(
+        "usage: ami_product_timing PREPARED_PCM MODEL_DIR NEW_TRACE [--record-decoder-hypotheses]",
+    )?;
     if first == OsStr::new("--coreml-worker") {
         let model = args.next().context("missing Core ML model directory")?;
         ensure!(args.next().is_none(), "unexpected worker argument");
@@ -536,6 +564,11 @@ pub(super) fn run() -> Result<()> {
     let fixture = PathBuf::from(first);
     let model = PathBuf::from(args.next().context("missing MODEL_DIR")?);
     let output = PathBuf::from(args.next().context("missing NEW_TRACE")?);
+    let record_decoder_hypotheses = match args.next() {
+        None => false,
+        Some(flag) if flag == OsStr::new("--record-decoder-hypotheses") => true,
+        Some(_) => anyhow::bail!("unexpected benchmark argument"),
+    };
     ensure!(args.next().is_none(), "unexpected benchmark argument");
     ensure!(
         fixture.is_absolute() && model.is_absolute() && output.is_absolute(),
@@ -545,5 +578,10 @@ pub(super) fn run() -> Result<()> {
         .worker_threads(4)
         .enable_all()
         .build()?
-        .block_on(measure(&fixture, &model, &output))
+        .block_on(measure(
+            &fixture,
+            &model,
+            &output,
+            record_decoder_hypotheses,
+        ))
 }

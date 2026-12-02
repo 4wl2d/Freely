@@ -214,6 +214,18 @@ class ProductAmiTests(unittest.TestCase):
             self.assertEqual(report["matchedWords"], 2)
             self.assertAlmostEqual(report["firstCorrectWordLatencyP95Seconds"], .026)
             self.assertAlmostEqual(report["workerResponseToAcceptedRevision"]["localUser"]["p95Seconds"], .002)
+            decode = next(row for row in tape if row["event"] == "decode")
+            decode["preSuppressionHypothesis"] = "private benchmark candidate"
+            trace.write_text("".join(json.dumps(row) + "\n" for row in tape))
+            with_hypotheses = root / "score-with-hypotheses"
+            product_ami.score(trace, prepared, with_hypotheses)
+            self.assertEqual(
+                (with_hypotheses / "accepted-observations.jsonl").read_bytes(),
+                (output / "accepted-observations.jsonl").read_bytes(),
+            )
+            augmented = json.loads((with_hypotheses / "report.json").read_text())
+            self.assertNotEqual(augmented.pop("traceSha256"), report.pop("traceSha256"))
+            self.assertEqual(augmented, report)
             tape[0]["pcmSha256"]["localUser"] = "0" * 64
             trace.write_text("".join(json.dumps(row) + "\n" for row in tape))
             with self.assertRaisesRegex(ValueError, "two-source PCM hashes"):

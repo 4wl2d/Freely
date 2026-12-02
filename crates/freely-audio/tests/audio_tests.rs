@@ -388,7 +388,7 @@ impl SpeechTranscribing for ScriptedTranscriber {
 async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
     struct ObservedTranscriber {
         decoder: ScriptedTranscriber,
-        timings: tokio::sync::mpsc::UnboundedSender<BenchmarkDecodeTiming>,
+        timings: tokio::sync::mpsc::UnboundedSender<(BenchmarkDecodeTiming, String)>,
     }
 
     impl SpeechTranscribing for ObservedTranscriber {
@@ -400,8 +400,8 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
             self.decoder.transcribe(samples, cancel)
         }
 
-        fn observe_benchmark_decode(&self, timing: BenchmarkDecodeTiming) {
-            self.timings.send(timing).unwrap();
+        fn observe_benchmark_decode(&self, timing: BenchmarkDecodeTiming, hypothesis: &str) {
+            self.timings.send((timing, hypothesis.to_owned())).unwrap();
         }
     }
 
@@ -431,13 +431,21 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
     });
 
     let mut previous_end = origin;
-    for (batch, revision) in [Some(1), None, None, Some(2)].into_iter().enumerate() {
+    for (batch, (revision, expected_hypothesis)) in [
+        (Some(1), "first"),
+        (None, "first"),
+        (None, ""),
+        (Some(2), "final"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let is_final = batch == 3;
         let amplitude = if is_final { 0.0 } else { 0.1 };
         for frame in batch * 25..(batch + 1) * 25 {
             ingress.offer(&[amplitude; 320], 16_000.0, origin + frame as f64 / 50.0);
         }
-        let timing = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+        let (timing, hypothesis) = tokio::time::timeout(Duration::from_secs(2), observed.recv())
             .await
             .unwrap()
             .unwrap();
@@ -445,6 +453,7 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
         assert_eq!(timing.stream_epoch, SourceEpoch::new(2));
         assert_eq!(timing.is_final, is_final);
         assert_eq!(timing.emitted_revision, revision);
+        assert_eq!(hypothesis, expected_hypothesis);
         assert!(timing.submitted_uptime_seconds <= timing.returned_uptime_seconds);
         assert!(timing.represented_end_uptime_seconds > previous_end);
         previous_end = timing.represented_end_uptime_seconds;

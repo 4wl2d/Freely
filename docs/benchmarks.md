@@ -413,6 +413,13 @@ kb run project-script -- script-benchmarks-stt-run product-ami score \
 
 Use absolute paths for the native command. It feeds the frozen 300 seconds and a second of silence per source so the product can finalize before End. The denominator is the original 28 local and 893 remote timed word endings. The scorer checks both loaded PCM hashes against the prepared inputs. The raw trace includes the benchmark transcript and is created privately by the explicit binary built with `ami-product-benchmark`. The measurement covers accepted transcript revisions from a fixture. Live capture, foreground presentation and compositor timing require separate evidence.
 
+For a hypothesis checkpoint, append `--record-decoder-hypotheses` after the
+new trace path. Each successful decode row then contains
+`preSuppressionHypothesis`, the exact text received by the source pipeline
+before its empty and repeated-text checks. That field can be an empty string.
+The private trace pairs it with `emittedRevision` and the existing clock fields.
+Keep these hypotheses in the private trace and share aggregate timing results.
+
 The December 2 run on `aa6eb9b` delivered 15,050 frames per source through
 the product coordinator and Core ML worker. Remote p95 to the first
 accepted correct word was 1.530 s across 756 matches from 893 timed words.

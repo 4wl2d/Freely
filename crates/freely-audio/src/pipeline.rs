@@ -108,8 +108,9 @@ pub trait SpeechTranscribing: Send + Sync {
 
     fn stop(&self) {}
 
+    /// Observes a successful decode, including text that will not become a revision.
     #[cfg(feature = "speech-benchmark")]
-    fn observe_benchmark_decode(&self, _timing: BenchmarkDecodeTiming) {}
+    fn observe_benchmark_decode(&self, _timing: BenchmarkDecodeTiming, _hypothesis: &str) {}
 }
 
 /// Bridges a `SourcePipeline` onto the shared `SingleModelWorker` (one model for both sources!).
@@ -766,17 +767,20 @@ impl SourcePipeline {
             Some(revision.wrapping_add(1))
         };
         #[cfg(feature = "speech-benchmark")]
-        transcriber.observe_benchmark_decode(BenchmarkDecodeTiming {
-            source: self.source,
-            stream_epoch: self.stream_epoch,
-            segment_id,
-            represented_end_uptime_seconds: captured_end + self.session_origin,
-            submitted_uptime_seconds,
-            returned_uptime_seconds,
-            inference_milliseconds: hypothesis.processing_ms,
-            emitted_revision,
-            is_final,
-        });
+        transcriber.observe_benchmark_decode(
+            BenchmarkDecodeTiming {
+                source: self.source,
+                stream_epoch: self.stream_epoch,
+                segment_id,
+                represented_end_uptime_seconds: captured_end + self.session_origin,
+                submitted_uptime_seconds,
+                returned_uptime_seconds,
+                inference_milliseconds: hypothesis.processing_ms,
+                emitted_revision,
+                is_final,
+            },
+            &hypothesis.text,
+        );
 
         let Some(next_revision) = emitted_revision else {
             if empty && is_final && *revision > 0 {
