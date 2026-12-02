@@ -373,12 +373,18 @@ fn receipt_path(root: &Path, group: libc::pid_t, cookie: Uuid) -> io::Result<Pat
 
 /// Resolve group receipts under the Desktop Session or Grok Settings role lease.
 pub fn mac_grok_receipts_clear(profile: &Path) -> io::Result<bool> {
+    mac_grok_cleanup_exclusions(profile).map(|result| result.is_some())
+}
+
+/// Recover exact workspaces and retain their IDs for the caller's cleanup plan.
+/// A potentially live group prevents explicit data cleanup.
+pub fn mac_grok_cleanup_exclusions(profile: &Path) -> io::Result<Option<Vec<Uuid>>> {
     if !directory_exists(profile)? {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     }
     let root = profile.join(RECEIPT_DIRECTORY);
     if !directory_exists(&root)? {
-        return Ok(true);
+        return Ok(Some(Vec::new()));
     }
     let boot = boot_session()?;
     reclaim_retired_workspaces(profile, &root, boot, group_exists)
@@ -389,16 +395,16 @@ fn reclaim_retired_workspaces(
     root: &Path,
     boot: Uuid,
     group_exists: impl FnMut(libc::pid_t) -> io::Result<bool>,
-) -> io::Result<bool> {
+) -> io::Result<Option<Vec<Uuid>>> {
     if !receipts_clear(root, boot, group_exists)? {
-        return Ok(false);
+        return Ok(None);
     }
-    reclaim_workspaces(profile, root)?;
-    Ok(true)
+    reclaim_workspaces(profile, root).map(Some)
 }
 
-fn reclaim_workspaces(profile: &Path, root: &Path) -> io::Result<()> {
+fn reclaim_workspaces(profile: &Path, root: &Path) -> io::Result<Vec<Uuid>> {
     let runs = profile.join("GrokRuns");
+    let mut owned_ids = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let Some((id, identity)) = parse_workspace_receipt(&entry.file_name())? else {
@@ -410,11 +416,12 @@ fn reclaim_workspaces(profile: &Path, root: &Path) -> io::Result<()> {
         }
         let metadata = fs::symlink_metadata(&receipt)?;
         validate_file(&metadata)?;
+        owned_ids.push(id);
         if identity.remove(&runs.join(id.to_string()))? {
             remove_proven_receipt(&receipt, &metadata)?;
         }
     }
-    Ok(())
+    Ok(owned_ids)
 }
 
 fn parse_workspace_receipt(name: &OsStr) -> io::Result<Option<(Uuid, WorkspaceIdentity)>> {
@@ -693,10 +700,19 @@ mod tests {
         let root = profile.join(RECEIPT_DIRECTORY);
         let boot = Uuid::new_v4();
         MacGrokReceipt::create(root.join(format!("{RECEIPT_PREFIX}{boot}.42.{owned_id}"))).unwrap();
-        assert!(!reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(true)).unwrap());
+        assert!(
+            reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
         assert!(owned.join("prompt.json").is_file());
         assert!(staged.join("freely.md").is_file());
-        assert!(reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(false)).unwrap());
+        let excluded = reclaim_retired_workspaces(&profile, &root, boot, |_| Ok(false))
+            .unwrap()
+            .unwrap();
+        for id in [owned_id, staged_id, replaced_id, symlink_id] {
+            assert!(excluded.contains(&id));
+        }
         assert!(!owned.exists());
         assert!(!staged.exists());
         assert!(legacy.join("freely.md").is_file());

@@ -189,7 +189,8 @@ fn clear_desktop_data() -> std::io::Result<()> {
     use freely_mac_host::local::{acquire_desktop_cleanup_lease, runtime_directory};
     use freely_mac_host::protocol::GROK_RETIREMENT_UNCONFIRMED;
     use freely_storage::{
-        clear_desktop_files, validate_desktop_cleanup_files, DesktopSettingsStore,
+        clear_desktop_files_excluding_grok_runs,
+        validate_desktop_cleanup_files_excluding_grok_runs, DesktopSettingsStore,
     };
     use std::fs;
     use std::io;
@@ -198,13 +199,14 @@ fn clear_desktop_data() -> std::io::Result<()> {
     let runtime = runtime_directory()?;
     let _lease = acquire_desktop_cleanup_lease(&runtime)?;
     let directory = DesktopSettingsStore::default_directory().map_err(io::Error::other)?;
-    if !freely_llm::mac_grok_receipts_clear(&directory)? {
+    let Some(excluded) = freely_llm::mac_grok_cleanup_exclusions(&directory)? else {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             GROK_RETIREMENT_UNCONFIRMED,
         ));
-    }
-    validate_desktop_cleanup_files(&directory).map_err(io::Error::other)?;
+    };
+    validate_desktop_cleanup_files_excluding_grok_runs(&directory, &excluded)
+        .map_err(io::Error::other)?;
 
     let runtime_files = [
         (runtime.join("host.log"), false),
@@ -221,7 +223,7 @@ fn clear_desktop_data() -> std::io::Result<()> {
     }
 
     freely_llm::macos_keychain::delete_desktop_credentials().map_err(io::Error::other)?;
-    clear_desktop_files(&directory).map_err(io::Error::other)?;
+    clear_desktop_files_excluding_grok_runs(&directory, &excluded).map_err(io::Error::other)?;
     for (path, _) in runtime_files {
         match fs::remove_file(path) {
             Ok(()) => {}

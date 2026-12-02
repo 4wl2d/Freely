@@ -42,7 +42,7 @@ pub use gemini::*;
 pub use grok_build::*;
 pub use local_answer::*;
 #[cfg(target_os = "macos")]
-pub use macos_grok_receipts::mac_grok_receipts_clear;
+pub use macos_grok_receipts::{mac_grok_cleanup_exclusions, mac_grok_receipts_clear};
 pub use oauth::*;
 pub use openai::*;
 pub use request::*;
