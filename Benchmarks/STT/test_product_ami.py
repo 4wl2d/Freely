@@ -24,8 +24,7 @@ def end_rows(frames):
              "frames20ms": frames, "passed": True} for source in product_ami.SOURCES]
 
 
-def revision(frame, segment, sequence, revision_number, text, final=False):
-    source = "localUser"
+def revision(frame, segment, sequence, revision_number, text, final=False, source="localUser"):
     identity = {"source": source, "fixture": product_ami.fixture_id(source),
                 "segmentId": segment, "streamEpoch": 1}
     boundary = frame / 50
@@ -107,6 +106,31 @@ class ProductAmiTests(unittest.TestCase):
         with patch.object(product_ami, "FRAMES_PER_SOURCE", 4):
             with self.assertRaisesRegex(ValueError, "precedes its decode"):
                 product_ami.derive_observations(rows)
+
+    def test_remote_timing_uses_the_same_words_for_stage_and_one_token_comparisons(self):
+        source = "systemAudio"
+        rows = [
+            *input_rows(4),
+            *revision(1, "remote", 0, 1, "hello", source=source),
+            *revision(3, "remote", 0, 2, "hello world", source=source),
+            *end_rows(4),
+        ]
+        fixtures = [{
+            "id": product_ami.fixture_id(lane), "sourceStart": 0, "duration": .08,
+            "words": [{"text": "hello", "end": .02}, {"text": "world", "end": .04}],
+        } for lane in product_ami.SOURCES]
+        sources = {lane: (name, 2) for lane, (name, _) in product_ami.SOURCES.items()}
+        with (patch.object(product_ami, "FRAMES_PER_SOURCE", 4),
+              patch.object(product_ami, "SOURCES", sources)):
+            report = product_ami.remote_timing(rows, fixtures, product_ami.fixture_plan())
+        self.assertEqual(report["matchedWords"], 2)
+        self.assertEqual(report["oneTokenEarlierMatches"], 1)
+        self.assertEqual(report["p95Tail"]["matchingFinalRevisions"], 0)
+        timings = report["stageTimings"]
+        self.assertAlmostEqual(timings["wordToAcceptedRevision"]["p95Seconds"], .046)
+        self.assertAlmostEqual(timings["wordToMatchingRepresentedBoundary"]["p95Seconds"], .04)
+        self.assertAlmostEqual(timings["oneTokenWordToAcceptedRevision"]["p95Seconds"], .026)
+        self.assertAlmostEqual(timings["reportedNativeProcessing"]["p95Seconds"], .002)
 
     def test_rejects_drops_gaps_and_missing_end(self):
         rows = [*input_rows(4), *end_rows(4)]

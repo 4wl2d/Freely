@@ -87,7 +87,8 @@ def observed_input_clocks(rows, *, enforce_pace=False):
     return clocks
 
 
-def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=None, require_input_clock=False):
+def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=None, require_input_clock=False,
+            minimum_block=2, observe_first_match=None):
     fixtures = {r['id']: r for r in corpus}
     strict = expected_replays is not None
     paced = has_paced_replay_clock(rows)
@@ -165,7 +166,7 @@ def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=Non
                 if clock[frame] > row['wallElapsed']:
                     raise ValueError(f"Observed backend partial precedes its audio frame in {identity!r}")
             available = [(i, token, end) for i, token, end in eligible if end <= row['fixtureEnd']]
-            matches = aligned_matches([token for _, token, _ in available], hypothesis)
+            matches = aligned_matches([token for _, token, _ in available], hypothesis, minimum_block)
             indices = {available[i][0] for i in matches}
             for index, token, end in available:
                 if index in indices:
@@ -176,7 +177,10 @@ def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=Non
                     if latency < -0.001:
                         negative_samples += 1
                         continue
-                    first.setdefault(index, latency)
+                    if index not in first:
+                        first[index] = latency
+                        if observe_first_match is not None:
+                            observe_first_match(source, identity, index, end, audio_time, row)
                     stable.setdefault(index, latency)
                 else:
                     stable.pop(index, None)
@@ -197,7 +201,7 @@ def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=Non
             )
         per_fixture.append(fixture_report)
     result = {
-        'method': 'AMI manual word-end timestamps; exact normalized matching blocks >=2 words within available audio; paced monotonic emission clock. Includes cadence and processing. Repeated words may align ambiguously.',
+        'method': f'AMI manual word-end timestamps; exact normalized matching blocks >={minimum_block} words within available audio; paced monotonic emission clock. Includes cadence and processing. Repeated words may align ambiguously.',
         'referenceWords': eligible_count, 'matchedWords': len(first_latencies),
         'coverage': len(first_latencies) / eligible_count if eligible_count else None,
         'firstCorrectWordLatencyP50Seconds': percentile(first_latencies, .5),
@@ -210,7 +214,7 @@ def measure(rows, corpus, *, word_profile=AMI_WORD_PROFILE, expected_replays=Non
     }
     if strict or word_profile != AMI_WORD_PROFILE:
         result['method'] = (
-            'Reference word-end timestamps and exact normalized matching blocks >=2 words '
+            f'Reference word-end timestamps and exact normalized matching blocks >={minimum_block} words '
             'within available audio. Uses the recorded paced emission clock. Repeated words '
             'may align ambiguously.'
         )

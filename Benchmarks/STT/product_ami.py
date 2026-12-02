@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Prepare frozen AMI PCM or score a private product transcript timing trace."""
+"""Prepare frozen AMI PCM, or analyze a private product transcript timing trace."""
 
 import argparse
+from bisect import bisect_left
 from collections import defaultdict
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
 from tempfile import TemporaryDirectory
 import wave
@@ -259,8 +261,9 @@ def derive_observations(rows):
     return observations, response_to_acceptance
 
 
-def score(trace, prepared, output):
-    receipt = json.loads((prepared / "prepared.json").read_text())
+def read_verified_replay(trace, prepared):
+    receipt_bytes = (prepared / "prepared.json").read_bytes()
+    receipt = json.loads(receipt_bytes)
     files = receipt["filesSha256"]
     check(set(files) == {"local.f32", "remote.f32", "timed-fixtures.json", "replay-plan.json"}
           and receipt["upstreamChecksumReceiptSha256"] == CHECKSUMS_SHA256,
@@ -274,11 +277,20 @@ def score(trace, prepared, output):
         check(fixture["sourceStart"] == CUT_START and fixture["duration"] == CUT_END - CUT_START + PADDING_SECONDS
               and all(CUT_START < word["end"] <= CUT_END for word in fixture["words"]),
               "Prepared plan includes reference words outside the scored audio cut")
-    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+    trace_bytes = trace.read_bytes()
+    rows = [json.loads(line) for line in trace_bytes.decode("utf-8").splitlines() if line.strip()]
     clock = next((row for row in rows if row["event"] == "clock"), {})
     check(clock.get("mode") == "macos_session_coreml_component"
           and clock.get("pcmSha256") == {source: files[filename] for source, (filename, _) in SOURCES.items()},
           "Native trace does not match the prepared AMI two-source PCM hashes")
+    return rows, fixtures, plan, {
+        "traceSha256": hashlib.sha256(trace_bytes).hexdigest(),
+        "preparedReceiptSha256": hashlib.sha256(receipt_bytes).hexdigest(),
+    }
+
+
+def score(trace, prepared, output):
+    rows, fixtures, plan, digests = read_verified_replay(trace, prepared)
     observations, response_wait = derive_observations(rows)
     report = measure(observations, fixtures, expected_replays=plan, require_input_clock=True)
     check({item["source"]: item["referenceWords"] for item in report["perFixture"]}
@@ -287,8 +299,7 @@ def score(trace, prepared, output):
         "scope": "Private headless paired AMI benchmark through the native product transcript path",
         "method": report["method"] + " Hypothesis timestamps are the coordinator's actual revision acceptance.",
         "notMeasured": "Physical audio capture, GPUI/compositor visibility, and question-answer latency.",
-        "traceSha256": sha256(trace),
-        "preparedReceiptSha256": sha256(prepared / "prepared.json"),
+        **digests,
         "workerResponseToAcceptedRevision": {
             source: {
                 "acceptedRevisions": len(response_wait[source]),
@@ -304,10 +315,132 @@ def score(trace, prepared, output):
     write_json(output / "report.json", report)
 
 
+def remote_timing(rows, fixtures, plan):
+    source = "systemAudio"
+    remote_fixture = fixture_id(source)
+    clock = observed_input_clocks(rows, enforce_pace=True)[(source, remote_fixture)]
+    decode_boundaries = sorted({
+        round(row["representedEndSeconds"] * FRAME_RATE) for row in rows
+        if row["event"] == "decode" and row["source"] == source
+    })
+    observations, _ = derive_observations(rows)
+    matches = {}
+    single_token = {}
+
+    def matched(lane, _, index, end, word_time, row):
+        if lane != source:
+            return
+        word_frame = max(1, math.ceil(end * FRAME_RATE - EPSILON))
+        represented_frame = round(row["fixtureEnd"] * FRAME_RATE)
+        first = bisect_left(decode_boundaries, word_frame)
+        check(first < len(decode_boundaries) and decode_boundaries[first] <= represented_frame,
+              "No represented decode boundary before the first matched revision")
+        first_time = clock[decode_boundaries[first]]
+        represented = clock[represented_frame]
+        accepted = row["wallElapsed"]
+        stages = {
+            "wordToAcceptedRevision": accepted - word_time,
+            "wordToFirstRepresentedBoundary": first_time - word_time,
+            "firstToMatchingRepresentedBoundary": represented - first_time,
+            "wordToMatchingRepresentedBoundary": represented - word_time,
+            "matchingRepresentedBoundaryToAcceptedRevision": accepted - represented,
+        }
+        if row["kind"] == "revision":
+            submitted = row["submittedWallElapsed"]
+            returned = row["returnedWallElapsed"]
+            stages.update({
+                "matchingRepresentedBoundaryToDecodeSubmit": submitted - represented,
+                "decodeSubmitToObservedWorkerResponse": returned - submitted,
+                "reportedNativeProcessing": row["nativeProcessingMilliseconds"] / 1000,
+                "observedWorkerResponseToAcceptedRevision": accepted - returned,
+            })
+        matches[index] = (stages, row.get("final") is True)
+
+    def matched_single_token(lane, _fixture, index, _end, word_time, row):
+        if lane == source:
+            single_token[index] = row["wallElapsed"] - word_time
+
+    report = measure(observations, fixtures, expected_replays=plan, require_input_clock=True,
+                     observe_first_match=matched)
+    check({item["source"]: item["referenceWords"] for item in report["perFixture"]}
+          == {lane: count for lane, (_, count) in SOURCES.items()}, "Timed reference denominator changed")
+    remote = next(item for item in report["perFixture"] if item["source"] == source)
+    check(matches and len(matches) == remote["firstMatchedWords"], "Remote first-match cohort changed")
+    measure(observations, fixtures, expected_replays=plan, require_input_clock=True,
+            minimum_block=1, observe_first_match=matched_single_token)
+    for index, (stages, _) in matches.items():
+        check(index in single_token, "The one-token analysis lost a two-token match")
+        stages["oneTokenWordToAcceptedRevision"] = single_token[index]
+
+    accepted = [stages["wordToAcceptedRevision"] for stages, _ in matches.values()]
+    cutoff = percentile(accepted, .95)
+    check(cutoff == remote["firstCorrectWordLatencyP95Seconds"], "Remote latency percentile changed")
+    tail = [(stages, final) for stages, final in matches.values()
+            if stages["wordToAcceptedRevision"] >= cutoff]
+    stage_samples = defaultdict(list)
+    for stages, _ in matches.values():
+        for stage, value in stages.items():
+            stage_samples[stage].append(value)
+    total_tail_delay = sum(stages["wordToAcceptedRevision"] for stages, _ in tail)
+    return {
+        "source": source,
+        "referenceWords": remote["referenceWords"],
+        "matchedWords": remote["firstMatchedWords"],
+        "matchingFinalRevisions": sum(final for _, final in matches.values()),
+        "stageTimings": {
+            stage: {"samples": len(values), "p50Seconds": percentile(values, .5),
+                    "p95Seconds": percentile(values, .95)} for stage, values in stage_samples.items()
+        },
+        "oneTokenEarlierMatches": sum(single_token[index] < stages["wordToAcceptedRevision"]
+                                      for index, (stages, _) in matches.items()),
+        "p95Tail": {
+            "minimumWordToAcceptedRevisionSeconds": cutoff,
+            "words": len(tail),
+            "matchingFinalRevisions": sum(final for _, final in tail),
+            "wordToMatchingRepresentedBoundaryShare": (
+                sum(stages["wordToMatchingRepresentedBoundary"] for stages, _ in tail) / total_tail_delay
+                if total_tail_delay > 0 else None
+            ),
+            "additionalAudioAfterFirstRepresentedBoundaryShare": (
+                sum(stages["firstToMatchingRepresentedBoundary"] for stages, _ in tail) / total_tail_delay
+                if total_tail_delay > 0 else None
+            ),
+        },
+    }
+
+
+def decompose(trace, prepared, source_receipt, output):
+    rows, fixtures, plan, digests = read_verified_replay(trace, prepared)
+    source_bytes = source_receipt.read_bytes()
+    receipt = json.loads(source_bytes)
+    check(receipt["schemaVersion"] == 1 and receipt["sha256"]["privateReplayTrace"] == digests["traceSha256"]
+          and receipt["sha256"]["preparedReceipt"] == digests["preparedReceiptSha256"],
+          "The source receipt does not identify this trace and prepared corpus")
+    source = {key: receipt[key] for key in ("sourceRevision", "sourceTree", "modelRevision")}
+    check(all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in source.values()),
+          "Missing native source or model revision")
+    result = {
+        "schemaVersion": 1,
+        "method": "ami_product_accepted_word_timing",
+        **source,
+        **digests,
+        "sourceReceiptSha256": hashlib.sha256(source_bytes).hexdigest(),
+        "clock": "paced_monotonic_elapsed_seconds",
+        "measuredThrough": "coordinator_accepted_revision",
+        "visibleObservations": 0,
+        "firstBoundary": "Earliest observed remote decode boundary on or after the word's input frame.",
+        "remote": remote_timing(rows, fixtures, plan),
+    }
+    payload = json.dumps(result, indent=2, allow_nan=False) + "\n"
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(payload)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, arguments in (("prepare", ("cache",)), ("score", ("trace", "prepared")),
+                            ("decompose", ("trace", "prepared", "source-receipt")),
                             ("prepare-hosted-soak", ("cache",))):
         command = commands.add_parser(name)
         for argument in (*arguments, "output"):
@@ -321,6 +454,8 @@ def main():
             prepare(args.cache, args.checksums, args.output)
         elif args.command == "prepare-hosted-soak":
             prepare_hosted_soak(args.cache, args.output)
+        elif args.command == "decompose":
+            decompose(args.trace, args.prepared, args.source_receipt, args.output)
         else:
             score(args.trace, args.prepared, args.output)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:

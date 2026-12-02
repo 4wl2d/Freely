@@ -420,6 +420,29 @@ Local p95 was 0.774 s across 13 of 28. The separately ranked p95 between
 observing a worker response and accepting the revision was about 0.09 ms.
 The raw trace was rescored independently. [Product-path result and digests](../Benchmarks/results/macos-parakeet-ami-product-timing-aa6eb9b.json)
 
+Use the retained trace and verified prepared inputs to decompose that same
+matched-word cohort. This command writes only aggregate timings and digests.
+
+```sh
+kb run project-script -- script-benchmarks-stt-run product-ami decompose \
+  --trace "$private_product_trace" --prepared "$prepared_ami" \
+  --source-receipt /absolute/path/to/macos-parakeet-ami-product-timing-aa6eb9b.json \
+  --output "$new_decomposition_json"
+```
+
+On the same 756 remote words, p95 was 306 ms to the first represented decode
+boundary at or after the word's input frame and 1.460 s to the boundary of its
+first matched revision. Reported native processing for those matching windows
+was 96.8 ms at p95. With one-word matching blocks on the same cohort, p95 to the
+accepted revision was 1.496 s. The decode boundary is a point on the input
+timeline. It gives no evidence of what the listener could see. [Aggregate decomposition](../Benchmarks/results/macos-parakeet-ami-product-decomposition-aa6eb9b.json)
+
+For the next profiling checkpoint, retain each decoder hypothesis before the
+empty or repeated-text filter in a private benchmark trace. Review the first
+temporal boundary and the following windows for a predeclared set of delayed
+words. Compare each hypothesis with the emitted and accepted revisions so that
+recognition delay and publication delay can be measured separately.
+
 Among the 67 remote words first matched after 1.2 s, 65 first appeared in
 partial revisions and two in final revisions. These timings start at each
 word ending. The final-revision target requires independently annotated
