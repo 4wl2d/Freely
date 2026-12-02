@@ -155,7 +155,14 @@ The suite creates private silent PCM tracks, binds a fresh run ID to the exact P
 
 On a local QA login, add `--local-fixture-snapshots` to the same command. Use a fresh directory with mode `0700` for `--output` and a separate cache containing the pinned model. The capture helper checks its existing Screen Recording permission before Preview launches. The run uses a new private Preview profile and removes it once its processes have exited.
 
-Use these images as Preview fixture evidence. Signed-package acceptance, physical capture and live provider checks have their own scenarios.
+On macOS 26.6.2, a local `e68bb00` Preview passed the permission, exact-window
+and cleanup checks. ScreenCaptureKit returned `SCStreamErrorInternalError`
+(`-3811`) at the first image, so the run produced no PNGs. macOS 15
+captured the welcome of the same Release revision with its hosted runner.
+[macOS 15 first-run artifact](https://github.com/4wl2d/Freely/actions/runs/46918001546/artifacts/15629715277)
+
+Use captured fixture images as Preview evidence. Signed-package acceptance,
+physical capture and live provider checks have their own scenarios.
 
 The Presentation snapshot adds a single explicit fixture approval after the successful answer. The session helper draws a two-color in-memory source and fixed approved text using the native Freely Presentation window. Readback checks the owned session executable and exact titled window, both source colors and the approved text. Removing approval, activating full-display Hide or ending the session retires the fixture output. Use the result to inspect rendering and retain separate evidence for sender capture, approval UI and receiver visibility.
 
