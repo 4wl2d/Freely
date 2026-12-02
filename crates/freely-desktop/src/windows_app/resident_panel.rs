@@ -921,7 +921,7 @@ mod tests {
     #[tokio::test]
     async fn hotkey_show_returns_busy_while_its_cold_panel_is_starting() {
         let (request, mut requests) = mpsc::channel(1);
-        let (finish_show, show_result) = oneshot::channel();
+        let (finish_show, show_result) = oneshot::channel::<Result<(), ControlFailure>>();
         let mut requests_open = true;
         let show = wait_for_panel_start(
             async { show_result.await.unwrap() },

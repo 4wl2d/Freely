@@ -327,7 +327,8 @@ fn fixture_source_frame() -> ScreenFrame {
 
 fn show_without_input(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
     let hwnd = window.update(cx, |_, window, _| -> Result<HWND> {
-        let handle = HasWindowHandle::window_handle(window)?;
+        let handle = HasWindowHandle::window_handle(window)
+            .map_err(|_| anyhow::anyhow!("The visual fixture has no native window handle"))?;
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             bail!("The visual fixture did not create a Win32 window");
         };
