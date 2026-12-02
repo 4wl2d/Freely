@@ -27,7 +27,10 @@ impl Identity {
     }
 }
 
-pub(super) struct Root(File);
+pub(super) struct Root {
+    directory: File,
+    device: u64,
+}
 
 impl Root {
     pub(super) fn open(freely: &Path) -> io::Result<Option<Self>> {
@@ -42,17 +45,26 @@ impl Root {
         else {
             return Ok(None);
         };
-        Ok(optional(open_child(&freely, c"Desktop", DIRECTORY_FLAGS))?.map(Self))
+        let Some(directory) = optional(open_child(&freely, c"Desktop", DIRECTORY_FLAGS))? else {
+            return Ok(None);
+        };
+        // Desktop itself may be on a different device than Freely.
+        let device = directory.metadata()?.st_dev();
+        Ok(Some(Self { directory, device }))
     }
 
     fn directory(&self, relative: &Path) -> io::Result<Option<File>> {
         // Open a fresh cursor for fdopendir even when listing the root.
-        let mut current = open_child(&self.0, c".", DIRECTORY_FLAGS)?;
+        let mut current = open_directory_on_device(&self.directory, c".", self.device)?;
         for component in relative.components() {
             let Component::Normal(name) = component else {
                 return Err(invalid_entry());
             };
-            let Some(child) = optional(open_child(&current, &c_name(name)?, DIRECTORY_FLAGS))?
+            let Some(child) = optional(open_directory_on_device(
+                &current,
+                &c_name(name)?,
+                self.device,
+            ))?
             else {
                 return Ok(None);
             };
@@ -71,7 +83,7 @@ impl Root {
         let Some((parent, name)) = self.parent(relative)? else {
             return Ok(None);
         };
-        entry(&parent, &name)
+        entry(&parent, &name, self.device)
     }
 
     pub(super) fn read_names(&self, relative: &Path) -> io::Result<Vec<OsString>> {
@@ -113,6 +125,7 @@ impl Root {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )?;
         let metadata = file.metadata()?;
+        require_device(self.device, metadata.st_dev())?;
         if !metadata.is_file() || !expected.identity.matches(&metadata) {
             return Err(invalid_entry());
         }
@@ -123,7 +136,7 @@ impl Root {
         let Some((parent, name)) = self.parent(relative)? else {
             return Ok(());
         };
-        remove_child(&parent, &name, expected)
+        remove_child(&parent, &name, expected, self.device)
     }
 }
 
@@ -131,7 +144,7 @@ fn c_name(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| invalid_entry())
 }
 
-fn entry(parent: &File, name: &CStr) -> io::Result<Option<Entry>> {
+fn entry(parent: &File, name: &CStr, device: u64) -> io::Result<Option<Entry>> {
     let mut metadata = MaybeUninit::<libc::stat>::uninit();
     if unsafe {
         libc::fstatat(
@@ -145,6 +158,7 @@ fn entry(parent: &File, name: &CStr) -> io::Result<Option<Entry>> {
         return optional(Err(io::Error::last_os_error()));
     }
     let metadata = unsafe { metadata.assume_init() };
+    require_device(device, metadata.st_dev as u64)?;
     let kind = match metadata.st_mode & libc::S_IFMT {
         libc::S_IFREG => EntryKind::File,
         libc::S_IFDIR => EntryKind::Directory,
@@ -161,8 +175,8 @@ fn entry(parent: &File, name: &CStr) -> io::Result<Option<Entry>> {
     }))
 }
 
-fn remove_child(parent: &File, name: &CStr, expected: Entry) -> io::Result<()> {
-    let Some(actual) = entry(parent, name)? else {
+fn remove_child(parent: &File, name: &CStr, expected: Entry, device: u64) -> io::Result<()> {
+    let Some(actual) = entry(parent, name, device)? else {
         return Ok(());
     };
     if actual.kind != expected.kind || actual.identity != expected.identity {
@@ -174,6 +188,19 @@ fn remove_child(parent: &File, name: &CStr, expected: Entry) -> io::Result<()> {
     };
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
         return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_directory_on_device(parent: &File, name: &CStr, device: u64) -> io::Result<File> {
+    let directory = open_child(parent, name, DIRECTORY_FLAGS)?;
+    require_device(device, directory.metadata()?.st_dev())?;
+    Ok(directory)
+}
+
+fn require_device(expected: u64, actual: u64) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
     }
     Ok(())
 }
@@ -233,7 +260,7 @@ mod tests {
         let root = Root::open(&freely).unwrap().unwrap();
         let relative = legacy.join("cache.json");
         let (parent, name) = root.parent(&relative).unwrap().unwrap();
-        let expected = entry(&parent, &name).unwrap().unwrap();
+        let expected = entry(&parent, &name, root.device).unwrap().unwrap();
 
         let moved = desktop.join(&legacy).with_file_name("original");
         fs::rename(desktop.join(&legacy), &moved).unwrap();
@@ -241,8 +268,40 @@ mod tests {
 
         assert!(root.read_names(&legacy).is_err());
         assert!(root.remove(&relative, expected).is_err());
-        remove_child(&parent, &name, expected).unwrap();
+        remove_child(&parent, &name, expected, root.device).unwrap();
         assert!(!moved.join("cache.json").exists());
         assert_eq!(fs::read(managed.join("cache.json")).unwrap(), b"managed");
+    }
+
+    #[test]
+    fn cleanup_rejects_directory_and_leaf_devices_that_differ_from_desktop() {
+        let directory = tempfile::tempdir().unwrap();
+        let freely = directory.path().join("Freely");
+        let desktop = freely.join("Desktop");
+        let shell = desktop.join("Shell");
+        fs::create_dir_all(&shell).unwrap();
+        let leaf = shell.join("shell-state.json");
+        fs::write(&leaf, b"keep").unwrap();
+        let root = Root::open(&freely).unwrap().unwrap();
+        let foreign_device = root.device ^ 1;
+        let directory_error = open_directory_on_device(&root.directory, c"Shell", foreign_device)
+            .err()
+            .and_then(|error| error.raw_os_error());
+        assert_eq!(directory_error, Some(libc::EXDEV));
+
+        let shell = open_directory_on_device(&root.directory, c"Shell", root.device).unwrap();
+        let name = c"shell-state.json";
+        let expected = entry(&shell, name, root.device).unwrap().unwrap();
+        let file_error = entry(&shell, name, foreign_device)
+            .err()
+            .and_then(|error| error.raw_os_error());
+        assert_eq!(file_error, Some(libc::EXDEV));
+        assert_eq!(
+            remove_child(&shell, name, expected, foreign_device)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EXDEV),
+        );
+        assert_eq!(fs::read(leaf).unwrap(), b"keep");
     }
 }
