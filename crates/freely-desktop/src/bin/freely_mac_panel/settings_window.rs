@@ -162,6 +162,7 @@ impl SettingsWindow {
                         false
                     });
                     owner.update(cx, |view, cx| {
+                        view.renew_model_controls();
                         view.hint_shortcut.open = true;
                         view.settings = Some(SettingsSurface {
                             id,
@@ -370,6 +371,7 @@ impl SettingsWindow {
             }
             view.cancel_settings_diagnostics(id);
             view.settings = None;
+            view.renew_model_controls();
             view.hint_shortcut.open = false;
             view.display_share_recovery.checking = false;
             view.display_share_recovery.unlock_tested = false;

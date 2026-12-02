@@ -2,11 +2,13 @@ use crate::run::Message;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::{ModelInstallError, ModelInstallProgress, ModelInstaller};
+use gpui::WindowId;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
 #[derive(Debug)]
 pub(super) enum ModelState {
@@ -22,6 +24,39 @@ pub(super) enum ModelState {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelAction {
+    Download,
+    Repair,
+    Resume,
+    Cancel,
+}
+
+impl ModelState {
+    fn action(&self) -> Option<ModelAction> {
+        match self {
+            Self::Missing => Some(ModelAction::Download),
+            Self::Failed(_) => Some(ModelAction::Repair),
+            Self::Cancelled => Some(ModelAction::Resume),
+            Self::Downloading | Self::Progress(_) => Some(ModelAction::Cancel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelControlOrigin {
+    Preparation,
+    Settings(WindowId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelControl {
+    pub(super) origin: ModelControlOrigin,
+    pub(super) action: ModelAction,
+    revision: Uuid,
+}
+
 pub(super) struct ModelInfo {
     pub name: String,
     pub location: PathBuf,
@@ -31,6 +66,41 @@ pub(super) struct ModelInfo {
 pub(super) struct ModelPreparation {
     pub info: Option<ModelInfo>,
     pub state: ModelState,
+    control_revision: Uuid,
+}
+
+impl ModelPreparation {
+    fn new(info: Option<ModelInfo>, state: ModelState) -> Self {
+        Self {
+            info,
+            state,
+            control_revision: Uuid::new_v4(),
+        }
+    }
+
+    pub(super) fn control(
+        &self,
+        origin: ModelControlOrigin,
+        selecting: bool,
+    ) -> Option<ModelControl> {
+        let action = self.state.action()?;
+        (!selecting || action == ModelAction::Cancel).then_some(ModelControl {
+            origin,
+            action,
+            revision: self.control_revision,
+        })
+    }
+
+    pub(super) fn set_state(&mut self, state: ModelState) {
+        if self.state.action() != state.action() {
+            self.renew_controls();
+        }
+        self.state = state;
+    }
+
+    pub(super) fn renew_controls(&mut self) {
+        self.control_revision = Uuid::new_v4();
+    }
 }
 
 pub(super) struct ModelController {
@@ -48,10 +118,7 @@ impl ModelController {
         if !WHISPER_ENGINE_LINKED && matches!(selection, DesktopLocalSpeechModel::Whisper { .. }) {
             return (
                 None,
-                ModelPreparation {
-                    info: None,
-                    state: ModelState::EngineUnavailable,
-                },
+                ModelPreparation::new(None, ModelState::EngineUnavailable),
             );
         }
         let bundled = std::env::current_exe()
@@ -75,23 +142,11 @@ impl ModelController {
                     send,
                 };
                 let state = controller.spawn(false, ModelState::Checking);
-                (
-                    Some(controller),
-                    ModelPreparation {
-                        info: Some(info),
-                        state,
-                    },
-                )
+                (Some(controller), ModelPreparation::new(Some(info), state))
             }
             Err(error) => {
                 eprintln!("Freely speech model resources: {error}");
-                (
-                    None,
-                    ModelPreparation {
-                        info: None,
-                        state: ModelState::Unavailable,
-                    },
-                )
+                (None, ModelPreparation::new(None, ModelState::Unavailable))
             }
         }
     }
@@ -175,4 +230,65 @@ fn install_model(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_model_controls_expose_only_actions_allowed_in_each_phase() {
+        let origin = ModelControlOrigin::Preparation;
+        for (state, action) in [
+            (ModelState::Missing, Some(ModelAction::Download)),
+            (
+                ModelState::Failed(ModelInstallError::InsufficientSpace { required: 1 }),
+                Some(ModelAction::Repair),
+            ),
+            (ModelState::Cancelled, Some(ModelAction::Resume)),
+            (ModelState::Downloading, Some(ModelAction::Cancel)),
+            (ModelState::Checking, None),
+            (ModelState::Cancelling, None),
+            (ModelState::Ready, None),
+            (ModelState::EngineUnavailable, None),
+            (ModelState::Unavailable, None),
+        ] {
+            let model = ModelPreparation::new(None, state);
+            assert_eq!(
+                model.control(origin, false).map(|control| control.action),
+                action
+            );
+            assert_eq!(
+                model.control(origin, true).map(|control| control.action),
+                action.filter(|action| *action == ModelAction::Cancel)
+            );
+        }
+    }
+
+    #[test]
+    fn local_model_controls_reject_previous_windows_and_download_attempts() {
+        let origin = ModelControlOrigin::Settings(WindowId::from(1));
+        let mut model = ModelPreparation::new(None, ModelState::Downloading);
+        let first_cancel = model.control(origin, false).unwrap();
+        model.set_state(ModelState::Progress(ModelInstallProgress {
+            phase: "Downloading model".into(),
+            completed_bytes: 1,
+            total_bytes: 10,
+        }));
+        assert_eq!(model.control(origin, false), Some(first_cancel));
+        assert_ne!(
+            model.control(ModelControlOrigin::Settings(WindowId::from(2)), false),
+            Some(first_cancel)
+        );
+
+        model.set_state(ModelState::Cancelled);
+        let resume = model.control(origin, false).unwrap();
+        assert_eq!(resume.action, ModelAction::Resume);
+        model.set_state(ModelState::Downloading);
+        assert_ne!(model.control(origin, false), Some(first_cancel));
+        assert_ne!(model.control(origin, false), Some(resume));
+        let second_cancel = model.control(origin, false);
+        model.renew_controls();
+        assert_ne!(model.control(origin, false), second_cancel);
+    }
 }

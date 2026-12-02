@@ -2,7 +2,7 @@ use crate::api_answers::{Action as ApiAnswerAction, Finished as ApiAnswerFinishe
 use crate::appearance::{self, DisplayOptionsWatch, DEFAULT_REM};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
-use crate::model::{ModelController, ModelState};
+use crate::model::{ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState};
 use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
@@ -132,8 +132,7 @@ pub enum Message {
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     SettingsMeetingContext(WindowId, MeetingContextAction),
-    DownloadModel,
-    CancelModel,
+    ModelControl(ModelControl),
     ModelProgress(Arc<()>, ModelInstallProgress),
     ModelFinished(Arc<()>, ModelState),
     LocalAnswer(LocalAnswerAction),
@@ -514,7 +513,11 @@ async fn serve(
                         {
                             let leave_privacy = settings.section == SettingsSection::Privacy
                                 && section != SettingsSection::Privacy;
+                            let section_changed = settings.section != section;
                             settings.section = section;
+                            if section_changed {
+                                view.renew_model_controls();
+                            }
                             if leave_privacy {
                                 view.display_share_recovery.checking = false;
                                 view.display_share_recovery.unlock_tested = false;
@@ -1461,47 +1464,43 @@ async fn serve(
                 }
             }
             Message::ChooseLocalSpeech(_) => {}
-            Message::DownloadModel if !session_running => {
-                if let Some(controller) = &mut model {
-                    window.update(cx, |view, _, cx| {
-                        if let Some(model) = view
-                            .preparation
-                            .as_mut()
-                            .filter(|prep| !prep.local_speech_busy())
-                            .and_then(|prep| prep.model.as_mut())
-                        {
-                            if matches!(
-                                model.state,
-                                ModelState::Missing | ModelState::Failed(_) | ModelState::Cancelled
-                            ) {
-                                model.state = controller.download();
-                                cx.notify();
-                            }
-                        }
-                    })?;
-                }
-            }
-            Message::DownloadModel => {}
-            Message::CancelModel => {
+            Message::ModelControl(control)
+                if !session_running
+                    && match control.origin {
+                        ModelControlOrigin::Preparation => panel.window.isVisible(),
+                        ModelControlOrigin::Settings(id) => settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.id() == id && settings.is_visible()),
+                    } =>
+            {
+                let Some(controller) = &mut model else {
+                    continue;
+                };
                 window.update(cx, |view, _, cx| {
-                    if let Some(view_model) = view
+                    if view.model_control(control.origin) != Some(control) {
+                        return;
+                    }
+                    let Some(view_model) = view
                         .preparation
                         .as_mut()
                         .and_then(|prep| prep.model.as_mut())
-                    {
-                        if matches!(
-                            view_model.state,
-                            ModelState::Downloading | ModelState::Progress(_)
-                        ) {
-                            if let Some(model) = &model {
-                                model.cancel();
-                                view_model.state = ModelState::Cancelling;
-                                cx.notify();
-                            }
+                    else {
+                        return;
+                    };
+                    let state = match control.action {
+                        ModelAction::Download | ModelAction::Repair | ModelAction::Resume => {
+                            controller.download()
                         }
-                    }
+                        ModelAction::Cancel => {
+                            controller.cancel();
+                            ModelState::Cancelling
+                        }
+                    };
+                    view_model.set_state(state);
+                    cx.notify();
                 })?;
             }
+            Message::ModelControl(_) => {}
             Message::ModelProgress(identity, progress) => {
                 if !model
                     .as_ref()
@@ -1519,7 +1518,7 @@ async fn serve(
                             model.state,
                             ModelState::Downloading | ModelState::Progress(_)
                         ) {
-                            model.state = ModelState::Progress(progress);
+                            model.set_state(ModelState::Progress(progress));
                             cx.notify();
                         }
                     }
@@ -1539,7 +1538,7 @@ async fn serve(
                         .as_mut()
                         .and_then(|prep| prep.model.as_mut())
                     {
-                        model.state = state;
+                        model.set_state(state);
                         cx.notify();
                     }
                 })?;

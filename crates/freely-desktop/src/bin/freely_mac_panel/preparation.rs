@@ -1,13 +1,13 @@
 use super::api_answers::Action as ApiAnswerAction;
 use super::local_answers::{profile_name, Action as LocalAnswerAction};
-use super::model::{ModelPreparation, ModelState};
+use super::model::{ModelAction, ModelControlOrigin, ModelPreparation, ModelState};
 use super::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use super::view::custom_answers::{self, Action as CustomAnswerAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
 use crate::appearance::{colors, scaled_length};
-use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
+use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
 use crate::run::Message;
 use crate::welcome::SetupPage;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
@@ -23,7 +23,7 @@ use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallError;
 use gpui::{
     div, prelude::*, px, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
-    Stateful,
+    Stateful, WindowId,
 };
 use std::collections::HashMap;
 
@@ -396,7 +396,13 @@ pub(super) fn render(
                     body.child(local_speech_options(prep, cx))
                 })
                 .when_some(prep.model.as_ref().filter(|_| view.cloud_speech.saved.is_none()), |body, model| {
-                    body.child(model_options(model, language, view, prep.local_speech_busy()))
+                    body.child(model_options(
+                        model,
+                        language,
+                        view,
+                        ModelControlOrigin::Preparation,
+                        accessibility,
+                    ))
                 })
                 .child(div().flex().gap_3()
                     .when(large_text, |sources| sources.flex_col())
@@ -541,6 +547,8 @@ pub(super) fn render(
 pub(super) fn sound_and_speech_options(
     prep: &Preparation,
     view: &PanelView,
+    id: WindowId,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Div {
     let language = prep.choices.interface_language;
@@ -566,7 +574,8 @@ pub(super) fn sound_and_speech_options(
                             model,
                             language,
                             view,
-                            prep.local_speech_busy(),
+                            ModelControlOrigin::Settings(id),
+                            accessibility,
                         ))
                     },
                 )
@@ -725,78 +734,42 @@ fn model_options(
     model: &ModelPreparation,
     language: MeetingLanguage,
     view: &PanelView,
-    selecting: bool,
+    origin: ModelControlOrigin,
+    accessibility: Option<&AccessibilityFrame>,
 ) -> Div {
     let tr = |english, russian| text(language, english, russian);
-    let (status, action) = match &model.state {
-        ModelState::Checking => (
-            tr(
-                "Checking the local speech model…",
-                "Проверяем локальную модель речи…",
-            )
-            .into(),
-            None,
-        ),
-        ModelState::Missing => (
-            tr("Model download required", "Требуется загрузка модели").into(),
-            Some((
-                tr("Download or resume", "Загрузить или продолжить"),
-                Message::DownloadModel,
-            )),
-        ),
-        ModelState::Downloading => (
-            tr("Preparing model download…", "Подготовка к загрузке модели…").into(),
-            Some((
-                tr("Cancel download", "Отменить загрузку"),
-                Message::CancelModel,
-            )),
-        ),
+    let status: String = match &model.state {
+        ModelState::Checking => tr(
+            "Checking the local speech model…",
+            "Проверяем локальную модель речи…",
+        )
+        .into(),
+        ModelState::Missing => tr("Model download required", "Требуется загрузка модели").into(),
+        ModelState::Downloading => {
+            tr("Preparing model download…", "Подготовка к загрузке модели…").into()
+        }
         ModelState::Progress(progress) => {
             let phase = match progress.phase.as_str() {
                 "Downloading model" => tr("Downloading", "Загрузка"),
                 "Verifying model" => tr("Verifying", "Проверка"),
                 _ => tr("Preparing", "Подготовка"),
             };
-            (
-                format!("{phase} · {:.0}%", progress.fraction() * 100.0),
-                Some((
-                    tr("Cancel download", "Отменить загрузку"),
-                    Message::CancelModel,
-                )),
-            )
+            format!("{phase} · {:.0}%", progress.fraction() * 100.0)
         }
-        ModelState::Cancelling => (tr("Cancelling download…", "Отмена загрузки…").into(), None),
-        ModelState::Cancelled => (
-            tr("Download cancelled", "Загрузка отменена").into(),
-            Some((
-                tr("Resume download", "Продолжить загрузку"),
-                Message::DownloadModel,
-            )),
-        ),
-        ModelState::Ready => (tr("Model verified", "Модель проверена").into(), None),
-        ModelState::Failed(error) => (
-            model_error(error, language),
-            Some((
-                tr("Download or repair", "Загрузить или восстановить"),
-                Message::DownloadModel,
-            )),
-        ),
-        ModelState::EngineUnavailable => (
-            tr(
-                "The selected engine is unavailable in this build. Choose another local model.",
-                "Выбранный движок недоступен в этой сборке. Выберите другую локальную модель.",
-            )
-            .into(),
-            None,
-        ),
-        ModelState::Unavailable => (
-            tr(
-                "The saved local speech model is unavailable. Choose another model or reinstall Freely.",
-                "Сохранённая модель распознавания недоступна. Выберите другую модель или переустановите Freely.",
-            )
-            .into(),
-            None,
-        ),
+        ModelState::Cancelling => tr("Cancelling download…", "Отмена загрузки…").into(),
+        ModelState::Cancelled => tr("Download cancelled", "Загрузка отменена").into(),
+        ModelState::Ready => tr("Model verified", "Модель проверена").into(),
+        ModelState::Failed(error) => model_error(error, language),
+        ModelState::EngineUnavailable => tr(
+            "The selected engine is unavailable in this build. Choose another local model.",
+            "Выбранный движок недоступен в этой сборке. Выберите другую локальную модель.",
+        )
+        .into(),
+        ModelState::Unavailable => tr(
+            "The saved local speech model is unavailable. Choose another model or reinstall Freely.",
+            "Сохранённая модель распознавания недоступна. Выберите другую модель или переустановите Freely.",
+        )
+        .into(),
     };
     column(tr("Local speech model", "Локальная модель речи"))
         .when_some(model.info.as_ref(), |body, info| {
@@ -810,38 +783,46 @@ fn model_options(
                         .child(info.location.display().to_string()),
                 )
         })
-        .child(status)
-        .when_some(
-            action.filter(|(_, action)| !selecting || matches!(action, Message::CancelModel)),
-            |body, (label, action)| {
-                let send = view.send.clone();
-                let keyboard_send = view.send.clone();
-                let cancel = matches!(action, Message::CancelModel);
-                body.child(
-                    div().flex().child(
-                        option("local-model-action", label, false)
-                            .on_click(move |_, _, _| {
-                                let message = if cancel {
-                                    Message::CancelModel
-                                } else {
-                                    Message::DownloadModel
-                                };
-                                let _ = send.send(message);
-                            })
-                            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                                if !event.is_held && activates_model_control(event) {
-                                    cx.stop_propagation();
-                                    let _ = keyboard_send.send(if cancel {
-                                        Message::CancelModel
-                                    } else {
-                                        Message::DownloadModel
-                                    });
-                                }
-                            }),
-                    ),
-                )
-            },
+        .child(
+            div()
+                .relative()
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::LocalSpeechModelStatus,
+                        status.clone(),
+                        Some(status.clone()),
+                    ))
+                })
+                .child(status),
         )
+        .when_some(view.model_control(origin), |body, control| {
+            let label = match control.action {
+                ModelAction::Download => tr("Download or resume", "Загрузить или продолжить"),
+                ModelAction::Repair => tr("Download or repair", "Загрузить или восстановить"),
+                ModelAction::Resume => tr("Resume download", "Продолжить загрузку"),
+                ModelAction::Cancel => tr("Cancel download", "Отменить загрузку"),
+            };
+            let send = view.send.clone();
+            let keyboard_send = view.send.clone();
+            body.child(
+                div().flex().child(
+                    option("local-model-action", label, false)
+                        .relative()
+                        .on_click(move |_, _, _| {
+                            let _ = send.send(Message::ModelControl(control));
+                        })
+                        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                            if !event.is_held && activates_model_control(event) {
+                                cx.stop_propagation();
+                                let _ = keyboard_send.send(Message::ModelControl(control));
+                            }
+                        })
+                        .when_some(accessibility, |button, frame| {
+                            button.child(frame.model_control_marker(label, control))
+                        }),
+                ),
+            )
+        })
 }
 
 fn model_error(error: &ModelInstallError, language: MeetingLanguage) -> String {

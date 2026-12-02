@@ -19,6 +19,7 @@ pub(super) mod screen_context;
 
 use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
+use super::model::{ModelControl, ModelControlOrigin};
 use super::native::meeting_accessibility::{
     AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingPanelControl, Target,
 };
@@ -280,6 +281,50 @@ impl PanelView {
 
     pub(super) fn can_open_meeting_privacy(&self) -> bool {
         !self.compact_meeting && self.can_collapse_meeting() && self.can_open_plan_settings()
+    }
+
+    pub(super) fn model_control(&self, origin: ModelControlOrigin) -> Option<ModelControl> {
+        if self.session_running
+            || self.cloud_speech.saved.is_some()
+            || self.diagnostics_in_progress()
+        {
+            return None;
+        }
+        let prep = self.preparation.as_ref().filter(|prep| !prep.submitting)?;
+        let current = match (origin, self.settings.as_ref()) {
+            (ModelControlOrigin::Preparation, None) => {
+                prep.is_preparing()
+                    && !self.plan_settings_open()
+                    && !self.cloud_speech.open
+                    && !self.cloud_speech.awaiting_consent()
+                    && !self.meeting_context.is_open()
+                    && !self.custom_answers.open
+                    && !self.local_answers.as_ref().is_some_and(|local| local.open)
+                    && !self.api_answers.as_ref().is_some_and(|api| api.open)
+            }
+            (ModelControlOrigin::Settings(id), Some(settings)) => {
+                settings.id == id
+                    && matches!(settings.scope, SettingsScope::Preparation)
+                    && settings.section == SettingsSection::SoundAndSpeech
+            }
+            _ => false,
+        };
+        if !current {
+            return None;
+        }
+        prep.model
+            .as_ref()?
+            .control(origin, prep.local_speech_busy())
+    }
+
+    pub(super) fn renew_model_controls(&mut self) {
+        if let Some(model) = self
+            .preparation
+            .as_mut()
+            .and_then(|prep| prep.model.as_mut())
+        {
+            model.renew_controls();
+        }
     }
 
     pub(super) fn can_prepare_display_share(&self) -> bool {
@@ -1493,7 +1538,13 @@ impl PanelView {
                             })),
                     )
             })
-            .child(preparation::sound_and_speech_options(prep, self, cx))
+            .child(preparation::sound_and_speech_options(
+                prep,
+                self,
+                id,
+                accessibility,
+                cx,
+            ))
             .child(
                 div()
                     .flex()

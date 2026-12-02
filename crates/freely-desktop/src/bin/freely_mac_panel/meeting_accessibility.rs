@@ -1,4 +1,5 @@
 use super::Message;
+use crate::model::ModelControl;
 use crate::settings_window::SettingsControl;
 use crate::view::meeting_context::Action as ContextAction;
 use crate::view::{DiagnosticsOrigin, EndChoice};
@@ -119,9 +120,11 @@ pub(crate) enum Target {
     EndSaveSummaryMarkdown,
     EndWithoutSaving,
     EndCancel,
+    LocalSpeechModelStatus,
+    LocalSpeechModelControl,
 }
 
-const NODE_COUNT: usize = Target::EndCancel as usize + 1;
+const NODE_COUNT: usize = Target::LocalSpeechModelControl as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -220,6 +223,8 @@ impl Target {
         Self::EndSaveSummaryMarkdown,
         Self::EndWithoutSaving,
         Self::EndCancel,
+        Self::LocalSpeechModelStatus,
+        Self::LocalSpeechModelControl,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -329,6 +334,8 @@ impl Target {
             Self::EndSaveSummaryMarkdown => "freely-end-summary-markdown",
             Self::EndWithoutSaving => "freely-end-without-saving",
             Self::EndCancel => "freely-end-cancel",
+            Self::LocalSpeechModelStatus => "freely-local-speech-model-status",
+            Self::LocalSpeechModelControl => "freely-local-speech-model-control",
         }
     }
 
@@ -352,6 +359,7 @@ impl Target {
                 | Self::EndPrompt
                 | Self::EndSummary
                 | Self::EndStatus
+                | Self::LocalSpeechModelStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -438,6 +446,7 @@ enum Press {
     Context(WindowId, ContextAction),
     Diagnostics(DiagnosticsOrigin),
     EndChoice(Uuid, EndChoice),
+    ModelControl(ModelControl),
 }
 
 impl Press {
@@ -460,6 +469,7 @@ impl Press {
             Self::Context(id, action) => Message::SettingsMeetingContext(id, action),
             Self::Diagnostics(origin) => Message::ChooseDiagnostics(origin),
             Self::EndChoice(revision, choice) => Message::EndChoice(revision, choice),
+            Self::ModelControl(control) => Message::ModelControl(control),
         }
     }
 }
@@ -503,17 +513,22 @@ impl Node {
         Self { view, press }
     }
 
-    fn end_revision(&self) -> Option<Uuid> {
-        match self.press.as_ref()?.get()? {
-            Press::EndChoice(revision, _) => Some(revision),
-            _ => None,
-        }
-    }
-
     fn disable(&self) {
         if let Some(press) = &self.press {
             press.set(None);
         }
+    }
+}
+
+fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
+    match next {
+        Some(Press::EndChoice(revision, _)) => {
+            !matches!(previous, Some(Press::EndChoice(current, _)) if current == revision)
+        }
+        Some(Press::ModelControl(control)) => {
+            !matches!(previous, Some(Press::ModelControl(current)) if current == control)
+        }
+        _ => false,
     }
 }
 
@@ -618,11 +633,10 @@ impl MeetingAccessibility {
                 }
                 continue;
             };
-            if matches!(sample.action, Some(Press::EndChoice(revision, _))
-                if node.end_revision() != Some(revision))
-            {
+            let previous = node.press.as_ref().and_then(|press| press.get());
+            if replace_action_view(previous, sample.action) {
                 node = Rc::new(Node::new(target, self.mtm(), &projection.send));
-                // Retained AX elements can outlive the confirmation that created them.
+                // Retained AX elements can outlive the action they represented.
                 let retired = slot.replace(Rc::clone(&node));
                 retired.disable();
                 self.addSubview_positioned_relativeTo(
@@ -654,7 +668,11 @@ impl MeetingAccessibility {
                 if previous.as_deref() != Some(&*value) {
                     // AXStaticText exposes its text to VoiceOver through AXValue.
                     unsafe { view.setAccessibilityValue(Some(&value)) };
-                    if matches!(target, Target::Status | Target::EndStatus) && !view.isHidden() {
+                    if matches!(
+                        target,
+                        Target::Status | Target::EndStatus | Target::LocalSpeechModelStatus
+                    ) && !view.isHidden()
+                    {
                         unsafe {
                             NSAccessibilityPostNotification(
                                 view,
@@ -758,6 +776,19 @@ impl Frame {
             label.to_owned(),
             None,
             Some(Press::Diagnostics(origin)),
+        )
+    }
+
+    pub(crate) fn model_control_marker(
+        &self,
+        label: &'static str,
+        control: ModelControl,
+    ) -> impl IntoElement + use<> {
+        self.sample(
+            Target::LocalSpeechModelControl,
+            label.to_owned(),
+            None,
+            Some(Press::ModelControl(control)),
         )
     }
 
