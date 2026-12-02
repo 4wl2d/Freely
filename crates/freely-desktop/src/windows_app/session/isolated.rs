@@ -395,17 +395,9 @@ impl IsolatedMeeting {
         &self,
         scope: ReviewedAutomaticScope,
     ) -> std::result::Result<oneshot::Receiver<bool>, ScreenContextError> {
-        let session = {
-            let status = self.slices.session_status.borrow();
-            if !matches!(
-                status.phase,
-                SessionPhase::Running | SessionPhase::Recovering
-            ) || self.end.borrow().is_some()
-            {
-                return Err(ScreenContextError::Stale);
-            }
-            status.session_id.ok_or(ScreenContextError::Stale)?
-        };
+        let session = self
+            .automatic_approval_session()
+            .ok_or(ScreenContextError::Stale)?;
         let command = self
             .automatic_commands
             .try_reserve()
@@ -414,6 +406,24 @@ impl IsolatedMeeting {
         let (grant, ready) = self.automatic.prepare(scope, session, &self.end)?;
         command.send(grant);
         Ok(ready)
+    }
+
+    pub(super) fn automatic_screen_can_prepare(&self) -> bool {
+        self.automatic_approval_session().is_some()
+    }
+
+    fn automatic_approval_session(&self) -> Option<Uuid> {
+        if self.end.borrow().is_some() || self.automatic_commands.is_closed() {
+            return None;
+        }
+        let status = self.slices.session_status.borrow();
+        if !matches!(
+            status.phase,
+            SessionPhase::Running | SessionPhase::Recovering
+        ) {
+            return None;
+        }
+        status.session_id
     }
 
     pub(super) fn automatic_screen_is_active(&self) -> bool {

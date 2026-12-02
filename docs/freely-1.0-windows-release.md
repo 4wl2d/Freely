@@ -319,8 +319,16 @@ frame**, select the source again and approve a fresh preview. Check that the
 fixture receives the original question and the freshly reviewed PNG at the
 same verified recipient. Supersede a retry while reviewing the new frame and
 check that approval for the old generation sends no request. Stop the retried
-answer and verify that new image upload chunks stop. Automatic screen capture
-uses the ordinary execution path.
+answer and verify that new image upload chunks stop.
+
+In the owned session with the verified OpenAI image route, preview a source or
+region and separately choose **Enable automatic screen context**. Before that
+action, check that the preview stays local and no question can trigger an
+automatic frame. After approval, verify that a question unrelated to the screen sends no
+image and a screen-related question sends a fresh frame from the approved area.
+Stop the exact generation before its capture request arrives and during upload.
+Repeat with source close, resize, Hide and End while WGC is active. End should
+be confirmed only after the panel capture worker and child Job have ended.
 
 For Grok Build, use a fixture or an explicitly authorized QA subscription
 and synthetic meeting content. Confirm the child uses the dedicated Freely

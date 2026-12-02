@@ -188,7 +188,12 @@ impl Meeting {
     }
 
     pub(super) fn supports_automatic_screen(&self) -> bool {
-        self.direct_meeting().is_some()
+        match &self.backend {
+            MeetingBackend::Direct(_) => true,
+            MeetingBackend::Isolated(meeting) => {
+                self.screen.recipient().is_some() && meeting.automatic_screen_can_prepare()
+            }
+        }
     }
 
     pub(super) fn automatic_screen_is_active(&self) -> bool {
@@ -217,6 +222,9 @@ impl Meeting {
                     }
                     ScreenApproval::Retry(generation) => vision::VisualRequest::Retry(generation),
                     ScreenApproval::Automatic => {
+                        if !self.supports_automatic_screen() {
+                            return Err(ScreenContextError::ConfirmationRequired);
+                        }
                         let scope = self
                             .screen
                             .take_reviewed_automatic_scope(preview.id, &preview.recipient)?;

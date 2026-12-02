@@ -515,6 +515,7 @@ impl SetupWindow {
             }
             Ok(Some(reply)) => {
                 state.pending_approval = Some(reviewed);
+                state.review = action;
                 state.notice = None;
                 let revision = state.revision;
                 let owner = Arc::downgrade(&live.meeting);
@@ -661,10 +662,20 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
             "{} · {}", style.t("Selected source", "Выбранный источник"), label))))
         .when(state.picking, |card| card.child(style.muted(style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
         .when(state.preparing, |card| card.child(style.muted(style.t("Preparing preview…", "Готовим предпросмотр…"))))
-        .when(state.pending_approval.is_some(), |card| card.child(style.muted(style.t(
-            "Waiting for the meeting to accept this frame…",
-            "Ожидаем подтверждения кадра от сессии…",
-        ))))
+        .when(state.pending_approval.is_some(), |card| {
+            let pending = if state.review == ReviewAction::Automatic {
+                style.t(
+                    "Turning on automatic screen context…",
+                    "Включаем автоматический контекст экрана…",
+                )
+            } else {
+                style.t(
+                    "Waiting for the meeting to accept this frame…",
+                    "Ожидаем подтверждения кадра от сессии…",
+                )
+            };
+            card.child(style.muted(pending))
+        })
         .when_some(state.notice, |card, notice| card.child(style.muted(match notice {
             Notice::Picker => style.t("Could not open the Windows source picker.", "Не удалось открыть выбор источника Windows."),
             Notice::Preview => style.t("Could not preview the source. Choose it again.", "Не удалось показать кадр. Выберите источник снова."),
