@@ -199,6 +199,7 @@ impl IsolatedMeeting {
             visual_commands: mpsc::channel(1).0,
             visual: Arc::default(),
             answer_stop: watch::channel(None).0,
+            plan_admission: None,
             revocation_event: None,
             revoke: watch::channel(None).0,
             end: watch::channel(None).0,
