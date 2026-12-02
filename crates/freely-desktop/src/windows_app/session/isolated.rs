@@ -1,3 +1,6 @@
+use super::automatic_child::ChildAutomatic;
+use super::automatic_owner::AutoOwner;
+use super::automatic_wire::{AutomaticGrant, AutomaticResult};
 use super::build_speech_engine;
 use super::chatgpt_relay::{self, PlanAdmission, PlanListener, PlanOwner};
 use super::cloud_consent::SpeechStart;
@@ -18,13 +21,13 @@ use anyhow::{anyhow, ensure, Context as _, Result};
 use freely_app::{
     AnswerRetry, AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice,
 };
-use freely_core::{GenerationId, SessionPhase};
+use freely_core::{GenerationId, SessionPhase, VisualSnapshotId};
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_desktop::scene_trace::clock_ns;
 use freely_desktop::windows_screen_context::{
-    ScreenContextError, ScreenPreview, WindowsScreenSource,
+    ReviewedAutomaticScope, ScreenContextError, ScreenPreview, WindowsScreenSource,
 };
 use freely_desktop::windows_session::{Meeting, MeetingAnswers, MeetingContext};
 use freely_llm::ImageAdmission;
@@ -100,6 +103,8 @@ enum Command {
         generation: GenerationId,
     },
     VisualQuestion(VisualQuestion),
+    EnableAutomatic(AutomaticGrant),
+    AutomaticResult(AutomaticResult),
     End,
 }
 
@@ -177,6 +182,8 @@ pub(super) struct IsolatedMeeting {
     commands: mpsc::Sender<Command>,
     visual_commands: mpsc::Sender<PendingVisual>,
     visual: Arc<VisualOwner>,
+    automatic_commands: mpsc::Sender<VisualSnapshotId>,
+    automatic: Arc<AutoOwner>,
     answer_stop: watch::Sender<Option<GenerationId>>,
     plan_admission: Option<Arc<PlanAdmission>>,
     revocation_event: Option<Arc<RevocationEvent>>,
@@ -186,7 +193,7 @@ pub(super) struct IsolatedMeeting {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("The previous Windows meeting's process exit could not be confirmed.")]
+#[error("The previous Windows meeting's shutdown could not be confirmed.")]
 pub(in crate::windows_app) struct UnconfirmedRetirement;
 
 impl IsolatedMeeting {
@@ -220,6 +227,9 @@ impl IsolatedMeeting {
         let (visual_commands, visual_incoming) = mpsc::channel(1);
         let visual = Arc::new(VisualOwner::default());
         let visual_owner = Arc::clone(&visual);
+        let (automatic_commands, automatic_incoming) = mpsc::channel(1);
+        let automatic = Arc::new(AutoOwner::default());
+        let automatic_owner = Arc::clone(&automatic);
         let (answer_stop, stops) = watch::channel(None);
         let (revoke, revoking) = watch::channel(None);
         let (end, ending) = watch::channel(None);
@@ -258,6 +268,8 @@ impl IsolatedMeeting {
                     incoming,
                     visual_incoming,
                     visual: Arc::clone(&visual_owner),
+                    automatic_incoming,
+                    automatic: automatic_owner,
                     stops,
                     revoking,
                     ending,
@@ -275,6 +287,8 @@ impl IsolatedMeeting {
             commands,
             visual_commands,
             visual,
+            automatic_commands,
+            automatic,
             answer_stop,
             plan_admission,
             revocation_event,
@@ -340,6 +354,7 @@ impl IsolatedMeeting {
         }
         self.visual
             .stop_upload(&self.slices.answer.borrow(), generation, &self.end);
+        self.automatic.stop(generation);
         self.answer_stop.send_replace(Some(generation));
     }
 
@@ -368,6 +383,7 @@ impl IsolatedMeeting {
             .visual_commands
             .try_reserve()
             .map_err(|_| ScreenContextError::Stale)?;
+        self.automatic.revoke();
         let (pending, received) =
             self.visual
                 .prepare(frame, before_approval, remaining, action, source, &self.end)?;
@@ -375,8 +391,38 @@ impl IsolatedMeeting {
         Ok(received)
     }
 
+    pub(super) fn submit_automatic_scope(
+        &self,
+        scope: ReviewedAutomaticScope,
+    ) -> std::result::Result<oneshot::Receiver<bool>, ScreenContextError> {
+        let session = {
+            let status = self.slices.session_status.borrow();
+            if !matches!(
+                status.phase,
+                SessionPhase::Running | SessionPhase::Recovering
+            ) || self.end.borrow().is_some()
+            {
+                return Err(ScreenContextError::Stale);
+            }
+            status.session_id.ok_or(ScreenContextError::Stale)?
+        };
+        let command = self
+            .automatic_commands
+            .try_reserve()
+            .map_err(|_| ScreenContextError::Stale)?;
+        self.visual.retire(&self.end);
+        let (grant, ready) = self.automatic.prepare(scope, session, &self.end)?;
+        command.send(grant);
+        Ok(ready)
+    }
+
+    pub(super) fn automatic_screen_is_active(&self) -> bool {
+        self.automatic.is_active()
+    }
+
     pub(super) fn revoke_screen(&self) {
         self.visual.retire(&self.end);
+        self.automatic.revoke();
     }
 
     fn close_plan_admission(&self) {
@@ -406,16 +452,21 @@ impl IsolatedMeeting {
         let owner = self.owner.lock().take().ok_or(UnconfirmedRetirement)?;
         self.revoke_screen();
         self.request_end();
-        owner
-            .await
-            .map_err(|_| UnconfirmedRetirement)?
-            .map_err(|error| {
-                if error.is::<PreparationFailure>() || error.is::<GrokCleanupFailed>() {
-                    error
-                } else {
-                    anyhow!("The Windows meeting did not acknowledge a clean end.")
-                }
-            })
+        let deadline = self.end.borrow().unwrap_or_else(Instant::now);
+        let (owner, native) = tokio::join!(owner, self.automatic.drain(deadline));
+        let native_on_time = native.map_err(|_| UnconfirmedRetirement)?;
+        owner.map_err(|_| UnconfirmedRetirement)?.map_err(|error| {
+            if error.is::<PreparationFailure>() || error.is::<GrokCleanupFailed>() {
+                error
+            } else {
+                anyhow!("The Windows meeting did not acknowledge a clean end.")
+            }
+        })?;
+        ensure!(
+            native_on_time,
+            "The Windows automatic screen capture took longer than two seconds to stop."
+        );
+        Ok(())
     }
 
     fn request_end(&self) {
@@ -486,6 +537,7 @@ async fn supervise(
             return Err(error);
         }
     };
+    let automatic = Arc::clone(&controls.automatic);
     let mut watchdog = controls.ending.clone();
     let ending = controls.ending.clone();
     let mut ending_during_revoke = controls.ending.clone();
@@ -504,6 +556,7 @@ async fn supervise(
         } => result,
     };
 
+    automatic.revoke();
     if let Some(plan) = &plan {
         plan.admission().close();
     }
@@ -586,6 +639,8 @@ struct Controls {
     incoming: mpsc::Receiver<Command>,
     visual_incoming: mpsc::Receiver<PendingVisual>,
     visual: Arc<VisualOwner>,
+    automatic_incoming: mpsc::Receiver<VisualSnapshotId>,
+    automatic: Arc<AutoOwner>,
     stops: watch::Receiver<Option<GenerationId>>,
     revoking: watch::Receiver<Option<Instant>>,
     ending: watch::Receiver<Option<Instant>>,
@@ -656,6 +711,8 @@ async fn run_owned(
         mut incoming,
         mut visual_incoming,
         visual,
+        mut automatic_incoming,
+        automatic,
         mut stops,
         mut revoking,
         mut ending,
@@ -770,6 +827,7 @@ async fn run_owned(
     let end_sent = AtomicBool::new(false);
     let revoke_requested = revoking.clone();
     let end_requested = ending.clone();
+    let (automatic_completed, mut automatic_results) = mpsc::channel(1);
 
     // Each future exclusively owns one direction of the pipe. Interrupting a
     // partially read or written frame is allowed only when closing the pipe.
@@ -801,12 +859,24 @@ async fn run_owned(
                     let command = command.context("The Windows meeting owner closed.")?;
                     send_command(&mut writer, command).await?;
                 }
+                grant = automatic_incoming.recv() => {
+                    let grant = grant.context("The Windows meeting owner closed.")?;
+                    if let Some(grant) = automatic.duplicate_grant(grant, process)? {
+                        send_command(&mut writer, Command::EnableAutomatic(grant)).await?;
+                    }
+                }
                 pending = visual_incoming.recv() => {
                     let pending = pending.context("The Windows meeting owner closed.")?;
                     if pending.event.is_signalled() {
                         visual.accept_receipt(pending.request.id, false);
                     } else {
                         send_visual_question(&mut writer, process, pending).await?;
+                    }
+                }
+                completed = automatic_results.recv() => {
+                    let completed = completed.context("The Windows meeting owner closed.")?;
+                    if let Some((result, png)) = automatic.encode_completed(completed, process).await? {
+                        send_automatic_result(&mut writer, result, png).await?;
                     }
                 }
             }
@@ -827,6 +897,12 @@ async fn run_owned(
                 Observation::Transcript(transcript) => transcript.apply(slices)?,
                 Observation::Answer(answer) => answer.apply(slices)?,
                 Observation::VisualQuestion { id, accepted } => visual.accept_receipt(id, accepted),
+                Observation::AutomaticApproved { grant, accepted } => {
+                    automatic.accept_receipt(grant, accepted);
+                }
+                Observation::AutomaticCaptureRequested(request) => {
+                    automatic.accept_request(request, automatic_completed.clone())?;
+                }
                 Observation::PreparationFailed(PreparationFailure::AnswerConnection) if !cloud => {
                     let status = slices.session_status.borrow();
                     ensure!(
@@ -885,6 +961,26 @@ async fn send_visual_question(
         write_frame(writer, &Command::VisualQuestion(request), COMMAND_BYTES).await?;
         write_frame(writer, &action, COMMAND_BYTES).await?;
         write_visual_image(writer, &png, MAX_IMAGE_BYTES).await
+    })
+    .await??;
+    Ok(())
+}
+
+async fn send_automatic_result(
+    writer: &mut (impl AsyncWrite + Unpin),
+    result: AutomaticResult,
+    png: Option<Vec<u8>>,
+) -> Result<()> {
+    ensure!(
+        result.frame.as_ref().map(|frame| frame.image_bytes) == png.as_ref().map(Vec::len),
+        "Invalid Windows automatic capture reply."
+    );
+    timeout(CONTROL_GRACE, async {
+        write_frame(writer, &Command::AutomaticResult(result), COMMAND_BYTES).await?;
+        if let Some(png) = png {
+            write_visual_image(writer, &png, MAX_IMAGE_BYTES).await?;
+        }
+        Ok::<_, std::io::Error>(())
     })
     .await??;
     Ok(())
@@ -1160,6 +1256,7 @@ async fn run_meeting(
     let commands = async {
         let mut revoked = false;
         let mut active_visual: Option<Arc<RevocationEvent>> = None;
+        let mut automatic: Option<ChildAutomatic> = None;
         loop {
             let command = {
                 let frame = receive_control(&mut reader, revocation);
@@ -1177,6 +1274,18 @@ async fn run_meeting(
                             active_visual = None;
                             meeting.revoke_screen(handle);
                         }
+                        () = wait_for_revocation(automatic.as_ref().map(ChildAutomatic::revocation)), if automatic.is_some() => {
+                            automatic = None;
+                            meeting.revoke_screen(handle);
+                        }
+                        () = async {
+                            match automatic.as_ref() {
+                                Some(scope) => scope.wait_for_abort_fault().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if automatic.is_some() => {
+                            return Err(anyhow!("The Windows automatic capture abort could not be signalled."));
+                        }
                         command = &mut frame => break command?,
                     }
                 }
@@ -1186,8 +1295,12 @@ async fn run_meeting(
                     was_paused,
                     requested_at,
                 }) => {
-                    if !was_paused && active_visual.take().is_some() {
-                        meeting.revoke_screen(handle);
+                    if !was_paused {
+                        let was_visual = active_visual.take().is_some();
+                        let was_automatic = automatic.take().is_some();
+                        if was_visual || was_automatic {
+                            meeting.revoke_screen(handle);
+                        }
                     }
                     meeting.pause_or_resume(handle, was_paused, requested_at);
                 }
@@ -1210,7 +1323,9 @@ async fn run_meeting(
                 }
                 Some(Command::VisualQuestion(request)) => {
                     let id = request.id;
-                    if active_visual.take().is_some() {
+                    let was_visual = active_visual.take().is_some();
+                    let was_automatic = automatic.take().is_some();
+                    if was_visual || was_automatic {
                         meeting.revoke_screen(handle);
                     }
                     active_visual =
@@ -1222,6 +1337,29 @@ async fn run_meeting(
                             accepted: active_visual.is_some(),
                         })
                         .await?;
+                }
+                Some(Command::EnableAutomatic(grant)) => {
+                    let id = grant.grant;
+                    let was_visual = active_visual.take().is_some();
+                    let was_automatic = automatic.take().is_some();
+                    if was_visual || was_automatic {
+                        meeting.revoke_screen(handle);
+                    }
+                    automatic = ChildAutomatic::install(&meeting, &owner, grant, handle)?;
+                    visual_receipts
+                        .send(Observation::AutomaticApproved {
+                            grant: id,
+                            accepted: automatic.is_some(),
+                        })
+                        .await?;
+                    // The single writer observes the approval before it can
+                    // publish any new requests from the child broker.
+                    if let Some(automatic) = automatic.as_mut() {
+                        automatic.activate_forwarding(visual_receipts.clone());
+                    }
+                }
+                Some(Command::AutomaticResult(result)) => {
+                    ChildAutomatic::receive_result(automatic.as_ref(), &mut reader, result).await?;
                 }
                 Some(Command::End) => return Ok(()),
                 _ => {
@@ -1385,11 +1523,65 @@ async fn publish(
 mod tests {
     use super::*;
     use crate::windows_app::meeting_context::MAX_CONTEXT_FIELD_BYTES;
+    use crate::windows_app::session::automatic_wire::{AutomaticDemand, AutomaticFrame};
+    use freely_core::{GenerationIdentity, QuestionId, SessionEpoch};
+    use freely_desktop::windows_screen_context::automatic::AutomaticCaptureRequest;
     use freely_storage::{
         ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, CustomAnswerEndpoint,
         CustomAnswerSettings, LocalAnswerProfile, LocalAnswerSettings,
     };
     use freely_stt::CloudSpeechError;
+
+    #[tokio::test]
+    async fn automatic_frame_and_end_use_the_same_framed_pipe_without_interleaving() {
+        let demand = AutomaticCaptureRequest {
+            grant: VisualSnapshotId::new(),
+            credit: 1,
+            identity: GenerationIdentity::new(SessionEpoch::new(1), QuestionId::new(), 1),
+            consent_revision: 2,
+            requested_at: 5,
+            deadline: 100,
+        };
+        let png = vec![1, 2, 3];
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let send = async {
+            send_automatic_result(
+                &mut writer,
+                AutomaticResult {
+                    request: AutomaticDemand(demand),
+                    frame: Some(AutomaticFrame {
+                        captured_at: 6,
+                        image_bytes: png.len(),
+                        width: 1,
+                        height: 1,
+                    }),
+                    next: None,
+                },
+                Some(png.clone()),
+            )
+            .await
+            .unwrap();
+            send_command(&mut writer, Command::End).await.unwrap();
+        };
+        let receive = async {
+            let Some(Command::AutomaticResult(result)) =
+                read_frame(&mut reader, COMMAND_BYTES).await.unwrap()
+            else {
+                panic!("expected correlated automatic frame metadata");
+            };
+            assert_eq!(result.request.0, demand);
+            let frame = result.frame.unwrap();
+            let image = read_visual_image(&mut reader, frame.image_bytes, MAX_IMAGE_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(image, png);
+            assert!(matches!(
+                read_frame(&mut reader, COMMAND_BYTES).await.unwrap(),
+                Some(Command::End)
+            ));
+        };
+        tokio::join!(send, receive);
+    }
 
     #[tokio::test]
     async fn end_supersedes_a_revocation_deadline_without_a_standalone_receipt() {

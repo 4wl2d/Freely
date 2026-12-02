@@ -43,40 +43,13 @@ impl VisualQuestion {
     pub(super) fn into_preview(self, png: Vec<u8>) -> Option<ScreenPreview> {
         let [source_width, source_height] = self.source_size;
         let [width, height] = self.encoded_size;
-        if !bounded_source(source_width, source_height)
-            || width == 0
-            || height == 0
-            || width > MAX_ENCODED_EDGE
-            || height > MAX_ENCODED_EDGE
-            || png.len() != self.image_bytes
-        {
-            return None;
-        }
-        let (review_width, review_height) = match self.display_crop {
-            None => (source_width, source_height),
-            Some([x, y, w, h]) => {
-                let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
-                let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
-                if w < 8
-                    || h < 8
-                    || x.checked_add(w)? > source_width
-                    || y.checked_add(h)? > source_height
-                {
-                    return None;
-                }
-                (w, h)
-            }
-        };
-        if width > review_width || height > review_height {
-            return None;
-        }
-        let dimensions =
-            image::ImageReader::with_format(Cursor::new(&png), image::ImageFormat::Png)
-                .into_dimensions()
-                .ok()?;
-        if dimensions != (width, height) {
-            return None;
-        }
+        checked_image(
+            self.source_size,
+            self.display_crop,
+            self.encoded_size,
+            self.image_bytes,
+            &png,
+        )?;
         Some(ScreenPreview {
             id: self.id,
             recipient: self.recipient,
@@ -93,6 +66,45 @@ impl VisualQuestion {
             png: png.into(),
         })
     }
+}
+
+pub(super) fn approved_extent(
+    [source_width, source_height]: [u32; 2],
+    crop: Option<[i32; 4]>,
+) -> Option<[u32; 2]> {
+    if !bounded_source(source_width, source_height) {
+        return None;
+    }
+    let Some([x, y, w, h]) = crop else {
+        return Some([source_width, source_height]);
+    };
+    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    (w >= 8 && h >= 8 && x.checked_add(w)? <= source_width && y.checked_add(h)? <= source_height)
+        .then_some([w, h])
+}
+
+pub(super) fn checked_image(
+    source: [u32; 2],
+    crop: Option<[i32; 4]>,
+    [width, height]: [u32; 2],
+    image_bytes: usize,
+    png: &[u8],
+) -> Option<()> {
+    let [review_width, review_height] = approved_extent(source, crop)?;
+    if !(1..=MAX_ENCODED_EDGE).contains(&width)
+        || !(1..=MAX_ENCODED_EDGE).contains(&height)
+        || width > review_width
+        || height > review_height
+        || png.len() != image_bytes
+        || png.len() > MAX_IMAGE_BYTES
+    {
+        return None;
+    }
+    let dimensions = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png)
+        .into_dimensions()
+        .ok()?;
+    (dimensions == (width, height)).then_some(())
 }
 
 pub(super) fn upload_remaining(expires_at: u64, now: Option<u64>) -> Option<Duration> {

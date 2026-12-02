@@ -1,3 +1,4 @@
+use super::automatic_wire::AutomaticDemand;
 use super::grok::GrokStartFailure;
 use freely_app::{
     AnswerControls, AnswerRetry, AnswerSlice, AppStateSlices, AudioInputLevel, SessionStatusSlice,
@@ -32,6 +33,11 @@ pub(super) enum Observation {
         id: VisualSnapshotId,
         accepted: bool,
     },
+    AutomaticApproved {
+        grant: VisualSnapshotId,
+        accepted: bool,
+    },
+    AutomaticCaptureRequested(AutomaticDemand),
     Ended(StatusObservation),
 }
 

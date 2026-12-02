@@ -4,6 +4,7 @@ pub mod automatic;
 mod png;
 
 use self::automatic::OwnedAutomaticCapture;
+use crate::scene_trace::clock_ns;
 use freely_app::{
     CapturedVisualFrame, ScreenCapture, ScreenCaptureRequest, ScreenCapturing, ScreenSelection,
 };
@@ -12,7 +13,9 @@ use freely_llm::ImageAdmission;
 pub use freely_platform_win::screen_capture::{
     pick_screen_source, ScreenCrop, ScreenSize, WindowsScreenSource,
 };
-use freely_platform_win::screen_capture::{ScreenCaptureError, ScreenFrame};
+use freely_platform_win::screen_capture::{
+    ScreenCaptureError, ScreenFrame, ScreenSourceClosedSubscription,
+};
 use freely_storage::ApiAnswerSettings;
 use parking_lot::Mutex;
 use std::fmt;
@@ -42,6 +45,86 @@ pub struct ScreenPreview {
     pub width: usize,
     pub height: usize,
     pub png: Arc<[u8]>,
+}
+
+/// An explicitly reviewed picker selection retained in the panel process.
+/// The initial preview pixels are consumed separately and are never used
+/// as an automatic frame.
+pub struct ReviewedAutomaticScope {
+    id: VisualSnapshotId,
+    recipient: ScreenContextRecipient,
+    selection: Selection,
+    source: WindowsScreenSource,
+    extent: ScreenSize,
+    revision: u64,
+    review_expires_at: Instant,
+    admitted: ImageAdmission,
+}
+
+impl ReviewedAutomaticScope {
+    pub fn id(&self) -> VisualSnapshotId {
+        self.id
+    }
+
+    pub fn recipient(&self) -> &ScreenContextRecipient {
+        &self.recipient
+    }
+
+    pub fn selection(&self) -> &ScreenSelection {
+        &self.selection.scope
+    }
+
+    pub fn extent(&self) -> ScreenSize {
+        self.extent
+    }
+
+    pub fn review_remaining(&self) -> Option<Duration> {
+        self.review_expires_at
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.source.is_available() && (self.admitted)()
+    }
+
+    pub fn subscribe_closed(
+        &self,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<ScreenSourceClosedSubscription, ScreenCaptureError> {
+        self.source.subscribe_closed(callback)
+    }
+
+    /// The owner awaits this operation through native worker and PNG teardown.
+    /// The returned QPC stamp starts the frame upload limit conservatively
+    /// before WGC reads the source.
+    pub async fn capture(
+        &self,
+        request_admitted: ImageAdmission,
+    ) -> Result<(u64, CapturedVisualFrame), ScreenContextError> {
+        let admitted: ImageAdmission = Arc::new({
+            let scope_admitted = Arc::clone(&self.admitted);
+            let source = self.source.clone();
+            move || request_admitted() && scope_admitted() && source.is_available()
+        });
+        if !admitted() {
+            return Err(ScreenContextError::Stale);
+        }
+        let captured_at = clock_ns().ok_or(ScreenContextError::Stale)?;
+        let (extent, encoded) = self.selection.capture(admitted).await?;
+        if extent != self.extent {
+            return Err(ScreenCaptureError::SourceResized.into());
+        }
+        Ok((
+            captured_at,
+            CapturedVisualFrame {
+                png: encoded.png,
+                width: encoded.width,
+                height: encoded.height,
+                selection_revision: self.revision,
+            },
+        ))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,6 +184,9 @@ type CaptureFuture<'a> =
 trait ScreenSource: Send + Sync {
     fn is_available(&self) -> bool;
     fn capture(&self, crop: Option<ScreenCrop>, admitted: ImageAdmission) -> CaptureFuture<'_>;
+    fn native_picker_source(&self) -> Option<&WindowsScreenSource> {
+        None
+    }
     fn image_admission(&self) -> Option<ImageAdmission> {
         None
     }
@@ -113,6 +199,10 @@ impl ScreenSource for WindowsScreenSource {
 
     fn capture(&self, crop: Option<ScreenCrop>, admitted: ImageAdmission) -> CaptureFuture<'_> {
         Box::pin(self.capture_still_while(crop, move || admitted()))
+    }
+
+    fn native_picker_source(&self) -> Option<&WindowsScreenSource> {
+        Some(self)
     }
 }
 
@@ -408,6 +498,55 @@ impl WindowsScreenContext {
             .filter(|remaining| !remaining.is_zero())
             .ok_or(ScreenContextError::ConfirmationRequired)?;
         Ok((preview.frame, remaining))
+    }
+
+    /// Consume an explicit automatic review for the exact current picker item.
+    /// Unlike a one-frame transfer this retains only the approved scope.
+    pub fn take_reviewed_automatic_scope(
+        &self,
+        id: VisualSnapshotId,
+        recipient: &ScreenContextRecipient,
+    ) -> Result<ReviewedAutomaticScope, ScreenContextError> {
+        let mut state = self.state.lock();
+        let reviewed = self.take_reviewed_preview(&mut state, id, recipient)?;
+        let mut selection = self.current_selection(&mut state)?.clone();
+        if reviewed.frame.selection != selection.scope {
+            return Err(ScreenContextError::Stale);
+        }
+        let source = selection
+            .source
+            .native_picker_source()
+            .cloned()
+            .ok_or(ScreenContextError::SelectionRequired)?;
+        let extent = reviewed.frame.source_size;
+        if source.current_size()? != extent {
+            return Err(ScreenCaptureError::SourceResized.into());
+        }
+        // Even a full-frame request is bound to the reviewed physical extent
+        // at WGC admission. Leave the published crop metadata unchanged.
+        if selection.crop.is_none() {
+            selection.crop = Some(ScreenCrop {
+                preview_size: extent,
+                x: 0,
+                y: 0,
+                width: extent.width,
+                height: extent.height,
+            });
+        }
+        let revision = state.revision;
+        let revisions = self.revisions.subscribe();
+        Ok(ReviewedAutomaticScope {
+            id: reviewed.frame.id,
+            recipient: reviewed.frame.recipient,
+            selection,
+            source,
+            extent,
+            revision,
+            review_expires_at: reviewed.expires_at,
+            admitted: Arc::new(move || {
+                revisions.has_changed().is_ok() && *revisions.borrow() == revision
+            }),
+        })
     }
 
     pub(crate) fn stage_owned_frame(

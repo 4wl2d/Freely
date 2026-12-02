@@ -136,7 +136,10 @@ impl ScreenControls {
         if self.source.is_none() {
             return;
         }
-        let notice = if !active(phase) || meeting.screen.refresh_source_availability().is_err() {
+        let notice = if !active(phase)
+            || (self.automatic && !meeting.automatic_screen_is_active())
+            || meeting.screen.refresh_source_availability().is_err()
+        {
             Some(Notice::SourceLost)
         } else if meeting.screen.expire_preview() {
             Some(Notice::Stale)
@@ -538,9 +541,14 @@ impl SetupWindow {
                             let state = &mut live.screen_control;
                             let may_finish =
                                 visible && !live.confirm_end && active(live.status.phase);
-                            if accepted && may_finish {
+                            if accepted
+                                && may_finish
+                                && (action != ReviewAction::Automatic
+                                    || live.meeting.automatic_screen_is_active())
+                            {
                                 state.pending_approval = None;
                                 state.open = false;
+                                state.automatic = action == ReviewAction::Automatic;
                                 state.review = ReviewAction::Question;
                             } else {
                                 live.meeting.revoke_screen(&desktop.runtime);

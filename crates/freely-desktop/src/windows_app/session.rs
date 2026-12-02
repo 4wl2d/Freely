@@ -1,3 +1,6 @@
+mod automatic_child;
+mod automatic_owner;
+mod automatic_wire;
 mod chatgpt_relay;
 pub(super) mod cloud_consent;
 mod grok;
@@ -188,6 +191,13 @@ impl Meeting {
         self.direct_meeting().is_some()
     }
 
+    pub(super) fn automatic_screen_is_active(&self) -> bool {
+        match &self.backend {
+            MeetingBackend::Direct(_) => true,
+            MeetingBackend::Isolated(meeting) => meeting.automatic_screen_is_active(),
+        }
+    }
+
     pub(super) fn confirm_screen(
         &self,
         preview: &ScreenPreview,
@@ -207,7 +217,10 @@ impl Meeting {
                     }
                     ScreenApproval::Retry(generation) => vision::VisualRequest::Retry(generation),
                     ScreenApproval::Automatic => {
-                        return Err(ScreenContextError::ConfirmationRequired);
+                        let scope = self
+                            .screen
+                            .take_reviewed_automatic_scope(preview.id, &preview.recipient)?;
+                        return meeting.submit_automatic_scope(scope).map(Some);
                     }
                 };
                 let source = source.ok_or(ScreenContextError::SelectionRequired)?;

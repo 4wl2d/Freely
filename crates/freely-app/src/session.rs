@@ -12,8 +12,8 @@ use freely_core::{
     AnswerStyle, AppError, AppErrorCategory, AppErrorDomain, AudioDiscontinuity, AudioSource,
     ContextTask, ConversationEngine, ConversationUpdate, DiscontinuityCause, GenerationId,
     MeetingPeriod, QuestionId, QuestionState, QuestionTrigger, ReconciliationResult,
-    ScreenContextMode, SessionEpoch, SessionLifecycle, SessionPhase, SourceEpoch, SourceStatus,
-    TranscriptEvent, TranscriptFinality, VisualSnapshotId,
+    ScreenContextMode, SessionEpoch, SessionId, SessionLifecycle, SessionPhase, SourceEpoch,
+    SourceStatus, TranscriptEvent, TranscriptFinality, VisualSnapshotId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -1290,6 +1290,45 @@ impl SessionCoordinator {
                 settings.preferences.audio = st.preferences.audio.clone();
             });
         }
+    }
+
+    pub fn screen_session_epoch(&self, session: SessionId) -> Option<SessionEpoch> {
+        let st = self.inner.lock();
+        Self::matches_screen_session(&st, session).then(|| st.lifecycle.epoch())
+    }
+
+    fn matches_screen_session(st: &CoordinatorInner, session: SessionId) -> bool {
+        st.lifecycle.session_id() == Some(session)
+            && matches!(
+                st.lifecycle.phase(),
+                SessionPhase::Running | SessionPhase::Recovering
+            )
+    }
+
+    /// Commit a reviewed automatic source only within the session that approved it.
+    pub fn commit_owned_automatic_screen(
+        &self,
+        session: SessionId,
+        epoch: SessionEpoch,
+        selection: ScreenSelection,
+    ) -> bool {
+        let mut st = self.inner.lock();
+        if !Self::matches_screen_session(&st, session) || st.lifecycle.epoch() != epoch {
+            return false;
+        }
+        let Some(generator) = &st.generation else {
+            return false;
+        };
+        let revision = generator.prepare_screen_selection(Some(selection.clone()));
+        if !generator.commit_screen_configuration(revision) {
+            return false;
+        }
+        let revision = generator.prepare_screen_mode(ScreenContextMode::Automatic);
+        if !generator.commit_screen_configuration(revision) {
+            return false;
+        }
+        st.selected_screen = Some(selection);
+        true
     }
 
     pub fn prepare_screen_consent(&self, mode: ScreenContextMode) -> ScreenIntentToken {

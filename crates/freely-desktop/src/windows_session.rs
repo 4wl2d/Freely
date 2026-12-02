@@ -4,16 +4,21 @@ mod power;
 
 use crate::chatgpt_plan::DesktopChatGptSession;
 use crate::scene_trace;
+use crate::windows_screen_context::automatic::OwnedAutomaticCapture;
 use crate::windows_screen_context::{
-    ScreenContextError, ScreenCrop, ScreenPreview, WindowsScreenContext, WindowsScreenSource,
+    ScreenContextError, ScreenContextRecipient, ScreenCrop, ScreenPreview, WindowsScreenContext,
+    WindowsScreenSource,
 };
 use anyhow::{Context as _, Result};
 use freely_app::{
     desktop_answer_factory, AppStateSlices, AudioCaptureBackend, CloudSpeechGrant, ProviderFactory,
-    QuickAction, ScreenIntentToken, SessionCoordinator, TranscriberFactory,
+    QuickAction, ScreenIntentToken, ScreenSelection, SessionCoordinator, TranscriberFactory,
 };
 use freely_audio::{SpeechTranscribing, WorkerTranscriberAdapter};
-use freely_core::{AudioSource, GenerationId, ScreenContextMode, SessionPhase, VisualSnapshotId};
+use freely_core::{
+    AudioSource, GenerationId, ScreenContextMode, SessionEpoch, SessionId, SessionPhase,
+    VisualSnapshotId,
+};
 use freely_llm::{
     desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoreError,
     CredentialStoring, CustomAnswerConnection, DesktopApiAnswerConnection, GrokBuildProvider,
@@ -449,6 +454,41 @@ impl Meeting {
             || !available()
             || !upload()
             || !submit(reviewed, consent)
+        {
+            self.revoke_screen(runtime);
+            return Err(ScreenContextError::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn owned_automatic_epoch(&self, session: SessionId) -> Option<SessionEpoch> {
+        if !self.power.ready() {
+            return None;
+        }
+        self.coordinator.screen_session_epoch(session)
+    }
+
+    pub fn enable_owned_automatic(
+        &self,
+        session: SessionId,
+        epoch: SessionEpoch,
+        recipient: &ScreenContextRecipient,
+        approved: ScreenSelection,
+        broker: &Arc<OwnedAutomaticCapture>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<(), ScreenContextError> {
+        let _runtime = runtime.enter();
+        if self.owned_automatic_epoch(session) != Some(epoch) {
+            return Err(ScreenContextError::Stale);
+        }
+        let scope = self
+            .screen
+            .stage_owned_automatic(recipient, approved, Arc::clone(broker))?;
+        if !self
+            .coordinator
+            .commit_owned_automatic_screen(session, epoch, scope)
+            || self.owned_automatic_epoch(session) != Some(epoch)
+            || !broker.is_available()
         {
             self.revoke_screen(runtime);
             return Err(ScreenContextError::Stale);

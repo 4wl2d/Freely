@@ -1836,7 +1836,7 @@ impl SetupWindow {
                         live.cloud_speech_revoked = true;
                     }
                     if status.system_paused && !live.status.system_paused {
-                        if !live.meeting.supports_automatic_screen() {
+                        if live.meeting.is_isolated() {
                             live.meeting.revoke_screen(&desktop.runtime);
                         }
                         if let Some(preview) = live.screen_control.retire() {

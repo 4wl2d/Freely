@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, SetEvent, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -40,10 +41,20 @@ impl RevocationEvent {
 
     /// The caller has authenticated this exact child over the session pipe.
     pub(super) fn duplicate_for_child(&self, child: &SessionProcess) -> Result<u64> {
-        self.duplicate_into(child.process_handle())
+        self.duplicate_into(child.process_handle(), SYNCHRONIZATION_SYNCHRONIZE)
     }
 
-    fn duplicate_into(&self, process: HANDLE) -> Result<u64> {
+    /// Give this authenticated child permission to abort its own capture only.
+    /// Use a separate event from the panel's wait-only Stop or consent revoke.
+    pub(super) fn duplicate_signal_only_for_child(&self, child: &SessionProcess) -> Result<u64> {
+        self.duplicate_into(child.process_handle(), EVENT_MODIFY_STATE)
+    }
+
+    fn duplicate_into(
+        &self,
+        process: HANDLE,
+        access: SYNCHRONIZATION_ACCESS_RIGHTS,
+    ) -> Result<u64> {
         let mut remote = HANDLE::default();
         unsafe {
             DuplicateHandle(
@@ -51,12 +62,12 @@ impl RevocationEvent {
                 handle(&self.0),
                 process,
                 &mut remote,
-                SYNCHRONIZATION_SYNCHRONIZE.0,
+                access.0,
                 false,
                 DUPLICATE_HANDLE_OPTIONS::default(),
             )
         }
-        .context("duplicating the Windows speech revocation event")?;
+        .context("duplicating the Windows cancellation event")?;
         // This number belongs to the target handle table. Do not close it here.
         Ok(remote.0.addr() as u64)
     }
@@ -66,20 +77,45 @@ impl RevocationEvent {
     /// The authenticated owner must have duplicated this event into the
     /// current process. The new handle may be taken exactly once.
     pub(super) unsafe fn from_child_handle(value: u64) -> Result<Self> {
-        let address = usize::try_from(value).context("invalid Windows speech revocation handle")?;
-        let event = HANDLE(std::ptr::without_provenance_mut(address));
-        ensure!(
-            !event.is_invalid(),
-            "invalid Windows speech revocation handle"
-        );
-        Ok(Self(owned(event)))
+        Ok(Self(unsafe { take_child_handle(value) }?))
     }
+}
+
+/// A separate event that the child can set to abort its own capture.
+pub(super) struct ChildAbortEvent(OwnedHandle);
+
+impl ChildAbortEvent {
+    /// # Safety
+    ///
+    /// The authenticated owner must have duplicated this capture's abort event
+    /// into the current process with EVENT_MODIFY_STATE. Take it exactly once.
+    pub(super) unsafe fn from_child_handle(value: u64) -> Result<Self> {
+        Ok(Self(unsafe { take_child_handle(value) }?))
+    }
+
+    pub(super) fn signal(&self) -> Result<()> {
+        unsafe { SetEvent(handle(&self.0)) }
+            .context("signalling Windows visual capture cancellation")
+    }
+}
+
+/// The authenticated owner supplied a newly owned handle in this process.
+unsafe fn take_child_handle(value: u64) -> Result<OwnedHandle> {
+    let address = usize::try_from(value).context("invalid Windows cancellation event handle")?;
+    let event = HANDLE(std::ptr::without_provenance_mut(address));
+    ensure!(
+        !event.is_invalid(),
+        "invalid Windows cancellation event handle"
+    );
+    Ok(owned(event))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows::Win32::Foundation::{
+        GetHandleInformation, GetLastError, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, WAIT_FAILED,
+    };
     use windows::Win32::System::Threading::ResetEvent;
 
     #[tokio::test]
@@ -87,7 +123,7 @@ mod tests {
         let active = RevocationEvent::new().unwrap();
         let next_meeting = RevocationEvent::new().unwrap();
         let duplicate = active
-            .duplicate_into(unsafe { GetCurrentProcess() })
+            .duplicate_into(unsafe { GetCurrentProcess() }, SYNCHRONIZATION_SYNCHRONIZE)
             .unwrap();
         // The test duplicates a real wait-only handle into its own process.
         let subscriber = unsafe { RevocationEvent::from_child_handle(duplicate) }.unwrap();
@@ -107,5 +143,25 @@ mod tests {
         drop(active);
         assert!(subscriber.is_signalled());
         assert!(!next_meeting.is_signalled());
+    }
+
+    #[test]
+    fn child_abort_duplicate_can_set_its_event_but_cannot_wait() {
+        let abort = RevocationEvent::new().unwrap();
+        let stop = RevocationEvent::new().unwrap();
+        let duplicate = abort
+            .duplicate_into(unsafe { GetCurrentProcess() }, EVENT_MODIFY_STATE)
+            .unwrap();
+        let child = unsafe { ChildAbortEvent::from_child_handle(duplicate) }.unwrap();
+        let (wait, error) = unsafe {
+            let wait = WaitForSingleObject(handle(&child.0), 0);
+            (wait, GetLastError())
+        };
+        assert_eq!(wait, WAIT_FAILED);
+        assert_eq!(error, ERROR_ACCESS_DENIED);
+        assert!(!abort.is_signalled());
+        child.signal().unwrap();
+        assert!(abort.is_signalled());
+        assert!(!stop.is_signalled());
     }
 }
