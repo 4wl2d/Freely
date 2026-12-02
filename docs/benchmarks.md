@@ -322,6 +322,12 @@ An independent feeder follows absolute 20 ms deadlines for the paired PCM frames
 
 On December 2, `c3c244a` delivered all 30,000 paired input frames in 300.00549 seconds. The maximum observed input-clock deviation was 12.34 ms. Remote first-correct-word p95 was 1.503 s over 759 matched words from 893 timed reference words. The local channel matched 15 of 28 words at p95 0.414 s. These times end at observed Core ML hypotheses. [Paced result and trace digests](../Benchmarks/results/macos-parakeet-ami-paced-c3c244a.json)
 
+The packaged macOS Core ML worker from `fc027d4` recognized the final two
+reference words on 110 of 133 spontaneous AMI question windows from 11
+speakers across three meetings. Three responses were empty and 20 did not
+match. Automatic-assistance precision and recall require real start events
+and reviewed negative intervals. [Question-tail result and trace digests](../Benchmarks/results/macos-packaged-ami-question-tails-fc027d4.json)
+
 On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read Russian questions from 437 Common Voice contributors with networking blocked. Each backend received the same 2,294.97 seconds of audio, one 16 kHz window per recording. The Unicode scorer used all 3,302 reference words. Both backends completed every clip and produced no empty output. [Corpus](../Benchmarks/STT/release-corpus.md#rebuild-the-russian-scripted-references) · [Hashes and measurement receipt](../Benchmarks/results/macos-packaged-russian-common-voice.json)
 
 | Model | Word errors | WER |
