@@ -3,8 +3,9 @@ use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
+use freely_core::{AudioDiscontinuity, DiscontinuityCause, TranscriptEvent};
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{stream::SplitSink, stream::SplitStream, SinkExt, StreamExt};
+use futures_util::{stream::SplitSink, stream::SplitStream, FutureExt, SinkExt, StreamExt};
 use std::{
     future::{poll_fn, Future},
     sync::{
@@ -43,6 +44,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const MIN_ROLLOVER_INTERVAL: Duration = Duration::from_secs(60);
+const SESSION_EXPIRED: u16 = 3008;
 
 const FORCE_ENDPOINT: &str = r#"{"type":"ForceEndpoint"}"#;
 const TERMINATE: &str = r#"{"type":"Terminate"}"#;
@@ -244,6 +247,8 @@ impl AssemblyAiRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
+        let mut last_rollover: Option<time::Instant> = None;
+        let mut expired_boundary: Option<f64> = None;
         while let Some(frame) = first_audio(&mut input).await {
             if !frame.timestamp.is_finite() {
                 return Err(CloudSpeechError::InvalidAudio.into());
@@ -251,9 +256,23 @@ impl AssemblyAiRecognizer {
             if output.is_cancelled() {
                 return Err(SttError::Cancelled);
             }
+            let origin = frame.timestamp;
+            if let Some(boundary) = expired_boundary.take() {
+                // Only the next real frame can bound the interval omitted by the rollover.
+                output
+                    .publish(TranscriptEvent::Gap(AudioDiscontinuity {
+                        source: source.source,
+                        stream_epoch: source.stream_epoch,
+                        start_time: boundary,
+                        end_time: origin.max(boundary),
+                        cause: DiscontinuityCause::DecodingFailure,
+                        lost_duration: None,
+                    }))
+                    .await?;
+            }
             let socket = self.connect().await?;
-            let mut results = Results::new(source, frame.timestamp);
-            let reset = run_connection(
+            let mut results = Results::new(source, origin);
+            let outcome = run_connection(
                 socket,
                 frame,
                 &mut input,
@@ -265,8 +284,19 @@ impl AssemblyAiRecognizer {
             if let Some(retraction) = results.retract().filter(|_| !output.is_cancelled()) {
                 output.publish(retraction).await?;
             }
-            if !reset? {
-                break;
+            match outcome? {
+                ConnectionEnd::InputClosed => break,
+                ConnectionEnd::CaptureBoundary => {}
+                ConnectionEnd::SessionExpired { written_samples } => {
+                    let now = time::Instant::now();
+                    // A provider that immediately expires a new session must not cause a redial loop.
+                    if last_rollover.is_some_and(|last| now - last < MIN_ROLLOVER_INTERVAL) {
+                        return Err(CloudSpeechError::Disconnected.into());
+                    }
+                    last_rollover = Some(now);
+                    expired_boundary =
+                        Some((origin + written_samples as f64 / SAMPLE_RATE as f64).max(0.0));
+                }
             }
         }
         Ok(())
@@ -319,7 +349,7 @@ fn server_error(code: Option<u16>) -> CloudSpeechError {
         Some(429 | 3009) => CloudSpeechError::RateLimited,
         Some(1011..=1014 | 3005) => CloudSpeechError::Unavailable,
         Some(3007) => CloudSpeechError::InvalidAudio,
-        Some(3008) => CloudSpeechError::Disconnected,
+        Some(SESSION_EXPIRED) => CloudSpeechError::Disconnected,
         _ => CloudSpeechError::Rejected,
     }
 }
@@ -336,9 +366,21 @@ fn close_error(frame: Option<CloseFrame>) -> CloudSpeechError {
 #[derive(Default)]
 struct Progress {
     sent_samples: AtomicU64,
+    written_samples: AtomicU64,
     ping_sent: AtomicU64,
     ping_received: AtomicU64,
     terminating: AtomicBool,
+}
+
+enum ConnectionEnd {
+    InputClosed,
+    CaptureBoundary,
+    SessionExpired { written_samples: u64 },
+}
+
+enum ReceiveEnd {
+    Terminated,
+    SessionExpired,
 }
 
 async fn run_connection(
@@ -348,7 +390,7 @@ async fn run_connection(
     output: &StreamingSpeechOutput,
     results: &mut Results,
     next_sequence: &mut u64,
-) -> Result<bool, SttError> {
+) -> Result<ConnectionEnd, SttError> {
     let (writer, reader) = socket.split();
     let progress = Progress::default();
     let send = AudioWriter {
@@ -365,18 +407,38 @@ async fn run_connection(
     tokio::pin!(send, receive);
     tokio::select! {
         biased;
-        result = &mut send => {
-            let reset = result?;
-            if let Ok(drained) = time::timeout(DRAIN_TIMEOUT, receive).await {
-                drained?;
+        result = &mut send => match result {
+            Ok(end) => {
+                if let Ok(drained) = time::timeout(DRAIN_TIMEOUT, receive).await {
+                    drained?;
+                }
+                return Ok(end);
             }
-            Ok(reset)
-        }
+            Err(error) => {
+                // The server can signal expiry just before a write fails. Check the
+                // reader once without delaying unrelated writer failures.
+                if !matches!(&error, SttError::CloudSpeech(CloudSpeechError::Disconnected))
+                    || output.is_cancelled()
+                    || !matches!(receive.as_mut().now_or_never(), Some(Ok(ReceiveEnd::SessionExpired)))
+                {
+                    return Err(error);
+                }
+            }
+        },
         result = &mut receive => {
-            result?;
-            send.await
+            if matches!(result?, ReceiveEnd::Terminated) {
+                return send.await;
+            }
         }
     }
+    // If the input was already retiring this socket, let the next input
+    // decide whether to reopen, without reporting a second boundary.
+    if progress.terminating.load(Ordering::Acquire) {
+        return Ok(ConnectionEnd::CaptureBoundary);
+    }
+    Ok(ConnectionEnd::SessionExpired {
+        written_samples: progress.written_samples.load(Ordering::Acquire),
+    })
 }
 
 struct AudioWriter<'a> {
@@ -394,7 +456,7 @@ impl AudioWriter<'_> {
         mut self,
         first: CapturedAudio,
         input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    ) -> Result<bool, SttError> {
+    ) -> Result<ConnectionEnd, SttError> {
         let mut normalizer = AudioNormalizer::new();
         self.audio(&mut normalizer, &first).await?;
         let mut keep_alive = time::interval_at(
@@ -416,7 +478,11 @@ impl AudioWriter<'_> {
                         }
                         self.progress.terminating.store(true, Ordering::Release);
                         self.write(Message::Text(TERMINATE.into())).await?;
-                        return Ok(reset);
+                        return Ok(if reset {
+                            ConnectionEnd::CaptureBoundary
+                        } else {
+                            ConnectionEnd::InputClosed
+                        });
                     }
                 },
                 _ = keep_alive.tick() => {
@@ -490,10 +556,14 @@ impl AudioWriter<'_> {
         if self.output.is_cancelled() {
             return Err(SttError::Cancelled);
         }
-        self.progress
+        let packet_start = self
+            .progress
             .sent_samples
             .fetch_add(size as u64, Ordering::Release);
         self.write(Message::Binary(packet.into())).await?;
+        self.progress
+            .written_samples
+            .store(packet_start + size as u64, Ordering::Release);
         self.next_audio_at =
             time::Instant::now() + Duration::from_secs_f64(size as f64 / SAMPLE_RATE as f64);
         Ok(())
@@ -523,7 +593,7 @@ async fn read_results(
     output: &StreamingSpeechOutput,
     results: &mut Results,
     next_sequence: &mut u64,
-) -> Result<(), SttError> {
+) -> Result<ReceiveEnd, SttError> {
     while let Some(message) = socket.next().await {
         match message.map_err(classify_socket_error)? {
             Message::Text(text) => match decode(&text)? {
@@ -543,9 +613,14 @@ async fn read_results(
                     && session_duration_seconds >= 0.0 =>
                 {
                     if progress.terminating.load(Ordering::Acquire) {
-                        return Ok(());
+                        return Ok(ReceiveEnd::Terminated);
                     }
                     return Err(CloudSpeechError::Disconnected.into());
+                }
+                ServerMessage::Error {
+                    error_code: Some(SESSION_EXPIRED),
+                } => {
+                    return Ok(ReceiveEnd::SessionExpired);
                 }
                 ServerMessage::Error { error_code } => return Err(server_error(error_code).into()),
                 ServerMessage::Other => {}
@@ -558,6 +633,9 @@ async fn read_results(
                 }
             }
             Message::Ping(_) => {}
+            Message::Close(Some(frame)) if u16::from(frame.code) == SESSION_EXPIRED => {
+                return Ok(ReceiveEnd::SessionExpired);
+            }
             Message::Close(frame) => return Err(close_error(frame).into()),
             _ => return Err(CloudSpeechError::Protocol.into()),
         }

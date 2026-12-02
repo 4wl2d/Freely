@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -23,6 +23,7 @@ use tokio_tungstenite::{
     tungstenite::{
         handshake::server::{Request, Response},
         http::header,
+        protocol::{frame::coding::CloseCode, CloseFrame},
         Message,
     },
     WebSocketStream,
@@ -339,6 +340,88 @@ async fn capture_gap_reopens_with_only_new_audio_and_a_fresh_clock_origin() {
     assert!((new.start_time - after_gap - DECODED_START_MS as f64 / 1_000.0).abs() < 1e-6);
     fixture.stop().await;
     within(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_provider_session_reopens_only_on_fresh_authorized_audio() {
+    for text_error in [true, false] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (expire, expire_requested) = oneshot::channel();
+        let (old_retired, ready_for_audio) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut first = accept(&listener).await;
+            begin(&mut first, MODEL).await;
+            audio_packet(&mut first, [8192; 5]).await;
+            send_turn(&mut first, "до истечения", false, true).await;
+            within(expire_requested).await.unwrap();
+            if text_error {
+                send(
+                    &mut first,
+                    json!({"type": "Error", "error_code": 3008, "error": "fixture private detail"}),
+                )
+                .await;
+            } else {
+                within(first.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::from(3008),
+                    reason: "fixture private detail".into(),
+                }))))
+                .await
+                .unwrap();
+            }
+            closed(&mut first).await;
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("adapter reconnected without new audio"),
+                () = std::future::ready(()) => {}
+            }
+            old_retired.send(()).unwrap();
+            let mut second = accept(&listener).await;
+            begin(&mut second, MODEL).await;
+            audio_packet(&mut second, [-16384; 5]).await;
+            send_turn(&mut second, "После переподключения.", true, true).await;
+            closed(&mut second).await;
+        });
+
+        let mut fixture = Fixture::new(address);
+        fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+        let Some(TranscriptEvent::Upsert(old)) = within(fixture.events.recv()).await else {
+            panic!("expected a visible partial before expiry");
+        };
+        expire.send(()).unwrap();
+        assert!(matches!(
+            within(fixture.events.recv()).await,
+            Some(TranscriptEvent::Retract { id, revision, .. })
+                if id == old.id && revision > old.revision
+        ));
+        within(ready_for_audio).await.unwrap();
+        let last_write = CAPTURE_OFFSET + 5.0 * CAPTURE_FRAME_SECONDS;
+        let after_expiry = last_write
+            + if text_error {
+                CAPTURE_FRAME_SECONDS
+            } else {
+                0.0
+            };
+        fixture.offer(after_expiry, [-0.5; 5]);
+        let Some(TranscriptEvent::Gap(gap)) = within(fixture.events.recv()).await else {
+            panic!("expected an expiry boundary");
+        };
+        assert_eq!(gap.source, AudioSource::SystemAudio);
+        assert_eq!(gap.stream_epoch, SOURCE_EPOCH);
+        assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
+        assert!((gap.start_time - last_write).abs() < 1e-6);
+        assert!((gap.end_time - after_expiry).abs() < 1e-6);
+        assert_eq!(gap.lost_duration, None);
+        let Some(TranscriptEvent::Finalize(new)) = within(fixture.events.recv()).await else {
+            panic!("expected a final from the renewed connection");
+        };
+        assert_eq!(new.text, "После переподключения.");
+        assert_ne!(new.id, old.id);
+        assert!(new.sequence > old.sequence);
+        assert!((new.start_time - after_expiry - DECODED_START_MS as f64 / 1_000.0).abs() < 1e-6);
+        fixture.stop().await;
+        within(server).await.unwrap();
+    }
 }
 
 #[tokio::test]
