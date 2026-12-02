@@ -580,10 +580,12 @@ jobs:
           - runner: windows-2025
             architecture: x64
             provenance_input: x64_provenance_sha256
+            uv_target: x86_64-pc-windows-msvc
             uv_checksum: 8fcb0cb46e1229065e344758980924e569bef5882ef45f46fada8fb24e06b74a
           - runner: windows-11-arm
             architecture: arm64
             provenance_input: arm64_provenance_sha256
+            uv_target: aarch64-pc-windows-msvc
             uv_checksum: 9bc7c18e616230fa2dc6fb24bc3afde18a95c2b5c9433de747e9502c66041568
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -638,14 +640,27 @@ jobs:
           } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'source-run.json')
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tree=$tree"
 
-      - name: Set up pinned uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-        with:
-          version: '0.12.1'
-          checksum: ${{ matrix.uv_checksum }}
-          require-checksums: true
-          enable-cache: false
-          github-token: ''
+      - name: Install and verify pinned uv
+        shell: pwsh
+        env:
+          UV_TARGET: ${{ matrix.uv_target }}
+          UV_RELEASE_SHA256: ${{ matrix.uv_checksum }}
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'freely-hosted-onnx'
+          $release = "uv-$($env:UV_TARGET).zip"
+          $archive = Join-Path $work $release
+          $bin = Join-Path $work 'uv'
+          Invoke-WebRequest -Uri "https://github.com/astral-sh/uv/releases/download/0.12.1/$release" `
+            -OutFile $archive -MaximumRetryCount 2 -RetryIntervalSec 2
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $env:UV_RELEASE_SHA256) {
+            throw 'uv release archive did not match the pinned SHA-256.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $bin
+          $version = & (Join-Path $bin 'uv.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^uv 0\.12\.1(?:\s|$)') {
+            throw 'The pinned uv executable did not run.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
 
       - name: Prepare public fixtures and run the installed ONNX replay
         shell: pwsh
