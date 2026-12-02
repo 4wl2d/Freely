@@ -51,8 +51,11 @@ function Wait-FreelyResidentPanel {
                     if ($status -and $status['mode'] -ceq 'inactive' -and !$status['active'] -and
                         !$status['ready'] -and $status['visible_windows'] -ge 1 -and
                         !$panel.HasExited -and $Job.ProcessIds() -contains $childId) {
+                        $startedAt = $null
+                        try { $startedAt = $panel.StartTime }
+                        catch { Write-Verbose 'Resident crash identity was unavailable.' }
                         $keepPanel = $true
-                        return @{ Process = $panel; Window = $window; Status = $status }
+                        return @{ Process = $panel; Window = $window; Status = $status; StartedAt = $startedAt }
                     }
                 }
             }
@@ -146,22 +149,17 @@ function Find-FreelyResidentCrash {
 function Close-FreelyResidentPanel {
     param(
         $Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel, [string]$FailureReport,
-        [string]$CrashExecutable
+        [string]$CrashExecutable, $PanelStarted
     )
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $close = [ordered]@{ ownerPid = $Owner.Id; panelPid = $Panel.Id; stage = 'precondition' }
-    $panelStarted = $null
     try {
         $Panel.Refresh()
         $close.jobPidsBeforeClose = @($Job.ProcessIds())
         if ($Owner.HasExited -or $Panel.HasExited -or $close.jobPidsBeforeClose -notcontains $Owner.Id -or
             $close.jobPidsBeforeClose -notcontains $Panel.Id) {
             throw 'The exact resident panel was unavailable for ordinary close.'
-        }
-        if ($CrashExecutable) {
-            try { $panelStarted = $Panel.StartTime }
-            catch { Write-Verbose 'Resident crash identity was unavailable.' }
         }
         $close.stage = 'postClose'
         $close.closePosted = $Panel.CloseMainWindow()
@@ -201,9 +199,9 @@ function Close-FreelyResidentPanel {
         catch {
             $close.jobQueryError = $_.Exception.GetType().Name
         }
-        if ($panelStarted -and $close.panelAtFailure.exitCodeHex -match '^0x[89a-f][0-9a-f]{7}$') {
+        if ($CrashExecutable -and $PanelStarted -and $close.panelAtFailure.exitCodeHex -match '^0x[89a-f][0-9a-f]{7}$') {
             try {
-                $close.crashEvent = Find-FreelyResidentCrash $Panel.Id $panelStarted $CrashExecutable $close.panelAtFailure.exitCodeHex
+                $close.crashEvent = Find-FreelyResidentCrash $Panel.Id $PanelStarted $CrashExecutable $close.panelAtFailure.exitCodeHex
             }
             catch {
                 $close.crashEvent = @{ status = 'queryFailed' }
@@ -397,11 +395,15 @@ function Invoke-FreelyResidentSmoke {
         throw 'Resident preview requires a disposable Windows profile with Freely closed and display sharing inactive.'
     }
     $rounds = @()
-    $roundCount = if ($Mode -eq 'ManualHide') { 1 } else { 2 }
+    $ordinaryRounds = if ($Mode -eq 'ManualHide') { 1 } else { 2 }
+    $roundCount = if ($WelcomeProbe) { $ordinaryRounds + 1 } else { $ordinaryRounds }
+    $startupFailure = $null
     $welcomeFailure = $null
+    $welcomeRetirement = $null
     $captureCloseTrace = $Mode -eq 'Startup' -and $env:GITHUB_ACTIONS -ceq 'true' -and
         $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
     for ($i = 0; $i -lt $roundCount; $i++) {
+        $isWelcomeRound = $i -eq $ordinaryRounds
         $job = [Freely.InstalledTests.ResidentSmokeJob]::new()
         $owner = $null
         $initial = $null
@@ -427,7 +429,7 @@ function Invoke-FreelyResidentSmoke {
             if ($SetupCaptureReport -and $i -eq 0) {
                 Save-FreelyHostedSetupScreenshot $job $initial $SetupCaptureReport $SetupProfileRoot
             }
-            if ($WelcomeProbe -and $i -eq 0) {
+            if ($isWelcomeRound) {
                 try {
                     Assert-FreelyHostedWelcome $job $initial $WelcomeProbe $WelcomeReport $SetupProfileRoot $SetupProfileExisted
                 }
@@ -463,8 +465,10 @@ function Invoke-FreelyResidentSmoke {
                 $round.recoveredVisibleWindows = $replacement.Status['visible_windows']
             }
             $crashExecutable = if ($captureCloseTrace) { $Executable }
-            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable
-            $rounds += $round
+            $startedAt = if ($replacement) { $replacement.StartedAt } else { $initial.StartedAt }
+            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable $startedAt
+            if ($isWelcomeRound) { $welcomeRetirement = $round }
+            else { $rounds += $round }
         }
         catch {
             $failure = $_
@@ -472,7 +476,13 @@ function Invoke-FreelyResidentSmoke {
                 Write-Host "Resident callback trace $(Split-Path -Leaf $closeTrace)"
                 Get-Content -LiteralPath $closeTrace -TotalCount 64 -ErrorAction SilentlyContinue | Write-Host
             }
-            throw
+            if (!$WelcomeProbe) { throw }
+            if ($isWelcomeRound) {
+                if (!$welcomeFailure) { $welcomeFailure = $failure }
+            }
+            elseif (!$startupFailure) {
+                $startupFailure = $failure
+            }
         }
         finally {
             try {
@@ -481,6 +491,7 @@ function Invoke-FreelyResidentSmoke {
             catch {
                 if (!$failure) { throw }
                 Write-Warning "Resident test Job cleanup also failed. $($_.Exception.Message)"
+                throw $failure
             }
             finally {
                 $job.Dispose()
@@ -490,7 +501,12 @@ function Invoke-FreelyResidentSmoke {
             }
         }
     }
-    Write-FreelyResidentEvidence $Report ([ordered]@{ schemaVersion = 1; mode = $Mode; rounds = $rounds })
+    Write-FreelyResidentEvidence $Report ([ordered]@{
+        schemaVersion = 1; mode = $Mode; rounds = $rounds
+        ordinaryClosePassed = !$startupFailure -and $rounds.Count -eq $ordinaryRounds
+        welcomeRetirement = $welcomeRetirement
+    })
+    if ($startupFailure) { throw $startupFailure }
     if ($welcomeFailure) { throw $welcomeFailure }
 }
 
