@@ -9,6 +9,7 @@ param(
     [switch]$VerifyHostedPanel,
     [ValidateSet('Startup', 'ManualHide')][string]$ResidentPanelCheck,
     [Parameter(ParameterSetName = 'CleanInstall')][switch]$CaptureHostedSetup,
+    [Parameter(ParameterSetName = 'CleanInstall')][string]$HostedWelcomeProbe,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')][string]$PreviousMsi,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$PreviousVersion,
@@ -29,10 +30,11 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 
 $setupCaptureReport = $null
-if ($CaptureHostedSetup) {
+$welcomeReport = $null
+if ($CaptureHostedSetup -or $HostedWelcomeProbe) {
     if (!$VerifyHostedPanel -or $ResidentPanelCheck -cne 'Startup' -or
         $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
-        throw 'Setup screenshots require explicit hosted Windows panel and resident Startup checks.'
+        throw 'First-run evidence requires explicit hosted Windows panel and resident Startup checks.'
     }
     $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     if (!$localAppData) { throw 'The hosted Windows profile has no Local AppData known folder.' }
@@ -215,6 +217,13 @@ try {
                     $setupArguments = @{ SetupCaptureReport = $setupCaptureReport; SetupProfileRoot = $setupProfileRoot }
                 }
             }
+            if ($HostedWelcomeProbe) {
+                $welcomeReport = Join-Path $evidence "freely-$Architecture-welcome-$([guid]::NewGuid()).json"
+                $setupArguments.WelcomeProbe = $HostedWelcomeProbe
+                $setupArguments.WelcomeReport = $welcomeReport
+                $setupArguments.SetupProfileRoot = $setupProfileRoot
+                $setupArguments.SetupProfileExisted = $setupProfileExisted
+            }
             $residentReport = Join-Path $evidence "freely-$Architecture-resident-panel-$([guid]::NewGuid()).json"
             Invoke-FreelyResidentSmoke -Executable $app -Directory $evidence -Report $residentReport -Mode $ResidentPanelCheck @setupArguments
         }
@@ -245,6 +254,9 @@ try {
     }
     if ($setupCaptureReport -and (Test-Path -LiteralPath $setupCaptureReport -PathType Leaf)) {
         $receipt.hostedSetupCaptureReport = Split-Path -Leaf $setupCaptureReport
+    }
+    if ($welcomeReport) {
+        $receipt.hostedWelcomeReport = Split-Path -Leaf $welcomeReport
     }
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{ executable = $exeSignature; installer = $msiSignature }

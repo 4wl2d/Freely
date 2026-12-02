@@ -267,10 +267,77 @@ function Save-FreelyHostedSetupScreenshot {
     }
 }
 
+function Assert-FreelyHostedWelcome {
+    param($Job, $Initial, [string]$Probe, [string]$Report, [string]$ProfileRoot, [bool]$ProfileExisted)
+
+    $evidence = [ordered]@{
+        schemaVersion = 1; method = 'uiaReadOnly'; language = 'en'; status = 'failed'; stage = 'freshProfile'
+    }
+    try {
+        $settings = @(
+            (Join-Path $ProfileRoot 'Desktop/settings.json'),
+            (Join-Path $ProfileRoot 'Desktop/.settings.json.tmp')
+        )
+        if ($ProfileExisted -or ((Test-Path -LiteralPath $settings) -contains $true)) {
+            throw 'The hosted welcome check requires a fresh Freely profile.'
+        }
+        $evidence.stage = 'probeAvailable'
+        if (!(Test-Path -LiteralPath $Probe -PathType Leaf)) {
+            throw 'The native hosted welcome probe was not built.'
+        }
+        $evidence.stage = 'boundWindow'
+        $panel = $Initial.Process
+        $panel.Refresh()
+        if ($panel.HasExited -or $panel.MainWindowHandle -ne $Initial.Window -or
+            $panel.MainWindowTitle -cne 'Freely' -or $Job.ProcessIds() -notcontains $panel.Id) {
+            throw 'The owned Freely window changed before UI Automation.'
+        }
+        $evidence.panelPid = $panel.Id
+        $evidence.stage = 'readUiAutomation'
+        $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::GetFullPath($Probe))
+        $start.UseShellExecute = $false
+        $start.ArgumentList.Add($Initial.Window.ToInt64().ToString([Globalization.CultureInfo]::InvariantCulture))
+        $start.ArgumentList.Add($panel.Id.ToString([Globalization.CultureInfo]::InvariantCulture))
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            if (!$process.WaitForExit(12000)) {
+                if (!$process.HasExited) {
+                    $process.Kill()
+                    [void]$process.WaitForExit(2000)
+                }
+                throw 'Hosted welcome UI Automation did not return before its deadline.'
+            }
+            $evidence.probeExitCode = $process.ExitCode
+            if ($process.ExitCode -ne 0) {
+                throw "Hosted welcome UI Automation failed (probe exit $($process.ExitCode))."
+            }
+        }
+        finally {
+            $process.Dispose()
+        }
+        $evidence.stage = 'verifyUnchanged'
+        $panel.Refresh()
+        if ($panel.HasExited -or $panel.MainWindowHandle -ne $Initial.Window -or
+            $panel.MainWindowTitle -cne 'Freely' -or $Job.ProcessIds() -notcontains $panel.Id -or
+            ((Test-Path -LiteralPath $settings) -contains $true)) {
+            throw 'The owned first-run Freely window or profile changed during UI Automation.'
+        }
+        $evidence.stage = 'finished'
+        $evidence.status = 'passed'
+        $evidence.disclosure = $true
+        $evidence.localTranscriptionInvokable = $true
+        $evidence.connectAiInvokable = $true
+    }
+    finally {
+        Write-FreelyResidentEvidence $Report $evidence
+    }
+}
+
 function Invoke-FreelyResidentSmoke {
     param(
         [string]$Executable, [string]$Directory, [string]$Report, [string]$Mode,
-        [string]$SetupCaptureReport, [string]$SetupProfileRoot
+        [string]$SetupCaptureReport, [string]$SetupProfileRoot,
+        [string]$WelcomeProbe, [string]$WelcomeReport, [bool]$SetupProfileExisted
     )
 
     if (!('Freely.InstalledTests.ResidentSmokeJob' -as [type])) {
@@ -283,6 +350,7 @@ function Invoke-FreelyResidentSmoke {
     }
     $rounds = @()
     $roundCount = if ($Mode -eq 'ManualHide') { 1 } else { 2 }
+    $welcomeFailure = $null
     $captureCloseTrace = $Mode -eq 'Startup' -and $env:GITHUB_ACTIONS -ceq 'true' -and
         $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
     for ($i = 0; $i -lt $roundCount; $i++) {
@@ -310,6 +378,15 @@ function Invoke-FreelyResidentSmoke {
             }
             if ($SetupCaptureReport -and $i -eq 0) {
                 Save-FreelyHostedSetupScreenshot $job $initial $SetupCaptureReport $SetupProfileRoot
+            }
+            if ($WelcomeProbe -and $i -eq 0) {
+                try {
+                    Assert-FreelyHostedWelcome $job $initial $WelcomeProbe $WelcomeReport $SetupProfileRoot $SetupProfileExisted
+                }
+                catch {
+                    $welcomeFailure = $_
+                    Write-Warning "Hosted welcome check failed. $($_.Exception.Message)"
+                }
             }
             if ($Mode -eq 'ManualHide') {
                 $hidden = Wait-FreelyResidentHide $job $owner $panel $Executable $Directory
@@ -365,6 +442,7 @@ function Invoke-FreelyResidentSmoke {
         }
     }
     Write-FreelyResidentEvidence $Report ([ordered]@{ schemaVersion = 1; mode = $Mode; rounds = $rounds })
+    if ($welcomeFailure) { throw $welcomeFailure }
 }
 
 function Write-FreelyResidentEvidence {

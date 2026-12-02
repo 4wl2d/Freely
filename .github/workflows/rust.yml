@@ -269,6 +269,23 @@ jobs:
           $setupCapture = @{}
           if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
               $setupCapture.CaptureHostedSetup = $true
+              $probeDirectory = Join-Path $env:RUNNER_TEMP "freely-welcome-$([guid]::NewGuid())"
+              $probe = Join-Path $probeDirectory 'HostedWelcomeProbe.exe'
+              $source = Join-Path $PWD 'script/windows/HostedWelcomeProbe.cpp'
+              $setupCapture.HostedWelcomeProbe = $probe
+              try {
+                  [void](New-Item -ItemType Directory -Path $probeDirectory)
+                  Push-Location -LiteralPath $probeDirectory
+                  try {
+                      & cl.exe /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /MT "/Fe:$probe" $source ole32.lib oleaut32.lib user32.lib
+                      if ($LASTEXITCODE -ne 0) { throw "Native welcome probe build exited $LASTEXITCODE." }
+                  }
+                  finally { Pop-Location }
+              }
+              catch {
+                  $setupCapture.HostedWelcomeProbe = Join-Path $probeDirectory 'probe-unavailable.exe'
+                  Write-Warning "Could not build hosted welcome probe. $($_.Exception.Message)"
+              }
           }
           ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
               -VerifyHostedPanel -ResidentPanelCheck Startup @setupCapture
