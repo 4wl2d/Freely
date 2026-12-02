@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +26,41 @@ def output(*command, directory):
 def digest(path):
     with path.open("rb") as contents:
         return file_digest(contents, "sha256").hexdigest()
+
+
+def receipt_bytes(document):
+    return (json.dumps(document, indent=2) + "\n").replace("\n", os.linesep).encode("utf-8")
+
+
+def require_identical_receipt(path, contents):
+    if path.is_symlink() or not path.is_file() or path.read_bytes() != contents:
+        raise ValueError(f"Refusing to replace a different release receipt: {path}")
+
+
+def publish_receipts(receipts):
+    for path, contents in receipts:
+        if os.path.lexists(path):
+            require_identical_receipt(path, contents)
+    for path, contents in receipts:
+        try:
+            output = path.open("xb")
+        except FileExistsError:
+            require_identical_receipt(path, contents)
+            continue
+        created = None
+        try:
+            with output:
+                created = os.fstat(output.fileno())
+                output.write(contents)
+        except OSError as error:
+            try:
+                if created is not None and os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup:
+                error.add_note(f"Could not clear the unfinished receipt: {cleanup}")
+            raise
 
 
 def cargo_graph(metadata, root_names):
@@ -191,7 +227,7 @@ def main():
         "relationships": relationships,
     }
     sbom = destination / f"{name}.spdx.json"
-    sbom.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    sbom_bytes = receipt_bytes(document)
     provenance = {
         "sourceRevision": revision,
         "sourceTree": tree,
@@ -200,11 +236,12 @@ def main():
         "cargo": output("cargo", "--version", directory=root),
         "installer": {"filename": installer.name, "sha256": installer_hash},
         "inventory": {"filename": inventory.name, "sha256": inventory_hash},
-        "sbom": {"filename": sbom.name, "sha256": digest(sbom)},
+        "sbom": {"filename": sbom.name, "sha256": sha256(sbom_bytes).hexdigest()},
     }
-    (destination / f"{name}-provenance.json").write_text(
-        json.dumps(provenance, indent=2) + "\n", encoding="utf-8"
-    )
+    publish_receipts((
+        (sbom, sbom_bytes),
+        (destination / f"{name}-provenance.json", receipt_bytes(provenance)),
+    ))
 
 
 if __name__ == "__main__":

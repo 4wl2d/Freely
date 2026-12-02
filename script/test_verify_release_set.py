@@ -5,12 +5,30 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from release_sbom import PLATFORMS, digest
+from release_sbom import PLATFORMS, digest, publish_receipts
 from verify_release_set import verify_set
 
 
 TREE = "a" * 40
 TEAM = "QA12345678"
+
+
+class ReleaseReceiptPublicationTests(unittest.TestCase):
+    def test_receipt_retry_never_replaces_different_bytes(self):
+        with TemporaryDirectory() as directory:
+            sbom = Path(directory) / "release.spdx.json"
+            provenance = Path(directory) / "release-provenance.json"
+            provenance.write_bytes(b"accepted provenance")
+            with self.assertRaisesRegex(ValueError, "Refusing to replace"):
+                publish_receipts(((sbom, b"new SBOM"), (provenance, b"changed")))
+            self.assertFalse(sbom.exists())
+            self.assertEqual(provenance.read_bytes(), b"accepted provenance")
+
+            receipts = ((sbom, b"accepted SBOM"), (provenance, b"accepted provenance"))
+            publish_receipts(receipts)
+            publish_receipts(receipts)
+            self.assertEqual(sbom.read_bytes(), b"accepted SBOM")
+            self.assertEqual(provenance.read_bytes(), b"accepted provenance")
 
 
 class VerifyReleaseSetTests(unittest.TestCase):
