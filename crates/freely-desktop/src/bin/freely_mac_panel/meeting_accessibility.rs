@@ -1,10 +1,11 @@
 use super::Message;
 use crate::settings_window::SettingsControl;
+use crate::view::meeting_context::Action as ContextAction;
 use crate::view::DiagnosticsOrigin;
 use crate::welcome;
 use freely_mac_host::protocol::{AnswerGenerationId, AnswerRetry, MeetingQuickAction, ShellAction};
-use freely_storage::ShortcutChord;
-use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled};
+use freely_storage::{MeetingContextPreset, ShortcutChord};
+use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled, WindowId};
 use objc2::rc::{Retained, Weak};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
@@ -82,9 +83,20 @@ pub(crate) enum Target {
     SettingsSpeechLanguageAuto,
     SettingsSpeechLanguageEnglish,
     SettingsSpeechLanguageRussian,
+    SettingsContextAndInstructions,
+    ContextOpen,
+    ContextGeneral,
+    ContextWorkMeeting,
+    ContextInterview,
+    ContextLanguageLearning,
+    ContextFocus,
+    ContextSave,
+    ContextRestore,
+    ContextBack,
+    ContextStatus,
 }
 
-const NODE_COUNT: usize = Target::SettingsSpeechLanguageRussian as usize + 1;
+const NODE_COUNT: usize = Target::ContextStatus as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -150,6 +162,17 @@ impl Target {
         Self::SettingsSpeechLanguageAuto,
         Self::SettingsSpeechLanguageEnglish,
         Self::SettingsSpeechLanguageRussian,
+        Self::SettingsContextAndInstructions,
+        Self::ContextOpen,
+        Self::ContextGeneral,
+        Self::ContextWorkMeeting,
+        Self::ContextInterview,
+        Self::ContextLanguageLearning,
+        Self::ContextFocus,
+        Self::ContextSave,
+        Self::ContextRestore,
+        Self::ContextBack,
+        Self::ContextStatus,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -226,6 +249,17 @@ impl Target {
             Self::SettingsSpeechLanguageAuto => "freely-speech-language-auto",
             Self::SettingsSpeechLanguageEnglish => "freely-speech-language-en",
             Self::SettingsSpeechLanguageRussian => "freely-speech-language-ru",
+            Self::SettingsContextAndInstructions => "freely-settings-context-and-instructions",
+            Self::ContextOpen => "freely-context-open",
+            Self::ContextGeneral => "freely-context-general",
+            Self::ContextWorkMeeting => "freely-context-work-meeting",
+            Self::ContextInterview => "freely-context-interview",
+            Self::ContextLanguageLearning => "freely-context-language-learning",
+            Self::ContextFocus => "freely-context-focus-instructions",
+            Self::ContextSave => "freely-context-save",
+            Self::ContextRestore => "freely-context-restore",
+            Self::ContextBack => "freely-context-back",
+            Self::ContextStatus => "freely-context-status",
         }
     }
 
@@ -239,6 +273,7 @@ impl Target {
                 | Self::OpacitySetting
                 | Self::SettingsPrivacyStatus
                 | Self::DiagnosticsStatus
+                | Self::ContextStatus
                 | Self::Answer
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
@@ -320,6 +355,7 @@ enum Press {
         selected: f64,
     },
     Settings(SettingsControl),
+    Context(WindowId, ContextAction),
     Diagnostics(DiagnosticsOrigin),
 }
 
@@ -340,6 +376,7 @@ impl Press {
                 Message::SetPanelOpacity { expected, selected }
             }
             Self::Settings(action) => action.message(),
+            Self::Context(id, action) => Message::SettingsMeetingContext(id, action),
             Self::Diagnostics(origin) => Message::ChooseDiagnostics(origin),
         }
     }
@@ -560,6 +597,34 @@ impl Frame {
         action: Option<SettingsControl>,
     ) -> impl IntoElement + use<> {
         self.sample(target, label.to_owned(), None, action.map(Press::Settings))
+    }
+
+    pub(crate) fn context_marker(
+        &self,
+        label: &'static str,
+        id: WindowId,
+        action: ContextAction,
+    ) -> Option<impl IntoElement + use<>> {
+        let target = match action {
+            ContextAction::Open => Target::ContextOpen,
+            ContextAction::Select(MeetingContextPreset::General) => Target::ContextGeneral,
+            ContextAction::Select(MeetingContextPreset::WorkMeeting) => Target::ContextWorkMeeting,
+            ContextAction::Select(MeetingContextPreset::Interview) => Target::ContextInterview,
+            ContextAction::Select(MeetingContextPreset::LanguageLearning) => {
+                Target::ContextLanguageLearning
+            }
+            ContextAction::FocusInstructions => Target::ContextFocus,
+            ContextAction::Save => Target::ContextSave,
+            ContextAction::RestoreDefault => Target::ContextRestore,
+            ContextAction::Close => Target::ContextBack,
+            _ => return None,
+        };
+        Some(self.sample(
+            target,
+            label.to_owned(),
+            None,
+            Some(Press::Context(id, action)),
+        ))
     }
 
     pub(crate) fn diagnostics_marker(

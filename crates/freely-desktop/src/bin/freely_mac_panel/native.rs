@@ -49,6 +49,14 @@ const MIN_EXPANDED_HEIGHT: f64 = 360.0;
 const COMPACT_HEIGHT: f64 = 128.0;
 pub(super) const COMPACT_DRAG_HEIGHT: f32 = 16.0;
 
+pub(crate) trait InstructionsHost {
+    fn show_meeting_instructions(&self, instructions: &str, label: &str);
+    fn hide_meeting_instructions(&self);
+    fn meeting_instructions(&self) -> Option<String>;
+    fn set_meeting_instructions_editable(&self, editable: bool);
+    fn focus_meeting_instructions(&self);
+}
+
 struct PanelInputState {
     editor_visible: Cell<bool>,
     compact: Cell<bool>,
@@ -483,42 +491,6 @@ impl NativePanel {
         }
     }
 
-    pub fn show_meeting_instructions(&self, instructions: &str, label: &str) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor
-                .text
-                .setTextColor(self.question.editor.textColor().as_deref());
-            editor
-                .text
-                .setInsertionPointColor(Some(&self.question.editor.insertionPointColor()));
-            editor.show(instructions, label);
-        }
-    }
-
-    pub fn hide_meeting_instructions(&self) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.hide();
-        }
-    }
-
-    pub fn meeting_instructions(&self) -> Option<String> {
-        let editor = self.meeting_context_editor.as_ref()?;
-        (!editor.scroll.isHidden() && !editor.text.hasMarkedText())
-            .then(|| editor.text.string().to_string())
-    }
-
-    pub fn set_meeting_instructions_editable(&self, editable: bool) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.text.setEditable(editable);
-        }
-    }
-
-    pub fn focus_meeting_instructions(&self) {
-        if let Some(editor) = &self.meeting_context_editor {
-            editor.focus(&self.window);
-        }
-    }
-
     fn focus_speech_field(&self, field: Option<&NSTextField>) {
         if let Some(field) = field.filter(|field| !field.isHidden() && field.isEditable()) {
             self.window.makeKeyWindow();
@@ -557,6 +529,44 @@ impl NativePanel {
             }
         }
         Ok(())
+    }
+}
+
+impl InstructionsHost for NativePanel {
+    fn show_meeting_instructions(&self, instructions: &str, label: &str) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor
+                .text
+                .setTextColor(self.question.editor.textColor().as_deref());
+            editor
+                .text
+                .setInsertionPointColor(Some(&self.question.editor.insertionPointColor()));
+            editor.show(instructions, label);
+        }
+    }
+
+    fn hide_meeting_instructions(&self) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.hide();
+        }
+    }
+
+    fn meeting_instructions(&self) -> Option<String> {
+        let editor = self.meeting_context_editor.as_ref()?;
+        (!editor.scroll.isHidden() && !editor.text.hasMarkedText())
+            .then(|| editor.text.string().to_string())
+    }
+
+    fn set_meeting_instructions_editable(&self, editable: bool) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.text.setEditable(editable);
+        }
+    }
+
+    fn focus_meeting_instructions(&self) {
+        if let Some(editor) = &self.meeting_context_editor {
+            editor.focus(&self.window);
+        }
     }
 }
 
@@ -819,7 +829,7 @@ fn install_local_monitor(
     }
 }
 
-fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
+pub(crate) fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
     // The floating panel never owns the app's Edit menu. Route the explicit
     // shortcut directly to its current AppKit text responder.
     unsafe {

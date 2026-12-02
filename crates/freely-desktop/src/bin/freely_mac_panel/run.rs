@@ -3,7 +3,7 @@ use crate::appearance::{self, DisplayOptionsWatch, DEFAULT_REM};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
-use crate::native::NativePanel;
+use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
 use crate::settings_window::{SettingsSection, SettingsWindow, SharingPreparation};
@@ -124,6 +124,7 @@ pub enum Message {
     EnableDisplayShareRecovery(WindowId),
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
+    SettingsMeetingContext(WindowId, MeetingContextAction),
     DownloadModel,
     CancelModel,
     ModelProgress(Arc<()>, ModelInstallProgress),
@@ -455,7 +456,7 @@ async fn serve(
                 }
             }
             Message::SetAppearanceSettingsOpen(false) => {
-                if window.update(cx, |view, _, _| view.can_close_settings())?
+                if can_close_settings(settings.as_ref(), window, cx)?
                     && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
                 {
                     panel.show()?;
@@ -465,7 +466,7 @@ async fn serve(
                 if settings
                     .as_ref()
                     .is_some_and(|settings| settings.id() == id)
-                    && window.update(cx, |view, _, _| view.can_close_settings())?
+                    && can_close_settings(settings.as_ref(), window, cx)?
                     && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
                 {
                     panel.show()?;
@@ -478,7 +479,10 @@ async fn serve(
                     .is_some_and(|settings| settings.id() == id && settings.is_visible()) =>
             {
                 let (leave_privacy, initialize_model) = window.update(cx, |view, _, cx| {
-                    if view.diagnostics_in_progress() {
+                    if view.diagnostics_in_progress()
+                        || view.text_size.saving
+                        || view.meeting_context.is_open()
+                    {
                         return (false, false);
                     }
                     if let Some(settings) = &mut view.settings {
@@ -1150,7 +1154,12 @@ async fn serve(
             }
             Message::Command(PanelCommand::MeetingContextResult(result)) => {
                 window.update(cx, |view, _, cx| {
-                    view.meeting_context.saved(result, &panel);
+                    let owner = settings
+                        .as_ref()
+                        .map_or(&panel as &dyn InstructionsHost, |settings| {
+                            settings as &dyn InstructionsHost
+                        });
+                    view.meeting_context.saved(result, owner);
                     cx.notify();
                 })?;
             }
@@ -1306,7 +1315,15 @@ async fn serve(
                 }
             }
             Message::StartPrepared(_) => {}
-            Message::MeetingContext(action) if !session_running => {
+            Message::SettingsMeetingContext(id, action) if !session_running => {
+                if let Some(settings) = &settings {
+                    if let Some(event) = settings.context_action(cx, id, action)? {
+                        publish(&event)?;
+                    }
+                }
+            }
+            Message::SettingsMeetingContext(_, _) => {}
+            Message::MeetingContext(action) if !session_running && settings.is_none() => {
                 let event = window.update(cx, |view, window, cx| {
                     if matches!(
                         action,
@@ -1917,6 +1934,21 @@ fn diagnostics_window<'a>(
             .map(SettingsWindow::native_window),
         DiagnosticsOrigin::Primary => None,
     }
+}
+
+fn can_close_settings(
+    settings: Option<&SettingsWindow>,
+    primary: WindowHandle<PanelView>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<bool> {
+    primary.update(cx, |view, _, cx| {
+        if settings.is_some_and(SettingsWindow::context_composing) {
+            view.meeting_context.finish_composition_before_editing();
+            cx.notify();
+            return false;
+        }
+        view.can_close_settings()
+    })
 }
 
 fn close_settings(

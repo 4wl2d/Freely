@@ -1,17 +1,20 @@
 use crate::appearance::DEFAULT_REM;
 use crate::native::meeting_accessibility::MeetingAccessibility;
+use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingContextEditor};
+use crate::native::InstructionsHost;
 use crate::preparation::text;
-use crate::view::{PanelView, SettingsSurface};
+use crate::view::{meeting_context::Action as ContextAction, PanelView, SettingsSurface};
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
+use freely_mac_host::protocol::PanelEvent;
 use freely_platform_mac::panel::{frontmost_app_pid, restore_frontmost_app};
 use gpui::{
     px, size, AnyWindowHandle, AsyncApp, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowKind, WindowOptions,
 };
 use objc2::rc::{Retained, Weak};
-use objc2_app_kit::{NSView, NSWindow, NSWindowAnimationBehavior};
-use objc2_foundation::MainThreadMarker;
+use objc2_app_kit::{NSColor, NSFont, NSView, NSWindow, NSWindowAnimationBehavior};
+use objc2_foundation::{MainThreadMarker, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,6 +22,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub(super) enum SettingsSection {
     Interface,
     SoundAndSpeech,
+    ContextAndInstructions,
     Privacy,
     Diagnostics,
 }
@@ -61,6 +65,8 @@ pub(super) struct SettingsWindow {
     handle: WindowHandle<PanelView>,
     native: Retained<NSWindow>,
     accessibility: Retained<MeetingAccessibility>,
+    instructions: MeetingContextEditor,
+    _instructions_keys: InstructionsKeyMonitor,
     previous_frontmost: Option<i32>,
 }
 
@@ -108,6 +114,7 @@ impl SettingsWindow {
                         view.settings = Some(SettingsSurface {
                             id,
                             accessibility: None,
+                            instructions_slot: None,
                             section: SettingsSection::Interface,
                             sharing: SharingPreparation::Available,
                         });
@@ -135,23 +142,48 @@ impl SettingsWindow {
                 .context("settings window has no content view")?;
             let accessibility =
                 MeetingAccessibility::install(&content, native_view, mtm, send.clone());
+            let mut instructions =
+                MeetingContextEditor::install(&content, native_view, mtm, NSSize::new(0.0, 0.0));
+            let instructions_slot = instructions.measured_slot(native_view);
+            instructions.text.setFont(Some(&NSFont::systemFontOfSize(
+                14.0 * f64::from(percent) / 100.0,
+            )));
+            let id = window.window_handle().window_id();
+            let context_send = send.clone();
+            let instructions_keys = InstructionsKeyMonitor::install(
+                &native,
+                native_view,
+                &instructions.text,
+                mtm,
+                move |backwards| {
+                    let _ = context_send.send(Message::SettingsMeetingContext(
+                        id,
+                        ContextAction::EditorTab { backwards },
+                    ));
+                },
+            )
+            .context("could not install the settings editor input monitor")?;
             if let Some(settings) = &mut view.settings {
                 settings.accessibility = Some(Weak::from_retained(&accessibility));
+                settings.instructions_slot = Some(instructions_slot);
             }
             cx.notify();
-            Ok((native, accessibility))
+            Ok((native, accessibility, instructions, instructions_keys))
         });
-        let (native, accessibility) = match result.and_then(|result| result) {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                return Err(error);
-            }
-        };
+        let (native, accessibility, instructions, instructions_keys) =
+            match result.and_then(|result| result) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return Err(error);
+                }
+            };
         let mut settings = Self {
             handle,
             native,
             accessibility,
+            instructions,
+            _instructions_keys: instructions_keys,
             previous_frontmost: None,
         };
         if let Err(error) = settings.focus(cx) {
@@ -184,11 +216,67 @@ impl SettingsWindow {
         &self.native
     }
 
+    pub(super) fn context_composing(&self) -> bool {
+        self.instructions.composing()
+    }
+
+    pub(super) fn context_action(
+        &self,
+        cx: &mut AsyncApp,
+        id: WindowId,
+        action: ContextAction,
+    ) -> anyhow::Result<Option<PanelEvent>> {
+        if id != self.id() || !self.is_visible() {
+            return Ok(None);
+        }
+        self.handle.update(cx, |view, window, cx| {
+            if view.session_running
+                || !view.settings.as_ref().is_some_and(|settings| {
+                    settings.id == id && settings.section == SettingsSection::ContextAndInstructions
+                })
+                || matches!(
+                    action,
+                    ContextAction::OpenNotes
+                        | ContextAction::SelectNote(_)
+                        | ContextAction::UseNotes
+                )
+            {
+                return None;
+            }
+            if let ContextAction::EditorTab { backwards } = action {
+                if view.meeting_context.is_open() {
+                    if backwards {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                }
+                return None;
+            }
+            if self.context_composing()
+                && matches!(action, ContextAction::Close | ContextAction::RestoreDefault)
+            {
+                view.meeting_context.finish_composition_before_editing();
+                cx.notify();
+                return None;
+            }
+            let language = view.settings_language();
+            let event = view.meeting_context.action(action, self, language);
+            cx.notify();
+            event
+        })
+    }
+
     pub(super) fn id(&self) -> WindowId {
         AnyWindowHandle::from(self.handle).window_id()
     }
 
     pub(super) fn set_text_size(&self, cx: &mut AsyncApp, percent: u8) -> anyhow::Result<()> {
+        self.instructions
+            .text
+            .setFont(Some(&NSFont::systemFontOfSize(
+                14.0 * f64::from(percent) / 100.0,
+            )));
         self.handle.update(cx, |_, window, _| {
             window.set_rem_size(px(DEFAULT_REM * f32::from(percent) / 100.0));
             window.refresh();
@@ -207,6 +295,7 @@ impl SettingsWindow {
             "the settings window still owns a visible sheet"
         );
         self.accessibility.clear();
+        self.instructions.hide();
         self.native
             .setAnimationBehavior(NSWindowAnimationBehavior::None);
         self.native.orderOut(None);
@@ -215,6 +304,13 @@ impl SettingsWindow {
             "the settings window remained visible after close"
         );
         self.handle.update(cx, |view, window, cx| {
+            if view
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.section == SettingsSection::ContextAndInstructions)
+            {
+                view.meeting_context.close(&self);
+            }
             view.cancel_settings_diagnostics(id);
             view.settings = None;
             view.hint_shortcut.open = false;
@@ -230,5 +326,30 @@ impl SettingsWindow {
             }
         }
         Ok(())
+    }
+}
+
+impl InstructionsHost for SettingsWindow {
+    fn show_meeting_instructions(&self, instructions: &str, label: &str) {
+        let color = NSColor::labelColor();
+        self.instructions.text.setTextColor(Some(&color));
+        self.instructions.text.setInsertionPointColor(Some(&color));
+        self.instructions.show(instructions, label);
+    }
+
+    fn hide_meeting_instructions(&self) {
+        self.instructions.hide();
+    }
+
+    fn meeting_instructions(&self) -> Option<String> {
+        self.instructions.committed_text()
+    }
+
+    fn set_meeting_instructions_editable(&self, editable: bool) {
+        self.instructions.text.setEditable(editable);
+    }
+
+    fn focus_meeting_instructions(&self) {
+        self.instructions.focus(&self.native);
     }
 }

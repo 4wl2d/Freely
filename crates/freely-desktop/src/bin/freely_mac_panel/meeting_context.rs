@@ -1,8 +1,11 @@
 use super::PanelView;
 use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::PROFILE_ROW_HEIGHT;
-use crate::native::meeting_context_editor::{INSTRUCTIONS_HEIGHT, INSTRUCTIONS_LABEL_HEIGHT};
-use crate::native::NativePanel;
+use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
+use crate::native::meeting_context_editor::{
+    InstructionsSlot, INSTRUCTIONS_HEIGHT, INSTRUCTIONS_LABEL_HEIGHT,
+};
+use crate::native::InstructionsHost;
 use crate::preparation::{option, text};
 use crate::Message;
 use freely_mac_host::protocol::{
@@ -10,7 +13,7 @@ use freely_mac_host::protocol::{
     MeetingStartContext, MeetingStartId, PanelEvent,
 };
 use freely_storage::MeetingContextPreset as Preset;
-use gpui::{div, prelude::*, px, rgba, Context, Div, KeyDownEvent, Stateful};
+use gpui::{div, prelude::*, px, rgba, Context, Div, KeyDownEvent, Stateful, WindowId};
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -67,7 +70,7 @@ struct NotesDraft {
 }
 
 impl NotesDraft {
-    fn capture(&mut self, panel: &NativePanel) -> bool {
+    fn capture(&mut self, panel: &dyn InstructionsHost) -> bool {
         let Some(entered) = panel.meeting_instructions() else {
             self.error = Some(NotesError::FinishComposition);
             return false;
@@ -81,7 +84,7 @@ impl NotesDraft {
         true
     }
 
-    fn show(&self, panel: &NativePanel, language: MeetingLanguage) {
+    fn show(&self, panel: &dyn InstructionsHost, language: MeetingLanguage) {
         panel.show_meeting_instructions(
             self.field.content(&self.context),
             self.field.label(language),
@@ -124,6 +127,16 @@ impl MeetingContextPanel {
         self.saved.is_some()
     }
 
+    pub(super) fn saved_preset(&self) -> Option<Preset> {
+        self.saved.as_ref().and_then(|settings| settings.selected)
+    }
+
+    pub(crate) fn finish_composition_before_editing(&mut self) {
+        if self.is_open() && !matches!(self.status, Status::Saving(_) | Status::Reload) {
+            self.status = Status::FinishComposition;
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.draft.is_some() || self.notes_draft.is_some()
     }
@@ -136,7 +149,7 @@ impl MeetingContextPanel {
         matches!(self.status, Status::Reload)
     }
 
-    pub(crate) fn close(&mut self, panel: &NativePanel) {
+    pub(crate) fn close(&mut self, panel: &dyn InstructionsHost) {
         self.draft = None;
         self.notes_draft = None;
         panel.hide_meeting_instructions();
@@ -167,7 +180,7 @@ impl MeetingContextPanel {
     pub(crate) fn action(
         &mut self,
         action: Action,
-        panel: &NativePanel,
+        panel: &dyn InstructionsHost,
         language: MeetingLanguage,
     ) -> Option<PanelEvent> {
         if let Some(draft) = &mut self.notes_draft {
@@ -239,7 +252,7 @@ impl MeetingContextPanel {
     pub(crate) fn saved(
         &mut self,
         result: Result<MeetingContextSettings, MeetingContextSaveFailure>,
-        panel: &NativePanel,
+        panel: &dyn InstructionsHost,
     ) {
         let Status::Saving(proposed) = &self.status else {
             return;
@@ -266,7 +279,7 @@ impl MeetingContextPanel {
         self.draft.as_ref().and_then(|settings| settings.selected)
     }
 
-    fn capture_draft(&mut self, panel: &NativePanel, language: MeetingLanguage) -> bool {
+    fn capture_draft(&mut self, panel: &dyn InstructionsHost, language: MeetingLanguage) -> bool {
         let Some((draft, preset)) = self
             .draft
             .as_mut()
@@ -286,7 +299,7 @@ impl MeetingContextPanel {
         true
     }
 
-    fn show_draft(&self, panel: &NativePanel, language: MeetingLanguage) {
+    fn show_draft(&self, panel: &dyn InstructionsHost, language: MeetingLanguage) {
         if let Some((draft, preset)) = self
             .draft
             .as_ref()
@@ -339,7 +352,7 @@ fn record_edit(
     }
 }
 
-fn preset_label(preset: Preset, language: MeetingLanguage) -> &'static str {
+pub(super) fn preset_label(preset: Preset, language: MeetingLanguage) -> &'static str {
     match preset {
         Preset::General => text(language, "General", "Общий"),
         Preset::WorkMeeting => text(language, "Work meeting", "Рабочая встреча"),
@@ -355,9 +368,33 @@ pub(crate) fn control(
     action: Action,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
+    context_control(id, label, selected, action, None, cx)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ContextSurface<'a> {
+    pub(super) id: WindowId,
+    pub(super) slot: &'a InstructionsSlot,
+    pub(super) accessibility: Option<&'a AccessibilityFrame>,
+}
+
+pub(super) fn context_control(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    action: Action,
+    surface: Option<ContextSurface<'_>>,
+    cx: &Context<PanelView>,
+) -> Stateful<Div> {
+    let window_id = surface.map(|surface| surface.id);
+    let message = move || {
+        window_id.map_or(Message::MeetingContext(action), |id| {
+            Message::SettingsMeetingContext(id, action)
+        })
+    };
     option(id, label, selected)
         .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::MeetingContext(action));
+            let _ = view.send.send(message());
         }))
         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
             let key = &event.keystroke;
@@ -369,15 +406,22 @@ pub(crate) fn control(
             {
                 cx.stop_propagation();
                 if !event.is_held {
-                    let _ = view.send.send(Message::MeetingContext(action));
+                    let _ = view.send.send(message());
                 }
             }
         }))
+        .relative()
+        .when_some(surface, |button, surface| {
+            button.when_some(surface.accessibility, |button, frame| {
+                button.children(frame.context_marker(label, surface.id, action))
+            })
+        })
 }
 
 pub(super) fn render(
     view: &MeetingContextPanel,
     language: MeetingLanguage,
+    surface: Option<ContextSurface<'_>>,
     cx: &Context<PanelView>,
 ) -> Div {
     if let Some(draft) = &view.notes_draft {
@@ -385,6 +429,9 @@ pub(super) fn render(
     }
     let tr = |english, russian| text(language, english, russian);
     let selected = view.selection();
+    let control = |id, label, selected, action, cx: &Context<PanelView>| {
+        context_control(id, label, selected, action, surface, cx)
+    };
     let saving = matches!(view.status, Status::Saving(_));
     let editable = !saving && !matches!(view.status, Status::Reload);
     let notice = match view.status {
@@ -496,7 +543,9 @@ pub(super) fn render(
                     .h(px(INSTRUCTIONS_HEIGHT))
                     .flex_none()
                     .rounded(px(5.0))
-                    .bg(rgba(0x7a90a623)),
+                    .bg(rgba(0x7a90a623))
+                    .relative()
+                    .when_some(surface, |slot, surface| slot.child(surface.slot.marker())),
             )
         })
         .child(
@@ -504,7 +553,20 @@ pub(super) fn render(
                 .min_h_0()
                 .flex_1()
                 .text_sm()
-                .when_some(notice, |body, notice: String| body.child(notice)),
+                .when_some(notice, |body, notice: String| {
+                    body.relative()
+                        .when_some(
+                            surface.and_then(|surface| surface.accessibility),
+                            |row, frame| {
+                                row.child(frame.marker(
+                                    Target::ContextStatus,
+                                    notice.clone(),
+                                    Some(notice.clone()),
+                                ))
+                            },
+                        )
+                        .child(notice)
+                }),
         )
         .child(
             div()

@@ -23,6 +23,7 @@ use super::native::meeting_accessibility::{
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
 use crate::appearance::{colors, scaled_length, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
+use crate::native::meeting_context_editor::InstructionsSlot;
 use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::settings_window::{SettingsControl, SettingsSection, SharingPreparation};
 use crate::welcome;
@@ -139,6 +140,7 @@ pub struct PanelView {
 pub(super) struct SettingsSurface {
     pub(super) id: WindowId,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
+    pub(super) instructions_slot: Option<InstructionsSlot>,
     pub(super) section: SettingsSection,
     pub(super) sharing: SharingPreparation,
 }
@@ -1037,8 +1039,10 @@ impl PanelView {
         let frame = settings.accessibility.clone().map(AccessibilityFrame::new);
         let id = settings.id;
         let send = self.send.clone();
-        let allow_navigation =
-            settings.sharing != SharingPreparation::Pending && !self.diagnostics_in_progress();
+        let allow_navigation = settings.sharing != SharingPreparation::Pending
+            && !self.diagnostics_in_progress()
+            && !self.text_size.saving
+            && !self.meeting_context.is_open();
         let sections = [
             (
                 "settings-interface",
@@ -1051,6 +1055,12 @@ impl PanelView {
                 tr("Sound and speech", "Звук и речь"),
                 SettingsSection::SoundAndSpeech,
                 Target::SettingsSoundAndSpeech,
+            ),
+            (
+                "settings-context-and-instructions",
+                tr("Context and instructions", "Контекст и инструкции"),
+                SettingsSection::ContextAndInstructions,
+                Target::SettingsContextAndInstructions,
             ),
             (
                 "settings-privacy",
@@ -1115,6 +1125,50 @@ impl PanelView {
             SettingsSection::SoundAndSpeech => {
                 layout.when_some(self.preparation.as_ref(), |layout, prep| {
                     layout.child(self.render_settings_speech(prep, id, frame.as_ref(), cx))
+                })
+            }
+            SettingsSection::ContextAndInstructions => {
+                layout.when_some(settings.instructions_slot.as_ref(), |layout, slot| {
+                    let surface = meeting_context::ContextSurface {
+                        id,
+                        slot,
+                        accessibility: frame.as_ref(),
+                    };
+                    let content = if self.meeting_context.is_open() {
+                        meeting_context::render(&self.meeting_context, language, Some(surface), cx)
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when_some(self.meeting_context.saved_preset(), |pane, preset| {
+                                pane.child(format!(
+                                    "{} · {}",
+                                    tr("Saved preset", "Сохранённый пресет"),
+                                    meeting_context::preset_label(preset, language)
+                                ))
+                            })
+                            .when(self.meeting_context.available(), |pane| {
+                                pane.child(div().flex().child(meeting_context::context_control(
+                                    "settings-edit-instructions",
+                                    tr("Edit instructions", "Редактировать инструкции"),
+                                    false,
+                                    meeting_context::Action::Open,
+                                    Some(surface),
+                                    cx,
+                                )))
+                            })
+                    };
+                    layout.child(
+                        div()
+                            .id("settings-context-content")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(content),
+                    )
                 })
             }
             SettingsSection::Privacy => {
@@ -1722,7 +1776,12 @@ impl PanelView {
                 return panel.child(cloud_speech_ui::render(&self.cloud_speech, language, cx));
             }
             if self.meeting_context.is_open() {
-                return panel.child(meeting_context::render(&self.meeting_context, language, cx));
+                return panel.child(meeting_context::render(
+                    &self.meeting_context,
+                    language,
+                    None,
+                    cx,
+                ));
             }
             if self.custom_answers.open {
                 return panel.child(custom_answers::render(&self.custom_answers, language, cx));
