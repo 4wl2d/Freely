@@ -35,6 +35,24 @@ pub const APPLICATION_NAME: &str = if DESKTOP_RELEASE {
 
 pub const PREVIEW_EVIDENCE_ID_ENV: &str = "FREELY_PREVIEW_EVIDENCE_ID";
 pub const PREVIEW_EVIDENCE_MODELS_ENV: &str = "FREELY_PREVIEW_EVIDENCE_MODELS";
+pub const SESSION_LOCK_FD_ENV: &str = "FREELY_SESSION_LOCK_FD";
+
+/// Keep the inherited session lease with its owning helper across child launches.
+pub fn protect_session_lock() -> io::Result<()> {
+    let Some(value) = std::env::var_os(SESSION_LOCK_FD_ENV) else {
+        return Ok(());
+    };
+    let fd = value
+        .to_str()
+        .and_then(|value| value.parse::<std::os::fd::RawFd>().ok())
+        .filter(|fd| *fd > libc::STDERR_FILENO)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid session lease"))?;
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub fn preview_evidence_id() -> Option<String> {
     if DESKTOP_RELEASE

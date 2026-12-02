@@ -1,5 +1,5 @@
 use super::{Event, EventSender};
-use freely_mac_host::local::{try_lock_file, ProcessExit};
+use freely_mac_host::local::{try_lock_file, ProcessExit, SESSION_LOCK_FD_ENV};
 use freely_mac_host::protocol::{read_message, write_message, GROK_BUILD_SETTINGS_LOCK_FD_ENV};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufReader};
@@ -104,7 +104,10 @@ impl<C: Serialize + Send + 'static> Helper<C> {
                     .arg("--grok-build-settings")
                     .env(GROK_BUILD_SETTINGS_LOCK_FD_ENV, fd.to_string());
             }
-            Role::Panel | Role::Session => {}
+            Role::Session => {
+                command.env(SESSION_LOCK_FD_ENV, fd.to_string());
+            }
+            Role::Panel => {}
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // The helper keeps the lock even if its host dies. A replacement host

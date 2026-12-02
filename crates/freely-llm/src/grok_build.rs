@@ -80,6 +80,24 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
     {
         return Err(invalid_mac_grok_grant());
     }
+    let parent = unsafe { libc::getppid() };
+    let mut peer: libc::pid_t = 0;
+    let mut peer_size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if parent <= 1
+        || unsafe {
+            libc::getsockopt(
+                libc::STDIN_FILENO,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                std::ptr::from_mut(&mut peer).cast(),
+                &mut peer_size,
+            )
+        } != 0
+        || peer_size as usize != std::mem::size_of_val(&peer)
+        || peer != parent
+    {
+        return Err(invalid_mac_grok_grant());
+    }
     let timeout = libc::timeval {
         tv_sec: TERMINATE_GRACE.as_secs() as libc::time_t,
         tv_usec: 0,
@@ -102,6 +120,9 @@ pub fn run_mac_grok_exec_gate(mut args: impl Iterator<Item = OsString>) -> io::R
     let directory = freely_storage::DesktopSettingsStore::default_directory()
         .map_err(|_| invalid_mac_grok_grant())?;
     MacGrokReceipt::verify(&directory, group, cookie)?;
+    if unsafe { libc::getppid() } != parent {
+        return Err(invalid_mac_grok_grant());
+    }
     // Replace the control socket on fd 0 before executing the vendor CLI.
     Err(std::process::Command::new(executable)
         .args(args)

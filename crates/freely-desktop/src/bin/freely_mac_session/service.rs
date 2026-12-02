@@ -41,7 +41,7 @@ use freely_llm::{
     SubscriptionClientConfiguration, XaiConfiguration,
 };
 use freely_mac_host::local::{
-    application_directory, read_application_preferences, DESKTOP_RELEASE,
+    application_directory, protect_session_lock, read_application_preferences, DESKTOP_RELEASE,
 };
 use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
@@ -197,6 +197,7 @@ impl SessionUi {
 }
 
 pub(super) fn run(plan_fd: Option<&OsStr>) -> Result<()> {
+    protect_session_lock().context("Could not protect the Freely session lease")?;
     let plan_endpoint = plan_fd.map(PlanEndpoint::adopt).transpose()?;
     let mtm = MainThreadMarker::new().context("Session status item requires the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
