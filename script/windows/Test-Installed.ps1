@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
     [string]$PackageDirectory,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedMsiSha256,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedComponentInventorySha256,
     [Parameter(ParameterSetName = 'CleanInstall')]
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
     [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSigningCertificateThumbprint,
@@ -30,6 +32,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+
+if (($ExpectedSigningCertificateThumbprint -or $ExpectedMsiSha256 -or $ExpectedComponentInventorySha256) -and
+    (!$ExpectedMsiSha256 -or !$ExpectedComponentInventorySha256)) {
+    throw 'Signed install and upgrade checks require both candidate SHA-256 values from the trusted release record.'
+}
 
 $setupCaptureReport = $null
 $welcomeReport = $null
@@ -118,11 +125,22 @@ $directory = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $name = "Freely-$Version-windows-$Architecture"
 $package = (Resolve-Path -LiteralPath (Join-Path $directory "$name.msi")).Path
 $msiHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($ExpectedMsiSha256 -and $msiHash -ine $ExpectedMsiSha256) {
+    throw 'MSI SHA-256 does not match the signed candidate record.'
+}
 $receipt = (Get-Content -LiteralPath "$package.sha256" -Raw).Trim()
 if ($receipt -cne "$msiHash  $name.msi") {
     throw "MSI SHA-256 did not match $package.sha256"
 }
-$inventory = Get-Content -LiteralPath (Join-Path $directory "$name-components.json") -Raw | ConvertFrom-Json
+$inventoryPath = Join-Path $directory "$name-components.json"
+$inventoryBytes = [IO.File]::ReadAllBytes($inventoryPath)
+$inventoryHash = [Convert]::ToHexString(
+    [Security.Cryptography.SHA256]::HashData($inventoryBytes)
+).ToLowerInvariant()
+if ($ExpectedComponentInventorySha256 -and $inventoryHash -ine $ExpectedComponentInventorySha256) {
+    throw 'Component inventory SHA-256 does not match the signed candidate record.'
+}
+$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes).TrimStart([char]0xfeff) | ConvertFrom-Json
 if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
     $inventory.package -cne "$name.msi") {
     throw 'Component inventory does not apply to this MSI'
@@ -289,6 +307,7 @@ try {
     $receipt = [ordered]@{
         package = "$name.msi"
         sha256 = $msiHash
+        inventorySha256 = $inventoryHash
         os = $os.Caption
         osVersion = $os.Version
         architecture = $Architecture

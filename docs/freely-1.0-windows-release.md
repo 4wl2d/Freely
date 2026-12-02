@@ -85,6 +85,8 @@ diagnosis. Keep the build logs with the
 Save the printed source tree, provenance SHA-256 and signer thumbprint in the
 trusted release record separately from the copied package. Supply those values
 to the [installed speech soak](benchmarks.md#windows-onnx-memory-measurement).
+Keep the MSI and component inventory SHA-256 values from the accepted
+provenance record for the signed install, upgrade and standard-account tests.
 
 ## Provision a native x64 QA client on Azure
 
@@ -232,19 +234,22 @@ The expected power state is `PowerState/deallocated`.
 Carry the three candidate files for the architecture into a clean Windows 11
 25H2 or newer test environment with working Direct3D. Use native ARM64 and
 native x64 clients for the supported architectures. The test environment must
-trust the issuer and timestamp authority through Windows. Keep the expected
-certificate thumbprint from the trusted release record.
+trust the issuer and timestamp authority through Windows. Supply both expected
+SHA-256 values and the signer thumbprint from the trusted release record.
 
 ~~~powershell
 $smoke = @{
     Architecture = $env:FREELY_RELEASE_ARCHITECTURE
     PackageDirectory = 'C:/Freely-candidate'
+    ExpectedMsiSha256 = $env:FREELY_RELEASE_MSI_SHA256
+    ExpectedComponentInventorySha256 = $env:FREELY_RELEASE_COMPONENT_INVENTORY_SHA256
     ExpectedSigningCertificateThumbprint = $env:FREELY_RELEASE_CERTIFICATE_THUMBPRINT
 }
 ./script/windows/Test-Installed.ps1 @smoke
 ~~~
 
-The smoke checks the MSI receipt and signature, installs the package, verifies
+The smoke checks the trusted MSI and inventory hashes and the MSI receipt and
+signature, installs the package, verifies
 the exact installed files and the Freely executable signature, and checks
 native rendering, repaint, packaged ONNX Runtime startup and the two display-sharing
 recovery shortcuts. It uninstalls its
