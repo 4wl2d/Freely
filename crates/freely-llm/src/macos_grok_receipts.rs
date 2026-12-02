@@ -120,16 +120,23 @@ impl WorkspaceIdentity {
             .and_then(Path::parent)
             .ok_or_else(invalid_receipt)?;
         let profile = open_directory(profile)?;
+        let receipts = open_child_directory(&profile, c"GrokGroupReceipts")?;
+        let quarantine = quarantine_directory(&receipts)?;
         let runs = match open_child_directory(&profile, c"GrokRuns") {
-            Ok(runs) => runs,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                profile.sync_all()?;
-                return Ok(true);
-            }
+            Ok(runs) if private_mode(&runs.metadata()?, 0o700) => Some(runs),
+            Ok(_) => return Err(invalid_receipt()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let name = CString::new(path.file_name().ok_or_else(invalid_receipt)?.as_bytes())
             .map_err(|_| invalid_receipt())?;
+        if let Some(result) = self.retire_quarantined(&quarantine, runs.as_ref(), &name)? {
+            return Ok(result);
+        }
+        let Some(runs) = runs else {
+            profile.sync_all()?;
+            return Ok(true);
+        };
         let workspace = match open_child_directory(&runs, &name) {
             Ok(workspace) => workspace,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -144,20 +151,100 @@ impl WorkspaceIdentity {
         if !self.matches(&workspace.metadata()?)? {
             return Ok(false);
         }
-        // The descriptor pins the verified root even if its name is replaced.
-        clear_directory(&workspace, self.device)?;
-        let named = open_child_directory(&runs, &name)?;
-        if !self.matches(&named.metadata()?)? {
-            return Ok(false);
+        // A rename may move a different inode after the source was opened.
+        // Only the actual destination is allowed to authorize deletion.
+        match rename_exclusive(&runs, &name, &quarantine, &name) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
-        unlink_child(&runs, &name, libc::AT_REMOVEDIR)?;
-        runs.sync_all()?;
-        Ok(true)
+        self.retire_quarantined(&quarantine, Some(&runs), &name)
+            .map(|result| result.unwrap_or(false))
+    }
+
+    fn retire_quarantined(
+        &self,
+        quarantine: &File,
+        runs: Option<&File>,
+        name: &CStr,
+    ) -> io::Result<Option<bool>> {
+        let moved = match open_child_directory(quarantine, name) {
+            Ok(moved) => Some(moved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(moved) = moved {
+            if self.matches(&moved.metadata()?)? {
+                // Keep the move recoverable before removing any files.
+                quarantine.sync_all()?;
+                if let Some(runs) = runs {
+                    runs.sync_all()?;
+                }
+                // Workspace writers have retired and the ordinary path no
+                // longer reaches this reserved quarantine tree.
+                clear_directory(&moved, self.device)?;
+                unlink_child(quarantine, name, libc::AT_REMOVEDIR)?;
+                quarantine.sync_all()?;
+                return Ok(Some(true));
+            }
+        }
+        if let Some(runs) = runs {
+            if rename_exclusive(quarantine, name, runs, name).is_ok() {
+                runs.sync_all()?;
+                quarantine.sync_all()?;
+            }
+        }
+        Ok(Some(false))
     }
 
     fn matches(&self, metadata: &Metadata) -> io::Result<bool> {
         Ok(metadata.is_dir() && private_mode(metadata, 0o700) && *self == Self::read(metadata)?)
     }
+}
+
+fn quarantine_directory(receipts: &File) -> io::Result<File> {
+    if !private_mode(&receipts.metadata()?, 0o700) {
+        return Err(invalid_receipt());
+    }
+    let created = unsafe { libc::mkdirat(receipts.as_raw_fd(), c"Quarantine".as_ptr(), 0o700) };
+    if created != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let quarantine = open_child_directory(receipts, c"Quarantine")?;
+    if !private_mode(&quarantine.metadata()?, 0o700) {
+        return Err(invalid_receipt());
+    }
+    if created == 0 {
+        receipts.sync_all()?;
+    }
+    Ok(quarantine)
+}
+
+fn rename_exclusive(from: &File, source: &CStr, to: &File, target: &CStr) -> io::Result<()> {
+    if unsafe {
+        libc::renameatx_np(
+            from.as_raw_fd(),
+            source.as_ptr(),
+            to.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
@@ -485,6 +572,71 @@ fn invalid_receipt() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quarantine_fixture(profile: &Path) -> (MacGrokWorkspace, PathBuf, File, File) {
+        let runs = profile.join("GrokRuns");
+        DirBuilder::new().mode(0o700).create(&runs).unwrap();
+        let id = Uuid::new_v4();
+        let workspace = runs.join(id.to_string());
+        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+        let owner = MacGrokWorkspace::record(profile, id, &workspace).unwrap();
+        let receipts = open_directory(&profile.join(RECEIPT_DIRECTORY)).unwrap();
+        let quarantine = quarantine_directory(&receipts).unwrap();
+        (owner, workspace, open_directory(&runs).unwrap(), quarantine)
+    }
+
+    #[test]
+    fn recovery_resumes_the_verified_quarantine_without_touching_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().canonicalize().unwrap();
+        let (owner, workspace, runs, quarantine) = quarantine_fixture(&profile);
+        let name = CString::new(owner.id.to_string()).unwrap();
+        fs::write(workspace.join("prompt.json"), b"prior private payload").unwrap();
+        rename_exclusive(&runs, &name, &quarantine, &name).unwrap();
+        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+        fs::write(workspace.join("personal.txt"), b"replacement").unwrap();
+
+        owner.reclaim(&workspace).unwrap();
+        assert!(!profile
+            .join(RECEIPT_DIRECTORY)
+            .join("Quarantine")
+            .join(name.to_str().unwrap())
+            .exists());
+        assert!(workspace.join("personal.txt").is_file());
+    }
+
+    #[test]
+    fn mismatched_move_is_restored_only_without_clobbering() {
+        for occupied in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().canonicalize().unwrap();
+            let (owner, workspace, runs, quarantine) = quarantine_fixture(&profile);
+            let name = CString::new(owner.id.to_string()).unwrap();
+            let original = workspace.with_file_name("moved-original");
+            fs::rename(&workspace, &original).unwrap();
+            DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+            fs::write(workspace.join("personal.txt"), b"raced replacement").unwrap();
+            // Model a replacement between validating the original and rename.
+            rename_exclusive(&runs, &name, &quarantine, &name).unwrap();
+            if occupied {
+                DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+                fs::write(workspace.join("new.txt"), b"new racing path").unwrap();
+            }
+
+            assert!(!owner.identity.remove(&workspace).unwrap());
+            assert!(original.is_dir());
+            if occupied {
+                let staged = profile
+                    .join(RECEIPT_DIRECTORY)
+                    .join("Quarantine")
+                    .join(owner.id.to_string());
+                assert!(staged.join("personal.txt").is_file());
+                assert!(workspace.join("new.txt").is_file());
+            } else {
+                assert!(workspace.join("personal.txt").is_file());
+            }
+        }
+    }
 
     #[test]
     fn removal_uses_the_verified_open_directory_after_rename() {
