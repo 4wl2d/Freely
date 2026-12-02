@@ -162,6 +162,7 @@ impl Meeting {
     }
 
     pub(super) fn begin_end(&self, runtime: &Handle) -> Instant {
+        self.screen.close_capture_workers();
         match &self.backend {
             MeetingBackend::Direct(meeting) => {
                 let deadline = Instant::now() + END_GRACE;

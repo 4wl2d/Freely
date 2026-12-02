@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
 
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(30);
 
@@ -327,6 +328,31 @@ pub struct WindowsScreenContext {
     recipient: Option<ScreenContextRecipient>,
     state: Mutex<State>,
     revisions: watch::Sender<u64>,
+    capture_workers: watch::Sender<CaptureWorkers>,
+}
+
+enum CaptureWorkers {
+    Running(usize),
+    Ending(usize),
+    Retired(TokioInstant),
+}
+
+struct CaptureWorkerLease(watch::Sender<CaptureWorkers>);
+
+impl CaptureWorkerLease {
+    fn is_open(&self) -> bool {
+        matches!(*self.0.borrow(), CaptureWorkers::Running(_))
+    }
+}
+
+impl Drop for CaptureWorkerLease {
+    fn drop(&mut self) {
+        self.0.send_modify(|workers| match workers {
+            CaptureWorkers::Ending(1) => *workers = CaptureWorkers::Retired(TokioInstant::now()),
+            CaptureWorkers::Running(active) | CaptureWorkers::Ending(active) => *active -= 1,
+            CaptureWorkers::Retired(_) => unreachable!("a retired capture still has a worker"),
+        });
+    }
 }
 
 impl WindowsScreenContext {
@@ -343,7 +369,33 @@ impl WindowsScreenContext {
             recipient,
             state: Mutex::default(),
             revisions: watch::channel(0).0,
+            capture_workers: watch::channel(CaptureWorkers::Running(0)).0,
         }
+    }
+
+    /// Permanently retire still-capture admission for this meeting.
+    pub fn close_capture_workers(&self) {
+        self.capture_workers.send_if_modified(|workers| {
+            let CaptureWorkers::Running(active) = *workers else {
+                return false;
+            };
+            *workers = if active == 0 {
+                CaptureWorkers::Retired(TokioInstant::now())
+            } else {
+                CaptureWorkers::Ending(active)
+            };
+            true
+        });
+    }
+
+    /// After closing admission, wait for native retirement and report whether
+    /// it completed by the shared End deadline.
+    pub async fn drain_capture_workers(&self, deadline: TokioInstant) -> bool {
+        let mut workers = self.capture_workers.subscribe();
+        let retired = workers
+            .wait_for(|workers| matches!(workers, CaptureWorkers::Retired(_)))
+            .await;
+        matches!(retired.as_deref(), Ok(CaptureWorkers::Retired(at)) if *at <= deadline)
     }
 
     pub fn recipient(&self) -> Option<&ScreenContextRecipient> {
@@ -408,7 +460,7 @@ impl WindowsScreenContext {
         let (source_size, encoded) = self
             .await_current(
                 revision,
-                selection.capture(self.capture_admission(revision)),
+                selection.capture(self.reserve_still_capture(revision)?),
             )
             .await?;
         let frame = ScreenPreview {
@@ -748,7 +800,7 @@ impl WindowsScreenContext {
             let (_, encoded) = self
                 .await_current(
                     revision,
-                    selection.capture(self.capture_admission(revision)),
+                    selection.capture(self.reserve_still_capture(revision)?),
                 )
                 .await?;
             (encoded.png, encoded.width, encoded.height)
@@ -768,6 +820,23 @@ impl WindowsScreenContext {
     fn capture_admission(&self, revision: u64) -> ImageAdmission {
         let revisions = self.revisions.subscribe();
         Arc::new(move || *revisions.borrow() == revision)
+    }
+
+    fn reserve_still_capture(&self, revision: u64) -> Result<ImageAdmission, ScreenContextError> {
+        if !self.capture_workers.send_if_modified(|workers| {
+            let CaptureWorkers::Running(active) = workers else {
+                return false;
+            };
+            *active += 1;
+            true
+        }) {
+            return Err(ScreenContextError::Stale);
+        }
+        let lease = CaptureWorkerLease(self.capture_workers.clone());
+        let current = self.capture_admission(revision);
+        // Native WGC retains this closure through its resource teardown even
+        // when the preview future has already stopped waiting.
+        Ok(Arc::new(move || lease.is_open() && current()))
     }
 
     fn owned_automatic_scope(
@@ -1091,6 +1160,46 @@ mod tests {
         let scope = context.stage_source(source.clone(), crop).unwrap();
         context.configure(ScreenContextMode::Off, Some(scope.clone()));
         (source, scope)
+    }
+
+    #[tokio::test]
+    async fn end_waits_for_native_preview_after_the_foreground_wait_is_cancelled() {
+        let settings = verified_settings();
+        let context = WindowsScreenContext::new(Some(&settings));
+        let (source, _) = select_fixture(&context, None);
+        source.stalled.store(true, Ordering::Release);
+        let preview = context.preview();
+        tokio::pin!(preview);
+        tokio::select! {
+            biased;
+            _ = &mut preview => panic!("fixture should wait for revocation"),
+            _ = future::ready(()) => {}
+        }
+        let worker = source.worker_admission.lock().take().unwrap();
+        assert!(worker());
+
+        let deadline = TokioInstant::now() - Duration::from_millis(1);
+        context.close_capture_workers();
+        assert!(!worker());
+        assert!(matches!(
+            context.reserve_still_capture(0),
+            Err(ScreenContextError::Stale)
+        ));
+        context.clear();
+        assert_eq!(preview.await.err(), Some(ScreenContextError::Stale));
+        let drained = context.drain_capture_workers(deadline);
+        tokio::pin!(drained);
+        tokio::select! {
+            biased;
+            _ = &mut drained => panic!("native preview should still be owned"),
+            _ = future::ready(()) => {}
+        }
+        drop(worker);
+        assert!(!drained.await);
+
+        let next = WindowsScreenContext::new(Some(&settings));
+        select_fixture(&next, None);
+        assert!(next.preview().await.is_ok());
     }
 
     #[test]

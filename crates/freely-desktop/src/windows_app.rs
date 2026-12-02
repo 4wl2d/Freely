@@ -2025,16 +2025,22 @@ impl SetupWindow {
         let image = active.screen_control.retire();
         let window = self.window;
         desktop.stopping = true;
+        let screen = Arc::clone(&active.meeting.screen);
         let mut stop = desktop.runtime.spawn(async move {
-            let (meeting, presentation) = tokio::join!(
+            let (meeting, presentation, screen_on_time) = tokio::join!(
                 active.meeting.stop(),
-                presentation::drain_workers(presentation_workers, deadline)
+                presentation::drain_workers(presentation_workers, deadline),
+                screen.drain_capture_workers(deadline)
             );
             let presentation_on_time = presentation?;
             meeting?;
             anyhow::ensure!(
                 presentation_on_time,
                 "The Windows Presentation capture took longer than two seconds to stop."
+            );
+            anyhow::ensure!(
+                screen_on_time,
+                "The Windows screen capture took longer than two seconds to stop."
             );
             Ok(())
         });
