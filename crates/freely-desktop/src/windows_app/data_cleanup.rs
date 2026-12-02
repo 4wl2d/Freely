@@ -1,9 +1,11 @@
 use anyhow::{ensure, Context as _, Result};
 use freely_storage::{
-    clear_desktop_files, validate_desktop_cleanup_files, validate_desktop_cleanup_root,
-    DesktopSettingsStore, DisplayShareStore, PreferencesError,
+    clear_desktop_files_excluding_grok_runs, validate_desktop_cleanup_files_excluding_grok_runs,
+    validate_desktop_cleanup_root, DesktopSettingsStore, DisplayShareStore, PreferencesError,
 };
 use std::ffi::OsString;
+
+use super::session::grok_workspace::GrokDataCleanup;
 
 pub(super) fn run(extra: Option<OsString>) -> Result<()> {
     ensure!(extra.is_none(), "--clear-desktop-data takes no arguments");
@@ -17,13 +19,14 @@ pub(super) fn run(extra: Option<OsString>) -> Result<()> {
         }
         result => result?,
     };
-    validate_desktop_cleanup_files(&directory)?;
-    super::session::grok_workspace::ensure_data_cleanup_safe(&directory)
+    let mut grok = GrokDataCleanup::prepare(&directory)
         .context("Could not confirm that the previous Grok Build meeting stopped")?;
+    validate_desktop_cleanup_files_excluding_grok_runs(&directory, grok.excluded())?;
 
     freely_llm::windows_credman::delete_desktop_credentials()
         .context("Deleting Freely Desktop credentials")?;
-    clear_desktop_files(&directory)?;
+    grok.reclaim_retired();
+    clear_desktop_files_excluding_grok_runs(&directory, grok.excluded())?;
     println!("Freely Desktop data was cleared.");
     Ok(())
 }

@@ -36,6 +36,13 @@ struct WorkspaceRoot {
     _profile: Vec<File>,
 }
 
+#[derive(Default)]
+pub(in crate::windows_app) struct GrokDataCleanup {
+    root: Option<WorkspaceRoot>,
+    excluded: Vec<Uuid>,
+    records: Vec<(bool, Receipt, File)>,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -116,42 +123,58 @@ pub(in crate::windows_app) fn reclaim(profile: &Path, retired_panel: Option<HAND
     }
 }
 
-/// The caller has validated the Desktop cleanup paths and holds the profile lease.
-pub(in crate::windows_app) fn ensure_data_cleanup_safe(profile: &Path) -> io::Result<()> {
-    let path = profile.join("GrokRuns");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata)
-            if metadata.is_dir()
-                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-        _ => return Err(invalid_workspace()),
-    }
-    let mut marked = Vec::new();
-    for entry in fs::read_dir(path)? {
-        if let Some(id) = receipt_id(&entry?.file_name()) {
-            marked.push(id);
-        }
-    }
-    if marked.is_empty() {
-        return Ok(());
-    }
-    let root = WorkspaceRoot::open(profile, false)?;
-    let uptime = unsafe { GetTickCount64() };
-    for id in marked {
-        let mut file = open_receipt(&root.receipt(id), false)?;
-        let (retired, receipt) = read_receipt(&mut file)?;
-        if receipt.id != id || !receipt.can_reclaim(retired, uptime, None) {
-            return Err(invalid_workspace());
-        }
-        match open_directory(&root.workspace(id), false) {
-            Ok(directory) if directory_identity(&directory)? == receipt.directory => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+impl GrokDataCleanup {
+    /// The caller has validated the profile root and holds its owner lease.
+    pub(in crate::windows_app) fn prepare(profile: &Path) -> io::Result<Self> {
+        let path = profile.join("GrokRuns");
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
             _ => return Err(invalid_workspace()),
         }
+        let mut excluded = Vec::new();
+        for entry in fs::read_dir(path)? {
+            if let Some(id) = receipt_id(&entry?.file_name()) {
+                excluded.push(id);
+            }
+        }
+        if excluded.is_empty() {
+            return Ok(Self::default());
+        }
+        let root = WorkspaceRoot::open(profile, false)?;
+        let uptime = unsafe { GetTickCount64() };
+        let mut records = Vec::new();
+        for &id in &excluded {
+            let mut file = open_receipt(&root.receipt(id), false)?;
+            let (retired, receipt) = read_receipt(&mut file)?;
+            if receipt.id != id || !receipt.can_reclaim(retired, uptime, None) {
+                return Err(invalid_workspace());
+            }
+            records.push((retired, receipt, file));
+        }
+        Ok(Self {
+            root: Some(root),
+            excluded,
+            records,
+        })
     }
-    Ok(())
+
+    pub(in crate::windows_app) fn excluded(&self) -> &[Uuid] {
+        &self.excluded
+    }
+
+    pub(in crate::windows_app) fn reclaim_retired(&mut self) {
+        if let Some(root) = &self.root {
+            for (retired, receipt, file) in &mut self.records {
+                if root.remove_retired(receipt, file, *retired).is_err() {
+                    tracing::warn!("Could not recover a retired Grok Build meeting workspace.");
+                }
+            }
+        }
+    }
 }
 
 impl WorkspaceRoot {
@@ -221,11 +244,7 @@ impl WorkspaceRoot {
         retired: bool,
     ) -> io::Result<()> {
         if !retired {
-            // The first byte is the durable phase. The exact workspace and
-            // owner identities are written once before the job can run.
-            record.seek(SeekFrom::Start(0))?;
-            record.write_all(b"R")?;
-            record.sync_all()?;
+            mark_retired(record)?;
         }
         let path = self.workspace(receipt.id);
         match open_directory(&path, true) {
@@ -290,6 +309,14 @@ fn read_receipt(file: &mut File) -> io::Result<(bool, Receipt)> {
         _ => return Err(invalid_workspace()),
     };
     Ok((retired, serde_json::from_slice(data)?))
+}
+
+fn mark_retired(file: &mut File) -> io::Result<()> {
+    // The first byte is the durable phase. The exact workspace and
+    // owner identities are written once before the job can run.
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(b"R")?;
+    file.sync_all()
 }
 
 fn open_directory(path: &Path, deleting: bool) -> io::Result<File> {
@@ -439,17 +466,32 @@ mod tests {
     }
 
     #[test]
-    fn desktop_cleanup_checks_forward_receipts_without_reclaiming_them() {
-        let profile = tempfile::tempdir().unwrap();
-        let workspace = GrokWorkspace::create(profile.path()).unwrap();
+    fn desktop_cleanup_keeps_replaced_marked_paths_excluded_after_native_reclaim() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("Freely/Desktop");
+        fs::create_dir_all(&profile).unwrap();
+        let mut workspace = GrokWorkspace::create(&profile).unwrap();
+        let id = workspace.id();
         let path = workspace.root.workspace(workspace.id());
+        assert!(GrokDataCleanup::prepare(&profile).is_err());
+        mark_retired(&mut workspace.receipt_file).unwrap();
         drop(workspace);
-        assert!(ensure_data_cleanup_safe(profile.path()).is_err());
-        assert!(path.is_dir());
 
-        let panel = process_identity(unsafe { GetCurrentProcess() }).unwrap();
-        let root = WorkspaceRoot::open(profile.path(), false).unwrap();
-        root.reclaim(Some(&panel));
-        assert!(ensure_data_cleanup_safe(profile.path()).is_ok());
+        let mut scope = GrokDataCleanup::prepare(&profile).unwrap();
+        assert_eq!(scope.excluded(), &[id]);
+        freely_storage::validate_desktop_cleanup_files_excluding_grok_runs(
+            &profile,
+            scope.excluded(),
+        )
+        .unwrap();
+        fs::rename(&path, directory.path().join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        let replacement = path.join("private.bin");
+        fs::write(&replacement, "keep").unwrap();
+
+        scope.reclaim_retired();
+        freely_storage::clear_desktop_files_excluding_grok_runs(&profile, scope.excluded())
+            .unwrap();
+        assert_eq!(fs::read(replacement).unwrap(), b"keep");
     }
 }
