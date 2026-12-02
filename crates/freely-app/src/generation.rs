@@ -44,6 +44,21 @@ pub struct CapturedVisualFrame {
     pub selection_revision: u64,
 }
 
+/// The exact generation and committed consent that admitted a screen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenCaptureRequest {
+    pub identity: GenerationIdentity,
+    pub manual: bool,
+    pub mode: ScreenContextMode,
+    pub consent_revision: u64,
+}
+
+pub struct ScreenCapture {
+    pub frame: CapturedVisualFrame,
+    /// Optional permission for uploading this exact frame.
+    pub upload_admission: Option<ImageAdmission>,
+}
+
 pub trait ScreenCapturing: Send + Sync {
     /// Updates native selection and consent synchronously. Repeated configuration
     /// with the same intent keeps any existing capture revision current.
@@ -56,6 +71,21 @@ pub trait ScreenCapturing: Send + Sync {
         &self,
         manual: bool,
     ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>>;
+    /// Bind an owned capture to one generation without changing direct capture.
+    fn capture_for_generation(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ScreenCapture, String>> + Send + '_>> {
+        let capture = self.capture(request.manual);
+        Box::pin(async move {
+            let frame = capture.await?;
+            let upload_admission = self.image_admission(&frame);
+            Ok(ScreenCapture {
+                frame,
+                upload_admission,
+            })
+        })
+    }
     fn is_current(&self, captured: &CapturedVisualFrame) -> bool;
     /// An owned image may require a synchronous admission check at the
     /// transport body, after the generation hands off to its HTTP task.
@@ -949,10 +979,12 @@ impl GenerationCoordinator {
                 None,
             );
 
-            let mut captured_visual: Option<CapturedVisualFrame> = None;
-            if intent.visual.is_requested() {
+            let (captured_visual, upload_admission) = if intent.visual.is_requested() {
                 let mut capture = None;
-                let frame = poll_fn(|cx| {
+                let ScreenCapture {
+                    frame,
+                    upload_admission,
+                } = poll_fn(|cx| {
                     let mut st = self.state.lock();
                     if !Self::accepts_locked(&st, self.session_epoch, identity) {
                         return Poll::Ready(Err(RunError::Cancelled));
@@ -966,23 +998,36 @@ impl GenerationCoordinator {
                                 .to_string(),
                         )));
                     }
+                    if capture.is_none()
+                        && (st.screen_mode == ScreenContextMode::Off
+                            || st.screen_committed_revision != Some(st.screen_intent_revision))
+                    {
+                        return Poll::Ready(Err(RunError::Screen(SCREEN_SELECTION_CHANGED.into())));
+                    }
                     capture
                         .get_or_insert_with(|| {
                             st.diagnostics.status = "Capturing selected screen".to_string();
                             self.publish_answer(&st);
-                            self.screen.capture(intent.manual)
+                            self.screen.capture_for_generation(ScreenCaptureRequest {
+                                identity,
+                                manual: intent.manual,
+                                mode: st.screen_mode,
+                                consent_revision: st.screen_intent_revision,
+                            })
                         })
                         .as_mut()
                         .poll(cx)
                         .map_err(RunError::Screen)
                 })
                 .await?;
-                captured_visual = Some(frame);
-            }
+                (Some(frame), upload_admission)
+            } else {
+                (None, None)
+            };
 
             let image = captured_visual.as_ref().map(|frame| {
                 let image = LlmImage::new(frame.png.clone(), LlmImageFormat::Png);
-                if let Some(admission) = self.screen.image_admission(frame) {
+                if let Some(admission) = upload_admission {
                     image.with_admission(admission)
                 } else {
                     image

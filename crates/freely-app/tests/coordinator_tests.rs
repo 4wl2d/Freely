@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -332,6 +332,50 @@ impl ScreenCapturing for MockScreen {
 
     fn clear(&self) {
         self.configure(ScreenContextMode::Off, None);
+    }
+}
+
+#[derive(Default)]
+struct OwnedMockScreen {
+    direct: MockScreen,
+    request: Mutex<Option<ScreenCaptureRequest>>,
+    upload_lease: Mutex<Option<Weak<AtomicBool>>>,
+}
+
+impl ScreenCapturing for OwnedMockScreen {
+    fn configure(&self, mode: ScreenContextMode, selection: Option<ScreenSelection>) {
+        self.direct.configure(mode, selection);
+    }
+
+    fn capture(
+        &self,
+        manual: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<CapturedVisualFrame, String>> + Send + '_>> {
+        self.direct.capture(manual)
+    }
+
+    fn capture_for_generation(
+        &self,
+        request: ScreenCaptureRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ScreenCapture, String>> + Send + '_>> {
+        Box::pin(async move {
+            let frame = self.capture(request.manual).await?;
+            *self.request.lock() = Some(request);
+            let upload = Arc::new(AtomicBool::new(true));
+            *self.upload_lease.lock() = Some(Arc::downgrade(&upload));
+            Ok(ScreenCapture {
+                frame,
+                upload_admission: Some(Arc::new(move || upload.load(Ordering::Acquire))),
+            })
+        })
+    }
+
+    fn is_current(&self, captured: &CapturedVisualFrame) -> bool {
+        self.direct.is_current(captured)
+    }
+
+    fn clear(&self) {
+        self.direct.clear();
     }
 }
 
@@ -1748,6 +1792,63 @@ async fn manual_screen_confirmation_is_committed_and_consumed_once() {
     let (second, events) = next_request(&mut requests).await;
     assert!(second.image.is_some());
     assert_eq!(native.captures.load(Ordering::Relaxed), 2);
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn owned_capture_receives_the_generation_and_transfers_its_specific_upload_lease() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let native = Arc::new(OwnedMockScreen::default());
+    let (coordinator, slices, _) = generation_fixture(provider, native.clone());
+    coordinator.prepare_screen_selection(screen("window"));
+    let consent_revision = coordinator.prepare_screen_mode(ScreenContextMode::Automatic);
+
+    coordinator.request(
+        QuestionState::manual("Explain the screen"),
+        true,
+        false,
+        false,
+    );
+    let (before_consent, events) = next_request(&mut requests).await;
+    assert!(before_consent.image.is_none());
+    assert_eq!(native.direct.captures.load(Ordering::Relaxed), 0);
+    assert!(native.request.lock().is_none());
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| coordinator.owned_task_count() == 0).await;
+
+    assert!(coordinator.commit_screen_configuration(consent_revision));
+    coordinator.request(
+        QuestionState::manual("Explain the screen"),
+        true,
+        false,
+        false,
+    );
+    let (mut after_consent, events) = next_request(&mut requests).await;
+    let identity = slices
+        .answer
+        .borrow()
+        .presentation
+        .displayed()
+        .unwrap()
+        .identity;
+    assert_eq!(
+        identity.generation_id.raw_value(),
+        after_consent.diagnostic_request_id
+    );
+    assert_eq!(
+        *native.request.lock(),
+        Some(ScreenCaptureRequest {
+            identity,
+            manual: true,
+            mode: ScreenContextMode::Automatic,
+            consent_revision,
+        }),
+    );
+    let upload_lease = native.upload_lease.lock().clone().unwrap();
+    assert!(upload_lease.upgrade().is_some());
+    drop(after_consent.image.take().unwrap());
+    assert!(upload_lease.upgrade().is_none());
     events.send(Ok(LlmEvent::Completed)).await.unwrap();
     coordinator.stop().await;
 }
