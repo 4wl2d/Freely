@@ -81,6 +81,8 @@ private func capturePanel(pid: pid_t, executable: URL, destination: URL) async t
     guard let launched = panelLaunchDate(pid, executable: executable) else {
         throw Unavailable.identity
     }
+    // The standalone helper must connect to the window server before creating the filter.
+    _ = NSApplication.shared
     let window = try await panelWindow(pid)
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let scale = CGFloat(filter.pointPixelScale)
