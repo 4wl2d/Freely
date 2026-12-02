@@ -9,6 +9,8 @@ const OFFSET: usize = 6;
 const FULL_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n";
 const RANGE_HEADER: &str =
     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-15/16\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+const REJECTED_RANGE_HEADER: &str =
+    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */16\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[cfg(unix)]
 #[test]
@@ -186,6 +188,56 @@ async fn wrong_range_leaves_an_interrupted_prefix_intact() {
         fs::read(installed.join("weights/model.bin")).unwrap(),
         CONTENT
     );
+}
+
+#[tokio::test]
+async fn rejected_range_retries_once_without_resuming_and_publishes_verified_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), u64::MAX);
+    fs::write(resume_file(&installer), &CONTENT[..OFFSET]).unwrap();
+    let (url, server) = serve(|listener| {
+        [
+            respond(&listener, REJECTED_RANGE_HEADER, &[]),
+            respond(&listener, FULL_HEADER, CONTENT),
+        ]
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let installed = installer
+        .install_with_url(cancel.clone(), |_| url.clone())
+        .await
+        .unwrap();
+    assert_eq!(server.join().unwrap(), [Some("bytes=6-".into()), None]);
+    assert_eq!(installer.verified_installation(&cancel).unwrap(), installed);
+    assert_eq!(
+        fs::read(installed.join("weights/model.bin")).unwrap(),
+        CONTENT
+    );
+}
+
+#[tokio::test]
+async fn rejected_range_and_wrong_full_length_keep_the_prefix_and_installed_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), u64::MAX);
+    let partial = resume_file(&installer);
+    fs::write(&partial, &CONTENT[..OFFSET]).unwrap();
+    let installed = installer.installation_path().join("weights/model.bin");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, CONTENT).unwrap();
+    let (url, server) = serve(|listener| {
+        let wrong_length = FULL_HEADER.replace("Content-Length: 16", "Content-Length: 15");
+        [
+            respond(&listener, REJECTED_RANGE_HEADER, &[]),
+            respond(&listener, &wrong_length, &CONTENT[..15]),
+        ]
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        installer.install_with_url(cancel, |_| url.clone()).await,
+        Err(ModelInstallError::SizeMismatch)
+    );
+    assert_eq!(server.join().unwrap(), [Some("bytes=6-".into()), None]);
+    assert_eq!(fs::read(partial).unwrap(), &CONTENT[..OFFSET]);
+    assert_eq!(fs::read(installed).unwrap(), CONTENT);
 }
 
 #[tokio::test]

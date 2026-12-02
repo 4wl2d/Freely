@@ -957,7 +957,8 @@ async fn download_file(
     cancel: &AtomicBool,
 ) -> Result<(), ModelInstallError> {
     use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, RANGE};
-    let mut request = client.get(url).header(ACCEPT_ENCODING, "identity");
+    let full_request = || client.get(url).header(ACCEPT_ENCODING, "identity");
+    let mut request = full_request();
     if offset > 0 {
         request = request.header(RANGE, format!("bytes={offset}-"));
     }
@@ -965,6 +966,21 @@ async fn download_file(
         .send()
         .await
         .map_err(|_| ModelInstallError::DownloadFailed)?;
+    if offset > 0 && resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        // A server can still serve the pinned file after rejecting a resume.
+        // Keep the prefix until the full response passes the usual header checks.
+        drop(resp);
+        if cancel.load(Ordering::Acquire) {
+            return Err(ModelInstallError::Cancelled);
+        }
+        resp = full_request()
+            .send()
+            .await
+            .map_err(|_| ModelInstallError::DownloadFailed)?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err(ModelInstallError::DownloadFailed);
+        }
+    }
 
     if resp
         .headers()
@@ -993,6 +1009,9 @@ async fn download_file(
         .is_some_and(|length| length != size - start)
     {
         return Err(ModelInstallError::SizeMismatch);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ModelInstallError::Cancelled);
     }
     let mut out = nofollow_options()
         .write(true)
