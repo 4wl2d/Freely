@@ -154,7 +154,7 @@ function Find-FreelyResidentCrash {
 function Close-FreelyResidentPanel {
     param(
         $Job, [Diagnostics.Process]$Owner, [Diagnostics.Process]$Panel, [string]$FailureReport,
-        [string]$CrashExecutable, $PanelStarted
+        [string]$CrashExecutable, $PanelStarted, [scriptblock]$Checkpoint
     )
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -206,6 +206,7 @@ function Close-FreelyResidentPanel {
         }
         if ($CrashExecutable -and $PanelStarted -and $close.panelAtFailure.exitCodeHex -match '^0x[89a-f][0-9a-f]{7}$') {
             try {
+                if ($Checkpoint) { & $Checkpoint 'residentCrashEvent' }
                 $close.crashEvent = Find-FreelyResidentCrash $Panel.Id $PanelStarted $CrashExecutable $close.panelAtFailure.exitCodeHex
             }
             catch {
@@ -432,7 +433,7 @@ function Invoke-FreelyResidentSmoke {
     param(
         [string]$Executable, [string]$Directory, [string]$Report, [string]$Mode,
         [string]$SetupCaptureReport, [string]$SetupProfileRoot,
-        [string]$WelcomeProbe, [string]$WelcomeReport, [bool]$SetupProfileExisted
+        [string]$WelcomeProbe, [string]$WelcomeReport, [bool]$SetupProfileExisted, [scriptblock]$Checkpoint
     )
 
     if (!('Freely.InstalledTests.ResidentSmokeJob' -as [type])) {
@@ -453,6 +454,7 @@ function Invoke-FreelyResidentSmoke {
         $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
     for ($i = 0; $i -lt $roundCount; $i++) {
         $isWelcomeRound = $i -eq $ordinaryRounds
+        if ($Checkpoint) { & $Checkpoint "residentRound$($i + 1)" }
         $job = [Freely.InstalledTests.ResidentSmokeJob]::new()
         $owner = $null
         $initial = $null
@@ -541,7 +543,7 @@ function Invoke-FreelyResidentSmoke {
             }
             $crashExecutable = if ($traceHostedStartup) { $Executable }
             $startedAt = if ($replacement) { $replacement.StartedAt } else { $initial.StartedAt }
-            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable $startedAt
+            $round.close = Close-FreelyResidentPanel $job $owner $panel "$Report.round-$($i + 1).close-failure.json" $crashExecutable $startedAt $Checkpoint
             if ($hostedRound) {
                 $stageLabel = if ($isWelcomeRound) { 'welcome panel retirement' } else { 'ordinary close' }
                 Write-Host "Resident Startup round $hostedRound verified $stageLabel."

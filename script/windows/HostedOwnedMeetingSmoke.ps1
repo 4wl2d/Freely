@@ -108,7 +108,7 @@ function Get-FreelyHostedMeetingTrace {
 function Invoke-FreelyHostedOwnedMeetingSmoke {
     param(
         [string]$Executable, [string]$ExeSha256, [string]$Directory, [string]$Probe,
-        [string]$ProfileRoot, [bool]$ProfileExisted, [string]$Report
+        [string]$ProfileRoot, [bool]$ProfileExisted, [string]$Report, [scriptblock]$Checkpoint
     )
 
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $ProfileExisted) {
@@ -141,6 +141,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
     try {
         $env:FREELY_SEPARATE_LOCAL_SESSION = $null
         $env:FREELY_BENCHMARK_SCENE_DIR = $null
+        if ($Checkpoint) { & $Checkpoint 'ownedWelcome' }
         $welcome = $job.Start($Executable, '', $Directory)
         $processes.Add($welcome)
         $initial = Wait-FreelyResidentPanel $job $welcome $Executable $Directory 0
@@ -154,9 +155,10 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         if (!(Test-Path -LiteralPath $settingsPath -PathType Leaf)) {
             throw 'The installed Welcome did not commit settings.'
         }
-        $null = Close-FreelyResidentPanel $job $welcome $initial.Process "$Report.welcome-close-failure.json" $Executable $initial.StartedAt
+        $null = Close-FreelyResidentPanel $job $welcome $initial.Process "$Report.welcome-close-failure.json" $Executable $initial.StartedAt $Checkpoint
 
         $proof.stage = 'settings'
+        if ($Checkpoint) { & $Checkpoint 'ownedSettings' }
         $proof.settingsSha256 = Set-FreelyHostedUnavailableApplication $settingsPath
         $traceDirectory = (New-Item -ItemType Directory -Path (Join-Path $Directory "owned-meeting-$([guid]::NewGuid())")).FullName
         $proof.traceDirectory = Split-Path -Leaf $traceDirectory
@@ -170,12 +172,16 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.panelPid = $panel.Id
 
         $proof.stage = 'startMeeting'
+        if ($Checkpoint) { & $Checkpoint 'ownedStartMeeting' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'start-meeting' $proof
         $proof.stage = 'confirmSpeech'
+        if ($Checkpoint) { & $Checkpoint 'ownedConfirmSpeech' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-speech' $proof
         $proof.stage = 'observeRecovering'
+        if ($Checkpoint) { & $Checkpoint 'ownedObserveRecovering' }
         Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering' $proof
         $proof.stage = 'bindSession'
+        if ($Checkpoint) { & $Checkpoint 'ownedBindSession' }
         $ids = @($job.ProcessIds())
         $childIds = @($ids | Where-Object { $_ -ne $owner.Id -and $_ -ne $panel.Id })
         if ($ids.Count -ne 3 -or $childIds.Count -ne 1 -or $ids -notcontains $owner.Id -or $ids -notcontains $panel.Id) {
@@ -184,7 +190,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $child = [Diagnostics.Process]::GetProcessById($childIds[0])
         $processes.Add($child)
         [void]$child.Handle
-        $childInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Id)"
+        $childInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Id)" -OperationTimeoutSec 10
         if ($child.HasExited -or $child.MainModule.FileName -ne $Executable -or
             !$childInfo -or $childInfo.ParentProcessId -ne $panel.Id -or
             $job.ProcessIds() -notcontains $child.Id -or $child.StartTime -lt $panel.StartTime) {
@@ -195,6 +201,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.jobBeforeEnd = $ids
 
         $proof.stage = 'end'
+        if ($Checkpoint) { & $Checkpoint 'ownedEnd' }
         $panel.Refresh()
         if ($panel.HasExited -or $panel.MainWindowHandle -ne $initial.Window -or
             $job.ProcessIds() -notcontains $panel.Id -or !$panel.CloseMainWindow()) {
@@ -219,6 +226,7 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         if ($proof.jobAfterEnd.Count -ne 0) { throw 'The installed owned-meeting Job did not empty.' }
 
         $proof.stage = 'trace'
+        if ($Checkpoint) { & $Checkpoint 'ownedTrace' }
         $proof.trace = Get-FreelyHostedMeetingTrace $traceDirectory $child.Id
         if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExeSha256 -or
             (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.settingsSha256) {

@@ -1,0 +1,137 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
+    [switch]$Worker
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+    throw 'This installed smoke supervisor requires a disposable GitHub-hosted Windows runner.'
+}
+
+$checkout = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+$evidence = Join-Path $checkout 'dist/install-smoke'
+$checkpoints = Join-Path $evidence 'hosted-checkpoints.ndjson'
+
+function Write-HostedCheckpoint {
+    param([string]$Phase, [string]$InstallerState = 'installed')
+
+    $record = @{ phase = $Phase; installerState = $InstallerState; utc = [DateTime]::UtcNow.ToString('o') }
+    $line = $record | ConvertTo-Json -Compress
+    [IO.File]::AppendAllText($checkpoints, $line + [Environment]::NewLine)
+    Write-Host "Hosted installed smoke phase: $Phase"
+}
+
+if ($Worker) {
+    Write-HostedCheckpoint 'probeBuild' 'notStarted'
+    $probeDirectory = Join-Path $env:RUNNER_TEMP "freely-welcome-$([guid]::NewGuid())"
+    $probe = Join-Path $probeDirectory 'HostedWelcomeProbe.exe'
+    try {
+        [void](New-Item -ItemType Directory -Path $probeDirectory)
+        Push-Location -LiteralPath $probeDirectory
+        try {
+            $source = Join-Path $PSScriptRoot 'HostedWelcomeProbe.cpp'
+            & cl.exe /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /MT "/Fe:$probe" $source ole32.lib oleaut32.lib user32.lib
+            if ($LASTEXITCODE -ne 0) { throw "Native welcome probe build exited $LASTEXITCODE." }
+        }
+        finally { Pop-Location }
+    }
+    catch {
+        $probe = Join-Path $probeDirectory 'probe-unavailable.exe'
+        Write-Warning "Could not build hosted welcome probe. $($_.Exception.Message)"
+    }
+    Write-HostedCheckpoint 'preflight' 'notStarted'
+    $tests = @{
+        Architecture = $Architecture
+        VerifyHostedPanel = $true
+        ResidentPanelCheck = 'Startup'
+        CaptureHostedSetup = $true
+        VerifyHostedOwnedMeeting = $true
+        HostedWelcomeProbe = $probe
+        HostedCheckpoint = ${function:Write-HostedCheckpoint}
+    }
+    & (Join-Path $PSScriptRoot 'Test-Installed.ps1') @tests
+    Write-HostedCheckpoint 'completed' 'removed'
+    return
+}
+
+[void](New-Item -ItemType Directory -Force -Path $evidence)
+[IO.File]::WriteAllText($checkpoints, '')
+Write-HostedCheckpoint 'supervisor' 'notStarted'
+$result = [ordered]@{
+    schemaVersion = 1
+    status = 'failed'
+    workerBudgetMs = $null
+    workerPid = $null
+    workerExitCode = $null
+    containedBeforeStop = $null
+    jobEmpty = $null
+    lastCheckpoint = $null
+    installerState = 'notStarted'
+}
+$cutoff = 0L
+$job = $null
+$process = $null
+try {
+    if (![long]::TryParse($env:FREELY_HOSTED_SMOKE_CUTOFF_TICKS, [ref]$cutoff)) {
+        throw 'The Windows matrix did not provide the hosted installed smoke cutoff.'
+    }
+    $frequency = [Diagnostics.Stopwatch]::Frequency
+    $due = [Math]::Min($cutoff, [Diagnostics.Stopwatch]::GetTimestamp() + 12L * 60L * $frequency)
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $due) {
+        $result.status = 'noTimeRemaining'
+        throw 'The hosted installed smoke has no remaining time before evidence upload.'
+    }
+    Add-Type -Path (Join-Path $PSScriptRoot 'ResidentSmokeJob.cs')
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $due) {
+        $result.status = 'noTimeRemaining'
+        throw 'The hosted installed smoke has no remaining time before evidence upload.'
+    }
+    $job = [Freely.InstalledTests.ResidentSmokeJob]::new()
+    $process = $job.StartHostedInstalledSmoke((Join-Path $PSHOME 'pwsh.exe'), $checkout, $Architecture)
+    $result.workerPid = $process.Id
+    $remainingMs = [int][Math]::Max(0, ($due - [Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / $frequency)
+    $result.workerBudgetMs = $remainingMs
+    if (!$process.WaitForExit($remainingMs)) {
+        $result.status = 'timedOut'
+        throw 'Hosted installed smoke reached its watchdog deadline.'
+    }
+    $result.workerExitCode = $process.ExitCode
+    if ($process.ExitCode -ne 0) { throw "Hosted installed smoke worker exited $($process.ExitCode)." }
+    if (@($job.ProcessIds()).Count -ne 0) { throw 'Hosted installed smoke left test processes running.' }
+    $result.status = 'passed'
+}
+finally {
+    if ($job) {
+        $result.jobEmpty = $false
+        try {
+            $result.containedBeforeStop = @($job.ProcessIds())
+            $job.Stop()
+            $result.jobEmpty = $true
+        }
+        catch { Write-Warning "Could not verify hosted smoke Job retirement. $($_.Exception.Message)" }
+        finally { $job.Dispose() }
+    }
+    if ($process) { $process.Dispose() }
+    # A killed worker can leave a partial last line. Keep the last complete checkpoint.
+    foreach ($line in Get-Content -LiteralPath $checkpoints) {
+        try {
+            $record = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop
+            if (!$record.phase -or !$record.installerState) { continue }
+            $result.lastCheckpoint = $record
+            $result.installerState = $record.installerState
+        }
+        catch { continue }
+    }
+    if ($result.status -ceq 'timedOut' -and $result.installerState -cne 'notStarted') {
+        # The Installer service transaction can outlive our own msiexec client.
+        $result.installerState = 'unknown'
+    }
+    if ($result.status -ceq 'passed' -and (!$result.jobEmpty -or $result.lastCheckpoint.phase -cne 'completed')) {
+        $result.status = 'failed'
+    }
+    $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'hosted-watchdog.json') -Encoding utf8
+    Write-Host "Hosted installed smoke watchdog: $($result.status), last phase $($result.lastCheckpoint.phase)."
+}
+if ($result.status -cne 'passed') { throw 'Hosted installed smoke completion or Job retirement is unconfirmed.' }

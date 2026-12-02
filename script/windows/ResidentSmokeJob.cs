@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -54,6 +55,26 @@ namespace Freely.InstalledTests
             {
                 throw new ArgumentException("Unexpected resident smoke command.", nameof(argument));
             }
+            return StartInJob(executable, argument, directory);
+        }
+
+        public Process StartHostedInstalledSmoke(string executable, string directory, string architecture)
+        {
+            if (!Path.IsPathFullyQualified(executable) ||
+                !string.Equals(Path.GetFileName(executable), "pwsh.exe", StringComparison.OrdinalIgnoreCase) ||
+                !Path.IsPathFullyQualified(directory) || directory.Contains("\"") ||
+                (architecture != "x64" && architecture != "arm64"))
+            {
+                throw new ArgumentException("Invalid hosted installed smoke command.");
+            }
+            string script = Path.Combine(directory, "script", "windows", "Test-HostedInstalled.ps1");
+            return StartInJob(executable,
+                "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File \"" + script + "\" -Architecture " +
+                architecture + " -Worker", directory);
+        }
+
+        private Process StartInJob(string executable, string argument, string directory)
+        {
             var command = new StringBuilder("\"" + executable + "\"");
             if (argument.Length != 0)
             {
