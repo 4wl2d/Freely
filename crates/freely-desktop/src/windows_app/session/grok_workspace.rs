@@ -1,16 +1,22 @@
+mod native;
+
+use native::{ordinary_metadata, Directory};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::path::{Component, Path};
 use uuid::Uuid;
-use windows::Win32::Foundation::{FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_INFO, FILE_ID_INFO,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, GetProcessTimes};
@@ -26,14 +32,15 @@ pub(super) struct GrokCleanupFailed;
 pub(super) struct GrokWorkspace {
     proof: Receipt,
     receipt_file: File,
-    directory: File,
+    directory: Directory,
     root: WorkspaceRoot,
 }
 
 struct WorkspaceRoot {
+    #[cfg(test)]
     path: PathBuf,
-    _root: File,
-    _profile: Vec<File>,
+    directory: Directory,
+    _profile: Vec<Directory>,
 }
 
 #[derive(Default)]
@@ -72,16 +79,16 @@ impl GrokWorkspace {
         let root = WorkspaceRoot::open(profile, true)?;
         root.reclaim(None);
         let id = Uuid::new_v4();
-        let path = root.workspace(id);
-        fs::create_dir(&path)?;
-        let directory = open_directory(&path, false)?;
+        let directory = root
+            .directory
+            .create_directory(OsStr::new(&id.to_string()), false)?;
         let proof = Receipt {
             id,
-            directory: directory_identity(&directory)?,
+            directory: directory_identity(directory.file())?,
             panel: process_identity(unsafe { GetCurrentProcess() })?,
             uptime: unsafe { GetTickCount64() },
         };
-        let mut receipt_file = open_receipt(&root.receipt(id), true)?;
+        let mut receipt_file = open_receipt(&root.directory, &receipt_name(id), true)?;
         receipt_file.write_all(b"P")?;
         serde_json::to_writer(&mut receipt_file, &proof)?;
         // A child can receive this workspace only after its receipt is durable.
@@ -102,12 +109,12 @@ impl GrokWorkspace {
     pub(super) fn remove(self) -> Result<(), GrokCleanupFailed> {
         let Self {
             proof,
-            mut receipt_file,
+            receipt_file,
             directory,
             root,
         } = self;
         drop(directory);
-        root.remove_retired(&proof, &mut receipt_file, false)
+        root.remove_retired(&proof, receipt_file, false)
             .map_err(|_| {
                 tracing::warn!("Could not remove the temporary Grok Build meeting workspace.");
                 GrokCleanupFailed
@@ -126,29 +133,24 @@ pub(in crate::windows_app) fn reclaim(profile: &Path, retired_panel: Option<HAND
 impl GrokDataCleanup {
     /// The caller has validated the profile root and holds its owner lease.
     pub(in crate::windows_app) fn prepare(profile: &Path) -> io::Result<Self> {
-        let path = profile.join("GrokRuns");
-        match fs::symlink_metadata(&path) {
-            Ok(metadata)
-                if metadata.is_dir()
-                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 => {}
+        let root = match WorkspaceRoot::open(profile, false) {
+            Ok(root) => root,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
-            _ => return Err(invalid_workspace()),
-        }
-        let mut excluded = Vec::new();
-        for entry in fs::read_dir(path)? {
-            if let Some(id) = receipt_id(&entry?.file_name()) {
-                excluded.push(id);
-            }
-        }
+        };
+        let excluded: Vec<_> = root
+            .directory
+            .names()?
+            .into_iter()
+            .filter_map(|name| receipt_id(&name))
+            .collect();
         if excluded.is_empty() {
             return Ok(Self::default());
         }
-        let root = WorkspaceRoot::open(profile, false)?;
         let uptime = unsafe { GetTickCount64() };
         let mut records = Vec::new();
         for &id in &excluded {
-            let mut file = open_receipt(&root.receipt(id), false)?;
+            let mut file = open_receipt(&root.directory, &receipt_name(id), false)?;
             let (retired, receipt) = read_receipt(&mut file)?;
             if receipt.id != id || !receipt.can_reclaim(retired, uptime, None) {
                 return Err(invalid_workspace());
@@ -168,8 +170,8 @@ impl GrokDataCleanup {
 
     pub(in crate::windows_app) fn reclaim_retired(&mut self) {
         if let Some(root) = &self.root {
-            for (retired, receipt, file) in &mut self.records {
-                if root.remove_retired(receipt, file, *retired).is_err() {
+            for (retired, receipt, file) in self.records.drain(..) {
+                if root.remove_retired(&receipt, file, retired).is_err() {
                     tracing::warn!("Could not recover a retired Grok Build meeting workspace.");
                 }
             }
@@ -179,50 +181,61 @@ impl GrokDataCleanup {
 
 impl WorkspaceRoot {
     fn open(profile: &Path, create: bool) -> io::Result<Self> {
-        if !profile.is_absolute() {
+        if !profile.is_absolute()
+            || profile
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
             return Err(invalid_workspace());
         }
         let ancestors: Vec<_> = profile.ancestors().collect();
-        let profile_handles = ancestors
-            .into_iter()
-            .rev()
-            .map(|path| open_directory(path, false))
-            .collect::<io::Result<_>>()?;
-        let path = profile.join("GrokRuns");
-        if create {
-            match fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
+        let mut ancestors = ancestors.into_iter().rev();
+        let anchor = ancestors.next().ok_or_else(invalid_workspace)?;
+        let mut profile_handles = vec![Directory::open_anchor(anchor)?];
+        for ancestor in ancestors {
+            let parent = profile_handles.last().expect("the profile root is open");
+            let name = ancestor.file_name().ok_or_else(invalid_workspace)?;
+            profile_handles.push(parent.open_directory(name, false)?);
         }
+        let profile_directory = profile_handles
+            .last()
+            .expect("the profile directory is open");
+        let name = OsStr::new("GrokRuns");
+        let directory = if create {
+            profile_directory.create_directory(name, true)?
+        } else {
+            profile_directory.open_directory(name, false)?
+        };
         Ok(Self {
-            _root: open_directory(&path, false)?,
+            directory,
             _profile: profile_handles,
-            path,
+            #[cfg(test)]
+            path: profile.join(name),
         })
     }
 
+    #[cfg(test)]
     fn workspace(&self, id: Uuid) -> PathBuf {
         self.path.join(id.to_string())
     }
 
+    #[cfg(test)]
     fn receipt(&self, id: Uuid) -> PathBuf {
-        self.path.join(format!("{RECEIPT_PREFIX}{id}"))
+        self.path.join(receipt_name(id))
     }
 
     fn reclaim(&self, panel: Option<&ProcessIdentity>) {
-        let Ok(entries) = fs::read_dir(&self.path) else {
+        let Ok(names) = self.directory.names() else {
             return;
         };
         let uptime = unsafe { GetTickCount64() };
-        for entry in entries.flatten() {
-            let Some(id) = receipt_id(&entry.file_name()) else {
+        for name in names {
+            let Some(id) = receipt_id(&name) else {
                 continue;
             };
             // The creator holds an exclusive, non-inherited receipt handle
             // until its active workspace is retired or its process exits.
-            let Ok(mut file) = open_receipt(&entry.path(), false) else {
+            let Ok(mut file) = open_receipt(&self.directory, &name, false) else {
                 continue;
             };
             let Ok((retired, receipt)) = read_receipt(&mut file) else {
@@ -230,35 +243,35 @@ impl WorkspaceRoot {
             };
             if receipt.id == id
                 && receipt.can_reclaim(retired, uptime, panel)
-                && self.remove_retired(&receipt, &mut file, retired).is_err()
+                && self.remove_retired(&receipt, file, retired).is_err()
             {
                 tracing::warn!("Could not recover a retired Grok Build meeting workspace.");
             }
         }
     }
 
-    fn remove_retired(
-        &self,
-        receipt: &Receipt,
-        record: &mut File,
-        retired: bool,
-    ) -> io::Result<()> {
+    fn remove_retired(&self, receipt: &Receipt, mut record: File, retired: bool) -> io::Result<()> {
         if !retired {
-            mark_retired(record)?;
+            mark_retired(&mut record)?;
         }
-        let path = self.workspace(receipt.id);
-        match open_directory(&path, true) {
+        let name = receipt.id.to_string();
+        let workspace = match self.directory.open_directory(OsStr::new(&name), true) {
             Ok(directory) => {
-                if directory_identity(&directory)? != receipt.directory {
+                if directory_identity(directory.file())? != receipt.directory {
                     return Err(invalid_workspace());
                 }
-                remove_tree(&path, directory)?;
+                remove_tree(directory)?
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // An absent leaf offers no handle to guard against replacement.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
-        }
-        // Keep the external proof if deletion errors or is interrupted.
-        delete_by_handle(record)
+        };
+        // The exact workspace is delete-pending and its name remains occupied
+        // until this handle closes. Retire the external record under that pin.
+        delete_by_handle(&record)?;
+        drop(record);
+        drop(workspace);
+        Ok(())
     }
 }
 
@@ -269,21 +282,18 @@ impl Receipt {
     }
 }
 
-fn receipt_id(name: &std::ffi::OsStr) -> Option<Uuid> {
+fn receipt_name(id: Uuid) -> OsString {
+    OsString::from(format!("{RECEIPT_PREFIX}{id}"))
+}
+
+fn receipt_id(name: &OsStr) -> Option<Uuid> {
     let text = name.to_str()?.strip_prefix(RECEIPT_PREFIX)?;
     let id = Uuid::parse_str(text).ok()?;
     (id.get_version_num() == 4 && id.to_string() == text).then_some(id)
 }
 
-fn open_receipt(path: &Path, create: bool) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(create)
-        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
+fn open_receipt(root: &Directory, name: &OsStr, create: bool) -> io::Result<File> {
+    let file = root.open_receipt(name, create)?;
     if ordinary_metadata(&file)?.is_dir() {
         return Err(invalid_workspace());
     }
@@ -317,33 +327,6 @@ fn mark_retired(file: &mut File) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     file.write_all(b"R")?;
     file.sync_all()
-}
-
-fn open_directory(path: &Path, deleting: bool) -> io::Result<File> {
-    let file = open_entry(path, deleting)?;
-    if !ordinary_metadata(&file)?.is_dir() {
-        return Err(invalid_workspace());
-    }
-    Ok(file)
-}
-
-fn open_entry(path: &Path, deleting: bool) -> io::Result<File> {
-    let access = FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
-    let access = if deleting { access | DELETE } else { access };
-    // Pin the checked path without granting rename or deletion to another handle.
-    OpenOptions::new()
-        .access_mode(access.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .open(path)
-}
-
-fn ordinary_metadata(file: &File) -> io::Result<fs::Metadata> {
-    let metadata = file.metadata()?;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(invalid_workspace());
-    }
-    Ok(metadata)
 }
 
 fn directory_identity(file: &File) -> io::Result<DirectoryIdentity> {
@@ -383,24 +366,26 @@ fn process_identity(handle: HANDLE) -> io::Result<ProcessIdentity> {
     Ok(ProcessIdentity { pid, created })
 }
 
-fn remove_tree(path: &Path, directory: File) -> io::Result<()> {
-    let mut directories = vec![(fs::read_dir(path)?, directory)];
-    while let Some((entries, _)) = directories.last_mut() {
-        if let Some(entry) = entries.next() {
-            let path = entry?.path();
-            let child = open_entry(&path, true)?;
+fn remove_tree(directory: Directory) -> io::Result<Directory> {
+    let mut directories = vec![(directory.names()?.into_iter(), directory)];
+    loop {
+        let (names, directory) = directories.last_mut().expect("the directory is open");
+        if let Some(name) = names.next() {
+            let child = directory.open_for_deletion(&name)?;
             if ordinary_metadata(&child)?.is_dir() {
-                directories.push((fs::read_dir(path)?, child));
+                let child = Directory::from_file(child)?;
+                directories.push((child.names()?.into_iter(), child));
             } else {
                 delete_by_handle(&child)?;
             }
         } else {
-            let (entries, handle) = directories.pop().expect("the directory is open");
-            drop(entries);
-            delete_by_handle(&handle)?;
+            let (_, directory) = directories.pop().expect("the directory is open");
+            delete_by_handle(directory.file())?;
+            if directories.is_empty() {
+                return Ok(directory);
+            }
         }
     }
-    Ok(())
 }
 
 fn delete_by_handle(file: &File) -> io::Result<()> {

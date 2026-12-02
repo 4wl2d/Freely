@@ -52,12 +52,15 @@ tokio = { workspace = true, features = ["net"] }
 windows-core = "0.62"
 windows = { workspace = true, features = [
     "UI_ViewManagement",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Pipes",
