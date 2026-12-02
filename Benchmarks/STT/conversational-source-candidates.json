@@ -108,6 +108,92 @@
     "metadataBytes": 5037,
     "metadataSha256": "c5118393782ae5988165f6fb705ddbdb1ff1713a914b703336a6517be2c593e9",
     "callCount": 20,
-    "totalDurationSeconds": 10876.224
+    "totalDurationSeconds": 10876.224,
+    "publisherChannelRoles": {
+      "left": "caller",
+      "right": "callee"
+    },
+    "media": {
+      "ru_000001.mp3": {
+        "bytes": 6418220,
+        "lfsSha256": "d83967d4e62f9214eba0aab72c2d5aac4638c5b2b34ca619907b2101c2894d8f"
+      },
+      "ru_000002.mp3": {
+        "bytes": 2705324,
+        "lfsSha256": "89fa89a61b8564b6261498f4c1ee3cf8cc5982f122caa126ca9cae0a2a64415d"
+      },
+      "ru_000003.mp3": {
+        "bytes": 10551596,
+        "lfsSha256": "a1149d132ddca22a70de658cca59e609b4595df74855b074b2d1ed9cf6889d7f"
+      },
+      "ru_000004.mp3": {
+        "bytes": 3512876,
+        "lfsSha256": "52cd538d26671160492657e54b4cb70dc7f454e15cdd3dd01f679afd7a4b5d21"
+      },
+      "ru_000005.mp3": {
+        "bytes": 5707052,
+        "lfsSha256": "c86ceb01cef6337f2738d45fcca703ddc88c82bceab5be8195d7dbff0cad4a45"
+      },
+      "ru_000006.mp3": {
+        "bytes": 5755820,
+        "lfsSha256": "579b2c44aff45522a7a665c92c86ee0b797417fdbc73166f49214b791a12428f"
+      },
+      "ru_000007.mp3": {
+        "bytes": 3810476,
+        "lfsSha256": "c9b4d949b4fc3ad2becd516b0394ef14a15a7b39c8b190cf6d429534dd595170"
+      },
+      "ru_000008.mp3": {
+        "bytes": 10849580,
+        "lfsSha256": "591495fc0ecd605b3fa0336cc22f1299195de154b0628abb74ad6375c7a61ed1"
+      },
+      "ru_000009.mp3": {
+        "bytes": 9778220,
+        "lfsSha256": "1966945b3fd4c38460533a7c05a2e7f64d96343dd86d1a6e4a746799c3374a42"
+      },
+      "ru_000010.mp3": {
+        "bytes": 34065836,
+        "lfsSha256": "5561f59008a6df48f705217cccd0b7609a97dc22560d6d8a5698c368f5338415"
+      },
+      "ru_000011.mp3": {
+        "bytes": 10129964,
+        "lfsSha256": "b1aa350f145a96a3f6a03d8dab708bd89d3ebed62c971ed3ec34d24caad69481"
+      },
+      "ru_000012.mp3": {
+        "bytes": 6649388,
+        "lfsSha256": "411a28a502bd16069d5d3b64431074f1504f41c720f3e439562d7e6ffdaf815b"
+      },
+      "ru_000013.mp3": {
+        "bytes": 3202988,
+        "lfsSha256": "1f26c64336790dac354e1913183e8e8f8603feea4ee9a6fe78c2e2825d85aaf6"
+      },
+      "ru_000014.mp3": {
+        "bytes": 2462252,
+        "lfsSha256": "fd0b16ab3b13401fc8d3d03ffe50e02f72cc35d75b4e815f2a20ae3c053a68d1"
+      },
+      "ru_000015.mp3": {
+        "bytes": 8809388,
+        "lfsSha256": "04edb9ff4b5ff67cea9a54c0b7a22ca959db0a6230ce74fd7ad23585e55b0d99"
+      },
+      "ru_000016.mp3": {
+        "bytes": 12945068,
+        "lfsSha256": "734e6c14a4c46f41975ef2b35c7538d2efaf3fe57b4b889c6d1b416a0ece4a2f"
+      },
+      "ru_000017.mp3": {
+        "bytes": 3692588,
+        "lfsSha256": "2e0413e1165cb4321ff541579b57c9ed425ebc8a545b339dc1f9c86fa51dd015"
+      },
+      "ru_000018.mp3": {
+        "bytes": 7512236,
+        "lfsSha256": "2ce39189b329ccc048f008d1a0df235e6dc8a98d0a416c8f94d6c50ee44816b3"
+      },
+      "ru_000019.mp3": {
+        "bytes": 18608684,
+        "lfsSha256": "380486e00997f8341167525b2e8d6fd26225c02e1c0d171bff88021d3cde4067"
+      },
+      "ru_000020.mp3": {
+        "bytes": 6860588,
+        "lfsSha256": "fbf85f3dde6ce25b1ca92e59d06a0d44577c53db9ca2b80f57fe7e2c0740cdaa"
+      }
+    }
   }
 }

@@ -68,7 +68,15 @@ The [candidate manifest](conversational-source-candidates.json) pins 12 Russian 
 
 Archive recording 1532 is a 74-minute, three-person interview whose speaker-labelled publisher transcript records a switch from English to Russian inside a turn. It is a candidate for mixed dialogue annotation. The recording carries CC0. Use the linked publisher transcript to locate passages, and produce independent time-aligned annotations from the licensed audio. The audio license applies to the Commons media file. The source does not establish mixed speech from ten speakers, 100 eligible questions, or word timing. [Licensed media](https://commons.wikimedia.org/wiki/File:John_Bowlt_Nicoletta_Misler_video.ogv) · [Publisher transcript, page 2](https://oralhistory.ru/talks/orh-1532.pdf#page=2)
 
-The manifest also pins 5,037 bytes of DataHive metadata. The file contains 20 call rows, all tagged Russian, totaling 10,876.224 seconds. There are no speaker IDs or transcripts. The publisher reports 17 unique speakers across the calls, but the released fields cannot link an individual's voice or questions across recordings. [Publisher dataset card](https://huggingface.co/datasets/datahiveai/russian-conversations-sample) · [Pinned metadata](https://huggingface.co/datasets/datahiveai/russian-conversations-sample/blob/1d22534f5a9ef4a377bc42faeb456d456ce29850/preview/metadata.jsonl)
+The manifest pins 5,037 bytes of DataHive metadata and the publisher's LFS SHA-256 and byte count for each of the 20 MP3s. Every call is tagged Russian. Their published durations total 10,876.224 seconds. The publisher reports 17 unique speakers across the calls. The published rows contain no per-call speaker IDs, transcripts, or timings for utterances. [Publisher dataset card](https://huggingface.co/datasets/datahiveai/russian-conversations-sample) · [Pinned metadata and media tree](https://huggingface.co/datasets/datahiveai/russian-conversations-sample/tree/1d22534f5a9ef4a377bc42faeb456d456ce29850/preview)
+
+```sh
+kb run project-script -- script-benchmarks-stt-run datahive-review \
+  --metadata /absolute/path/to/metadata.jsonl \
+  --output /absolute/path/to/datahive-review.json
+```
+
+The command reads the pinned JSONL and creates a new review index without opening the MP3s. The index covers the published duration in 189 contiguous listening windows of up to 60 seconds. Call-local left and right channel IDs identify 40 review slots with the publisher's caller and callee roles. Each slot has an empty speaker ID. Establish identities across calls before counting distinct speakers. Listen to the verified audio to record actual durations, acoustic conditions, questions, and negative intervals. The unreviewed index carries no assistance labels.
 
 Keep the recordings and working transcripts outside Git. Verify the selected media, compute SHA-256 for the original files and replay clips, then freeze speaker codes, word timings, and the continuously reviewed assistance labels. No question-speaker counts or assistance metrics are assigned to these candidates yet.
 
