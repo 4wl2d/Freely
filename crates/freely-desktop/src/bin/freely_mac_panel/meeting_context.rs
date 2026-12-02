@@ -1,4 +1,5 @@
 use super::PanelView;
+use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::PROFILE_ROW_HEIGHT;
 use crate::native::meeting_context_editor::{INSTRUCTIONS_HEIGHT, INSTRUCTIONS_LABEL_HEIGHT};
 use crate::native::NativePanel;
@@ -438,7 +439,7 @@ pub(super) fn render(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_3()
+        .gap(px(PANEL_GAP))
         .child(
             div()
                 .id("meeting-context-presets")
@@ -446,7 +447,7 @@ pub(super) fn render(
                 .flex_none()
                 .min_w_0()
                 .gap_2()
-                .h(px(PROFILE_ROW_HEIGHT))
+                .h(scaled_length(PROFILE_ROW_HEIGHT))
                 .overflow_x_scroll()
                 .items_center()
                 .children(Preset::ALL.into_iter().map(|preset| {
@@ -472,7 +473,7 @@ pub(super) fn render(
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(INSTRUCTIONS_LABEL_HEIGHT))
+                    .h(scaled_length(INSTRUCTIONS_LABEL_HEIGHT))
                     .child(if editable {
                         control(
                             "focus-meeting-instructions",
@@ -562,13 +563,13 @@ fn render_notes(draft: &NotesDraft, language: MeetingLanguage, cx: &Context<Pane
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_3()
+        .gap(px(PANEL_GAP))
         .child(
             div()
                 .flex()
                 .flex_none()
                 .gap_2()
-                .h(px(PROFILE_ROW_HEIGHT))
+                .h(scaled_length(PROFILE_ROW_HEIGHT))
                 .items_center()
                 .children(
                     [MeetingNoteField::Notes, MeetingNoteField::PinnedFacts].map(|field| {
@@ -587,7 +588,7 @@ fn render_notes(draft: &NotesDraft, language: MeetingLanguage, cx: &Context<Pane
                 .flex()
                 .flex_none()
                 .items_center()
-                .h(px(INSTRUCTIONS_LABEL_HEIGHT))
+                .h(scaled_length(INSTRUCTIONS_LABEL_HEIGHT))
                 .child(control(
                     "focus-meeting-notes",
                     tr("Edit text", "Редактировать текст"),

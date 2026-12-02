@@ -23,6 +23,12 @@ For the macOS upgrade test, use the public 0.2.0 preview ARM64 ZIP in a disposab
 
 Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
 
+## Verify text size on macOS
+
+In meeting preparation, open **Appearance and shortcuts** and choose a **Text size** from 100% through 200%. Freely saves this choice to its Desktop profile. The control applies to the GPUI panel and its AppKit input fields. Apple exposes a preferred reading size in Accessibility settings for the desktop, sidebars and listed apps. The public AppKit interface provides styled fonts and display accessibility notifications. Freely uses its own saved percentage. [Apple Mac Help](https://support.apple.com/guide/mac-help/mchld786f2cd/mac) · [AppKit display options](https://developer.apple.com/documentation/appkit/nsworkspace/accessibilitydisplayoptionsdidchangenotification)
+
+On macOS 15 and the current macOS candidate, use the keyboard and VoiceOver to change to 200%. Verify the selected size after Hide and a full relaunch. In EN and RU, scroll through setup, capture controls, answer and transcript, and check native field alignment, sustained typing and retained selection. Verify the draft at the same scroll position after reopening. The 520 × 360 minimum window still needs a larger frame for the longest provider forms at 200%, including Google Cloud Speech's four pinned AppKit rows. Record minimum-window and resized-window results separately.
+
 ## Remove Desktop data before uninstalling
 
 To clear the Freely Desktop profile, exit Freely and run the installed executable with `--clear-desktop-data` as the user who owns the profile. This action removes Desktop settings, managed models and stored connections. Save new meeting exports in regular folders outside the managed model and temporary workspaces so they survive model replacement.

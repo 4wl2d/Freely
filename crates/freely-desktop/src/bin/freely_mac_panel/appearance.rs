@@ -17,6 +17,14 @@ use std::ptr::NonNull;
 use tokio::sync::mpsc::UnboundedSender;
 
 const PREVIEW_OPACITY: f64 = 217.0 / 255.0;
+pub(super) const PANEL_INSET: f32 = 16.0;
+pub(super) const PANEL_GAP: f32 = 12.0;
+pub(super) const HEADER_HEIGHT: f32 = 26.0;
+pub(super) const DEFAULT_REM: f32 = 16.0;
+
+pub(super) fn scaled_length(points: f32) -> gpui::Rems {
+    gpui::rems(points / DEFAULT_REM)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Appearance {

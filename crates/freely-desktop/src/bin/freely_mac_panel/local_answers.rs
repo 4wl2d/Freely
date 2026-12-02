@@ -1,3 +1,4 @@
+use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::view::PanelView;
@@ -410,7 +411,7 @@ pub(super) fn render(
         .as_ref()
         .map_or(0, |catalog| catalog.models.len());
     let has_next_page = (local.page + 1) * CATALOG_PAGE_SIZE < model_count;
-    div().flex().flex_col().flex_1().min_h_0().gap_3().tab_group()
+    div().flex().flex_col().flex_1().min_h_0().gap(px(PANEL_GAP)).tab_group()
         .on_key_down(|event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;
             if key.key == "tab" && !key.modifiers.platform && !key.modifiers.alt && !key.modifiers.control {
@@ -418,20 +419,20 @@ pub(super) fn render(
                 cx.stop_propagation();
             }
         })
-        .child(div().flex().h(px(PROFILE_ROW_HEIGHT)).items_center().gap_2()
+        .child(div().flex().flex_none().h(scaled_length(PROFILE_ROW_HEIGHT)).items_center().gap_2()
             .children(PROFILES.into_iter().enumerate().map(|(index, profile)| {
                 option(("local-answer-profile", index), profile_name(profile), local.profile == profile)
                     .on_click(message(Action::Profile(profile)))
             })))
         .child(
             div()
-                .h(px(ENDPOINT_FIELD_HEIGHT))
+                .h(scaled_length(ENDPOINT_FIELD_HEIGHT))
                 .flex_none()
                 .flex()
                 .items_center()
                 .child(
                     option("local-answer-address", tr("Server address", "Адрес сервера"), false)
-                        .w(px(ENDPOINT_LABEL_WIDTH - 8.0))
+                        .w(scaled_length(ENDPOINT_LABEL_WIDTH - 8.0))
                         .on_click(message(Action::FocusEndpoint)),
                 ),
         )

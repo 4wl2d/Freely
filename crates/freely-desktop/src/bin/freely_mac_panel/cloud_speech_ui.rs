@@ -1,4 +1,5 @@
 use super::PanelView;
+use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
@@ -903,7 +904,7 @@ fn keyboard_panel() -> Div {
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_3()
+        .gap(px(PANEL_GAP))
         .tab_group()
         .on_key_down(|event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;
@@ -956,7 +957,7 @@ pub(super) fn render(
         .is_some_and(|provider| Provider::REGIONAL_PROVIDERS.contains(&provider));
     // Keep the AppKit field frames in NativePanel aligned with these rows.
     keyboard_panel()
-        .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2().children(
+        .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(scaled_length(PROFILE_ROW_HEIGHT)).gap_2().children(
             options.map(|(id, label, provider)| {
                 control(id, label, view.provider == provider, Action::Select(provider), cx).flex_none()
             }),
@@ -964,7 +965,7 @@ pub(super) fn render(
         .when_some(view.provider, |body, provider| {
             body.when(provider != Provider::AzureFast, |body| body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx)))
                 .when(provider == Provider::AzureFast, |body| body.child(
-                    div().flex().flex_none().h(px(ENDPOINT_FIELD_HEIGHT)).items_center().text_sm()
+                    div().flex().flex_none().h(scaled_length(ENDPOINT_FIELD_HEIGHT)).items_center().text_sm()
                         .child(tr("Model managed by Azure", "Модель под управлением Azure"))
                 ))
                 .when(!custom, |body| body.child(native_row("speech-key-focus", credential_label(provider, language), Action::FocusKey, cx)))
@@ -1077,7 +1078,7 @@ fn authentication_row(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(ENDPOINT_FIELD_HEIGHT))
+        .h(scaled_length(ENDPOINT_FIELD_HEIGHT))
         .gap_1()
         .text_sm()
         .child(control(
@@ -1186,10 +1187,10 @@ fn native_row(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(ENDPOINT_FIELD_HEIGHT))
+        .h(scaled_length(ENDPOINT_FIELD_HEIGHT))
         .child(
             control(id, label, false, action, cx)
-                .w(px(ENDPOINT_LABEL_WIDTH - 8.0))
+                .w(scaled_length(ENDPOINT_LABEL_WIDTH - 8.0))
                 .text_sm(),
         )
 }

@@ -22,7 +22,7 @@ use super::native::meeting_accessibility::{
 };
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
-use crate::appearance::colors;
+use crate::appearance::{colors, scaled_length, HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
 use crate::welcome;
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
@@ -33,7 +33,7 @@ use freely_mac_host::protocol::{
     AnswerGenerationId, AnswerRetry, AnswerRouteSelection, AudioSourceActivity, ExportDocument,
     HintShortcutAvailability, HintShortcutState, MeetingContextSettings, MeetingLanguage,
     MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase, PresentationStatus,
-    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TranscriptExport,
+    Route, ScreenContextRoute, SessionSnapshot, ShellAction, TextSizeError, TranscriptExport,
     TranscriptExportError, TranscriptExportFormat,
 };
 use freely_mac_host::protocol::{
@@ -41,7 +41,8 @@ use freely_mac_host::protocol::{
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
-    GrokBuildAnswerSettings, LocalAnswerSettings,
+    GrokBuildAnswerSettings, LocalAnswerSettings, DEFAULT_TEXT_SIZE_PERCENT,
+    TEXT_SIZE_PERCENT_CHOICES,
 };
 use gpui::{
     div, point, prelude::*, px, rgb, App, ClickEvent, Context, Div, KeyDownEvent, Render,
@@ -84,6 +85,22 @@ pub(super) struct PanelOpacitySettings {
     pub(super) error: Option<PanelOpacityError>,
 }
 
+pub(super) struct TextSizeSettings {
+    pub(super) saved: u8,
+    pub(super) saving: bool,
+    pub(super) error: Option<TextSizeError>,
+}
+
+impl Default for TextSizeSettings {
+    fn default() -> Self {
+        Self {
+            saved: DEFAULT_TEXT_SIZE_PERCENT,
+            saving: false,
+            error: None,
+        }
+    }
+}
+
 pub struct PanelView {
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub route: Route,
@@ -99,6 +116,7 @@ pub struct PanelView {
     pub(super) cloud_speech: CloudSpeechPanel,
     pub(super) hint_shortcut: HintShortcutPanel,
     pub(super) panel_opacity: PanelOpacitySettings,
+    pub(super) text_size: TextSizeSettings,
     pub(super) meeting_context: MeetingContextPanel,
     pub(super) update_notice: Option<UpdateNotice>,
     pub(super) screen_picker: ScreenPicker,
@@ -142,6 +160,7 @@ impl PanelView {
             cloud_speech: CloudSpeechPanel::new(connections.cloud_speech),
             hint_shortcut: HintShortcutPanel::new(hint_shortcut),
             panel_opacity: PanelOpacitySettings::default(),
+            text_size: TextSizeSettings::default(),
             meeting_context: MeetingContextPanel::new(meeting_context),
             update_notice: None,
             screen_picker: ScreenPicker::default(),
@@ -158,6 +177,37 @@ impl PanelView {
 
     pub(super) fn plan_settings_open(&self) -> bool {
         self.chatgpt_settings.open || self.grok_build_settings.open
+    }
+
+    pub(super) fn choose_text_size(&mut self, selected: u8) -> Option<u8> {
+        let settings = &mut self.text_size;
+        if self.session_running
+            || !self.hint_shortcut.open
+            || settings.saving
+            || settings.error == Some(TextSizeError::ReloadRequired)
+            || selected == settings.saved
+            || !TEXT_SIZE_PERCENT_CHOICES.contains(&selected)
+        {
+            return None;
+        }
+        settings.saving = true;
+        settings.error = None;
+        Some(settings.saved)
+    }
+
+    pub(super) fn uses_large_text(&self) -> bool {
+        self.text_size.saved > DEFAULT_TEXT_SIZE_PERCENT
+    }
+
+    pub(super) fn set_appearance_settings_open(&mut self, open: bool) -> bool {
+        if self.session_running || self.hint_shortcut.open == open {
+            return false;
+        }
+        if (open && !self.can_open_plan_settings()) || (!open && self.text_size.saving) {
+            return false;
+        }
+        self.hint_shortcut.open = open;
+        true
     }
 
     pub(super) fn can_open_plan_settings(&self) -> bool {
@@ -773,10 +823,15 @@ impl Render for PanelView {
             // used by the native inputs above the GPUI content.
             div()
                 .size_full()
-                .p_2()
+                .p(px(PANEL_INSET / 2.0))
                 .rounded(px(12.0))
                 .bg(colors.panel_fill())
-                .child(panel.p_2().min_h_0().bg(rgb(colors.panel)))
+                .child(
+                    panel
+                        .p(px(PANEL_INSET / 2.0))
+                        .min_h_0()
+                        .bg(rgb(colors.panel)),
+                )
         } else {
             panel.bg(colors.panel_fill())
         }
@@ -792,6 +847,7 @@ impl PanelView {
                 prep.choices.interface_language
             });
         let tr = |english, russian| text(language, english, russian);
+        let large_text = self.uses_large_text();
         let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
         let screen_open = self.screen_picker.is_open();
         let presentation_status = self.presentation_status();
@@ -858,7 +914,7 @@ impl PanelView {
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(26.0))
+            .h(scaled_length(HEADER_HEIGHT))
             .child(div().text_lg().child("Freely"))
             .child(
                 div()
@@ -943,23 +999,17 @@ impl PanelView {
                     && answer_settings.is_none()
                     && api_settings.is_none(),
                 |header| {
-                    header.child(
-                        button(
-                            "hint-shortcut-settings",
-                            tr("Appearance and shortcuts", "Вид и клавиши"),
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if view
-                                .preparation
-                                .as_ref()
-                                .is_some_and(|prep| !prep.submitting)
-                            {
-                                view.hint_shortcut.open = true;
-                                cx.notify();
-                            }
-                        })),
-                    )
+                    header.child(hint_shortcut::appearance_button(
+                        "hint-shortcut-settings",
+                        if large_text {
+                            tr("Appearance", "Вид")
+                        } else {
+                            tr("Appearance and shortcuts", "Вид и клавиши")
+                        },
+                        true,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
                 },
             )
             .when(
@@ -997,8 +1047,8 @@ impl PanelView {
             .flex_col()
             .size_full()
             .rounded(px(12.0))
-            .p_4()
-            .gap_3()
+            .p(px(PANEL_INSET))
+            .gap(px(PANEL_GAP))
             .text_color(rgb(colors().foreground))
             .tab_group()
             .on_key_down(|event: &KeyDownEvent, window, cx| {
@@ -1017,16 +1067,19 @@ impl PanelView {
                 }
             })
             .child(header)
-            .when(self.diagnostics_owner().is_some(), |panel| {
-                panel.child(self.diagnostics_controls(language, cx))
-            });
+            .when(
+                !self.session_running && self.diagnostics_owner().is_some(),
+                |panel| panel.child(self.diagnostics_controls(language, cx)),
+            );
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
             if let Some(state) = self.hint_shortcut.state.filter(|_| self.hint_shortcut.open) {
                 return panel.child(hint_shortcut::render(
                     &self.hint_shortcut,
                     state,
                     &self.panel_opacity,
+                    &self.text_size,
                     language,
+                    accessibility.as_ref(),
                     cx,
                 ));
             }
@@ -1233,6 +1286,11 @@ impl PanelView {
                 MeetingQuickAction::Summary,
             ),
         ];
+        let scroll = if screen_open {
+            &self.screen_picker.scroll
+        } else {
+            &self.scroll
+        };
         let body = div()
             .id(if screen_open {
                 "screen-context-content"
@@ -1241,15 +1299,14 @@ impl PanelView {
             })
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
             .gap_2()
             .p_2()
-            .overflow_y_scroll()
-            .track_scroll(if screen_open {
-                &self.screen_picker.scroll
-            } else {
-                &self.scroll
+            .when(large_text, |body| body.flex_none())
+            .when(!large_text, |body| {
+                body.flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
             });
         let body = if screen_open {
             body.child(screen_context::render(&self.screen_picker, language, cx))
@@ -1355,14 +1412,19 @@ impl PanelView {
             }
         };
 
-        panel
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(EDITOR_HEIGHT as f32))
-                    .rounded(px(8.0))
-                    .bg(rgb(colors().editor)),
-            )
+        let session_content = div()
+            .id("meeting-controls-and-content")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(PANEL_GAP))
+            .when(large_text, |content| {
+                content.overflow_y_scroll().track_scroll(scroll)
+            })
+            .when(self.diagnostics_owner().is_some(), |content| {
+                content.child(self.diagnostics_controls(language, cx))
+            })
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,
@@ -1392,7 +1454,16 @@ impl PanelView {
                         .child(error.to_string()),
                 )
             })
-            .child(body)
+            .child(body);
+        panel
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(EDITOR_HEIGHT as f32))
+                    .rounded(px(8.0))
+                    .bg(rgb(colors().editor)),
+            )
+            .child(session_content)
     }
 }
 

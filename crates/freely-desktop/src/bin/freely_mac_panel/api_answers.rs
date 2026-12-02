@@ -1,3 +1,5 @@
+use crate::appearance::{scaled_length, PANEL_GAP};
+use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::view::PanelView;
@@ -529,7 +531,11 @@ pub(super) fn render(
             let _ = view.send.send(Message::ApiAnswer(action));
         })
     };
-    let mut choices = div().flex().flex_none().gap_2().h(px(28.0));
+    let mut choices = div()
+        .flex()
+        .flex_none()
+        .gap_2()
+        .h(scaled_length(PROFILE_ROW_HEIGHT));
     if !matches!(api.status, Status::Saving(_)) {
         choices = choices.child(
             option("api-answer-back", tr("Back", "Назад"), false).on_click(action(Action::Back)),
@@ -553,17 +559,22 @@ pub(super) fn render(
                 }
             })),
     );
-    let key_row = div().flex().flex_none().h(px(30.0)).items_center().child(
-        option("focus-api-key", tr("API key", "Ключ API"), false)
-            .w(px(142.0))
-            .on_click(action(Action::FocusKey)),
-    );
+    let key_row = div()
+        .flex()
+        .flex_none()
+        .h(scaled_length(ENDPOINT_FIELD_HEIGHT))
+        .items_center()
+        .child(
+            option("focus-api-key", tr("API key", "Ключ API"), false)
+                .w(scaled_length(ENDPOINT_LABEL_WIDTH))
+                .on_click(action(Action::FocusKey)),
+        );
     let mut body = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_3()
+        .gap(px(PANEL_GAP))
         .tab_group()
         .on_key_down(|event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;

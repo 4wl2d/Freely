@@ -6,7 +6,7 @@ use super::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
 use super::view::custom_answers::{self, Action as CustomAnswerAction};
 use super::view::grok_build_settings::{self, Action as GrokBuildSettingsAction};
 use super::view::meeting_context::{self, Action as MeetingContextAction};
-use crate::appearance::colors;
+use crate::appearance::{colors, scaled_length};
 use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
 use crate::run::Message;
 use crate::welcome::SetupPage;
@@ -270,10 +270,11 @@ pub(super) fn render(
     view: &PanelView,
     accessibility: Option<&AccessibilityFrame>,
     cx: &mut Context<PanelView>,
-) -> Div {
+) -> Stateful<Div> {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
     let title = tr("Prepare your meeting", "Подготовка к встрече");
+    let large_text = view.uses_large_text();
     let language_choice = |language, label| {
         let id = match language {
             MeetingLanguage::English => "setup-english",
@@ -283,10 +284,12 @@ pub(super) fn render(
     };
 
     div()
+        .id("meeting-preparation")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
+        .when(large_text, |body| body.overflow_y_scroll())
         .tab_group()
         .on_key_down(|event: &KeyDownEvent, window, cx| {
             let key = &event.keystroke;
@@ -386,9 +389,8 @@ pub(super) fn render(
                 .id("preparation-sources")
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
+                .when(large_text, |body| body.flex_none())
+                .when(!large_text, |body| body.flex_1().min_h_0().overflow_y_scroll())
                 .gap_3()
                 .when(view.cloud_speech.saved.is_none(), |body| {
                     body.child(local_speech_options(prep, cx))
@@ -396,7 +398,10 @@ pub(super) fn render(
                 .when_some(prep.model.as_ref().filter(|_| view.cloud_speech.saved.is_none()), |body, model| {
                     body.child(model_options(model, language, view, prep.local_speech_busy()))
                 })
-                .child(div().flex().gap_3().child(microphone_options(prep, cx)).child(system_options(prep, cx))),
+                .child(div().flex().gap_3()
+                    .when(large_text, |sources| sources.flex_col())
+                    .child(microphone_options(prep, cx))
+                    .child(system_options(prep, cx))),
         )
         .when_some(view.session.error.as_ref(), |body, error| {
             body.child(div().text_sm().text_color(rgb(colors().danger)).child(error.clone()))
@@ -962,7 +967,7 @@ pub(super) fn option(
         .tab_index(0)
         .flex()
         .items_center()
-        .min_h(px(26.0))
+        .min_h(scaled_length(26.0))
         .px_2()
         .rounded(px(5.0))
         .cursor_pointer()

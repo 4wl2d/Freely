@@ -1,4 +1,5 @@
 use super::PanelView;
+use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::native::NativePanel;
 use crate::preparation::{activates_model_control, option, text};
@@ -711,10 +712,10 @@ fn field_row(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(ENDPOINT_FIELD_HEIGHT))
+        .h(scaled_length(ENDPOINT_FIELD_HEIGHT))
         .child(
             control(id, label, false, action, cx)
-                .w(px(ENDPOINT_LABEL_WIDTH - 8.0))
+                .w(scaled_length(ENDPOINT_LABEL_WIDTH - 8.0))
                 .text_sm(),
         )
 }
@@ -729,16 +730,16 @@ pub(super) fn render(
     }
     let tr = |english, russian| text(language, english, russian);
     let editable = !panel.busy() && !panel.needs_reload();
-    div().flex().flex_col().flex_1().min_h_0().gap_3()
+    div().flex().flex_col().flex_1().min_h_0().gap(px(PANEL_GAP))
         // These rows match the AppKit fields shared with cloud speech.
-        .child(div().flex().flex_none().items_center().h(px(PROFILE_ROW_HEIGHT)).gap_2()
+        .child(div().flex().flex_none().items_center().h(scaled_length(PROFILE_ROW_HEIGHT)).gap_2()
             .child(control("custom-answer-api-key", tr("API key", "Ключ API"), panel.authentication == Some(Authentication::ApiKey), Action::SetAuthentication(Authentication::ApiKey), cx))
             .child(control("custom-answer-no-key", tr("No key", "Без ключа"), panel.authentication == Some(Authentication::NoKey), Action::SetAuthentication(Authentication::NoKey), cx)))
         .child(field_row(tr("Exact model ID", "Точный ID модели"), "custom-answer-model-field", Action::FocusModel, cx))
         .child(if panel.authentication == Some(Authentication::ApiKey) {
             field_row(tr("API key", "Ключ API"), "custom-answer-key-field", Action::SetAuthentication(Authentication::ApiKey), cx)
         } else {
-            div().flex_none().h(px(ENDPOINT_FIELD_HEIGHT))
+            div().flex_none().h(scaled_length(ENDPOINT_FIELD_HEIGHT))
         })
         .child(field_row(tr("Server address", "Адрес сервера"), "custom-answer-address-field", Action::FocusAddress, cx))
         .child(div().id("custom-answer-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()

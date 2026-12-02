@@ -41,9 +41,16 @@ pub(crate) enum Target {
     WelcomeEnglish,
     WelcomeRussian,
     StartPrepared,
+    OpenAppearance,
+    CloseAppearance,
+    TextSize100,
+    TextSize125,
+    TextSize150,
+    TextSize175,
+    TextSize200,
 }
 
-const NODE_COUNT: usize = Target::StartPrepared as usize + 1;
+const NODE_COUNT: usize = Target::TextSize200 as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -71,6 +78,13 @@ impl Target {
         Self::WelcomeEnglish,
         Self::WelcomeRussian,
         Self::StartPrepared,
+        Self::OpenAppearance,
+        Self::CloseAppearance,
+        Self::TextSize100,
+        Self::TextSize125,
+        Self::TextSize150,
+        Self::TextSize175,
+        Self::TextSize200,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -109,6 +123,13 @@ impl Target {
             Self::WelcomeEnglish => "freely-welcome-english",
             Self::WelcomeRussian => "freely-welcome-russian",
             Self::StartPrepared => "freely-preparation-start",
+            Self::OpenAppearance => "freely-open-appearance",
+            Self::CloseAppearance => "freely-close-appearance",
+            Self::TextSize100 => "freely-text-size-100",
+            Self::TextSize125 => "freely-text-size-125",
+            Self::TextSize150 => "freely-text-size-150",
+            Self::TextSize175 => "freely-text-size-175",
+            Self::TextSize200 => "freely-text-size-200",
         }
     }
 
@@ -162,6 +183,8 @@ enum Press {
     Answer(AnswerControl),
     Welcome(welcome::Action),
     StartPrepared,
+    Appearance(bool),
+    TextSize(u8),
 }
 
 impl Press {
@@ -171,6 +194,8 @@ impl Press {
             Self::Answer(action) => action.message(),
             Self::Welcome(action) => Message::Welcome(action),
             Self::StartPrepared => Message::RequestStartPrepared,
+            Self::Appearance(open) => Message::SetAppearanceSettingsOpen(open),
+            Self::TextSize(percent) => Message::ChooseTextSize(percent),
         }
     }
 }
@@ -411,6 +436,39 @@ impl Frame {
             None,
             Some(Press::StartPrepared),
         )
+    }
+
+    pub(crate) fn appearance_marker(
+        &self,
+        label: &'static str,
+        open: bool,
+    ) -> impl IntoElement + use<> {
+        self.sample(
+            if open {
+                Target::OpenAppearance
+            } else {
+                Target::CloseAppearance
+            },
+            label.to_owned(),
+            None,
+            Some(Press::Appearance(open)),
+        )
+    }
+
+    pub(crate) fn text_size_marker(
+        &self,
+        index: usize,
+        label: String,
+        percent: u8,
+    ) -> impl IntoElement + use<> {
+        let targets = [
+            Target::TextSize100,
+            Target::TextSize125,
+            Target::TextSize150,
+            Target::TextSize175,
+            Target::TextSize200,
+        ];
+        self.sample(targets[index], label, None, Some(Press::TextSize(percent)))
     }
 
     fn sample(

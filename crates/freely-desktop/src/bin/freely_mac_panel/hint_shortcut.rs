@@ -1,11 +1,13 @@
-use super::{preparation, PanelOpacitySettings, PanelView};
+use super::{preparation, PanelOpacitySettings, PanelView, TextSizeSettings};
 use crate::appearance::colors;
+use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
 use crate::Message;
 use freely_mac_host::protocol::{
     HintShortcutAvailability, HintShortcutError, HintShortcutState, MeetingLanguage,
-    PanelOpacityError, HINT_SHORTCUT_CHOICES, PANEL_OPACITY_CHOICES,
+    PanelOpacityError, TextSizeError, HINT_SHORTCUT_CHOICES, PANEL_OPACITY_CHOICES,
 };
-use gpui::{div, prelude::*, rgb, Context, Div};
+use freely_storage::TEXT_SIZE_PERCENT_CHOICES;
+use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful};
 
 pub(crate) struct HintShortcutPanel {
     pub(crate) state: Option<HintShortcutState>,
@@ -35,13 +37,38 @@ impl HintShortcutPanel {
     }
 }
 
+pub(super) fn appearance_button(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    accessibility: Option<&AccessibilityFrame>,
+    cx: &Context<PanelView>,
+) -> Stateful<Div> {
+    preparation::option(id, label, false)
+        .on_click(cx.listener(move |view, _, _, _| {
+            let _ = view.send.send(Message::SetAppearanceSettingsOpen(open));
+        }))
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+            if !event.is_held && preparation::activates_model_control(event) {
+                cx.stop_propagation();
+                let _ = view.send.send(Message::SetAppearanceSettingsOpen(open));
+            }
+        }))
+        .relative()
+        .when_some(accessibility, |button, accessibility| {
+            button.child(accessibility.appearance_marker(label, open))
+        })
+}
+
 pub(super) fn render(
     settings: &HintShortcutPanel,
     state: HintShortcutState,
     opacity: &PanelOpacitySettings,
+    text_size: &TextSizeSettings,
     language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
-) -> Div {
+) -> Stateful<Div> {
     let tr = |english, russian| preparation::text(language, english, russian);
     let status = match state.availability {
         HintShortcutAvailability::Available => tr(
@@ -62,14 +89,19 @@ pub(super) fn render(
         ),
     };
     div()
+        .id("appearance-and-shortcuts")
         .flex()
         .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
         .gap_3()
         .child(
             div()
                 .text_xl()
                 .child(tr("Appearance and shortcuts", "Вид и клавиши")),
         )
+        .child(render_text_size(text_size, language, accessibility, cx))
         .when_some(opacity.saved, |panel, saved| {
             panel.child(render_opacity(opacity, saved, language, cx))
         })
@@ -159,14 +191,91 @@ pub(super) fn render(
                     .child(message),
             )
         })
-        .child(div().flex().child(
-            preparation::option("hint-shortcut-back", tr("Back", "Назад"), false).on_click(
-                cx.listener(|view, _, _, cx| {
-                    view.hint_shortcut.open = false;
-                    cx.notify();
-                }),
+        .child(div().flex().child(appearance_button(
+            "hint-shortcut-back",
+            tr("Back", "Назад"),
+            false,
+            accessibility,
+            cx,
+        )))
+}
+
+fn render_text_size(
+    settings: &TextSizeSettings,
+    language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |english, russian| preparation::text(language, english, russian);
+    let title = tr("Text size", "Размер текста");
+    let status = settings.error.map(|error| match error {
+        TextSizeError::InvalidSelection => {
+            tr("Choose a size from the list.", "Выберите размер из списка.")
+        }
+        TextSizeError::Busy => tr(
+            "Try again from meeting preparation.",
+            "Повторите из подготовки к встрече.",
+        ),
+        TextSizeError::SaveFailed => tr(
+            "Could not save the text size. Try again.",
+            "Не удалось сохранить размер текста. Повторите попытку.",
+        ),
+        TextSizeError::ReloadRequired => tr(
+            "Hide and reopen Freely to load the saved text size.",
+            "Скройте и снова откройте Freely, чтобы перечитать размер текста.",
+        ),
+    });
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(
+            div().flex().flex_wrap().gap_2().children(
+                TEXT_SIZE_PERCENT_CHOICES
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        let label = format!("{choice}%");
+                        let selected = settings.saved == choice;
+                        let accessible_label = if selected {
+                            format!("{title} · {label} · {}", tr("Selected", "Выбрано"))
+                        } else {
+                            format!("{title} · {label}")
+                        };
+                        preparation::option(("text-size-choice", index), label, selected)
+                            .on_click(cx.listener(move |view, _, _, _| {
+                                let _ = view.send.send(Message::ChooseTextSize(choice));
+                            }))
+                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                                if !event.is_held && preparation::activates_model_control(event) {
+                                    cx.stop_propagation();
+                                    let _ = view.send.send(Message::ChooseTextSize(choice));
+                                }
+                            }))
+                            .relative()
+                            .when_some(accessibility, |button, accessibility| {
+                                button.child(accessibility.text_size_marker(
+                                    index,
+                                    accessible_label,
+                                    choice,
+                                ))
+                            })
+                    }),
             ),
-        ))
+        )
+        .when(settings.saving, |section| {
+            section.child(div().text_sm().child(tr("Saving…", "Сохраняем…")))
+        })
+        .when_some(status, |section, status| {
+            section.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(colors().danger))
+                    .child(status),
+            )
+        })
 }
 
 fn render_opacity(
@@ -179,6 +288,7 @@ fn render_opacity(
     div()
         .flex()
         .flex_col()
+        .flex_none()
         .gap_2()
         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(format!(
             "{} · {:.0}%",

@@ -1,5 +1,5 @@
 use crate::api_answers::{Action as ApiAnswerAction, Finished as ApiAnswerFinished};
-use crate::appearance::{self, DisplayOptionsWatch};
+use crate::appearance::{self, DisplayOptionsWatch, DEFAULT_REM};
 use crate::export_dialog::ExportDialog;
 use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerFinished};
 use crate::model::{ModelController, ModelState};
@@ -104,6 +104,8 @@ pub enum Message {
         expected: f64,
         selected: f64,
     },
+    SetAppearanceSettingsOpen(bool),
+    ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     DownloadModel,
     CancelModel,
@@ -145,6 +147,7 @@ struct InitialPanel {
     focus_question: bool,
     hint_shortcut: Option<HintShortcutState>,
     panel_opacity: Option<f64>,
+    text_size_percent: u8,
     passive_probe: Option<PassiveProbe>,
 }
 
@@ -158,6 +161,7 @@ pub fn run() -> anyhow::Result<()> {
         focus_question,
         hint_shortcut,
         panel_opacity,
+        text_size_percent,
         probe_passive,
         preparation,
         local_answer,
@@ -192,6 +196,7 @@ pub fn run() -> anyhow::Result<()> {
         focus_question,
         hint_shortcut,
         panel_opacity,
+        text_size_percent,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
     let (send, messages) = mpsc::unbounded_channel();
@@ -293,12 +298,19 @@ async fn serve(
             )
         })??;
         let panel = window.update(cx, |_, window, _| {
-            NativePanel::new(window, mtm, &initial.snapshot, desktop, send.clone())
+            NativePanel::new(window, mtm, desktop, send.clone())
         })??;
         let watch_send = send.clone();
         let window_appearance = window.update(cx, |view, window, cx| {
             view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
             view.panel_opacity.saved = initial.panel_opacity;
+            view.text_size.saved = initial.text_size_percent;
+            apply_text_size(window, &panel, initial.text_size_percent);
+            panel.question.restore(
+                &initial.snapshot.draft,
+                initial.snapshot.selection,
+                initial.snapshot.draft_scroll,
+            );
             appearance::refresh(&panel.window, mtm, initial.panel_opacity);
             cx.notify();
             window.observe_window_appearance(move |_, _| {
@@ -356,6 +368,38 @@ async fn serve(
                     if let Ok(opacity) = result {
                         view.panel_opacity.saved = Some(opacity);
                         appearance::refresh(&panel.window, mtm, Some(opacity));
+                    }
+                    cx.notify();
+                })?;
+            }
+            Message::SetAppearanceSettingsOpen(open) if panel.window.isVisible() => {
+                window.update(cx, |view, _, cx| {
+                    if view.set_appearance_settings_open(open) {
+                        cx.notify();
+                    }
+                })?;
+            }
+            Message::SetAppearanceSettingsOpen(_) => {}
+            Message::ChooseTextSize(selected) if panel.window.isVisible() => {
+                let expected = window.update(cx, |view, _, cx| {
+                    let expected = view.choose_text_size(selected);
+                    if expected.is_some() {
+                        cx.notify();
+                    }
+                    expected
+                })?;
+                if let Some(expected) = expected {
+                    publish(&PanelEvent::SetTextSize { expected, selected })?;
+                }
+            }
+            Message::ChooseTextSize(_) => {}
+            Message::Command(PanelCommand::TextSizeResult(result)) => {
+                window.update(cx, |view, window, cx| {
+                    view.text_size.saving = false;
+                    view.text_size.error = result.err();
+                    if let Ok(percent) = result {
+                        view.text_size.saved = percent;
+                        apply_text_size(window, &panel, percent);
                     }
                     cx.notify();
                 })?;
@@ -1484,6 +1528,13 @@ fn finish_hide(
     window.update(cx, |_, window, _| window.remove_window())?;
     publish(&PanelEvent::Hidden { revision, snapshot })?;
     Ok(())
+}
+
+fn apply_text_size(window: &mut gpui::Window, panel: &NativePanel, percent: u8) {
+    let scale = f32::from(percent) / 100.0;
+    window.set_rem_size(px(DEFAULT_REM * scale));
+    panel.set_text_scale(f64::from(scale));
+    window.refresh();
 }
 
 fn reload_local_model(

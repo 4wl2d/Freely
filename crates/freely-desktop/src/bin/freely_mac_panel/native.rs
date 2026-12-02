@@ -5,23 +5,26 @@ pub(super) mod meeting_accessibility;
 pub(super) mod meeting_context_editor;
 
 use crate::api_key_field::ApiKeyField;
+use crate::appearance::{HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
 use crate::preparation::text;
 use anyhow::{bail, ensure, Context as _};
 use block2::RcBlock;
 use freely_desktop::macos_question_input::QuestionInput;
-use freely_mac_host::protocol::{MeetingLanguage, PanelSnapshot, ShellAction};
+use freely_mac_host::protocol::{MeetingLanguage, ShellAction};
 use freely_platform_mac::panel::{
     configure_floating_panel, frontmost_app_pid, restore_frontmost_app, show_passive, PhysicalKey,
 };
 use gpui::Window;
 use meeting_accessibility::MeetingAccessibility;
-use meeting_context_editor::{MeetingContextEditor, INSTRUCTIONS_LABEL_HEIGHT};
+use meeting_context_editor::{
+    MeetingContextEditor, INSTRUCTIONS_HEIGHT, INSTRUCTIONS_LABEL_HEIGHT,
+};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSTextField, NSTextInputClient, NSTextView, NSView,
+    NSEventModifierFlags, NSEventType, NSFont, NSTextField, NSTextInputClient, NSTextView, NSView,
     NSWindow, NSWindowAnimationBehavior, NSWindowOrderingMode,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
@@ -31,13 +34,15 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use tokio::sync::mpsc::UnboundedSender;
 
-const MARGIN: f64 = 16.0;
-const EDITOR_TOP: f64 = MARGIN + 26.0 + 12.0;
-const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + 12.0;
-const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
-const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
-const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + 12.0;
-const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT as f64 + 12.0;
+const MARGIN: f64 = PANEL_INSET as f64;
+const GAP: f64 = PANEL_GAP as f64;
+const HEADER: f64 = HEADER_HEIGHT as f64;
+const EDITOR_TOP: f64 = MARGIN + HEADER + GAP;
+const ENDPOINT_TOP: f64 = EDITOR_TOP + PROFILE_ROW_HEIGHT as f64 + GAP;
+const SPEECH_KEY_TOP: f64 = ENDPOINT_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
+const SPEECH_ROUTE_DETAIL_TOP: f64 = SPEECH_KEY_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
+const SPEECH_PROJECT_TOP: f64 = SPEECH_ROUTE_DETAIL_TOP + ENDPOINT_FIELD_HEIGHT as f64 + GAP;
+const CONTEXT_INSTRUCTIONS_TOP: f64 = ENDPOINT_TOP + INSTRUCTIONS_LABEL_HEIGHT as f64 + GAP;
 const TAB_KEY: u16 = 48;
 
 pub struct NativePanel {
@@ -60,7 +65,6 @@ impl NativePanel {
     pub fn new(
         window: &Window,
         mtm: MainThreadMarker,
-        snapshot: &PanelSnapshot,
         desktop: bool,
         send: UnboundedSender<Message>,
     ) -> anyhow::Result<Self> {
@@ -92,7 +96,6 @@ impl NativePanel {
         let text_color = NSColor::labelColor();
         question.editor.setTextColor(Some(&text_color));
         question.editor.setInsertionPointColor(Some(&text_color));
-        question.restore(&snapshot.draft, snapshot.selection, snapshot.draft_scroll);
         let accessibility =
             desktop.then(|| MeetingAccessibility::install(&content, view, mtm, send.clone()));
         let local_answer_endpoint =
@@ -183,6 +186,57 @@ impl NativePanel {
         show_passive(&self.window);
         ensure!(self.window.isVisible(), "the GPUI panel did not appear");
         Ok(())
+    }
+
+    pub(super) fn set_text_scale(&self, scale: f64) {
+        let Some(content) = self.window.contentView() else {
+            return;
+        };
+        let bounds = content.bounds();
+        let editor_top = MARGIN + HEADER * scale + GAP;
+        let editor_font = NSFont::systemFontOfSize(14.0 * scale);
+        if let Some(scroll) = self.question.editor.enclosingScrollView() {
+            place_control(&scroll, bounds, MARGIN, editor_top, EDITOR_HEIGHT);
+        }
+        set_editor_font(&self.question.editor, &editor_font);
+
+        let endpoint_top = editor_top + f64::from(PROFILE_ROW_HEIGHT) * scale + GAP;
+        if let Some(context) = &self.meeting_context_editor {
+            let top = endpoint_top + f64::from(INSTRUCTIONS_LABEL_HEIGHT) * scale + GAP;
+            place_control(
+                &context.scroll,
+                bounds,
+                MARGIN,
+                top,
+                f64::from(INSTRUCTIONS_HEIGHT),
+            );
+            set_editor_font(&context.text, &editor_font);
+        }
+
+        let field_font = NSFont::systemFontOfSize(NSFont::systemFontSize() * scale);
+        let field_height = f64::from(ENDPOINT_FIELD_HEIGHT) * scale;
+        let field_step = field_height + GAP;
+        let left = MARGIN + f64::from(ENDPOINT_LABEL_WIDTH) * scale;
+        let fields = [
+            (self.local_answer_endpoint.as_deref(), 0.0),
+            (self.api_key.as_ref().map(ApiKeyField::control), 0.0),
+            (self.speech_model.as_deref(), 0.0),
+            (self.speech_key.as_ref().map(ApiKeyField::control), 1.0),
+            (self.speech_route_detail.as_deref(), 2.0),
+            (self.speech_project.as_deref(), 3.0),
+        ];
+        for (field, row) in fields {
+            if let Some(field) = field {
+                place_control(
+                    field,
+                    bounds,
+                    left,
+                    endpoint_top + row * field_step,
+                    field_height,
+                );
+                field.setFont(Some(&field_font));
+            }
+        }
     }
 
     pub fn focus_question(&self) {
@@ -488,6 +542,35 @@ fn show_text_field(field: &NSTextField, visible: bool, editable: bool) {
 fn remember_frontmost(previous: &Cell<Option<i32>>) {
     if let Some(pid) = frontmost_app_pid().filter(|pid| *pid != std::process::id() as i32) {
         previous.set(Some(pid));
+    }
+}
+
+fn place_control(view: &NSView, bounds: NSRect, left: f64, top: f64, height: f64) {
+    view.setFrame(NSRect::new(
+        NSPoint::new(
+            bounds.origin.x + left,
+            bounds.origin.y + bounds.size.height - top - height,
+        ),
+        NSSize::new((bounds.size.width - left - MARGIN).max(0.0), height),
+    ));
+}
+
+fn set_editor_font(editor: &NSTextView, font: &NSFont) {
+    let selection = editor.selectedRange();
+    let viewport = editor.enclosingScrollView().map(|scroll| {
+        let origin = scroll.contentView().bounds().origin;
+        (scroll, origin)
+    });
+    editor.setFont(Some(font));
+    if editor.selectedRange() != selection {
+        editor.setSelectedRange(selection);
+    }
+    if let Some((scroll, origin)) = viewport {
+        scroll.layoutSubtreeIfNeeded();
+        let clip = scroll.contentView();
+        let bounds = NSRect::new(origin, clip.bounds().size);
+        clip.scrollToPoint(clip.constrainBoundsRect(bounds).origin);
+        scroll.reflectScrolledClipView(&clip);
     }
 }
 
