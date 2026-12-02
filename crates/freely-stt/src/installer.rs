@@ -533,6 +533,7 @@ impl ModelInstaller {
         }
         let _lock = installation_lock(&self.root, true)?;
         let target = self.installation_path();
+        let installed = existing_directory(&target)?;
         #[cfg(not(target_os = "macos"))]
         {
             let backup = previous_installation(&target)?;
@@ -545,7 +546,7 @@ impl ModelInstaller {
         if existing_directory(&resume)? {
             fs::remove_dir_all(resume).map_err(|_| ModelInstallError::StorageUnavailable)?;
         }
-        if existing_directory(&target)? {
+        if installed {
             fs::remove_dir_all(&target).map_err(|_| ModelInstallError::StorageUnavailable)?;
         }
         let pointer = self.root.join("active-model");

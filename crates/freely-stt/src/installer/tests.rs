@@ -98,6 +98,26 @@ fn recovery_preserves_both_directories_when_neither_matches_the_manifest() {
     assert_eq!(fs::read(backup.join(file)).unwrap(), b"invalid");
 }
 
+#[test]
+fn model_removal_leaves_the_backup_when_the_live_path_is_not_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let installer = fixture(root.path(), 0);
+    let target = installer.installation_path();
+    let backup = previous_installation(&target)
+        .unwrap()
+        .join(&installer.manifest.files[0].path);
+    fs::write(&target, b"unexpected file").unwrap();
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, CONTENT).unwrap();
+
+    assert_eq!(
+        installer.remove_installed_model(),
+        Err(ModelInstallError::UnsafeFile)
+    );
+    assert_eq!(fs::read(target).unwrap(), b"unexpected file");
+    assert_eq!(fs::read(backup).unwrap(), CONTENT);
+}
+
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn repair_uses_verified_backup_before_checking_download_capacity() {
