@@ -7,6 +7,7 @@ use super::process;
 use super::revocation::RevocationEvent;
 use super::wire::{read_frame, write_frame};
 use crate::windows_app::capture::NativeCapture;
+use crate::windows_app::text_field::valid_meeting_context;
 use anyhow::{anyhow, ensure, Context as _, Result};
 use freely_app::{AnswerSlice, AppStateSlices, QuickAction, SessionStatusSlice, TranscriptSlice};
 use freely_core::{GenerationId, SessionPhase};
@@ -54,6 +55,7 @@ enum Command {
         revision: [u8; 32],
         speech: SpeechStart,
         revoke_handle: Option<u64>,
+        context: MeetingContext,
     },
     BeginConfirmedCloudSpeech,
     RevokeCloudSpeech,
@@ -135,11 +137,16 @@ pub(in crate::windows_app) fn requested() -> bool {
     std::env::var_os("FREELY_SEPARATE_LOCAL_SESSION").is_some_and(|value| value == "1")
 }
 
-pub(in crate::windows_app) fn eligible(
-    settings: &DesktopSettings,
-    context: &MeetingContext,
-) -> bool {
-    capture_scope(settings).is_some() && context.notes.is_empty() && context.pinned_facts.is_empty()
+pub(in crate::windows_app) fn eligible(settings: &DesktopSettings) -> bool {
+    capture_scope(settings).is_some()
+}
+
+fn validate_context(context: &MeetingContext) -> Result<()> {
+    ensure!(
+        valid_meeting_context(&context.notes, &context.pinned_facts),
+        "The temporary Windows meeting context is invalid."
+    );
+    Ok(())
 }
 
 pub(super) struct IsolatedMeeting {
@@ -157,7 +164,13 @@ pub(super) struct IsolatedMeeting {
 pub(in crate::windows_app) struct UnconfirmedRetirement;
 
 impl IsolatedMeeting {
-    pub(super) fn start(revision: [u8; 32], speech: SpeechStart, runtime: &Handle) -> Result<Self> {
+    pub(super) fn start(
+        revision: [u8; 32],
+        speech: SpeechStart,
+        context: MeetingContext,
+        runtime: &Handle,
+    ) -> Result<Self> {
+        validate_context(&context)?;
         let slices = Arc::new(AppStateSlices::new());
         slices.session_status.send_replace(SessionStatusSlice {
             phase: SessionPhase::Preparing,
@@ -177,6 +190,7 @@ impl IsolatedMeeting {
             supervise(
                 revision,
                 speech,
+                context,
                 Controls {
                     incoming,
                     stops,
@@ -297,6 +311,7 @@ fn stop_deadline(event: Option<&RevocationEvent>) -> Instant {
 async fn supervise(
     revision: [u8; 32],
     speech: SpeechStart,
+    context: MeetingContext,
     controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<()> {
@@ -322,7 +337,7 @@ async fn supervise(
     let mut revoke_watchdog = controls.revoking.clone();
     let mut revoked = slices.subscribe_session_status();
     let completion = tokio::select! {
-        result = run_owned(&process, pipe, revision, speech, controls, slices) => result,
+        result = run_owned(&process, pipe, revision, speech, context, controls, slices) => result,
         result = async {
             sleep_until(end_deadline(&mut watchdog).await?).await;
             Result::<()>::Ok(())
@@ -449,6 +464,7 @@ async fn run_owned(
     mut pipe: NamedPipeServer,
     revision: [u8; 32],
     speech: SpeechStart,
+    context: MeetingContext,
     controls: Controls,
     slices: &AppStateSlices,
 ) -> Result<SessionCompletion> {
@@ -475,17 +491,16 @@ async fn run_owned(
         .as_ref()
         .map(|event| event.duplicate_for_child(process))
         .transpose()?;
-    if matches!(speech, SpeechStart::ConfirmedCloud { .. }) {
+    let cloud = matches!(speech, SpeechStart::ConfirmedCloud { .. });
+    let start = Command::Start {
+        revision,
+        speech,
+        revoke_handle,
+        context,
+    };
+    if cloud {
         let prepare = async {
-            send_command(
-                &mut writer,
-                Command::Start {
-                    revision,
-                    speech,
-                    revoke_handle,
-                },
-            )
-            .await?;
+            send_command(&mut writer, start).await?;
             read_cloud_preparation(&mut reader).await
         };
         let failure = tokio::select! {
@@ -524,15 +539,7 @@ async fn run_owned(
             admitted = send_command(&mut writer, Command::BeginConfirmedCloudSpeech) => admitted?,
         }
     } else {
-        send_command(
-            &mut writer,
-            Command::Start {
-                revision,
-                speech,
-                revoke_handle,
-            },
-        )
-        .await?;
+        send_command(&mut writer, start).await?;
     }
     let end_sent = AtomicBool::new(false);
     let revoke_requested = revoking.clone();
@@ -660,10 +667,12 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             revision,
             speech,
             revoke_handle,
+            context,
         }) = timeout(CONNECT_GRACE, read_frame(&mut reader, COMMAND_BYTES)).await??
         else {
             return Err(anyhow!("Expected an explicit Windows meeting start."));
         };
+        validate_context(&context)?;
 
         let directory = DesktopSettingsStore::default_directory()?;
         let store = DesktopSettingsStore::new(&directory);
@@ -754,7 +763,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 settings.preferences,
                 answers,
                 grant,
-                MeetingContext::default(),
+                context,
                 &handle,
             )?
         } else {
@@ -772,7 +781,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 engine,
                 settings.preferences,
                 answers,
-                MeetingContext::default(),
+                context,
                 &handle,
             )?
         };
@@ -940,6 +949,7 @@ async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows_app::meeting_context::MAX_CONTEXT_FIELD_BYTES;
     use freely_storage::{LocalAnswerProfile, LocalAnswerSettings};
 
     #[tokio::test]
@@ -1124,6 +1134,64 @@ mod tests {
         ] {
             settings.local_answer = Some(local(endpoint));
             assert!(capture_scope(&settings).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn start_wire_preserves_bounded_temporary_context() {
+        let max_escaped = "\\\"\n".repeat(MAX_CONTEXT_FIELD_BYTES / 3);
+        assert_eq!(max_escaped.len(), MAX_CONTEXT_FIELD_BYTES);
+        let (mut owner, mut child) = tokio::io::duplex(COMMAND_BYTES + 8);
+        for (notes, pinned_facts) in [
+            (max_escaped.clone(), max_escaped),
+            ("Meeting notes\nДоговорённости".into(), "Факт 🤝".into()),
+        ] {
+            send_command(
+                &mut owner,
+                Command::Start {
+                    revision: [255; 32],
+                    speech: SpeechStart::ConfirmedCloud {
+                        consent_digest: [255; 32],
+                    },
+                    revoke_handle: Some(u64::MAX),
+                    context: MeetingContext {
+                        notes: notes.clone(),
+                        pinned_facts: pinned_facts.clone(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let Some(Command::Start { context, .. }) =
+                read_frame(&mut child, COMMAND_BYTES).await.unwrap()
+            else {
+                panic!("expected a Windows meeting Start");
+            };
+            validate_context(&context).unwrap();
+            assert_eq!(context.notes, notes);
+            assert_eq!(context.pinned_facts, pinned_facts);
+        }
+    }
+
+    #[test]
+    fn start_context_preserves_empty_fields_and_rejects_invalid_input() {
+        assert!(validate_context(&MeetingContext::default()).is_ok());
+        for invalid in [
+            "x".repeat(MAX_CONTEXT_FIELD_BYTES + 1),
+            "null\0control".into(),
+            "carriage\rreturn".into(),
+            "tab\tcontrol".into(),
+        ] {
+            assert!(validate_context(&MeetingContext {
+                notes: invalid.clone(),
+                pinned_facts: String::new(),
+            })
+            .is_err());
+            assert!(validate_context(&MeetingContext {
+                notes: String::new(),
+                pinned_facts: invalid,
+            })
+            .is_err());
         }
     }
 

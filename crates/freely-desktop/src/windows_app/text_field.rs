@@ -92,6 +92,10 @@ impl FieldKind {
     }
 }
 
+pub(super) fn valid_meeting_context(notes: &str, pinned_facts: &str) -> bool {
+    FieldKind::MeetingNotes.fits(notes, 0) && FieldKind::PinnedFacts.fits(pinned_facts, 0)
+}
+
 pub(super) struct SubmitQuestion;
 
 struct MarkedText {

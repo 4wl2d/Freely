@@ -229,10 +229,10 @@ bundled multilingual Whisper model, choose the speech language, and select a
 meeting application, explicitly choose **All system audio**, or turn system
 audio off and keep the microphone enabled. Leave answers
 disconnected or verify an exact model on an Ollama, LM Studio or llama-server
-loopback connection. Start
-the meeting with empty temporary notes and pinned facts. These configurations
-use the separate session process. The other meeting routes keep their ordinary
-execution path.
+loopback connection. These configurations use the separate session process.
+Temporary notes and pinned facts are copied at Start through the authenticated
+channel and kept in meeting memory. The other meeting routes keep their
+ordinary execution path.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -265,6 +265,9 @@ speech language and the packaged worker process used for the run.
 With a verified loopback model, exercise all four quick actions, a typed
 multiline question, Stop, Retry and saving a completed summary. Check that the
 child connects only to the verified local endpoint and uses the exact model.
+Use distinctive synthetic notes and pinned facts to confirm that the first
+answer request includes the Start snapshot and that a fresh meeting without
+those fields does not send them.
 Record network evidence separately when claiming that the full meeting stayed
 offline, since the selected server controls its own activity.
 

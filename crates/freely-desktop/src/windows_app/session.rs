@@ -90,12 +90,13 @@ impl Meeting {
     pub(super) fn start_isolated(
         revision: [u8; 32],
         speech: cloud_consent::SpeechStart,
+        context: MeetingContext,
         runtime: &Handle,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(None)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
-                revision, speech, runtime,
+                revision, speech, context, runtime,
             )?),
         }))
     }

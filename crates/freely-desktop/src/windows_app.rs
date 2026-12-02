@@ -1441,8 +1441,7 @@ impl SetupWindow {
         let unchanged_grok = same_grok_build_selection(expected, &selected);
         let unchanged_custom = expected.custom_answer == selected.custom_answer;
         let bound_isolated_answer = isolated_requested
-            && (session::isolated::eligible(expected, &context)
-                || session::isolated::eligible(&selected, &context));
+            && (session::isolated::eligible(expected) || session::isolated::eligible(&selected));
         let unchanged_isolated_answer = !bound_isolated_answer
             || (expected.local_answer == selected.local_answer
                 && expected.api_answer == selected.api_answer);
@@ -1552,7 +1551,7 @@ impl SetupWindow {
             },
         };
         let isolated_revision =
-            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings, &context));
+            settings_revision.filter(|_| session::isolated::eligible(&desktop.settings));
         let (grant, isolated_speech) = match (
             desktop.settings.cloud_speech.as_ref(),
             consent,
@@ -1613,7 +1612,7 @@ impl SetupWindow {
             // The child acquires the same writer for its exact settings and
             // scoped credential read. Release it before scheduling spawn.
             drop(settings_lock.take());
-            Meeting::start_isolated(revision, speech, &desktop.runtime)
+            Meeting::start_isolated(revision, speech, context, &desktop.runtime)
         } else if let Some(grant) = grant {
             Meeting::start_cloud(
                 capture,
