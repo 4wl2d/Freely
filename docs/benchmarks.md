@@ -402,6 +402,8 @@ On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read 
 
 The recordings have unknown acoustic conditions. Conversation, mixed-language speech, live capture, visible-text timing and automatic assistance require separate runs.
 
+The packaged Core ML worker from `6bc6c60` repeated the offline Parakeet run on all 539 questions. It made 262 errors across 3,302 reference words for 7.93% WER. All decoded texts matched the earlier run, with zero failed or empty clips. The receipt binds the result to the DMG and the packaged worker. [Packaged Parakeet receipt](../Benchmarks/results/macos-packaged-russian-wer-6bc6c60.json)
+
 ## Integration and platform timing
 
 - Real model installation through the app verified 21 files / 483,105,645 bytes. The Core ML load/silence sanity check passed inside the proper app bundle.
