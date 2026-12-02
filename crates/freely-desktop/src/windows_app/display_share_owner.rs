@@ -27,7 +27,7 @@ pub(super) enum PanelPrivacy {
     Resident {
         state: DisplayShareState,
         shortcuts_available: bool,
-        retired: Rc<Cell<bool>>,
+        retired: Rc<Cell<Option<HiddenIdleStatus>>>,
         owner_connected: Arc<AtomicBool>,
     },
 }
@@ -163,11 +163,28 @@ impl DisplayShareOwner {
 
     pub(super) fn note_meeting_started(&mut self) {
         self.capture_end_tick = None;
+        self.clear_resident_hide_proof();
     }
 
     pub(super) fn note_meeting_ended(&mut self) {
         if self.mode() == DisplayShareMode::Inactive {
             self.capture_end_tick = Some(unsafe { GetTickCount64() });
+        }
+    }
+
+    fn hidden_idle_status(&self) -> HiddenIdleStatus {
+        HiddenIdleStatus {
+            owner_pid: std::process::id(),
+            capture_end_tick: self.hidden_capture_end_tick,
+            hide_generation: self.hide_generation,
+            verified_at_ns: self.hidden_verified_at_ns,
+        }
+    }
+
+    fn clear_resident_hide_proof(&mut self) {
+        if matches!(&self.privacy, PanelPrivacy::Resident { .. }) {
+            self.hidden_capture_end_tick = None;
+            self.hidden_verified_at_ns = None;
         }
     }
 }
@@ -343,6 +360,11 @@ impl SetupWindow {
             .display_share
             .as_mut()
             .ok_or(ControlFailure::Unavailable)?;
+        if matches!(command, Command::Unlock | Command::Show)
+            && matches!(&owner.privacy, PanelPrivacy::Resident { retired, .. } if retired.get().is_some())
+        {
+            return Err(ControlFailure::Busy);
+        }
         let mut reveal = None;
         match command {
             Command::Status | Command::HiddenIdleStatus => {}
@@ -354,6 +376,7 @@ impl SetupWindow {
                     .privacy
                     .unlock()
                     .map_err(|_| ControlFailure::Unavailable)?;
+                owner.clear_resident_hide_proof();
                 cx.notify();
             }
             Command::Show => {
@@ -372,12 +395,7 @@ impl SetupWindow {
             dialog_open,
             guard_installed: owner.guard.is_some(),
             reveal,
-            hidden_idle: (command == Command::HiddenIdleStatus).then_some(HiddenIdleStatus {
-                owner_pid: std::process::id(),
-                capture_end_tick: owner.hidden_capture_end_tick,
-                hide_generation: owner.hide_generation,
-                verified_at_ns: owner.hidden_verified_at_ns,
-            }),
+            hidden_idle: (command == Command::HiddenIdleStatus).then(|| owner.hidden_idle_status()),
         })
     }
 }
@@ -447,12 +465,12 @@ async fn retire_hidden_resident(
             if desktop.local_model.cancel.is_some() || !desktop.pending_settings.is_idle() {
                 return Some(None);
             }
-            Some(Some(Rc::clone(retired)))
+            Some(Some((Rc::clone(retired), owner.hidden_idle_status())))
         });
         match pending.ok().flatten() {
-            Some(Some(retired)) => {
+            Some(Some((retired, proof))) => {
                 if screen_captures_drained() && display_share::verify_hidden().is_ok() {
-                    retired.set(true);
+                    retired.set(Some(proof));
                     let _ = cx.update(|cx| cx.quit());
                 }
                 return;
@@ -576,6 +594,7 @@ fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: 
                 }
                 set_screen_captures_blocked(false);
                 owner.notice = None;
+                owner.clear_resident_hide_proof();
                 cx.notify();
                 Ok(())
             })

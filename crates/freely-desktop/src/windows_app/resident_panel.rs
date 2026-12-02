@@ -4,7 +4,7 @@ use super::close_trace;
 use super::display_share::RecoveryAction;
 use super::display_share_control::{
     private_panel_listener, random_nonce, Command, ControlFailure, ControlRequest,
-    DisplayShareControl, Reply, Status, MAX_REPLY_BYTES,
+    DisplayShareControl, HiddenIdleStatus, Reply, Status, MAX_REPLY_BYTES,
 };
 use super::display_share_owner::{recovery_hotkeys, without_owner};
 use super::panel_host::{accept_child, child_arguments, connect_host, expect_frame, pipe_name};
@@ -37,6 +37,8 @@ const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(35);
 const BOOT: [u8; 5] = *b"FPB\x01B";
 const RUN: [u8; 5] = *b"FPB\x01G";
 const RECONNECT: [u8; 5] = *b"FPB\x01C";
+const RETIREMENT: [u8; 5] = *b"FPB\x01T";
+const RETIREMENT_ACK: [u8; 5] = *b"FPB\x01A";
 const RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
 pub(super) struct PanelStartup {
@@ -56,12 +58,19 @@ struct ResidentPanel {
 struct Relay {
     control: mpsc::Sender<ControlRequest>,
     task: JoinHandle<Result<()>>,
+    retirement: oneshot::Receiver<HiddenIdleStatus>,
+    receipt_task: JoinHandle<Result<()>>,
 }
 
 struct PreparedPanel {
     process: Arc<PanelProcess>,
     pipe: NamedPipeServer,
+    retirement_pipe: NamedPipeServer,
     name: String,
+}
+
+struct RetiredPanel {
+    proof: Option<HiddenIdleStatus>,
 }
 
 enum RelayStart {
@@ -75,6 +84,7 @@ impl PreparedPanel {
         let nonce = random_nonce()?;
         let name = pipe_name(&nonce);
         let mut pipe = private_panel_listener(&name)?;
+        let retirement_pipe = private_panel_listener(&retirement_pipe_name(&name))?;
         close_trace::mark("owner-private-endpoint-created");
         let process = Arc::new(PanelProcess::start_resident(
             executable,
@@ -115,12 +125,24 @@ impl PreparedPanel {
         Ok(Self {
             process,
             pipe,
+            retirement_pipe,
             name,
         })
     }
 
     fn adopt(self, start: RelayStart) -> ResidentPanel {
         let (control, requests) = mpsc::channel(1);
+        let (proof, retirement) = oneshot::channel();
+        let child = Arc::clone(&self.process);
+        let mut retirement_pipe = self.retirement_pipe;
+        let receipt_task = tokio::spawn(async move {
+            accept_child(&mut retirement_pipe, &child).await?;
+            timeout(
+                COMMAND_TIMEOUT,
+                receive_retirement(&mut retirement_pipe, child.pid(), proof),
+            )
+            .await?
+        });
         let task = tokio::spawn(serve_owner(
             self.pipe,
             self.name,
@@ -130,7 +152,12 @@ impl PreparedPanel {
         ));
         ResidentPanel {
             process: self.process,
-            relay: Some(Relay { control, task }),
+            relay: Some(Relay {
+                control,
+                task,
+                retirement,
+                receipt_task,
+            }),
         }
     }
 
@@ -180,7 +207,54 @@ impl ResidentPanel {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.task.abort();
+        self.receipt_task.abort();
     }
+}
+
+fn retirement_pipe_name(panel_pipe: &str) -> String {
+    format!("{panel_pipe}.retirement")
+}
+
+async fn receive_retirement(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    panel_pid: u32,
+    saved: oneshot::Sender<HiddenIdleStatus>,
+) -> Result<()> {
+    expect_frame(pipe, RETIREMENT).await?;
+    let length = usize::from(pipe.read_u16_le().await?);
+    ensure!(
+        (1..=MAX_REPLY_BYTES).contains(&length),
+        "invalid resident retirement receipt size"
+    );
+    let mut bytes = [0; MAX_REPLY_BYTES];
+    pipe.read_exact(&mut bytes[..length]).await?;
+    let proof: HiddenIdleStatus = serde_json::from_slice(&bytes[..length])?;
+    ensure!(
+        proof.owner_pid == panel_pid
+            && proof.hide_generation > 0
+            && proof.verified_at_ns.is_some_and(|timestamp| timestamp > 0),
+        "invalid resident retirement receipt"
+    );
+    saved
+        .send(proof)
+        .map_err(|_| anyhow::anyhow!("resident owner stopped before saving retirement"))?;
+    pipe.write_all(&RETIREMENT_ACK).await?;
+    Ok(())
+}
+
+async fn send_retirement(
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    proof: HiddenIdleStatus,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(&proof)?;
+    ensure!(
+        bytes.len() <= MAX_REPLY_BYTES,
+        "resident retirement receipt is too large"
+    );
+    pipe.write_all(&RETIREMENT).await?;
+    pipe.write_u16_le(bytes.len() as u16).await?;
+    pipe.write_all(&bytes).await?;
+    expect_frame(pipe, RETIREMENT_ACK).await
 }
 
 fn command_deadline(published: Option<u64>) -> Option<u64> {
@@ -302,7 +376,7 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
     runtime.block_on(async {
         let mut keys = keys;
         let mut requests_open = true;
-        let mut retired = false;
+        let mut retired = None;
         let mut observed_status = [false; 2];
         let shortcuts_available = || hotkeys.as_ref().is_some_and(|hotkeys| hotkeys.is_active());
         let mut panel = if control.store().mode() == DisplayShareMode::Inactive {
@@ -341,24 +415,26 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                             RecoveryAction::Show => Command::Show,
                         };
                         let _ = apply_command(&mut control, &mut panel, &executable,
-                            shortcuts_available(), retired, command, None).await;
+                            shortcuts_available(), &mut retired, command, None).await;
                     }
                     None
                 }
                 _ = reap.tick(), if panel.is_some() => {
                     if let Some(code) = panel.as_ref().and_then(ResidentPanel::finished) {
                         close_trace::panel_exit("owner-reaped", code);
-                        let provisional = panel.as_ref().is_some_and(|panel| panel.relay.is_none());
-                        panel = None;
+                        let mut exited = panel.take().context("resident panel disappeared")?;
                         control.store_mut().reload()?;
                         close_trace::mark("owner-profile-reloaded");
-                        if provisional {
+                        if exited.relay.is_none() {
                             ensure!(control.store().mode() == DisplayShareMode::AwaitingShow,
                                 "the provisional panel changed display-sharing mode");
                         } else if code == u32::from(RETIRED_EXIT_CODE) {
                             ensure!(control.store().mode() == DisplayShareMode::Active,
                                 "the panel retired without an active display-sharing lock");
-                            retired = true;
+                            // The exact panel exited and its Job was empty before we kept proof.
+                            retired = Some(RetiredPanel {
+                                proof: exited.relay.as_mut().and_then(|relay| relay.retirement.try_recv().ok()),
+                            });
                         } else {
                             ensure!(code == 0, "the resident panel exited with status {code}");
                             return Ok(());
@@ -373,7 +449,7 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                     &mut panel,
                     &executable,
                     shortcuts_available(),
-                    retired,
+                    &mut retired,
                     request.command,
                     Some(&request),
                 )
@@ -399,7 +475,7 @@ async fn apply_command(
     panel: &mut Option<ResidentPanel>,
     executable: &Path,
     shortcuts_available: bool,
-    retired: bool,
+    retired: &mut Option<RetiredPanel>,
     command: Command,
     request: Option<&ControlRequest>,
 ) -> Reply {
@@ -407,6 +483,7 @@ async fn apply_command(
         if control.store().mode() != DisplayShareMode::AwaitingShow {
             return Err(ControlFailure::Rejected);
         }
+        *retired = None;
         return show_cold_panel(panel, executable, shortcuts_available, request).await;
     }
     if let Some(panel) = panel {
@@ -417,20 +494,56 @@ async fn apply_command(
             Some(request) => request.deadline_ns,
             None => command.deadline(),
         };
-        return panel.command(command, deadline).await;
+        let reply = panel.command(command, deadline).await;
+        if command != Command::HiddenIdleStatus {
+            return reply;
+        }
+        let mut status = match reply {
+            // The exact panel can be exiting while its Job is still live.
+            Err(ControlFailure::Unavailable) => return Err(ControlFailure::Busy),
+            reply => reply?,
+        };
+        let proof = status
+            .hidden_idle
+            .as_mut()
+            .filter(|proof| proof.owner_pid == panel.process.pid())
+            .ok_or(ControlFailure::Unavailable)?;
+        proof.owner_pid = std::process::id();
+        // The audit must wait for the exact child and its Job to finish.
+        status.ready = false;
+        return Ok(status);
     }
-    if command == Command::Status && retired && control.store().mode() == DisplayShareMode::Active {
-        // Reaping the original panel and its entire Job is the evidence here.
-        return Ok(Status {
+    if let Some(retired) = retired.as_ref().filter(|_| {
+        control.store().mode() == DisplayShareMode::Active
+            && matches!(command, Command::Status | Command::HiddenIdleStatus)
+    }) {
+        return retired.status(command);
+    }
+    let reply = without_owner(command, control.store_mut());
+    if command == Command::Unlock && reply.is_ok() {
+        *retired = None;
+    }
+    reply
+}
+
+impl RetiredPanel {
+    fn status(&self, command: Command) -> Reply {
+        let hidden_idle = if command == Command::HiddenIdleStatus {
+            let mut proof = self.proof.ok_or(ControlFailure::Unavailable)?;
+            proof.owner_pid = std::process::id();
+            Some(proof)
+        } else {
+            None
+        };
+        Ok(Status {
             active: true,
             ready: true,
             mode: DisplayShareMode::Active,
             reason: None,
             visible_windows: 0,
-            hidden_idle: None,
-        });
+            hidden_idle,
+        })
     }
-    without_owner(command, control.store_mut())
 }
 
 async fn show_cold_panel(
@@ -484,6 +597,7 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
     let (nonce, parent_pid) = child_arguments(args)?;
     close_trace::mark("panel-bootstrap-arguments-valid");
     let name = pipe_name(&nonce);
+    let retirement_name = retirement_pipe_name(&name);
     let runtime = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -513,7 +627,7 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
     let _relay = runtime.spawn(serve_panel(
         pipe, name, parent_pid, commands, wait_ready, allow_run, link,
     ));
-    super::run_resident_panel(
+    let proof = super::run_resident_panel(
         &directory,
         PanelStartup {
             state,
@@ -523,7 +637,21 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<bool> {
             permit,
             owner_connected,
         },
-    )
+    )?;
+    let Some(proof) = proof else {
+        return Ok(false);
+    };
+    let delivered = runtime.block_on(async {
+        timeout(COMMAND_TIMEOUT, async {
+            let mut pipe = connect_host(&retirement_name, parent_pid).await?;
+            send_retirement(&mut pipe, proof).await
+        })
+        .await
+    });
+    if !matches!(delivered, Ok(Ok(()))) {
+        close_trace::mark("panel-retirement-proof-unavailable");
+    }
+    Ok(true)
 }
 
 async fn serve_panel(
@@ -638,6 +766,80 @@ async fn foreground_reply(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn panel_waits_for_owner_to_store_the_original_retirement_proof() {
+        let (mut owner, mut panel) = duplex(512);
+        let (saved, mut proof_in_owner) = oneshot::channel();
+        let original = HiddenIdleStatus {
+            owner_pid: 123,
+            capture_end_tick: Some(7_000),
+            hide_generation: 2,
+            verified_at_ns: Some(8_000_000_000),
+        };
+        let receive = receive_retirement(&mut owner, original.owner_pid, saved);
+        let retire = async {
+            send_retirement(&mut panel, original).await.unwrap();
+            assert_eq!(proof_in_owner.try_recv().unwrap(), original);
+        };
+        let (received, ()) = tokio::join!(receive, retire);
+        received.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_does_not_acknowledge_missing_native_timestamp_or_wrong_panel() {
+        let original = HiddenIdleStatus {
+            owner_pid: 123,
+            capture_end_tick: None,
+            hide_generation: 1,
+            verified_at_ns: Some(5_000),
+        };
+        for proof in [
+            HiddenIdleStatus {
+                verified_at_ns: None,
+                ..original
+            },
+            HiddenIdleStatus {
+                owner_pid: 321,
+                ..original
+            },
+        ] {
+            let (mut owner, mut panel) = duplex(512);
+            let (saved, proof_in_owner) = oneshot::channel();
+            let receive =
+                async move { receive_retirement(&mut owner, original.owner_pid, saved).await };
+            let (received, sent) = tokio::join!(receive, send_retirement(&mut panel, proof));
+            assert!(received.is_err());
+            assert!(sent.is_err());
+            assert!(proof_in_owner.await.is_err());
+        }
+    }
+
+    #[test]
+    fn retired_status_preserves_a_missing_capture_end_and_withholds_missing_proof() {
+        let original = HiddenIdleStatus {
+            owner_pid: 123,
+            capture_end_tick: None,
+            hide_generation: 1,
+            verified_at_ns: Some(5_000),
+        };
+        let retired = RetiredPanel {
+            proof: Some(original),
+        };
+        let status = retired.status(Command::HiddenIdleStatus).unwrap();
+        assert_eq!(
+            status.hidden_idle,
+            Some(HiddenIdleStatus {
+                owner_pid: std::process::id(),
+                ..original
+            })
+        );
+        assert_eq!(retired.status(Command::Status).unwrap().hidden_idle, None);
+        assert_eq!(
+            RetiredPanel { proof: None }.status(Command::HiddenIdleStatus),
+            Err(ControlFailure::Unavailable)
+        );
+    }
 
     #[tokio::test]
     async fn a_delayed_window_does_not_block_the_next_framed_command() {

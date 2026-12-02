@@ -236,7 +236,10 @@ fn run_hosted_smoke(output: PathBuf, host: panel_host::HostedSmokeControl) -> Re
     .map(|_| ())
 }
 
-fn run_resident_panel(directory: &Path, startup: resident_panel::PanelStartup) -> Result<bool> {
+fn run_resident_panel(
+    directory: &Path,
+    startup: resident_panel::PanelStartup,
+) -> Result<Option<display_share_control::HiddenIdleStatus>> {
     run(None, directory, PanelOwner::Resident(startup), false)
 }
 
@@ -245,7 +248,7 @@ fn run(
     directory: &Path,
     owner: PanelOwner,
     requested_show: bool,
-) -> Result<bool> {
+) -> Result<Option<display_share_control::HiddenIdleStatus>> {
     let is_smoke = smoke_output.is_some();
     let resident = matches!(&owner, PanelOwner::Resident(_));
     let visible = match &owner {
@@ -276,7 +279,7 @@ fn run(
         })?;
     close_trace::mark("panel-desktop-loaded");
     // Keep the owner lease alive through window and runtime teardown.
-    let retired = Rc::new(Cell::new(false));
+    let retired = Rc::new(Cell::new(None));
     let mut bootstrap = None;
     let privacy;
     let (control, requests, smoke_owner, hosted_smoke) = match (owner, &runtime) {
