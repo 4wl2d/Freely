@@ -1288,7 +1288,10 @@ async fn serve(
                     }
                     let labels = prep.source_labels();
                     let request_id = start.request_id;
-                    let event = view.cloud_speech.prepare_start(start, labels);
+                    let persisted_fallback = view.cloud_speech.persisted_cloud_fallback();
+                    let event = view
+                        .cloud_speech
+                        .prepare_start(start, labels, persisted_fallback);
                     if event.is_none() && !view.cloud_speech.awaiting_consent() {
                         prep.submitting = false;
                     }

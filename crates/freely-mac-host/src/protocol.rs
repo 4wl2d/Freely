@@ -249,6 +249,8 @@ pub enum MeetingSystemAudio {
 pub struct MeetingPreparation {
     pub onboarding_completed: bool,
     pub interface_language: MeetingLanguage,
+    /// A local draft on `StartPrepared`. The exact persisted fallback approved
+    /// for the provider on `StartWithCloudSpeech`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_language: Option<String>,
     pub microphone: MeetingMicrophone,

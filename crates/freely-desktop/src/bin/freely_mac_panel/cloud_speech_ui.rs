@@ -7,7 +7,7 @@ use crate::Message;
 use freely_cloud_stt::chunked::{ChunkedSpeechProfile, ChunkedSpeechTiming};
 use freely_desktop::cloud_speech::{
     chunked_speech_details, cloud_speech_keychain, normalize_aws_transcribe_credential,
-    suggested_model, verify_azure_fast_credentials_with_key,
+    recognition_language, suggested_model, verify_azure_fast_credentials_with_key,
     verify_chunked_connection_with_synthetic_audio, verify_connection_with_credential,
     ChunkedSpeechDetails,
 };
@@ -20,7 +20,7 @@ use freely_mac_host::protocol::{
 use freely_storage::{
     valid_aws_transcribe_language, CloudSpeechProvider as Provider, CloudSpeechRegion as Region,
     CloudSpeechSettings, CompatibleSpeechAuthentication as Authentication,
-    CompatibleSpeechEndpoint, DesktopSettingsStore,
+    CompatibleSpeechEndpoint, DesktopSettings, DesktopSettingsStore,
 };
 use freely_stt::CloudSpeechError;
 use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent, Stateful};
@@ -106,6 +106,7 @@ pub struct Finished(Result<ProbeCompletion, Failure>);
 struct StartConsent {
     start: MeetingStart,
     connection: CloudSpeechSettings,
+    fallback_language: String,
     source_labels: [String; 2],
 }
 
@@ -152,6 +153,13 @@ impl CloudSpeechPanel {
         self.consent.is_some()
     }
 
+    pub(crate) fn persisted_cloud_fallback(&self) -> Option<String> {
+        let expected = self.saved.as_ref()?;
+        let settings = read_desktop_settings().ok()?;
+        (settings.cloud_speech.as_ref() == Some(expected))
+            .then_some(settings.preferences.audio.speech_language)
+    }
+
     pub(crate) fn confirm_start(
         &mut self,
         preparation: &MeetingPreparation,
@@ -165,8 +173,12 @@ impl CloudSpeechPanel {
         {
             return None;
         }
+        let mut start = consent.start;
+        // For a cloud start this slot binds the unchanged saved fallback.
+        // The preparation view keeps the user's separate Whisper draft.
+        start.preparation.speech_language = Some(consent.fallback_language);
         Some(PanelEvent::StartWithCloudSpeech {
-            start: consent.start,
+            start,
             connection: consent.connection,
         })
     }
@@ -175,14 +187,20 @@ impl CloudSpeechPanel {
         &mut self,
         start: MeetingStart,
         source_labels: [String; 2],
+        persisted_fallback: Option<String>,
     ) -> Option<PanelEvent> {
         if self.blocks_start() || self.open || self.awaiting_consent() {
             return None;
         }
         if let Some(connection) = self.saved.clone() {
+            let Some(fallback_language) = persisted_fallback else {
+                self.status = Status::Reload;
+                return None;
+            };
             self.consent = Some(StartConsent {
                 start,
                 connection,
+                fallback_language,
                 source_labels,
             });
             None
@@ -794,13 +812,7 @@ async fn probe(
     } else if let Some(locale) = &settings.locale {
         locale.clone()
     } else {
-        let directory = DesktopSettingsStore::default_directory().map_err(|_| Failure::Settings)?;
-        DesktopSettingsStore::new(directory)
-            .read_existing()
-            .map_err(|_| Failure::Settings)?
-            .preferences
-            .audio
-            .speech_language
+        read_desktop_settings()?.preferences.audio.speech_language
     };
     let raw = credential.as_deref().map(String::as_str);
     let result = if settings.provider.is_chunked() {
@@ -813,6 +825,13 @@ async fn probe(
         settings,
         credential,
     })
+}
+
+fn read_desktop_settings() -> Result<DesktopSettings, Failure> {
+    let directory = DesktopSettingsStore::default_directory().map_err(|_| Failure::Settings)?;
+    DesktopSettingsStore::new(directory)
+        .read_existing()
+        .map_err(|_| Failure::Settings)
 }
 
 pub(crate) fn summary(saved: &CloudSpeechSettings, language: MeetingLanguage) -> String {
@@ -1205,20 +1224,19 @@ pub(super) fn render_consent(
     let Some(consent) = view.consent.as_ref() else {
         return body;
     };
+    let effective_language = recognition_language(&consent.connection, &consent.fallback_language)
+        .unwrap_or_else(|| tr("Provider default", "По умолчанию у провайдера").into());
     body.child(div().id("speech-consent-details").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().gap_2()
             .child(div().text_xl().child(tr("Send audio for this meeting?", "Передавать аудио этой встречи?")))
             .child(div().child(format!("{} · {}", tr("Recipient", "Получатель"), provider_label(consent.connection.provider, language))))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(consent.connection.region, language))))
             .child(div().child(format!("{} · {}", tr("Model", "Модель"), model_label(&consent.connection, language))))
-            .when_some(consent.connection.aws_language_code.as_ref(), |details, code| {
-                details.child(div().child(format!("{} · {}", tr("Speech language", "Язык речи"), code)))
-                    .child(div().text_sm().child(tr(
+            .child(div().child(format!("{} · {effective_language}", tr("Speech language", "Язык речи"))))
+            .when(consent.connection.aws_language_code.is_some(), |details| {
+                details.child(div().text_sm().child(tr(
                         "Amazon Transcribe bills the AWS account for transcription.",
                         "Amazon Transcribe выставляет счёт за распознавание аккаунту AWS.",
                     )))
-            })
-            .when_some(consent.connection.locale.as_ref(), |details, locale| {
-                details.child(div().child(format!("{} · {}", tr("Speech locale", "Локаль речи"), locale)))
             })
             .when_some(consent.connection.google_project.as_ref(), |details, project| {
                 details.child(div().child(format!("{} · {}", tr("Google Cloud project", "Проект Google Cloud"), project)))
@@ -1377,7 +1395,7 @@ mod tests {
         choices.context.notes = "Notes confirmed for this meeting.".into();
         let labels = ["Studio microphone".into(), "Test meeting".into()];
         assert!(panel
-            .prepare_start(choices.clone(), labels.clone())
+            .prepare_start(choices.clone(), labels.clone(), Some("en".into()))
             .is_none());
         assert!(panel.awaiting_consent());
         let mut changed = choices.clone();
@@ -1389,7 +1407,7 @@ mod tests {
             .confirm_start(&choices.preparation, &choices.context)
             .is_none());
         assert!(panel
-            .prepare_start(choices.clone(), labels.clone())
+            .prepare_start(choices.clone(), labels.clone(), Some("en".into()))
             .is_none());
         changed = choices.clone();
         changed.context.notes = "New notes require fresh confirmation.".into();
@@ -1397,14 +1415,16 @@ mod tests {
             .confirm_start(&changed.preparation, &changed.context)
             .is_none());
         assert!(panel
-            .prepare_start(choices.clone(), labels.clone())
+            .prepare_start(choices.clone(), labels.clone(), Some("en".into()))
             .is_none());
         changed = choices.clone();
         changed.preparation.speech_language = Some("ru".into());
         assert!(panel
             .confirm_start(&changed.preparation, &changed.context)
             .is_none());
-        assert!(panel.prepare_start(choices.clone(), labels).is_none());
+        assert!(panel
+            .prepare_start(choices.clone(), labels, Some("en".into()))
+            .is_none());
         let confirmed = panel.confirm_start(&choices.preparation, &choices.context);
         assert!(
             matches!(confirmed, Some(PanelEvent::StartWithCloudSpeech { start, connection: confirmed })
@@ -1413,6 +1433,43 @@ mod tests {
         assert!(panel
             .confirm_start(&choices.preparation, &choices.context)
             .is_none());
+    }
+
+    #[test]
+    fn cloud_start_uses_the_saved_fallback_without_replacing_the_local_draft() {
+        let connection = CloudSpeechSettings::new(
+            Provider::Deepgram,
+            Region::EuropeanUnion,
+            "fixture-model".into(),
+        );
+        let mut panel = CloudSpeechPanel::new(Some(connection.clone()));
+        let mut draft = choices();
+        draft.preparation.speech_language = Some("ru".into());
+        assert!(panel
+            .prepare_start(
+                draft.clone(),
+                ["Microphone".into(), "Video call".into()],
+                Some("en".into()),
+            )
+            .is_none());
+        let consent = panel.consent.as_ref().unwrap();
+        assert_eq!(
+            recognition_language(&consent.connection, &consent.fallback_language).as_deref(),
+            Some("en")
+        );
+        let accepted = panel
+            .confirm_start(&draft.preparation, &draft.context)
+            .unwrap();
+        let PanelEvent::StartWithCloudSpeech {
+            start,
+            connection: accepted,
+        } = accepted
+        else {
+            panic!("expected confirmed cloud start");
+        };
+        assert_eq!(accepted, connection);
+        assert_eq!(start.preparation.speech_language.as_deref(), Some("en"));
+        assert_eq!(draft.preparation.speech_language.as_deref(), Some("ru"));
     }
 
     #[test]
@@ -1475,7 +1532,11 @@ mod tests {
         let mut panel = CloudSpeechPanel::new(Some(settings.clone()));
         let choices = choices();
         assert!(panel
-            .prepare_start(choices.clone(), ["Microphone".into(), "Video call".into()])
+            .prepare_start(
+                choices.clone(),
+                ["Microphone".into(), "Video call".into()],
+                Some("en".into())
+            )
             .is_none());
         let mut changed = compatible(
             "https://new.example/stt/audio/transcriptions",
@@ -1510,7 +1571,9 @@ mod tests {
         let mut panel = CloudSpeechPanel::new(Some(settings));
         let choices = choices();
         let sources = ["Microphone".into(), "Video call".into()];
-        assert!(panel.prepare_start(choices.clone(), sources).is_none());
+        assert!(panel
+            .prepare_start(choices.clone(), sources, Some("en".into()))
+            .is_none());
         panel.saved = Some(other_project);
         assert!(panel
             .confirm_start(&choices.preparation, &choices.context)
@@ -1523,11 +1586,11 @@ mod tests {
         let choices = choices();
         let labels = [String::new(), String::new()];
         assert!(
-            matches!(panel.prepare_start(choices.clone(), labels.clone()), Some(PanelEvent::StartPrepared(start))
+            matches!(panel.prepare_start(choices.clone(), labels.clone(), None), Some(PanelEvent::StartPrepared(start))
             if start == choices)
         );
         panel.status = Status::Reload;
-        assert!(panel.prepare_start(choices, labels).is_none());
+        assert!(panel.prepare_start(choices, labels, None).is_none());
         assert!(!panel.awaiting_consent());
     }
 }

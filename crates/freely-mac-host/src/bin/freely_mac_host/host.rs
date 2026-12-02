@@ -2353,7 +2353,11 @@ fn save_meeting_preparation(
         return Err(PreferencesError::CloudSpeechConsentRequired);
     }
     let audio = &mut settings.preferences.audio;
-    if let Some(language) = preparation.speech_language {
+    if confirmed_speech.is_some() {
+        if preparation.speech_language.as_deref() != Some(audio.speech_language.as_str()) {
+            return Err(PreferencesError::CloudSpeechConsentRequired);
+        }
+    } else if let Some(language) = preparation.speech_language {
         if language != audio.speech_language {
             if !matches!(language.as_str(), "auto" | "en" | "ru") {
                 return Err(PreferencesError::InvalidConfiguration);
@@ -3044,11 +3048,17 @@ mod desktop_settings_tests {
                 Err(PreferencesError::CloudSpeechConsentRequired)
             );
         }
-        let grant = save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone()))
+        assert_eq!(
+            save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone())),
+            Err(PreferencesError::CloudSpeechConsentRequired)
+        );
+        let mut approved = prepare.clone();
+        approved.speech_language = Some("en".into());
+        let grant = save_meeting_preparation(&store, approved, Some(cloud.clone()))
             .unwrap()
             .unwrap();
         assert_eq!(grant.connection, cloud);
-        assert_eq!(grant.audio.speech_language, "ru");
+        assert_eq!(grant.audio.speech_language, "en");
         assert!(!grant.audio.microphone_enabled);
         assert!(grant.audio.system_audio_enabled);
         assert_eq!(grant.audio.system_scope, SystemAudioScope::Application);
@@ -3060,6 +3070,15 @@ mod desktop_settings_tests {
         assert_eq!(
             save_meeting_preparation(&store, prepare, None).unwrap(),
             None
+        );
+        assert_eq!(
+            store
+                .read_existing()
+                .unwrap()
+                .preferences
+                .audio
+                .speech_language,
+            "ru"
         );
     }
 

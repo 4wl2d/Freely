@@ -249,16 +249,40 @@ pub fn normalize_aws_transcribe_credential(
         .map_err(|_| CloudSpeechError::Authentication)
 }
 
+/// Language sent to the selected service. `None` omits a language override.
+pub fn recognition_language(
+    settings: &CloudSpeechSettings,
+    speech_language: &str,
+) -> Option<String> {
+    match settings.provider {
+        CloudSpeechProvider::Deepgram => Some(if speech_language.eq_ignore_ascii_case("auto") {
+            "multi".into()
+        } else {
+            speech_language.into()
+        }),
+        CloudSpeechProvider::AwsTranscribe => settings.aws_language_code.clone(),
+        CloudSpeechProvider::GoogleCloudSpeech
+        | CloudSpeechProvider::YandexSpeechKit
+        | CloudSpeechProvider::AzureFast => settings.locale.clone(),
+        provider => {
+            let language = speech_language.to_ascii_lowercase();
+            match language.as_str() {
+                "auto" | "multi" => None,
+                "zh-cn" | "zh-tw" | "zh-hk" if provider == CloudSpeechProvider::OpenAiRealtime => {
+                    Some(language)
+                }
+                _ => language.split('-').next().map(str::to_owned),
+            }
+        }
+    }
+}
+
 fn configure(
     settings: &CloudSpeechSettings,
     speech_language: &str,
     key: &str,
 ) -> Result<Recognizer, CloudSpeechError> {
-    let language = speech_language.to_ascii_lowercase();
-    let primary_language = match language.as_str() {
-        "auto" | "multi" => None,
-        _ => language.split('-').next().map(str::to_owned),
-    };
+    let language = recognition_language(settings, speech_language);
     match settings.provider {
         CloudSpeechProvider::Deepgram => {
             let region = match settings.region {
@@ -266,24 +290,15 @@ fn configure(
                 CloudSpeechRegion::EuropeanUnion => deepgram::DeepgramRegion::EuropeanUnion,
                 _ => return Err(CloudSpeechError::Configuration),
             };
-            let language = if speech_language.eq_ignore_ascii_case("auto") {
-                "multi"
-            } else {
-                speech_language
-            };
             let recognizer = deepgram::DeepgramRecognizer::new(
                 region,
                 settings.model.clone(),
-                language.into(),
+                language.ok_or(CloudSpeechError::Configuration)?,
                 key,
             )?;
             Ok(Recognizer::Deepgram(recognizer))
         }
         CloudSpeechProvider::OpenAiRealtime => {
-            let language = match language.as_str() {
-                "zh-cn" | "zh-tw" | "zh-hk" => Some(language),
-                _ => primary_language,
-            };
             let recognizer = openai_realtime::OpenAiRealtimeRecognizer::new(
                 settings.model.clone(),
                 language,
@@ -301,7 +316,7 @@ fn configure(
             let recognizer = assemblyai::AssemblyAiRecognizer::new(
                 region,
                 settings.model.clone(),
-                primary_language.into_iter().collect(),
+                language.into_iter().collect(),
                 key,
             )?;
             Ok(Recognizer::AssemblyAi(recognizer))
@@ -318,22 +333,19 @@ fn configure(
             let recognizer = elevenlabs::ElevenLabsRecognizer::new(
                 region,
                 settings.model.clone(),
-                primary_language,
+                language,
                 key,
             )?;
             Ok(Recognizer::ElevenLabs(recognizer))
         }
         CloudSpeechProvider::MistralVoxtral => Ok(Recognizer::Voxtral(
-            voxtral::VoxtralRecognizer::new(settings.model.clone(), primary_language, key)?,
+            voxtral::VoxtralRecognizer::new(settings.model.clone(), language, key)?,
         )),
         CloudSpeechProvider::AwsTranscribe => {
             let CloudSpeechRegion::AwsTranscribe(region) = settings.region else {
                 return Err(CloudSpeechError::Configuration);
             };
-            let language = settings
-                .aws_language_code
-                .as_deref()
-                .ok_or(CloudSpeechError::Configuration)?;
+            let language = language.as_deref().ok_or(CloudSpeechError::Configuration)?;
             let model = (settings.model != AWS_TRANSCRIBE_STANDARD_MODEL)
                 .then_some(settings.model.as_str());
             let credentials = AwsIamCredentialDocument::parse(key)?.credentials()?;
@@ -354,10 +366,7 @@ fn configure(
                 .google_project
                 .as_deref()
                 .ok_or(CloudSpeechError::Configuration)?;
-            let locale = settings
-                .locale
-                .as_deref()
-                .ok_or(CloudSpeechError::Configuration)?;
+            let locale = language.as_deref().ok_or(CloudSpeechError::Configuration)?;
             Ok(Recognizer::GoogleCloudSpeech(
                 google_speech::GoogleSpeechRecognizer::new(
                     region.code().parse()?,
@@ -374,10 +383,7 @@ fn configure(
             };
             let region = yandex_speechkit::YandexSpeechKitRegion::from_id(region.code())
                 .ok_or(CloudSpeechError::Configuration)?;
-            let locale = settings
-                .locale
-                .as_deref()
-                .ok_or(CloudSpeechError::Configuration)?;
+            let locale = language.as_deref().ok_or(CloudSpeechError::Configuration)?;
             Ok(Recognizer::YandexSpeechKit(
                 yandex_speechkit::YandexSpeechKitRecognizer::new(
                     region,
@@ -400,6 +406,55 @@ mod tests {
     use super::*;
     use freely_llm::InMemoryCredentialStore;
     use freely_storage::{AzureSpeechRegion, GoogleCloudSpeechRegion, YandexSpeechKitRegion};
+
+    #[test]
+    fn the_disclosed_language_matches_each_adapter_argument() {
+        let mut settings = CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::Global,
+            "fixture-model".into(),
+        );
+        assert_eq!(
+            recognition_language(&settings, "en-US").as_deref(),
+            Some("en-US")
+        );
+        assert_eq!(
+            recognition_language(&settings, "auto").as_deref(),
+            Some("multi")
+        );
+
+        settings.provider = CloudSpeechProvider::OpenAiRealtime;
+        assert_eq!(
+            recognition_language(&settings, "en-US").as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            recognition_language(&settings, "zh-HK").as_deref(),
+            Some("zh-hk")
+        );
+        assert_eq!(recognition_language(&settings, "auto"), None);
+
+        settings.provider = CloudSpeechProvider::GroqWhisper;
+        assert_eq!(
+            recognition_language(&settings, "ru-RU").as_deref(),
+            Some("ru")
+        );
+        assert_eq!(recognition_language(&settings, "auto"), None);
+
+        settings.provider = CloudSpeechProvider::AwsTranscribe;
+        settings.aws_language_code = Some("en-GB".into());
+        assert_eq!(
+            recognition_language(&settings, "ru").as_deref(),
+            Some("en-GB")
+        );
+
+        settings.provider = CloudSpeechProvider::YandexSpeechKit;
+        settings.locale = Some("ru-RU".into());
+        assert_eq!(
+            recognition_language(&settings, "en").as_deref(),
+            Some("ru-RU")
+        );
+    }
 
     #[test]
     fn rejects_cloud_routes_without_their_own_credential_or_supported_region() {

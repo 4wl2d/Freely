@@ -130,11 +130,7 @@ fn configure(
     speech_language: &str,
     credential: Option<&str>,
 ) -> Result<ChunkedSpeechRecognizer, CloudSpeechError> {
-    let language = speech_language.to_ascii_lowercase();
-    let language = match language.as_str() {
-        "auto" | "multi" => None,
-        _ => language.split('-').next().map(str::to_owned),
-    };
+    let language = super::recognition_language(settings, speech_language);
     let model = details.recipient.model_id.clone();
     match (settings.provider, details.authentication, credential) {
         (CloudSpeechProvider::GroqWhisper, CompatibleSpeechAuthentication::ApiKey, Some(key)) => {
