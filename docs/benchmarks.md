@@ -128,6 +128,25 @@ The visibility record uses schema version 1 and supplies the matching `sessionId
 
 The report gives observed p50 and p95 separately for each stage and profile. The reference path also checks p95 over the complete frozen plan, counting every missing measurement as slower than the observed results. The visible thresholds are 3 seconds to the first fragment and 8 seconds to the completed answer with 1–64 output tokens.
 
+### Score visible transcript latency
+
+Freeze one language cohort and exact speech profile per plan before replay. Use one synthetic timed utterance at normal playback speed per replay and mark only revisions that display that utterance. Record playback onset and the audible utterance end independently on the same host clock as the compositor. Measure the end from the played audio. The recognizer's segment timestamp is used for alignment.
+
+`plan.json` uses schema version 1, the exact `profile` and `language` (`en`, `ru` or `mixed`). Each item in `replays` has an `id`, a `source` (`localUser` or `systemAudio`), `fixtureSha256` and a sorted `words` list with `text` and `endSeconds` relative to the audible fixture onset.
+
+`observations.json` uses schema version 1, `candidateSha256`, `profile`, the same host metadata as answer timing and the observed `replays`. For each reviewed replay, give the planned `id`, `source`, `sessionId`, `clock`, `fixtureStartHostNs`, `utteranceEndHostNs` and the `outcome` value `reviewed`. Reference the `fixture`, `session` report, `scene` trace and `compositorIndex` JSON with relative `path` and `sha256` pairs. The compositor index points to the raw recording.
+
+For each actual visible revision, record `segmentId`, `revision`, `final` (a Boolean), zero-based `frameIndex` and the verified `text` from that frame in the replay's `revisions` list. Use the first frame that shows that exact text and keep these reviews alongside your private synthetic recordings. Record an `id` and `outcome` of `failed`, `cancelled`, `empty` or `notVisible` for attempted replays without a review.
+
+~~~sh
+kb run project-script -- script-benchmarks-stt-run transcript-latency \
+  --plan /absolute/path/to/transcript-plan.json \
+  --observations /absolute/path/to/transcript-observations.json \
+  --output /absolute/path/to/new-transcript-report.json
+~~~
+
+The scorer verifies SHA-256 for the waveform, retained session, GPUI trace, compositor index and raw recording. It checks the exact accepted revision and source, joins that revision to a GPUI paint and uses the reviewed compositor timestamp. Unicode alignment requires an exact block of at least two words and uses the earliest proved visible match for each reference word. It measures visible final latency separately against the independent utterance-end timestamp. The planned p95 gates are 0.9 seconds for a correct visible word and 1.2 seconds for visible final text. Missing and unmatched words or replays stay in the denominator. Review coverage and alignment errors before treating the report as native acceptance.
+
 ## Windows hidden idle
 
 Use the signed candidate installed on a native Windows 11 client and a disposable QA profile. Complete the local Parakeet download, disable cloud providers for the test, and close Freely before starting the observer. Get the expected `freely-desktop.exe` SHA-256 from the signed candidate component inventory. Use a new absolute report path in an evidence directory you control.

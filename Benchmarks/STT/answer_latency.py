@@ -50,8 +50,7 @@ def verify_artifact(directory, reference, *, load=False):
     return data
 
 
-def compositor_times(recording, review):
-    clock = review.get("clock")
+def compositor_frame_times(recording, clock):
     if (not isinstance(recording, dict) or recording.get("schemaVersion") != 1
             or recording.get("method") != "composed_desktop"
             or clock not in CLOCKS.values() or recording.get("clock") != clock):
@@ -62,6 +61,11 @@ def compositor_times(recording, review):
     dates = [timestamp(frame.get("displayHostNs"), "compositor frame") for frame in frames]
     if dates != sorted(dates):
         raise ValueError("Reversed compositor display time")
+    return dates
+
+
+def compositor_times(recording, review):
+    dates = compositor_frame_times(recording, review.get("clock"))
     question_end = timestamp(review.get("questionEndHostNs"), "question end")
     outcome = review.get("outcome")
     if outcome not in OUTCOMES:
@@ -87,10 +91,10 @@ def compositor_times(recording, review):
     return observed
 
 
-def read_trace_stages(trace, generation, clock):
+def capture_clock_anchor(trace, clock):
     anchor = trace.get("captureClockAnchor")
     if trace.get("traceComplete") is not True or not isinstance(anchor, dict):
-        return {}, None
+        return None
     if anchor.get("clock") != clock:
         raise ValueError("Capture clock does not match the measurement host")
     before = timestamp(anchor.get("hostBeforeNs"), "capture anchor start")
@@ -100,12 +104,19 @@ def read_trace_stages(trace, generation, clock):
         raise ValueError("Reversed capture clock anchor")
     start, stop = trace.get("sessionStart"), trace.get("sessionStop")
     if not isinstance(start, dict) or not isinstance(stop, dict):
-        raise ValueError("Complete answer traces require session boundaries")
+        raise ValueError("Complete session traces require session boundaries")
     started = seconds(start.get("captureClockSeconds"), "session start")
     stopped = seconds(stop.get("captureClockSeconds"), "session stop")
     if stopped < started:
         raise ValueError("Reversed session boundaries")
-    origin = (before + after) // 2
+    return (before + after) // 2, captured, started, stopped, after - before
+
+
+def read_trace_stages(trace, generation, clock):
+    anchor = capture_clock_anchor(trace, clock)
+    if anchor is None:
+        return {}, None
+    origin, captured, started, stopped, width = anchor
     stages = {}
     events = trace.get("answerTiming")
     if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
@@ -124,7 +135,7 @@ def read_trace_stages(trace, generation, clock):
     ordered = [stages[name] for name in ANSWER_EVENTS.values() if name in stages]
     if ordered != sorted(ordered):
         raise ValueError("Reversed provider or publication timing")
-    return stages, after - before
+    return stages, width
 
 
 def read_paint_stages(data, generation, clock):
