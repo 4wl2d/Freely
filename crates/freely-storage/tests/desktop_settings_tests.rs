@@ -15,6 +15,20 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 #[test]
+fn hosted_windows_upgrade_seed_is_valid_desktop_v1_settings() {
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    fs::write(
+        store.file_path(),
+        include_bytes!("fixtures/windows-upgrade-v1.json"),
+    )
+    .unwrap();
+    let settings = store.read_existing().unwrap();
+    assert_eq!(settings.interface_language, InterfaceLanguage::Russian);
+    assert!(settings.preferences.onboarding_completed);
+}
+
+#[test]
 fn desktop_revision_binds_to_the_committed_bytes_of_the_parsed_snapshot() {
     let root = TempDir::new().unwrap();
     let store = DesktopSettingsStore::new(root.path());

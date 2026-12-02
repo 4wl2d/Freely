@@ -375,6 +375,27 @@ jobs:
           path: ${{ runner.temp }}/freely-macos-synthetic-surfaces/
           if-no-files-found: ignore
 
+      - name: Verify hosted unsigned MSI upgrade and profile retention
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        id: windows-unsigned-upgrade
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          ./script/windows/Test-HostedUnsignedUpgrade.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
+              -PackageDirectory dist -ReleaseExecutable target/release/freely-desktop.exe
+
+      - name: Store hosted unsigned MSI upgrade evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-unsigned-upgrade.outcome == 'success' || steps.windows-unsigned-upgrade.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-unsigned-upgrade-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/freely-hosted-unsigned-upgrade/*.json
+            ${{ runner.temp }}/freely-hosted-unsigned-upgrade/*.log
+          if-no-files-found: warn
+
       - name: Smoke test installed app and native runtime
         if: runner.os == 'Windows'
         id: windows-smoke

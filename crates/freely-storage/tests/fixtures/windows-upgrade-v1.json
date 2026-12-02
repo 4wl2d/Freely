@@ -1,0 +1,59 @@
+{
+  "format": "freely-desktop",
+  "schemaVersion": 1,
+  "interfaceLanguage": "ru",
+  "preferences": {
+    "ai": {
+      "model": "grok-4.6",
+      "reasoningEffort": "low",
+      "answerLanguage": "English",
+      "answerStyle": "concise",
+      "normalOutputTokens": 4096,
+      "detailedOutputTokens": 8192,
+      "modelContextLimit": 500000,
+      "requestsPerMinute": 12,
+      "automaticAnswers": false,
+      "localSpeechTriggersAnswers": false,
+      "experimentalSpeculation": false
+    },
+    "audio": {
+      "microphoneEnabled": true,
+      "systemAudioEnabled": false,
+      "systemScope": "application",
+      "speechLanguage": "en"
+    },
+    "overlay": {
+      "opacity": 0.94,
+      "textSize": 15.0,
+      "width": 520.0,
+      "height": 360.0,
+      "clickThrough": false,
+      "initiallyVisible": true,
+      "expanded": false
+    },
+    "panel": {
+      "positionLocked": true,
+      "translucentBackground": true,
+      "geometries": []
+    },
+    "shortcuts": [
+      {"action": "startStopSession"},
+      {"action": "toggleOverlay"},
+      {"action": "answerNow"},
+      {"action": "captureAnalyze"},
+      {"action": "expandCollapse"},
+      {"action": "clearAnswer"},
+      {"action": "pinUnpin"},
+      {"action": "pauseResumeMicrophone"},
+      {"action": "pauseResumeSystemAudio"},
+      {"action": "endSession"},
+      {"action": "focusQuestion"},
+      {"action": "togglePresentationUI"}
+    ],
+    "profiles": [],
+    "onboardingCompleted": true,
+    "connectionMethod": "Grok subscription",
+    "subscriptionClientID": "",
+    "grokBuildConnected": false
+  }
+}
