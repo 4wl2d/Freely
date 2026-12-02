@@ -297,6 +297,21 @@ Five supplemental system-voice framework fixtures produced TDT WER 25.27% and ex
 
 On December 1, the Rust `ami-heldout` replay at revision `25ed97cce09fa7317c54adafb9fd19cb7f1aff99` met the 24% English regression threshold on the same frozen AMI EN2001a remote source. The verified Core ML Parakeet TDT v3 model (`7dd20fe6b1797d35f5e3307e8b1732d9a178edfe`) processed 300 s and 15,000 frames per source on the Mac listed above. The whole-source [endpoint scorer](../Benchmarks/STT/endpoint_analyze.py) counted 210 errors over 894 remote reference words (23.49%) and 14 over 28 microphone reference words (50.00%). The executable SHA-256 is `73bc3102aa231a9521c9822f583c7cc4d0871acf6a51dc7d676b506fe9b32c19`. The unpaced direct Core ML replay covers this accuracy regression. Installed-app recognition, other languages and visible latency require separate evidence.
 
+Use the opt-in `ami-heldout-paced` mode of the same benchmark binary for direct Core ML component timing. Use the exact verified model and paired AMI cache and a fresh output directory.
+
+```sh
+"$spike_a_stt" verify-model "$model_dir"
+"$spike_a_stt" ami-heldout-paced "$ami_cache" "$new_run_dir" "$model_dir"
+kb run project-script -- script-benchmarks-stt-aligned-latency \
+  "$new_run_dir/paced-heldout.jsonl" "$new_run_dir/paced-fixtures.json" \
+  --expected-replays "$new_run_dir/paced-replay-plan.json" --require-input-clock \
+  --output "$new_run_dir/paced-aligned.json"
+kb run project-script -- script-benchmarks-stt-endpoint-analyze \
+  "$new_run_dir/paced-heldout.jsonl" --output "$new_run_dir/paced-endpoints.json"
+```
+
+An independent feeder releases both fixed PCM inputs in pairs, at least 20 ms apart. Each `input` row records source, integer sample boundary and actual arrival on the shared monotonic elapsed clock. A full input queue fails the replay. The trace records cumulative hypotheses for word alignment, includes the final decode as a labeled hypothesis observation, and retains separate per-window final texts for WER. Question final and silence final timing use the observed input boundary containing the respective annotated question end or latest reference word end. Missing input clocks and unmatched words remain in the alignment denominator. These component measurements do not establish application publication or compositor timing. The trace contains the benchmark's speech hypotheses and is written only by the explicit benchmark command.
+
 On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read Russian questions from 437 Common Voice contributors with networking blocked. Each backend received the same 2,294.97 seconds of audio, one 16 kHz window per recording. The Unicode scorer used all 3,302 reference words. Both backends completed every clip and produced no empty output. [Corpus](../Benchmarks/STT/release-corpus.md#rebuild-the-russian-scripted-references) · [Hashes and measurement receipt](../Benchmarks/results/macos-packaged-russian-common-voice.json)
 
 | Model | Word errors | WER |

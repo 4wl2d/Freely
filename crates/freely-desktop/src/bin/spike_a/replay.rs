@@ -6,7 +6,7 @@ use freely_stt::{
     ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine, SpeechHypothesis, SttError,
     SttSource,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "paced.rs"]
+mod paced;
 
 const MODEL_MANIFEST: &[u8] = include_bytes!("../../../../../Freely/Resources/model-manifest.json");
 const FRAME_SAMPLES: usize = SAMPLE_RATE / 50;
@@ -39,9 +42,11 @@ struct Fixture {
     questions: Vec<ReferenceQuestion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct ReferenceWord {
     start: f64,
+    #[serde(default)]
+    end: Option<f64>,
     text: String,
     channel: String,
 }
@@ -295,6 +300,7 @@ struct EndpointTrack {
     questions: Vec<ReferenceQuestion>,
     next_question: usize,
     previous_words: Vec<String>,
+    finalized_text: String,
 }
 
 impl EndpointTrack {
@@ -309,7 +315,14 @@ impl EndpointTrack {
             questions: Vec::new(),
             next_question: 0,
             previous_words: Vec::new(),
+            finalized_text: String::new(),
         }
+    }
+
+    fn add_reference(&mut self, mut fixture: Fixture) {
+        self.reference.extend(fixture.words);
+        fixture.questions.sort_by(|a, b| a.end.total_cmp(&b.end));
+        self.questions.extend(fixture.questions);
     }
 
     fn offer(
@@ -350,33 +363,57 @@ impl EndpointTrack {
         output: &mut impl Write,
         pending: Option<freely_stt::WorkerRequestHandle>,
         reason: Option<&str>,
+        timing: Option<paced::Stamp<'_>>,
     ) -> Result<()> {
         let hypothesis = pending.map(|request| request.recv()).transpose()?;
+        let observed = timing.map(paced::Stamp::elapsed);
         let source = source_name(self.source);
         let end = (self.frames * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
         if let Some(hypothesis) = &hypothesis {
-            emit(
-                output,
-                json!({
-                    "event": "partial", "engine": ENGINE, "source": source, "sourceEnd": end,
-                    "inferenceSeconds": hypothesis.processing_ms / 1_000.0, "backlogSeconds": 0.0,
-                    "text": hypothesis.text,
-                }),
-            )?;
+            let mut row = json!({
+                "event": "partial", "engine": ENGINE, "source": source, "sourceEnd": end,
+                "inferenceSeconds": hypothesis.processing_ms / 1_000.0, "backlogSeconds": 0.0,
+                "text": hypothesis.text,
+            });
+            if let (Some(timing), Some(observed)) = (timing, observed) {
+                timing.decorate(&mut row, end, observed);
+                row["backlogSeconds"] = json!(timing.dequeue_delay);
+                row["finalDecode"] = json!(reason.is_some());
+                row["text"] = json!(format!("{}{}", self.finalized_text, hypothesis.text));
+            }
+            emit(output, row)?;
         }
         if let Some(reason) = reason {
             let text = hypothesis
                 .as_ref()
                 .map_or("", |hypothesis| &hypothesis.text);
             let start = self.window.start_time();
-            emit(
-                output,
-                json!({
-                    "event": "final", "engine": ENGINE, "source": source, "sourceEnd": end,
-                    "windowStart": start, "reason": reason, "decoded": hypothesis.is_some(),
-                    "text": text,
-                }),
-            )?;
+            let mut row = json!({
+                "event": "final", "engine": ENGINE, "source": source, "sourceEnd": end,
+                "windowStart": start, "reason": reason, "decoded": hypothesis.is_some(),
+                "text": text,
+            });
+            if let (Some(timing), Some(observed)) = (timing, observed) {
+                timing.decorate(&mut row, end, observed);
+                if reason == "silence" && !text.trim().is_empty() {
+                    let reference_end = self
+                        .reference
+                        .iter()
+                        .filter_map(|word| word.end.map(|time| time - DENSE_SECONDS as f64))
+                        .filter(|time| *time > start && *time <= end)
+                        .max_by(f64::total_cmp);
+                    if let Some(latency) =
+                        reference_end.and_then(|time| timing.delay_since(time, observed))
+                    {
+                        row["finalizationFromReferenceSeconds"] = json!(latency);
+                    }
+                }
+                if !text.trim().is_empty() {
+                    self.finalized_text.push_str(text.trim());
+                    self.finalized_text.push(' ');
+                }
+            }
+            emit(output, row)?;
             self.previous_words.extend(normalized_words(text));
             while let Some(question) = self.questions.get(self.next_question) {
                 let question_end = question.end - DENSE_SECONDS as f64;
@@ -392,14 +429,17 @@ impl EndpointTrack {
                         .previous_words
                         .windows(tail.len())
                         .any(|window| window == tail);
-                emit(
-                    output,
-                    json!({
-                        "event": "questionFinal", "engine": ENGINE, "source": source,
-                        "sourceEnd": end, "windowStart": start, "questionEnd": question_end,
-                        "questionReference": question.text, "recognizedTail": recognized,
-                    }),
-                )?;
+                let mut row = json!({
+                    "event": "questionFinal", "engine": ENGINE, "source": source,
+                    "sourceEnd": end, "windowStart": start, "questionEnd": question_end,
+                    "questionReference": question.text, "recognizedTail": recognized,
+                });
+                if let (Some(timing), Some(observed)) = (timing, observed) {
+                    timing.decorate(&mut row, end, observed);
+                    row["delaySeconds"] =
+                        json!(timing.delay_since(question_end, observed).unwrap_or(-1.0));
+                }
+                emit(output, row)?;
                 self.next_question += 1;
             }
             let removed = self.previous_words.len().saturating_sub(20);
@@ -423,6 +463,7 @@ fn heldout_replay(
     output: &mut impl Write,
     worker: &SingleModelWorker,
     peaks: &mut Peaks,
+    paced_dir: Option<&Path>,
 ) -> Result<()> {
     let load = |source| {
         load_fixtures(
@@ -436,35 +477,41 @@ fn heldout_replay(
     let mut remote = EndpointTrack::new(SttSource::SystemAudio, SpeechWindow::system_default());
     let local_fixtures = load(local.source)?;
     let remote_fixtures = load(remote.source)?;
-    let fixture_count = local_fixtures.len();
-    for (index, (mut local_fixture, mut remote_fixture)) in
-        local_fixtures.into_iter().zip(remote_fixtures).enumerate()
-    {
-        let local_pcm = read_pcm(corpus, &local_fixture)?;
-        let remote_pcm = read_pcm(corpus, &remote_fixture)?;
-        local.reference.extend(local_fixture.words);
-        remote.reference.extend(remote_fixture.words);
-        local_fixture
-            .questions
-            .sort_by(|a, b| a.end.total_cmp(&b.end));
-        remote_fixture
-            .questions
-            .sort_by(|a, b| a.end.total_cmp(&b.end));
-        local.questions.extend(local_fixture.questions);
-        remote.questions.extend(remote_fixture.questions);
-        for (frame_index, (l, r)) in local_pcm
-            .chunks_exact(FRAME_SAMPLES)
-            .zip(remote_pcm.chunks_exact(FRAME_SAMPLES))
-            .enumerate()
+    if let Some(directory) = paced_dir {
+        let local_pcm = paced::preload(corpus, &mut local, local_fixtures)?;
+        let remote_pcm = paced::preload(corpus, &mut remote, remote_fixtures)?;
+        paced::replay(
+            directory,
+            output,
+            worker,
+            &mut local,
+            &mut remote,
+            &local_pcm,
+            &remote_pcm,
+        )?;
+    } else {
+        let fixture_count = local_fixtures.len();
+        for (index, (local_fixture, remote_fixture)) in
+            local_fixtures.into_iter().zip(remote_fixtures).enumerate()
         {
-            let eof = index + 1 == fixture_count
-                && (frame_index + 1) * FRAME_SAMPLES == MAX_MODEL_SAMPLES;
-            let (local_pending, local_reason) = local.offer(l, eof, worker);
-            let (remote_pending, remote_reason) = remote.offer(r, eof, worker);
-            local.resolve(output, local_pending, local_reason)?;
-            remote.resolve(output, remote_pending, remote_reason)?;
-            if frame_index % 16 == 0 {
-                peaks.sample();
+            let local_pcm = read_pcm(corpus, &local_fixture)?;
+            let remote_pcm = read_pcm(corpus, &remote_fixture)?;
+            local.add_reference(local_fixture);
+            remote.add_reference(remote_fixture);
+            for (frame_index, (l, r)) in local_pcm
+                .chunks_exact(FRAME_SAMPLES)
+                .zip(remote_pcm.chunks_exact(FRAME_SAMPLES))
+                .enumerate()
+            {
+                let eof = index + 1 == fixture_count
+                    && (frame_index + 1) * FRAME_SAMPLES == MAX_MODEL_SAMPLES;
+                let (local_pending, local_reason) = local.offer(l, eof, worker);
+                let (remote_pending, remote_reason) = remote.offer(r, eof, worker);
+                local.resolve(output, local_pending, local_reason, None)?;
+                remote.resolve(output, remote_pending, remote_reason, None)?;
+                if frame_index % 16 == 0 {
+                    peaks.sample();
+                }
             }
         }
     }
@@ -483,7 +530,7 @@ fn heldout_replay(
         emit(
             output,
             json!({
-                "event": "end", "engine": ENGINE, "source": source_name(track.source), "paced": false,
+                "event": "end", "engine": ENGINE, "source": source_name(track.source), "paced": paced_dir.is_some(),
                 "audioSeconds": HELDOUT_SECONDS, "frames20ms": track.frames,
                 "vadCPUSeconds": track.vad_seconds, "reference": reference,
                 "annotatedQuestionCount": track.questions.len(),
@@ -546,7 +593,7 @@ fn checked_memory() -> Result<ProcessMemorySnapshot> {
 pub(super) fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(operation) = args.next() else {
-        bail!("usage: spike_a_stt verify-model [MODEL_DIR] | (ami or ami-heldout) AMI_CACHE RESULT_DIR [MODEL_DIR] | probe-unload PCM VMMAP_LOG [MODEL_DIR]");
+        bail!("usage: spike_a_stt verify-model [MODEL_DIR] | (ami, ami-heldout, or ami-heldout-paced) AMI_CACHE RESULT_DIR [MODEL_DIR] | probe-unload PCM VMMAP_LOG [MODEL_DIR]");
     };
     if operation == "verify-model" {
         let model_dir = model_path(args.next())?;
@@ -562,14 +609,23 @@ pub(super) fn run() -> Result<()> {
         ensure!(args.next().is_none(), "unexpected argument");
         return probe_unload(&pcm, &model_dir, &map_path);
     }
-    let heldout_only = operation == "ami-heldout";
+    let paced = operation == "ami-heldout-paced";
+    let heldout_only = operation == "ami-heldout" || paced;
     ensure!(operation == "ami" || heldout_only, "unexpected operation");
     let corpus: PathBuf = args.next().context("missing AMI_CACHE")?.into();
     let result: PathBuf = args.next().context("missing RESULT_DIR")?.into();
     let model_dir = model_path(args.next())?;
     ensure!(args.next().is_none(), "unexpected argument");
     fs::create_dir_all(&result)?;
-    let mut heldout = BufWriter::new(File::create(result.join("heldout.jsonl"))?);
+    let file = if paced {
+        File::options()
+            .write(true)
+            .create_new(true)
+            .open(result.join("paced-heldout.jsonl"))?
+    } else {
+        File::create(result.join("heldout.jsonl"))?
+    };
+    let mut heldout = BufWriter::new(file);
     let engine = Arc::new(ObservedEngine {
         core: CoreMlTdtEngine::new(&model_dir),
         started: AtomicUsize::new(0),
@@ -588,6 +644,7 @@ pub(super) fn run() -> Result<()> {
             &mut heldout,
             &worker,
             &mut peaks,
+            paced.then_some(result.as_path()),
         )?;
         heldout.flush()?;
         return Ok(());
@@ -609,6 +666,7 @@ pub(super) fn run() -> Result<()> {
         &mut heldout,
         &worker,
         &mut peaks,
+        None,
     )?;
     heldout.flush()?;
     let cancellation_attempts = cancellation(&engine, &worker, &cancel_pcm)?;

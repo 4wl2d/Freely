@@ -331,6 +331,61 @@ class MeasurementTests(unittest.TestCase):
     def test_nearest_rank_small_sample(self):
         self.assertEqual(percentile([.1, .2, .9], .95), .9)
 
+    def test_observed_input_clock_uses_exact_arrival_and_retains_missing_words(self):
+        corpus = [
+            {'id': 'remote', 'sourceStart': 100, 'duration': .1, 'words': [
+                {'text': 'hello', 'end': 100.04}, {'text': 'there', 'end': 100.06},
+                {'text': 'friend', 'end': 100.08},
+            ]},
+            {'id': 'local', 'sourceStart': 100, 'duration': .1, 'words': [
+                {'text': 'welcome', 'end': 100.04},
+            ]},
+        ]
+        plan = [
+            {'source': 'systemAudio', 'fixture': 'remote'},
+            {'source': 'localUser', 'fixture': 'local'},
+        ]
+        rows = [{
+            'event': 'input', 'source': 'systemAudio', 'fixture': 'remote',
+            'frameIndex': frame, 'endSample': frame * 320, 'fixtureEnd': frame / 50, 'wallElapsed': wall,
+        } for frame, wall in [(2, .20), (3, .25), (5, .30)]]
+        rows.append({
+            'event': 'partial', 'source': 'systemAudio', 'fixture': 'remote',
+            'sourceEnd': .10, 'fixtureEnd': .10, 'wallElapsed': .31, 'text': 'hello there friend',
+        })
+        report = measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+        self.assertEqual(report['referenceWords'], 4)
+        self.assertEqual(report['observedInputFrames'], 3)
+        self.assertEqual(report['missingInputClockReferenceWords'], 2)
+        self.assertEqual(report['matchedWords'], 2)
+        self.assertEqual(report['coverage'], .5)
+        self.assertAlmostEqual(report['firstCorrectWordLatencyP50Seconds'], .06)
+        self.assertAlmostEqual(report['firstCorrectWordLatencyP95Seconds'], .11)
+        self.assertAlmostEqual(report['perFixture'][0]['firstCorrectWordLatencyP95Seconds'], .11)
+        rows[-1].update(sourceEnd=.08, fixtureEnd=.08)
+        missing = measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+        self.assertEqual(missing['referenceWords'], 4)
+        self.assertEqual(missing['matchedWords'], 0)
+        self.assertEqual(missing['partialsWithoutObservedInputClock'], 1)
+        rows[-1].update(sourceEnd=.10, fixtureEnd=.10, wallElapsed=.29)
+        with self.assertRaisesRegex(ValueError, 'precedes its audio frame'):
+            measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+        rows[-1].update(sourceEnd=.5, fixtureEnd=.5, wallElapsed=.31)
+        with self.assertRaisesRegex(ValueError, 'invalid input boundary'):
+            measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+
+    def test_observed_input_clock_requires_a_plan_and_monotonic_frames(self):
+        corpus = [{'id': 'remote', 'sourceStart': 0, 'duration': .1, 'words': []}]
+        plan = [{'source': 'systemAudio', 'fixture': 'remote'}]
+        rows = [{
+            'event': 'input', 'source': 'systemAudio', 'fixture': 'remote',
+            'frameIndex': frame, 'endSample': frame * 320, 'fixtureEnd': frame / 50, 'wallElapsed': wall,
+        } for frame, wall in [(1, .03), (2, .02)]]
+        with self.assertRaisesRegex(ValueError, 'explicit replay plan'):
+            measure(rows, corpus, require_input_clock=True)
+        with self.assertRaisesRegex(ValueError, 'Non-monotonic'):
+            measure(rows, corpus, expected_replays=plan, require_input_clock=True)
+
     def test_annotation_acronyms_preserve_case_and_compound_question_tails(self):
         self.assertEqual(technical_tokens('X_M_L_ and X. M. L. and xml'),['XML','and','XML','and','xml'])
         self.assertTrue(recognizes_tail('Some work is happening offline.','stuff that is happening off-line'))
