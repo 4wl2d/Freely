@@ -46,5 +46,38 @@
       "startSeconds": 804,
       "endSeconds": 831.0
     }
-  ]
+  ],
+  "alternateDraft": {
+    "model": "whisper-large-v3-turbo-q5_0",
+    "receipt": {
+      "archiveId": 1465,
+      "recordingLicense": "CC0-1.0",
+      "scope": "Russian ASR draft with sample-defined overlapping windows",
+      "windowSeconds": 15,
+      "strideSeconds": 12,
+      "audioPrefixSeconds": 1200,
+      "pcmSha256": "187964907cb1a4ec2ab139d427abbeb3c986d8dbb5b81f0e268bf66f9b5fdc70",
+      "workerBinarySha256": "42faeeea8be8cd5f894dd43099e39ff86daa7e8bcc7abc1d85fbbbf526b92643",
+      "modelSha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+      "windows": 100,
+      "failedWindows": 0,
+      "emptyWindows": 0,
+      "elapsedSeconds": 279.5090980840032,
+      "draftSha256": "d677f6cf152cd898d544fd968d9aed032e1e76b118de910cf398443f32ef3581"
+    },
+    "privateReviewWindowsSha256": "8121f846de03606e53e6d8097506c1a5fb8c674778c4b3fb450c5afad6efeb08",
+    "locatedDraftWindows": 5,
+    "sameWindowsAsSmall": 3
+  },
+  "contextAssistedReview": {
+    "privatePlanSha256": "b3dda8eda402e6c50c8d695b7a912b7e50c94432fc6f76d7c6ddc0db6f71a163",
+    "privateClipIndexSha256": "af11c13128a0eae6eb6199bd3e7fb77d440381e5e05e0c24eb0e17366a5e797e",
+    "witnessTypes": {
+      "context-only": 2,
+      "direct-adjacent-words": 8
+    },
+    "suggestedListeningClips": 10,
+    "totalClipSeconds": 210,
+    "humanReviewedTimedQuestions": 0
+  }
 }
