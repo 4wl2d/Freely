@@ -249,17 +249,22 @@ It then runs the installed Unlock and Show commands, verifies a different panel
 appears under the same owner, and closes it. Both modes save a separate JSON
 report via `install-smoke/run.json`.
 
-### Local meeting service preview
+### Owned Windows meeting service
 
-From a Windows QA profile with Freely closed, launch the installed executable
-with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. Prepare Parakeet or
-an exact bundled multilingual Whisper model, choose the speech language, and select a
-meeting application, explicitly choose **All system audio**, or turn system
-audio off and keep the microphone enabled. Leave answers disconnected or
-verify an exact model on a loopback, named API-key, custom OpenAI-compatible,
-Grok Build or approved ChatGPT plan connection. These configurations use the
-separate session process. Temporary notes and pinned facts are copied at Start
-through the authenticated channel and kept in meeting memory.
+With Freely closed, launch the installed executable normally. Prepare
+Parakeet or an exact bundled multilingual Whisper model, choose the speech
+language, and select a meeting application, explicitly choose **All system
+audio**, or turn system audio off and keep the microphone enabled. Leave
+answers disconnected or verify an exact model on a loopback, named API-key,
+custom OpenAI-compatible, Grok Build or approved ChatGPT plan connection.
+The separate meeting process receives the committed settings revision and the
+Start snapshot of temporary notes and pinned facts. It keeps them in meeting
+memory. Missing or changed settings require review before capture begins.
+
+For direct-session comparison on a disposable QA profile, launch Freely with
+`FREELY_SEPARATE_LOCAL_SESSION=0` in its environment. Use the ordinary launch
+for owned-session acceptance. Earlier QA invocations with the value `1` still
+exercise the owned session.
 
 Check that the secure session process starts only after **Start meeting**,
 that the panel receives microphone and application text, and that **Pause**,
@@ -300,10 +305,12 @@ offline, since the selected server controls its own activity.
 
 With a verified named API-key or custom answer connection, repeat the text
 answer checks and confirm the child uses the selected model and recipient.
-The child opens the scoped credential under the settings writer after
-verifying the Start revision. The key stays in the child. Test a missing key
-after verification and confirm Start returns a connection error after the
-child exits. Custom connections send answers only on explicit request.
+The child reads the scoped credential under the settings writer after
+verifying the Start revision. The key stays in the child. With a missing or
+unreadable named API key, confirm transcription continues and the selected
+provider reports a credential error when asked for an answer. After repairing
+the key, start a new meeting to use it. Custom connections still check their
+credential before capture and send answers only on explicit request.
 
 For the owned session's verified OpenAI Responses image route, approve one frame
 with an explicit question. Compare the panel preview with the PNG and recipient

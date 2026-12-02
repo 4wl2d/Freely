@@ -165,7 +165,8 @@ fn capture_scope(settings: &DesktopSettings) -> Option<CaptureScope<'_>> {
 }
 
 pub(in crate::windows_app) fn requested() -> bool {
-    std::env::var_os("FREELY_SEPARATE_LOCAL_SESSION").is_some_and(|value| value == "1")
+    // The direct session remains available for explicit QA comparison.
+    !std::env::var_os("FREELY_SEPARATE_LOCAL_SESSION").is_some_and(|value| value == "0")
 }
 
 pub(in crate::windows_app) fn eligible(settings: &DesktopSettings) -> bool {
