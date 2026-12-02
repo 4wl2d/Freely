@@ -1290,7 +1290,8 @@ impl PanelView {
                             ))
                         })
                         .when(
-                            recovery.verified() && settings.sharing != SharingPreparation::Pending,
+                            self.can_prepare_display_share()
+                                && settings.sharing != SharingPreparation::Pending,
                             |pane| {
                                 pane.child(div().flex().child(settings_control(
                                     "settings-hide-for-sharing",

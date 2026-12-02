@@ -863,6 +863,25 @@ async fn serve(
                 placement.displays_changed(compact.then_some(&*panel.window));
             }
             Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd => {
+                let mut privacy_focus_handoff = None;
+                if let Some(opened) = settings.as_ref().filter(|_| session_running) {
+                    let id = opened.id();
+                    let meeting_privacy = window.update(cx, |view, _, _| {
+                        view.settings.as_ref().is_some_and(|settings| {
+                            settings.id == id
+                                && matches!(settings.scope, SettingsScope::MeetingPrivacy)
+                        })
+                    })?;
+                    if meeting_privacy {
+                        if !can_close_settings(settings.as_ref(), window, cx)? {
+                            continue;
+                        }
+                        let previous = opened.previous_frontmost();
+                        if close_settings(&mut settings, cx, &export_dialog, initial.revision)? {
+                            privacy_focus_handoff = Some(previous);
+                        }
+                    }
+                }
                 set_meeting_compact(cx, window, &panel, &mut placement, false)?;
                 let revoke = window.update(cx, |view, window, cx| {
                     if view.cancel_diagnostics() {
@@ -875,6 +894,10 @@ async fn serve(
                     revoke
                 })?;
                 publish_screen_request(revoke)?;
+                if let Some(previous) = privacy_focus_handoff {
+                    panel.show()?;
+                    panel.focus_after_settings_handoff(previous);
+                }
             }
             Message::Command(PanelCommand::MeetingStarted(request_id)) => {
                 window.update(cx, |view, _, cx| {
