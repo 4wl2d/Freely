@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
-    WM_MOVING,
+    GetClientRect, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_DISPLAYCHANGE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING,
 };
 
 pub(super) enum Event {
@@ -130,7 +130,7 @@ pub(super) fn restore(window: &Window, cx: &Context<SetupWindow>) {
     .detach();
 }
 
-fn compact_window(view: &SetupWindow, window: &Window) -> Option<HWND> {
+pub(super) fn compact_window(view: &SetupWindow, window: &Window) -> Option<HWND> {
     if view.display_ui_hidden() || !view.desktop.as_ref()?.meeting.as_ref()?.is_compact() {
         return None;
     }
@@ -152,6 +152,35 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
     (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+}
+
+pub(super) fn resize_client_height(hwnd: HWND, height: i32) -> Option<()> {
+    if !visible_normal(hwnd) {
+        return None;
+    }
+    let outer = window_rect(hwnd)?;
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let client_height = client.bottom - client.top;
+    let frame_height = outer.bottom - outer.top - client_height;
+    if height <= 0 || client_height <= 0 || frame_height < 0 {
+        return None;
+    }
+    if height != client_height {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                outer.right - outer.left,
+                height + frame_height,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .ok()?;
+    }
+    Some(())
 }
 
 fn origin(rect: RECT) -> WindowsPanelPosition {

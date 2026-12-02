@@ -1,4 +1,5 @@
-use gpui::{px, App, Global, Window};
+use super::{compact_position, SetupWindow, COMPACT_SIZE};
+use gpui::{px, App, Global, Window, WindowHandle};
 use std::future::ready;
 use tokio::sync::mpsc;
 use windows::core::{IInspectable, Result};
@@ -71,11 +72,11 @@ fn read_factor(settings: &UISettings) -> Option<f32> {
     (1.0..=2.25).contains(&factor).then_some(factor as f32)
 }
 
-pub(super) fn observe(cx: &mut App) {
-    let (changed, mut changes) = mpsc::channel(1);
+pub(super) fn initialize(cx: &mut App) -> Option<mpsc::Receiver<()>> {
+    let (changed, changes) = mpsc::channel(1);
     let Ok(scale) = TextScale::new(changed) else {
         tracing::warn!("Could not read Windows text size settings");
-        return;
+        return None;
     };
     cx.set_global(scale);
     cx.on_app_quit(|cx| {
@@ -83,22 +84,52 @@ pub(super) fn observe(cx: &mut App) {
         ready(())
     })
     .detach();
+    Some(changes)
+}
+
+pub(super) fn observe(
+    primary: WindowHandle<SetupWindow>,
+    mut changes: mpsc::Receiver<()>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
         while changes.recv().await.is_some() {
-            if cx
-                .update(|cx| {
-                    let Some(scale) = cx.try_global::<TextScale>() else {
-                        return;
-                    };
-                    let updated = read_factor(&scale.settings);
-                    if let Some(factor) = updated.filter(|f| *f != scale.factor) {
-                        cx.global_mut::<TextScale>().factor = factor;
-                        cx.refresh_windows();
-                    }
-                })
-                .is_err()
-            {
+            let Ok(updated) = cx.update(|cx| {
+                let scale = cx.try_global::<TextScale>()?;
+                let factor =
+                    read_factor(&scale.settings).filter(|factor| *factor != scale.factor)?;
+                cx.global_mut::<TextScale>().factor = factor;
+                cx.refresh_windows();
+                Some(factor)
+            }) else {
                 break;
+            };
+            let Some(factor) = updated else { continue };
+            let Ok(resize) = primary.update(cx, |view, window, _| {
+                if !view.primary_window(window)
+                    || view.settings_window.is_some()
+                    || window.is_fullscreen()
+                    || view
+                        .display_share
+                        .as_ref()
+                        .is_some_and(|owner| owner.confirming)
+                    || view
+                        .desktop
+                        .as_ref()
+                        .is_some_and(|desktop| desktop.stopping)
+                {
+                    return None;
+                }
+                let hwnd = compact_position::compact_window(view, window)?;
+                let height = (f32::from(COMPACT_SIZE.height) * factor * window.scale_factor())
+                    .round() as i32;
+                Some((hwnd, height))
+            }) else {
+                break;
+            };
+            if let Some((hwnd, height)) = resize {
+                // SetWindowPos can synchronously dispatch messages back into GPUI.
+                let _ = compact_position::resize_client_height(hwnd, height);
             }
         }
     })

@@ -316,9 +316,11 @@ fn run(
             })
             .detach();
         }
-        if !is_smoke {
-            text_scale::observe(cx);
-        }
+        let text_scale_changes = if is_smoke {
+            None
+        } else {
+            text_scale::initialize(cx)
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None, PANEL_SIZE, cx,
@@ -413,6 +415,9 @@ fn run(
             }
         };
         close_trace::mark("panel-window-opened");
+        if let Some(changes) = text_scale_changes {
+            text_scale::observe(handle, changes, cx);
+        }
         if !handle
             .read(cx)
             .is_ok_and(|view| view.accessibility.is_some())
