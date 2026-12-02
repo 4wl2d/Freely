@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "scope": "Unsigned hosted Windows 11 ARM64 package. Ordinary installed Start, consent and End with a missing application source and the microphone disabled.",
+  "sourceRevision": "59cb14d7cf14233feef1ea6689391b45691e0d09",
+  "sourceTree": "179e0593c1b2513d8612648d4a63a12371f773fd",
+  "os": "Microsoft Windows 11 Enterprise",
+  "osVersion": "10.0.26200",
+  "architecture": "arm64",
+  "msiSha256": "37d37b4c071d016bad03e6fc6c71be61f61a166181b5ef42ab88826bf8090a3b",
+  "installedExecutableSha256": "dcc93905df702adf544a9fefafc9661fb4f32992337b6db12c3cddb3f6bc667e",
+  "exampleScenario": "unavailableApplication",
+  "boundProcessCount": 3,
+  "ownedJobEmpty": true,
+  "exitCodes": {
+    "panel": 0,
+    "session": 0,
+    "owner": 0
+  },
+  "endActionToOwnedSessionExitMs": 75,
+  "traceSha256": "c05dca4e877e3665a034de691158ea487f7f706d9130c40bf2d364893b68b53f",
+  "upgradeReportSha256": "2229fb6110bafaf025e5f3a86aac68aa2b780271d0a768988030828485993f60",
+  "ownedMeetingReportSha256": "1a41458e30684e0cf37696211d166421c7108cbec3f878239de95ee8ee66c71d",
+  "watchdogReceiptSha256": "f19913fd4ae0b252cd9e5aa53a0b88eae3f1ee443d509866cf3e3642408181ae",
+  "checkpointCount": 25,
+  "workerExitCode": 0,
+  "workerJobEmpty": true,
+  "installerState": "removed",
+  "workflowRunId": "46937589778",
+  "jobId": "143663174352",
+  "artifactId": "15640248603",
+  "packageArtifactId": "15637574238",
+  "upgradeArtifactId": "15638198030",
+  "nativeTestsSeenInConsole": [
+    "whisper_speech_language_invoke_is_bound_to_the_current_local_audio_settings",
+    "passive_display_change_preserves_the_exact_windows_enabled_state",
+    "recovery_restores_a_verified_backup_over_a_corrupt_live_directory",
+    "repair_uses_verified_backup_before_checking_download_capacity",
+    "rejected_range_retries_once_without_resuming_and_publishes_verified_weights"
+  ],
+  "liveCheckpointPhasesSeenInConsole": [
+    "--smoke-test",
+    "residentRound1"
+  ],
+  "jobLogSha256": "6d680104f6b6b9097df02efe49f57f2c1197fd725f4fde04fbf96f5b92ab39df",
+  "syntheticSurfacesArtifactId": "15640204270",
+  "syntheticSurfacePngSha256": {
+    "meeting": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4",
+    "answer": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232",
+    "connection-error": "31598750a765678d1487d31412972c3613829a3977330a8b759e8895a7e2db0c",
+    "presentation": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+  }
+}

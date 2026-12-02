@@ -134,6 +134,10 @@ The macOS 26 fixture on `b9e4ada` captured all four surfaces and reaped its proc
 
 The hosted Windows ARM64 job on `b9e4ada` uploaded its MSI and passed the unsigned upgrade fixture. GitHub recorded loss of communication with the runner during the installed smoke step. Its installed runtime and process retirement remain unverified for this run. [ARM64 job](https://github.com/4wl2d/Freely/actions/runs/46933608225/job/143649051667) · [ARM64 upgrade receipt](https://github.com/4wl2d/Freely/actions/runs/46933608225/artifacts/15637119173)
 
+The `59cb14d` Windows 11 ARM64 job verified the unsigned MSI upgrade, installed startup, consent and End with a missing application source and the microphone disabled. The owner, panel and session exited zero and their Job emptied. The watchdog relayed two live checkpoints and verified its own worker Job at exit. The native tests exercised Whisper language action scope, display recovery, interrupted model publication and download retry. The four synthetic window receipts and PNG hashes match. [ARM64 audit](../Benchmarks/results/windows-arm64-hosted-smoke-59cb14d.json) · [Installed evidence](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640248603) · [Synthetic surfaces](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640204270)
+
+The `59cb14d` macOS 15 and macOS 26 jobs launched their mounted ad hoc DMGs. Both installer hashes match the run provenance. The first-run images match the archived copies for their respective OS. macOS 26 also captured all four synthetic surfaces with PNG hashes matching the window receipts. [macOS 15 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173798) · [macOS 26 job](https://github.com/4wl2d/Freely/actions/runs/46937589778/job/143663173614) · [Captured surfaces](https://github.com/4wl2d/Freely/actions/runs/46937589778/artifacts/15640905426)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
