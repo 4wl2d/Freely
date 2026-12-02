@@ -254,16 +254,27 @@ function Initialize-FreelyHostedScreenshotReader {
     }
 }
 
+function Test-FreelyWelcomeSettingsExist {
+    param([string]$ProfileRoot)
+
+    $settings = @(
+        (Join-Path $ProfileRoot 'Desktop/settings.json'),
+        (Join-Path $ProfileRoot 'Desktop/.settings.json.tmp')
+    )
+    return (Test-Path -LiteralPath $settings) -contains $true
+}
+
 function Save-FreelyHostedSetupScreenshot {
-    param($Job, $Initial, [string]$Report, [string]$ProfileRoot)
+    param(
+        $Job, $Initial, [string]$Report, [string]$ProfileRoot,
+        [string]$Language, [string]$PreviousFrameSha256
+    )
 
     $evidence = [ordered]@{ schemaVersion = 1; method = 'printWindowClient'; status = 'unavailable' }
+    if ($Language) { $evidence.language = $Language }
+    if ($PreviousFrameSha256) { $evidence.preSwitchFrameSha256 = $PreviousFrameSha256 }
     try {
-        $settingsPaths = @(
-            (Join-Path $ProfileRoot 'Desktop/settings.json'),
-            (Join-Path $ProfileRoot 'Desktop/.settings.json.tmp')
-        )
-        if ((Test-Path -LiteralPath $settingsPaths) -contains $true) {
+        if (Test-FreelyWelcomeSettingsExist $ProfileRoot) {
             $evidence.status = 'skipped'
             $evidence.reason = 'settingsPresent'
             return
@@ -279,7 +290,7 @@ function Save-FreelyHostedSetupScreenshot {
             $panel.MainWindowTitle -cne 'Freely' -or $Job.ProcessIds() -notcontains $panel.Id) {
             throw 'The installed panel changed before publishing its screenshot.'
         }
-        if ((Test-Path -LiteralPath $settingsPaths) -contains $true) {
+        if (Test-FreelyWelcomeSettingsExist $ProfileRoot) {
             $evidence.status = 'skipped'
             $evidence.reason = 'settingsPresent'
             return
@@ -287,6 +298,10 @@ function Save-FreelyHostedSetupScreenshot {
 
         $path = [IO.Path]::ChangeExtension($Report, 'png')
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($frame.Png)).ToLowerInvariant()
+        if ($PreviousFrameSha256 -and $hash -ceq $PreviousFrameSha256) {
+            $evidence.reason = 'localizedFrameUnchanged'
+            return
+        }
         $staged = "$path.$([guid]::NewGuid()).tmp"
         try {
             [IO.File]::WriteAllBytes($staged, $frame.Png)
@@ -323,17 +338,16 @@ function Save-FreelyHostedSetupScreenshot {
 }
 
 function Assert-FreelyHostedWelcome {
-    param($Job, $Initial, [string]$Probe, [string]$Report, [string]$ProfileRoot, [bool]$ProfileExisted)
+    param(
+        $Job, $Initial, [string]$Probe, [string]$Report, [string]$ProfileRoot,
+        [bool]$ProfileExisted, [string]$RussianScreenshotReport
+    )
 
     $evidence = [ordered]@{
-        schemaVersion = 1; method = 'uiaReadOnly'; language = 'en'; status = 'failed'; stage = 'freshProfile'
+        schemaVersion = 1; method = 'uiaWelcomeLocale'; initialLanguage = 'en'; status = 'failed'; stage = 'freshProfile'
     }
     try {
-        $settings = @(
-            (Join-Path $ProfileRoot 'Desktop/settings.json'),
-            (Join-Path $ProfileRoot 'Desktop/.settings.json.tmp')
-        )
-        if ($ProfileExisted -or ((Test-Path -LiteralPath $settings) -contains $true)) {
+        if ($ProfileExisted -or (Test-FreelyWelcomeSettingsExist $ProfileRoot)) {
             throw 'The hosted welcome check requires a fresh Freely profile.'
         }
         $evidence.stage = 'probeAvailable'
@@ -348,6 +362,19 @@ function Assert-FreelyHostedWelcome {
             throw 'The owned Freely window changed before UI Automation.'
         }
         $evidence.panelPid = $panel.Id
+
+        $englishFrameHash = $null
+        if ($RussianScreenshotReport) {
+            try {
+                Initialize-FreelyHostedScreenshotReader
+                $frame = [Freely.InstalledTests.HostedSetupScreenshot]::Capture($panel, $Initial.Window)
+                $englishFrameHash = [Convert]::ToHexString(
+                    [Security.Cryptography.SHA256]::HashData($frame.Png)).ToLowerInvariant()
+            }
+            catch {
+                Write-Warning 'Could not read the same-window English baseline for the Russian screenshot.'
+            }
+        }
         $evidence.stage = 'readUiAutomation'
         $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::GetFullPath($Probe))
         $start.UseShellExecute = $false
@@ -364,6 +391,11 @@ function Assert-FreelyHostedWelcome {
             }
             $evidence.probeExitCode = $process.ExitCode
             if ($process.ExitCode -ne 0) {
+                if ($process.ExitCode -eq 5) { $evidence.stage = 'waitForActivePanel' }
+                elseif ($process.ExitCode -eq 6) { $evidence.stage = 'invokeLanguageSwitch' }
+                elseif ($process.ExitCode -ge 31 -and $process.ExitCode -le 45) {
+                    $evidence.stage = 'observeRussianWelcome'
+                }
                 throw "Hosted welcome UI Automation failed (probe exit $($process.ExitCode))."
             }
         }
@@ -374,11 +406,19 @@ function Assert-FreelyHostedWelcome {
         $panel.Refresh()
         if ($panel.HasExited -or $panel.MainWindowHandle -ne $Initial.Window -or
             $panel.MainWindowTitle -cne 'Freely' -or $Job.ProcessIds() -notcontains $panel.Id -or
-            ((Test-Path -LiteralPath $settings) -contains $true)) {
+            (Test-FreelyWelcomeSettingsExist $ProfileRoot)) {
             throw 'The owned first-run Freely window or profile changed during UI Automation.'
+        }
+        if ($RussianScreenshotReport -and $englishFrameHash) {
+            Save-FreelyHostedSetupScreenshot $Job $Initial $RussianScreenshotReport $ProfileRoot 'ru' $englishFrameHash
+            if (Test-Path -LiteralPath $RussianScreenshotReport -PathType Leaf) {
+                $evidence.russianScreenshotReport = Split-Path -Leaf $RussianScreenshotReport
+            }
         }
         $evidence.stage = 'finished'
         $evidence.status = 'passed'
+        $evidence.finalLanguage = 'ru'
+        $evidence.verifiedLanguages = @('en', 'ru')
         $evidence.disclosure = $true
         $evidence.localTranscriptionInvokable = $true
         $evidence.connectAiInvokable = $true
@@ -462,7 +502,11 @@ function Invoke-FreelyResidentSmoke {
             }
             if ($isWelcomeRound) {
                 try {
-                    Assert-FreelyHostedWelcome $job $initial $WelcomeProbe $WelcomeReport $SetupProfileRoot $SetupProfileExisted
+                    $russianScreenshotReport = if ($SetupCaptureReport) {
+                        [IO.Path]::ChangeExtension($SetupCaptureReport, 'ru.json')
+                    }
+                    Assert-FreelyHostedWelcome $job $initial $WelcomeProbe $WelcomeReport $SetupProfileRoot `
+                        $SetupProfileExisted $russianScreenshotReport
                 }
                 catch {
                     $welcomeFailure = $_
@@ -502,7 +546,13 @@ function Invoke-FreelyResidentSmoke {
                 $stageLabel = if ($isWelcomeRound) { 'welcome panel retirement' } else { 'ordinary close' }
                 Write-Host "Resident Startup round $hostedRound verified $stageLabel."
             }
-            if ($isWelcomeRound) { $welcomeRetirement = $round }
+            if ($isWelcomeRound) {
+                $welcomeRetirement = $round
+                $round.welcomeSettingsUnchanged = !(Test-FreelyWelcomeSettingsExist $SetupProfileRoot)
+                if (!$round.welcomeSettingsUnchanged) {
+                    throw 'The welcome language switch wrote settings before the panel retired.'
+                }
+            }
             else { $rounds += $round }
         }
         catch {

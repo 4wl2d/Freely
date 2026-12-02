@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cwchar>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -31,16 +32,50 @@ bool matches_panel(HWND window, DWORD pid, HANDLE process) {
         && IsWindowVisible(window) && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
 }
 
-bool can_invoke(IUIAutomationElement* element) {
-    BOOL enabled = FALSE;
-    ComPtr<IUIAutomationInvokePattern> invoke;
-    return SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && enabled
-        && SUCCEEDED(element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.GetAddressOf())))
-        && invoke;
+bool panel_is_active(HWND window, DWORD pid) {
+    DWORD owner = 0;
+    const auto thread = GetWindowThreadProcessId(window, &owner);
+    GUITHREADINFO gui{};
+    gui.cbSize = static_cast<DWORD>(sizeof(gui));
+    return thread != 0 && owner == pid && GetGUIThreadInfo(thread, &gui) && gui.hwndActive == window;
 }
 
-// The three bits describe missing or ambiguous expected elements, without logging the tree.
-int missing_elements(IUIAutomation2* automation, IUIAutomationCondition* condition, HWND window, DWORD pid) {
+ComPtr<IUIAutomationInvokePattern> enabled_invoke(IUIAutomationElement* element) {
+    BOOL enabled = FALSE;
+    ComPtr<IUIAutomationInvokePattern> invoke;
+    if (FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled
+        || FAILED(element->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.GetAddressOf())))) {
+        return {};
+    }
+    return invoke;
+}
+
+enum class Language { English, Russian };
+
+constexpr std::wstring_view russian_disclosure =
+    L"Добро пожаловать в Freely. После нажатия «Начать встречу» Freely захватывает звук "
+    L"с выбранного микрофона и из выбранного приложения. При локальной расшифровке звук "
+    L"остаётся на компьютере. Для облачной расшифровки нужно отдельное согласие на отправку "
+    L"звука. Выбранный ИИ получает контекст разговора для ответов по запросу и для автоматических "
+    L"подсказок, если они включены.";
+
+bool matches_disclosure(std::wstring_view label, Language language) {
+    if (language == Language::Russian) {
+        return label == russian_disclosure;
+    }
+    return label.find(L"Welcome to Freely.") == 0
+        && label.find(L"Local transcription keeps audio on this PC.") != std::wstring_view::npos
+        && label.find(L"Cloud transcription") != std::wstring_view::npos;
+}
+
+struct WelcomeInspection {
+    // Bits represent missing or ambiguous disclosure, local, connect and language controls.
+    int missing = 15;
+    ComPtr<IUIAutomationInvokePattern> language_switch;
+};
+
+WelcomeInspection inspect_welcome(IUIAutomation2* automation, IUIAutomationCondition* condition,
+    HWND window, DWORD pid, Language language) {
     ComPtr<IUIAutomationElement> root;
     ComPtr<IUIAutomationElementArray> elements;
     int owner = 0;
@@ -49,12 +84,18 @@ int missing_elements(IUIAutomation2* automation, IUIAutomationCondition* conditi
         || FAILED(root->get_CurrentProcessId(&owner)) || static_cast<DWORD>(owner) != pid
         || FAILED(root->FindAll(TreeScope_Descendants, condition, elements.GetAddressOf())) || !elements
         || FAILED(elements->get_Length(&length)) || length < 0 || length > 128) {
-        return 7;
+        return {};
     }
 
     int introductions = 0;
     int local_buttons = 0;
     int connect_buttons = 0;
+    int language_buttons = 0;
+    WelcomeInspection inspection;
+    const bool russian = language == Language::Russian;
+    const std::wstring_view local = russian ? L"Начать с локальной расшифровки" : L"Start with local transcription";
+    const std::wstring_view connect = russian ? L"Подключить ИИ" : L"Connect AI";
+    const std::wstring_view switch_label = russian ? L"English" : L"Русский";
     for (int index = 0; index < length; ++index) {
         ComPtr<IUIAutomationElement> element;
         CONTROLTYPEID type = 0;
@@ -67,21 +108,47 @@ int missing_elements(IUIAutomation2* automation, IUIAutomationCondition* conditi
         const auto result = element->get_CurrentName(&name);
         if (SUCCEEDED(result) && name) {
             const std::wstring_view label(name, SysStringLen(name));
-            if (type == UIA_TextControlTypeId && label.find(L"Welcome to Freely.") == 0
-                && label.find(L"Local transcription keeps audio on this PC.") != std::wstring_view::npos
-                && label.find(L"Cloud transcription") != std::wstring_view::npos) {
+            if (type == UIA_TextControlTypeId && matches_disclosure(label, language)) {
                 ++introductions;
             } else if (type == UIA_ButtonControlTypeId) {
-                if (label == L"Start with local transcription" && can_invoke(element.Get())) {
+                if (label == local && enabled_invoke(element.Get())) {
                     ++local_buttons;
-                } else if (label == L"Connect AI" && can_invoke(element.Get())) {
+                } else if (label == connect && enabled_invoke(element.Get())) {
                     ++connect_buttons;
+                } else if (label == switch_label) {
+                    int button_owner = 0;
+                    if (SUCCEEDED(element->get_CurrentProcessId(&button_owner))
+                        && static_cast<DWORD>(button_owner) == pid) {
+                        if (auto invoke = enabled_invoke(element.Get())) {
+                            ++language_buttons;
+                            inspection.language_switch = std::move(invoke);
+                        }
+                    }
                 }
             }
         }
         SysFreeString(name);
     }
-    return (introductions == 1 ? 0 : 1) | (local_buttons == 1 ? 0 : 2) | (connect_buttons == 1 ? 0 : 4);
+    inspection.missing = (introductions == 1 ? 0 : 1) | (local_buttons == 1 ? 0 : 2)
+        | (connect_buttons == 1 ? 0 : 4) | (language_buttons == 1 ? 0 : 8);
+    return inspection;
+}
+
+int confirm_russian(IUIAutomation2* automation, IUIAutomationCondition* condition,
+    HWND window, DWORD pid, HANDLE process) {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    int missing = 15;
+    do {
+        if (!matches_panel(window, pid, process)) {
+            return 3;
+        }
+        missing = inspect_welcome(automation, condition, window, pid, Language::Russian).missing;
+        if (missing == 0) {
+            return matches_panel(window, pid, process) ? 0 : 3;
+        }
+        Sleep(75);
+    } while (Clock::now() < deadline);
+    return 30 + missing;
 }
 
 int read_welcome(HWND window, DWORD pid, HANDLE process) {
@@ -91,23 +158,32 @@ int read_welcome(HWND window, DWORD pid, HANDLE process) {
             IID_PPV_ARGS(automation.GetAddressOf()))) || !automation
         || FAILED(automation->put_ConnectionTimeout(1000))
         || FAILED(automation->put_TransactionTimeout(1000))
+        || FAILED(automation->put_AutoSetFocus(FALSE))
         || FAILED(automation->CreateTrueCondition(condition.GetAddressOf())) || !condition) {
         return 4;
     }
 
-    const auto deadline = Clock::now() + std::chrono::seconds(6);
-    int missing = 7;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    int missing = 15;
     do {
         if (!matches_panel(window, pid, process)) {
             return 3;
         }
-        missing = missing_elements(automation.Get(), condition.Get(), window, pid);
-        if (missing == 0) {
-            return matches_panel(window, pid, process) ? 0 : 3;
+        auto english = inspect_welcome(automation.Get(), condition.Get(), window, pid, Language::English);
+        missing = english.missing;
+        if (missing == 0 && panel_is_active(window, pid)) {
+            if (!matches_panel(window, pid, process)) {
+                return 3;
+            }
+            // Invoke only the ephemeral language toggle and require an observed new tree.
+            if (FAILED(english.language_switch->Invoke())) {
+                return 6;
+            }
+            return confirm_russian(automation.Get(), condition.Get(), window, pid, process);
         }
         Sleep(75);
     } while (Clock::now() < deadline);
-    return 10 + missing;
+    return missing == 0 ? 5 : 10 + missing;
 }
 
 }  // namespace
