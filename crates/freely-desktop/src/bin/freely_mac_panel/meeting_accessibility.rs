@@ -469,9 +469,57 @@ struct Action {
     send: UnboundedSender<Message>,
 }
 
-pub(crate) struct Node {
+struct Node {
     view: Retained<NSView>,
     press: Option<Rc<Cell<Option<Press>>>>,
+}
+
+impl Node {
+    fn new(target: Target, mtm: MainThreadMarker, send: &UnboundedSender<Message>) -> Self {
+        let (view, role, press) = if target.is_text() {
+            (
+                NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO),
+                unsafe { NSAccessibilityStaticTextRole },
+                None,
+            )
+        } else {
+            let press = Rc::new(Cell::new(None));
+            let view = ActionView::alloc(mtm).set_ivars(Action {
+                press: press.clone(),
+                send: send.clone(),
+            });
+            let view: Retained<ActionView> =
+                unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
+            (
+                view.into_super().into_super().into_super(),
+                unsafe { NSAccessibilityButtonRole },
+                Some(press),
+            )
+        };
+        view.setAccessibilityElement(true);
+        view.setAccessibilityRole(Some(role));
+        view.setAccessibilityIdentifier(Some(&NSString::from_str(target.identifier())));
+        view.setHidden(true);
+        Self { view, press }
+    }
+
+    fn end_revision(&self) -> Option<Uuid> {
+        match self.press.as_ref()?.get()? {
+            Press::EndChoice(revision, _) => Some(revision),
+            _ => None,
+        }
+    }
+
+    fn disable(&self) {
+        if let Some(press) = &self.press {
+            press.set(None);
+        }
+    }
+}
+
+pub(crate) struct Projection {
+    nodes: [RefCell<Rc<Node>>; NODE_COUNT],
+    send: UnboundedSender<Message>,
 }
 
 define_class!(
@@ -507,7 +555,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = [Node; NODE_COUNT]]
+    #[ivars = Projection]
     pub(crate) struct MeetingAccessibility;
 
     impl MeetingAccessibility {
@@ -526,41 +574,16 @@ impl MeetingAccessibility {
         mtm: MainThreadMarker,
         send: UnboundedSender<Message>,
     ) -> Retained<Self> {
-        let nodes = Target::ALL.map(|target| {
-            let (view, role, press) = if target.is_text() {
-                (
-                    NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO),
-                    unsafe { NSAccessibilityStaticTextRole },
-                    None,
-                )
-            } else {
-                let press = Rc::new(Cell::new(None));
-                let view = ActionView::alloc(mtm).set_ivars(Action {
-                    press: press.clone(),
-                    send: send.clone(),
-                });
-                let view: Retained<ActionView> =
-                    unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO] };
-                (
-                    view.into_super().into_super().into_super(),
-                    unsafe { NSAccessibilityButtonRole },
-                    Some(press),
-                )
-            };
-            view.setAccessibilityElement(true);
-            view.setAccessibilityRole(Some(role));
-            view.setAccessibilityIdentifier(Some(&NSString::from_str(target.identifier())));
-            view.setHidden(true);
-            Node { view, press }
-        });
-        let group = Self::alloc(mtm).set_ivars(nodes);
+        let nodes = Target::ALL.map(|target| RefCell::new(Rc::new(Node::new(target, mtm, &send))));
+        let group = Self::alloc(mtm).set_ivars(Projection { nodes, send });
         let group: Retained<Self> =
             unsafe { msg_send![super(group), initWithFrame: content.bounds()] };
         group.setAccessibilityElement(true);
         group.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
         group.setAccessibilityLabel(Some(ns_string!("Freely")));
         group.setAutoresizingMask(gpui_view.autoresizingMask());
-        for node in group.ivars() {
+        for slot in &group.ivars().nodes {
+            let node = Rc::clone(&slot.borrow());
             group.addSubview(&node.view);
         }
         content.addSubview_positioned_relativeTo(
@@ -580,12 +603,12 @@ impl MeetingAccessibility {
         let visible = self.window().is_some_and(|window| window.isVisible());
         let height = self.bounds().size.height;
         let mut layout_changed = false;
-        for ((target, node), sample) in Target::ALL.into_iter().zip(self.ivars()).zip(frame) {
-            let view = &node.view;
+        let projection = self.ivars();
+        for ((target, slot), sample) in Target::ALL.into_iter().zip(&projection.nodes).zip(frame) {
+            let mut node = Rc::clone(&slot.borrow());
             let Some(sample) = sample.filter(|_| visible) else {
-                if let Some(press) = &node.press {
-                    press.set(None);
-                }
+                node.disable();
+                let view = &node.view;
                 if !view.isHidden() {
                     view.setHidden(true);
                     view.setAccessibilityLabel(None);
@@ -595,6 +618,22 @@ impl MeetingAccessibility {
                 }
                 continue;
             };
+            if matches!(sample.action, Some(Press::EndChoice(revision, _))
+                if node.end_revision() != Some(revision))
+            {
+                node = Rc::new(Node::new(target, self.mtm(), &projection.send));
+                // Retained AX elements can outlive the confirmation that created them.
+                let retired = slot.replace(Rc::clone(&node));
+                retired.disable();
+                self.addSubview_positioned_relativeTo(
+                    &node.view,
+                    NSWindowOrderingMode::Above,
+                    Some(&retired.view),
+                );
+                retired.view.removeFromSuperview();
+                layout_changed = true;
+            }
+            let view = &node.view;
             if let Some(press) = &node.press {
                 press.set(sample.action.or_else(|| target.action().map(Press::Quick)));
             }
