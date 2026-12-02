@@ -77,7 +77,7 @@ function Wait-FreelyResidentPanel {
     if ($Owner.HasExited) {
         throw "Resident owner exited with $($Owner.ExitCode) before its panel became visible."
     }
-    throw 'The installed resident preview did not show an owned native Freely window.'
+    throw 'The installed executable did not show an owned native Freely window.'
 }
 
 function Wait-FreelyResidentHide {
@@ -397,7 +397,7 @@ function Invoke-FreelyResidentSmoke {
     $preflight = Get-FreelyResidentStatus $Executable $Directory
     if (!$preflight -or $preflight['mode'] -cne 'inactive' -or $preflight['active'] -or
         $preflight['ready'] -or $preflight['visible_windows'] -ne 0) {
-        throw 'Resident preview requires a disposable Windows profile with Freely closed and display sharing inactive.'
+        throw 'Resident smoke requires a disposable Windows profile with Freely closed and display sharing inactive.'
     }
     $rounds = @()
     $ordinaryRounds = if ($Mode -eq 'ManualHide') { 1 } else { 2 }
@@ -423,9 +423,10 @@ function Invoke-FreelyResidentSmoke {
                 if ($traceHostedStartup) {
                     $hostedRound = $roundNumber
                     $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $closeTrace
-                    Write-Host "Resident Startup round $roundNumber is starting its owner."
+                    Write-Host "Resident Startup round $roundNumber is launching the installed executable without arguments."
                 }
-                $owner = $job.Start($Executable, '--resident-panel', $Directory)
+                $launchArguments = if ($Mode -eq 'Startup') { '' } else { '--resident-panel' }
+                $owner = $job.Start($Executable, $launchArguments, $Directory)
             }
             finally {
                 if ($traceHostedStartup) { $env:FREELY_HOSTED_RESIDENT_CLOSE_TRACE = $priorCloseTrace }
@@ -434,9 +435,23 @@ function Invoke-FreelyResidentSmoke {
             if ($hostedRound) { Write-Host "Resident Startup round $hostedRound verified visible status." }
             $panel = $initial.Process
             $round = [ordered]@{
+                launchWithoutArguments = ($launchArguments -ceq '')
                 ownerPid = $owner.Id
                 initialPanelPid = $panel.Id
                 initialVisibleWindows = $initial.Status['visible_windows']
+            }
+            if ($Mode -eq 'Startup' -and $i -eq 0) {
+                $duplicate = $job.Start($Executable, '', $Directory)
+                try {
+                    if (!$duplicate.WaitForExit(15000) -or $duplicate.ExitCode -ne 0 -or
+                        $owner.HasExited -or $panel.HasExited) {
+                        throw 'A repeated normal launch did not leave the original Freely owner and panel running.'
+                    }
+                    $round.duplicateLaunchExitCode = $duplicate.ExitCode
+                }
+                finally {
+                    $duplicate.Dispose()
+                }
             }
             if ($SetupCaptureReport -and $i -eq 0) {
                 Save-FreelyHostedSetupScreenshot $job $initial $SetupCaptureReport $SetupProfileRoot

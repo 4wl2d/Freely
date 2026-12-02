@@ -48,8 +48,8 @@ use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
-    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareMode,
-    DisplayShareStore, InterfaceLanguage, PreferencesError, SystemAudioScope, WindowsPanelPosition,
+    DesktopLocalSpeechModel, DesktopSettings, DesktopSettingsStore, DisplayShareStore,
+    InterfaceLanguage, PreferencesError, SystemAudioScope, WindowsPanelPosition,
 };
 use freely_stt::ModelInstallError;
 use gpui::{
@@ -85,14 +85,14 @@ const MIN_PANEL_HEIGHT: Pixels = px(280.0);
 pub fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let result = match args.next() {
-        None => launch(None),
+        None => resident_panel::launch(),
         Some(flag) if flag == "--smoke-test" => (|| {
             let output = PathBuf::from(args.next().context("missing smoke result path")?);
             if args.next().is_some() || !output.is_absolute() || output.file_name().is_none() {
                 bail!("--smoke-test requires exactly one absolute result path");
             }
             let _deadline = smoke::start_deadline()?;
-            launch(Some(output))
+            run_direct_smoke(output)
         })(),
         Some(flag) if flag == panel_host::HOSTED_SMOKE_FLAG => panel_host::run_host(args),
         Some(flag) if flag == panel_process::HOSTED_SMOKE_CHILD_FLAG => panel_host::run_child(args),
@@ -173,17 +173,13 @@ fn show_startup_error(error: &anyhow::Error) {
     }
 }
 
-fn launch(smoke_output: Option<PathBuf>) -> Result<()> {
+fn run_direct_smoke(output: PathBuf) -> Result<()> {
     let directory = DesktopSettingsStore::default_directory()?;
-    let owner = match DisplayShareStore::open(&directory) {
-        Ok(owner) => owner,
-        Err(PreferencesError::SettingsInUse) if smoke_output.is_none() => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if smoke_output.is_some() && owner.mode().is_hidden() {
+    let owner = DisplayShareStore::open(&directory)?;
+    if owner.mode().is_hidden() {
         bail!("Display sharing prevents the visible Windows smoke test");
     }
-    run(smoke_output, &directory, PanelOwner::Local(owner), false).map(|_| ())
+    run(Some(output), &directory, PanelOwner::Local(owner)).map(|_| ())
 }
 
 fn headless_privacy_command(
@@ -197,14 +193,7 @@ fn headless_privacy_command(
     match DisplayShareStore::open(&directory) {
         Ok(mut owner) => {
             if matches!(command, PrivacyCommand::Show) {
-                if owner.mode() != DisplayShareMode::AwaitingShow {
-                    return display_share_owner::report_reply(Err(
-                        display_share_control::ControlFailure::Rejected,
-                    ));
-                }
-                // A new panel must be created under the persisted reveal guard.
-                // The normal Show transaction records Inactive after native reveal.
-                return run(None, &directory, PanelOwner::Local(owner), true).map(|_| ());
+                return resident_panel::show_after_unlock(&directory, owner);
             }
             display_share_owner::report_reply(display_share_owner::without_owner(
                 command, &mut owner,
@@ -227,27 +216,20 @@ enum PanelOwner {
 
 fn run_hosted_smoke(output: PathBuf, host: panel_host::HostedSmokeControl) -> Result<()> {
     let directory = DesktopSettingsStore::default_directory()?;
-    run(
-        Some(output),
-        &directory,
-        PanelOwner::HostedSmoke(host),
-        false,
-    )
-    .map(|_| ())
+    run(Some(output), &directory, PanelOwner::HostedSmoke(host)).map(|_| ())
 }
 
 fn run_resident_panel(
     directory: &Path,
     startup: resident_panel::PanelStartup,
 ) -> Result<Option<display_share_control::HiddenIdleStatus>> {
-    run(None, directory, PanelOwner::Resident(startup), false)
+    run(None, directory, PanelOwner::Resident(startup))
 }
 
 fn run(
     smoke_output: Option<PathBuf>,
     directory: &Path,
     owner: PanelOwner,
-    requested_show: bool,
 ) -> Result<Option<display_share_control::HiddenIdleStatus>> {
     let is_smoke = smoke_output.is_some();
     let resident = matches!(&owner, PanelOwner::Resident(_));
@@ -465,27 +447,6 @@ fn run(
                 window.activate_window();
                 window.refresh();
             });
-        }
-        if requested_show {
-            let view = match handle.update(cx, |_, _, cx| cx.weak_entity()) {
-                Ok(view) => view,
-                Err(error) => {
-                    *launch_outcome.borrow_mut() =
-                        Some(Err(error.context("preparing the hidden Freely panel")));
-                    cx.quit();
-                    return;
-                }
-            };
-            let launch_outcome = Rc::clone(&launch_outcome);
-            cx.spawn(async move |cx| {
-                // Native reveal can synchronously dispatch window messages. Run
-                // it after the current GPUI App borrow has been released.
-                if let Err(error) = display_share_owner::show_created_panel(&view, cx) {
-                    *launch_outcome.borrow_mut() = Some(Err(error));
-                    let _ = cx.update(|cx| cx.quit());
-                }
-            })
-            .detach();
         }
         if let Some(output) = smoke_output {
             cx.spawn(async move |cx| {

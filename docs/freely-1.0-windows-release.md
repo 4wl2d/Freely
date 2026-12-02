@@ -215,29 +215,32 @@ required. The PNG and its SHA-256 receipt are saved in `install-smoke` when
 the client readback succeeds. An existing profile, blank readback or timeout
 produces a separate outcome receipt, and the ordinary smoke checks proceed.
 
-### Resident panel preview
+### Resident Windows launch
 
-With Freely closed, start the installed executable with `--resident-panel`.
-The resident process holds the profile lease, display-sharing commands and
-recovery shortcuts. The authenticated child runs the panel and owns the
-ordinary meeting runtime. When you use **Hide Freely for full-display sharing**
-with an idle panel, the child exits after native concealment and durable work.
-Use the regular **End Display Sharing** and **Show** commands to reopen it.
-Closing a visible panel ends the resident process after its owned work exits.
+Launch Freely from the Start menu or run the installed executable without
+arguments. The resident process holds the profile lease, display-sharing
+commands and recovery shortcuts. Its authenticated child runs the panel and
+owns the ordinary meeting runtime. **Hide Freely for full-display sharing**
+retires an idle panel after native concealment and durable work. The regular
+launch respects a saved display-sharing lock. Use **End Display Sharing** and
+then **Show** to reopen the panel, including after restarting Windows. Closing
+a visible panel ends the resident process after its owned work exits.
 
-Use the opt-in preview to exercise live and idle behavior separately. Verify
-that hiding during a meeting keeps that meeting alive. End the meeting and hide
-again to check that the panel exits and Show starts a new one. If a process
-from that panel's Job still runs, the resident host keeps its lease and reports
-unavailable until ownership is clear.
+Verify that hiding during a meeting keeps that meeting alive. End the meeting
+and hide again to check that the panel exits and Show starts a new one. If a
+process from that panel's Job still runs, the resident owner retains its lease
+until the Job is empty. The hidden-idle audit starts the normal installed route
+and uses the retired panel's original End and Hide timestamps.
 
 On a disposable Windows profile with an interactive desktop and display sharing
-inactive, run the installed test with `-ResidentPanelCheck Startup`. It opens
-the installed resident preview twice, checks the owned native panel is visible,
-then requests normal window close and verifies both processes exit in each run.
+inactive, run the installed test with `-ResidentPanelCheck Startup`. It launches
+the installed executable without arguments twice, checks that the owned native
+panel is visible, then requests ordinary Close and verifies both processes exit
+and the Job is empty in each run.
 The Windows CI jobs run this check alongside `-VerifyHostedPanel`.
 
-For idle Hide recovery, use `-ResidentPanelCheck ManualHide` instead. When
+For idle Hide recovery, use `-ResidentPanelCheck ManualHide` instead. This mode
+uses the existing `--resident-panel` command for QA compatibility. When
 prompted, with the meeting stopped, select **Hide Freely for full-display
 sharing** and confirm **Hide Freely**. The test checks that the original panel
 exited with its retirement code, only the same resident process remains in the
@@ -249,9 +252,8 @@ report via `install-smoke/run.json`.
 ### Local meeting service preview
 
 From a Windows QA profile with Freely closed, launch the installed executable
-with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. The preview also
-works when launched with `--resident-panel`. Prepare Parakeet or an exact
-bundled multilingual Whisper model, choose the speech language, and select a
+with `FREELY_SEPARATE_LOCAL_SESSION=1` in its environment. Prepare Parakeet or
+an exact bundled multilingual Whisper model, choose the speech language, and select a
 meeting application, explicitly choose **All system audio**, or turn system
 audio off and keep the microphone enabled. Leave answers disconnected or
 verify an exact model on a loopback, named API-key, custom OpenAI-compatible,

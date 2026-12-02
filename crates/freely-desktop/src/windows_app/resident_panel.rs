@@ -1,4 +1,4 @@
-//! Opt-in profile owner that creates a GPUI panel only while it needs one.
+//! Profile owner that creates a GPUI panel only while it needs one.
 
 use super::close_trace;
 use super::display_share::RecoveryAction;
@@ -6,13 +6,13 @@ use super::display_share_control::{
     private_panel_listener, random_nonce, Command, ControlFailure, ControlRequest,
     DisplayShareControl, HiddenIdleStatus, Reply, Status, MAX_REPLY_BYTES,
 };
-use super::display_share_owner::{recovery_hotkeys, without_owner};
+use super::display_share_owner::{recovery_hotkeys, report_reply, without_owner};
 use super::panel_host::{accept_child, child_arguments, connect_host, expect_frame, pipe_name};
 use super::panel_host::{HELLO, READY};
 use super::panel_process::PanelProcess;
 use anyhow::{ensure, Context, Result};
 use freely_storage::{
-    DesktopSettingsStore, DisplayShareMode, DisplayShareState, DisplayShareStore,
+    DesktopSettingsStore, DisplayShareMode, DisplayShareState, DisplayShareStore, PreferencesError,
 };
 use std::ffi::OsString;
 use std::os::windows::fs::OpenOptionsExt;
@@ -357,11 +357,42 @@ async fn relay_requests(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Startup {
+    Ordinary,
+    ExplicitOwner,
+    Show,
+}
+
+pub(super) fn launch() -> Result<()> {
+    open_owner(Startup::Ordinary)
+}
+
 pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
-    close_trace::start_for_resident_smoke(close_trace::Role::Owner);
     ensure!(extra.is_none(), "--resident-panel takes no arguments");
+    open_owner(Startup::ExplicitOwner)
+}
+
+fn open_owner(startup: Startup) -> Result<()> {
+    close_trace::start_for_resident_smoke(close_trace::Role::Owner);
     let directory = DesktopSettingsStore::default_directory()?;
-    let owner = DisplayShareStore::open(&directory)?;
+    let owner = match DisplayShareStore::open(&directory) {
+        Ok(owner) => owner,
+        Err(PreferencesError::SettingsInUse) if startup == Startup::Ordinary => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    run(&directory, owner, startup)
+}
+
+pub(super) fn show_after_unlock(directory: &Path, owner: DisplayShareStore) -> Result<()> {
+    if owner.mode() != DisplayShareMode::AwaitingShow {
+        return report_reply(Err(ControlFailure::Rejected));
+    }
+    close_trace::start_for_resident_smoke(close_trace::Role::Owner);
+    run(directory, owner, Startup::Show)
+}
+
+fn run(directory: &Path, owner: DisplayShareStore, startup: Startup) -> Result<()> {
     close_trace::mark("owner-profile-lease-acquired");
     let executable = std::env::current_exe()?.canonicalize()?;
     let _image = std::fs::OpenOptions::new()
@@ -370,7 +401,7 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
         .open(&executable)?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let (mut control, mut requests) =
-        DisplayShareControl::bind(&directory, owner, runtime.handle())?;
+        DisplayShareControl::bind(directory, owner, runtime.handle())?;
     close_trace::mark("owner-public-endpoint-bound");
     let (hotkeys, keys) = recovery_hotkeys();
     runtime.block_on(async {
@@ -379,15 +410,42 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
         let mut retired = None;
         let mut observed_status = [false; 2];
         let shortcuts_available = || hotkeys.as_ref().is_some_and(|hotkeys| hotkeys.is_active());
-        let mut panel = if control.store().mode() == DisplayShareMode::Inactive {
-            Some(
-                PreparedPanel::start(&executable, shortcuts_available())
-                    .await?
-                    .adopt(RelayStart::Authorize),
+        let mut panel = None;
+        let mut canceled_startup_show = None;
+        if startup == Startup::Show {
+            let reply = wait_for_panel_start(
+                show_cold_panel(&mut panel, &executable, shortcuts_available(), None),
+                &mut requests,
+                &mut requests_open,
             )
-        } else {
-            None
-        };
+            .await;
+            if let Err(failure) = reply {
+                match &panel {
+                    None => return report_reply(Err(failure)),
+                    Some(panel) if panel.relay.is_none() => canceled_startup_show = Some(failure),
+                    Some(_) => {
+                        // The Show may already be visible. Keep its owner and Job alive.
+                        if let Err(error) = report_reply(Err(failure)) {
+                            eprintln!("{error:#}");
+                        }
+                    }
+                }
+            }
+        } else if control.store().mode() == DisplayShareMode::Inactive {
+            let prepared = wait_for_panel_start(
+                PreparedPanel::start(&executable, shortcuts_available()),
+                &mut requests,
+                &mut requests_open,
+            )
+            .await
+            .inspect_err(|error| {
+                if startup == Startup::Ordinary {
+                    // The guarded panel never received RUN and the inactive lease is still held.
+                    super::show_startup_error(error);
+                }
+            })?;
+            panel = Some(prepared.adopt(RelayStart::Authorize));
+        }
         let mut reap = interval(Duration::from_millis(100));
         loop {
             ensure!(
@@ -419,7 +477,7 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                         let operation = apply_command(&mut control, &mut panel, &executable,
                             shortcuts_available(), &mut retired, command, None);
                         if cold_show {
-                            let _ = wait_for_hotkey_show(operation, &mut requests, &mut requests_open).await;
+                            let _ = wait_for_panel_start(operation, &mut requests, &mut requests_open).await;
                         } else {
                             let _ = operation.await;
                         }
@@ -435,6 +493,9 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
                         if exited.relay.is_none() {
                             ensure!(control.store().mode() == DisplayShareMode::AwaitingShow,
                                 "the provisional panel changed display-sharing mode");
+                            if let Some(failure) = canceled_startup_show.take() {
+                                return report_reply(Err(failure));
+                            }
                         } else if code == u32::from(RETIRED_EXIT_CODE) {
                             ensure!(control.store().mode() == DisplayShareMode::Active,
                                 "the panel retired without an active display-sharing lock");
@@ -477,16 +538,16 @@ pub(super) fn run_owner(extra: Option<OsString>) -> Result<()> {
     })
 }
 
-async fn wait_for_hotkey_show(
-    show: impl std::future::Future<Output = Reply>,
+async fn wait_for_panel_start<T>(
+    start: impl std::future::Future<Output = T>,
     requests: &mut mpsc::Receiver<ControlRequest>,
     requests_open: &mut bool,
-) -> Reply {
-    tokio::pin!(show);
+) -> T {
+    tokio::pin!(start);
     loop {
         tokio::select! {
             biased;
-            result = &mut show => return result,
+            result = &mut start => return result,
             request = requests.recv(), if *requests_open => {
                 if let Some(request) = request {
                     let _ = request.reply.send(Err(ControlFailure::Busy));
@@ -862,7 +923,7 @@ mod tests {
         let (request, mut requests) = mpsc::channel(1);
         let (finish_show, show_result) = oneshot::channel();
         let mut requests_open = true;
-        let show = wait_for_hotkey_show(
+        let show = wait_for_panel_start(
             async { show_result.await.unwrap() },
             &mut requests,
             &mut requests_open,
