@@ -33,7 +33,15 @@ pub fn validate_desktop_cleanup_root(root: &Path) -> Result<(), PreferencesError
 
 /// Checks every owned path while the caller holds the platform owner lease.
 pub fn validate_desktop_cleanup_files(root: &Path) -> Result<(), PreferencesError> {
-    cleanup_plan(root).map(|_| ())
+    validate_desktop_cleanup_files_excluding_grok_runs(root, &[])
+}
+
+/// Leave Grok run IDs assigned to a platform-specific owner out of validation.
+pub fn validate_desktop_cleanup_files_excluding_grok_runs(
+    root: &Path,
+    excluded: &[Uuid],
+) -> Result<(), PreferencesError> {
+    cleanup_plan(root, excluded).map(|_| ())
 }
 
 /// Meeting exports must outlive installer replacements and transient CLI workspaces.
@@ -85,7 +93,15 @@ fn is_managed_export_tree(root: &Path, path: &Path) -> bool {
 /// Clears Desktop-owned files while the caller holds the platform owner lease.
 /// Meeting exports and lock files stay at their original paths.
 pub fn clear_desktop_files(root: &Path) -> Result<(), PreferencesError> {
-    for (path, kind) in cleanup_plan(root)? {
+    clear_desktop_files_excluding_grok_runs(root, &[])
+}
+
+/// Apply the same Grok run exclusions supplied during validation.
+pub fn clear_desktop_files_excluding_grok_runs(
+    root: &Path,
+    excluded: &[Uuid],
+) -> Result<(), PreferencesError> {
+    for (path, kind) in cleanup_plan(root, excluded)? {
         if !check_root(root)? || !parents_present(root, &path)? {
             continue;
         }
@@ -146,7 +162,7 @@ fn parents_present(root: &Path, path: &Path) -> Result<bool, PreferencesError> {
     Ok(true)
 }
 
-fn cleanup_plan(root: &Path) -> Result<CleanupPlan, PreferencesError> {
+fn cleanup_plan(root: &Path, excluded_grok_runs: &[Uuid]) -> Result<CleanupPlan, PreferencesError> {
     let mut plan = Vec::new();
     if !check_root(root)? {
         return Ok(plan);
@@ -192,7 +208,11 @@ fn cleanup_plan(root: &Path) -> Result<CleanupPlan, PreferencesError> {
     let grok_runs = root.join("GrokRuns");
     if is_existing_directory(&grok_runs)? {
         for name in read_names(&grok_runs)? {
-            if name.to_str().is_some_and(is_canonical_uuid) {
+            if name
+                .to_str()
+                .and_then(canonical_uuid)
+                .is_some_and(|id| !excluded_grok_runs.contains(&id))
+            {
                 add_tree(&mut plan, grok_runs.join(name), TreeKind::GrokRun)?;
             }
         }
@@ -263,7 +283,13 @@ fn is_chatgpt_record(name: &str) -> bool {
 }
 
 fn is_canonical_uuid(text: &str) -> bool {
-    Uuid::parse_str(text).is_ok_and(|id| !id.is_nil() && id.hyphenated().to_string() == text)
+    canonical_uuid(text).is_some()
+}
+
+fn canonical_uuid(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text)
+        .ok()
+        .filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
 }
 
 fn metadata(path: &Path) -> Result<Option<Metadata>, PreferencesError> {
@@ -399,6 +425,27 @@ mod tests {
     fn write_fixture(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"synthetic").unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_platform_grok_paths_excluded_after_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("Freely/Desktop");
+        let excluded = Uuid::new_v4();
+        let run = root.join("GrokRuns").join(excluded.to_string());
+        let legacy = root.join("GrokRuns").join(Uuid::new_v4().to_string());
+        let cache = run.join("work/cache");
+        let legacy_cache = legacy.join("work/cache");
+        write_fixture(&cache);
+        write_fixture(&legacy_cache);
+        validate_desktop_cleanup_files_excluding_grok_runs(&root, &[excluded]).unwrap();
+
+        fs::rename(&run, directory.path().join("original")).unwrap();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, b"replacement").unwrap();
+        clear_desktop_files_excluding_grok_runs(&root, &[excluded]).unwrap();
+        assert_eq!(fs::read(&cache).unwrap(), b"replacement");
+        assert!(!legacy_cache.exists());
     }
 
     #[test]
