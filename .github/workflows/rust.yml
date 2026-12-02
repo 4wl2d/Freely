@@ -296,6 +296,85 @@ jobs:
           path: ${{ steps.macos-launch.outputs.first_run_png }}
           if-no-files-found: ignore
 
+      - name: Capture macOS synthetic meeting surfaces
+        if: matrix.runner == 'macos-26' && runner.environment == 'github-hosted'
+        id: macos-surface-fixture
+        continue-on-error: true
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/freely-preview-surfaces.XXXXXX")"
+          evidence="$RUNNER_TEMP/freely-macos-synthetic-surfaces"
+          mkdir -m 700 "$evidence" "$work/models"
+          # The synthetic suite owns a separate Preview bundle and a per-run profile.
+          FREELY_SIGN_IDENTITY=- bash script/package_rust_preview.sh
+          app="$PWD/dist/Freely Rust Preview.app"
+          manifest="$app/Contents/Resources/model-manifest.json"
+          cmp "$manifest" Benchmarks/STT/tdt-model-manifest.json
+          model_directory="$(jq -er '.id + "-" + .revision' "$manifest")"
+          [[ "$model_directory" =~ ^[a-z0-9-]+-[0-9a-f]{40}$ ]]
+          python3 Benchmarks/STT/fetch_verified_model.py --output "$work/models/$model_directory"
+          report="$work/receipt.json"
+          status=0
+          python3 Benchmarks/MacPreview/verify.py "$app" --suite fixture-snapshots \
+            --fixture-model-cache "$work/models" --output "$report" || status=$?
+          if [[ -f "$report" ]]; then
+              cp "$report" "$evidence/receipt.json"
+          fi
+          if ((status != 0)); then exit "$status"; fi
+          # Only publish images the verifier accepted, never leftover captures
+          # from a failed state correlation, process check, or cleanup.
+          python3 - "$report" "$evidence" <<'PY'
+          import hashlib
+          import json
+          import shutil
+          import sys
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          report, output = (Path(value).resolve(strict=True) for value in sys.argv[1:])
+          receipt = json.loads(report.read_text())
+          checks = receipt["checks"]
+          require(receipt["suite"] == "fixture-snapshots" and receipt["passed"] is True,
+                  "Synthetic surface suite did not pass")
+          require(checks["owned_process_cleanup"]["passed"] and checks["same_signed_release"]["passed"],
+                  "Preview cleanup or signing verification did not pass")
+          surface_check = checks["native_fixture_windows"]
+          require(surface_check["passed"], "Native window verification did not pass")
+          frames = surface_check["frames"]
+          require(set(frames) == {"meeting", "answer", "connection-error", "presentation"},
+                  "The fixture surface set is incomplete")
+          images = report.with_name(report.stem + "-fixture-snapshots")
+          files = []
+          for scene, frame in frames.items():
+              png = images / (scene + ".png")
+              require(frame["scene"] == scene and frame["windowId"] > 0
+                      and frame["width"] > 0 and frame["height"] > 0,
+                      "The fixture receipt does not identify a native window")
+              require(Path(frame["path"]) == png and png.is_file() and not png.is_symlink(),
+                      "The fixture receipt points outside the expected image set")
+              with png.open("rb") as reader:
+                  require(hashlib.file_digest(reader, "sha256").hexdigest() == frame["sha256"],
+                          "A fixture image changed after capture")
+              files.append(png)
+          for png in files:
+              shutil.copyfile(png, output / png.name)
+          PY
+
+      - name: Store macOS synthetic product surface evidence
+        if: >-
+          ${{ !cancelled() && matrix.runner == 'macos-26' &&
+              (steps.macos-surface-fixture.outcome == 'success' || steps.macos-surface-fixture.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-synthetic-surfaces-macos
+          path: ${{ runner.temp }}/freely-macos-synthetic-surfaces/
+          if-no-files-found: ignore
+
       - name: Smoke test installed app and native runtime
         if: runner.os == 'Windows'
         id: windows-smoke

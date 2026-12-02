@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Download the pinned TDT evaluation model and verify every byte before use."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -14,10 +15,15 @@ def valid(path, entry):
         return hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256']
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=BASE / ".cache/parakeet-tdt-0.6b-v3")
+    destination = parser.parse_args().output
     manifest = json.loads((BASE / 'tdt-model-manifest.json').read_text())
-    destination = BASE / '.cache/parakeet-tdt-0.6b-v3'
     for entry in manifest['files']:
-        path = destination / entry['path']
+        relative = Path(entry['path'])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError("Invalid model file path")
+        path = destination / relative
         if valid(path, entry): continue
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + '.partial')
