@@ -55,10 +55,11 @@ kb run project-script -- script-benchmarks-stt-run verify-release-soak \
 ```
 
 The verifier checks the complete five-second schedule, the same host and
-worker across the trace, equal RSS windows, frame counts, tail transcription and
-the two-second teardown limit. It reports the fixture's own result separately
-and records both input SHA-256 values. The teardown check uses the recorded
-worker-exit evidence; confirm process retirement on the test machine.
+worker across the trace, equal RSS windows, frame counts, tail transcription,
+the replay's two-second source queue caps and the two-second teardown limit.
+It reports the fixture's own result separately and records both input SHA-256
+values. The source queue maxima, queue drain and worker exit come from the
+replay report. Confirm process retirement on the test machine.
 
 ## macOS hidden idle
 

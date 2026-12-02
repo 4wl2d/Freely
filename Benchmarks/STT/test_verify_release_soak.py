@@ -21,6 +21,7 @@ def fixture(tail_bytes=108):
     source = {
         "received_frames": FRAMES_PER_SOURCE,
         "dropped_seconds": 0,
+        "max_queued_seconds": 0.3,
         "transcript_coverage": {"last_final_end_seconds": DURATION_SECONDS - 1},
     }
     report = {
@@ -34,7 +35,7 @@ def fixture(tail_bytes=108):
         "observed_worker_pids": [2],
         "teardown_ms": 80,
         "passed": True,
-        "gate_checks": {"worker_reaped": True},
+        "gate_checks": {"worker_reaped": True, "queue_drained": True},
         "release_memory_growth": {
             "warmup_seconds": WARMUP_SECONDS, "window_seconds": WINDOW_SECONDS,
             "comparison_offset_seconds": COMPARISON_SECONDS, "sample_interval_seconds": SAMPLE_SECONDS,
@@ -68,3 +69,12 @@ class ReleaseSoakVerification(unittest.TestCase):
             measure(report, rows[:-1])
         report["remote_source"]["received_frames"] -= 1
         self.assertFalse(measure(report, rows)["checks"]["both_sources_complete_without_loss"])
+
+    def test_out_of_bounds_or_undrained_source_queues_cannot_pass(self):
+        report, rows = fixture()
+        report["local_source"]["max_queued_seconds"] = 2.02
+        report["gate_checks"]["queue_drained"] = False
+        result = measure(report, rows)
+        self.assertFalse(result["checks"]["both_source_queues_within_replay_caps"])
+        self.assertFalse(result["checks"]["queues_drained_in_report"])
+        self.assertFalse(result["passed"])

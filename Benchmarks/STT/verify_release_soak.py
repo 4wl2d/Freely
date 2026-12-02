@@ -15,6 +15,7 @@ COMPARISON_SECONDS = 4 * 60 * 60
 DURATION_SECONDS = WARMUP_SECONDS + COMPARISON_SECONDS + WINDOW_SECONDS
 FRAMES_PER_SOURCE = DURATION_SECONDS * 50
 LIMIT_PERCENT = 5
+SOURCE_QUEUE_CAP_SECONDS = 2
 
 
 def positive_integer(value, name):
@@ -81,6 +82,11 @@ def measure(report, rows):
     )
 
     sources = {name: report[name] for name in ("local_source", "remote_source")}
+    queue_peaks = {
+        name: finite_number(source.get("max_queued_seconds"), f"{name} queue time")
+        for name, source in sources.items()
+    }
+    reported_gates = report["gate_checks"]
     teardown = finite_number(report.get("teardown_ms"), "teardown time")
     gates = {
         "real_time_playback": paced,
@@ -92,7 +98,11 @@ def measure(report, rows):
             for source in sources.values()
         ),
         "both_sources_finalized_in_tail": all(finalized_in_tail(source) for source in sources.values()),
-        "worker_reaped_in_report": report["gate_checks"].get("worker_reaped") is True,
+        "both_source_queues_within_replay_caps": all(
+            0 <= peak <= SOURCE_QUEUE_CAP_SECONDS for peak in queue_peaks.values()
+        ),
+        "queues_drained_in_report": reported_gates.get("queue_drained") is True,
+        "worker_reaped_in_report": reported_gates.get("worker_reaped") is True,
         "teardown_le_2000_ms": 0 <= teardown <= 2000,
     }
     return {
@@ -110,6 +120,7 @@ def measure(report, rows):
         "actualWallSeconds": elapsed,
         "maximumObservedPacingDeviationSeconds": max(abs(actual - expected) for actual, expected in zip(wall, ticks)),
         "receivedFrames": {name: source["received_frames"] for name, source in sources.items()},
+        "maxQueuedSeconds": queue_peaks,
     }
 
 
