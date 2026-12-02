@@ -1,4 +1,4 @@
-use super::{view::Style, LiveMeeting, SetupWindow};
+use super::{session::isolated::UnconfirmedRetirement, view::Style, LiveMeeting, SetupWindow};
 use freely_app::{AnswerSlice, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AnswerState, GenerationIdentity, SessionPhase};
 use freely_platform_win::screen_capture::{
@@ -13,7 +13,9 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
@@ -30,6 +32,7 @@ pub(super) struct Presentation {
     pub(super) error: Option<PresentationError>,
     revision: u64,
     output: Option<WindowHandle<Output>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 pub(super) struct SourcePicker {
@@ -69,6 +72,11 @@ impl Presentation {
                 window.remove_window();
             });
         }
+    }
+
+    pub(super) fn close_for_end(&mut self, cx: &mut Context<SetupWindow>) -> Vec<JoinHandle<()>> {
+        self.close(cx);
+        std::mem::take(&mut self.workers)
     }
 
     pub(super) fn retire_for_display_share(&mut self, cx: &mut Context<SetupWindow>) {
@@ -194,11 +202,15 @@ impl SetupWindow {
         // Switching sources clears the old output and approval before starting the new capture.
         live.presentation.close(cx);
         live.presentation.error = None;
-        let Some(handle) = source
-            .start()
-            .ok()
-            .and_then(|capture| open_output(source.title().to_owned(), capture, language, cx))
-        else {
+        let Some(handle) = source.start().ok().and_then(|(capture, worker)| {
+            // The meeting owns this worker even if the output fails to open,
+            // is closed, loses its source, or is replaced.
+            live.presentation
+                .workers
+                .retain(|worker| !worker.is_finished());
+            live.presentation.workers.push(worker);
+            open_output(source.title().to_owned(), capture, language, cx)
+        }) else {
             live.presentation.error = Some(PresentationError::CannotStart);
             cx.notify();
             return;
@@ -367,6 +379,31 @@ impl From<&AnswerState> for ApprovedAnswer {
         Self {
             identity: answer.identity,
             text: answer.text.clone(),
+        }
+    }
+}
+
+pub(super) async fn drain_workers(
+    workers: Vec<JoinHandle<()>>,
+    deadline: Instant,
+) -> Result<bool, UnconfirmedRetirement> {
+    if workers.is_empty() {
+        return Ok(true);
+    }
+    let mut joined = tokio::task::spawn_blocking(move || {
+        for worker in workers {
+            // An unwound worker has also exited and released its native resources.
+            let _ = worker.join();
+        }
+    });
+    match timeout_at(deadline, &mut joined).await {
+        Ok(result) => {
+            result.map_err(|_| UnconfirmedRetirement)?;
+            Ok(Instant::now() <= deadline)
+        }
+        Err(_) => {
+            joined.await.map_err(|_| UnconfirmedRetirement)?;
+            Ok(false)
         }
     }
 }
@@ -739,6 +776,28 @@ impl Render for Output {
 mod tests {
     use super::*;
     use freely_platform_win::screen_capture::ScreenSize;
+
+    #[tokio::test]
+    async fn a_late_end_still_joins_each_presentation_worker() {
+        let (release_first, first) = std::sync::mpsc::channel();
+        let (release_second, second) = std::sync::mpsc::channel();
+        let workers = vec![
+            std::thread::spawn(move || {
+                let _ = first.recv();
+            }),
+            std::thread::spawn(move || {
+                let _ = second.recv();
+            }),
+        ];
+
+        let mut drained = tokio::spawn(drain_workers(workers, Instant::now()));
+        let poll = Duration::from_millis(20);
+        assert!(tokio::time::timeout(poll, &mut drained).await.is_err());
+        release_first.send(()).unwrap();
+        assert!(tokio::time::timeout(poll, &mut drained).await.is_err());
+        release_second.send(()).unwrap();
+        assert!(!drained.await.unwrap().unwrap());
+    }
 
     #[test]
     fn presentation_frame_retains_channel_order_and_rejects_extra_bytes() {

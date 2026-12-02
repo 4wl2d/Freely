@@ -6,6 +6,7 @@ use crate::screen_capture::{PresentationUpdate, ScreenCaptureError};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::Instant;
 use windows::core::{factory, IInspectable, BOOL};
 use windows::Foundation::TypedEventHandler;
@@ -89,7 +90,10 @@ impl PresentationWindow {
     /// Start capture after the user explicitly selects this window.
     ///
     /// Native startup and source loss are reported by the capture's poll method.
-    pub fn start(&self) -> Result<WindowsPresentationCapture, ScreenCaptureError> {
+    /// The thread handle confirms native teardown after the capture has stopped.
+    pub fn start(
+        &self,
+    ) -> Result<(WindowsPresentationCapture, JoinHandle<()>), ScreenCaptureError> {
         if !self.identity.is_current() {
             return Err(ScreenCaptureError::SourceUnavailable);
         }
@@ -97,7 +101,7 @@ impl PresentationWindow {
         let slot = Arc::new(Mutex::new(PresentationUpdate::Waiting));
         let worker_slot = slot.clone();
         let lease = CAPTURE_ADMISSION.reserve()?;
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("freely-presentation-capture".to_owned())
             .spawn(move || {
                 // Hold through stream teardown and the worker's last state update.
@@ -108,7 +112,7 @@ impl PresentationWindow {
                 }
             })
             .map_err(|_| ScreenCaptureError::WorkerStopped)?;
-        Ok(WindowsPresentationCapture { identity, slot })
+        Ok((WindowsPresentationCapture { identity, slot }, worker))
     }
 }
 

@@ -1955,11 +1955,23 @@ impl SetupWindow {
         if status.borrow().capture_started {
             self.meeting_context_draft = None;
         }
-        active.presentation.close(cx);
+        let presentation_workers = active.presentation.close_for_end(cx);
         let image = active.screen_control.retire();
         let window = self.window;
         desktop.stopping = true;
-        let mut stop = desktop.runtime.spawn(active.meeting.stop());
+        let mut stop = desktop.runtime.spawn(async move {
+            let (meeting, presentation) = tokio::join!(
+                active.meeting.stop(),
+                presentation::drain_workers(presentation_workers, deadline)
+            );
+            let presentation_on_time = presentation?;
+            meeting?;
+            anyhow::ensure!(
+                presentation_on_time,
+                "The Windows Presentation capture took longer than two seconds to stop."
+            );
+            Ok(())
+        });
         cx.spawn(async move |this, cx| {
             if let Some(image) = image {
                 let _ = window.update(cx, |_, window, _| window.drop_image(image));
