@@ -470,6 +470,14 @@ seconds. The separate x64 guests recorded 198.84 and 199.66 seconds lost in
 default mode and 101.78 and 102.92 seconds with the crop. No run met the
 zero-loss gate. [Exact-source replay measurements](../Benchmarks/results/windows-onnx-short-diagnostic-f52d16d.json)
 
+The two-minute `a81f859` comparison ran default then crop on the same guest
+for each architecture. Both legs received 6,000 frames per track and verified
+process retirement. ARM64 recorded 5.60 and 7.02 seconds lost in default mode
+and 4.32 and 4.10 with crop. The x64 Server guest recorded 74.42 and 77.68
+seconds lost in default mode and 35.28 and 32.10 with crop. It recorded four
+decode deadlines in default mode and none with crop. All four legs missed the
+zero-loss gate. [Same-guest replay measurements](../Benchmarks/results/windows-onnx-crop-pair-a81f859.json)
+
 A separate Apple M5 Max diagnostic ran the pinned Parakeet encoder with ONNX
 Runtime 1.24.4 on two frozen AMI tracks. Cropping the zero mel tail after the
 same preprocessor kept the valid encoder length in all 16 pairs. At 0.32 seconds
