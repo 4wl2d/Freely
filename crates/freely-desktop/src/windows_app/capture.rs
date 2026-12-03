@@ -365,6 +365,9 @@ fn discovery_error(operation: &str, error: Error) -> AudioCaptureError {
 }
 
 #[cfg(test)]
+mod application_loopback_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

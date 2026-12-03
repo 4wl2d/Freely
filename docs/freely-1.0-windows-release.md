@@ -456,6 +456,18 @@ session and its Job have emptied. Repeat with the selected application
 closed to verify that its source fails independently. The session does not
 switch to all-system capture when application capture fails.
 
+On a disposable interactive Windows desktop with an active default render
+endpoint, run the explicit application-audio component test from a prepared
+native checkout. It plays two synthetic tones, checks capture isolation for
+same-name executables in different directories, and verifies that the selected
+capture can reopen after its renderer exits while the second capture advances.
+An unavailable endpoint or missing audible positive control fails the test.
+Use the installed meeting check above for microphone continuity.
+
+```powershell
+cmd.exe /d /c "set FREELY_RUN_NATIVE_WASAPI_FIXTURE=1&& cargo test --locked -p freely-desktop --bin freely-desktop -- --ignored --exact windows_app::capture::application_loopback_tests::application_loopback_reopens_exact_path --nocapture"
+```
+
 Repeat with only the microphone enabled while an application plays a distinct
 test tone. Verify that the session reports only the microphone as active and
 the system-audio stream stays stopped through Pause and Resume.
