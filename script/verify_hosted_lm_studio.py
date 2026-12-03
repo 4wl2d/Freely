@@ -31,12 +31,14 @@ ENGINE_VERSION = "2.83.0"
 ENGINE_ID = f"{ENGINE}@{ENGINE_VERSION}"
 ENGINE_MANIFEST = Path("extensions/backends") / f"{ENGINE}-{ENGINE_VERSION}" / "backend-manifest.json"
 ENGINE_MANIFEST_SHA256 = "bc5d0efe6cd5b3ca6c4332ed17f93d9e6d3aaf15d64fb9bb26cd0a70ec104668"
+PENDING_RUNTIME_INVENTORIES = ("empty", "exact-engine-absent")
 MODEL_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
 MODEL_REVISION = "9217f5db79a29953eb74d5343926648285ec7e67"
 MODEL_FILE = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
 MODEL_SHA256 = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
 MODEL_BYTES = 491_400_032
 MODEL_NAMESPACE = "freely-fixture/qwen25-05b"
+MODEL_KEY = "qwen25-05b"
 MODEL_ID = "freely-hosted-qwen25-05b-q4-k-m"
 CONTEXT_TOKENS = 2_048
 
@@ -91,8 +93,40 @@ def runtime_inventory(path):
         return ("ambiguous" if matches else "exact-engine-absent"), False
     markers = matches[0]
     selected = bool(markers and markers[0] == "✓")
-    formats = {part.strip() for part in " ".join(markers[1:] if selected else markers).split(",")}
+    formats = {part.strip().casefold() for part in " ".join(markers[1:] if selected else markers).split(",")}
     return ("exact-gguf-engine-present" if "gguf" in formats else "exact-engine-missing-gguf"), selected
+
+
+def wait_for_runtime_inventory(read_inventory, wait_seconds):
+    started = time.monotonic()
+    deadline = started + wait_seconds
+    attempts = 1
+    inventory, selected = read_inventory(attempts, min(10, wait_seconds))
+    initial = inventory
+    while inventory in PENDING_RUNTIME_INVENTORIES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempts += 1
+        inventory, selected = read_inventory(attempts, min(10, remaining))
+    return inventory, selected, initial, attempts, round((time.monotonic() - started) * 1000)
+
+
+def imported_model_key(catalog_path):
+    require(catalog_path.stat().st_size <= 65_536, "oversized local model catalog")
+    catalog = json.loads(catalog_path.read_bytes())
+    require(isinstance(catalog, list), "invalid local model catalog")
+    models = [model for model in catalog if isinstance(model, dict)
+              and model.get("path") == f"{MODEL_NAMESPACE}/{MODEL_FILE}"]
+    require(len(models) == 1, "expected one exact imported model in the local catalog")
+    model = models[0]
+    require(model.get("type") == "llm" and model.get("format") == "gguf"
+            and model.get("modelKey") == MODEL_KEY, "unexpected key or format for the imported model")
+    return model["modelKey"]
 
 
 def fetch(url, path, size, sha, algorithm):
@@ -341,15 +375,27 @@ print("available" if metal.MTLCreateSystemDefaultDevice() else "unavailable")
 
         report["phase"] = "runtime-inventory"
         discovery["inventory"] = "command-failed"
-        log_command("runtime-list", [installed_lms, "runtime", "ls"], timeout=25)
-        inventory, selected = runtime_inventory(work / "runtime-list.log")
+
+        def read_inventory(attempt, timeout):
+            require(daemon_process.poll() is None, "owned daemon stopped while discovering the pinned engine")
+            label = f"runtime-list-{attempt:02}"
+            log_command(label, [installed_lms, "runtime", "ls"], timeout=timeout)
+            return runtime_inventory(work / f"{label}.log")
+
+        metal_unavailable = discovery["appleMetalDevice"] == "unavailable"
+        inventory, selected, initial, attempts, elapsed_ms = wait_for_runtime_inventory(
+            read_inventory, 10 if metal_unavailable else 45,
+        )
         discovery.update(
             inventory=inventory,
+            initialInventory=initial,
+            inventoryAttempts=attempts,
+            inventoryElapsedMilliseconds=elapsed_ms,
             selectedBeforeSwitch=selected,
             profileManifestAtInventory=manifest_state(profile_manifest, work),
             installedBundleManifestAtInventory=manifest_state(installed_manifest, work),
         )
-        if inventory in ("empty", "exact-engine-absent") and discovery["appleMetalDevice"] == "unavailable":
+        if inventory in PENDING_RUNTIME_INVENTORIES and metal_unavailable:
             raise VerificationError("No Apple Metal device and the pinned Metal engine is absent from inventory")
         require(inventory == "exact-gguf-engine-present", "could not verify a unique pinned GGUF engine in inventory")
         require("verified" in (discovery["profileManifestAtInventory"],
@@ -363,14 +409,18 @@ print("available" if metal.MTLCreateSystemDefaultDevice() else "unavailable")
         discovery.update(inventoryAfterSwitch=inventory, selectedAfterSwitch=selected)
         require(inventory == "exact-gguf-engine-present" and selected,
                 "the pinned GGUF engine did not become selected")
+        checked_listeners(work, daemon_pid)
         report["phase"] = "model-import"
         log_command("model-import", [installed_lms, "import", weights, "--symbolic-link",
                                      "--user-repo", MODEL_NAMESPACE, "--yes"])
         imported = profile / "models" / MODEL_NAMESPACE / MODEL_FILE
         require(imported.is_symlink() and imported.resolve(strict=True) == weights,
                 "the verified GGUF was not imported by reference")
+        log_command("model-catalog", [installed_lms, "ls", "--llm", "--json"], timeout=15)
+        model_key = imported_model_key(work / "model-catalog.log")
+        report["importedModelCatalogKeyVerified"] = True
         report["phase"] = "load-small-cpu-model"
-        load = [installed_lms, "load", f"{MODEL_NAMESPACE}/{MODEL_FILE}", "--yes",
+        load = [installed_lms, "load", model_key, "--yes",
                 "--gpu", "off", "--context-length", str(CONTEXT_TOKENS), "--identifier", MODEL_ID]
         log_command("memory-estimate", [*load, "--estimate-only"])
         log_command("model-load", load, timeout=100)

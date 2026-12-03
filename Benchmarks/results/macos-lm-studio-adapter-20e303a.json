@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-03",
+  "scope": "Physical Mac; isolated pinned headless LM Studio 0.1.2-1",
+  "status": "passed",
+  "sourceRevision": "20e303a9d9f96d092f756cdebf16bd21902a170d",
+  "sourceTree": "940741a9b303fd4bcca4c1a7bdb5a7a030b6bce4",
+  "nativeArchitecture": "arm64",
+  "macOS": "26.6.2",
+  "hostProcessor": "Apple M5 Max",
+  "adapterBinarySha256": "ba4622a5665662389e6d54425a289aa631b47449f4e9a4316bc3087f163eb7fc",
+  "inputs": {
+    "vendorVersion": "0.1.2-1-darwin-arm64.full",
+    "vendorArchiveSha512": "35679c48ab0d6d3667df4eacec75f75c4a11cff7892f6b592af5419e1c188bad35d86c1adf4636dc985a921c5a897ac54d8d6f0b0ed7a6becb56a36ce9297703",
+    "lmsSha256": "0176c85e964fb7a4c89d39286fb40e49a60431769f737b0aceb087b986afdd96",
+    "llmsterSha256": "a4420e432721d7edc85671a921ddb40888e460167ef6a9973a36f92e9d668213",
+    "developerTeam": "D65G88RHWN",
+    "ggufRuntime": "llama.cpp-mac-arm64-apple-metal-advsimd@2.83.0",
+    "ggufRuntimeManifestSha256": "bc5d0efe6cd5b3ca6c4332ed17f93d9e6d3aaf15d64fb9bb26cd0a70ec104668",
+    "modelRepo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+    "modelRevision": "9217f5db79a29953eb74d5343926648285ec7e67",
+    "ggufSha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+  },
+  "runtimeListProbes": 12,
+  "eventsMonotonicMs": {
+    "daemonOwnedApiAndLoopbackVerified": 5052,
+    "firstEmptyListing": 5287,
+    "firstObservedPinnedProfileManifest": 5287,
+    "firstPinnedInventoryListing": 18994,
+    "verifiedSelectedPin": 18994,
+    "modelImportVerified": 19305,
+    "firstExactFixtureInLocalModelIndex": 19601,
+    "fixtureLoaded": 25843,
+    "productionAdapterStreamCompleted": 26980
+  },
+  "indexedFixture": {
+    "exactPath": "freely-fixture/qwen25-05b/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "modelKey": "qwen25-05b"
+  },
+  "exactFixtureLoadedWithCpuInference": true,
+  "allOwnedTcpListenersLoopback": true,
+  "filesystemAndLoopbackControlsPassed": true,
+  "sandboxWildcardBindAndIngressPossible": true,
+  "scratchPointerRemoved": true,
+  "ownedProcessesReaped": true,
+  "adapter": {
+    "profile": "lm_studio",
+    "modelId": "freely-hosted-qwen25-05b-q4-k-m",
+    "catalogContainsExactModel": true,
+    "textDeltaCount": 1,
+    "finished": true
+  },
+  "fullReceiptSha256": "51ee32040f3bc7ba3033377af68bcd3eeb5c7b419a187ff4c5e29d701350d4dc"
+}
