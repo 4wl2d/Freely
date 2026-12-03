@@ -83,7 +83,12 @@ fn replacing_a_source_rejects_its_late_decode_without_disturbing_the_other_sourc
         (1.0, SpeechDecodeIntent::Partial)
     );
     let other = worker.submit(SttSource::SystemAudio, 1, vec![2.0]);
-    let superseded = worker.submit(SttSource::LocalUser, 2, vec![3.0]);
+    let superseded = worker.submit_shared_with_intent(
+        SttSource::LocalUser,
+        2,
+        Arc::new(vec![3.0]),
+        SpeechDecodeIntent::Partial,
+    );
     let current = worker.submit_shared_with_intent(
         SttSource::LocalUser,
         2,
@@ -116,6 +121,41 @@ fn replacing_a_source_rejects_its_late_decode_without_disturbing_the_other_sourc
     worker.unload_sync();
     assert!(!engine.is_loaded());
     assert!(matches!(starts.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn a_waiting_final_runs_before_partials_and_survives_a_new_partial() {
+    let (started, starts) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let worker = SingleModelWorker::new(Arc::new(BlockingDecoder {
+        started,
+        proceed: Mutex::new(proceed),
+        loaded: AtomicBool::new(false),
+    }));
+    let submit = |source, sample, intent| {
+        worker.submit_shared_with_intent(source, 1, Arc::new(vec![sample]), intent)
+    };
+    let active = submit(SttSource::LocalUser, 1.0, SpeechDecodeIntent::Partial);
+    assert_eq!(starts.recv_timeout(TEST_TIMEOUT).unwrap().0, 1.0);
+    let remote = submit(SttSource::SystemAudio, 2.0, SpeechDecodeIntent::Partial);
+    let final_local = submit(SttSource::LocalUser, 3.0, SpeechDecodeIntent::Final);
+    let newer = submit(SttSource::LocalUser, 4.0, SpeechDecodeIntent::Partial);
+
+    assert!(matches!(newer.recv(), Err(SttError::Cancelled)));
+    release.send(()).unwrap();
+    assert_eq!(active.recv().unwrap().text, "1");
+    assert_eq!(
+        starts.recv_timeout(TEST_TIMEOUT).unwrap(),
+        (3.0, SpeechDecodeIntent::Final)
+    );
+    release.send(()).unwrap();
+    assert_eq!(final_local.recv().unwrap().text, "3");
+    assert_eq!(
+        starts.recv_timeout(TEST_TIMEOUT).unwrap(),
+        (2.0, SpeechDecodeIntent::Partial)
+    );
+    release.send(()).unwrap();
+    assert_eq!(remote.recv().unwrap().text, "2");
 }
 
 struct BlockingLoader {

@@ -197,7 +197,14 @@ impl SingleModelWorker {
                 queue.retired = false;
                 state.cancel_source(source);
             }
-            if let Some(previous) = state.source(source).pending.replace(job) {
+            let pending = &mut state.source(source).pending;
+            let preserve_final = intent == SpeechDecodeIntent::Partial
+                && pending
+                    .as_ref()
+                    .is_some_and(|previous| previous.intent == SpeechDecodeIntent::Final);
+            if preserve_final {
+                state.cancel_pending(job);
+            } else if let Some(previous) = pending.replace(job) {
                 state.cancel_pending(previous);
             }
             cv.notify_one();
@@ -273,21 +280,27 @@ impl SingleModelWorker {
                     if state.shutdown {
                         return;
                     }
-                    // Fair alternation when both sources have queued work.
+                    // Finish waiting utterances first, alternating sources within a priority.
                     let pick = match (
-                        state.local.pending.is_some(),
-                        state.remote.pending.is_some(),
+                        state.local.pending.as_ref().map(|job| job.intent),
+                        state.remote.pending.as_ref().map(|job| job.intent),
                     ) {
-                        (true, true) => {
+                        (Some(SpeechDecodeIntent::Final), Some(SpeechDecodeIntent::Partial)) => {
+                            Some(SttSource::LocalUser)
+                        }
+                        (Some(SpeechDecodeIntent::Partial), Some(SpeechDecodeIntent::Final)) => {
+                            Some(SttSource::SystemAudio)
+                        }
+                        (Some(_), Some(_)) => {
                             if state.last_served == SttSource::LocalUser {
                                 Some(SttSource::SystemAudio)
                             } else {
                                 Some(SttSource::LocalUser)
                             }
                         }
-                        (true, false) => Some(SttSource::LocalUser),
-                        (false, true) => Some(SttSource::SystemAudio),
-                        (false, false) => None,
+                        (Some(_), None) => Some(SttSource::LocalUser),
+                        (None, Some(_)) => Some(SttSource::SystemAudio),
+                        (None, None) => None,
                     };
                     if let Some(src) = pick {
                         let job = state.source(src).pending.take().unwrap();
