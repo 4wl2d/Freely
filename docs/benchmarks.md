@@ -165,6 +165,15 @@ checkout even when the PR package was built from a merge commit. The jobs retain
 the install and replay logs, verified measurements and AMI attribution. Audio
 and model weights stay in the runner's temporary directory.
 
+For a six-minute diagnostic, also enable `windows_onnx_short_diagnostic`.
+It uses the same MSI and AMI pair, checks both 18,000-frame channels and
+retains the five-second process and memory trace under a separate artifact
+name. Enable `windows_onnx_no_intra_spinning` with the short diagnostic to
+compare ONNX Runtime with intra-op thread spinning disabled against the
+default on the same build. The short runs have a 15-minute job budget and
+provide component diagnostics. The four-hour replay establishes the memory
+growth gate.
+
 These receipts measure two-source headless replay and Windows working-set
 growth. Physical capture, full-meeting teardown and signed native client
 acceptance have separate release gates.

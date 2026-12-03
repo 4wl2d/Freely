@@ -3,11 +3,16 @@ param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [Parameter(Mandatory)][string]$WorkDirectory,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedSourceTree,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedProvenanceSha256
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedProvenanceSha256,
+    [switch]$ShortDiagnostic,
+    [switch]$OrtNoIntraSpinning
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
+    throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
+}
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ine $Architecture -or
@@ -130,7 +135,8 @@ try {
     & (Join-Path $PSScriptRoot 'Test-InstalledSpeechSoak.ps1') -Architecture $Architecture `
         -PackageDirectory $packageDir -ExpectedSourceTree $ExpectedSourceTree `
         -ExpectedProvenanceSha256 $ExpectedProvenanceSha256 -CorpusDirectory $corpus `
-        -ModelRoot $modelRoot -EvidenceDirectory $evidence -HostedComponent -HostedAmiFixture
+        -ModelRoot $modelRoot -EvidenceDirectory $evidence -HostedComponent -HostedAmiFixture `
+        -ShortDiagnostic:$ShortDiagnostic -OrtNoIntraSpinning:$OrtNoIntraSpinning
 }
 catch {
     $soakFailed = $true

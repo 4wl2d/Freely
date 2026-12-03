@@ -10,13 +10,21 @@ param(
     [Parameter(Mandatory)][string]$ModelRoot,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [switch]$HostedComponent,
-    [switch]$HostedAmiFixture
+    [switch]$HostedAmiFixture,
+    [switch]$ShortDiagnostic,
+    [switch]$OrtNoIntraSpinning
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($HostedAmiFixture -and (!$HostedComponent -or $ExpectedSigningCertificateThumbprint)) {
     throw 'The public AMI fixture requires the unsigned hosted component lane.'
+}
+if ($ShortDiagnostic -and !$HostedAmiFixture) {
+    throw 'The short diagnostic requires the unsigned hosted public AMI fixture.'
+}
+if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
+    throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
 }
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
@@ -33,6 +41,43 @@ function Open-FreelySoakInput {
     param([string]$Path, $Handles)
     Assert-FreelyFixturePath $Path
     $Handles.Add([IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+}
+
+function Get-FreelyShortSoakCheck {
+    param($Report, [string]$Trace, [int]$HostPid, [int]$WorkerPid, [bool]$NoIntraSpinning)
+
+    $samples = @(Get-Content -LiteralPath $Trace | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable })
+    $expectedTicks = @(0..71 | ForEach-Object { $_ * 5 })
+    $actualTicks = @($samples | ForEach-Object { $_['audio_seconds'] })
+    $wrongProcesses = @($samples | Where-Object { $_['host_pid'] -ne $HostPid -or $_['worker_pid'] -ne $WorkerPid })
+    $observedSwitch = $Report['onnx_intra_op_spinning_disabled']
+    # Older baseline binaries use default spinning and did not report the switch.
+    $variantMatches = if ($null -eq $observedSwitch) { !$NoIntraSpinning } else {
+        $observedSwitch -is [bool] -and $observedSwitch -eq $NoIntraSpinning
+    }
+    $checks = [ordered]@{
+        shortReplay = $Report.phase -ceq 'phase2-headless-soak' -and
+            $Report.duration_seconds -eq 360 -and $null -eq $Report.release_memory_growth
+        completeTrace = ($actualTicks -join ',') -ceq ($expectedTicks -join ',')
+        sameProcesses = $wrongProcesses.Count -eq 0
+        bothSourcesCompleteWithoutLoss = $Report.expected_frames_per_source -eq 18000 -and
+            $Report.local_source.received_frames -eq 18000 -and $Report.remote_source.received_frames -eq 18000 -and
+            $Report.local_source.dropped_seconds -eq 0 -and $Report.remote_source.dropped_seconds -eq 0 -and
+            $Report.gap_events -eq 0
+        variantMatches = $variantMatches
+    }
+    $reportedFixturePassed = $Report.passed -is [bool] -and $Report.passed
+    [ordered]@{
+        scope = '360-second hosted ONNX diagnostic'
+        passed = $reportedFixturePassed -and ($checks.Values -notcontains $false)
+        reportedFixturePassed = $reportedFixturePassed
+        checks = $checks
+        hostPids = @($samples | ForEach-Object { $_['host_pid'] } | Sort-Object -Unique)
+        workerPids = @($samples | ForEach-Object { $_['worker_pid'] } | Sort-Object -Unique)
+        traceSamples = $samples.Count
+        requestedNoIntraSpinning = $NoIntraSpinning
+        observedNoIntraSpinning = $observedSwitch
+    }
 }
 
 function Get-FreelySoakWorker {
@@ -105,6 +150,11 @@ $receipt = [ordered]@{
     os = @{ caption = $os.Caption; build = [int]$os.BuildNumber; productType = $os.ProductType }
     startedAtUtc = [datetime]::UtcNow.ToString('o')
 }
+if ($ShortDiagnostic) {
+    $receipt.scope = '360-second paced installed ONNX diagnostic'
+    $receipt.lane = 'githubHostedShortDiagnostic'
+    $receipt.ortNoIntraSpinning = [bool]$OrtNoIntraSpinning
+}
 
 $handles = [Collections.Generic.List[IO.FileStream]]::new()
 $replay = $null
@@ -117,9 +167,11 @@ try {
     $null = Get-Command uv -ErrorAction Stop
     & uv run --no-project --offline --no-python-downloads python --version
     if ($LASTEXITCODE -ne 0) { throw 'The offline verification interpreter is unavailable.' }
-    $verifier = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../Benchmarks/STT/verify_release_soak.py')).Path
-    Open-FreelySoakInput $verifier $handles
-    $receipt.verifierSha256 = Get-FreelySoakHash $verifier
+    if (!$ShortDiagnostic) {
+        $verifier = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../Benchmarks/STT/verify_release_soak.py')).Path
+        Open-FreelySoakInput $verifier $handles
+        $receipt.verifierSha256 = Get-FreelySoakHash $verifier
+    }
     $provenancePath = Join-Path $directory "$stem-provenance.json"
     Open-FreelySoakInput $provenancePath $handles
     $receipt.provenanceSha256 = Get-FreelySoakHash $provenancePath
@@ -230,8 +282,11 @@ try {
     $start.Environment.Clear()
     $start.Environment['SystemRoot'] = $env:SystemRoot
     $start.Environment['PATH'] = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
-    foreach ($argument in @('--speech-soak', '--release-memory-gate',
-        '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)) {
+    $replayOptions = if ($ShortDiagnostic) { @('--seconds', '360', '--memory-trace') } else { '--release-memory-gate' }
+    if ($OrtNoIntraSpinning) { $replayOptions += '--ort-no-intra-spinning' }
+    $replayArguments = @('--speech-soak') + $replayOptions + @(
+        '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)
+    foreach ($argument in $replayArguments) {
         $start.ArgumentList.Add($argument)
     }
     $replay = [Diagnostics.Process]::Start($start)
@@ -248,12 +303,16 @@ try {
     if ($HostedComponent) {
         Write-Host "Pinned native $Architecture ONNX replay host PID $($replay.Id) and worker PID $($worker.Id)."
     }
-    $deadlineMilliseconds = [timespan]::FromMinutes(270).TotalMilliseconds
+    $deadlineMinutes = if ($ShortDiagnostic) { 8 } else { 270 }
+    $deadlineMilliseconds = [timespan]::FromMinutes($deadlineMinutes).TotalMilliseconds
     do {
         $remaining = [int][Math]::Max(0, $deadlineMilliseconds - $elapsed.ElapsedMilliseconds)
         $interval = if ($HostedComponent) { [Math]::Min(60000, $remaining) } else { $remaining }
         if ($replay.WaitForExit($interval)) { break }
-        if ($remaining -le $interval) { throw 'The installed replay exceeded its 4 hour 30 minute harness deadline.' }
+        if ($remaining -le $interval) {
+            if ($ShortDiagnostic) { throw 'The short diagnostic exceeded its 8 minute harness deadline.' }
+            throw 'The installed replay exceeded its 4 hour 30 minute harness deadline.'
+        }
         $traceInfo = Get-Item -LiteralPath $tracePath -ErrorAction SilentlyContinue
         $traceBytes = if ($traceInfo -is [IO.FileInfo]) { $traceInfo.Length } else { 0 }
         $replaySeconds = [int][Math]::Floor($elapsed.Elapsed.TotalSeconds)
@@ -269,10 +328,23 @@ try {
     $receipt.stage = 'verification'
     Open-FreelySoakInput $reportPath $handles
     Open-FreelySoakInput $tracePath $handles
-    & uv run --no-project --offline --no-python-downloads python $verifier --report $reportPath --trace $tracePath --output $checkedPath
-    $receipt.verifierExitCode = $LASTEXITCODE
+    if ($ShortDiagnostic) {
+        $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
+        $diagnosticResult = Get-FreelyShortSoakCheck -Report $report -Trace $tracePath `
+            -HostPid $replay.Id -WorkerPid $worker.Id -NoIntraSpinning ([bool]$OrtNoIntraSpinning)
+        $diagnosticResult.reportSha256 = Get-FreelySoakHash $reportPath
+        $diagnosticResult.traceSha256 = Get-FreelySoakHash $tracePath
+        Write-FreelyResidentEvidence $checkedPath $diagnosticResult
+        $receipt.verifierExitCode = if ($diagnosticResult.passed) { 0 } else { 1 }
+    }
+    else {
+        & uv run --no-project --offline --no-python-downloads python $verifier --report $reportPath --trace $tracePath --output $checkedPath
+        $receipt.verifierExitCode = $LASTEXITCODE
+    }
     Open-FreelySoakInput $checkedPath $handles
-    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
+    if (!$ShortDiagnostic) {
+        $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
+    }
     $checked = Get-Content -LiteralPath $checkedPath -Raw | ConvertFrom-Json -AsHashtable
     $native = $report.windows_native_architecture
     if ($report.backend -cne 'onnx-process-int8-tdt-v3' -or $native.rust_target_arch -cne $rustArch -or
@@ -289,6 +361,7 @@ try {
     if ($receipt.resultSha256 -cne $checked.reportSha256 -or $receipt.traceSha256 -cne $checked.traceSha256 -or
         $receipt.exitCode -ne 0 -or $receipt.verifierExitCode -ne 0 -or
         $checked.passed -cne $true -or $checked.reportedFixturePassed -cne $true) {
+        if ($ShortDiagnostic) { throw 'The installed fixture or short diagnostic checks failed.' }
         throw 'The installed fixture or independent release-soak gates failed.'
     }
     $receipt.status = 'passed'
