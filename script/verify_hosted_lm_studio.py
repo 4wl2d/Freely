@@ -28,6 +28,8 @@ LLMSTER_SHA256 = "a4420e432721d7edc85671a921ddb40888e460167ef6a9973a36f92e9d6682
 LMS_SHA256 = "0176c85e964fb7a4c89d39286fb40e49a60431769f737b0aceb087b986afdd96"
 ENGINE = "llama.cpp-mac-arm64-apple-metal-advsimd"
 ENGINE_VERSION = "2.83.0"
+ENGINE_ID = f"{ENGINE}@{ENGINE_VERSION}"
+ENGINE_MANIFEST = Path("extensions/backends") / f"{ENGINE}-{ENGINE_VERSION}" / "backend-manifest.json"
 ENGINE_MANIFEST_SHA256 = "bc5d0efe6cd5b3ca6c4332ed17f93d9e6d3aaf15d64fb9bb26cd0a70ec104668"
 MODEL_REPO = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
 MODEL_REVISION = "9217f5db79a29953eb74d5343926648285ec7e67"
@@ -59,6 +61,38 @@ def read_json(path, limit=16_384):
 def digest(path, algorithm="sha256"):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, algorithm).hexdigest()
+
+
+def manifest_state(path, disposable_root):
+    try:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(disposable_root):
+            return "outside-disposable-profile"
+        if not resolved.exists():
+            return "missing"
+        if not resolved.is_file() or resolved.stat().st_size > 65_536:
+            return "invalid"
+        return "verified" if digest(resolved) == ENGINE_MANIFEST_SHA256 else "digest-mismatch"
+    except (OSError, RuntimeError):
+        return "invalid"
+
+
+def runtime_inventory(path):
+    if path.stat().st_size > 65_536:
+        return "unrecognized", False
+    rows = [line.split() for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+    rows = [row for row in rows if row]
+    if rows == [["No", "runtimes", "found."]]:
+        return "empty", False
+    if not rows or rows[0] != ["LLM", "ENGINE", "SELECTED", "MODEL", "FORMAT"]:
+        return "unrecognized", False
+    matches = [row[1:] for row in rows[1:] if row[0] == ENGINE_ID]
+    if len(matches) != 1:
+        return ("ambiguous" if matches else "exact-engine-absent"), False
+    markers = matches[0]
+    selected = bool(markers and markers[0] == "✓")
+    formats = {part.strip() for part in " ".join(markers[1:] if selected else markers).split(",")}
+    return ("exact-gguf-engine-present" if "gguf" in formats else "exact-engine-missing-gguf"), selected
 
 
 def fetch(url, path, size, sha, algorithm):
@@ -195,8 +229,8 @@ def run_proof(work, report):
         bootstrap = bootstrap_dir / "llmster"
         verify_signature(bootstrap, LLMSTER_SHA256)
         verify_signature(bootstrap_dir / ".bundle/lms", LMS_SHA256)
-        bundled_engine = bootstrap_dir / ".bundle/bin/extensions/backends" / f"{ENGINE}-{ENGINE_VERSION}"
-        require(digest(bundled_engine / "backend-manifest.json") == ENGINE_MANIFEST_SHA256,
+        bundled_manifest = bootstrap_dir / ".bundle/bin" / ENGINE_MANIFEST
+        require(manifest_state(bundled_manifest, work) == "verified",
                 "GGUF runtime manifest did not match the signed archive pin")
         report["initialBinariesAndRuntimeVerified"] = True
 
@@ -241,6 +275,24 @@ for family, level, bound_if, address in (
 """], timeout=12)
         report["nonLocalTcpAndUdpDenied"] = True
 
+        report["phase"] = "metal-device"
+        discovery = report["runtimeDiscovery"] = {"appleMetalDevice": "probe-failed"}
+        try:
+            log_command("metal-device", [sys.executable, "-I", "-c", """import ctypes
+
+frameworks = "/System/Library/Frameworks"
+ctypes.CDLL(f"{frameworks}/CoreGraphics.framework/CoreGraphics")
+metal = ctypes.CDLL(f"{frameworks}/Metal.framework/Metal")
+metal.MTLCreateSystemDefaultDevice.argtypes = []
+metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+print("available" if metal.MTLCreateSystemDefaultDevice() else "unavailable")
+"""], timeout=15)
+            output = (work / "metal-device.log").read_text().splitlines()
+            if output and output[-1] in ("available", "unavailable"):
+                discovery["appleMetalDevice"] = output[-1]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
         report["phase"] = "bootstrap"
         profile.mkdir()
         with pointer.open("x") as stream:
@@ -248,6 +300,9 @@ for family, level, bound_if, address in (
             print(profile, file=stream)
         log_command("bootstrap", [bootstrap, "bootstrap"],
                     env={**script_env, "LMS_BOOTSTRAP_INSTALL_SH": "1"}, timeout=150)
+        profile_manifest = profile / ENGINE_MANIFEST
+        discovery["bundledManifestAfterBootstrap"] = manifest_state(bundled_manifest, work)
+        discovery["profileManifestAfterBootstrap"] = manifest_state(profile_manifest, work)
         installed_lms = (profile / "bin/lms").resolve(strict=True)
         locator = read_json(profile / ".internal/llmster-install-location.json")
         installed_daemon = Path(locator["path"]).resolve(strict=True)
@@ -255,6 +310,8 @@ for family, level, bound_if, address in (
         require(installed_lms.is_relative_to(work) and installed_daemon.is_relative_to(work)
                 and daemon_cwd.is_relative_to(work),
                 "installed vendor binaries were outside the disposable directory")
+        installed_manifest = daemon_cwd / ".bundle/bin" / ENGINE_MANIFEST
+        discovery["installedBundleManifest"] = manifest_state(installed_manifest, work)
         require(len(locator.get("argv", [])) < 2 or locator["argv"][1] != ".",
                 "expected the vendor's release daemon invocation")
         verify_signature(installed_lms, LMS_SHA256)
@@ -281,8 +338,31 @@ for family, level, bound_if, address in (
                 and daemon.get("pid") == daemon_pid and owned_processes(work).get(daemon_pid) == installed_daemon,
                 "installed vendor daemon did not start as an owned process")
         checked_listeners(work, daemon_pid)
+
+        report["phase"] = "runtime-inventory"
+        discovery["inventory"] = "command-failed"
+        log_command("runtime-list", [installed_lms, "runtime", "ls"], timeout=25)
+        inventory, selected = runtime_inventory(work / "runtime-list.log")
+        discovery.update(
+            inventory=inventory,
+            selectedBeforeSwitch=selected,
+            profileManifestAtInventory=manifest_state(profile_manifest, work),
+            installedBundleManifestAtInventory=manifest_state(installed_manifest, work),
+        )
+        if inventory in ("empty", "exact-engine-absent") and discovery["appleMetalDevice"] == "unavailable":
+            raise VerificationError("No Apple Metal device and the pinned Metal engine is absent from inventory")
+        require(inventory == "exact-gguf-engine-present", "could not verify a unique pinned GGUF engine in inventory")
+        require("verified" in (discovery["profileManifestAtInventory"],
+                               discovery["installedBundleManifestAtInventory"]),
+                "pinned manifest is missing or did not verify in the installed runtime")
+
         report["phase"] = "runtime-select"
-        log_command("runtime-select", [installed_lms, "runtime", "select", f"{ENGINE}@{ENGINE_VERSION}"])
+        log_command("runtime-select", [installed_lms, "runtime", "select", ENGINE_ID])
+        log_command("runtime-selected-list", [installed_lms, "runtime", "ls"], timeout=25)
+        inventory, selected = runtime_inventory(work / "runtime-selected-list.log")
+        discovery.update(inventoryAfterSwitch=inventory, selectedAfterSwitch=selected)
+        require(inventory == "exact-gguf-engine-present" and selected,
+                "the pinned GGUF engine did not become selected")
         report["phase"] = "model-import"
         log_command("model-import", [installed_lms, "import", weights, "--symbolic-link",
                                      "--user-repo", MODEL_NAMESPACE, "--yes"])
@@ -353,7 +433,7 @@ def main():
         "gitTree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
         "environment": "github-hosted macOS 26 ARM64", "ramBytes": memory, "freeDiskBytes": disk_free,
         "status": "failed", "phase": "capacity", "archivePin": RELEASE, "archiveSha512": ARCHIVE_SHA512,
-        "runtime": f"{ENGINE}@{ENGINE_VERSION}", "modelRepository": MODEL_REPO,
+        "runtime": ENGINE_ID, "modelRepository": MODEL_REPO,
         "modelRevision": MODEL_REVISION, "modelSha256": MODEL_SHA256, "contextTokens": CONTEXT_TOKENS,
         "gpuOffload": False,
     }
