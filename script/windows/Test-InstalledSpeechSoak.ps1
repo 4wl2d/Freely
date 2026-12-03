@@ -171,6 +171,29 @@ $receipt = [ordered]@{
     os = @{ caption = $os.Caption; build = [int]$os.BuildNumber; productType = $os.ProductType }
     startedAtUtc = [datetime]::UtcNow.ToString('o')
 }
+$hardware = [ordered]@{
+    visibleMemoryBytes = [long]$os.TotalVisibleMemorySize * 1KB
+    effectiveLogicalCpuCount = [Environment]::ProcessorCount
+    processorPackages = $null
+}
+try {
+    $hardware.processorPackages = @(Get-CimInstance -ClassName Win32_Processor `
+        -Property Name,NumberOfCores,NumberOfLogicalProcessors -OperationTimeoutSec 5 -ErrorAction Stop |
+        ForEach-Object {
+            @{
+                name = ([string]$_.Name).Trim()
+                cores = $_.NumberOfCores
+                logicalCpus = $_.NumberOfLogicalProcessors
+            }
+        })
+}
+catch {
+    Write-Warning 'The Windows replay could not observe guest processor topology.'
+}
+$receipt.guestHardware = $hardware
+if ($HostedComponent) {
+    $receipt.runnerImage = @{ os = $env:ImageOS; version = $env:ImageVersion }
+}
 if ($ShortDiagnostic) {
     $receipt.scope = "$ShortDiagnosticSeconds-second paced installed ONNX diagnostic"
     $receipt.lane = 'githubHostedShortDiagnostic'

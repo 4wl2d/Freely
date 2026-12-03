@@ -436,6 +436,9 @@ The observer runs the ordinary installed app in a Windows Job Object and keeps a
 
 ### Windows paced ONNX replay
 
+Windows replay receipts record the guest CPU model, visible memory and process
+CPU count. Hosted receipts also record the runner image version when available.
+
 Both hosted component runs used the unsigned `9da8336` packages and a paired AMI
 fixture paced over 14,490 seconds. The Windows 11 ARM64 worker ran throughout
 and recorded a working-set change of −23.74% between the comparison windows.
