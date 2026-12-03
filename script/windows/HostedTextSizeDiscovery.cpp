@@ -7,7 +7,6 @@
 
 #include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <initializer_list>
@@ -23,14 +22,30 @@ using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 using Clock = std::chrono::steady_clock;
 constexpr wchar_t settings_uri[] = L"ms-settings:easeofaccess-display";
 
-int report(const char* status, const char* reason, DWORD pid = 0, HWND window = nullptr,
+struct LaunchChecks {
+    std::optional<bool> shell_succeeded;
+    std::optional<bool> handle_returned;
+    std::optional<bool> process_alive;
+    std::optional<bool> same_session;
+    std::optional<bool> created_after_launch;
+    std::optional<bool> settings_image;
+};
+
+const char* json_bool(std::optional<bool> value) {
+    return value.has_value() ? (*value ? "true" : "false") : "null";
+}
+
+int report(const LaunchChecks& checks, const char* status, const char* reason,
         const char* cleanup = "notAttempted", const std::string& controls = "[]") {
     std::printf("{\"schemaVersion\":1,\"status\":\"%s\",\"reason\":\"%s\","
-        "\"uri\":\"ms-settings:easeofaccess-display\",\"ownerPid\":%lu,\"window\":%llu,"
-        "\"settingWritten\":false,\"cleanup\":\"%s\",\"controls\":%s}\n",
-        status, reason, static_cast<unsigned long>(pid),
-        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(window)),
-        cleanup, controls.c_str());
+        "\"uri\":\"ms-settings:easeofaccess-display\",\"settingWritten\":false,"
+        "\"launcher\":{\"shellSucceeded\":%s,\"handleReturned\":%s,\"processAlive\":%s,"
+        "\"sameSession\":%s,\"createdAfterLaunch\":%s,\"settingsImage\":%s},"
+        "\"cleanup\":\"%s\",\"controls\":%s}\n",
+        status, reason, json_bool(checks.shell_succeeded), json_bool(checks.handle_returned),
+        json_bool(checks.process_alive), json_bool(checks.same_session),
+        json_bool(checks.created_after_launch), json_bool(checks.settings_image), cleanup,
+        controls.c_str());
     return std::string_view(status) == "failed" ? 1 : 0;
 }
 
@@ -78,7 +93,20 @@ std::optional<bool> preexisting_settings(DWORD session) {
     return GetLastError() == ERROR_NO_MORE_FILES ? std::optional<bool>(false) : std::nullopt;
 }
 
-bool is_new_system_settings(HANDLE process, DWORD session, FILETIME launched_at) {
+bool is_new_system_settings(HANDLE process, DWORD session, FILETIME launched_at, LaunchChecks& checks) {
+    checks.process_alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    DWORD owner_session = 0;
+    if (!*checks.process_alive || !ProcessIdToSessionId(GetProcessId(process), &owner_session)) {
+        return false;
+    }
+    checks.same_session = owner_session == session;
+    if (!*checks.same_session) {
+        return false;
+    }
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+        checks.created_after_launch = CompareFileTime(&created, &launched_at) >= 0;
+    }
     wchar_t windows[MAX_PATH]{};
     const auto length = GetWindowsDirectoryW(windows, MAX_PATH);
     if (!length || length >= MAX_PATH) {
@@ -88,14 +116,10 @@ bool is_new_system_settings(HANDLE process, DWORD session, FILETIME launched_at)
         L"\\ImmersiveControlPanel\\SystemSettings.exe";
     wchar_t image[MAX_PATH]{};
     DWORD capacity = MAX_PATH;
-    DWORD owner_session = 0;
-    FILETIME created{}, exited{}, kernel{}, user{};
-    return WaitForSingleObject(process, 0) == WAIT_TIMEOUT
-        && ProcessIdToSessionId(GetProcessId(process), &owner_session) && owner_session == session
-        && GetProcessTimes(process, &created, &exited, &kernel, &user)
-        && CompareFileTime(&created, &launched_at) >= 0
-        && QueryFullProcessImageNameW(process, 0, image, &capacity)
-        && CompareStringOrdinal(image, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+    if (QueryFullProcessImageNameW(process, 0, image, &capacity)) {
+        checks.settings_image = CompareStringOrdinal(image, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+    }
+    return checks.created_after_launch.value_or(false) && checks.settings_image.value_or(false);
 }
 
 struct VisibleWindows {
@@ -270,16 +294,17 @@ std::optional<std::string> discover_controls(HWND window, DWORD pid) {
 } // namespace
 
 int wmain() {
+    LaunchChecks checks;
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || !input_desktop_available()) {
-        return report("noOp", "interactiveDesktopUnavailable");
+        return report(checks, "noOp", "interactiveDesktopUnavailable");
     }
     const auto preexisting = preexisting_settings(session);
     if (!preexisting || *preexisting) {
-        return report("noOp", preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
+        return report(checks, "noOp", preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
-        return report("noOp", "shellApartmentUnavailable");
+        return report(checks, "noOp", "shellApartmentUnavailable");
     }
     FILETIME launched_at{};
     GetSystemTimeAsFileTime(&launched_at);
@@ -291,8 +316,10 @@ int wmain() {
     const bool launched = ShellExecuteExW(&launch) != FALSE;
     const Handle process(launch.hProcess, CloseHandle);
     CoUninitialize();
-    if (!launched || !process || !is_new_system_settings(process.get(), session, launched_at)) {
-        return report("noOp", launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
+    checks.shell_succeeded = launched;
+    checks.handle_returned = static_cast<bool>(process);
+    if (!launched || !process || !is_new_system_settings(process.get(), session, launched_at, checks)) {
+        return report(checks, "noOp", launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
     }
 
     const auto pid = GetProcessId(process.get());
@@ -322,18 +349,18 @@ int wmain() {
     const auto remaining = visible_windows(pid);
     if (!window || remaining.count != 1 || remaining.window != window
         || !exact_visible_window(process.get(), pid, window)) {
-        return report("noOp", "exactSettingsWindowUnavailable", pid);
+        return report(checks, "noOp", "exactSettingsWindowUnavailable");
     }
     if (!PostMessageW(window, WM_CLOSE, 0, 0)) {
-        return report("failed", "settingsCloseRejected", pid, window, "closeFailed", controls.value_or("[]"));
+        return report(checks, "failed", "settingsCloseRejected", "closeFailed", controls.value_or("[]"));
     }
     const auto close_deadline = Clock::now() + std::chrono::seconds(4);
     while (exact_window(process.get(), pid, window) && Clock::now() < close_deadline) {
         Sleep(100);
     }
     if (exact_window(process.get(), pid, window)) {
-        return report("failed", "settingsCloseUnconfirmed", pid, window, "closeFailed", controls.value_or("[]"));
+        return report(checks, "failed", "settingsCloseUnconfirmed", "closeFailed", controls.value_or("[]"));
     }
-    return controls ? report("observed", "none", pid, window, "closed", *controls)
-                    : report("noOp", "textSizeControlsUnavailableOrAmbiguous", pid, window, "closed");
+    return controls ? report(checks, "observed", "none", "closed", *controls)
+                    : report(checks, "noOp", "textSizeControlsUnavailableOrAmbiguous", "closed");
 }

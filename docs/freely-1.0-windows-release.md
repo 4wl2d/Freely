@@ -663,6 +663,13 @@ An unverified owner or unavailable or ambiguous controls produce a `noOp`
 receipt. Compile and runtime errors fail the job. The 200% text-size
 acceptance scenario above remains a separate client check.
 
+The receipt separates shell launch success, receipt of a process handle,
+and the same-session, new-process and expected-image checks. It includes
+fixed outcomes from reading the Settings package registration for the
+current user and its `ms-settings` manifest declaration. The declaration
+records a prerequisite for direct activation. Process IDs, window handles,
+package identity strings and raw manifests are excluded from the receipt.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,

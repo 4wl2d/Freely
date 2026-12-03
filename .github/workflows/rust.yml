@@ -597,14 +597,40 @@ jobs:
         run: |
           $directory = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'freely-text-size-discovery')).FullName
           $receipt = Join-Path $directory 'settings-text-size.json'
-          @{ schemaVersion = 1; status = 'failed'; reason = 'probeDidNotProduceReceipt'; settingWritten = $false; controls = @() } |
-              ConvertTo-Json -Compress | Set-Content -LiteralPath $receipt -Encoding utf8
+          $incomplete = @{ schemaVersion = 1; status = 'failed'; reason = 'probeDidNotProduceReceipt'; settingWritten = $false; controls = @() }
+          $incomplete | ConvertTo-Json -Compress | Set-Content -LiteralPath $receipt -Encoding utf8
           $os = Get-CimInstance Win32_OperatingSystem
           if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26200 -or
               [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ine 'Arm64' -or
               [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ine 'Arm64') {
               throw 'Text size discovery requires native ARM64 PowerShell on a Windows 11 25H2 or newer client.'
           }
+          $registration = @{
+              currentUserPackage = 'queryUnavailable'
+              settingsApplication = 'notChecked'
+              msSettingsProtocol = 'notChecked'
+          }
+          $reader = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          if (Test-Path -LiteralPath $reader -PathType Leaf) {
+              try {
+                  $details = & $reader -NoProfile -NonInteractive -File ./script/windows/Read-HostedSettingsRegistration.ps1 2>$null
+                  if ($LASTEXITCODE -eq 0) {
+                      $candidate = $details | ConvertFrom-Json -AsHashtable
+                      if ($candidate['currentUserPackage'] -cin @('queryUnavailable', 'notFound', 'ambiguous', 'matched') -and
+                          $candidate['settingsApplication'] -cin @('notChecked', 'manifestUnavailable', 'notFound', 'ambiguous', 'matched') -and
+                          $candidate['msSettingsProtocol'] -cin @('notChecked', 'notDeclared', 'ambiguous', 'differentHandler', 'matchedDeclaration')) {
+                          foreach ($key in @('currentUserPackage', 'settingsApplication', 'msSettingsProtocol')) {
+                              $registration[$key] = $candidate[$key]
+                          }
+                      }
+                  }
+              }
+              catch {
+                  # Only the fixed outcome is retained if Appx or its reader is unavailable.
+              }
+          }
+          $incomplete.settingsRegistration = $registration
+          $incomplete | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $receipt -Encoding utf8
           $source = (Resolve-Path -LiteralPath ./script/windows/HostedTextSizeDiscovery.cpp).Path
           $probe = Join-Path $directory 'HostedTextSizeDiscovery.exe'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -636,12 +662,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $report = & $probe
           $exitCode = $LASTEXITCODE
-          $result = $report | ConvertFrom-Json
+          $result = $report | ConvertFrom-Json -AsHashtable
           if ($result.schemaVersion -ne 1 -or $result.status -cnotin @('observed', 'noOp', 'failed') -or
               $result.settingWritten -isnot [bool] -or $result.settingWritten) {
               throw 'Text size discovery did not yield a valid read-only receipt.'
           }
-          $report | Set-Content -LiteralPath $receipt -Encoding utf8
+          $result.settingsRegistration = $registration
+          $result | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $receipt -Encoding utf8
           if ($exitCode -ne 0 -or $result.status -ceq 'failed') {
               throw "Text size discovery failed (exit $exitCode). See the discovery receipt."
           }
