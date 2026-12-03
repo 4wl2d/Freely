@@ -24,6 +24,7 @@ const DELTA: &str =
 const STOP: &str =
     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
 const DONE: &str = "data: [DONE]\n\n";
+const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"total_tokens\":1}}\n\n";
 
 async fn within(test: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(5), test)
@@ -381,6 +382,98 @@ async fn ollama_filters_hosted_tags_and_confirms_offline_status_before_chat_and_
         server.await.unwrap();
     })
     .await;
+}
+
+async fn start_ollama_chat() -> (LlmEventStream, TcpStream) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = listen().await;
+        let provider = provider(&connect(&listener, LocalAnswerProfile::Ollama, None));
+        let stream = provider.stream(request()).await.unwrap();
+        let (mut status, _) = accept(&listener, "GET /api/status HTTP/1.1", None).await;
+        send_json(&mut status, json!({"cloud": {"disabled": true}})).await;
+        let (chat, _) = accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+        (stream, chat)
+    })
+    .await
+    .expect("local Ollama request did not reach the fixture")
+}
+
+async fn advance_clock(seconds: u64) {
+    // Keep real time running whenever the in-process sockets are exchanging data.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn ollama_waits_for_cold_headers_and_text_then_limits_stream_inactivity() {
+    let (mut stream, mut chat) = start_ollama_chat().await;
+    advance_clock(11).await;
+    send_sse(&mut chat, USAGE, USAGE.len() + 2 * DELTA.len() + DONE.len()).await;
+    assert!(matches!(stream.recv().await, Some(Ok(LlmEvent::Usage(_)))));
+
+    advance_clock(16).await;
+    chat.write_all(DELTA.as_bytes()).await.unwrap();
+    assert_eq!(
+        stream.recv().await,
+        Some(Ok(LlmEvent::TextDelta("Ответ".into())))
+    );
+
+    advance_clock(12).await;
+    chat.write_all(DELTA.as_bytes()).await.unwrap();
+    assert_eq!(
+        stream.recv().await,
+        Some(Ok(LlmEvent::TextDelta("Ответ".into())))
+    );
+
+    advance_clock(16).await;
+    assert_eq!(
+        stream.recv().await,
+        Some(Err(LocalAnswerError::TimedOut.into()))
+    );
+    assert_eq!(stream.recv().await, None);
+}
+
+#[tokio::test]
+async fn ollama_metadata_does_not_extend_the_cold_start_window() {
+    let (mut stream, mut chat) = start_ollama_chat().await;
+    send_sse(&mut chat, USAGE, 2 * USAGE.len() + DELTA.len()).await;
+    assert!(matches!(stream.recv().await, Some(Ok(LlmEvent::Usage(_)))));
+
+    advance_clock(28).await;
+    chat.write_all(USAGE.as_bytes()).await.unwrap();
+    assert!(matches!(stream.recv().await, Some(Ok(LlmEvent::Usage(_)))));
+
+    advance_clock(3).await;
+    assert_eq!(
+        stream.recv().await,
+        Some(Err(LocalAnswerError::TimedOut.into()))
+    );
+    assert_eq!(stream.recv().await, None);
+}
+
+#[tokio::test]
+async fn other_local_adapters_keep_the_standard_first_response_deadline() {
+    for profile in [
+        LocalAnswerProfile::LmStudio,
+        LocalAnswerProfile::LlamaServer,
+    ] {
+        let listener = listen().await;
+        let provider = provider(&connect(&listener, profile, None));
+        let mut stream = provider.stream(request()).await.unwrap();
+        let (_chat, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            accept(&listener, "POST /v1/chat/completions HTTP/1.1", None),
+        )
+        .await
+        .expect("local chat request did not reach the fixture");
+        advance_clock(11).await;
+        assert_eq!(
+            stream.recv().await,
+            Some(Err(LocalAnswerError::TimedOut.into()))
+        );
+        assert_eq!(stream.recv().await, None);
+    }
 }
 
 #[tokio::test]

@@ -199,9 +199,12 @@ pub(crate) async fn receive(
     output: &RequestOutput,
     key: Option<&str>,
     expected_model: Option<&str>,
+    cold_start_window: Option<Duration>,
 ) -> Result<(), ChatError> {
-    let first_deadline =
-        Instant::now() + Duration::from_secs(if wire == ChatWire::Loopback { 10 } else { 20 });
+    let first_deadline = Instant::now()
+        + cold_start_window.unwrap_or_else(|| {
+            Duration::from_secs(if wire == ChatWire::Loopback { 10 } else { 20 })
+        });
     let mut response = timeout_at(first_deadline, http.send())
         .await
         .map_err(|_| ChatError::TimedOut)?
@@ -216,10 +219,15 @@ pub(crate) async fn receive(
     let mut total_bytes = 0;
     let mut first_text = false;
     loop {
-        let mut deadline = Instant::now() + INACTIVITY;
-        if !first_text {
-            deadline = deadline.min(first_deadline);
-        }
+        let idle_deadline = Instant::now() + INACTIVITY;
+        let deadline = if first_text {
+            idle_deadline
+        } else if cold_start_window.is_some() {
+            // Cold model startup may be silent until the first visible text.
+            first_deadline
+        } else {
+            idle_deadline.min(first_deadline)
+        };
         let Some(chunk) = timeout_at(deadline, response.chunk())
             .await
             .map_err(|_| ChatError::TimedOut)?

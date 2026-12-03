@@ -397,7 +397,7 @@ impl CompatibleChatProvider {
                     )?
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body);
-                    chat_completions::receive(wire, http, &output, key.as_deref(), expected_model.as_deref())
+                    chat_completions::receive(wire, http, &output, key.as_deref(), expected_model.as_deref(), None)
                         .await
                         .map_err(|error| map_chat_error(profile, error))
                 }) => outcome.map_err(|_| connection_failure(profile, CompatibleChatError::TimedOut))?,

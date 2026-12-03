@@ -21,6 +21,7 @@ use url::Url;
 
 const CHAT: &str = "/v1/chat/completions";
 const MAX_MODELS: usize = 2_000;
+const OLLAMA_COLD_START_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct LocalAnswerConfiguration {
@@ -393,12 +394,21 @@ async fn generate(
         )
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
-    chat_completions::receive(ChatWire::Loopback, http, output, None, None)
-        .await
-        .map_err(|error| match error {
-            ChatError::Job(error) => LocalAnswerError::from_job_error(error),
-            other => LocalAnswerError::from_chat_error(other).into(),
-        })
+    let cold_start_window =
+        (connection.profile == LocalAnswerProfile::Ollama).then_some(OLLAMA_COLD_START_WINDOW);
+    chat_completions::receive(
+        ChatWire::Loopback,
+        http,
+        output,
+        None,
+        None,
+        cold_start_window,
+    )
+    .await
+    .map_err(|error| match error {
+        ChatError::Job(error) => LocalAnswerError::from_job_error(error),
+        other => LocalAnswerError::from_chat_error(other).into(),
+    })
 }
 
 fn cloud_model_name(value: &str) -> bool {
