@@ -29,6 +29,8 @@ use protocol::{
 };
 use std::io::{self, Read, Write};
 #[cfg(target_os = "windows")]
+use std::os::windows::io::{AsHandle, OwnedHandle};
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -542,6 +544,15 @@ impl ProcessEngine {
         cancel: &AtomicBool,
         intent: SpeechDecodeIntent,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_inner(samples, cancel, true)
+    }
+
+    fn transcribe_inner(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        allow_worker_start: bool,
+    ) -> Result<SpeechHypothesis, SttError> {
         let cancelled = || cancel.load(Ordering::Acquire);
         let stopping = || self.unloading();
         if cancelled() || stopping() {
@@ -555,7 +566,9 @@ impl ProcessEngine {
             )));
         }
         let mut worker = self.worker.lock();
-        self.ensure_worker(&mut worker, || cancelled() || stopping())?;
+        if allow_worker_start {
+            self.ensure_worker(&mut worker, || cancelled() || stopping())?;
+        }
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
         let intent = if matches!(
             &self.backend,
@@ -650,6 +663,30 @@ impl OrtProcessEngine {
     /// The worker being loaded or serving inference, without locking the engine.
     pub fn worker_pid(&self) -> Option<u32> {
         self.0.worker_pid()
+    }
+
+    /// Holds the actual owned child identity for a diagnostic that prohibits respawn.
+    #[doc(hidden)]
+    pub fn pin_loaded_worker_for_diagnostics(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<OwnedHandle, SttError> {
+        let mut worker = self.0.worker.lock();
+        self.0.ensure_worker(&mut worker, || {
+            self.0.unloading() || cancel.load(Ordering::Acquire)
+        })?;
+        let child = &worker.as_ref().ok_or(SttError::NotLoaded)?.child.child;
+        Ok(child.as_handle().try_clone_to_owned()?)
+    }
+
+    /// Uses a loaded diagnostic worker without starting a new process.
+    #[doc(hidden)]
+    pub fn transcribe_loaded_for_diagnostics(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.0.transcribe_inner(samples, cancel, false)
     }
 
     /// Retains a short incident history for the explicitly opted-in speech replay.

@@ -13,21 +13,24 @@ use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
     IMAGE_FILE_MACHINE_UNKNOWN,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2, WaitForSingleObject};
 
 const SAMPLE_RATE: usize = 16_000;
 const CLIPS_PER_SOURCE: usize = 60;
 const MAX_PLAN_BYTES: u64 = 128 * 1024;
 const RUN_BUDGET: Duration = Duration::from_secs(300);
+const WORKER_EXIT_WAIT_MS: u32 = 1000;
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut args = args.peekable();
@@ -114,14 +117,20 @@ fn quality_pair(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &fixtures,
             cancelled,
         );
-        let crop = decode(
-            OrtProcessEngine::new_with_cropped_actual_mel(&model_root, &executable),
-            &fixtures,
-            cancelled,
-        );
+        let crop = if padded.can_start_next(cancelled) {
+            decode(
+                OrtProcessEngine::new_with_cropped_actual_mel(&model_root, &executable),
+                &fixtures,
+                cancelled,
+            )
+        } else {
+            Variant::unattempted(fixtures.len())
+        };
         let _ = stop.send(());
         Ok((padded, crop))
     })?;
+    let deadline_reached = cancel.load(Ordering::Acquire);
+    let complete = !deadline_reached && padded.complete() && crop.complete();
     let report = json!({
         "scope": "native Windows installed ONNX fixed-window quality diagnostic",
         "wordProfile": "ami",
@@ -133,10 +142,13 @@ fn quality_pair(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "modelRevisions": model_revisions,
         "variantOrder": ["padded", "cropActualMel"],
         "elapsedMilliseconds": started.elapsed().as_millis(),
-        "deadlineReached": cancel.load(Ordering::Acquire),
-        "localUser": summarize(&fixtures, &padded, &crop, Some(Source::LocalUser)),
-        "systemAudio": summarize(&fixtures, &padded, &crop, Some(Source::SystemAudio)),
-        "allSources": summarize(&fixtures, &padded, &crop, None),
+        "deadlineReached": deadline_reached,
+        "complete": complete,
+        "paddedWorker": padded.worker_receipt(),
+        "cropActualMelWorker": crop.worker_receipt(),
+        "localUser": summarize(&fixtures, &padded.results, &crop.results, Some(Source::LocalUser)),
+        "systemAudio": summarize(&fixtures, &padded.results, &crop.results, Some(Source::SystemAudio)),
+        "allSources": summarize(&fixtures, &padded.results, &crop.results, None),
     });
     let mut staging = tempfile::NamedTempFile::new_in(output.parent().unwrap())?;
     serde_json::to_writer_pretty(staging.as_file_mut(), &report)?;
@@ -146,8 +158,8 @@ fn quality_pair(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         .persist_noclobber(output)
         .map_err(|failure| failure.error)?;
     ensure!(
-        padded.iter().chain(&crop).all(Option::is_some),
-        "quality pair retained incomplete decode counts in the report"
+        complete,
+        "quality pair failed or did not confirm worker retirement; see the aggregate report"
     );
     Ok(())
 }
@@ -256,7 +268,7 @@ fn prepare_fixtures(plan: &Path, plan_pin: &str, seconds: usize) -> Result<Vec<F
     let plan_root = plan.parent().unwrap();
     let mut local = File::open(plan_root.join(Source::LocalUser.file()))?;
     let mut remote = File::open(plan_root.join(Source::SystemAudio.file()))?;
-    let entries: Vec<PlanEntry> = serde_json::from_slice(&bytes).context("invalid quality plan")?;
+    let entries = parse_plan(&bytes)?;
     let mut ids = BTreeSet::new();
     let mut fixtures = Vec::new();
     for entry in entries
@@ -310,33 +322,100 @@ fn prepare_fixtures(plan: &Path, plan_pin: &str, seconds: usize) -> Result<Vec<F
     Ok(fixtures)
 }
 
-fn decode(
-    engine: OrtProcessEngine,
-    fixtures: &[Fixture],
-    cancel: &AtomicBool,
-) -> Vec<Option<SpeechHypothesis>> {
-    let ready = engine
-        .ensure_loaded_with_cancel(cancel)
-        .and_then(|()| {
-            let warmup = fixtures
-                .iter()
-                .find(|fixture| !fixture.reference.is_empty())
-                .unwrap_or(&fixtures[0]);
-            engine.transcribe(&warmup.audio, cancel).map(|_| ())
+fn parse_plan(bytes: &[u8]) -> Result<Vec<PlanEntry>> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid quality plan (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+struct Variant {
+    attempted: bool,
+    warmed: bool,
+    worker_pinned: bool,
+    worker_exit_verified: bool,
+    results: Vec<Option<SpeechHypothesis>>,
+}
+
+impl Variant {
+    fn unattempted(windows: usize) -> Self {
+        Self {
+            attempted: false,
+            warmed: false,
+            worker_pinned: false,
+            worker_exit_verified: false,
+            results: vec![None; windows],
+        }
+    }
+
+    fn can_start_next(&self, cancel: &AtomicBool) -> bool {
+        self.worker_pinned
+            && self.warmed
+            && self.worker_exit_verified
+            && !cancel.load(Ordering::Acquire)
+    }
+
+    fn complete(&self) -> bool {
+        self.worker_pinned
+            && self.warmed
+            && self.worker_exit_verified
+            && self.results.iter().all(Option::is_some)
+    }
+
+    fn worker_receipt(&self) -> Value {
+        json!({
+            "attempted": self.attempted,
+            "warmed": self.warmed,
+            "workerHandlePinned": self.worker_pinned,
+            "workerExitVerified": self.worker_exit_verified,
         })
-        .is_ok();
-    let results = fixtures
-        .iter()
-        .map(|fixture| {
-            if ready && !cancel.load(Ordering::Acquire) {
-                engine.transcribe(&fixture.audio, cancel).ok()
-            } else {
-                None
+    }
+}
+
+fn decode(engine: OrtProcessEngine, fixtures: &[Fixture], cancel: &AtomicBool) -> Variant {
+    let mut result = Variant::unattempted(fixtures.len());
+    result.attempted = true;
+    let worker = engine.pin_loaded_worker_for_diagnostics(cancel).ok();
+    result.worker_pinned = worker.is_some();
+    if let Some(handle) = worker.as_ref() {
+        let warmup = fixtures
+            .iter()
+            .find(|fixture| !fixture.reference.is_empty())
+            .unwrap_or(&fixtures[0]);
+        result.warmed = worker_alive(handle)
+            && engine
+                .transcribe_loaded_for_diagnostics(&warmup.audio, cancel)
+                .is_ok()
+            && worker_alive(handle);
+        if result.warmed {
+            for (fixture, destination) in fixtures.iter().zip(&mut result.results) {
+                if cancel.load(Ordering::Acquire) || !worker_alive(handle) {
+                    break;
+                }
+                let decoded = engine.transcribe_loaded_for_diagnostics(&fixture.audio, cancel);
+                if !worker_alive(handle) {
+                    break;
+                }
+                *destination = decoded.ok();
             }
-        })
-        .collect();
+        }
+    }
     engine.unload();
-    results
+    result.worker_exit_verified = worker.is_some_and(|handle| {
+        // The duplicate continues to name the same native process even after unload clears its PID.
+        unsafe {
+            WaitForSingleObject(HANDLE(handle.as_raw_handle()), WORKER_EXIT_WAIT_MS)
+                == WAIT_OBJECT_0
+        }
+    });
+    result
+}
+
+fn worker_alive(handle: &OwnedHandle) -> bool {
+    unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_TIMEOUT }
 }
 
 #[derive(Default)]
@@ -427,4 +506,36 @@ fn summarize(
         "padded": padded_scores.aggregate(windows, reference_words),
         "cropActualMel": crop_scores.aggregate(windows, reference_words),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_plan_error_does_not_echo_private_fields() {
+        let error = parse_plan(br#"[{"id":"private-id","source":"private-source","file":"local.f32","startSample":0,"sampleCount":80000,"sha256":"incomplete","reference":"private-reference"}]"#)
+            .err()
+            .unwrap();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("invalid quality plan (line 1, column "));
+        assert!(!message.contains("private"));
+    }
+
+    #[test]
+    fn another_variant_requires_proven_exit_after_warmup() {
+        let cancel = AtomicBool::new(false);
+        let mut first = Variant::unattempted(1);
+        first.warmed = true;
+        assert!(!first.can_start_next(&cancel));
+        first.worker_exit_verified = true;
+        assert!(!first.can_start_next(&cancel));
+        first.worker_pinned = true;
+        assert!(first.can_start_next(&cancel));
+        first.warmed = false;
+        assert!(!first.can_start_next(&cancel));
+        first.warmed = true;
+        cancel.store(true, Ordering::Release);
+        assert!(!first.can_start_next(&cancel));
+    }
 }
