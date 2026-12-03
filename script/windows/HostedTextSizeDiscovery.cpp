@@ -1,0 +1,339 @@
+#include <windows.h>
+#include <oleauto.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <uiautomation.h>
+#include <wrl/client.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cwchar>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+using Clock = std::chrono::steady_clock;
+constexpr wchar_t settings_uri[] = L"ms-settings:easeofaccess-display";
+
+int report(const char* status, const char* reason, DWORD pid = 0, HWND window = nullptr,
+        const char* cleanup = "notAttempted", const std::string& controls = "[]") {
+    std::printf("{\"schemaVersion\":1,\"status\":\"%s\",\"reason\":\"%s\","
+        "\"uri\":\"ms-settings:easeofaccess-display\",\"ownerPid\":%lu,\"window\":%llu,"
+        "\"settingWritten\":false,\"cleanup\":\"%s\",\"controls\":%s}\n",
+        status, reason, static_cast<unsigned long>(pid),
+        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(window)),
+        cleanup, controls.c_str());
+    return std::string_view(status) == "failed" ? 1 : 0;
+}
+
+bool input_desktop_available() {
+    const auto input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input) {
+        return false;
+    }
+    wchar_t input_name[256]{};
+    wchar_t thread_name[256]{};
+    DWORD needed = 0;
+    const auto thread_desktop = GetThreadDesktop(GetCurrentThreadId());
+    const bool same = thread_desktop
+        && GetUserObjectInformationW(input, UOI_NAME, input_name,
+            static_cast<DWORD>(sizeof(input_name)), &needed)
+        && GetUserObjectInformationW(thread_desktop, UOI_NAME, thread_name,
+            static_cast<DWORD>(sizeof(thread_name)), &needed)
+        && std::wstring_view(input_name) == thread_name;
+    CloseDesktop(input);
+    return same;
+}
+
+std::optional<bool> preexisting_settings(DWORD session) {
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+    const Handle processes(snapshot, CloseHandle);
+    PROCESSENTRY32W item{};
+    item.dwSize = static_cast<DWORD>(sizeof(item));
+    if (!Process32FirstW(processes.get(), &item)) {
+        return std::nullopt;
+    }
+    do {
+        if (_wcsicmp(item.szExeFile, L"SystemSettings.exe") == 0) {
+            DWORD owner_session = 0;
+            if (!ProcessIdToSessionId(item.th32ProcessID, &owner_session)) {
+                return std::nullopt;
+            }
+            if (owner_session == session) {
+                return true;
+            }
+        }
+    } while (Process32NextW(processes.get(), &item));
+    return GetLastError() == ERROR_NO_MORE_FILES ? std::optional<bool>(false) : std::nullopt;
+}
+
+bool is_new_system_settings(HANDLE process, DWORD session, FILETIME launched_at) {
+    wchar_t windows[MAX_PATH]{};
+    const auto length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
+        return false;
+    }
+    const std::wstring expected = std::wstring(windows, length) +
+        L"\\ImmersiveControlPanel\\SystemSettings.exe";
+    wchar_t image[MAX_PATH]{};
+    DWORD capacity = MAX_PATH;
+    DWORD owner_session = 0;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    return WaitForSingleObject(process, 0) == WAIT_TIMEOUT
+        && ProcessIdToSessionId(GetProcessId(process), &owner_session) && owner_session == session
+        && GetProcessTimes(process, &created, &exited, &kernel, &user)
+        && CompareFileTime(&created, &launched_at) >= 0
+        && QueryFullProcessImageNameW(process, 0, image, &capacity)
+        && CompareStringOrdinal(image, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+struct VisibleWindows {
+    DWORD pid;
+    HWND window = nullptr;
+    unsigned count = 0;
+};
+
+BOOL CALLBACK collect_window(HWND window, LPARAM context) {
+    auto& found = *reinterpret_cast<VisibleWindows*>(context);
+    DWORD owner = 0;
+    if (GetWindowThreadProcessId(window, &owner) && owner == found.pid
+        && IsWindowVisible(window) && !IsIconic(window)) {
+        found.window = window;
+        ++found.count;
+    }
+    return TRUE;
+}
+
+VisibleWindows visible_windows(DWORD pid) {
+    VisibleWindows found{pid};
+    if (!EnumWindows(collect_window, reinterpret_cast<LPARAM>(&found))) {
+        found.count = 0;
+    }
+    return found;
+}
+
+bool exact_window(HANDLE process, DWORD pid, HWND window) {
+    DWORD owner = 0;
+    return WaitForSingleObject(process, 0) == WAIT_TIMEOUT
+        && GetWindowThreadProcessId(window, &owner) && owner == pid;
+}
+
+bool exact_visible_window(HANDLE process, DWORD pid, HWND window) {
+    return exact_window(process, pid, window) && IsWindowVisible(window) && !IsIconic(window);
+}
+
+std::string cached_json(IUIAutomationElement* node, PROPERTYID property) {
+    VARIANT value{};
+    std::string json("null");
+    if (SUCCEEDED(node->GetCachedPropertyValueEx(property, TRUE, &value))) {
+        if (value.vt == VT_BOOL) {
+            json = value.boolVal == VARIANT_TRUE ? "true" : "false";
+        } else if (value.vt == VT_R8 && std::isfinite(value.dblVal)) {
+            json = std::to_string(value.dblVal);
+        } else if (value.vt == VT_BSTR) {
+            const auto length = SysStringLen(value.bstrVal);
+            if (length <= 200) {
+                json = '"';
+                for (UINT i = 0; i < length; ++i) {
+                    const auto ch = static_cast<unsigned>(value.bstrVal[i]);
+                    char escaped[7]{};
+                    std::snprintf(escaped, sizeof(escaped), "\\u%04x", ch);
+                    json += escaped;
+                }
+                json += '"';
+            }
+        }
+    }
+    VariantClear(&value);
+    return json;
+}
+
+ComPtr<IUIAutomationCondition> exact_control(
+        IUIAutomation2* automation, CONTROLTYPEID control, const wchar_t* expected_name) {
+    ComPtr<IUIAutomationCondition> kind, name, combined;
+    VARIANT type{};
+    type.vt = VT_I4;
+    type.lVal = control;
+    if (FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type,
+            kind.GetAddressOf())) || !kind) {
+        return {};
+    }
+    VARIANT label{};
+    label.vt = VT_BSTR;
+    label.bstrVal = SysAllocString(expected_name);
+    if (!label.bstrVal) {
+        return {};
+    }
+    const auto name_result = automation->CreatePropertyCondition(UIA_NamePropertyId, label,
+        name.GetAddressOf());
+    VariantClear(&label);
+    if (FAILED(name_result) || !name
+        || FAILED(automation->CreateAndCondition(kind.Get(), name.Get(), combined.GetAddressOf()))) {
+        return {};
+    }
+    return combined;
+}
+
+bool cached_name_matches(IUIAutomationElement* node, std::wstring_view expected) {
+    BSTR name = nullptr;
+    const bool matches = SUCCEEDED(node->get_CachedName(&name)) && name
+        && std::wstring_view(name, SysStringLen(name)) == expected;
+    SysFreeString(name);
+    return matches;
+}
+
+std::optional<std::string> discover_controls(HWND window, DWORD pid) {
+    ComPtr<IUIAutomation2> automation;
+    ComPtr<IUIAutomationElement> root;
+    ComPtr<IUIAutomationCacheRequest> cache;
+    int owner = 0;
+    if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(automation.GetAddressOf()))) || !automation
+        || FAILED(automation->put_ConnectionTimeout(1000))
+        || FAILED(automation->put_TransactionTimeout(1000))
+        || FAILED(automation->put_AutoSetFocus(FALSE))
+        || FAILED(automation->ElementFromHandle(window, root.GetAddressOf())) || !root
+        || FAILED(root->get_CurrentProcessId(&owner)) || static_cast<DWORD>(owner) != pid
+        || FAILED(automation->CreateCacheRequest(cache.GetAddressOf())) || !cache) {
+        return std::nullopt;
+    }
+    for (const auto property : {UIA_ProcessIdPropertyId, UIA_ControlTypePropertyId,
+            UIA_NamePropertyId, UIA_AutomationIdPropertyId, UIA_IsEnabledPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId, UIA_RangeValueValuePropertyId,
+            UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
+            UIA_RangeValueSmallChangePropertyId, UIA_RangeValueIsReadOnlyPropertyId}) {
+        if (FAILED(cache->AddProperty(property))) {
+            return std::nullopt;
+        }
+    }
+    const auto slider = exact_control(automation.Get(), UIA_SliderControlTypeId, L"Text size");
+    const auto apply = exact_control(automation.Get(), UIA_ButtonControlTypeId, L"Apply");
+    ComPtr<IUIAutomationCondition> condition;
+    if (!slider || !apply
+        || FAILED(automation->CreateOrCondition(slider.Get(), apply.Get(), condition.GetAddressOf()))
+        || !condition) {
+        return std::nullopt;
+    }
+    ComPtr<IUIAutomationElementArray> elements;
+    int length = 0;
+    if (FAILED(root->FindAllBuildCache(TreeScope_Descendants, condition.Get(), cache.Get(),
+            elements.GetAddressOf())) || !elements || FAILED(elements->get_Length(&length))
+        || length != 2) {
+        return std::nullopt;
+    }
+    std::string slider_json, apply_json;
+    for (int index = 0; index < length; ++index) {
+        ComPtr<IUIAutomationElement> node;
+        CONTROLTYPEID control = 0;
+        if (FAILED(elements->GetElement(index, node.GetAddressOf())) || !node
+            || FAILED(node->get_CachedProcessId(&owner)) || static_cast<DWORD>(owner) != pid
+            || FAILED(node->get_CachedControlType(&control))) {
+            return std::nullopt;
+        }
+        const bool is_slider = control == UIA_SliderControlTypeId;
+        auto& json = is_slider ? slider_json : apply_json;
+        if (!json.empty() || (!is_slider && control != UIA_ButtonControlTypeId)
+            || !cached_name_matches(node.Get(), is_slider ? L"Text size" : L"Apply")) {
+            return std::nullopt;
+        }
+        json += is_slider ? "{\"kind\":\"slider\",\"name\":\"Text size\""
+                          : "{\"kind\":\"button\",\"name\":\"Apply\"";
+        json += ",\"automationId\":" + cached_json(node.Get(), UIA_AutomationIdPropertyId);
+        json += ",\"enabled\":" + cached_json(node.Get(), UIA_IsEnabledPropertyId);
+        if (is_slider) {
+            json += ",\"rangeValue\":" + cached_json(node.Get(), UIA_IsRangeValuePatternAvailablePropertyId);
+            json += ",\"value\":" + cached_json(node.Get(), UIA_RangeValueValuePropertyId);
+            json += ",\"minimum\":" + cached_json(node.Get(), UIA_RangeValueMinimumPropertyId);
+            json += ",\"maximum\":" + cached_json(node.Get(), UIA_RangeValueMaximumPropertyId);
+            json += ",\"smallChange\":" + cached_json(node.Get(), UIA_RangeValueSmallChangePropertyId);
+            json += ",\"readOnly\":" + cached_json(node.Get(), UIA_RangeValueIsReadOnlyPropertyId);
+        } else {
+            json += ",\"invoke\":" + cached_json(node.Get(), UIA_IsInvokePatternAvailablePropertyId);
+        }
+        json += '}';
+    }
+    return !slider_json.empty() && !apply_json.empty()
+        ? std::optional<std::string>('[' + slider_json + ',' + apply_json + ']') : std::nullopt;
+}
+
+} // namespace
+
+int wmain() {
+    DWORD session = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || !input_desktop_available()) {
+        return report("noOp", "interactiveDesktopUnavailable");
+    }
+    const auto preexisting = preexisting_settings(session);
+    if (!preexisting || *preexisting) {
+        return report("noOp", preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+        return report("noOp", "shellApartmentUnavailable");
+    }
+    FILETIME launched_at{};
+    GetSystemTimeAsFileTime(&launched_at);
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = static_cast<DWORD>(sizeof(launch));
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    launch.lpFile = settings_uri;
+    launch.nShow = SW_SHOWNORMAL;
+    const bool launched = ShellExecuteExW(&launch) != FALSE;
+    const Handle process(launch.hProcess, CloseHandle);
+    CoUninitialize();
+    if (!launched || !process || !is_new_system_settings(process.get(), session, launched_at)) {
+        return report("noOp", launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
+    }
+
+    const auto pid = GetProcessId(process.get());
+    HWND window = nullptr;
+    std::optional<std::string> controls;
+    const bool automation_ready = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    const auto deadline = Clock::now() + std::chrono::seconds(8);
+    do {
+        const auto found = visible_windows(pid);
+        if (found.count > 1 || (window && found.window && window != found.window)) {
+            break;
+        }
+        if (found.count == 1) {
+            window = found.window;
+            if (automation_ready && exact_visible_window(process.get(), pid, window)) {
+                controls = discover_controls(window, pid);
+                if (controls) {
+                    break;
+                }
+            }
+        }
+        Sleep(100);
+    } while (Clock::now() < deadline && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT);
+    if (automation_ready) {
+        CoUninitialize();
+    }
+    const auto remaining = visible_windows(pid);
+    if (!window || remaining.count != 1 || remaining.window != window
+        || !exact_visible_window(process.get(), pid, window)) {
+        return report("noOp", "exactSettingsWindowUnavailable", pid);
+    }
+    if (!PostMessageW(window, WM_CLOSE, 0, 0)) {
+        return report("failed", "settingsCloseRejected", pid, window, "closeFailed", controls.value_or("[]"));
+    }
+    const auto close_deadline = Clock::now() + std::chrono::seconds(4);
+    while (exact_window(process.get(), pid, window) && Clock::now() < close_deadline) {
+        Sleep(100);
+    }
+    if (exact_window(process.get(), pid, window)) {
+        return report("failed", "settingsCloseUnconfirmed", pid, window, "closeFailed", controls.value_or("[]"));
+    }
+    return controls ? report("observed", "none", pid, window, "closed", *controls)
+                    : report("noOp", "textSizeControlsUnavailableOrAmbiguous", pid, window, "closed");
+}

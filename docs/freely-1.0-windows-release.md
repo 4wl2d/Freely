@@ -652,6 +652,17 @@ verify both windows retire. In Settings, choose **Privacy** and confirm full-dis
 sharing. Verify zero visible owned windows before readiness. Unlock and use
 explicit Show to recover only the main panel.
 
+The optional `windows_text_size_discovery` input to Rust desktop runs a
+dedicated read-only UI Automation probe on hosted Windows 11 ARM64. It
+compiles only the native probe with MSVC and the pinned Windows SDK. Its
+`freely-hosted-windows-text-size-discovery-arm64` artifact records metadata for
+the English **Text size** slider and **Apply** button from the verified Windows
+Settings window. The probe only
+closes a window owned by the new Settings process returned by the OS launcher.
+An unverified owner or unavailable or ambiguous controls produce a `noOp`
+receipt. Compile and runtime errors fail the job. The 200% text-size
+acceptance scenario above remains a separate client check.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,
