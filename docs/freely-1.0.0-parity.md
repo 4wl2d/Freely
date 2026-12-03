@@ -41,6 +41,8 @@ Opening Sound and Speech on Windows rechecks the selected local model when the p
 
 The native Windows 11 ARM64 workspace tests on `f086626` passed the stale Ready settings regression and both failed-start recovery regressions. The installed smoke checked the ordinary window and session lifecycle. [Windows 11 ARM64 job](https://github.com/4wl2d/Freely/actions/runs/47013534801/job/143937174290)
 
+Windows transcript and summary export stages the complete file beside the selected destination, synchronizes it, and publishes it with no-clobber semantics. A real filesystem size-limit fixture interrupted the write and confirmed that a retry could use the same name after the limit was lifted. macOS retires meeting-scoped Settings when the session ends, with presentation-related Hide decisions handled by the host.
+
 Windows preparation shows Parakeet, the fast Whisper option and the quality profile before the user opens the complete model catalog. The recommendations use the pinned multilingual catalog and are available through the keyboard and UI Automation. A valid selected model stays visible. Native CI for `0294918` caught a test fixture that used private settings fields. After the fixture fix, Clippy compiled the test code with Whisper enabled on both Windows MSVC targets. Native selection and Narrator interaction still need a Windows client run.
 
 Answer Models in Settings offers English and Russian before the first meeting on both platforms. The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
