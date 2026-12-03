@@ -866,6 +866,59 @@ std::string scale_sample_json(const std::optional<ScaleSample>& sample) {
         + ",\"clientHeight\":" + std::to_string(sample->panel.height) + '}';
 }
 
+enum class OriginalWindowState {
+    process_unverified,
+    enumeration_unavailable,
+    missing,
+    owner_changed,
+    thread_changed,
+    not_top_level,
+    hidden,
+    minimized,
+    visible,
+};
+
+const char* original_window_state_name(OriginalWindowState state) {
+    switch (state) {
+    case OriginalWindowState::process_unverified: return "processUnverified";
+    case OriginalWindowState::enumeration_unavailable: return "enumerationUnavailable";
+    case OriginalWindowState::missing: return "missing";
+    case OriginalWindowState::owner_changed: return "ownerChanged";
+    case OriginalWindowState::thread_changed: return "threadChanged";
+    case OriginalWindowState::not_top_level: return "notTopLevel";
+    case OriginalWindowState::hidden: return "hidden";
+    case OriginalWindowState::minimized: return "minimized";
+    case OriginalWindowState::visible: return "visible";
+    }
+    return "unknown";
+}
+
+struct OriginalWindowObservation {
+    OriginalWindowState state;
+    std::optional<unsigned> visible_count;
+    bool original_only = false;
+};
+
+struct DirectWindowObservation {
+    OriginalWindowObservation first;
+    OriginalWindowObservation second;
+    bool stable_alternate;
+};
+
+std::string direct_window_observation_json(const std::optional<DirectWindowObservation>& observed) {
+    if (!observed) {
+        return "null";
+    }
+    const auto sample_json = [](const OriginalWindowObservation& sample) {
+        return std::string("{\"originalState\":\"") + original_window_state_name(sample.state)
+            + "\",\"visibleCountCappedAtTwo\":"
+            + (sample.visible_count ? std::to_string(*sample.visible_count) : "null")
+            + ",\"originalOnly\":" + json_bool(sample.original_only) + '}';
+    };
+    return "{\"first\":" + sample_json(observed->first) + ",\"second\":" + sample_json(observed->second)
+        + ",\"stableAlternate\":" + json_bool(observed->stable_alternate) + '}';
+}
+
 struct LiveScaleEvidence {
     const char* status = "noOp";
     const char* reason = "liveScalePreflightIncomplete";
@@ -875,6 +928,7 @@ struct LiveScaleEvidence {
     bool mutation_pending = false;
     bool restore_attempted = false;
     bool restore_verified = false;
+    std::optional<DirectWindowObservation> direct_window_observation;
     std::optional<ScaleSample> baseline;
     std::optional<ScaleSample> scaled;
     std::optional<ScaleSample> restored;
@@ -889,6 +943,7 @@ bool write_live_scale_evidence(const std::wstring& path, const LiveScaleEvidence
         + ",\"mutationPending\":" + json_bool(evidence.mutation_pending)
         + ",\"restoreAttempted\":" + json_bool(evidence.restore_attempted)
         + ",\"restoreVerified\":" + json_bool(evidence.restore_verified)
+        + ",\"directWindowObservation\":" + direct_window_observation_json(evidence.direct_window_observation)
         + ",\"baseline\":" + scale_sample_json(evidence.baseline)
         + ",\"scaled\":" + scale_sample_json(evidence.scaled)
         + ",\"restored\":" + scale_sample_json(evidence.restored) + "}\n";
@@ -989,6 +1044,62 @@ bool original_settings_window_verified(const PackagedSettingsOwner& owner,
         && visible.thread == original.thread
         && GetAncestor(original.window, GA_ROOT) == original.window
         && exact_visible_window(owner.process, owner.pid, original.window, original.thread);
+}
+
+OriginalWindowState classify_original_window(const PackagedSettingsOwner& owner,
+        const OriginalSettingsWindow& original) {
+    DWORD pid = 0;
+    const auto thread = GetWindowThreadProcessId(original.window, &pid);
+    if (!thread) {
+        return OriginalWindowState::missing;
+    }
+    if (pid != owner.pid) {
+        return OriginalWindowState::owner_changed;
+    }
+    if (thread != original.thread) {
+        return OriginalWindowState::thread_changed;
+    }
+    if (GetAncestor(original.window, GA_ROOT) != original.window) {
+        return OriginalWindowState::not_top_level;
+    }
+    if (!IsWindowVisible(original.window)) {
+        return OriginalWindowState::hidden;
+    }
+    return IsIconic(original.window) ? OriginalWindowState::minimized : OriginalWindowState::visible;
+}
+
+DirectWindowObservation observe_unavailable_original_window(const PackagedSettingsOwner& owner,
+        const OriginalSettingsWindow& original) {
+    struct Sample {
+        OriginalWindowObservation observation;
+        HWND alternate = nullptr;
+        DWORD alternate_thread = 0;
+    };
+    const auto observe = [&]() -> Sample {
+        if (!owner.verified()) {
+            return {{OriginalWindowState::process_unverified, std::nullopt}};
+        }
+        const auto visible = visible_windows(owner.pid, true);
+        if (!visible.enumerated) {
+            return {{OriginalWindowState::enumeration_unavailable, std::nullopt}};
+        }
+        const auto state = classify_original_window(owner, original);
+        const bool sole = visible.count == 1;
+        Sample sample{{state, std::min(visible.count, 2u),
+            sole && visible.window == original.window && visible.thread == original.thread
+                && state == OriginalWindowState::visible}};
+        if (sole && visible.window != original.window
+            && exact_visible_window(owner.process, owner.pid, visible.window, visible.thread)) {
+            sample.alternate = visible.window;
+            sample.alternate_thread = visible.thread;
+        }
+        return sample;
+    };
+    const auto first = observe();
+    Sleep(100);
+    const auto second = observe();
+    return {first.observation, second.observation, first.alternate && first.alternate == second.alternate
+        && first.alternate_thread == second.alternate_thread};
 }
 
 using LiveSettingsWindow = std::variant<OriginalSettingsWindow, HostedSettingsFrame>;
@@ -1210,6 +1321,9 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
     const auto pinned = route.pin(Clock::now() + std::chrono::seconds(3));
     if (!pinned.window) {
         evidence.reason = pinned.reason;
+        if (route.original) {
+            evidence.direct_window_observation = observe_unavailable_original_window(route.owner, *route.original);
+        }
         return finish_live_scale(request, evidence);
     }
     const LiveSettingsScope scope{route, *pinned.window};
