@@ -1,20 +1,18 @@
-# Build and verify Freely 1.0.0 packages
+# Build and verify Freely 1.0.0 for macOS
 
-Use the same clean Git tree to build and accept the three installers. Archive the Git revision and tree, the Rust toolchain, the installer SHA-256 receipts, native payload inventories, Cargo SBOMs, and the acceptance results.
+Freely 1.0.0 targets Apple Silicon with macOS 15 or later. Use the same clean Git tree to build and accept `Freely-1.0.0-macos-arm64.dmg`. Archive the Git revision and tree, the Rust toolchain, the installer SHA-256 receipt, native payload inventory, Cargo SBOM, and acceptance results.
 
-## Prepare trusted signing hosts
+## Prepare the trusted signing host
 
-Record the publisher name and signing identity verified by each issuer. Apple enrolls sole proprietors as individuals under their personal legal name. The macOS signing host needs a Developer ID Application identity and a notarization keychain profile for the approved Apple team. The Windows signing hosts need a publicly trusted Authenticode identity accessible through their certificate store. Confirm the exact certificate subject and signing tool support for both hosts before ordering a Windows certificate. Verify the installed packages from separate QA profiles. [Apple enrollment](https://developer.apple.com/programs/enroll/) · [Apple Developer ID](https://developer.apple.com/help/account/certificates/create-developer-id-certificates) · [Microsoft SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+Record the publisher name and signing identity verified by Apple. Apple enrolls sole proprietors as individuals under their personal legal name. The signing host needs a Developer ID Application identity and a notarization keychain profile for the approved Apple team. Verify the installed package from a separate QA profile. [Apple enrollment](https://developer.apple.com/programs/enroll/) · [Apple Developer ID](https://developer.apple.com/help/account/certificates/create-developer-id-certificates)
 
 Keep credential-bearing signing runners attached only to a private release control repository. Its workflow dispatch selects the Freely candidate by the reviewed full Git revision and source tree. Use the read-only preflight first. Run the signing mode after the native tools and signing identities are ready. The workflow builds and archives the candidate. Release publication remains an independent step after acceptance.
 
 Configure the notarization profile through the signing host's keychain. With app-specific password authentication, `notarytool store-credentials` can prompt for the password instead of receiving it on the command line. Set `FREELY_SIGN_IDENTITY` and `FREELY_NOTARY_PROFILE` in the signing session. [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
-The [native Windows 11 x64 QA setup](freely-1.0-windows-release.md#provision-a-native-x64-qa-client-on-azure) provisions a private client on eligible Azure subscriptions. Keep cloud networking and client QA separate from running public PR code on a signing host.
+## Build the signed candidate
 
-## Build signed candidates
-
-- For macOS ARM64, run the following from the approved clean checkout with the pinned native Rust toolchain, Xcode, CMake, Python 3.11 or newer, Developer ID Application and the notarization profile configured. The entry point checks the reviewed Git revision and tree before calling the package builder. The builder builds the CPU Whisper engine, signs the helpers and app, notarizes and staples the disk image, verifies the mounted app and checks Gatekeeper. The entry point generates provenance and an SBOM for the stapled DMG before moving the complete candidate into a new output directory outside the checkout or under an ignored directory such as `dist/`.
+Run the following from the approved clean checkout with the pinned native Rust toolchain, Xcode, CMake, Python 3.11 or newer, Developer ID Application and the notarization profile configured. The entry point checks the reviewed Git revision and tree before calling the package builder. The builder builds the CPU Whisper engine, signs the helpers and app, notarizes and staples the disk image, verifies the mounted app and checks Gatekeeper. The entry point generates provenance and an SBOM for the stapled DMG before moving the complete candidate into a new output directory outside the checkout or under an ignored directory such as `dist/`.
 
 ~~~sh
 kb run project-script -- script-script-build-signed-macos-release \
@@ -24,40 +22,28 @@ kb run project-script -- script-script-build-signed-macos-release \
   --output-dir /absolute/path/to/new-macos-candidate
 ~~~
 
-- Retain the macOS signed build log in the trusted release record. Its `Signed candidate SHA-256` line pairs the final stapled DMG digest with the digest of the original Apple response. Use both values for the [signed macOS acceptance run](benchmarks.md#macos-hidden-idle).
-- For native Windows x64 and ARM64, build `freely-desktop` in Release with the pinned Windows SDK and run the [Windows package and signature procedure](freely-1.0-windows-release.md) on each architecture.
-
-| Platform | Installer |
-| --- | --- |
-| macOS ARM64 | `Freely-1.0.0-macos-arm64.dmg` |
-| Windows x64 | `Freely-1.0.0-windows-x64.msi` |
-| Windows ARM64 | `Freely-1.0.0-windows-arm64.msi` |
-
-Both signed build entry points record provenance and the SBOM in their candidate output directories. The provenance binds the Cargo build graph and toolchain to the installer and native payload inventory. Use a new output directory for a different candidate.
+Retain the signed build log in the trusted release record. Its `Signed candidate SHA-256` line pairs the final stapled DMG digest with the digest of the original Apple response. Use both values for the [signed macOS acceptance run](benchmarks.md#macos-hidden-idle). The provenance binds the Cargo build graph and toolchain to the installer and native payload inventory. Use a new output directory for a different candidate.
 
 ## Accept and publish the same bytes
 
-Check clean installation and upgrade on the minimum supported client OS for every architecture. Attach the resulting runtime, permissions, provider, accessibility, presentation, timing and memory evidence to the PR candidate identified by SHA-256. A hosted Windows Server x64 smoke complements the Windows 11 x64 client run. The unsigned CI packages support build and smoke testing.
+Check clean installation and upgrade on Apple Silicon with macOS 15. Attach the resulting runtime, permissions, provider, accessibility, presentation, timing and memory evidence to the PR candidate identified by SHA-256. The ad hoc CI packages support build and smoke testing.
 
 For the macOS upgrade test, use the public 0.2.0 preview ARM64 ZIP in a disposable login profile. The ZIP SHA-256 is `83bba6116c69dbf585ae166640347fbb95ecd6d85cdbf2aea6eb0d24478e1772`. Check that digest and verify the preview's embedded ad hoc signature with `codesign --verify --deep --strict`. Record hashes for the profile's existing settings and a saved transcript. Exit the preview, replace `Freely.app` at the same path with the signed 1.0.0 candidate, and launch it. Confirm that the candidate uses its own Desktop settings and that the recorded files keep their original hashes. [Freely 0.2.0 preview](https://github.com/4wl2d/Freely/releases/tag/v0.2.0-preview)
 
-Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. Create `v1.0.0` and publish the accepted packages with their receipts, component inventories, SBOMs and release notes after merge.
+Compare the merged Git tree with the accepted tree. When they differ, rebuild and repeat the affected acceptance before the release. Review the [draft release notes](freely-1.0.0-release-notes.md) against the accepted candidate. After merge, create `v1.0.0` and publish the accepted DMG with its SHA-256 receipt, component inventory, SBOM and release notes.
 
-## Audit the archived release set offline
+## Audit the macOS release archive offline
 
-Gather the three canonical 1.0.0 installers and their hash receipts, native inventories, SPDX documents and provenance in one directory. Include the macOS notary result. From the separately retained acceptance records, use the macOS hidden-idle report that verified the final DMG, Apple response digest and Developer ID team, plus the [standard client launch reports](freely-1.0-windows-release.md#launch-from-a-standard-windows-client-account) on Windows x64 and ARM64. Supply the accepted Git tree and expected signing identities from the trusted release record.
+Gather the canonical DMG, its SHA-256 receipt, native inventory, SPDX document, provenance and Apple notarization response in one directory. Use the separately retained macOS hidden-idle report that verified the final DMG, Apple response digest and Developer ID team. Supply the accepted Git tree and expected team from the trusted release record.
 
 ~~~sh
 kb run --offline project-script -- script-script-verify-release-set \
+  --macos-only \
   --directory dist \
   --tree "$FREELY_ACCEPTED_GIT_TREE" \
   --macos-team "$FREELY_MACOS_RELEASE_TEAM" \
   --macos-receipt /absolute/path/to/macos-hidden-idle.json \
-  --windows-x64-signer "$FREELY_WINDOWS_X64_RELEASE_SIGNER" \
-  --windows-x64-receipt /absolute/path/to/windows-x64-standard-launch.json \
-  --windows-arm64-signer "$FREELY_WINDOWS_ARM64_RELEASE_SIGNER" \
-  --windows-arm64-receipt /absolute/path/to/windows-arm64-standard-launch.json \
-  --output /absolute/path/to/new-release-set-audit.json
+  --output /absolute/path/to/new-macos-release-audit.json
 ~~~
 
 The audit compares archived bytes with the independently retained acceptance records. Use the platform commands to establish signature and timestamp trust. In the macOS report, `candidate_verified` records the native candidate check and `passed` records the memory result separately.
@@ -71,6 +57,8 @@ On a fresh hosted runner with an existing Screen Recording grant, the mounted De
 On `d66719c` the macOS 26 runner measured 24.57 px at 100% and 43.71 px at 200% for the English welcome heading. The 200% frame matched byte for byte after relaunch. A separate native launch captured the Russian welcome. The installer and PNG hashes were verified against the package inventory and the native receipt. [Measurement and package binding](../Benchmarks/results/macos26-welcome-text-size-d66719c.json) · [200% welcome](assets/qa/macos-welcome-d66719c-200-macos26.png) · [Russian welcome](assets/qa/macos-welcome-d66719c-ru-macos26.png)
 
 On `9da8336` the macOS 15 runner measured the same 24.57 px and 43.71 px heading heights, with a byte-identical 200% frame after relaunch and a separate Russian welcome. All four PNG hashes and the mounted DMG inventory were verified independently. [macOS 15 measurement and package binding](../Benchmarks/results/macos15-welcome-text-size-9da8336.json) · [Native frames](https://github.com/4wl2d/Freely/actions/runs/46989399760/artifacts/15664794872)
+
+On `cd5e9d8`, macOS 15 and 26 measured 24.57 px at 100% and 43.80 px at 200%. Both 200% windows were byte-identical after relaunch, and both runs captured the Russian welcome. The captures matched the executable hashes in their respective mounted DMG inventories. [macOS 15 receipt](https://github.com/4wl2d/Freely/actions/runs/47051438018/artifacts/15694001847) · [macOS 26 receipt](https://github.com/4wl2d/Freely/actions/runs/47051438018/artifacts/15694067692)
 
 On macOS 15 and the current macOS candidate, use the keyboard and VoiceOver to change to 200%. Verify the selected size after Hide and a full relaunch. In EN and RU, scroll through setup, capture controls, answer and transcript, and check native field alignment, sustained typing and retained selection. Verify the draft at the same scroll position after reopening. The 520 × 360 minimum window still needs a larger frame for the longest provider forms at 200%, including Google Cloud Speech's four pinned AppKit rows. Record minimum-window and resized-window results separately.
 
