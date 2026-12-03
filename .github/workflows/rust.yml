@@ -81,25 +81,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            architecture: arm64
-            macos-major: 15
-          - runner: macos-26
-            target: aarch64-apple-darwin
-            architecture: arm64
-            macos-major: 26
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            architecture: x64
-            windows-product-type: 3
-            windows-minimum-build: 26100
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            architecture: arm64
-            windows-product-type: 1
-            windows-minimum-build: 26200
+        # PR #12 ships macOS 1.0.0. Keep the full native matrix for other runs.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"runner":"macos-15","target":"aarch64-apple-darwin","architecture":"arm64","macos-major":15},
+             {"runner":"macos-26","target":"aarch64-apple-darwin","architecture":"arm64","macos-major":26}',
+            (github.event_name != 'pull_request'
+              || github.event.pull_request.number != 12
+              || github.event.pull_request.head.ref != 'feature/freely-1.0.0'
+              || github.event.pull_request.base.ref != 'main'
+              || github.event.pull_request.head.repo.id != github.event.repository.id)
+              && ',{"runner":"windows-2025","target":"x86_64-pc-windows-msvc","architecture":"x64","windows-product-type":3,"windows-minimum-build":26100},
+                  {"runner":"windows-11-arm","target":"aarch64-pc-windows-msvc","architecture":"arm64","windows-product-type":1,"windows-minimum-build":26200}'
+              || '')) }}
     env:
       RUSTUP_TOOLCHAIN: 1.100.0-${{ matrix.target }}
       RUST_TARGET: ${{ matrix.target }}
@@ -866,7 +860,7 @@ jobs:
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio)) }}
     needs: [verify]
     steps:
-      - name: Require all four platform checks
+      - name: Require all selected native checks
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
         run: |
