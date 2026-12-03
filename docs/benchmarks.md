@@ -309,6 +309,13 @@ On `69c75bf`, all four still hashes matched again, and the timed recorder
 reported a presentation-timestamp validation failure. The meeting and answer
 stills retained the same window ID, panel PID and dimensions. [Verified scene and failure receipt](../Benchmarks/results/macos-timed-preview-window-69c75bf.json)
 
+An offline round trip through AVAssetWriter and AVAssetReader reproduced a
+validator error on three synthetic H.264 movies. AVAssetReader returned track
+markers with zero encoded samples. The corrected validator skips these markers
+and still requires the exact timestamp and total count of all encoded frames.
+All three movies passed, and checks with a wrong timestamp, missing frame or
+extra frame failed. The hosted capture remains an independent check.
+
 #### Time a local playback on macOS
 
 Freeze a short WAV with a distinct warm-up phrase, a quiet interval, one timed utterance with annotated word ends and enough trailing silence for the final revision. In a disposable login, start the local fixture player with only that WAV. If the player's Core Audio object is unavailable, play the fixture once outside the measurement and keep that player process running. Start the packaged app with scene tracing, select the player's application as the system audio source, and use local Parakeet. Confirm the selected player PID and bundle identity, leave screen context off and keep the **Transcript** route visible on the QA display. The player supplies the replay in a local meeting without a remote participant. Wait for **Listening** and for both recorders to signal readiness. Play the measured WAV and retain the timed utterance's final frame before choosing **End**. [Local fixture player](../script/capture_fixture.sh)
