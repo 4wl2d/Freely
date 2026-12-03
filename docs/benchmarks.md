@@ -289,6 +289,13 @@ and uses the same frame clock and verified video timestamps as display capture.
 Its `owned_preview_window` method identifies an isolated window surface. Use
 the composed-display procedure above for release scoring and occlusion checks.
 
+The optional GitHub-hosted macOS 26 fixture job uses `--hosted-timed-window`
+to try this recording after its verified meeting snapshot and before the
+synthetic Ask. It checks the first frame against `READY`, verifies the window
+owner, frame times and movie hash, and archives only the verified timed
+window pair. The still snapshots remain available if timed recording is
+blocked or fails.
+
 #### Time a local playback on macOS
 
 Freeze a short WAV with a distinct warm-up phrase, a quiet interval, one timed utterance with annotated word ends and enough trailing silence for the final revision. In a disposable login, start the local fixture player with only that WAV. If the player's Core Audio object is unavailable, play the fixture once outside the measurement and keep that player process running. Start the packaged app with scene tracing, select the player's application as the system audio source, and use local Parakeet. Confirm the selected player PID and bundle identity, leave screen context off and keep the **Transcript** route visible on the QA display. The player supplies the replay in a local meeting without a remote participant. Wait for **Listening** and for both recorders to signal readiness. Play the measured WAV and retain the timed utterance's final frame before choosing **End**. [Local fixture player](../script/capture_fixture.sh)

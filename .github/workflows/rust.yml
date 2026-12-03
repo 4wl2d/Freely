@@ -371,7 +371,7 @@ jobs:
           report="$work/receipt.json"
           status=0
           python3 Benchmarks/MacPreview/verify.py "$app" --suite fixture-snapshots \
-            --fixture-model-cache "$work/models" --output "$report" || status=$?
+            --hosted-timed-window --fixture-model-cache "$work/models" --output "$report" || status=$?
           archive_status=0
           if [[ -f "$report" && ! -L "$report" ]]; then
             # A later scene can fail after the verifier recorded earlier frames.
@@ -444,6 +444,29 @@ jobs:
                   (staged / name).write_bytes(image)
               for name, _ in files:
                   (staged / name).replace(output / name)
+              timing = surface_check.get("timed_preview_window", {})
+              if timing.get("status") == "passed":
+                  video = images / "timed-window"
+                  require(video.is_dir() and not video.is_symlink(), "Missing verified timed-window directory")
+                  staged_window = staged / "timed-window"
+                  staged_window.mkdir()
+                  for name, expected, maximum in (
+                      ("window.json", timing["receiptSha256"], 256 * 1024),
+                      ("window.mov", timing["movieSha256"], 16 * 1024 * 1024),
+                  ):
+                      path = video / name
+                      require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= maximum,
+                              "Missing or oversized timed-window artifact")
+                      data = path.read_bytes()
+                      require(hashlib.sha256(data).hexdigest() == expected, "Timed-window artifact checksum changed")
+                      (staged_window / name).write_bytes(data)
+                  window_receipt = json.loads((staged_window / "window.json").read_bytes())
+                  require(window_receipt["method"] == "owned_preview_window"
+                          and window_receipt["previewWindow"]["windowId"] == frames["meeting"]["windowId"]
+                          and window_receipt["previewWindow"]["panelPid"] == frames["meeting"]["panel_pid"]
+                          and window_receipt["capture"] == {"path": "window.mov", "sha256": timing["movieSha256"]},
+                          "Timed-window artifact does not match the verified synthetic panel")
+                  staged_window.replace(output / "timed-window")
           PY
             } || archive_status=$?
           else
