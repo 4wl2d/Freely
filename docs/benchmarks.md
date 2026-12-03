@@ -505,6 +505,17 @@ short-window plan. It uses Python's standard library.
 ranges. Keep this file, the PCM, and the output transcripts in private scratch.
 Publish paired measurements, aggregate references and errors, and input hashes.
 
+The installed Windows quality probe uses the verified EXE and ONNX Runtime
+hashes from the candidate inventory. Supply the frozen plan SHA-256 and the
+verified model directory. Each mode gets a fresh owned worker and an explicit
+warmup. The probe records aggregate errors and timing for all planned windows.
+
+```powershell
+& $freely --speech-soak --quality-pair --seconds 5 --fixture-plan $planPath `
+  --fixture-plan-sha256 $planSha256 --model-root $modelRoot --output $newReceiptPath `
+  --installed-exe-sha256 $executableSha256 --installed-onnx-sha256 $onnxSha256
+```
+
 A local comparison on the same Mac with ORT 1.24.4 alternated both modes
 across all 240 windows. At five seconds, system-audio errors rose from 343 to
 346 over 893 reference words. Median decoding for both tracks together fell
