@@ -13,10 +13,11 @@ private let nanosecondsPerSecond: UInt64 = 1_000_000_000
 private let maximumFrameRate = 60
 
 private enum CaptureError: String, Error {
-    case usage = "Use --preflight, --list-displays or --qa-display DISPLAY_ID SECONDS NEW_ABSOLUTE_DIRECTORY (1–60 seconds)."
+    case usage = "Use --preflight, --list-displays, --qa-display DISPLAY_ID SECONDS NEW_ABSOLUTE_DIRECTORY or --qa-preview-window WINDOW_ID PANEL_PID PANEL_EXECUTABLE SECONDS NEW_ABSOLUTE_DIRECTORY (1–60 seconds)."
     case permission = "Screen Recording is not already authorized for this helper."
     case display = "The explicitly selected QA display is unavailable or changed during recording."
-    case geometry = "Use a QA display with even pixel dimensions, at most 3840 per side and 8,294,400 pixels."
+    case previewWindow = "The selected window is not owned by the same visible, isolated Freely Preview fixture."
+    case geometry = "Use a QA display or window with even pixel dimensions, at most 3840 per side and 8,294,400 pixels."
     case directory = "The output must be a new directory in an existing local directory."
     case clock = "ScreenCaptureKit returned a missing, invalid or nonmonotonic WindowServer display timestamp."
     case stream = "The capture stream failed or the display became blank or suspended."
@@ -37,9 +38,10 @@ private struct Receipt: Encodable {
     }
 
     let schemaVersion = 1
-    let method = "composed_desktop"
+    let method: String
     let clock = "macos_uptime_raw"
-    let displayId: CGDirectDisplayID
+    let displayId: CGDirectDisplayID?
+    let previewWindow: PreviewWindowOwner?
     let width: Int
     let height: Int
     let durationLimitSeconds: UInt32
@@ -47,6 +49,116 @@ private struct Receipt: Encodable {
     let movieTimeScale = movieTimescale
     let capture: Artifact
     let frames: [Frame]
+}
+
+private struct PreviewWindowOwner: Encodable, Equatable {
+    let windowId: CGWindowID
+    let panelPid: pid_t
+    let panelLaunchDate: Date
+    let panelExecutable: String
+    let hostPid: pid_t
+    let hostStartSeconds: UInt64
+    let hostStartMicroseconds: UInt64
+    let runId: String
+}
+
+private enum CaptureSource {
+    case display(CGDirectDisplayID)
+    case previewWindow(PreviewWindow)
+}
+
+private struct PreviewWindow {
+    let windowId: CGWindowID
+    let panelPid: pid_t
+    let executable: URL
+    private let identifier = "local.freely.rust-preview.panel"
+
+    @MainActor
+    func findWindow(in sources: SCShareableContent) throws -> SCWindow {
+        let windows = sources.windows.filter {
+            $0.windowID == windowId && $0.title == "Freely" && $0.isOnScreen
+                && $0.owningApplication?.processID == panelPid
+                && $0.owningApplication?.bundleIdentifier == identifier
+        }
+        guard windows.count == 1, let window = windows.first else { throw CaptureError.previewWindow }
+        return window
+    }
+
+    @MainActor
+    func checkOwner(outputParent: URL) throws -> PreviewWindowOwner {
+        let env = ProcessInfo.processInfo.environment
+        let fixture = outputParent.appendingPathComponent("synthetic-pcm")
+        guard privateDirectory(outputParent), privateDirectory(fixture),
+            let runId = env["FREELY_PREVIEW_EVIDENCE_ID"], runId.utf8.count == 32,
+            runId.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+            let fixturePath = env["FREELY_PREVIEW_FIXTURE"], fixturePath.hasPrefix("/"),
+            URL(fileURLWithPath: fixturePath).resolvingSymlinksInPath().standardizedFileURL.path == fixture.path,
+            env["FREELY_PREVIEW_EVIDENCE_MODELS"]?.hasPrefix("/") == true,
+            let panel = NSRunningApplication(processIdentifier: panelPid), !panel.isTerminated,
+            panel.bundleIdentifier == identifier, panel.executableURL?.resolvingSymlinksInPath().standardizedFileURL == executable,
+            let launched = panel.launchDate
+        else { throw CaptureError.previewWindow }
+
+        let panelBundle = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let preview = panelBundle.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let expected = preview.appendingPathComponent("Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel")
+        let launcher = preview.appendingPathComponent("Contents/MacOS/FreelyRustPreview")
+        guard expected.path == executable.path,
+            Bundle(url: preview)?.bundleIdentifier == "local.freely.rust-preview",
+            Bundle(url: preview)?.executableURL?.standardizedFileURL.path == launcher.path,
+            launcher.resolvingSymlinksInPath().standardizedFileURL.path == launcher.path,
+            Bundle(url: panelBundle)?.bundleIdentifier == identifier
+        else { throw CaptureError.previewWindow }
+        let runtime = URL(fileURLWithPath: "/private/tmp/freely-qa-\(geteuid())-\(runId)")
+        guard privateDirectory(runtime) else { throw CaptureError.previewWindow }
+
+        // Status targets only the nonce-scoped host and cannot start the app.
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = launcher
+        process.arguments = ["--status"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+            let status = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let fixtureStatus = status["preview_evidence"] as? [String: Any],
+            fixtureStatus["run_id"] as? String == runId,
+            status["panel_pid"] as? pid_t == panelPid, status["visible"] as? Bool == true,
+            let share = status["display_share"] as? [String: Any], share["active"] as? Bool == false,
+            let hostPid = status["host_pid"] as? pid_t, hostPid > 0
+        else { throw CaptureError.previewWindow }
+        let host = preview.appendingPathComponent("Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost")
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(hostPid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+            info.pbi_uid == geteuid(), info.pbi_pid == UInt32(hostPid), info.pbi_start_tvsec > 0,
+            info.pbi_start_tvusec < 1_000_000,
+            processPath(hostPid) == host.path, !panel.isTerminated, panel.launchDate == launched
+        else { throw CaptureError.previewWindow }
+        return PreviewWindowOwner(
+            windowId: windowId, panelPid: panelPid, panelLaunchDate: launched, panelExecutable: executable.path,
+            hostPid: hostPid, hostStartSeconds: info.pbi_start_tvsec, hostStartMicroseconds: info.pbi_start_tvusec,
+            runId: runId
+        )
+    }
+}
+
+private func privateDirectory(_ url: URL) -> Bool {
+    var info = stat()
+    return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+        && info.st_uid == geteuid() && info.st_mode & 0o077 == 0
+}
+
+private func processPath(_ pid: pid_t) -> String? {
+    var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    let count = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+    guard count > 0, let end = buffer.firstIndex(of: 0),
+        let path = String(bytes: buffer[..<end], encoding: .utf8), path.hasPrefix("/")
+    else { return nil }
+    return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
 }
 
 private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -248,21 +360,59 @@ private func validateMovie(_ movie: URL, frames: [Frame]) async throws {
 }
 
 @MainActor
-private func capture(displayId: CGDirectDisplayID, duration: UInt32, directory: String) async throws {
-    let destination = URL(fileURLWithPath: directory, isDirectory: true)
-    let parent = try destination.deletingLastPathComponent().resourceValues(forKeys: [
+private func capture(source: CaptureSource, duration: UInt32, directory: String) async throws {
+    let requestedDestination = URL(fileURLWithPath: directory, isDirectory: true)
+    let parent = try requestedDestination.deletingLastPathComponent().resourceValues(forKeys: [
         .isDirectoryKey, .volumeIsLocalKey,
     ])
     guard parent.isDirectory == true, parent.volumeIsLocal == true
     else { throw CaptureError.directory }
     guard CGPreflightScreenCaptureAccess() else { throw CaptureError.permission }
-    guard CGDisplayIsOnline(displayId) != 0 else { throw CaptureError.display }
+    if case let .display(displayId) = source, CGDisplayIsOnline(displayId) == 0 {
+        throw CaptureError.display
+    }
     _ = NSApplication.shared
-    let sources = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-    guard let display = sources.displays.first(where: { $0.displayID == displayId })
-    else { throw CaptureError.display }
-    let filter = SCContentFilter(display: display, excludingWindows: [])
-    filter.includeMenuBar = true
+    let filter: SCContentFilter
+    let previewOwner: PreviewWindowOwner?
+    let displayId: CGDirectDisplayID?
+    let destination: URL
+    let validation: @MainActor () async throws -> Void
+    switch source {
+    case let .display(selected):
+        let sources = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = sources.displays.first(where: { $0.displayID == selected })
+        else { throw CaptureError.display }
+        filter = SCContentFilter(display: display, excludingWindows: [])
+        filter.includeMenuBar = true
+        previewOwner = nil
+        displayId = selected
+        destination = requestedDestination
+        let bounds = CGDisplayBounds(selected)
+        validation = {
+            guard CGDisplayIsOnline(selected) != 0, CGDisplayBounds(selected) == bounds
+            else { throw CaptureError.display }
+        }
+    case let .previewWindow(selected):
+        let outputParent = requestedDestination.deletingLastPathComponent()
+            .resolvingSymlinksInPath().standardizedFileURL
+        destination = outputParent.appendingPathComponent(requestedDestination.lastPathComponent, isDirectory: true)
+        let owner = try selected.checkOwner(outputParent: outputParent)
+        let sources = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        let window = try selected.findWindow(in: sources)
+        filter = SCContentFilter(desktopIndependentWindow: window)
+        previewOwner = owner
+        displayId = nil
+        validation = {
+            guard CGPreflightScreenCaptureAccess() else { throw CaptureError.permission }
+            let currentSources = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            let currentWindow = try selected.findWindow(in: currentSources)
+            let currentFilter = SCContentFilter(desktopIndependentWindow: currentWindow)
+            guard currentFilter.contentRect.size == filter.contentRect.size,
+                currentFilter.pointPixelScale == filter.pointPixelScale,
+                try selected.checkOwner(outputParent: outputParent) == owner
+            else { throw CaptureError.previewWindow }
+        }
+    }
     let scale = CGFloat(filter.pointPixelScale)
     guard let width = Int(exactly: (filter.contentRect.width * scale).rounded(.up)),
         let height = Int(exactly: (filter.contentRect.height * scale).rounded(.up)),
@@ -270,9 +420,9 @@ private func capture(displayId: CGDirectDisplayID, duration: UInt32, directory: 
         width.isMultiple(of: 2), height.isMultiple(of: 2), width * height <= 8_294_400
     else { throw CaptureError.geometry }
     _ = umask(0o077)
-    guard mkdir(directory, 0o700) == 0 else { throw CaptureError.directory }
-    let movie = destination.appendingPathComponent("compositor.mov")
-    let originalBounds = CGDisplayBounds(displayId)
+    guard mkdir(destination.path, 0o700) == 0 else { throw CaptureError.directory }
+    let basename = previewOwner == nil ? "compositor" : "window"
+    let movie = destination.appendingPathComponent("\(basename).mov")
     let configuration = SCStreamConfiguration()
     configuration.width = width
     configuration.height = height
@@ -281,6 +431,12 @@ private func capture(displayId: CGDirectDisplayID, duration: UInt32, directory: 
     configuration.queueDepth = 3
     configuration.capturesAudio = false
     configuration.captureMicrophone = false
+    if previewOwner != nil {
+        configuration.showsCursor = false
+        configuration.includeChildWindows = false
+        configuration.ignoreShadowsSingleWindow = true
+        try await validation()
+    }
     let recorder = try Recorder(movie: movie, width: width, height: height, duration: duration)
     let stream = SCStream(filter: filter, configuration: configuration, delegate: recorder)
     try stream.addStreamOutput(recorder, type: .screen, sampleHandlerQueue: recorder.queue)
@@ -288,17 +444,17 @@ private func capture(displayId: CGDirectDisplayID, duration: UInt32, directory: 
     try await Task.sleep(nanoseconds: UInt64(duration) * nanosecondsPerSecond)
     try await stream.stopCapture()
     let frames = try await recorder.finish()
-    guard CGDisplayIsOnline(displayId) != 0, CGDisplayBounds(displayId) == originalBounds
-    else { throw CaptureError.display }
+    try await validation()
     try await validateMovie(movie, frames: frames)
     let receipt = Receipt(
-        displayId: displayId, width: width, height: height, durationLimitSeconds: duration,
+        method: previewOwner == nil ? "composed_desktop" : "owned_preview_window",
+        displayId: displayId, previewWindow: previewOwner, width: width, height: height, durationLimitSeconds: duration,
         capture: .init(path: movie.lastPathComponent, sha256: try sha256(movie)), frames: frames
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    try encoder.encode(receipt).write(to: destination.appendingPathComponent("compositor.json"), options: .atomic)
-    print("Recorded \(frames.count) frames. See compositor.json.")
+    try encoder.encode(receipt).write(to: destination.appendingPathComponent("\(basename).json"), options: .atomic)
+    print("Recorded \(frames.count) frames. See \(basename).json.")
 }
 
 do {
@@ -312,7 +468,16 @@ do {
         let duration = UInt32(args[2]), (1...60).contains(duration), args[3].hasPrefix("/")
     {
         _ = alarm(duration + 20)
-        try await capture(displayId: displayId, duration: duration, directory: args[3])
+        try await capture(source: .display(displayId), duration: duration, directory: args[3])
+        _ = alarm(0)
+    } else if args.count == 6, args[0] == "--qa-preview-window",
+        let windowId = CGWindowID(args[1]), windowId > 0, let panelPid = pid_t(args[2]), panelPid > 0,
+        args[3].hasPrefix("/"), let duration = UInt32(args[4]), (1...60).contains(duration), args[5].hasPrefix("/")
+    {
+        let executable = URL(fileURLWithPath: args[3]).resolvingSymlinksInPath().standardizedFileURL
+        let window = PreviewWindow(windowId: windowId, panelPid: panelPid, executable: executable)
+        _ = alarm(duration + 20)
+        try await capture(source: .previewWindow(window), duration: duration, directory: args[5])
         _ = alarm(0)
     } else {
         throw CaptureError.usage

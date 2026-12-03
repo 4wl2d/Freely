@@ -267,6 +267,28 @@ Run `--preflight` through the same QA launch route as the recording. It reports 
 
 Inspect `compositor.mov` frame by frame and match the frame's movie presentation timestamp to `movieTimeValue / movieTimeScale` in `compositor.json`. Use that row's `displayHostNs` for observed visibility. Measure the question or utterance end independently on the same clock. Keep both files private, copy the movie SHA-256 from `capture` and resolve its path from the observations file. The receipt is written only after the encoded track's presentation timestamps match its frame index. A failure or missing receipt is an incomplete observation. Static intervals can have sparse frames. Report the actual cadence and treat brief changes missed between recorded frames as unobserved.
 
+#### Time an isolated Preview window on macOS
+
+Use the same preflight and recorder for a single-window diagnostic. Start the
+packaged Preview with the private fixture run ID, verified model cache and
+synthetic PCM environment from the Preview fixture procedure. Put
+`synthetic-pcm` inside the private run directory. Get the live panel PID from
+the scoped launcher status and the current window ID from an owned-window
+inspection such as the `--local-preview-fixture meeting` screenshot receipt.
+Keep the same fixture process and window open for the timed run.
+
+```sh
+"$recorder" --qa-preview-window "$window_id" "$panel_pid" "$panel_executable" 20 \
+  "$private_run/new-window-capture"
+```
+
+The helper verifies the isolated host and panel identities, window ID and
+capture geometry at both boundaries, and never requests access. Wait for
+`READY` before the timed action. `window.json` binds `window.mov` by SHA-256
+and uses the same frame clock and verified video timestamps as display capture.
+Its `owned_preview_window` method identifies an isolated window surface. Use
+the composed-display procedure above for release scoring and occlusion checks.
+
 #### Time a local playback on macOS
 
 Freeze a short WAV with a distinct warm-up phrase, a quiet interval, one timed utterance with annotated word ends and enough trailing silence for the final revision. In a disposable login, start the local fixture player with only that WAV. If the player's Core Audio object is unavailable, play the fixture once outside the measurement and keep that player process running. Start the packaged app with scene tracing, select the player's application as the system audio source, and use local Parakeet. Confirm the selected player PID and bundle identity, leave screen context off and keep the **Transcript** route visible on the QA display. The player supplies the replay in a local meeting without a remote participant. Wait for **Listening** and for both recorders to signal readiness. Play the measured WAV and retain the timed utterance's final frame before choosing **End**. [Local fixture player](../script/capture_fixture.sh)
