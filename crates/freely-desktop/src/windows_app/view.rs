@@ -1,4 +1,6 @@
-use super::accessibility::{Frame as AccessibilityFrame, Target as AccessibilityTarget};
+use super::accessibility::{
+    readable_answer_text, Frame as AccessibilityFrame, Target as AccessibilityTarget,
+};
 use super::answer_setup::{
     AnswerSetup, AnswerSource, CustomAuthChoice, Probe, PAGE_SIZE, PROFILES,
 };
@@ -3705,13 +3707,11 @@ fn render_answer(
                         completed: answer.lifecycle == AnswerLifecycle::Completed,
                     }),
                 );
-                if let Some(frame) = accessibility.filter(|_| {
-                    answer.lifecycle == AnswerLifecycle::Completed && !answer.text.trim().is_empty()
-                }) {
+                if let (Some(frame), Some(value)) = (accessibility, readable_answer_text(answer)) {
                     card.child(div().relative().child(text).child(frame.marker(
                         AccessibilityTarget::Answer,
                         style.t("Answer", "Ответ").into(),
-                        Some(answer.text.clone()),
+                        Some(value.to_owned()),
                     )))
                 } else {
                     card.child(text)

@@ -6,7 +6,7 @@ use accesskit::{
 };
 use accesskit_windows::SubclassingAdapter;
 use freely_app::QuickAction;
-use freely_core::{AudioSource, SessionPhase};
+use freely_core::{AnswerState, AudioSource, SessionPhase};
 use gpui::{canvas, px, Context, IntoElement, Styled, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -19,6 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 mod setup;
 
 pub(super) use setup::invoke as invoke_setup;
+
+pub(super) fn readable_answer_text(answer: &AnswerState) -> Option<&str> {
+    (!answer.text.trim().is_empty()).then_some(answer.text.as_str())
+}
 
 const ROOT: NodeId = NodeId(0);
 const NODE_COUNT: usize = Target::ChooseLocalWhisperQuality as usize + 1;
@@ -1052,6 +1056,10 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_core::{
+        AnswerLifecycle, AnswerPresentation, GenerationId, GenerationIdentity, QuestionState,
+        SessionEpoch,
+    };
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -1112,6 +1120,95 @@ mod tests {
             value: None,
         });
         samples
+    }
+
+    #[test]
+    fn partial_answer_remains_readable_after_streaming_stops() {
+        let scope = Scope::Meeting(MeetingScope {
+            identity: MeetingIdentity::Session(Uuid::new_v4()),
+            compact: false,
+            can_invoke: true,
+            can_control_panel: true,
+            pause_phase: None,
+            cloud_revoke_phase: None,
+            prepare_display_privacy: false,
+            retry_microphone: false,
+            retry_system_audio: false,
+            next_answer_language: None,
+            next_whisper_language: None,
+        });
+        let samples = |answer: &AnswerState| {
+            let mut samples = empty_samples();
+            samples[Target::Answer as usize] = readable_answer_text(answer).map(|text| Sample {
+                bounds: Rect::new(1., 2., 120., 22.),
+                label: "Answer".into(),
+                value: Some(text.to_owned()),
+            });
+            samples
+        };
+
+        for ending in [AnswerLifecycle::Interrupted, AnswerLifecycle::Cancelled] {
+            let question = QuestionState::manual("How do we know?");
+            let identity = GenerationIdentity {
+                session_epoch: SessionEpoch::new(1),
+                generation_id: GenerationId::from_uuid(Uuid::new_v4()),
+                question_id: question.id,
+                question_revision: question.revision,
+            };
+            let mut presentation = AnswerPresentation::default();
+            presentation.begin(identity, question);
+            assert!(presentation.append(" ", identity));
+            let mut published = Published::default();
+            published.update(
+                Some(scope.clone()),
+                samples(presentation.displayed().unwrap()),
+            );
+            let answer_id = Target::Answer.id(published.generation);
+            assert!(published
+                .tree()
+                .nodes
+                .iter()
+                .all(|(id, _)| *id != answer_id));
+
+            for delta in ["Measure", " twice."] {
+                assert!(presentation.append(delta, identity));
+                published.update(
+                    Some(scope.clone()),
+                    samples(presentation.displayed().unwrap()),
+                );
+                let tree = published.tree();
+                let node = &tree
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == answer_id)
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    node.value(),
+                    Some(presentation.displayed().unwrap().text.as_str())
+                );
+                assert_eq!(node.role(), Role::Label);
+                assert!(node.live().is_none());
+                assert!(!node.supports_action(Action::Click));
+                assert_eq!(tree.focus, ROOT);
+            }
+
+            assert!(presentation.finish(identity, ending, None, None));
+            published.update(
+                Some(scope.clone()),
+                samples(presentation.displayed().unwrap()),
+            );
+            let tree = published.tree();
+            let node = &tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == answer_id)
+                .unwrap()
+                .1;
+            assert_eq!(node.value(), Some(" Measure twice."));
+            assert!(published.update(None, empty_samples()));
+            assert_eq!(published.tree().nodes.len(), 1);
+        }
     }
 
     #[test]
