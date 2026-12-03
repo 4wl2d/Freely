@@ -218,6 +218,8 @@ On `69c75bf`, both Windows jobs and macOS 26 passed. The macOS 15 job was cancel
 
 The `f52d16d` matrix passed all four jobs. Independent checks verified both mounted DMGs, 28 files per bundle, and 25 and 24 payload files in the unsigned Windows x64 and ARM64 MSIs respectively. Both mounted Mac packages retained the 200% English Welcome image after relaunch. The macOS 26 synthetic Preview archived four verified stills and 396 decoded frames with matching timestamps. The two Windows installed smoke checks loaded ONNX Runtime and retired the owned meeting jobs. Signed installation, real capture and accessibility checks remain separate. [Verified package and scene receipts](../Benchmarks/results/hosted-native-packages-f52d16d.json)
 
+The `f21a31c` matrix passed all four platform jobs. Both unsigned MSI hashes and the installed smoke receipts matched package provenance. Windows 11 25H2 ARM64 and Windows Server 2025 x64 rendered and repainted their first installed windows and loaded ONNX Runtime. End retired the session child in 60 ms on ARM64 and 33 ms on Server x64, leaving both Jobs empty. [Native CI](https://github.com/4wl2d/Freely/actions/runs/47047919363) · [ARM64 install receipt](https://github.com/4wl2d/Freely/actions/runs/47047919363/artifacts/15692603339) · [x64 install receipt](https://github.com/4wl2d/Freely/actions/runs/47047919363/artifacts/15693105221)
+
 ## Rust intake at `8afcbcf`
 
 This table records the starting Rust implementation and the work identified at intake. The integrated paths above track current behavior. The Swift references can be inspected with `git show` from a checkout containing the preserved refs.
