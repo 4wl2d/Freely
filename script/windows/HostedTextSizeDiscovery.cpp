@@ -565,7 +565,7 @@ bool cached_name_matches(IUIAutomationElement* node, std::wstring_view expected)
 }
 
 bool control_in_settings_window(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomationElement> element,
-        HWND frame, HWND child, DWORD settings_pid, Clock::time_point deadline) {
+        HWND frame, HWND child, DWORD settings_pid, Clock::time_point deadline, bool strict_native = false) {
     for (unsigned depth = 0; depth < 24 && Clock::now() < deadline; ++depth) {
         UIA_HWND native = nullptr;
         if (FAILED(element->get_CurrentNativeWindowHandle(&native)) || (native == frame && frame != child)) {
@@ -580,8 +580,8 @@ bool control_in_settings_window(IUIAutomationTreeWalker* walker, ComPtr<IUIAutom
                 return true;
             }
             // A direct proof may cross windowless UIA nodes, but not a
-            // conflicting native HWND before reaching the original root.
-            if (frame == child) {
+            // conflicting native HWND before reaching the pinned content.
+            if (strict_native || frame == child) {
                 return false;
             }
         }
@@ -668,7 +668,8 @@ std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, D
         }
         BOOL offscreen = TRUE;
         if (scoped && ((require_visible && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen))
-            || !control_in_settings_window(walker.Get(), node, window, verified_content, settings_pid, deadline))) {
+            || !control_in_settings_window(walker.Get(), node, window, verified_content, settings_pid,
+                deadline, root_pid == settings_pid))) {
             return std::nullopt;
         }
         const bool is_slider = control == UIA_SliderControlTypeId;
@@ -903,6 +904,7 @@ struct DirectWindowObservation {
     OriginalWindowObservation first;
     OriginalWindowObservation second;
     bool stable_alternate;
+    bool stable_alternate_is_original_root;
 };
 
 std::string direct_window_observation_json(const std::optional<DirectWindowObservation>& observed) {
@@ -916,7 +918,8 @@ std::string direct_window_observation_json(const std::optional<DirectWindowObser
             + ",\"originalOnly\":" + json_bool(sample.original_only) + '}';
     };
     return "{\"first\":" + sample_json(observed->first) + ",\"second\":" + sample_json(observed->second)
-        + ",\"stableAlternate\":" + json_bool(observed->stable_alternate) + '}';
+        + ",\"stableAlternate\":" + json_bool(observed->stable_alternate)
+        + ",\"stableAlternateIsOriginalRoot\":" + json_bool(observed->stable_alternate_is_original_root) + '}';
 }
 
 struct LiveScaleEvidence {
@@ -924,6 +927,7 @@ struct LiveScaleEvidence {
     const char* reason = "liveScalePreflightIncomplete";
     bool hosted_frame_verified = false;
     bool direct_original_verified = false;
+    bool direct_successor_verified = false;
     bool write_attempted = false;
     bool mutation_pending = false;
     bool restore_attempted = false;
@@ -939,6 +943,7 @@ bool write_live_scale_evidence(const std::wstring& path, const LiveScaleEvidence
         + "\",\"reason\":\"" + evidence.reason + "\""
         + ",\"hostedFrameVerified\":" + json_bool(evidence.hosted_frame_verified)
         + ",\"directOriginalVerified\":" + json_bool(evidence.direct_original_verified)
+        + ",\"directSuccessorVerified\":" + json_bool(evidence.direct_successor_verified)
         + ",\"writeAttempted\":" + json_bool(evidence.write_attempted)
         + ",\"mutationPending\":" + json_bool(evidence.mutation_pending)
         + ",\"restoreAttempted\":" + json_bool(evidence.restore_attempted)
@@ -1034,6 +1039,11 @@ struct OriginalSettingsWindow {
     DWORD thread;
 };
 
+struct SuccessorSettingsWindow {
+    OriginalSettingsWindow original;
+    OriginalSettingsWindow replacement;
+};
+
 bool original_settings_window_verified(const PackagedSettingsOwner& owner,
         const OriginalSettingsWindow& original) {
     if (!owner.verified()) {
@@ -1044,6 +1054,40 @@ bool original_settings_window_verified(const PackagedSettingsOwner& owner,
         && visible.thread == original.thread
         && GetAncestor(original.window, GA_ROOT) == original.window
         && exact_visible_window(owner.process, owner.pid, original.window, original.thread);
+}
+
+std::optional<SuccessorSettingsWindow> sample_settings_successor(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting, const OriginalSettingsWindow& original) {
+    if (!preexisting.complete || !owner.verified()) {
+        return std::nullopt;
+    }
+    const auto visible = visible_windows(owner.pid, true);
+    if (!visible.enumerated || visible.count != 1 || visible.window == original.window
+        || preexisting.contains(visible.window)
+        || GetAncestor(visible.window, GA_ROOT) != visible.window
+        || !exact_visible_window(owner.process, owner.pid, visible.window, visible.thread)
+        || !exact_window(owner.process, owner.pid, original.window, original.thread)
+        || GetAncestor(original.window, GA_ROOT) != visible.window) {
+        return std::nullopt;
+    }
+    return SuccessorSettingsWindow{original, {visible.window, visible.thread}};
+}
+
+bool same_settings_successor(const SuccessorSettingsWindow& expected,
+        const std::optional<SuccessorSettingsWindow>& candidate) {
+    return candidate && candidate->replacement.window == expected.replacement.window
+        && candidate->replacement.thread == expected.replacement.thread;
+}
+
+std::optional<SuccessorSettingsWindow> pin_settings_successor(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting, const OriginalSettingsWindow& original) {
+    auto first = sample_settings_successor(owner, preexisting, original);
+    if (!first) {
+        return std::nullopt;
+    }
+    Sleep(100);
+    const auto second = sample_settings_successor(owner, preexisting, original);
+    return same_settings_successor(*first, second) ? first : std::nullopt;
 }
 
 OriginalWindowState classify_original_window(const PackagedSettingsOwner& owner,
@@ -1074,6 +1118,7 @@ DirectWindowObservation observe_unavailable_original_window(const PackagedSettin
         OriginalWindowObservation observation;
         HWND alternate = nullptr;
         DWORD alternate_thread = 0;
+        bool alternate_is_original_root = false;
     };
     const auto observe = [&]() -> Sample {
         if (!owner.verified()) {
@@ -1092,17 +1137,21 @@ DirectWindowObservation observe_unavailable_original_window(const PackagedSettin
             && exact_visible_window(owner.process, owner.pid, visible.window, visible.thread)) {
             sample.alternate = visible.window;
             sample.alternate_thread = visible.thread;
+            sample.alternate_is_original_root = state == OriginalWindowState::not_top_level
+                && GetAncestor(original.window, GA_ROOT) == visible.window;
         }
         return sample;
     };
     const auto first = observe();
     Sleep(100);
     const auto second = observe();
-    return {first.observation, second.observation, first.alternate && first.alternate == second.alternate
-        && first.alternate_thread == second.alternate_thread};
+    const bool stable = first.alternate && first.alternate == second.alternate
+        && first.alternate_thread == second.alternate_thread;
+    return {first.observation, second.observation, stable,
+        stable && first.alternate_is_original_root && second.alternate_is_original_root};
 }
 
-using LiveSettingsWindow = std::variant<OriginalSettingsWindow, HostedSettingsFrame>;
+using LiveSettingsWindow = std::variant<OriginalSettingsWindow, SuccessorSettingsWindow, HostedSettingsFrame>;
 
 struct LiveSettingsWindowSample {
     std::optional<LiveSettingsWindow> window;
@@ -1113,6 +1162,7 @@ struct LiveSettingsRoute {
     const PackagedSettingsOwner& owner;
     const WindowSnapshot& preexisting;
     const std::optional<OriginalSettingsWindow> original;
+    std::optional<SuccessorSettingsWindow> successor = std::nullopt;
 
     LiveSettingsWindowSample pin(Clock::time_point deadline) const {
         if (!original) {
@@ -1124,14 +1174,16 @@ struct LiveSettingsRoute {
         }
         bool verified_once = false;
         while (Clock::now() < deadline) {
-            const bool verified = original_settings_window_verified(owner, *original);
+            const bool verified = successor
+                ? same_settings_successor(*successor, sample_settings_successor(owner, preexisting, successor->original))
+                : original_settings_window_verified(owner, *original);
             if (verified && verified_once) {
-                return {LiveSettingsWindow(*original)};
+                return {successor ? LiveSettingsWindow(*successor) : LiveSettingsWindow(*original)};
             }
             verified_once = verified;
             Sleep(100);
         }
-        return {std::nullopt, "directSettingsOriginalUnavailable"};
+        return {std::nullopt, successor ? "directSettingsSuccessorUnavailable" : "directSettingsOriginalUnavailable"};
     }
 };
 
@@ -1144,6 +1196,10 @@ struct LiveSettingsScope {
         if (const auto* original = std::get_if<OriginalSettingsWindow>(&window)) {
             return original_settings_window_verified(route.owner, *original);
         }
+        if (const auto* successor = std::get_if<SuccessorSettingsWindow>(&window)) {
+            return same_settings_successor(*successor,
+                sample_settings_successor(route.owner, route.preexisting, successor->original));
+        }
         const auto sample = sample_hosted_frame(route.owner, route.preexisting);
         return sample.frame && std::get<HostedSettingsFrame>(window).same_as(*sample.frame);
     }
@@ -1154,11 +1210,13 @@ struct LiveSettingsScope {
             return std::nullopt;
         }
         const auto original = std::get_if<OriginalSettingsWindow>(&window);
+        const auto successor = std::get_if<SuccessorSettingsWindow>(&window);
+        const auto direct = successor ? &successor->replacement : original;
         const auto broker = std::get_if<HostedSettingsFrame>(&window);
-        const auto hwnd = original ? original->window : broker->window;
-        const auto content = original ? original->window : broker->child;
+        const auto hwnd = direct ? direct->window : broker->window;
+        const auto content = successor ? successor->original.window : (original ? original->window : broker->child);
         const auto settings_pid = route.owner.pid;
-        const auto nodes = discover_controls(hwnd, original ? settings_pid : broker->pid,
+        const auto nodes = discover_controls(hwnd, direct ? settings_pid : broker->pid,
             settings_pid, content, deadline, require_visible);
         LiveControls result;
         BOOL enabled = FALSE, read_only = TRUE;
@@ -1305,7 +1363,7 @@ std::optional<LiveSettingsWindow> restore_text_size(const LiveSettingsRoute& rou
 }
 
 int observe_installed_text_scale(const LiveScaleRequest& request, const CompactPanelPin& panel,
-        const LiveSettingsRoute& route) {
+        LiveSettingsRoute route) {
     LiveScaleEvidence evidence;
     WinRtApartment apartment;
     PerMonitorDpi dpi_context;
@@ -1318,7 +1376,15 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
         evidence.reason = "winRtTextScaleUnavailable";
         return finish_live_scale(request, evidence);
     }
-    const auto pinned = route.pin(Clock::now() + std::chrono::seconds(3));
+    auto pinned = route.pin(Clock::now() + std::chrono::seconds(3));
+    if (!pinned.window && route.original) {
+        // This is the only opportunity to adopt a successor, before preparing
+        // any write. The chosen HWND and thread stay pinned through recovery.
+        route.successor = pin_settings_successor(route.owner, route.preexisting, *route.original);
+        if (route.successor) {
+            pinned = {LiveSettingsWindow(*route.successor)};
+        }
+    }
     if (!pinned.window) {
         evidence.reason = pinned.reason;
         if (route.original) {
@@ -1327,8 +1393,9 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
         return finish_live_scale(request, evidence);
     }
     const LiveSettingsScope scope{route, *pinned.window};
-    evidence.hosted_frame_verified = !route.original;
-    evidence.direct_original_verified = route.original.has_value();
+    evidence.hosted_frame_verified = std::holds_alternative<HostedSettingsFrame>(*pinned.window);
+    evidence.direct_original_verified = std::holds_alternative<OriginalSettingsWindow>(*pinned.window);
+    evidence.direct_successor_verified = std::holds_alternative<SuccessorSettingsWindow>(*pinned.window);
     evidence.baseline = wait_for_compact_scale(panel, scope, *winrt.Get(), 100,
         Clock::now() + std::chrono::seconds(5));
     if (!evidence.baseline) {
