@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedProvenanceSha256,
     [switch]$ShortDiagnostic,
     [switch]$OrtNoIntraSpinning,
-    [switch]$OrtCropActualMel
+    [switch]$OrtCropActualMel,
+    [switch]$OrtCropPair
 )
 
 Set-StrictMode -Version Latest
@@ -16,6 +17,9 @@ if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
 }
 if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
     throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
+}
+if ($OrtCropPair -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel)) {
+    throw 'The ONNX crop pair requires the short diagnostic and neither single-variant switch.'
 }
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
@@ -72,6 +76,64 @@ function Invoke-SoakMsi {
         if ($process.ExitCode -ne 0) { throw "MSI operation $Operation exited with $($process.ExitCode). See $Log." }
     }
     finally { $process.Dispose() }
+}
+
+function Assert-SoakReplayExited {
+    param([string]$Executable)
+
+    $active = @(Get-CimInstance Win32_Process -Filter "Name='freely-desktop.exe'" -OperationTimeoutSec 10 |
+        Where-Object { !$_.ExecutablePath -or $_.ExecutablePath -ieq $Executable })
+    if ($active.Count -ne 0) {
+        throw 'Could not verify that the installed replay and worker exited on the shared guest.'
+    }
+}
+
+function Invoke-SoakCropPair {
+    param([string]$ReplayScript, [hashtable]$ReplayArgs, [string]$Executable)
+
+    $evidence = $ReplayArgs.EvidenceDirectory
+    $summaryPath = Join-Path $evidence 'onnx-crop-pair.json'
+    if (Test-Path -LiteralPath $summaryPath) { throw 'The paired ONNX evidence already exists.' }
+    $pair = [ordered]@{
+        schemaVersion = 1; status = 'failed'
+        scope = 'same-guest installed ONNX default and crop diagnostic'
+        durationSeconds = 120
+        expectedFramesPerSource = 6000
+        transcriptQuality = 'not-scored'
+        architecture = $ReplayArgs.Architecture
+        sourceTree = $ReplayArgs.ExpectedSourceTree
+        provenanceSha256 = $ReplayArgs.ExpectedProvenanceSha256
+        attempts = [Collections.Generic.List[object]]::new()
+    }
+    try {
+        Assert-SoakReplayExited $Executable
+        foreach ($variant in @('default', 'crop')) {
+            $folder = "crop-pair-$variant"
+            $attemptArgs = $ReplayArgs.Clone()
+            $attemptArgs.EvidenceDirectory = (New-Item -ItemType Directory -Path (Join-Path $evidence $folder)).FullName
+            $attempt = [ordered]@{ variant = $variant; status = 'failed'; cleanupVerified = $false }
+            $pair.attempts.Add($attempt)
+            try {
+                & $ReplayScript @attemptArgs -ShortDiagnostic -ShortDiagnosticSeconds 120 -OrtCropActualMel:($variant -eq 'crop')
+                $attempt.status = 'passed'
+            }
+            catch {
+                $attempt.error = $_.Exception.Message
+                Write-Warning "ONNX $variant replay failed. $($attempt.error)"
+            }
+            $runs = @(Get-ChildItem -LiteralPath $attemptArgs.EvidenceDirectory -Directory -Filter 'windows-soak-*')
+            if ($runs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $runs[0].FullName 'run.json'))) {
+                $attempt.receipt = "$folder/$($runs[0].Name)/run.json"
+            }
+            Assert-SoakReplayExited $Executable
+            $attempt.cleanupVerified = $true
+        }
+        if ($pair.attempts.status -contains 'failed') { throw 'One or both ONNX crop pair replays failed.' }
+        $pair.status = 'passed'
+    }
+    finally {
+        $pair | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $summaryPath -Encoding utf8NoBOM
+    }
 }
 
 $inputs = [Collections.Generic.List[IO.FileStream]]::new()
@@ -136,12 +198,25 @@ try {
         $packaged = Get-FreelyFixtureHash (Join-Path $installed "Resources/Models/$name")
         if ($committed -cne $packaged) { throw 'Installed model manifest differs from the reviewed source.' }
     }
-    & (Join-Path $PSScriptRoot 'Test-InstalledSpeechSoak.ps1') -Architecture $Architecture `
-        -PackageDirectory $packageDir -ExpectedSourceTree $ExpectedSourceTree `
-        -ExpectedProvenanceSha256 $ExpectedProvenanceSha256 -CorpusDirectory $corpus `
-        -ModelRoot $modelRoot -EvidenceDirectory $evidence -HostedComponent -HostedAmiFixture `
-        -ShortDiagnostic:$ShortDiagnostic -OrtNoIntraSpinning:$OrtNoIntraSpinning `
-        -OrtCropActualMel:$OrtCropActualMel
+    $replayScript = Join-Path $PSScriptRoot 'Test-InstalledSpeechSoak.ps1'
+    $replayArgs = @{
+        Architecture = $Architecture
+        PackageDirectory = $packageDir
+        ExpectedSourceTree = $ExpectedSourceTree
+        ExpectedProvenanceSha256 = $ExpectedProvenanceSha256
+        CorpusDirectory = $corpus
+        ModelRoot = $modelRoot
+        EvidenceDirectory = $evidence
+        HostedComponent = $true
+        HostedAmiFixture = $true
+    }
+    if ($OrtCropPair) {
+        Invoke-SoakCropPair $replayScript $replayArgs (Join-Path $installed 'freely-desktop.exe')
+    }
+    else {
+        & $replayScript @replayArgs -ShortDiagnostic:$ShortDiagnostic `
+            -OrtNoIntraSpinning:$OrtNoIntraSpinning -OrtCropActualMel:$OrtCropActualMel
+    }
 }
 catch {
     $soakFailed = $true

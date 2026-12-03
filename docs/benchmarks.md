@@ -176,6 +176,16 @@ spinning at its default. The short runs have a 15-minute job budget and
 provide component diagnostics. The four-hour replay establishes the memory
 growth gate.
 
+For a same-guest comparison, enable `windows_onnx_crop_pair` with the short
+diagnostic and leave both single-variant switches disabled. Each job
+installs the pinned MSI once and replays the same AMI inputs for 120 seconds
+with default settings, then for 120 seconds with actual mel cropping.
+Each replay uses fresh processes, checks 6,000 frames per channel, and
+records a separate trace and receipt. A baseline gate failure still allows
+the crop run after process cleanup is verified. The report tracks processing
+and transcript coverage. Accuracy and quality parity require separate
+validation.
+
 These receipts measure two-source headless replay and Windows working-set
 growth. Physical capture, full-meeting teardown and signed native client
 acceptance have separate release gates.
