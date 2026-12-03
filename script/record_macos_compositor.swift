@@ -374,8 +374,10 @@ private func validateMovie(_ movie: URL, frames: [Frame]) async throws {
     guard reader.startReading() else { throw CaptureError.encoder }
     var index = 0
     while let sample = samples.copyNextSampleBuffer() {
-        guard index < frames.count, CMSampleBufferGetNumSamples(sample) == 1
-        else { throw CaptureError.pts }
+        let count = CMSampleBufferGetNumSamples(sample)
+        // The reader can deliver track markers that contain no encoded video sample.
+        if count == 0 { continue }
+        guard index < frames.count, count == 1 else { throw CaptureError.pts }
         let expected = CMTime(value: frames[index].movieTimeValue, timescale: movieTimescale)
         guard CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), expected) == 0
         else { throw CaptureError.pts }
