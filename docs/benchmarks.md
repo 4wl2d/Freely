@@ -316,6 +316,13 @@ and still requires the exact timestamp and total count of all encoded frames.
 All three movies passed, and checks with a wrong timestamp, missing frame or
 extra frame failed. The hosted capture remains an independent check.
 
+On `f086626`, the hosted macOS 26 Preview produced a timed movie. All 390
+encoded presentation timestamps matched the frame index in an independent
+decode. Two adjacent frames confirmed the first recognized fixture answer at
+2,151.312 ms after Ask and the first complete fixture line at 4,137.925 ms.
+The fixture waits two seconds before each chunk. The release check uses the
+composed-display procedure and a real answer route. [Verified timing receipt](../Benchmarks/results/macos-timed-preview-window-f086626.json)
+
 #### Time a local playback on macOS
 
 Freeze a short WAV with a distinct warm-up phrase, a quiet interval, one timed utterance with annotated word ends and enough trailing silence for the final revision. In a disposable login, start the local fixture player with only that WAV. If the player's Core Audio object is unavailable, play the fixture once outside the measurement and keep that player process running. Start the packaged app with scene tracing, select the player's application as the system audio source, and use local Parakeet. Confirm the selected player PID and bundle identity, leave screen context off and keep the **Transcript** route visible on the QA display. The player supplies the replay in a local meeting without a remote participant. Wait for **Listening** and for both recorders to signal readiness. Play the measured WAV and retain the timed utterance's final frame before choosing **End**. [Local fixture player](../script/capture_fixture.sh)

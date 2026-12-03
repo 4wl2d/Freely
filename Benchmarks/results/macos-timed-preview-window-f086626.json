@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "scope": "Isolated Preview window and synthetic fixed-delay answer only",
+  "archiveSha256": "96b6a8fd0638368286884c170becc9a001637b91cb9b8e8e0cfc0580bcadf604",
+  "archiveReceiptSha256": "4aea3b4ef2c1874eef14dea50830888ccbb44be3db8689c06e1fa5f58df49b5a",
+  "windowReceiptSha256": "35c6b3690be6c9c3ff7800ed8a2a6c4e975274fa435505588bbffffd986ab412",
+  "videoSha256": "ac69099a7335d2ccfd55431b0c29dd8cff9c3c753f7d90b24993e2e5a54cc413",
+  "verifiedEncodedVideoFrames": 390,
+  "windowSizePx": [
+    720,
+    520
+  ],
+  "askHostNs": 1390018459583,
+  "firstFixtureAnswer": {
+    "firstOcrFrame": 106,
+    "confirmationFrame": 107,
+    "previousFrameDisplayHostNs": 1392144820958,
+    "firstDisplayHostNs": 1392169771500,
+    "delayFromAskMilliseconds": 2151.312
+  },
+  "firstCompleteFixtureLine": {
+    "firstOcrFrame": 210,
+    "confirmationFrame": 211,
+    "previousFrameDisplayHostNs": 1394138978583,
+    "firstDisplayHostNs": 1394156385000,
+    "delayFromAskMilliseconds": 4137.925
+  },
+  "releaseLatencyMeasured": false,
+  "sourceRevision": "f0866269192cfced3a40d31952a7357d654db9bd",
+  "sourceTree": "f7b6e6fc4fdbc427d6974e5b5b669502e73d2efc",
+  "workflowRunId": 47013534801,
+  "jobId": 143937174395,
+  "artifactId": 15676931396,
+  "verification": "Decoded frame timestamps matched the Preview receipt exactly; OCR detections were confirmed on the adjacent frame",
+  "fixtureDelayPerChunkMilliseconds": 2000,
+  "verifiedStills": {
+    "meeting": {
+      "sha256": "daa1efa6742cb0f8dd286201b2880237f4446a14320bcddd9f35a72e29e6afda",
+      "sizePx": [
+        720,
+        520
+      ]
+    },
+    "answer": {
+      "sha256": "581705b0d3f7afde3e17a3b14960393a7febd9a91c90ebbacd2fb0bbacf4e976",
+      "sizePx": [
+        720,
+        520
+      ]
+    },
+    "presentation": {
+      "sha256": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6",
+      "sizePx": [
+        960,
+        572
+      ]
+    },
+    "connection-error": {
+      "sha256": "74ff2e14938a6b64ec43bc51f4aa1b1898a06836132bb258067ece9dc602653c",
+      "sizePx": [
+        720,
+        520
+      ]
+    }
+  },
+  "privateScorerSha256": "805401ff749c4ad52b4d83705c989568df3c5ac95bc32e2c23402ee6142372b9"
+}
