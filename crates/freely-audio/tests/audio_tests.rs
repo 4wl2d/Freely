@@ -454,6 +454,7 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
         assert_eq!(timing.is_final, is_final);
         assert_eq!(timing.emitted_revision, revision);
         assert_eq!(hypothesis, expected_hypothesis);
+        assert!((timing.represented_start_uptime_seconds - origin).abs() < 1e-8);
         assert!(timing.submitted_uptime_seconds <= timing.returned_uptime_seconds);
         assert!(timing.represented_end_uptime_seconds > previous_end);
         previous_end = timing.represented_end_uptime_seconds;

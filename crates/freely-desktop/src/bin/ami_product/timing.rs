@@ -423,6 +423,7 @@ fn write_trace(
                 let mut row = json!({
                     "event": "decode", "source": timing.source, "fixture": fixture(timing.source),
                     "segmentId": timing.segment_id.raw_value(), "streamEpoch": timing.stream_epoch.raw_value(),
+                    "representedStartSeconds": timing.represented_start_uptime_seconds - origin,
                     "representedEndSeconds": timing.represented_end_uptime_seconds - origin,
                     "submittedWallElapsed": timing.submitted_uptime_seconds - origin,
                     "returnedWallElapsed": timing.returned_uptime_seconds - origin,

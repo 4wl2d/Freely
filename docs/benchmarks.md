@@ -457,6 +457,10 @@ new trace path. Each successful decode row then contains
 before its empty and repeated-text checks. That field can be an empty string.
 The private trace pairs it with `emittedRevision` and the existing clock fields.
 Keep these hypotheses in the private trace and share aggregate timing results.
+Each new decode row records `representedStartSeconds` and
+`representedEndSeconds` relative to the paced input origin. The scorer
+validates the nonempty input frame range when the start is recorded and
+continues to read older traces that contain only the end.
 
 The December 2 run on `aa6eb9b` delivered 15,050 frames per source through
 the product coordinator and Core ML worker. Remote p95 to the first

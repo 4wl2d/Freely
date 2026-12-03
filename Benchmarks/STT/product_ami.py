@@ -194,6 +194,13 @@ def derive_observations(rows):
             clock = clocks[(source, fixture)]
             check(frame in clock and abs(boundary - frame / FRAME_RATE) <= EPSILON,
                   f"Decode has no exact observed input boundary for {source}")
+            if "representedStartSeconds" in row:
+                start = row["representedStartSeconds"]
+                check(type(start) in (int, float) and math.isfinite(start)
+                      and -EPSILON <= start < boundary, f"Invalid decode start for {source}")
+                first_boundary = round(start * FRAME_RATE)
+                check(0 <= first_boundary < frame and abs(start - first_boundary / FRAME_RATE) <= EPSILON
+                      and first_boundary + 1 in clock, f"Decode has no exact covered input start for {source}")
             submitted = elapsed(row, "submittedWallElapsed")
             returned = elapsed(row, "returnedWallElapsed")
             elapsed(row, "nativeProcessingMilliseconds")

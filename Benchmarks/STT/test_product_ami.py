@@ -107,6 +107,19 @@ class ProductAmiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "precedes its decode"):
                 product_ami.derive_observations(rows)
 
+    def test_decode_start_is_optional_and_must_match_a_covered_nonempty_frame_range(self):
+        rows = [*input_rows(4), *revision(2, "one", 0, 1, "hello world"), *end_rows(4)]
+        decode = next(row for row in rows if row["event"] == "decode")
+        with patch.object(product_ami, "FRAMES_PER_SOURCE", 4):
+            legacy = product_ami.derive_observations(rows)
+            for start in (0, -1e-12, .02):
+                decode["representedStartSeconds"] = start
+                self.assertEqual(product_ami.derive_observations(rows), legacy)
+            for start in (-.02, .011, .04, .06, float("nan"), True, None):
+                with self.subTest(start=start), self.assertRaisesRegex(ValueError, "input start|decode start"):
+                    decode["representedStartSeconds"] = start
+                    product_ami.derive_observations(rows)
+
     def test_remote_timing_uses_the_same_words_for_stage_and_one_token_comparisons(self):
         source = "systemAudio"
         rows = [
