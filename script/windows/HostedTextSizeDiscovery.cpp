@@ -36,6 +36,7 @@ struct LaunchChecks {
     std::optional<bool> packaged_activation_succeeded;
     std::optional<bool> application_identity_matches;
     std::optional<bool> uri_navigation_succeeded;
+    std::optional<bool> navigation_window_repinned;
 };
 
 const char* json_bool(std::optional<bool> value) {
@@ -48,13 +49,15 @@ int report(const LaunchChecks& checks, const char* status, const char* reason,
         "\"uri\":\"ms-settings:easeofaccess-display\",\"settingWritten\":false,"
         "\"launcher\":{\"shellSucceeded\":%s,\"handleReturned\":%s,\"processAlive\":%s,"
         "\"sameSession\":%s,\"createdAfterLaunch\":%s,\"settingsImage\":%s,"
-        "\"packagedActivationSucceeded\":%s,\"applicationIdentityMatches\":%s,\"uriNavigationSucceeded\":%s},"
+        "\"packagedActivationSucceeded\":%s,\"applicationIdentityMatches\":%s,\"uriNavigationSucceeded\":%s,"
+        "\"navigationWindowRepinned\":%s},"
         "\"cleanup\":\"%s\",\"controls\":%s}\n",
         status, reason, json_bool(checks.shell_succeeded), json_bool(checks.handle_returned),
         json_bool(checks.process_alive), json_bool(checks.same_session),
         json_bool(checks.created_after_launch), json_bool(checks.settings_image),
         json_bool(checks.packaged_activation_succeeded), json_bool(checks.application_identity_matches),
-        json_bool(checks.uri_navigation_succeeded), cleanup, controls.c_str());
+        json_bool(checks.uri_navigation_succeeded), json_bool(checks.navigation_window_repinned),
+        cleanup, controls.c_str());
     return std::string_view(status) == "failed" ? 1 : 0;
 }
 
@@ -193,36 +196,46 @@ SHELLEXECUTEINFOW settings_uri_request(ULONG mask) {
 struct VisibleWindows {
     DWORD pid;
     HWND window = nullptr;
+    DWORD thread = 0;
     unsigned count = 0;
+    bool enumerated = false;
+    bool include_iconic = false;
 };
 
 BOOL CALLBACK collect_window(HWND window, LPARAM context) {
     auto& found = *reinterpret_cast<VisibleWindows*>(context);
     DWORD owner = 0;
-    if (GetWindowThreadProcessId(window, &owner) && owner == found.pid
-        && IsWindowVisible(window) && !IsIconic(window)) {
+    const DWORD thread = GetWindowThreadProcessId(window, &owner);
+    if (thread && owner == found.pid
+        && IsWindowVisible(window) && (found.include_iconic || !IsIconic(window))) {
         found.window = window;
+        found.thread = thread;
         ++found.count;
     }
     return TRUE;
 }
 
-VisibleWindows visible_windows(DWORD pid) {
+VisibleWindows visible_windows(DWORD pid, bool include_iconic = false) {
     VisibleWindows found{pid};
-    if (!EnumWindows(collect_window, reinterpret_cast<LPARAM>(&found))) {
+    found.include_iconic = include_iconic;
+    found.enumerated = EnumWindows(collect_window, reinterpret_cast<LPARAM>(&found)) != FALSE;
+    if (!found.enumerated) {
         found.count = 0;
     }
     return found;
 }
 
-bool exact_window(HANDLE process, DWORD pid, HWND window) {
+bool exact_window(HANDLE process, DWORD pid, HWND window, DWORD expected_thread = 0) {
+    if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+        return false;
+    }
     DWORD owner = 0;
-    return WaitForSingleObject(process, 0) == WAIT_TIMEOUT
-        && GetWindowThreadProcessId(window, &owner) && owner == pid;
+    const DWORD thread = GetWindowThreadProcessId(window, &owner);
+    return thread && owner == pid && (!expected_thread || thread == expected_thread);
 }
 
-bool exact_visible_window(HANDLE process, DWORD pid, HWND window) {
-    return exact_window(process, pid, window) && IsWindowVisible(window) && !IsIconic(window);
+bool exact_visible_window(HANDLE process, DWORD pid, HWND window, DWORD expected_thread = 0) {
+    return exact_window(process, pid, window, expected_thread) && IsWindowVisible(window) && !IsIconic(window);
 }
 
 HWND wait_for_settings_window(HANDLE process, DWORD pid) {
@@ -236,6 +249,89 @@ HWND wait_for_settings_window(HANDLE process, DWORD pid) {
         Sleep(100);
     } while (Clock::now() < deadline && WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
     return nullptr;
+}
+
+struct PackagedSettingsOwner {
+    HANDLE process;
+    DWORD pid;
+    DWORD session;
+    FILETIME launched_at;
+    const std::wstring& identity;
+
+    bool verified() const {
+        LaunchChecks current;
+        return GetProcessId(process) == pid
+            && is_new_system_settings(process, session, launched_at, current)
+            && matches_application_identity(process, identity)
+            && input_desktop_available();
+    }
+};
+
+const char* replacement_blocker(HWND original, DWORD original_thread, DWORD pid) {
+    DWORD owner = 0;
+    const DWORD thread = GetWindowThreadProcessId(original, &owner);
+    if (thread && (owner != pid || thread != original_thread)) {
+        return "postNavigationOriginalWindowReassigned";
+    }
+    return thread && IsWindowVisible(original) ? "postNavigationOriginalWindowStillVisible" : nullptr;
+}
+
+struct NavigationWindow {
+    HWND window;
+    DWORD thread;
+    const char* reason;
+};
+
+NavigationWindow wait_for_navigated_window(const PackagedSettingsOwner& owner,
+        HWND original, DWORD original_thread, Clock::time_point deadline) {
+    HWND previous = nullptr;
+    DWORD previous_thread = 0;
+    bool saw_replacement = false;
+    while (Clock::now() < deadline) {
+        if (!owner.verified()) {
+            return {nullptr, 0, "postNavigationProcessUnverified"};
+        }
+        const auto found = visible_windows(owner.pid);
+        if (!found.enumerated || found.count > 1) {
+            return {nullptr, 0, found.enumerated ? "postNavigationWindowsAmbiguous"
+                                               : "postNavigationEnumerationUnavailable"};
+        }
+        if (found.count == 1 && exact_visible_window(owner.process, owner.pid, found.window, found.thread)) {
+            if (found.window == original && found.thread == original_thread) {
+                return {original, original_thread, nullptr};
+            }
+            if (const auto reason = replacement_blocker(original, original_thread, owner.pid)) {
+                return {nullptr, 0, reason};
+            }
+            if (found.window == previous && found.thread == previous_thread) {
+                return {found.window, found.thread, nullptr};
+            }
+            previous = found.window;
+            previous_thread = found.thread;
+            saw_replacement = true;
+        } else {
+            previous = nullptr;
+            previous_thread = 0;
+        }
+        Sleep(100);
+    }
+    return {nullptr, 0, saw_replacement ? "postNavigationReplacementUnstable" : "postNavigationWindowUnavailable"};
+}
+
+bool packaged_close_confirmed(const PackagedSettingsOwner& owner, HWND window) {
+    const DWORD process_state = WaitForSingleObject(owner.process, 0);
+    if (process_state == WAIT_OBJECT_0) {
+        return true;
+    }
+    if (process_state != WAIT_TIMEOUT || !owner.verified()) {
+        return false;
+    }
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(window, &pid)) {
+        return false;
+    }
+    const auto remaining = visible_windows(owner.pid, true);
+    return remaining.enumerated && remaining.count == 0;
 }
 
 std::string cached_json(IUIAutomationElement* node, PROPERTYID property) {
@@ -423,7 +519,9 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     const auto pid = GetProcessId(process.get());
+    const PackagedSettingsOwner packaged_owner{process.get(), pid, session, launched_at, identity};
     HWND window = nullptr;
+    DWORD window_thread = 0;
     if (packaged) {
         checks.application_identity_matches = matches_application_identity(process.get(), identity);
         if (!*checks.application_identity_matches) {
@@ -433,29 +531,62 @@ int wmain(int argc, wchar_t** argv) {
         if (!window) {
             return report(checks, "noOp", "exactSettingsWindowUnavailable");
         }
+        DWORD window_pid = 0;
+        window_thread = GetWindowThreadProcessId(window, &window_pid);
+        if (!window_thread || window_pid != pid) {
+            return report(checks, "noOp", "exactSettingsWindowUnavailable");
+        }
         checks.uri_navigation_succeeded = false;
         if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
             const auto found = visible_windows(pid);
-            if (found.count == 1 && found.window == window && exact_visible_window(process.get(), pid, window)) {
+            if (found.count == 1 && found.window == window && packaged_owner.verified()
+                && exact_visible_window(process.get(), pid, window, window_thread)) {
                 auto navigation = settings_uri_request(0);
                 checks.uri_navigation_succeeded = ShellExecuteExW(&navigation) != FALSE;
             }
             CoUninitialize();
         }
     }
+    const HWND original_window = window;
+    const DWORD original_thread = window_thread;
     std::optional<std::string> controls;
     const bool navigated = !packaged || *checks.uri_navigation_succeeded;
+    const char* navigation_issue = nullptr;
+    if (packaged && navigated) {
+        checks.navigation_window_repinned = false;
+    }
     const bool automation_ready = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const auto deadline = Clock::now() + std::chrono::seconds(8);
     while (navigated && Clock::now() < deadline && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
         const auto found = visible_windows(pid);
-        if (found.count > 1 || (window && found.window && window != found.window)
-            || (packaged && found.count != 1)) {
+        if (packaged) {
+            if (!found.enumerated || found.count > 1) {
+                navigation_issue = found.enumerated ? "postNavigationWindowsAmbiguous"
+                                                    : "postNavigationEnumerationUnavailable";
+                break;
+            }
+            if (found.count != 1 || found.window != window || found.thread != window_thread) {
+                if (window != original_window) {
+                    navigation_issue = "postNavigationRepinnedWindowChanged";
+                    break;
+                }
+                const auto selected = wait_for_navigated_window(
+                    packaged_owner, original_window, original_thread, deadline);
+                if (!selected.window) {
+                    navigation_issue = selected.reason;
+                    break;
+                }
+                window = selected.window;
+                window_thread = selected.thread;
+                checks.navigation_window_repinned = window != original_window;
+                continue;
+            }
+        } else if (found.count > 1 || (window && found.window && window != found.window)) {
             break;
         }
         if (found.count == 1) {
             window = found.window;
-            if (automation_ready && exact_visible_window(process.get(), pid, window)) {
+            if (automation_ready && exact_visible_window(process.get(), pid, window, window_thread)) {
                 controls = discover_controls(window, pid);
                 if (controls) {
                     break;
@@ -467,19 +598,39 @@ int wmain(int argc, wchar_t** argv) {
     if (automation_ready) {
         CoUninitialize();
     }
+    if (navigation_issue) {
+        return report(checks, "noOp", navigation_issue);
+    }
+    if (packaged && !packaged_owner.verified()) {
+        return report(checks, "noOp", navigated ? "postNavigationProcessUnverified" : "settingsOwnershipUnverified");
+    }
+    if (packaged && window != original_window) {
+        if (const auto reason = replacement_blocker(original_window, original_thread, pid)) {
+            return report(checks, "noOp", reason);
+        }
+    }
     const auto remaining = visible_windows(pid);
     if (!window || remaining.count != 1 || remaining.window != window
-        || !exact_visible_window(process.get(), pid, window)) {
+        || !exact_visible_window(process.get(), pid, window, window_thread)) {
+        if (packaged && navigated) {
+            const auto reason = !remaining.enumerated ? "postNavigationEnumerationUnavailable"
+                : remaining.count > 1 ? "postNavigationWindowsAmbiguous" : "postNavigationPinnedWindowUnavailable";
+            return report(checks, "noOp", reason);
+        }
         return report(checks, "noOp", "exactSettingsWindowUnavailable");
     }
     if (!PostMessageW(window, WM_CLOSE, 0, 0)) {
         return report(checks, "failed", "settingsCloseRejected", "closeFailed", controls.value_or("[]"));
     }
     const auto close_deadline = Clock::now() + std::chrono::seconds(4);
-    while (exact_window(process.get(), pid, window) && Clock::now() < close_deadline) {
+    const auto closed = [&]() {
+        return packaged ? packaged_close_confirmed(packaged_owner, window)
+                        : !exact_window(process.get(), pid, window);
+    };
+    while (!closed() && Clock::now() < close_deadline) {
         Sleep(100);
     }
-    if (exact_window(process.get(), pid, window)) {
+    if (!closed()) {
         return report(checks, "failed", "settingsCloseUnconfirmed", "closeFailed", controls.value_or("[]"));
     }
     if (!navigated) {
