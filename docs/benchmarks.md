@@ -413,6 +413,17 @@ For each of ten cycles, start a meeting with both real sources, speak and play a
 
 The observer runs the ordinary installed app in a Windows Job Object and keeps all owned descendants in that job. After a fresh, successfully ended capture, the owner timestamps verified concealment on the system performance counter (QPC). Each of the twenty observations reports individual working sets and their sum. The +2 and +30 second checkpoints use the owner’s timestamp, and the receipt records separately when the observer saw it. Each sample must complete within 125 ms of its checkpoint and each sum must be at most 30 MiB. Archive the JSON report and process exit code with the verified installer hash and Windows machine inventory. A complete gate requires exit code zero and `passed: true` in the report.
 
+### Windows paced ONNX replay
+
+Both hosted component runs used the unsigned `9da8336` packages and a paired AMI
+fixture paced over 14,490 seconds. The Windows 11 ARM64 worker ran throughout
+and recorded a working-set change of −23.74% between the comparison windows.
+Both input producers submitted 724,500 frames. The audio ingress queues reached
+their two-second cap and dropped 1,246.64 seconds from the local track and
+1,186.62 seconds from the system-audio track. On Windows Server x64, the first
+memory sample without a worker was at 315 seconds, so the replay has no valid memory
+comparison. Both runs failed the component gate. [Reports and trace digests](../Benchmarks/results/windows-onnx-four-hour-9da8336.json)
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
@@ -500,8 +511,8 @@ same 60-second excerpt, using a fresh Core ML worker each time. Among the same
 159 of 181 matched words on the system-audio track, p95 at coordinator
 acceptance moved from 1.838 s to 1.811 s and the maximum rose from 3.443 s to
 3.707 s. The experiment ran 536 system-audio decodes, up from 308. Both runs
-accepted all 3,050 input frames per track. The single paired replay supports
-keeping the current 160 ms interval. [Aggregate timing and input digests](../Benchmarks/results/macos-parakeet-partial-cadence-ami-20e303a.json)
+accepted all 3,050 input frames per track. The timings describe experimental
+intervals. The product's windowed pipeline uses a 320 ms interval. [Aggregate timing and input digests](../Benchmarks/results/macos-parakeet-partial-cadence-ami-20e303a.json)
 
 The standalone macOS CPU Whisper Small q5_1 worker decoded all 12 requests
 for those six prefix pairs. The expected token appeared in one early window
