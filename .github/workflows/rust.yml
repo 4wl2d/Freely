@@ -31,6 +31,7 @@ concurrency:
 jobs:
   verify:
     name: Rust desktop · ${{ matrix.runner }}
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_onnx_soak }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 65
     strategy:
@@ -553,7 +554,7 @@ jobs:
   required:
     name: Rust desktop required
     runs-on: ubuntu-24.04
-    if: always()
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.windows_onnx_soak) }}
     needs: [verify]
     steps:
       - name: Require all four platform checks
