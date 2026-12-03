@@ -81,7 +81,9 @@ function Get-FreelyShortSoakCheck {
 }
 
 function Get-FreelySoakWorker {
-    param([Diagnostics.Process]$Replay, [string]$Executable)
+    param([Diagnostics.Process]$Replay, [string]$Executable, [switch]$NoIntraSpinning)
+    $workerFlag = if ($NoIntraSpinning) { '--internal-ort-worker-no-intra-spinning' } else { '--internal-ort-worker' }
+    $workerPattern = '(?:^|\s)' + [regex]::Escape($workerFlag) + '(?:\s|$)'
     $wait = [Diagnostics.Stopwatch]::StartNew()
     while (!$Replay.HasExited -and $wait.ElapsedMilliseconds -lt 300000) {
         $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Replay.Id)")
@@ -89,7 +91,7 @@ function Get-FreelySoakWorker {
         if ($children.Count -eq 1) {
             $child = $children[0]
             if ($child.ExecutablePath -ine $Executable -or
-                $child.CommandLine -cnotmatch '(?:^|\s)--internal-ort-worker(?:\s|$)') {
+                $child.CommandLine -cnotmatch $workerPattern) {
                 throw 'The replay child is not the exact installed ONNX worker.'
             }
             $worker = [Diagnostics.Process]::GetProcessById([int]$child.ProcessId)
@@ -296,7 +298,7 @@ try {
     $receipt.hostStartedAtUtc = $replay.StartTime.ToUniversalTime().ToString('o')
     $copyOut = $replay.StandardOutput.BaseStream.CopyToAsync($stdout)
     $copyErr = $replay.StandardError.BaseStream.CopyToAsync($stderr)
-    $worker = Get-FreelySoakWorker $replay $exe
+    $worker = Get-FreelySoakWorker $replay $exe -NoIntraSpinning:$OrtNoIntraSpinning
     $receipt.workerPid = $worker.Id
     $receipt.workerStartedAtUtc = $worker.StartTime.ToUniversalTime().ToString('o')
     $receipt.stage = 'replay'
