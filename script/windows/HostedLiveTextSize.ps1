@@ -4,9 +4,14 @@ function Assert-FreelyHostedLiveTextSizeReceipt {
     if ($Receipt['schemaVersion'] -ne 1 -or $Receipt['status'] -cne 'observed') {
         throw 'The live Text size probe did not observe the installed compact panel change.'
     }
-    foreach ($key in @('hostedFrameVerified', 'writeAttempted', 'restoreAttempted', 'restoreVerified')) {
+    if ($Receipt['hostedFrameVerified'] -isnot [bool] -or
+        $Receipt['directOriginalVerified'] -isnot [bool] -or
+        $Receipt['hostedFrameVerified'] -eq $Receipt['directOriginalVerified']) {
+        throw 'The live Text size probe did not confirm exactly one Settings window ownership route.'
+    }
+    foreach ($key in @('writeAttempted', 'restoreAttempted', 'restoreVerified')) {
         if ($Receipt[$key] -isnot [bool] -or !$Receipt[$key]) {
-            throw 'The live Text size probe did not confirm broker ownership, change, and restoration.'
+            throw 'The live Text size probe did not confirm change and restoration.'
         }
     }
     if ($Receipt['mutationPending'] -isnot [bool] -or $Receipt['mutationPending']) {
@@ -138,7 +143,8 @@ function Invoke-FreelyHostedLiveTextSize {
         if (!(Test-Path -LiteralPath $receiptPath)) {
             Write-FreelyResidentEvidence $receiptPath @{
                 schemaVersion = 1; status = 'failed'; reason = 'nativeReceiptUnavailable'
-                hostedFrameVerified = $null; writeAttempted = $null; mutationPending = $null; restoreAttempted = $null
+                hostedFrameVerified = $null; directOriginalVerified = $null
+                writeAttempted = $null; mutationPending = $null; restoreAttempted = $null
                 restoreVerified = $null; baseline = $null; scaled = $null; restored = $null
             }
         }

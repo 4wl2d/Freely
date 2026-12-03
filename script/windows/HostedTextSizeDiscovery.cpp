@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace {
 
@@ -563,11 +564,11 @@ bool cached_name_matches(IUIAutomationElement* node, std::wstring_view expected)
     return matches;
 }
 
-bool hosted_control_in_child(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomationElement> element,
+bool control_in_settings_window(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomationElement> element,
         HWND frame, HWND child, DWORD settings_pid, Clock::time_point deadline) {
     for (unsigned depth = 0; depth < 24 && Clock::now() < deadline; ++depth) {
         UIA_HWND native = nullptr;
-        if (FAILED(element->get_CurrentNativeWindowHandle(&native)) || native == frame) {
+        if (FAILED(element->get_CurrentNativeWindowHandle(&native)) || (native == frame && frame != child)) {
             return false;
         }
         if (native) {
@@ -577,6 +578,11 @@ bool hosted_control_in_child(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomati
                 && GetWindowThreadProcessId(window, &pid)
                 && pid == settings_pid && GetAncestor(window, GA_ROOT) == frame) {
                 return true;
+            }
+            // A direct proof may cross windowless UIA nodes, but not a
+            // conflicting native HWND before reaching the original root.
+            if (frame == child) {
+                return false;
             }
         }
         ComPtr<IUIAutomationElement> parent;
@@ -595,7 +601,7 @@ struct TextSizeControls {
 };
 
 std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, DWORD settings_pid,
-        HWND hosted_child = nullptr, Clock::time_point deadline = Clock::time_point::max(),
+        HWND verified_content = nullptr, Clock::time_point deadline = Clock::time_point::max(),
         bool require_visible = true) {
     ComPtr<IUIAutomation2> automation;
     ComPtr<IUIAutomationElement> root;
@@ -611,11 +617,14 @@ std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, D
         || FAILED(automation->CreateCacheRequest(cache.GetAddressOf())) || !cache) {
         return std::nullopt;
     }
-    const bool hosted = root_pid != settings_pid;
+    const bool scoped = verified_content != nullptr;
+    if (!scoped && root_pid != settings_pid) {
+        return std::nullopt;
+    }
     ComPtr<IUIAutomationTreeWalker> walker;
-    if (hosted) {
+    if (scoped) {
         UIA_HWND actual = nullptr;
-        if (!hosted_child || FAILED(root->get_CurrentNativeWindowHandle(&actual)) || actual != window
+        if (FAILED(root->get_CurrentNativeWindowHandle(&actual)) || actual != window
             || FAILED(automation->get_RawViewWalker(walker.GetAddressOf())) || !walker
             || (require_visible && FAILED(cache->AddProperty(UIA_IsOffscreenPropertyId)))) {
             return std::nullopt;
@@ -658,8 +667,8 @@ std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, D
             return std::nullopt;
         }
         BOOL offscreen = TRUE;
-        if (hosted && ((require_visible && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen))
-            || !hosted_control_in_child(walker.Get(), node, window, hosted_child, settings_pid, deadline))) {
+        if (scoped && ((require_visible && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen))
+            || !control_in_settings_window(walker.Get(), node, window, verified_content, settings_pid, deadline))) {
             return std::nullopt;
         }
         const bool is_slider = control == UIA_SliderControlTypeId;
@@ -671,9 +680,9 @@ std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, D
         json += is_slider ? "{\"kind\":\"slider\",\"name\":\"Text size\""
                           : "{\"kind\":\"button\",\"name\":\"Apply\"";
         const auto property_json = [&](PROPERTYID property) {
-            return cached_json(node.Get(), property, !hosted);
+            return cached_json(node.Get(), property, !scoped);
         };
-        if (!hosted) {
+        if (!scoped) {
             json += ",\"automationId\":" + property_json(UIA_AutomationIdPropertyId);
         }
         json += ",\"enabled\":" + property_json(UIA_IsEnabledPropertyId);
@@ -861,6 +870,7 @@ struct LiveScaleEvidence {
     const char* status = "noOp";
     const char* reason = "liveScalePreflightIncomplete";
     bool hosted_frame_verified = false;
+    bool direct_original_verified = false;
     bool write_attempted = false;
     bool mutation_pending = false;
     bool restore_attempted = false;
@@ -874,6 +884,7 @@ bool write_live_scale_evidence(const std::wstring& path, const LiveScaleEvidence
     const std::string json = std::string("{\"schemaVersion\":1,\"status\":\"") + evidence.status
         + "\",\"reason\":\"" + evidence.reason + "\""
         + ",\"hostedFrameVerified\":" + json_bool(evidence.hosted_frame_verified)
+        + ",\"directOriginalVerified\":" + json_bool(evidence.direct_original_verified)
         + ",\"writeAttempted\":" + json_bool(evidence.write_attempted)
         + ",\"mutationPending\":" + json_bool(evidence.mutation_pending)
         + ",\"restoreAttempted\":" + json_bool(evidence.restore_attempted)
@@ -963,15 +974,67 @@ bool current_settings_control(IUIAutomationElement& element, DWORD pid, bool req
         && (!require_visible || (SUCCEEDED(element.get_CurrentIsOffscreen(&offscreen)) && !offscreen));
 }
 
-struct LiveSettingsScope {
+struct OriginalSettingsWindow {
+    HWND window;
+    DWORD thread;
+};
+
+bool original_settings_window_verified(const PackagedSettingsOwner& owner,
+        const OriginalSettingsWindow& original) {
+    if (!owner.verified()) {
+        return false;
+    }
+    const auto visible = visible_windows(owner.pid, true);
+    return visible.enumerated && visible.count == 1 && visible.window == original.window
+        && visible.thread == original.thread
+        && GetAncestor(original.window, GA_ROOT) == original.window
+        && exact_visible_window(owner.process, owner.pid, original.window, original.thread);
+}
+
+using LiveSettingsWindow = std::variant<OriginalSettingsWindow, HostedSettingsFrame>;
+
+struct LiveSettingsWindowSample {
+    std::optional<LiveSettingsWindow> window;
+    const char* reason = nullptr;
+};
+
+struct LiveSettingsRoute {
     const PackagedSettingsOwner& owner;
     const WindowSnapshot& preexisting;
-    const HostedSettingsFrame& frame;
+    const std::optional<OriginalSettingsWindow> original;
+
+    LiveSettingsWindowSample pin(Clock::time_point deadline) const {
+        if (!original) {
+            auto sample = wait_for_hosted_frame(owner, preexisting, deadline);
+            if (sample.frame) {
+                return {LiveSettingsWindow(std::move(*sample.frame))};
+            }
+            return {std::nullopt, sample.reason};
+        }
+        bool verified_once = false;
+        while (Clock::now() < deadline) {
+            const bool verified = original_settings_window_verified(owner, *original);
+            if (verified && verified_once) {
+                return {LiveSettingsWindow(*original)};
+            }
+            verified_once = verified;
+            Sleep(100);
+        }
+        return {std::nullopt, "directSettingsOriginalUnavailable"};
+    }
+};
+
+struct LiveSettingsScope {
+    const LiveSettingsRoute& route;
+    const LiveSettingsWindow& window;
     bool require_visible = true;
 
     bool verified() const {
-        const auto sample = sample_hosted_frame(owner, preexisting);
-        return sample.frame && frame.same_as(*sample.frame);
+        if (const auto* original = std::get_if<OriginalSettingsWindow>(&window)) {
+            return original_settings_window_verified(route.owner, *original);
+        }
+        const auto sample = sample_hosted_frame(route.owner, route.preexisting);
+        return sample.frame && std::get<HostedSettingsFrame>(window).same_as(*sample.frame);
     }
 
     std::optional<LiveControls> controls() const {
@@ -979,12 +1042,17 @@ struct LiveSettingsScope {
         if (!verified()) {
             return std::nullopt;
         }
-        const auto nodes = discover_controls(frame.window, frame.pid, owner.pid, frame.child,
-            deadline, require_visible);
+        const auto original = std::get_if<OriginalSettingsWindow>(&window);
+        const auto broker = std::get_if<HostedSettingsFrame>(&window);
+        const auto hwnd = original ? original->window : broker->window;
+        const auto content = original ? original->window : broker->child;
+        const auto settings_pid = route.owner.pid;
+        const auto nodes = discover_controls(hwnd, original ? settings_pid : broker->pid,
+            settings_pid, content, deadline, require_visible);
         LiveControls result;
         BOOL enabled = FALSE, read_only = TRUE;
-        if (!nodes || !current_settings_control(*nodes->slider.Get(), owner.pid, require_visible)
-            || !current_settings_control(*nodes->apply.Get(), owner.pid, require_visible)
+        if (!nodes || !current_settings_control(*nodes->slider.Get(), settings_pid, require_visible)
+            || !current_settings_control(*nodes->apply.Get(), settings_pid, require_visible)
             || FAILED(nodes->slider->get_CurrentIsEnabled(&enabled)) || !enabled
             || FAILED(nodes->slider->GetCurrentPatternAs(UIA_RangeValuePatternId,
                 IID_PPV_ARGS(result.range.GetAddressOf()))) || !result.range
@@ -1087,18 +1155,17 @@ std::optional<ScaleSample> wait_for_compact_scale(const CompactPanelPin& panel,
     return std::nullopt;
 }
 
-std::optional<HostedSettingsFrame> wait_for_settled_hosted_scale(const PackagedSettingsOwner& owner,
-        const WindowSnapshot& preexisting, UiSettings2& winrt, double percent, Clock::time_point deadline) {
+std::optional<LiveSettingsWindow> wait_for_settled_scale(const LiveSettingsRoute& route,
+        UiSettings2& winrt, double percent, Clock::time_point deadline) {
     while (Clock::now() < deadline) {
         if (read_text_scale(winrt) == percent / 100) {
-            auto pin = wait_for_hosted_frame(owner, preexisting,
-                std::min(deadline, Clock::now() + std::chrono::seconds(2)));
-            if (pin.frame) {
-                const LiveSettingsScope scope{owner, preexisting, *pin.frame, false};
+            auto pin = route.pin(std::min(deadline, Clock::now() + std::chrono::seconds(2)));
+            if (pin.window) {
+                const LiveSettingsScope scope{route, *pin.window, false};
                 if (settled_text_size(scope, winrt, percent)) {
                     Sleep(100);
                     if (Clock::now() < deadline && settled_text_size(scope, winrt, percent)) {
-                        return std::move(pin.frame);
+                        return std::move(pin.window);
                     }
                 }
             }
@@ -1108,15 +1175,14 @@ std::optional<HostedSettingsFrame> wait_for_settled_hosted_scale(const PackagedS
     return std::nullopt;
 }
 
-std::optional<HostedSettingsFrame> restore_text_size(const PackagedSettingsOwner& owner,
-        const WindowSnapshot& preexisting, UiSettings2& winrt, double original, Clock::time_point deadline) {
+std::optional<LiveSettingsWindow> restore_text_size(const LiveSettingsRoute& route,
+        UiSettings2& winrt, double original, Clock::time_point deadline) {
     for (unsigned attempt = 0; attempt < 2 && Clock::now() < deadline; ++attempt) {
-        const auto pin = wait_for_hosted_frame(owner, preexisting,
-            std::min(deadline, Clock::now() + std::chrono::seconds(3)));
-        if (pin.frame) {
+        const auto pin = route.pin(std::min(deadline, Clock::now() + std::chrono::seconds(3)));
+        if (pin.window) {
             // Larger text can push a control below the viewport. Only rollback
             // may write through an offscreen control with fully verified ancestry.
-            const LiveSettingsScope scope{owner, preexisting, *pin.frame, false};
+            const LiveSettingsScope scope{route, *pin.window, false};
             if (select_text_size(scope, original)
                 && apply_text_size(scope, winrt, original,
                     std::min(deadline, Clock::now() + std::chrono::seconds(3)))) {
@@ -1124,11 +1190,11 @@ std::optional<HostedSettingsFrame> restore_text_size(const PackagedSettingsOwner
             }
         }
     }
-    return wait_for_settled_hosted_scale(owner, preexisting, winrt, original, deadline);
+    return wait_for_settled_scale(route, winrt, original, deadline);
 }
 
 int observe_installed_text_scale(const LiveScaleRequest& request, const CompactPanelPin& panel,
-        const PackagedSettingsOwner& owner, const WindowSnapshot& preexisting) {
+        const LiveSettingsRoute& route) {
     LiveScaleEvidence evidence;
     WinRtApartment apartment;
     PerMonitorDpi dpi_context;
@@ -1141,13 +1207,14 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
         evidence.reason = "winRtTextScaleUnavailable";
         return finish_live_scale(request, evidence);
     }
-    const auto pinned = wait_for_hosted_frame(owner, preexisting, Clock::now() + std::chrono::seconds(3));
-    if (!pinned.frame) {
+    const auto pinned = route.pin(Clock::now() + std::chrono::seconds(3));
+    if (!pinned.window) {
         evidence.reason = pinned.reason;
         return finish_live_scale(request, evidence);
     }
-    const LiveSettingsScope scope{owner, preexisting, *pinned.frame};
-    evidence.hosted_frame_verified = true;
+    const LiveSettingsScope scope{route, *pinned.window};
+    evidence.hosted_frame_verified = !route.original;
+    evidence.direct_original_verified = route.original.has_value();
     evidence.baseline = wait_for_compact_scale(panel, scope, *winrt.Get(), 100,
         Clock::now() + std::chrono::seconds(5));
     if (!evidence.baseline) {
@@ -1172,12 +1239,12 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
             || !apply_text_size(scope, *winrt.Get(), 200, Clock::now() + std::chrono::seconds(6))) {
             scale_failure = "scaleApplyUnconfirmed";
         } else {
-            const auto scaled_pin = wait_for_settled_hosted_scale(owner, preexisting, *winrt.Get(), 200,
+            const auto scaled_pin = wait_for_settled_scale(route, *winrt.Get(), 200,
                 Clock::now() + std::chrono::seconds(8));
             if (!scaled_pin) {
                 scale_failure = "appliedTextSizeUnverified";
             } else {
-                const LiveSettingsScope scaled_scope{owner, preexisting, *scaled_pin, false};
+                const LiveSettingsScope scaled_scope{route, *scaled_pin, false};
                 evidence.scaled = wait_for_compact_scale(panel, scaled_scope, *winrt.Get(), 200,
                     Clock::now() + std::chrono::seconds(8), &baseline);
                 if (!evidence.scaled) {
@@ -1200,10 +1267,10 @@ int observe_installed_text_scale(const LiveScaleRequest& request, const CompactP
     // only within the still-held Settings process, independently of the panel.
     evidence.restore_attempted = true;
     try {
-        const auto restore_pin = restore_text_size(owner, preexisting, *winrt.Get(), original,
+        const auto restore_pin = restore_text_size(route, *winrt.Get(), original,
             Clock::now() + std::chrono::seconds(18));
         if (restore_pin) {
-            const LiveSettingsScope restore_scope{owner, preexisting, *restore_pin, false};
+            const LiveSettingsScope restore_scope{route, *restore_pin, false};
             evidence.restore_verified = true;
             evidence.restored = wait_for_compact_scale(panel, restore_scope, *winrt.Get(), original,
                 Clock::now() + std::chrono::seconds(6), &baseline);
@@ -1380,17 +1447,26 @@ int wmain(int argc, wchar_t** argv) {
     if (automation_ready) {
         CoUninitialize();
     }
+    if (request && panel && navigated && window == original_window
+        && (!navigation_issue || std::string_view(navigation_issue) == "postNavigationOriginalWindowStillVisible")) {
+        // A URI may keep using the original Settings HWND. Never adopt the
+        // different HWND observed during an unsuccessful re-pin.
+        const LiveSettingsRoute route{packaged_owner, prelaunch_windows,
+            OriginalSettingsWindow{original_window, original_thread}};
+        return observe_installed_text_scale(*request, *panel, route);
+    }
     if (navigation_issue) {
         if (packaged && navigated && std::string_view(navigation_issue) == "postNavigationWindowUnavailable") {
             if (request && panel) {
-                return observe_installed_text_scale(*request, *panel, packaged_owner, prelaunch_windows);
+                const LiveSettingsRoute route{packaged_owner, prelaunch_windows, std::nullopt};
+                return observe_installed_text_scale(*request, *panel, route);
             }
             return observe_hosted_frame(checks, packaged_owner, prelaunch_windows);
         }
         return no_op(navigation_issue);
     }
     if (request) {
-        return no_op(navigated ? "liveScaleRequiresVerifiedHostedFrame" : "settingsNavigationUnavailable");
+        return no_op(navigated ? "liveScaleRequiresVerifiedSettingsWindow" : "settingsNavigationUnavailable");
     }
     if (packaged && !packaged_owner.verified()) {
         return report(checks, "noOp", navigated ? "postNavigationProcessUnverified" : "settingsOwnershipUnverified");
