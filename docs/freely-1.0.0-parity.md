@@ -186,6 +186,8 @@ On `52b9c6f`, macOS 15 and 26 started Freely from the mounted ad hoc packages. B
 
 On `9da8336` the macOS 26 retry completed the native matrix. Both mounted macOS packages passed the Russian welcome and retained the 200% frame across relaunch. Both hosted Windows packages passed unsigned upgrade and installed interaction. Their verified installer and provenance digests were used to start the separate four-hour ONNX replay. [Package, window and dispatch evidence](../Benchmarks/results/hosted-native-packages-9da8336.json) · [ONNX replay](https://github.com/4wl2d/Freely/actions/runs/46997993588)
 
+All four hosted jobs passed on `cf18d65`. Both mounted macOS packages displayed the Russian welcome and retained the English 200% frame across relaunch. Both Windows packages passed unsigned upgrade, first frame, repaint and session teardown at the runner's system settings. Live Windows text scaling remains a client acceptance check. [Verified package and window receipts](../Benchmarks/results/hosted-native-packages-cf18d65.json)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
