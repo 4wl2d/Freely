@@ -2926,7 +2926,6 @@ impl SetupWindow {
                 })??;
                 runtime
                     .spawn_blocking(move || {
-                        use std::io::Write as _;
                         let directory = DesktopSettingsStore::default_directory().context(save_failed)?;
                         if freely_storage::export_destination_is_managed(&directory, &path)
                             .context(save_failed)?
@@ -2940,13 +2939,8 @@ impl SetupWindow {
                                 }
                             }
                         }
-                        let mut file = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(path)
+                        freely_desktop::export_file::publish_new_file(&path, text.as_bytes())
                             .context(save_failed)?;
-                        file.write_all(text.as_bytes()).context(save_failed)?;
-                        file.sync_all().context(save_failed)?;
                         Ok::<_, anyhow::Error>(())
                     })
                     .await

@@ -5,11 +5,12 @@ use super::view::Style;
 use super::SetupWindow;
 use freely_app::SessionStatusSlice;
 use freely_core::{SessionPhase, SourceStatus};
+use freely_desktop::export_file::publish_new_file;
 use freely_diag::{DiagnosticReport, DiagnosticValue, FREELY_LOG};
 use freely_storage::{export_destination_is_managed, DesktopSettingsStore};
 use gpui::{div, prelude::*, Context, Div, FontWeight, Window};
 use std::collections::BTreeMap;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
 
 #[derive(Clone, Copy, Default)]
@@ -206,19 +207,10 @@ struct WindowsDiagnosticReport {
 }
 
 fn publish_report(path: &Path, bytes: &[u8]) -> Result<(), ExportFailure> {
-    let parent = path.parent().ok_or(ExportFailure::Save)?;
-    let mut staging = tempfile::NamedTempFile::new_in(parent).map_err(|_| ExportFailure::Save)?;
-    staging
-        .write_all(bytes)
-        .and_then(|()| staging.as_file().sync_all())
-        .map_err(|_| ExportFailure::Save)?;
-    staging
-        .persist_noclobber(path)
-        .map(|_| ())
-        .map_err(|error| match error.error.kind() {
-            io::ErrorKind::AlreadyExists => ExportFailure::DestinationExists,
-            _ => ExportFailure::Save,
-        })
+    publish_new_file(path, bytes).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => ExportFailure::DestinationExists,
+        _ => ExportFailure::Save,
+    })
 }
 
 pub(super) fn render(

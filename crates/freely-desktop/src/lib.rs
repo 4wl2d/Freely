@@ -4,6 +4,9 @@ pub mod chatgpt_plan;
 pub mod cloud_speech;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod custom_answer;
+#[cfg(any(target_os = "windows", test))]
+#[doc(hidden)]
+pub mod export_file;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod grok_build;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
