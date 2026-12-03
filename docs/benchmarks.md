@@ -453,6 +453,14 @@ original worker and still reported 26.50 and 20.08 seconds dropped. Both ARM64
 runs also dropped audio. These are four observations from separate hosted
 guests. All four missed the loss threshold. [Diagnostic results and hashes](../Benchmarks/results/windows-onnx-short-diagnostic-a5f4cc9.json)
 
+The `f52d16d` diagnostics compared default ONNX decoding to the optional
+encoder crop. All four runs received 18,000 frames per source and recorded
+loss at the two-second queue limit. The default ARM64 run lost 26.56 and
+26.08 seconds across its two tracks. The crop ARM64 run lost 1.62 and 2.86
+seconds. The separate x64 guests recorded 198.84 and 199.66 seconds lost in
+default mode and 101.78 and 102.92 seconds with the crop. No run met the
+zero-loss gate. [Exact-source replay measurements](../Benchmarks/results/windows-onnx-short-diagnostic-f52d16d.json)
+
 A separate Apple M5 Max diagnostic ran the pinned Parakeet encoder with ONNX
 Runtime 1.24.4 on two frozen AMI tracks. Cropping the zero mel tail after the
 same preprocessor kept the valid encoder length in all 16 pairs. At 0.32 seconds
