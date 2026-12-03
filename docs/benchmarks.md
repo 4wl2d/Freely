@@ -495,6 +495,14 @@ appeared in the matching decode of each case after adding 1.22–3.28 seconds
 of input from the same starting frame. The test checks token presence in
 decoder hypotheses. [Fixed-tail receipt](../Benchmarks/results/macos-parakeet-prefix-window-3dba2e1.json)
 
+On December 3, a paired replay on `20e303a` compared 160 ms and 80 ms on the
+same 60-second excerpt, using a fresh Core ML worker each time. Among the same
+159 of 181 matched words on the system-audio track, p95 at coordinator
+acceptance moved from 1.838 s to 1.811 s and the maximum rose from 3.443 s to
+3.707 s. The experiment ran 536 system-audio decodes, up from 308. Both runs
+accepted all 3,050 input frames per track. The single paired replay supports
+keeping the current 160 ms interval. [Aggregate timing and input digests](../Benchmarks/results/macos-parakeet-partial-cadence-ami-20e303a.json)
+
 The standalone macOS CPU Whisper Small q5_1 worker decoded all 12 requests
 for those six prefix pairs. The expected token appeared in one early window
 and four later windows. The earlier Parakeet replay found it in zero early
