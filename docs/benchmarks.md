@@ -269,8 +269,8 @@ Inspect `compositor.mov` frame by frame and match the frame's movie presentation
 
 #### Time an isolated Preview window on macOS
 
-Use the same preflight and recorder for a single-window diagnostic. Start the
-packaged Preview with the private fixture run ID, verified model cache and
+Use the same preflight and recorder for a single-window diagnostic. In an
+unlocked QA login, start the packaged Preview with the private fixture run ID, verified model cache and
 synthetic PCM environment from the Preview fixture procedure. Put
 `synthetic-pcm` inside the private run directory. Get the live panel PID from
 the scoped launcher status and the current window ID from an owned-window
