@@ -1,4 +1,4 @@
-use freely_stt::tdt::SAMPLE_RATE;
+use freely_stt::tdt::{MAX_MODEL_SAMPLES, SAMPLE_RATE};
 use freely_stt::SpeechDecodeIntent;
 use serde::Serialize;
 use std::time::Duration;
@@ -10,7 +10,7 @@ const UPPER_SAMPLES: [usize; 5] = [
     3 * SAMPLE_RATE,
     6 * SAMPLE_RATE,
     10 * SAMPLE_RATE,
-    15 * SAMPLE_RATE,
+    MAX_MODEL_SAMPLES,
 ];
 
 #[derive(Default)]
@@ -218,7 +218,7 @@ mod tests {
         for _ in 0..MAX_SAMPLED_REQUESTS + 2 {
             observer.record(
                 SpeechDecodeIntent::Final,
-                240_000,
+                MAX_MODEL_SAMPLES,
                 Duration::ZERO,
                 Some(0.0),
             );
