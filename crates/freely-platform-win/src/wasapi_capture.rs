@@ -424,7 +424,7 @@ mod native {
     ) -> Result<OwnedHandle, AudioCaptureError> {
         let expected = config
             .expected_image
-            .as_deref()
+            .as_ref()
             .ok_or(AudioCaptureError::NoApplication)?;
         let raw = OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -443,10 +443,7 @@ mod native {
         )
         .map_err(|_| AudioCaptureError::NoApplication)?;
         let image = OsString::from_wide(&buffer[..length as usize]);
-        if !Path::new(&image)
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
-        {
+        if !expected.matches(Path::new(&image)) {
             return Err(AudioCaptureError::NoApplication);
         }
         Ok(handle)

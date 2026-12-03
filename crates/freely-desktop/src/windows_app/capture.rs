@@ -2,7 +2,7 @@ use freely_app::{AudioCaptureBackend, SystemAudioSelection};
 use freely_audio::{AudioCaptureError, AudioIngress};
 use freely_platform_win::wasapi_capture::{WasapiCaptureStream, WinAudioDevice};
 use freely_platform_win::wasapi_loopback::{
-    all_system_excluding_self, native::enumerate_processes, resolve_process_tree_root,
+    all_system_excluding_self, native::enumerate_processes, resolve_process_tree_root_for_image,
     ParentProcessExclusion, WasapiLoopbackError,
 };
 use std::collections::HashSet;
@@ -139,16 +139,14 @@ impl AudioCaptureBackend for NativeCapture {
                 SystemAudioSelection::Application { bundle_id } => {
                     // The shared settings field carries the selected Windows executable path.
                     let selected = Path::new(&bundle_id);
-                    let name = selected_executable_name(selected)?;
                     let processes = enumerate_processes().map_err(loopback_error)?;
-                    let config = resolve_process_tree_root(&processes, name, own_pid)
-                        .map_err(loopback_error)?;
                     // Keep a handle to the selected process across validation and the
                     // native adapter acquiring its own monitored process handle.
-                    let (_process, image) = process_image(config.target_pid)?;
-                    if !image.as_os_str().eq_ignore_ascii_case(selected.as_os_str()) {
-                        return Err(AudioCaptureError::NoApplication);
-                    }
+                    let (config, _process) =
+                        resolve_process_tree_root_for_image(&processes, selected, own_pid, |pid| {
+                            process_image(pid).ok()
+                        })
+                        .map_err(loopback_error)?;
                     WasapiCaptureStream::start_process_loopback(config, ingress)
                 }
             }
@@ -229,34 +227,37 @@ fn enumerate_applications() -> Result<Vec<WinAudioApplication>, AudioCaptureErro
     }
     let processes = enumerate_processes().map_err(loopback_error)?;
     let own_pid = std::process::id();
-    let mut names = HashSet::new();
+    let mut paths = HashSet::new();
     let mut applications = Vec::new();
     for candidate in processes
         .iter()
         .filter(|process| visible.contains(&process.pid))
     {
-        if !names.insert(candidate.exe_name.to_ascii_lowercase()) {
+        let Ok((_process, image)) = process_image(candidate.pid) else {
+            continue;
+        };
+        let Ok(name) = selected_executable_name(&image) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(&candidate.exe_name) {
             continue;
         }
-        let Ok(root) = resolve_process_tree_root(&processes, &candidate.exe_name, own_pid) else {
+        let Ok(id) = image.into_os_string().into_string() else {
             continue;
         };
-        let Ok((_process, image)) = process_image(root.target_pid) else {
-            continue;
-        };
-        if image
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&candidate.exe_name))
+        if paths.insert(id.to_ascii_lowercase())
+            && resolve_process_tree_root_for_image(&processes, Path::new(&id), own_pid, |pid| {
+                process_image(pid).ok()
+            })
+            .is_ok()
         {
-            if let Ok(id) = image.into_os_string().into_string() {
-                applications.push(WinAudioApplication {
-                    id,
-                    name: candidate.exe_name.clone(),
-                });
-            }
+            applications.push(WinAudioApplication {
+                id,
+                name: candidate.exe_name.clone(),
+            });
         }
     }
-    applications.sort_by(|left, right| left.name.cmp(&right.name));
+    applications.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
     Ok(applications)
 }
 

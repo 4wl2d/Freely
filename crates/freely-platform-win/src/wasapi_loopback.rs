@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Windows WASAPI Process Loopback activation mode matching Windows 10 20348+ / Windows 11.
@@ -16,7 +18,26 @@ pub struct LoopbackActivationConfig {
     pub target_pid: u32,
     pub mode: ProcessLoopbackMode,
     #[serde(skip)]
-    pub(crate) expected_image: Option<String>,
+    pub(crate) expected_image: Option<ExpectedProcessImage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpectedProcessImage {
+    FileName(String),
+    FullPath(PathBuf),
+}
+
+impl ExpectedProcessImage {
+    pub(crate) fn matches(&self, image: &Path) -> bool {
+        match self {
+            Self::FileName(expected) => image
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(expected)),
+            Self::FullPath(expected) => {
+                image.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
+            }
+        }
+    }
 }
 
 impl LoopbackActivationConfig {
@@ -74,27 +95,80 @@ pub fn resolve_process_tree_root(
         return Err(WasapiLoopbackError::TargetNotRunning(needle.to_string()));
     }
 
-    let matching: Vec<&WinProcessInfo> = processes
+    let matching = processes
         .iter()
         .filter(|p| p.pid != 0 && p.pid != own_pid && p.exe_name.eq_ignore_ascii_case(needle))
+        .map(|p| (p, ()))
         .collect();
 
-    // An audio helper usually has a same-image parent within the selected application tree.
-    let matching_pids: std::collections::HashSet<u32> = matching.iter().map(|p| p.pid).collect();
-    let mut roots = matching
-        .iter()
-        .filter(|p| !matching_pids.contains(&p.parent_pid));
-    let root = roots
-        .next()
-        .ok_or_else(|| WasapiLoopbackError::TargetNotRunning(needle.to_string()))?;
-    if roots.next().is_some() {
-        return Err(WasapiLoopbackError::AmbiguousTarget);
-    }
+    let (root, ()) = unique_tree_root(matching, needle)?;
     Ok(LoopbackActivationConfig {
         target_pid: root.pid,
         mode: ProcessLoopbackMode::IncludeTargetProcessTree,
-        expected_image: Some(root.exe_name.clone()),
+        expected_image: Some(ExpectedProcessImage::FileName(root.exe_name.clone())),
     })
+}
+
+/// Verifies the full image path before counting the roots of a selected application.
+/// The caller retains the returned process handle until the capture worker pins the target.
+pub fn resolve_process_tree_root_for_image<T>(
+    processes: &[WinProcessInfo],
+    selected: &Path,
+    own_pid: u32,
+    mut open_image: impl FnMut(u32) -> Option<(T, PathBuf)>,
+) -> Result<(LoopbackActivationConfig, T), WasapiLoopbackError> {
+    let name = selected
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|_| selected.is_absolute())
+        .ok_or(WasapiLoopbackError::InvalidScope)?;
+    let expected = ExpectedProcessImage::FullPath(selected.to_path_buf());
+    let mut matching = Vec::new();
+    for process in processes
+        .iter()
+        .filter(|process| process.pid != 0 && process.exe_name.eq_ignore_ascii_case(name))
+    {
+        if process.pid == own_pid {
+            return Err(WasapiLoopbackError::InvalidScope);
+        }
+        let (handle, image) = open_image(process.pid).ok_or(WasapiLoopbackError::InvalidScope)?;
+        if !image
+            .file_name()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+        {
+            return Err(WasapiLoopbackError::InvalidScope);
+        }
+        if expected.matches(&image) {
+            matching.push((process, handle));
+        }
+    }
+    let (root, handle) = unique_tree_root(matching, name)?;
+    Ok((
+        LoopbackActivationConfig {
+            target_pid: root.pid,
+            mode: ProcessLoopbackMode::IncludeTargetProcessTree,
+            expected_image: Some(expected),
+        },
+        handle,
+    ))
+}
+
+fn unique_tree_root<'a, T>(
+    matching: Vec<(&'a WinProcessInfo, T)>,
+    label: &str,
+) -> Result<(&'a WinProcessInfo, T), WasapiLoopbackError> {
+    // An audio helper usually has a same-image parent within the selected application tree.
+    let matching_pids: HashSet<u32> = matching.iter().map(|(process, _)| process.pid).collect();
+    let mut roots = matching
+        .into_iter()
+        .filter(|(process, _)| !matching_pids.contains(&process.parent_pid));
+    let root = roots
+        .next()
+        .ok_or_else(|| WasapiLoopbackError::TargetNotRunning(label.to_string()))?;
+    if roots.next().is_some() {
+        return Err(WasapiLoopbackError::AmbiguousTarget);
+    }
+    Ok(root)
 }
 
 pub fn all_system_excluding_self(own_pid: u32) -> LoopbackActivationConfig {
@@ -411,7 +485,10 @@ mod tests {
         let cfg = resolve_process_tree_root(&procs, "chrome.exe", 999).unwrap();
         assert_eq!(cfg.target_pid, 200);
         assert_eq!(cfg.mode, ProcessLoopbackMode::IncludeTargetProcessTree);
-        assert_eq!(cfg.expected_image.as_deref(), Some("chrome.exe"));
+        assert_eq!(
+            cfg.expected_image,
+            Some(ExpectedProcessImage::FileName("chrome.exe".into()))
+        );
 
         let err = resolve_process_tree_root(&procs, "Zoom.exe", 999).unwrap_err();
         assert!(matches!(err, WasapiLoopbackError::TargetNotRunning(_)));
@@ -434,6 +511,74 @@ mod tests {
         config.mode = ProcessLoopbackMode::IncludeTargetProcessTree;
         assert!(!config.is_valid_for(999));
         assert!(!config.is_valid_for(200));
+    }
+
+    fn meeting_process(pid: u32, parent_pid: u32) -> WinProcessInfo {
+        WinProcessInfo {
+            pid,
+            parent_pid,
+            exe_name: "meeting.exe".into(),
+        }
+    }
+
+    fn meeting_image(directory: &str) -> PathBuf {
+        let base = if cfg!(windows) { r"C:\" } else { "/" };
+        Path::new(base).join(directory).join("meeting.exe")
+    }
+
+    #[test]
+    fn exact_path_resolves_the_root_when_other_directories_share_the_executable_name() {
+        let processes = [
+            meeting_process(200, 100),
+            meeting_process(201, 200),
+            meeting_process(300, 100),
+            meeting_process(301, 300),
+        ];
+        let selected = meeting_image("authorized");
+        let other = meeting_image("unrelated");
+        assert!(matches!(
+            resolve_process_tree_root(&processes, "meeting.exe", 999),
+            Err(WasapiLoopbackError::AmbiguousTarget)
+        ));
+        let (config, handle) =
+            resolve_process_tree_root_for_image(&processes, &selected, 999, |pid| {
+                Some((pid, if pid < 300 { &selected } else { &other }.clone()))
+            })
+            .unwrap();
+        assert_eq!(config.target_pid, 200);
+        assert_eq!(handle, 200);
+        assert_eq!(config.mode, ProcessLoopbackMode::IncludeTargetProcessTree);
+        let expected = config.expected_image.unwrap();
+        assert!(expected.matches(&selected));
+        assert!(!expected.matches(&other));
+    }
+
+    #[test]
+    fn multiple_roots_of_the_exact_image_remain_ambiguous() {
+        let processes = [
+            meeting_process(200, 100),
+            meeting_process(300, 100),
+            meeting_process(301, 300),
+        ];
+        let selected = meeting_image("authorized");
+        let other = meeting_image("unrelated");
+        // Process 301 belongs to the selected image even though its same-name parent does not.
+        let error = resolve_process_tree_root_for_image(&processes, &selected, 999, |pid| {
+            Some((pid, if pid == 300 { &other } else { &selected }.clone()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, WasapiLoopbackError::AmbiguousTarget));
+    }
+
+    #[test]
+    fn unreadable_identity_cannot_disambiguate_an_application() {
+        let processes = [meeting_process(200, 100), meeting_process(300, 100)];
+        let selected = meeting_image("authorized");
+        let error = resolve_process_tree_root_for_image(&processes, &selected, 999, |pid| {
+            (pid == 200).then(|| (pid, selected.clone()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, WasapiLoopbackError::InvalidScope));
     }
 
     #[test]
