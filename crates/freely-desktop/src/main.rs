@@ -2,6 +2,9 @@
 
 #[cfg(target_os = "windows")]
 #[path = "bin/phase2_soak/replay.rs"]
+mod speech_replay;
+#[cfg(target_os = "windows")]
+#[path = "bin/phase2_soak/quality.rs"]
 mod speech_soak;
 #[cfg(target_os = "windows")]
 mod windows_app;
