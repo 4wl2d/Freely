@@ -544,13 +544,14 @@ impl ProcessEngine {
         cancel: &AtomicBool,
         intent: SpeechDecodeIntent,
     ) -> Result<SpeechHypothesis, SttError> {
-        self.transcribe_inner(samples, cancel, true)
+        self.transcribe_inner(samples, cancel, intent, true)
     }
 
     fn transcribe_inner(
         &self,
         samples: &[f32],
         cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
         allow_worker_start: bool,
     ) -> Result<SpeechHypothesis, SttError> {
         let cancelled = || cancel.load(Ordering::Acquire);
@@ -686,7 +687,8 @@ impl OrtProcessEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
-        self.0.transcribe_inner(samples, cancel, false)
+        self.0
+            .transcribe_inner(samples, cancel, SpeechDecodeIntent::Final, false)
     }
 
     /// Retains a short incident history for the explicitly opted-in speech replay.
