@@ -88,9 +88,18 @@ if ! command -v cmake >/dev/null || ! xcrun --find notarytool >/dev/null 2>&1; t
   printf '%s\n' 'The signing host needs Xcode with notarytool and CMake on PATH.' >&2
   missing=true
 fi
-if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+if ! rust_toolchain="$(python3 -c 'import tomllib; from pathlib import Path
+print(tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])' 2>/dev/null)"; then
   printf '%s\n' 'The signing host needs Python 3.11 or newer for provenance and SBOM generation.' >&2
   missing=true
+else
+  export RUSTUP_AUTO_INSTALL=0
+  if ! rust_version="$(rustc --version --verbose)" ||
+    ! grep -qxF "release: $rust_toolchain" <<< "$rust_version" ||
+    ! grep -qxF "host: $freely_macos_target" <<< "$rust_version"; then
+    printf 'Use the reviewed Rust %s toolchain for %s.\n' "$rust_toolchain" "$freely_macos_target" >&2
+    missing=true
+  fi
 fi
 [[ "$missing" == false ]] || exit 1
 

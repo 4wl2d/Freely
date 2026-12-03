@@ -14,7 +14,7 @@ The [native Windows 11 x64 QA setup](freely-1.0-windows-release.md#provision-a-n
 
 ## Build signed candidates
 
-- For macOS ARM64, run the following from the approved clean checkout with Xcode, CMake, Python 3.11 or newer, Developer ID Application and the notarization profile configured. The entry point checks the reviewed Git revision and tree before calling the package builder. The builder builds the CPU Whisper engine, signs the helpers and app, notarizes and staples the disk image, verifies the mounted app and checks Gatekeeper. The entry point generates provenance and an SBOM for the stapled DMG before moving the complete candidate into a new output directory outside the checkout or under an ignored directory such as `dist/`.
+- For macOS ARM64, run the following from the approved clean checkout with the pinned native Rust toolchain, Xcode, CMake, Python 3.11 or newer, Developer ID Application and the notarization profile configured. The entry point checks the reviewed Git revision and tree before calling the package builder. The builder builds the CPU Whisper engine, signs the helpers and app, notarizes and staples the disk image, verifies the mounted app and checks Gatekeeper. The entry point generates provenance and an SBOM for the stapled DMG before moving the complete candidate into a new output directory outside the checkout or under an ignored directory such as `dist/`.
 
 ~~~sh
 kb run project-script -- script-script-build-signed-macos-release \
