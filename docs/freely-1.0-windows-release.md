@@ -473,6 +473,12 @@ hosted Windows 11 ARM64 guest. Dispatch the reviewed branch with only
 `windows_application_loopback_fixture` enabled. The guest must still obtain a
 real render endpoint and capture the two test tones.
 
+The `f21a31c` hosted ARM64 attempt stopped during endpoint discovery with
+`0x80070490` (`Element not found`). The job reached the native test but never
+started either synthetic renderer. The capture-isolation and reopen checks
+still require a Windows desktop with a working render endpoint.
+[Native job](https://github.com/4wl2d/Freely/actions/runs/47047942422/job/144052314408)
+
 Repeat with only the microphone enabled while an application plays a distinct
 test tone. Verify that the session reports only the microphone as active and
 the system-audio stream stays stopped through Pause and Resume.
