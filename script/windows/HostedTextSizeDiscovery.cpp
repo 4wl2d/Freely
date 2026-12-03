@@ -728,7 +728,10 @@ int observe_hosted_frame(LaunchChecks& checks, const PackagedSettingsOwner& owne
         return report(checks, "noOp", "hostedFrameAutomationUnavailable");
     }
     const auto& frame = *pinned.frame;
-    const auto controls = discover_controls(frame.window, frame.pid, owner.pid, frame.child);
+    std::optional<std::string> evidence;
+    if (auto controls = discover_controls(frame.window, frame.pid, owner.pid, frame.child)) {
+        evidence = std::move(controls->evidence);
+    }
     CoUninitialize();
     const auto after = sample_hosted_frame(owner, preexisting);
     if (!after.frame || !frame.same_as(*after.frame)) {
@@ -736,7 +739,7 @@ int observe_hosted_frame(LaunchChecks& checks, const PackagedSettingsOwner& owne
     }
     checks.hosted_frame_verified = true;
     // Reclaiming the verified broker frame is the disposable VM's responsibility.
-    return controls ? report(checks, "observed", "none", "notAttempted", controls->evidence)
+    return evidence ? report(checks, "observed", "none", "notAttempted", *evidence)
                     : report(checks, "noOp", "hostedFrameControlsUnavailableOrAmbiguous");
 }
 
