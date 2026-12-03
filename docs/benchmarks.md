@@ -186,6 +186,12 @@ the crop run after process cleanup is verified. The report tracks processing
 and transcript coverage. Accuracy and quality parity require separate
 validation.
 
+For a partial-only experiment, enable `windows_onnx_crop_partial_actual_mel`
+with the short diagnostic. The worker crops the first encoder pass of partial
+decodes. Final windows and recovery passes use padded inputs. The receipt
+records the worker mode. Compare loss, first visible text and final WER before
+choosing any release default.
+
 These receipts measure two-source headless replay and Windows working-set
 growth. Physical capture, full-meeting teardown and signed native client
 acceptance have separate release gates.
