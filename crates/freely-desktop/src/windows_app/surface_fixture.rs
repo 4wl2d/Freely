@@ -233,7 +233,7 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
     });
     LiveMeeting {
         compact_text_scale_before_show: None,
-        local_whisper_model: None,
+        local_speech_model: None,
         meeting: Meeting::surface_fixture(),
         status: SessionStatusSlice {
             session_id: Some(Uuid::from_u128(9)),

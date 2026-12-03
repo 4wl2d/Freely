@@ -551,7 +551,7 @@ struct LiveMeeting {
     answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
     screen_control: screen_context::ScreenControls,
-    local_whisper_model: Option<DesktopLocalSpeechModel>,
+    local_speech_model: Option<DesktopLocalSpeechModel>,
     cloud_speech_active: bool,
     cloud_speech_revoked: bool,
     cloud_speech_revocation_pending: bool,
@@ -716,6 +716,43 @@ fn same_speech_selection(expected: &DesktopSettings, committed: &DesktopSettings
         && (committed.cloud_speech.is_some() || expected.local_speech == committed.local_speech)
 }
 
+fn selected_local_speech_model(settings: &DesktopSettings) -> Option<&DesktopLocalSpeechModel> {
+    settings
+        .cloud_speech
+        .is_none()
+        .then_some(&settings.local_speech)
+}
+
+fn failed_start_before_capture(status: &SessionStatusSlice) -> bool {
+    status.session_id.is_some()
+        && status.phase == SessionPhase::Recovering
+        && !status.capture_started
+        && !status.system_paused
+        && AudioSource::ALL.iter().all(|source| {
+            matches!(
+                status.sources.get(source),
+                Some(SourceStatus::Stopped | SourceStatus::Failed(_))
+            )
+        })
+        && status
+            .sources
+            .values()
+            .any(|status| matches!(status, SourceStatus::Failed(_)))
+}
+
+fn is_current_ready_local_model(
+    started_model: &DesktopLocalSpeechModel,
+    model: &LocalModelPreparation,
+    settings: &DesktopSettings,
+    store: &DesktopSettingsStore,
+) -> bool {
+    selected_local_speech_model(settings) == Some(started_model)
+        && model.is_ready_for(started_model)
+        && store.read_with_revision().is_ok_and(|(saved, revision)| {
+            revision.is_some() && selected_local_speech_model(&saved) == Some(started_model)
+        })
+}
+
 fn can_choose_whisper_language(settings: &DesktopSettings) -> bool {
     freely_desktop::local_speech::WHISPER_ENGINE_LINKED
         && settings.cloud_speech.is_none()
@@ -791,6 +828,96 @@ fn same_grok_build_selection(expected: &DesktopSettings, committed: &DesktopSett
     expected.grok_build_answer == committed.grok_build_answer
         && (committed.grok_build_answer.is_none()
             || expected.preferences.ai == committed.preferences.ai)
+}
+
+#[cfg(test)]
+mod local_start_recovery_tests {
+    use super::*;
+    use freely_core::{AppError, AppErrorCategory, AppErrorDomain};
+    use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+
+    #[test]
+    fn recovery_requires_a_settled_failed_start_without_acknowledged_capture() {
+        let failure = SourceStatus::Failed(AppError::new(
+            AppErrorDomain::Audio,
+            AppErrorCategory::Unavailable,
+            "Audio could not start.",
+            "source_unavailable",
+        ));
+        let status = SessionStatusSlice {
+            session_id: Some(Uuid::new_v4()),
+            phase: SessionPhase::Recovering,
+            sources: [
+                (AudioSource::LocalUser, failure.clone()),
+                (AudioSource::SystemAudio, SourceStatus::Stopped),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(failed_start_before_capture(&status));
+        assert!(!failed_start_before_capture(&SessionStatusSlice {
+            capture_started: true,
+            ..status.clone()
+        }));
+        assert!(!failed_start_before_capture(&SessionStatusSlice {
+            session_id: None,
+            ..status.clone()
+        }));
+        assert!(!failed_start_before_capture(&SessionStatusSlice {
+            phase: SessionPhase::Stopping,
+            ..status.clone()
+        }));
+        let mut unsettled = status;
+        unsettled
+            .sources
+            .insert(AudioSource::SystemAudio, SourceStatus::Preparing);
+        assert!(!failed_start_before_capture(&unsettled));
+        unsettled.sources.insert(AudioSource::SystemAudio, failure);
+        assert!(failed_start_before_capture(&unsettled));
+        unsettled.system_paused = true;
+        assert!(!failed_start_before_capture(&unsettled));
+        unsettled.system_paused = false;
+        unsettled.sources.remove(&AudioSource::SystemAudio);
+        assert!(!failed_start_before_capture(&unsettled));
+    }
+
+    #[test]
+    fn recovery_rechecks_only_the_ready_local_model_still_committed_after_end() {
+        let root = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(root.path());
+        let settings = DesktopSettings::default();
+        let started = &settings.local_speech;
+        let mut model = LocalModelPreparation::new(started.clone(), root.path());
+        model.state = ModelState::Ready;
+        let is_current = |model: &LocalModelPreparation, settings: &DesktopSettings| {
+            is_current_ready_local_model(started, model, settings, &store)
+        };
+
+        assert!(!is_current(&model, &settings));
+        store.open_writer().unwrap().save(&settings).unwrap();
+        assert!(is_current(&model, &settings));
+
+        let mut changed = settings.clone();
+        changed.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        assert!(!is_current(&model, &changed));
+        store.open_writer().unwrap().save(&changed).unwrap();
+        assert!(!is_current(&model, &settings));
+
+        let mut cloud = settings.clone();
+        cloud.cloud_speech = Some(CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "nova-3".into(),
+        ));
+        store.open_writer().unwrap().save(&cloud).unwrap();
+        assert!(!is_current(&model, &settings));
+
+        store.open_writer().unwrap().save(&settings).unwrap();
+        model.state = ModelState::Checking;
+        assert!(!is_current(&model, &settings));
+    }
 }
 
 #[cfg(test)]
@@ -1536,7 +1663,7 @@ impl SetupWindow {
 
     fn next_whisper_language(&self) -> Option<(Uuid, &DesktopLocalSpeechModel, &str)> {
         let (desktop, live) = self.meeting_for_next_preferences()?;
-        let model = live.local_whisper_model.as_ref()?;
+        let model = live.local_speech_model.as_ref()?;
         if self.pending_plan_start.is_some()
             || self.speech_consent.is_some()
             || !desktop.pending_settings.is_idle()
@@ -2196,8 +2323,7 @@ impl SetupWindow {
         });
         desktop.meeting = Some(LiveMeeting {
             meeting,
-            local_whisper_model: can_choose_whisper_language(&desktop.settings)
-                .then(|| desktop.settings.local_speech.clone()),
+            local_speech_model: selected_local_speech_model(&desktop.settings).cloned(),
             cloud_speech_active,
             cloud_speech_revoked: false,
             cloud_speech_revocation_pending: false,
@@ -2395,12 +2521,17 @@ impl SetupWindow {
         let Some(mut active) = desktop.meeting.take() else {
             return;
         };
+        let status = active.meeting.slices().subscribe_session_status();
+        let failed_start_model = active
+            .local_speech_model
+            .as_ref()
+            .filter(|_| failed_start_before_capture(&status.borrow()))
+            .cloned();
         let deadline = active.meeting.begin_end(&desktop.runtime);
         self.context_settings = None;
         self.hint_shortcut_editor = None;
         // A queued status update can lose its view owner when End removes the
         // meeting. Read the source's sticky acknowledgment after stop as well.
-        let status = active.meeting.slices().subscribe_session_status();
         if status.borrow().capture_started {
             self.meeting_context_draft = None;
         }
@@ -2457,16 +2588,35 @@ impl SetupWindow {
                         owner.note_meeting_ended();
                     }
                 }
+                // A failed audio start does not identify the cause. Verify the
+                // exact local installation after clean retirement to classify it.
+                let recheck_model = result.is_ok()
+                    && !capture_started
+                    && desktop.meeting.is_none()
+                    && desktop.close_after_stop.is_none()
+                    && failed_start_model.as_ref().is_some_and(|model| {
+                        is_current_ready_local_model(
+                            model,
+                            &desktop.local_model,
+                            &desktop.settings,
+                            &desktop.settings_store,
+                        )
+                    });
                 desktop.stopping = result
                     .as_ref()
                     .is_err_and(|error| error.is::<session::isolated::UnconfirmedRetirement>());
                 desktop.error = result.err().map(|error| error.to_string());
-                cx.notify();
-                if desktop.stopping {
+                let close = if desktop.stopping {
                     None
                 } else {
                     desktop.close_after_stop.take()
+                };
+                if recheck_model {
+                    this.prepare_model(false, cx);
+                } else {
+                    cx.notify();
                 }
+                close
             });
             if let Ok(Some(handle)) = close {
                 let _ = this.update(cx, |this, cx| {
