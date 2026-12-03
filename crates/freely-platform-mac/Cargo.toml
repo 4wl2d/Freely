@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 whisper-local = ["freely-stt/whisper"]
+speech-benchmark = []
 
 [dependencies]
 freely-audio = { path = "../freely-audio" }

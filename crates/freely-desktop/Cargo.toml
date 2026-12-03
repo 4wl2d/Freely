@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-ami-product-benchmark = ["freely-app/speech-benchmark"]
+ami-product-benchmark = ["freely-app/speech-benchmark", "freely-platform-mac/speech-benchmark"]
 whisper-local = [
     "freely-stt/whisper",
     "freely-platform-mac/whisper-local",

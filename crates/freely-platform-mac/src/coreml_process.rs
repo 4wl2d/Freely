@@ -312,15 +312,38 @@ impl DecodeIpcError {
     }
 }
 
-impl WorkerProcess {
-    fn spawn(executable: &Path, model_dir: &Path, backend: &WorkerBackend) -> io::Result<Self> {
-        let executable = executable.canonicalize()?;
-        if executable != std::env::current_exe()?.canonicalize()? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "local speech worker must be the current executable",
-            ));
+enum WorkerExecutable {
+    Current(PathBuf),
+    #[cfg(feature = "speech-benchmark")]
+    PackagedBenchmark(PathBuf),
+}
+
+impl WorkerExecutable {
+    fn resolve(&self) -> io::Result<PathBuf> {
+        match self {
+            Self::Current(path) => {
+                let executable = path.canonicalize()?;
+                if executable != std::env::current_exe()?.canonicalize()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "local speech worker must be the current executable",
+                    ));
+                }
+                Ok(executable)
+            }
+            #[cfg(feature = "speech-benchmark")]
+            Self::PackagedBenchmark(path) => path.canonicalize(),
         }
+    }
+}
+
+impl WorkerProcess {
+    fn spawn(
+        executable: &WorkerExecutable,
+        model_dir: &Path,
+        backend: &WorkerBackend,
+    ) -> io::Result<Self> {
+        let executable = executable.resolve()?;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(POLL_INTERVAL))?;
         parent.set_write_timeout(Some(POLL_INTERVAL))?;
@@ -428,7 +451,7 @@ impl Drop for WorkerProcess {
 /// Ending the worker releases the model and its native allocations on session stop.
 pub struct MacSpeechProcessEngine {
     model_dir: PathBuf,
-    executable: PathBuf,
+    executable: WorkerExecutable,
     backend: WorkerBackend,
     worker: Mutex<Option<WorkerProcess>>,
     pid: AtomicU32,
@@ -491,7 +514,17 @@ impl MacSpeechProcessEngine {
     pub fn new(model_dir: impl AsRef<Path>, executable: impl AsRef<Path>) -> Self {
         Self::with_backend(
             model_dir.as_ref(),
-            executable.as_ref(),
+            WorkerExecutable::Current(executable.as_ref().to_owned()),
+            WorkerBackend::CoreMl,
+        )
+    }
+
+    /// Use a separately verified package's headless worker in an offline benchmark.
+    #[cfg(feature = "speech-benchmark")]
+    pub fn new_packaged_benchmark(model_dir: &Path, executable: PathBuf) -> Self {
+        Self::with_backend(
+            model_dir,
+            WorkerExecutable::PackagedBenchmark(executable),
             WorkerBackend::CoreMl,
         )
     }
@@ -506,7 +539,7 @@ impl MacSpeechProcessEngine {
         validate_whisper_path(model_dir)?;
         Ok(Self::with_backend(
             model_dir,
-            executable,
+            WorkerExecutable::Current(executable.to_owned()),
             WorkerBackend::Whisper {
                 model_id: model.manifest().id.clone(),
                 language: normalize_whisper_language(language)?,
@@ -514,10 +547,14 @@ impl MacSpeechProcessEngine {
         ))
     }
 
-    fn with_backend(model_dir: &Path, executable: &Path, backend: WorkerBackend) -> Self {
+    fn with_backend(
+        model_dir: &Path,
+        executable: WorkerExecutable,
+        backend: WorkerBackend,
+    ) -> Self {
         Self {
             model_dir: model_dir.to_owned(),
-            executable: executable.to_owned(),
+            executable,
             backend,
             worker: Mutex::new(None),
             pid: AtomicU32::new(0),

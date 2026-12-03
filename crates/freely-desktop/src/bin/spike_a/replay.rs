@@ -1,5 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use freely_audio::SpeechWindow;
+#[cfg(feature = "ami-product-benchmark")]
+use freely_platform_mac::CoreMlProcessEngine;
 use freely_platform_mac::{current_process_memory, CoreMlTdtEngine, ProcessMemorySnapshot};
 use freely_stt::tdt::{MAX_MODEL_SAMPLES, SAMPLE_RATE};
 use freely_stt::{
@@ -11,6 +13,7 @@ use serde_json::json;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::mem::size_of;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,6 +30,8 @@ const DECODE_STEP: usize = SAMPLE_RATE * 32 / 100;
 const DENSE_SECONDS: usize = 1_200;
 const HELDOUT_SECONDS: usize = 300;
 const ENGINE: &str = "coreml-direct-tdt-v3";
+#[cfg(feature = "ami-product-benchmark")]
+const PROCESS_ENGINE: &str = "coreml-process-tdt-v3";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,6 +297,7 @@ fn dense_replay(
 
 struct EndpointTrack {
     source: SttSource,
+    engine: &'static str,
     window: SpeechWindow,
     frames: usize,
     last_decode_end: usize,
@@ -304,9 +310,10 @@ struct EndpointTrack {
 }
 
 impl EndpointTrack {
-    fn new(source: SttSource, window: SpeechWindow) -> Self {
+    fn new(source: SttSource, window: SpeechWindow, engine: &'static str) -> Self {
         Self {
             source,
+            engine,
             window,
             frames: 0,
             last_decode_end: 0,
@@ -371,7 +378,7 @@ impl EndpointTrack {
         let end = (self.frames * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
         if let Some(hypothesis) = &hypothesis {
             let mut row = json!({
-                "event": "partial", "engine": ENGINE, "source": source, "sourceEnd": end,
+                "event": "partial", "engine": self.engine, "source": source, "sourceEnd": end,
                 "inferenceSeconds": hypothesis.processing_ms / 1_000.0, "backlogSeconds": 0.0,
                 "text": hypothesis.text,
             });
@@ -389,7 +396,7 @@ impl EndpointTrack {
                 .map_or("", |hypothesis| &hypothesis.text);
             let start = self.window.start_time();
             let mut row = json!({
-                "event": "final", "engine": ENGINE, "source": source, "sourceEnd": end,
+                "event": "final", "engine": self.engine, "source": source, "sourceEnd": end,
                 "windowStart": start, "reason": reason, "decoded": hypothesis.is_some(),
                 "text": text,
             });
@@ -430,7 +437,7 @@ impl EndpointTrack {
                         .windows(tail.len())
                         .any(|window| window == tail);
                 let mut row = json!({
-                    "event": "questionFinal", "engine": ENGINE, "source": source,
+                    "event": "questionFinal", "engine": self.engine, "source": source,
                     "sourceEnd": end, "windowStart": start, "questionEnd": question_end,
                     "questionReference": question.text, "recognizedTail": recognized,
                 });
@@ -464,6 +471,7 @@ fn heldout_replay(
     worker: &SingleModelWorker,
     peaks: &mut Peaks,
     paced_dir: Option<&Path>,
+    engine: &'static str,
 ) -> Result<()> {
     let load = |source| {
         load_fixtures(
@@ -473,8 +481,12 @@ fn heldout_replay(
             HELDOUT_SECONDS,
         )
     };
-    let mut local = EndpointTrack::new(SttSource::LocalUser, SpeechWindow::local_default());
-    let mut remote = EndpointTrack::new(SttSource::SystemAudio, SpeechWindow::system_default());
+    let mut local = EndpointTrack::new(SttSource::LocalUser, SpeechWindow::local_default(), engine);
+    let mut remote = EndpointTrack::new(
+        SttSource::SystemAudio,
+        SpeechWindow::system_default(),
+        engine,
+    );
     let local_fixtures = load(local.source)?;
     let remote_fixtures = load(remote.source)?;
     if let Some(directory) = paced_dir {
@@ -530,7 +542,7 @@ fn heldout_replay(
         emit(
             output,
             json!({
-                "event": "end", "engine": ENGINE, "source": source_name(track.source), "paced": paced_dir.is_some(),
+                "event": "end", "engine": track.engine, "source": source_name(track.source), "paced": paced_dir.is_some(),
                 "audioSeconds": HELDOUT_SECONDS, "frames20ms": track.frames,
                 "vadCPUSeconds": track.vad_seconds, "reference": reference,
                 "annotatedQuestionCount": track.questions.len(),
@@ -593,7 +605,7 @@ fn checked_memory() -> Result<ProcessMemorySnapshot> {
 pub(super) fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(operation) = args.next() else {
-        bail!("usage: spike_a_stt verify-model [MODEL_DIR] | (ami, ami-heldout, or ami-heldout-paced) AMI_CACHE RESULT_DIR [MODEL_DIR] | probe-unload PCM VMMAP_LOG [MODEL_DIR]");
+        bail!("usage: spike_a_stt verify-model [MODEL_DIR] | (ami, ami-heldout, or ami-heldout-paced) AMI_CACHE RESULT_DIR [MODEL_DIR] | ami-heldout AMI_CACHE RESULT_DIR MODEL_DIR --packaged-worker EXECUTABLE | probe-unload PCM VMMAP_LOG [MODEL_DIR]");
     };
     if operation == "verify-model" {
         let model_dir = model_path(args.next())?;
@@ -615,13 +627,34 @@ pub(super) fn run() -> Result<()> {
     let corpus: PathBuf = args.next().context("missing AMI_CACHE")?.into();
     let result: PathBuf = args.next().context("missing RESULT_DIR")?.into();
     let model_dir = model_path(args.next())?;
+    let packaged_worker: Option<PathBuf> = match args.next() {
+        #[cfg(feature = "ami-product-benchmark")]
+        Some(arg) if operation == "ami-heldout" && arg == "--packaged-worker" => {
+            let path = PathBuf::from(args.next().context("missing packaged worker executable")?);
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "packaged worker must be an absolute path to a file"
+            );
+            let manifest = ModelManifest::from_json_bytes(MODEL_MANIFEST)?;
+            ModelInstaller::verify_directory(&model_dir, &manifest, &AtomicBool::new(false))?;
+            Some(path)
+        }
+        None => None,
+        Some(_) => bail!("unexpected argument"),
+    };
     ensure!(args.next().is_none(), "unexpected argument");
     fs::create_dir_all(&result)?;
-    let file = if paced {
+    let file = if paced || packaged_worker.is_some() {
+        let name = if paced {
+            "paced-heldout.jsonl"
+        } else {
+            "heldout.jsonl"
+        };
         File::options()
             .write(true)
             .create_new(true)
-            .open(result.join("paced-heldout.jsonl"))?
+            .mode(0o600)
+            .open(result.join(name))?
     } else {
         File::create(result.join("heldout.jsonl"))?
     };
@@ -631,10 +664,20 @@ pub(super) fn run() -> Result<()> {
         started: AtomicUsize::new(0),
         active: AtomicBool::new(false),
     });
-    let worker = SingleModelWorker::new(engine.clone());
+    let (backend, engine_name): (Arc<dyn SpeechEngine>, _) = match packaged_worker {
+        #[cfg(feature = "ami-product-benchmark")]
+        Some(executable) => (
+            Arc::new(CoreMlProcessEngine::new_packaged_benchmark(
+                &model_dir, executable,
+            )),
+            PROCESS_ENGINE,
+        ),
+        _ => (engine.clone(), ENGINE),
+    };
+    let worker = SingleModelWorker::new(backend.clone());
     let baseline = checked_memory()?;
     let start = Instant::now();
-    engine.ensure_loaded()?;
+    backend.ensure_loaded()?;
     let load_seconds = start.elapsed().as_secs_f64();
     let after_load = checked_memory()?;
     let mut peaks = Peaks::new();
@@ -645,6 +688,7 @@ pub(super) fn run() -> Result<()> {
             &worker,
             &mut peaks,
             paced.then_some(result.as_path()),
+            engine_name,
         )?;
         heldout.flush()?;
         return Ok(());
@@ -667,6 +711,7 @@ pub(super) fn run() -> Result<()> {
         &worker,
         &mut peaks,
         None,
+        ENGINE,
     )?;
     heldout.flush()?;
     let cancellation_attempts = cancellation(&engine, &worker, &cancel_pcm)?;
