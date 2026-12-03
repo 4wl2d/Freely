@@ -49,6 +49,10 @@ const CANCEL_GRACE: Duration = Duration::from_millis(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Debug, thiserror::Error)]
+#[error("speech worker deadline elapsed")]
+struct WorkerDeadlineElapsed;
+
 struct PipeBridge {
     requests: Option<SyncSender<Request>>,
     replies: Receiver<io::Result<Reply>>,
@@ -104,7 +108,7 @@ impl PipeBridge {
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "speech worker deadline elapsed",
+                    WorkerDeadlineElapsed,
                 ));
             }
             match self.replies.recv_timeout(remaining.min(POLL_INTERVAL)) {
@@ -227,11 +231,21 @@ fn is_pipe_disconnect(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn decode_transport_error(error: io::Error, cancelled_or_stopping: bool) -> SttError {
+fn decode_transport_error(
+    error: io::Error,
+    cancelled_or_stopping: bool,
+    recover_onnx_deadline: bool,
+) -> SttError {
     if cancelled_or_stopping {
         SttError::Cancelled
     } else if is_pipe_disconnect(&error) {
         SttError::WorkerDisconnected
+    } else if recover_onnx_deadline
+        && error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<WorkerDeadlineElapsed>())
+    {
+        SttError::WorkerTimedOut
     } else {
         SttError::InferenceFailed(error.to_string())
     }
@@ -344,17 +358,27 @@ impl WorkerProcess {
             stopping,
         )
     }
+
+    fn stop(&mut self) -> bool {
+        let Some(mut bridge) = self.bridge.take() else {
+            return false;
+        };
+        bridge.disconnect();
+        if !self.child.stop() {
+            return false;
+        }
+        let pipes_joined = bridge.join();
+        if !pipes_joined {
+            tracing::warn!("speech worker pipes did not close after process termination");
+        }
+        pipes_joined
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
-        if let Some(mut bridge) = self.bridge.take() {
-            bridge.disconnect();
-            if self.child.stop() && !bridge.join() {
-                tracing::warn!("speech worker pipes did not close after process termination");
-            }
-        }
+        self.stop();
     }
 }
 
@@ -392,9 +416,10 @@ impl ProcessEngine {
         self.unloads.load(Ordering::Acquire) != 0
     }
 
-    fn remove_worker(&self, worker: &mut Option<WorkerProcess>) {
-        drop(worker.take());
+    fn remove_worker(&self, worker: &mut Option<WorkerProcess>) -> bool {
+        let stopped = worker.take().is_some_and(|mut worker| worker.stop());
         self.pid.store(0, Ordering::Release);
+        stopped
     }
 
     fn record_incident(
@@ -515,8 +540,17 @@ impl ProcessEngine {
                 if !cancelled() && !stopping() {
                     self.record_incident(active, WorkerPhase::Decode, transport_reason(&error));
                 }
-                self.remove_worker(&mut worker);
-                Err(decode_transport_error(error, cancelled() || stopping()))
+                let stopped = self.remove_worker(&mut worker);
+                let recover_onnx_deadline = stopped
+                    && matches!(
+                        &self.backend,
+                        WorkerBackend::Ort | WorkerBackend::OrtWithoutIntraOpSpinning
+                    );
+                Err(decode_transport_error(
+                    error,
+                    cancelled() || stopping(),
+                    recover_onnx_deadline,
+                ))
             }
         }
     }

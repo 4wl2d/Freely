@@ -116,23 +116,50 @@ fn closed_reply_pipe_is_a_recoverable_worker_disconnect() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     assert!(matches!(
-        decode_transport_error(error, false),
+        decode_transport_error(error, false, false),
         SttError::WorkerDisconnected
     ));
     assert!(bridge.join());
 }
 
 #[test]
-fn deadline_and_corrupt_reply_are_fatal_and_cancellation_takes_precedence() {
+fn unconfirmed_deadline_and_corrupt_reply_are_fatal() {
+    assert!(matches!(
+        decode_transport_error(
+            io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
+            false,
+            false,
+        ),
+        SttError::InferenceFailed(_)
+    ));
     for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
         assert!(matches!(
-            decode_transport_error(kind.into(), false),
+            decode_transport_error(kind.into(), false, true),
             SttError::InferenceFailed(_)
         ));
     }
     assert!(matches!(
-        decode_transport_error(io::ErrorKind::BrokenPipe.into(), true),
+        decode_transport_error(
+            io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
+            true,
+            true,
+        ),
         SttError::Cancelled
+    ));
+}
+
+#[test]
+fn an_elapsed_onnx_decode_is_recoverable_after_confirmed_worker_cleanup() {
+    let (reply_read, reply_write) = pipe().unwrap();
+    let (_request_read, request_write) = pipe().unwrap();
+    let bridge = PipeBridge::start(reply_read, request_write).unwrap();
+    let error = decode(&bridge, 1, &[1.0], Duration::ZERO, || false, || false).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    drop(reply_write);
+    assert!(bridge.join());
+    assert!(matches!(
+        decode_transport_error(error, false, true),
+        SttError::WorkerTimedOut
     ));
 }
 

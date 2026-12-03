@@ -603,10 +603,14 @@ impl SourcePipeline {
                     "Local transcription failed. Resume this source to reload its decoder."
                         .to_string(),
                 );
-                let failure = if matches!(err, PipelineError::Stt(SttError::WorkerDisconnected)) {
-                    ClassifiedFailure::SpeechWorkerDisconnected
-                } else {
-                    ClassifiedFailure::AudioConfiguration
+                let failure = match err {
+                    PipelineError::Stt(SttError::WorkerDisconnected) => {
+                        ClassifiedFailure::SpeechWorkerDisconnected
+                    }
+                    PipelineError::Stt(SttError::WorkerTimedOut) => {
+                        ClassifiedFailure::SpeechWorkerTimedOut
+                    }
+                    _ => ClassifiedFailure::AudioConfiguration,
                 };
                 self.record_decode_failure(DiagnosticLevel::Error, failure);
                 let end = self.elapsed();
@@ -705,14 +709,18 @@ impl SourcePipeline {
                 *recovering_worker = false;
                 hypothesis
             }
-            Err(SttError::WorkerDisconnected) if !*recovering_worker => {
+            Err(error @ (SttError::WorkerDisconnected | SttError::WorkerTimedOut))
+                if !*recovering_worker =>
+            {
                 // The shared worker may need a cold start. Discard this failed window
                 // and let the next new audio window use the normal worker admission.
                 *recovering_worker = true;
-                self.record_decode_failure(
-                    DiagnosticLevel::Warning,
-                    ClassifiedFailure::SpeechWorkerDisconnected,
-                );
+                let failure = if matches!(error, SttError::WorkerTimedOut) {
+                    ClassifiedFailure::SpeechWorkerTimedOut
+                } else {
+                    ClassifiedFailure::SpeechWorkerDisconnected
+                };
+                self.record_decode_failure(DiagnosticLevel::Warning, failure);
                 if *revision > 0 {
                     on_event(TranscriptEvent::Retract {
                         id: segment_id,

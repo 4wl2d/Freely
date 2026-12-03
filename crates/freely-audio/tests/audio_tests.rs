@@ -482,6 +482,29 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
 
 #[tokio::test]
 async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio() {
+    assert_recovery_then_terminal_loss(
+        SttError::WorkerDisconnected,
+        SttError::WorkerDisconnected,
+        SttError::WorkerDisconnected,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn worker_deadline_discards_the_window_and_shares_the_recovery_limit() {
+    assert_recovery_then_terminal_loss(
+        SttError::WorkerTimedOut,
+        SttError::WorkerDisconnected,
+        SttError::WorkerTimedOut,
+    )
+    .await;
+}
+
+async fn assert_recovery_then_terminal_loss(
+    first_loss: SttError,
+    second_loss: SttError,
+    terminal_loss: SttError,
+) {
     let origin = monotonic_uptime_seconds() - 100.0;
     let ingress = Arc::new(AudioIngress::default());
     let pipeline = Arc::new(SourcePipeline::new(
@@ -490,10 +513,10 @@ async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio(
         Arc::clone(&ingress),
         Arc::new(ScriptedTranscriber(Mutex::new(VecDeque::from([
             Ok("before"),
-            Err(SttError::WorkerDisconnected),
+            Err(first_loss),
             Ok("after"),
-            Err(SttError::WorkerDisconnected),
-            Err(SttError::WorkerDisconnected),
+            Err(second_loss),
+            Err(terminal_loss),
         ])))),
         origin,
         None,
@@ -515,7 +538,7 @@ async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio(
 
     offer(0);
     let TranscriptEvent::Upsert(partial) = next_decode_event(&mut received).await else {
-        panic!("expected partial before disconnect");
+        panic!("expected partial before worker loss");
     };
     offer(1);
     assert!(matches!(
@@ -541,7 +564,7 @@ async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio(
     assert!((resumed.start_time - 1.0).abs() < 0.00001);
     assert_eq!(pipeline.snapshot().received_frames, 75);
 
-    // A successful decode permits another recovery. A disconnect on its next
+    // A successful decode permits another recovery. A failure on its next
     // decode, with no intervening result, stops the source via the usual path.
     offer(3);
     assert!(matches!(
