@@ -18,6 +18,10 @@ on:
         description: Verify and restore live 200% Text size on installed Freely on a disposable ARM64 client
         type: boolean
         default: false
+      windows_application_loopback_fixture:
+        description: Play and isolate synthetic application audio on the hosted Windows 11 ARM64 client
+        type: boolean
+        default: false
       windows_onnx_soak:
         description: Run the four-hour hosted Windows ONNX component checks
         type: boolean
@@ -65,7 +69,7 @@ permissions:
 
 concurrency:
   # An explicit check of one commit must leave other manually selected revisions running.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_short_quality && ((inputs.windows_onnx_short_diagnostic || inputs.windows_onnx_no_intra_spinning || inputs.windows_onnx_crop_actual_mel || inputs.windows_onnx_crop_partial_actual_mel || inputs.windows_onnx_crop_pair) && '-windows-onnx-invalid-short-quality' || '-windows-onnx-short-quality') || inputs.windows_onnx_crop_partial_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && !inputs.windows_onnx_crop_pair && '-windows-onnx-diagnostic-crop-partial-actual-mel' || '-windows-onnx-invalid-partial-crop') || inputs.windows_onnx_crop_pair && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && '-windows-onnx-diagnostic-crop-pair' || '-windows-onnx-invalid-crop-pair') || inputs.windows_onnx_crop_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-crop-actual-mel' || '-windows-onnx-invalid-crop') || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_short_quality && ((inputs.windows_onnx_short_diagnostic || inputs.windows_onnx_no_intra_spinning || inputs.windows_onnx_crop_actual_mel || inputs.windows_onnx_crop_partial_actual_mel || inputs.windows_onnx_crop_pair) && '-windows-onnx-invalid-short-quality' || '-windows-onnx-short-quality') || inputs.windows_onnx_crop_partial_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && !inputs.windows_onnx_crop_pair && '-windows-onnx-diagnostic-crop-partial-actual-mel' || '-windows-onnx-invalid-partial-crop') || inputs.windows_onnx_crop_pair && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && '-windows-onnx-diagnostic-crop-pair' || '-windows-onnx-invalid-crop-pair') || inputs.windows_onnx_crop_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-crop-actual-mel' || '-windows-onnx-invalid-crop') || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}${{ inputs.windows_application_loopback_fixture && '-windows-application-loopback' || '' }}
   cancel-in-progress: ${{ !inputs.windows_installed_text_size }}
 
 jobs:
@@ -192,6 +196,17 @@ jobs:
 
       - name: Test complete Rust workspace
         run: cargo test --workspace --locked --features freely-desktop/whisper-local
+
+      - name: Test native Windows application audio isolation and reopen
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.windows_application_loopback_fixture &&
+          matrix.runner == 'windows-11-arm' && runner.environment == 'github-hosted' && github.event.repository.private == false
+        timeout-minutes: 5
+        env:
+          FREELY_RUN_NATIVE_WASAPI_FIXTURE: '1'
+        run: >-
+          cargo test --locked -p freely-desktop --bin freely-desktop --features freely-desktop/whisper-local
+          -- --ignored --exact windows_app::capture::application_loopback_tests::application_loopback_reopens_exact_path --nocapture
 
       - name: Test native Windows credential storage with synthetic items
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'

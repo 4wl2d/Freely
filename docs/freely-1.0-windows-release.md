@@ -468,6 +468,11 @@ Use the installed meeting check above for microphone continuity.
 cmd.exe /d /c "set FREELY_RUN_NATIVE_WASAPI_FIXTURE=1&& cargo test --locked -p freely-desktop --bin freely-desktop -- --ignored --exact windows_app::capture::application_loopback_tests::application_loopback_reopens_exact_path --nocapture"
 ```
 
+The **Rust desktop** workflow offers the same component test on the public
+hosted Windows 11 ARM64 guest. Dispatch the reviewed branch with only
+`windows_application_loopback_fixture` enabled. The guest must still obtain a
+real render endpoint and capture the two test tones.
+
 Repeat with only the microphone enabled while an application plays a distinct
 test tone. Verify that the session reports only the microphone as active and
 the system-audio stream stays stopped through Pause and Resume.
