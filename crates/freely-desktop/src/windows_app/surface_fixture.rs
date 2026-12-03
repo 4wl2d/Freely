@@ -298,7 +298,7 @@ fn inspect_answer_name(hwnd: HWND, expected: &str) -> Result<()> {
                     if let Ok(node) = root.FindFirst(TreeScope_Descendants, &condition) {
                         ensure!(
                             node.CurrentProcessId()? as u32 == pid
-                                && node.CurrentName()?.to_string() == expected,
+                                && node.CurrentName()? == expected,
                             "Synthetic UIA text node failed its identity check"
                         );
                         return Ok(());
