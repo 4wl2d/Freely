@@ -112,7 +112,12 @@ def wait_for_runtime_inventory(read_inventory, wait_seconds):
         if remaining <= 0:
             break
         attempts += 1
-        inventory, selected = read_inventory(attempts, min(10, remaining))
+        try:
+            inventory, selected = read_inventory(attempts, min(10, remaining))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() < deadline:
+                raise
+            break
     return inventory, selected, initial, attempts, round((time.monotonic() - started) * 1000)
 
 
@@ -380,7 +385,9 @@ print("available" if metal.MTLCreateSystemDefaultDevice() else "unavailable")
             require(daemon_process.poll() is None, "owned daemon stopped while discovering the pinned engine")
             label = f"runtime-list-{attempt:02}"
             log_command(label, [installed_lms, "runtime", "ls"], timeout=timeout)
-            return runtime_inventory(work / f"{label}.log")
+            observation = runtime_inventory(work / f"{label}.log")
+            discovery["inventory"] = observation[0]
+            return observation
 
         metal_unavailable = discovery["appleMetalDevice"] == "unavailable"
         inventory, selected, initial, attempts, elapsed_ms = wait_for_runtime_inventory(
