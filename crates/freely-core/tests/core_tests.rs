@@ -1647,6 +1647,59 @@ fn selected_context_and_prior_suggestions_keep_trust_provenance() {
 }
 
 #[test]
+fn clarify_keeps_recent_decisions_and_open_questions_under_transcript_budget() {
+    let resolution = "Finance approved the Thursday launch.";
+    let open_question = "Which team will own rollback?";
+    let mut segments = (0..12)
+        .map(|index| {
+            let text = format!(
+                "Earlier item {index:02}: We should suggest questions to clarify about release approval. {}",
+                "The team reviewed the earlier agenda. ".repeat(12),
+            );
+            seg(&text)
+        })
+        .collect::<Vec<_>>();
+    segments.extend([seg(resolution), seg(open_question)]);
+    for (index, segment) in segments.iter_mut().enumerate() {
+        segment.sequence = index as u64 + 1;
+        segment.start_time = index as f64 * 3.0;
+        segment.end_time = segment.start_time + 1.0;
+    }
+    let turns = TurnBuilder::build_default(&segments, 50.0);
+    let configuration = ContextConfiguration {
+        task: ContextTask::Clarify,
+        ..Default::default()
+    };
+    let result = ContextBuilder::build(
+        SessionId::new(),
+        SessionEpoch::new(1),
+        1,
+        QuestionState::manual("Suggest questions I can ask to clarify."),
+        &turns,
+        None,
+        &[],
+        &[],
+        false,
+        &configuration,
+    )
+    .unwrap();
+
+    assert!(result
+        .limitations
+        .iter()
+        .any(|note| note.contains("Some verbatim conversation was omitted")));
+    let resolution_index = result
+        .user_context
+        .find(resolution)
+        .expect("Clarify should include the recent decision");
+    let question_index = result
+        .user_context
+        .find(open_question)
+        .expect("Clarify should include the newest open question");
+    assert!(resolution_index < question_index);
+}
+
+#[test]
 fn gaps_and_offline_compaction_are_visible_in_request() {
     let gap = AudioDiscontinuity {
         source: AudioSource::LocalUser,

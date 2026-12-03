@@ -505,14 +505,18 @@ impl ContextBuilder {
                             .is_none_or(|period| period.contains(turn.start_time, turn.end_time)))
             })
             .map(|(index, turn)| {
-                let normalized = IntentHeuristics::material_text(&turn.text);
-                matches.clear();
-                matches.extend(
-                    normalized
-                        .split(' ')
-                        .filter_map(|word| terms.get(word).copied()),
-                );
-                let mut score = (index as f64) + (matches.len() as f64) * 5.0;
+                let mut score = index as f64;
+                // Clarify's action label describes the output. Rank its transcript by recency.
+                if task != ContextTask::Clarify {
+                    let normalized = IntentHeuristics::material_text(&turn.text);
+                    matches.clear();
+                    matches.extend(
+                        normalized
+                            .split(' ')
+                            .filter_map(|word| terms.get(word).copied()),
+                    );
+                    score += (matches.len() as f64) * 5.0;
+                }
                 if question.supporting_turn_ids.contains(&turn.id) {
                     score += 1_000_000.0;
                 }
