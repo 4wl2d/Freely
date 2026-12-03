@@ -1,9 +1,13 @@
+#[cfg(any(target_os = "windows", test))]
+mod incidents;
 #[cfg(target_os = "windows")]
 mod job;
 mod protocol;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 mod whisper;
 
+#[cfg(target_os = "windows")]
+pub use incidents::OrtWorkerIncidents;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG};
 
@@ -11,6 +15,8 @@ pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG}
 use crate::OrtInt8TdtEngine;
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+#[cfg(target_os = "windows")]
+use incidents::{IncidentObserver, WorkerPhase, WorkerReason};
 #[cfg(target_os = "windows")]
 use job::JobChild;
 #[cfg(target_os = "windows")]
@@ -209,17 +215,35 @@ fn decode(
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_pipe_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn decode_transport_error(error: io::Error, cancelled_or_stopping: bool) -> SttError {
     if cancelled_or_stopping {
-        return SttError::Cancelled;
+        SttError::Cancelled
+    } else if is_pipe_disconnect(&error) {
+        SttError::WorkerDisconnected
+    } else {
+        SttError::InferenceFailed(error.to_string())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn transport_reason(error: &io::Error) -> WorkerReason {
     match error.kind() {
-        io::ErrorKind::UnexpectedEof
-        | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::ConnectionAborted
-        | io::ErrorKind::NotConnected => SttError::WorkerDisconnected,
-        _ => SttError::InferenceFailed(error.to_string()),
+        io::ErrorKind::TimedOut => WorkerReason::Deadline,
+        io::ErrorKind::InvalidData => WorkerReason::InvalidReply,
+        _ if is_pipe_disconnect(error) => WorkerReason::PipeDisconnected,
+        _ => WorkerReason::OtherTransport,
     }
 }
 
@@ -340,6 +364,7 @@ struct ProcessEngine {
     executable: PathBuf,
     backend: WorkerBackend,
     worker: Mutex<Option<WorkerProcess>>,
+    observer: Option<Mutex<IncidentObserver>>,
     pid: AtomicU32,
     unloads: AtomicUsize,
 }
@@ -352,6 +377,7 @@ impl ProcessEngine {
             executable: executable.to_path_buf(),
             backend,
             worker: Mutex::new(None),
+            observer: None,
             pid: AtomicU32::new(0),
             unloads: AtomicUsize::new(0),
         }
@@ -371,6 +397,24 @@ impl ProcessEngine {
         self.pid.store(0, Ordering::Release);
     }
 
+    fn record_incident(
+        &self,
+        worker: &mut WorkerProcess,
+        phase: WorkerPhase,
+        reason: WorkerReason,
+    ) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let child = &mut worker.child.child;
+        let exit_code = child
+            .try_wait()
+            .ok()
+            .flatten()
+            .and_then(|status| status.code());
+        observer.lock().record(phase, reason, child.id(), exit_code);
+    }
+
     fn ensure_worker(
         &self,
         worker: &mut Option<WorkerProcess>,
@@ -379,20 +423,24 @@ impl ProcessEngine {
         if aborted() {
             return Err(SttError::Cancelled);
         }
-        if worker.as_mut().is_some_and(WorkerProcess::alive) {
-            return Ok(());
+        if let Some(active) = worker.as_mut() {
+            if active.alive() {
+                return Ok(());
+            }
+            self.record_incident(active, WorkerPhase::Availability, WorkerReason::Unavailable);
         }
         self.remove_worker(worker);
-        let active = WorkerProcess::spawn(&self.executable, &self.model_root, &self.backend)
+        let mut active = WorkerProcess::spawn(&self.executable, &self.model_root, &self.backend)
             .map_err(|error| SttError::LoadFailed(error.to_string()))?;
         self.pid.store(active.child.child.id(), Ordering::Release);
         let loaded = active.wait_until_ready(&aborted);
         let error = if aborted() {
             Some(SttError::Cancelled)
         } else {
-            loaded
-                .err()
-                .map(|error| SttError::LoadFailed(error.to_string()))
+            loaded.err().map(|error| {
+                self.record_incident(&mut active, WorkerPhase::Startup, transport_reason(&error));
+                SttError::LoadFailed(error.to_string())
+            })
         };
         if let Some(error) = error {
             drop(active);
@@ -453,8 +501,20 @@ impl ProcessEngine {
         self.ensure_worker(&mut worker, || cancelled() || stopping())?;
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
         match active.decode(samples, cancelled, stopping) {
-            Ok(result) => result,
+            Ok(result) => {
+                if matches!(result, Err(SttError::InferenceFailed(_))) {
+                    self.record_incident(
+                        active,
+                        WorkerPhase::Decode,
+                        WorkerReason::WorkerReportedFailure,
+                    );
+                }
+                result
+            }
             Err(error) => {
+                if !cancelled() && !stopping() {
+                    self.record_incident(active, WorkerPhase::Decode, transport_reason(&error));
+                }
                 self.remove_worker(&mut worker);
                 Err(decode_transport_error(error, cancelled() || stopping()))
             }
@@ -491,6 +551,20 @@ impl OrtProcessEngine {
     /// The worker being loaded or serving inference, without locking the engine.
     pub fn worker_pid(&self) -> Option<u32> {
         self.0.worker_pid()
+    }
+
+    /// Retains a short incident history for the explicitly opted-in speech replay.
+    pub fn enable_incident_observation(&mut self) {
+        self.0.observer = Some(Mutex::new(IncidentObserver::new()));
+    }
+
+    pub fn incidents(&self) -> OrtWorkerIncidents {
+        self.0
+            .observer
+            .as_ref()
+            .map_or_else(OrtWorkerIncidents::default, |observer| {
+                observer.lock().snapshot()
+            })
     }
 }
 

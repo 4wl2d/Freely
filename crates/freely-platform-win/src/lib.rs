@@ -9,7 +9,7 @@ pub mod wasapi_loopback;
 
 #[cfg(target_os = "windows")]
 pub use ort_process::{
-    run_ort_worker, run_ort_worker_without_intra_op_spinning, OrtProcessEngine,
+    run_ort_worker, run_ort_worker_without_intra_op_spinning, OrtProcessEngine, OrtWorkerIncidents,
     ORT_NO_SPINNING_WORKER_FLAG, ORT_WORKER_FLAG,
 };
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]

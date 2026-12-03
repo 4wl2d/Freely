@@ -21,7 +21,9 @@ use freely_platform_mac::{
     ProcessMemorySnapshot,
 };
 #[cfg(target_os = "windows")]
-use freely_platform_win::OrtProcessEngine as WorkerEngine;
+use freely_platform_win::{
+    OrtProcessEngine as WorkerEngine, OrtWorkerIncidents as WorkerIncidents,
+};
 #[cfg(target_os = "macos")]
 use freely_stt::{ModelInstaller, ModelManifest};
 use freely_stt::{SingleModelWorker, SpeechEngine};
@@ -38,9 +40,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use self::windows::{current_process_memory, ProcessMemorySnapshot, WorkerMonitor};
-
-#[cfg(target_os = "windows")]
-type WorkerIncidents = ();
 
 #[cfg(target_os = "macos")]
 const MODEL_MANIFEST: &[u8] =
@@ -231,8 +230,8 @@ fn worker_incidents(worker: &WorkerEngine) -> Option<WorkerIncidents> {
 }
 
 #[cfg(target_os = "windows")]
-fn worker_incidents(_worker: &WorkerEngine) -> Option<WorkerIncidents> {
-    None
+fn worker_incidents(worker: &WorkerEngine) -> Option<WorkerIncidents> {
+    Some(worker.incidents())
 }
 
 struct PcmFixture(BufReader<File>);
@@ -411,7 +410,8 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     };
     #[cfg(target_os = "windows")]
     let (engine, helper, native_host, model_manifests) = {
-        let (ort, host, manifests) = windows::prepare_engine(model_root, disable_ort_spinning)?;
+        let (mut ort, host, manifests) = windows::prepare_engine(model_root, disable_ort_spinning)?;
+        ort.enable_incident_observation();
         let ort = Arc::new(ort);
         let engine: Arc<dyn SpeechEngine> = ort.clone();
         (engine, Some(ort), host, manifests)
@@ -540,7 +540,11 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
             if let Some(trace) = &mut trace {
                 let incidents = helper.as_deref().and_then(worker_incidents);
                 if incidents != last_worker_incidents {
-                    observation.worker_incidents = incidents;
+                    #[cfg(target_os = "macos")]
+                    let sample_incidents = incidents;
+                    #[cfg(target_os = "windows")]
+                    let sample_incidents = incidents.clone();
+                    observation.worker_incidents = sample_incidents;
                     last_worker_incidents = incidents;
                 }
                 serde_json::to_writer(&mut *trace, &observation)?;
