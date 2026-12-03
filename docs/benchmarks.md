@@ -137,7 +137,9 @@ requires Windows 11 25H2 or newer. On an explicitly provisioned GitHub standard
 runner, `-HostedComponent` selects the unsigned component lane. The ARM64
 runner must report Windows 11 client, and the x64 runner must report Windows
 Server 2025 or newer. The adapter allows 4 hours 30 minutes after launch for
-the 14,490-second replay.
+the 14,490-second replay. The hosted job logs the pinned process IDs and
+reports the memory trace's size each minute until the replay exits. The
+archived result and independent verifier establish the final outcome.
 
 For a hosted component check using only public data, stage the ES2004d and
 TS3003d WAVs from `Benchmarks/STT/release-ami-manifest.json` in `$amiCache`.

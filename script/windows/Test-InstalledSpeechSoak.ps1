@@ -245,8 +245,20 @@ try {
     $receipt.workerPid = $worker.Id
     $receipt.workerStartedAtUtc = $worker.StartTime.ToUniversalTime().ToString('o')
     $receipt.stage = 'replay'
-    $remaining = [int][Math]::Max(0, [timespan]::FromMinutes(270).TotalMilliseconds - $elapsed.ElapsedMilliseconds)
-    if (!$replay.WaitForExit($remaining)) { throw 'The installed replay exceeded its 4 hour 30 minute harness deadline.' }
+    if ($HostedComponent) {
+        Write-Host "Pinned native $Architecture ONNX replay host PID $($replay.Id) and worker PID $($worker.Id)."
+    }
+    $deadlineMilliseconds = [timespan]::FromMinutes(270).TotalMilliseconds
+    do {
+        $remaining = [int][Math]::Max(0, $deadlineMilliseconds - $elapsed.ElapsedMilliseconds)
+        $interval = if ($HostedComponent) { [Math]::Min(60000, $remaining) } else { $remaining }
+        if ($replay.WaitForExit($interval)) { break }
+        if ($remaining -le $interval) { throw 'The installed replay exceeded its 4 hour 30 minute harness deadline.' }
+        $traceInfo = Get-Item -LiteralPath $tracePath -ErrorAction SilentlyContinue
+        $traceBytes = if ($traceInfo -is [IO.FileInfo]) { $traceInfo.Length } else { 0 }
+        $replaySeconds = [int][Math]::Floor($elapsed.Elapsed.TotalSeconds)
+        Write-Host "ONNX replay elapsedSeconds=$replaySeconds memoryTraceBytes=$traceBytes workerExited=$($worker.HasExited)"
+    } while ($true)
     $receipt.exitCode = $replay.ExitCode
     $receipt.workerExited = $worker.WaitForExit(5000)
     if (!$receipt.workerExited) { throw 'The exact ONNX worker remained alive after its replay host exited.' }
