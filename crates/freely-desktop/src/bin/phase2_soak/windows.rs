@@ -145,6 +145,7 @@ pub(super) struct ModelIdentity {
 pub(super) fn prepare_engine(
     model_root: Option<PathBuf>,
     disable_ort_spinning: bool,
+    crop_actual_mel: bool,
 ) -> Result<(WorkerEngine, NativeArchitecture, Vec<ModelIdentity>)> {
     let architecture = require_native_process(unsafe { GetCurrentProcess() })?;
     let model_root = match model_root {
@@ -168,6 +169,8 @@ pub(super) fn prepare_engine(
     let executable = std::env::current_exe()?;
     let engine = if disable_ort_spinning {
         WorkerEngine::new_without_intra_op_spinning(&model_root, executable)
+    } else if crop_actual_mel {
+        WorkerEngine::new_with_cropped_actual_mel(&model_root, executable)
     } else {
         WorkerEngine::new(&model_root, executable)
     };

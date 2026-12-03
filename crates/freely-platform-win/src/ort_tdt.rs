@@ -56,6 +56,7 @@ pub struct OrtInt8TdtEngine {
     config: TdtConfig,
     intra_threads: usize,
     disable_intra_op_spinning: bool,
+    crop_actual_mel: bool,
     loaded: Mutex<Option<LoadedOrtModels>>,
 }
 
@@ -70,6 +71,7 @@ impl OrtInt8TdtEngine {
             config: TdtConfig::default(),
             intra_threads: threads,
             disable_intra_op_spinning: false,
+            crop_actual_mel: false,
             loaded: Mutex::new(None),
         })
     }
@@ -82,6 +84,12 @@ impl OrtInt8TdtEngine {
     #[cfg(target_os = "windows")]
     pub(crate) fn without_intra_op_spinning(mut self) -> Self {
         self.disable_intra_op_spinning = true;
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn with_cropped_actual_mel(mut self) -> Self {
+        self.crop_actual_mel = true;
         self
     }
 
@@ -241,21 +249,51 @@ impl SpeechEngine for OrtInt8TdtEngine {
             *guard = Some(self.load_inner(cancel)?);
         }
         let models = guard.as_ref().ok_or(SttError::NotLoaded)?;
-        let runner = OrtRunner { models };
+        let runner = OrtRunner {
+            models,
+            crop_actual_mel: self.crop_actual_mel,
+        };
         transcribe_window_tdt(&runner, &models.vocab, &self.config, samples, cancel)
     }
 }
 
 struct OrtRunner<'a> {
     models: &'a LoadedOrtModels,
+    crop_actual_mel: bool,
 }
 
-impl TdtRunner for OrtRunner<'_> {
-    fn run_encoder(
+fn crop_zero_mel_padding(
+    mel: &[f32],
+    frequencies: usize,
+    padded_frames: usize,
+    retained_frames: usize,
+) -> Result<Vec<f32>, SttError> {
+    if retained_frames == 0
+        || retained_frames >= padded_frames
+        || padded_frames.checked_mul(frequencies) != Some(mel.len())
+    {
+        return Err(SttError::InferenceFailed(
+            "invalid ONNX mel crop shape".into(),
+        ));
+    }
+    let mut cropped = Vec::with_capacity(frequencies * retained_frames);
+    for row in mel.chunks_exact(padded_frames) {
+        let (prefix, padding) = row.split_at(retained_frames);
+        if padding.iter().any(|value| *value != 0.0) {
+            return Err(SttError::InferenceFailed("nonzero ONNX mel padding".into()));
+        }
+        cropped.extend_from_slice(prefix);
+    }
+    Ok(cropped)
+}
+
+impl OrtRunner<'_> {
+    fn encode_mel(
         &self,
         padded_audio: &[f32],
         declared_audio_len: usize,
         encoder_full_mel: bool,
+        crop_actual_mel: bool,
         cancel: &AtomicBool,
     ) -> Result<EncodedFrames, SttError> {
         if cancel.load(Ordering::Relaxed) {
@@ -299,9 +337,22 @@ impl TdtRunner for OrtRunner<'_> {
                 ));
             }
             let effective_ml = if encoder_full_mel { frames } else { *length };
+            let (encoder_frames, mel) = if crop_actual_mel && 0 < *length && *length < frames {
+                (
+                    *length,
+                    crop_zero_mel_padding(
+                        md,
+                        frequencies as usize,
+                        frames as usize,
+                        *length as usize,
+                    )?,
+                )
+            } else {
+                (frames, md.to_vec())
+            };
             (
-                [1, frequencies as usize, frames as usize],
-                md.to_vec(),
+                [1, frequencies as usize, encoder_frames as usize],
+                mel,
                 effective_ml,
             )
         };
@@ -369,6 +420,39 @@ impl TdtRunner for OrtRunner<'_> {
             valid_frames: frames,
             hidden_size: ENCODER_HIDDEN_SIZE,
         })
+    }
+}
+
+impl TdtRunner for OrtRunner<'_> {
+    fn run_actual_encoder(
+        &self,
+        padded_audio: &[f32],
+        declared_audio_len: usize,
+        cancel: &AtomicBool,
+    ) -> Result<EncodedFrames, SttError> {
+        self.encode_mel(
+            padded_audio,
+            declared_audio_len,
+            false,
+            self.crop_actual_mel,
+            cancel,
+        )
+    }
+
+    fn run_encoder(
+        &self,
+        padded_audio: &[f32],
+        declared_audio_len: usize,
+        encoder_full_mel: bool,
+        cancel: &AtomicBool,
+    ) -> Result<EncodedFrames, SttError> {
+        self.encode_mel(
+            padded_audio,
+            declared_audio_len,
+            encoder_full_mel,
+            false,
+            cancel,
+        )
     }
 
     fn run_decoder(
@@ -500,6 +584,23 @@ mod tests {
 
     fn engine_without_model() -> OrtInt8TdtEngine {
         OrtInt8TdtEngine::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap()
+    }
+
+    #[test]
+    fn mel_crop_preserves_each_row_prefix_without_reordering() {
+        let mel = [1.0, 2.0, -0.0, 0.0, 3.0, -4.0, 0.0, 0.0];
+        assert_eq!(
+            crop_zero_mel_padding(&mel, 2, 4, 2).unwrap(),
+            [1.0, 2.0, 3.0, -4.0]
+        );
+    }
+
+    #[test]
+    fn mel_crop_rejects_inconsistent_shape_or_nonzero_padding() {
+        assert!(crop_zero_mel_padding(&[1.0, 0.0, 2.0], 2, 2, 1).is_err());
+        assert!(crop_zero_mel_padding(&[1.0, 0.0, 2.0, 3.0], 2, 2, 1).is_err());
+        assert!(crop_zero_mel_padding(&[1.0, 0.0], 1, 2, 0).is_err());
+        assert!(crop_zero_mel_padding(&[1.0, 0.0], 1, 2, 2).is_err());
     }
 
     #[test]

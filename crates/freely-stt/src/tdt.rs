@@ -188,6 +188,16 @@ impl LengthPolicy {
 }
 
 pub trait TdtRunner {
+    /// Encodes the initial pass with the actual audio and mel lengths.
+    fn run_actual_encoder(
+        &self,
+        padded_audio: &[f32],
+        declared_audio_len: usize,
+        cancel: &AtomicBool,
+    ) -> Result<EncodedFrames, SttError> {
+        self.run_encoder(padded_audio, declared_audio_len, false, cancel)
+    }
+
     fn run_encoder(
         &self,
         padded_audio: &[f32],
@@ -376,7 +386,11 @@ fn run_single_pass<R: TdtRunner>(
         effective_len
     };
 
-    let encoded = runner.run_encoder(audio_slice, declared_len, policy.encoder_full, cancel)?;
+    let encoded = if policy == LengthPolicy::ACTUAL {
+        runner.run_actual_encoder(audio_slice, declared_len, cancel)?
+    } else {
+        runner.run_encoder(audio_slice, declared_len, policy.encoder_full, cancel)?
+    };
     let actual_frames = calculate_encoder_frames(effective_len);
     let effective_seq_len = encoded.valid_frames.min(actual_frames);
     if effective_seq_len <= 1 {
@@ -500,9 +514,21 @@ mod tests {
     struct ScriptedRunner {
         decisions: Vec<JointDecision>,
         cursor: AtomicUsize,
+        actual_encoder_calls: AtomicUsize,
+        encoder_calls: AtomicUsize,
     }
 
     impl TdtRunner for ScriptedRunner {
+        fn run_actual_encoder(
+            &self,
+            padded_audio: &[f32],
+            declared_audio_len: usize,
+            cancel: &AtomicBool,
+        ) -> Result<EncodedFrames, SttError> {
+            self.actual_encoder_calls.fetch_add(1, Ordering::Relaxed);
+            self.run_encoder(padded_audio, declared_audio_len, false, cancel)
+        }
+
         fn run_encoder(
             &self,
             _padded_audio: &[f32],
@@ -510,6 +536,7 @@ mod tests {
             _encoder_full_mel: bool,
             _cancel: &AtomicBool,
         ) -> Result<EncodedFrames, SttError> {
+            self.encoder_calls.fetch_add(1, Ordering::Relaxed);
             let frames = calculate_encoder_frames(declared_audio_len);
             Ok(EncodedFrames {
                 data: vec![0.0; frames * ENCODER_HIDDEN_SIZE],
@@ -571,6 +598,8 @@ mod tests {
                 },
             ],
             cursor: AtomicUsize::new(0),
+            actual_encoder_calls: AtomicUsize::new(0),
+            encoder_calls: AtomicUsize::new(0),
         };
         let audio = vec![0.05f32; 16_000];
         let cancel = AtomicBool::new(false);
@@ -583,5 +612,30 @@ mod tests {
         let err = transcribe_window_tdt(&runner, &vocab, &TdtConfig::default(), &audio, &cancel)
             .unwrap_err();
         assert!(matches!(err, SttError::Cancelled));
+    }
+
+    #[test]
+    fn empty_decode_recovery_never_uses_the_initial_encoder_path() {
+        let runner = ScriptedRunner {
+            decisions: Vec::new(),
+            cursor: AtomicUsize::new(0),
+            actual_encoder_calls: AtomicUsize::new(0),
+            encoder_calls: AtomicUsize::new(0),
+        };
+        let audio = vec![0.05; 3 * SAMPLE_RATE];
+        let hypothesis = transcribe_window_tdt(
+            &runner,
+            &TdtVocabulary::from_map(HashMap::new()),
+            &TdtConfig::default(),
+            &audio,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(hypothesis.token_count, 0);
+        assert_eq!(runner.actual_encoder_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            runner.encoder_calls.load(Ordering::Relaxed),
+            1 + LengthPolicy::RECOVERY_LADDER.len()
+        );
     }
 }
