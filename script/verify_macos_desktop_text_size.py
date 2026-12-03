@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -24,9 +25,46 @@ HOST = "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost"
 LAUNCHER = "Contents/MacOS/Freely"
 
 
-def require(condition, message):
+class DiagnosticFailure(ValueError):
+    def __init__(self, reason, operation=None):
+        super().__init__(reason)
+        self.operation = operation
+
+
+def require(condition, message, operation=None):
     if not condition:
-        raise ValueError(message)
+        raise DiagnosticFailure(message, operation)
+
+
+def failure_details(error):
+    if isinstance(error, DiagnosticFailure):
+        details = {"reason": str(error)}
+        if error.operation is not None:
+            details["operation"] = error.operation
+        return details
+    if isinstance(error, subprocess.TimeoutExpired):
+        return {"reason": "diagnostic_command_timed_out"}
+    if isinstance(error, subprocess.CalledProcessError):
+        return {"reason": "diagnostic_command_failed", "exitCode": error.returncode}
+    if isinstance(error, OSError):
+        return {"reason": "diagnostic_system_operation_failed"}
+    if isinstance(error, (KeyError, TypeError, ValueError)):
+        return {"reason": "invalid_diagnostic_data"}
+    return {"reason": "unexpected_diagnostic_failure"}
+
+
+@contextmanager
+def cleanup_preserving_failure(cleanup):
+    try:
+        yield
+    except BaseException as primary:
+        try:
+            cleanup()
+        except Exception as secondary:
+            primary.welcome_cleanup_failure = failure_details(secondary)
+        raise
+    else:
+        cleanup()
 
 
 def run(*args, timeout=20):
@@ -47,13 +85,13 @@ def identity(path):
     return info.st_dev, info.st_ino, info.st_uid
 
 
-def wait_for(read, description):
+def wait_for(read, operation):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if result := read():
             return result
         time.sleep(0.1)
-    raise ValueError(f"Timed out waiting for {description}")
+    raise DiagnosticFailure("diagnostic_wait_timed_out", operation)
 
 
 def process(pid):
@@ -104,33 +142,42 @@ class MountedApp:
         self.host_pid = None
         self.panel_pid = None
         self.start_requested = False
+        self.welcome_stage = None
 
     def status(self, action="--status"):
         return json.loads(run(self.launcher, action))
 
-    def owned_status(self, status):
-        require(status is not None and status["host_pid"] == self.host_pid
-                and process(self.host_pid) == (os.geteuid(), self.host),
-                "The active host does not belong to the mounted Desktop bundle")
+    def require_host(self, pid, operation):
+        current = process(pid)
+        require(current is not None, "host_process_missing", operation)
+        uid, executable = current
+        require(uid == os.geteuid(), "host_uid_mismatch", operation)
+        require(executable == self.host, "host_executable_mismatch", operation)
+
+    def owned_status(self, status, operation):
+        require(status is not None, "host_status_missing", operation)
+        require(status["host_pid"] == self.host_pid, "host_status_pid_mismatch", operation)
+        self.require_host(self.host_pid, operation)
         return status
 
     def launch(self):
         require(self.status() is None, "A Freely Desktop host is already running")
         self.start_requested = True
         status = self.status("--show")
+        require(status is not None, "host_status_missing", "launch")
         pid = status["host_pid"]
-        require(process(pid) == (os.geteuid(), self.host), "The new host does not match the mounted bundle")
+        self.require_host(pid, "launch")
         self.host_pid = pid
 
         def visible():
-            current = self.owned_status(self.status())
+            current = self.owned_status(self.status(), "wait_for_visible_panel")
             require(current["session_pid"] is None and not current["display_share"]["active"],
                     "The mounted Desktop must remain in idle setup")
             if current["visible"] and current["panel_pid"]:
                 return current
             return None
 
-        current = wait_for(visible, "the mounted Desktop welcome")
+        current = wait_for(visible, "wait_for_visible_panel")
         self.panel_pid = current["panel_pid"]
         require(process(self.panel_pid) == (os.geteuid(), self.panel),
                 "The visible panel does not match the mounted bundle")
@@ -140,11 +187,11 @@ class MountedApp:
         if not self.start_requested:
             return
         require(self.host_pid is not None, "Could not confirm ownership after the Desktop launch request")
-        self.owned_status(self.status())
+        self.owned_status(self.status(), "quit")
         self.status("--quit")
         wait_for(lambda: self.status() is None and process(self.host_pid) is None
                  and (self.panel_pid is None or process(self.panel_pid) is None),
-                 "the owned Desktop host and panel to exit")
+                 "wait_for_owned_exit")
         self.start_requested = False
         self.host_pid = None
         self.panel_pid = None
@@ -157,6 +204,7 @@ def measure(app, profile, output, owned_settings):
         ("baseline", 100, "en"), ("scaled", 200, "en"), ("relaunched", 200, "en"),
         ("welcome-ru", 100, "ru"),
     ):
+        app.welcome_stage = stage
         expected = settings(percent, language)
         if previous != expected:
             if previous is not None:
@@ -174,7 +222,7 @@ def measure(app, profile, output, owned_settings):
         pixels = json.loads(run("/usr/bin/swift", CAPTURE, capture_mode,
                                 str(app.panel_pid), app.panel, png,
                                 timeout=SWIFT_PROBE_TIMEOUT_SECONDS))
-        after = app.owned_status(app.status())
+        after = app.owned_status(app.status(), "after_window_capture")
         require(all(before[key] == after[key] for key in ("host_pid", "panel_pid", "revision"))
                 and after["visible"] and after["session_pid"] is None and not after["display_share"]["active"]
                 and process(app.panel_pid) == (os.geteuid(), app.panel),
@@ -236,20 +284,11 @@ def main(app_path, output_path):
     owned = {}
     owned_settings = {}
     desktop = profile_root / "Desktop"
-    try:
-        for path in (profile_root, runtime):
-            path.mkdir(mode=0o700)
-            owned[path] = identity(path)
-        desktop.mkdir(mode=0o700)
-        output.mkdir(mode=0o700)
-        hashes = {name: digest(bundle / name) for name in (LAUNCHER, HOST, PANEL)}
-        stages, russian_welcome = measure(app, desktop / "settings.json", output, owned_settings)
-        require(all(digest(bundle / name) == value for name, value in hashes.items()),
-                "The mounted Desktop executables changed")
-    finally:
+
+    def cleanup():
         app.quit()
         for path, original in owned.items():
-            require(identity(path) == original, f"Owned diagnostic directory changed: {path.name}")
+            require(identity(path) == original, "An owned diagnostic directory changed")
         for path, original in owned_settings.items():
             if not absent(path):
                 require(identity(path) == original, "The owned synthetic settings file changed")
@@ -260,6 +299,22 @@ def main(app_path, output_path):
                     path.rmdir()
         if runtime in owned:
             shutil.rmtree(runtime)
+
+    try:
+        with cleanup_preserving_failure(cleanup):
+            for path in (profile_root, runtime):
+                path.mkdir(mode=0o700)
+                owned[path] = identity(path)
+            desktop.mkdir(mode=0o700)
+            output.mkdir(mode=0o700)
+            hashes = {name: digest(bundle / name) for name in (LAUNCHER, HOST, PANEL)}
+            stages, russian_welcome = measure(app, desktop / "settings.json", output, owned_settings)
+            require(all(digest(bundle / name) == value for name, value in hashes.items()),
+                    "The mounted Desktop executables changed")
+    except Exception as error:
+        error.welcome_stage = app.welcome_stage
+        raise
+
     with (output / "receipt.json").open("x", encoding="utf-8") as stream:
         json.dump({"schemaVersion": 1, "workflowCheckout": os.environ["GITHUB_SHA"],
                    "bundleExecutableSha256": hashes, "scope": "hosted-desktop-welcome-profile", "passed": True,
@@ -271,6 +326,11 @@ def main(app_path, output_path):
 if __name__ == "__main__":
     try:
         sys.exit(main(*sys.argv[1:]))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(error, file=sys.stderr)
+    except Exception as error:
+        details = failure_details(error)
+        if stage := getattr(error, "welcome_stage", None):
+            details["stage"] = stage
+        if cleanup := getattr(error, "welcome_cleanup_failure", None):
+            details["cleanup"] = cleanup
+        print(json.dumps(details), file=sys.stderr)
         sys.exit(1)
