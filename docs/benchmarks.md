@@ -433,6 +433,14 @@ their two-second cap and dropped 1,246.64 seconds from the local track and
 memory sample without a worker was at 315 seconds, so the replay has no valid memory
 comparison. Both runs failed the component gate. [Reports and trace digests](../Benchmarks/results/windows-onnx-four-hour-9da8336.json)
 
+The 360-second `a5f4cc9` diagnostics recorded two decode deadlines in the
+default x64 run, at 27.991 and 219.069 seconds after observation started.
+That run stopped receiving new frames on both tracks. The x64 run with
+intra-op spinning disabled processed the entire input timeline with its
+original worker and still reported 26.50 and 20.08 seconds dropped. Both ARM64
+runs also dropped audio. These are four observations from separate hosted
+guests. All four missed the loss threshold. [Diagnostic results and hashes](../Benchmarks/results/windows-onnx-short-diagnostic-a5f4cc9.json)
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
