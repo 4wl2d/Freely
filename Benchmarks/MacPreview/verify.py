@@ -809,48 +809,82 @@ def fixture_snapshot_inputs(app, output, model_cache, *, local=False):
     return fixture, images
 
 
+class TimedWindowFailure(CheckError):
+    pass
+
+
+TIMED_WINDOW_NATIVE_REASONS = {
+    "arguments", "permission", "geometry", "window", "session", "output",
+    "clock", "stream", "encoder", "pts", "frame_bounds",
+}
+
+
+def timed_window_require(condition, reason):
+    if not condition:
+        raise TimedWindowFailure(reason)
+
+
+def timed_window_native_reason(line, fallback):
+    match = re.fullmatch(rb"FAILED ([a-z_]+)\n", line)
+    code = match.group(1).decode("ascii") if match else None
+    return code if code in TIMED_WINDOW_NATIVE_REASONS else fallback
+
+
+def timed_window_failure(phase, error, fallback):
+    reason = fallback
+    if isinstance(error, TimedWindowFailure):
+        reason = str(error)
+    elif isinstance(error, subprocess.TimeoutExpired):
+        reason = "timeout"
+    return {"status": "failed", "phase": phase, "reason": reason}
+
+
 def check_timed_preview_window(preview, meeting, session, output, ready_ns, asked_ns):
     receipt = output / "window.json"
     movie = output / "window.mov"
-    require(output.is_dir() and not output.is_symlink(), "Missing owned timed window directory")
-    require(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 256 * 1024,
-            "Missing or oversized timed window receipt")
-    require(movie.is_file() and not movie.is_symlink() and 0 < movie.stat().st_size <= TIMED_WINDOW_BYTES_LIMIT,
-            "Missing or oversized timed window movie")
+    timed_window_require(output.is_dir() and not output.is_symlink(), "missing_receipt")
+    timed_window_require(receipt.is_file() and not receipt.is_symlink(), "missing_receipt")
+    timed_window_require(receipt.stat().st_size <= 256 * 1024, "invalid_receipt")
+    timed_window_require(movie.is_file() and not movie.is_symlink(), "missing_movie")
+    timed_window_require(0 < movie.stat().st_size <= TIMED_WINDOW_BYTES_LIMIT, "movie_size")
     data = receipt.read_bytes()
     record = json.loads(data)
     owner = record["previewWindow"]
     panel = meeting["panel_pid"]
-    status = preview.status()
-    require(record["schemaVersion"] == 1 and record["method"] == "owned_preview_window"
-            and record["clock"] == "macos_uptime_raw" and "displayId" not in record
-            and record["durationLimitSeconds"] == TIMED_WINDOW_SECONDS
-            and (record["width"], record["height"]) == (meeting["width"], meeting["height"])
-            and owner["windowId"] == meeting["windowId"] and owner["panelPid"] == panel
-            and owner["hostPid"] == preview.host and owner["runId"] == preview.evidence_id
-            and owner["panelExecutable"] == str(preview.panel_exe)
-            and status["visible"] and status["panel_pid"] == panel and status["session_pid"] == session
-            and not status["display_share"]["active"] and preview.owned_panel(panel),
-            "Timed recording did not retain the selected fixture window")
+    try:
+        status = preview.status()
+    except CheckError:
+        raise TimedWindowFailure("session") from None
+    timed_window_require(record["schemaVersion"] == 1 and record["method"] == "owned_preview_window"
+                         and record["clock"] == "macos_uptime_raw" and "displayId" not in record
+                         and record["durationLimitSeconds"] == TIMED_WINDOW_SECONDS, "invalid_receipt")
+    timed_window_require((record["width"], record["height"]) == (meeting["width"], meeting["height"]),
+                         "geometry")
+    timed_window_require(owner["hostPid"] == preview.host and owner["runId"] == preview.evidence_id
+                         and status["session_pid"] == session and not status["display_share"]["active"], "session")
+    timed_window_require(owner["windowId"] == meeting["windowId"] and owner["panelPid"] == panel
+                         and owner["panelExecutable"] == str(preview.panel_exe)
+                         and status["visible"] and status["panel_pid"] == panel and preview.owned_panel(panel),
+                         "window")
     frames = record["frames"]
-    require(isinstance(frames, list) and 2 <= len(frames) <= TIMED_WINDOW_SECONDS * 60 + 1
-            and record["movieTimeScale"] == 90_000 and record["frameRateLimit"] == 60,
-            "Invalid timed window frame index")
+    timed_window_require(isinstance(frames, list) and 2 <= len(frames) <= TIMED_WINDOW_SECONDS * 60 + 1
+                         and record["frameRateLimit"] == 60, "frame_bounds")
+    timed_window_require(record["movieTimeScale"] == 90_000, "pts")
     previous_host_ns = previous_pts = -1
     for frame in frames:
         host_ns = frame["displayHostNs"]
         pts = frame["movieTimeValue"]
-        require(type(host_ns) is int and type(pts) is int and ready_ns <= host_ns
-                and host_ns > previous_host_ns and pts > previous_pts
-                and pts == (host_ns - ready_ns) * 90_000 // 1_000_000_000,
-                "Timed window frame clock or PTS changed")
+        timed_window_require(type(host_ns) is int and ready_ns <= host_ns and host_ns > previous_host_ns,
+                             "clock")
+        timed_window_require(type(pts) is int and pts > previous_pts
+                             and pts == (host_ns - ready_ns) * 90_000 // 1_000_000_000, "pts")
         previous_host_ns, previous_pts = host_ns, pts
-    require(frames[0]["displayHostNs"] == ready_ns < asked_ns < previous_host_ns,
-            "Timed window frames did not bracket the fixture ask")
-    require(record["capture"]["path"] == movie.name, "Unexpected timed window movie path")
+    timed_window_require(frames[0]["displayHostNs"] == ready_ns < asked_ns < previous_host_ns,
+                         "frame_bounds")
+    timed_window_require(record["capture"]["path"] == movie.name, "invalid_receipt")
     with movie.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    require(digest == record["capture"]["sha256"], "Timed window movie checksum changed")
+    timed_window_require(digest == record["capture"]["sha256"], "checksum")
     return {
         "status": "passed", "readyHostNs": ready_ns, "askHostNs": asked_ns, "frameCount": len(frames),
         "receiptSha256": hashlib.sha256(data).hexdigest(), "movieSha256": digest,
@@ -884,12 +918,12 @@ def ask_with_timed_preview_window(preview, evidence, images, session, question):
     })
     process = None
     phase = "preflight"
-    evidence["timed_preview_window"] = {"status": "failed", "phase": phase}
+    evidence["timed_preview_window"] = {"status": "failed", "phase": phase, "reason": "preflight"}
     errors = (CheckError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired)
     try:
         preflight = command("/usr/bin/swift", TIMED_WINDOW_HELPER, "--preflight", env=env, timeout=90)
         if preflight == "screenRecordingAuthorized=false":
-            evidence["timed_preview_window"] = {"status": "blocked", "phase": "preflight"}
+            evidence["timed_preview_window"] = {"status": "blocked", "phase": "preflight", "reason": "permission"}
         else:
             require(preflight == "screenRecordingAuthorized=true", "Invalid timed window preflight")
             require(hasattr(time, "CLOCK_UPTIME_RAW"), "Timed window host clock is unavailable")
@@ -900,31 +934,41 @@ def ask_with_timed_preview_window(preview, evidence, images, session, question):
                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
             readable, _, _ = select.select([process.stdout], [], [], 90)
-            require(readable, "Timed window recorder did not become ready")
-            marker = re.fullmatch(rb"READY macos_uptime_raw ([1-9][0-9]{0,19})\n", process.stdout.readline(64))
-            require(marker, "Missing timed window READY marker")
+            timed_window_require(readable, "timeout")
+            line = process.stdout.readline(64)
+            marker = re.fullmatch(rb"READY macos_uptime_raw ([1-9][0-9]{0,19})\n", line)
+            if not marker:
+                fallback = "ready" if line else "recorder_exit"
+                if process.poll() == -signal.SIGALRM:
+                    fallback = "timeout"
+                raise TimedWindowFailure(timed_window_native_reason(line, fallback))
             ready_ns = int(marker.group(1))
             asked_ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
-            evidence["timed_preview_window"] = {"status": "failed", "phase": "ask"}
-    except errors:
-        evidence["timed_preview_window"] = {"status": "failed", "phase": phase}
+            evidence["timed_preview_window"] = {"status": "failed", "phase": "ask", "reason": "ask"}
+    except errors as error:
+        evidence["timed_preview_window"] = timed_window_failure(phase, error, phase)
         if process is not None:
             if not reap_timed_window(process):
-                evidence["timed_preview_window"] = {"status": "failed", "phase": "cleanup"}
+                evidence["timed_preview_window"] = {"status": "failed", "phase": "cleanup", "reason": "cleanup"}
             process = None
     try:
         preview.cli("ask", question)
         if process is not None:
             try:
-                require(process.wait(timeout=32) == 0, "Timed window recording failed")
+                exit_code = process.wait(timeout=32)
+                if exit_code != 0:
+                    readable, _, _ = select.select([process.stdout], [], [], 0)
+                    line = process.stdout.readline(64) if readable else b""
+                    fallback = "timeout" if exit_code == -signal.SIGALRM else "recorder_exit"
+                    raise TimedWindowFailure(timed_window_native_reason(line, fallback))
                 evidence["timed_preview_window"] = check_timed_preview_window(
                     preview, meeting, session, output, ready_ns, asked_ns,
                 )
-            except errors:
-                evidence["timed_preview_window"] = {"status": "failed", "phase": "recording"}
+            except errors as error:
+                evidence["timed_preview_window"] = timed_window_failure("recording", error, "invalid_receipt")
     finally:
         if process is not None and not reap_timed_window(process):
-            evidence["timed_preview_window"] = {"status": "failed", "phase": "cleanup"}
+            evidence["timed_preview_window"] = {"status": "failed", "phase": "cleanup", "reason": "cleanup"}
 
 
 def verify_fixture_windows(preview, evidence, images, *, local=False, hosted_timed_window=False):

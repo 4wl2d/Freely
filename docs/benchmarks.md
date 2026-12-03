@@ -296,7 +296,9 @@ to try this recording after its verified meeting snapshot and before the
 synthetic Ask. It checks the first frame against `READY`, verifies the window
 owner, frame times and movie hash, and archives only the verified timed
 window pair. The still snapshots remain available if timed recording is
-blocked or fails.
+blocked or fails. A failed attempt records its phase and an allowlisted
+reason code. It keeps neither recorder stderr nor the partial movie in the
+artifact.
 
 On `3c58608`, the hosted job captured all four synthetic stills. The timed
 probe reached `READY` and issued Ask. It reported a recording failure before

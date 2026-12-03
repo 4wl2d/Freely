@@ -17,12 +17,30 @@ private enum CaptureError: String, Error {
     case permission = "Screen Recording is not already authorized for this helper."
     case display = "The explicitly selected QA display is unavailable or changed during recording."
     case previewWindow = "The selected window is not owned by the same visible, isolated Freely Preview fixture."
+    case previewSession = "The isolated Preview fixture session could not be verified."
     case geometry = "Use a QA display or window with even pixel dimensions, at most 3840 per side and 8,294,400 pixels."
     case directory = "The output must be a new directory in an existing local directory."
     case clock = "ScreenCaptureKit returned a missing, invalid or nonmonotonic WindowServer display timestamp."
     case stream = "The capture stream failed or the display became blank or suspended."
     case encoder = "The video encoder was unavailable, fell behind or did not finish the recording."
-    case frames = "The capture did not record at least two complete frames."
+    case pts = "The video presentation times or encoded sample count do not match the frame index."
+    case frames = "The number of complete frames is outside the recording limits."
+
+    var code: String {
+        switch self {
+        case .usage: return "arguments"
+        case .permission: return "permission"
+        case .display, .geometry: return "geometry"
+        case .previewWindow: return "window"
+        case .previewSession: return "session"
+        case .directory: return "output"
+        case .clock: return "clock"
+        case .stream: return "stream"
+        case .encoder: return "encoder"
+        case .pts: return "pts"
+        case .frames: return "frame_bounds"
+        }
+    }
 }
 
 private struct Frame: Encodable, Sendable {
@@ -93,8 +111,9 @@ private struct PreviewWindow {
             runId.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
             let fixturePath = env["FREELY_PREVIEW_FIXTURE"], fixturePath.hasPrefix("/"),
             URL(fileURLWithPath: fixturePath).resolvingSymlinksInPath().standardizedFileURL.path == fixture.path,
-            env["FREELY_PREVIEW_EVIDENCE_MODELS"]?.hasPrefix("/") == true,
-            let panel = NSRunningApplication(processIdentifier: panelPid), !panel.isTerminated,
+            env["FREELY_PREVIEW_EVIDENCE_MODELS"]?.hasPrefix("/") == true
+        else { throw CaptureError.previewSession }
+        guard let panel = NSRunningApplication(processIdentifier: panelPid), !panel.isTerminated,
             panel.bundleIdentifier == identifier, panel.executableURL?.resolvingSymlinksInPath().standardizedFileURL == executable,
             let launched = panel.launchDate
         else { throw CaptureError.previewWindow }
@@ -110,7 +129,7 @@ private struct PreviewWindow {
             Bundle(url: panelBundle)?.bundleIdentifier == identifier
         else { throw CaptureError.previewWindow }
         let runtime = URL(fileURLWithPath: "/private/tmp/freely-qa-\(geteuid())-\(runId)")
-        guard privateDirectory(runtime) else { throw CaptureError.previewWindow }
+        guard privateDirectory(runtime) else { throw CaptureError.previewSession }
 
         // Status targets only the nonce-scoped host and cannot start the app.
         let process = Process()
@@ -129,7 +148,7 @@ private struct PreviewWindow {
             status["panel_pid"] as? pid_t == panelPid, status["visible"] as? Bool == true,
             let share = status["display_share"] as? [String: Any], share["active"] as? Bool == false,
             let hostPid = status["host_pid"] as? pid_t, hostPid > 0
-        else { throw CaptureError.previewWindow }
+        else { throw CaptureError.previewSession }
         let host = preview.appendingPathComponent("Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost")
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -137,7 +156,7 @@ private struct PreviewWindow {
             info.pbi_uid == geteuid(), info.pbi_pid == UInt32(hostPid), info.pbi_start_tvsec > 0,
             info.pbi_start_tvusec < 1_000_000,
             processPath(hostPid) == host.path, !panel.isTerminated, panel.launchDate == launched
-        else { throw CaptureError.previewWindow }
+        else { throw CaptureError.previewSession }
         return PreviewWindowOwner(
             windowId: windowId, panelPid: panelPid, panelLaunchDate: launched, panelExecutable: executable.path,
             hostPid: hostPid, hostStartSeconds: info.pbi_start_tvsec, hostStartMicroseconds: info.pbi_start_tvusec,
@@ -238,10 +257,12 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         }
         // Idle/start/stop notices do not establish visibility of a new complete frame.
         guard status == .complete else { return }
-        guard sampleBuffer.isValid, let pixels = sampleBuffer.imageBuffer,
-            CVPixelBufferGetWidth(pixels) == width, CVPixelBufferGetHeight(pixels) == height
-        else {
-            failure = .display
+        guard sampleBuffer.isValid, let pixels = sampleBuffer.imageBuffer else {
+            failure = .stream
+            return
+        }
+        guard CVPixelBufferGetWidth(pixels) == width, CVPixelBufferGetHeight(pixels) == height else {
+            failure = .geometry
             return
         }
         guard let ticks = metadata[.displayTime] as? UInt64, ticks > 0,
@@ -260,11 +281,15 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         let elapsed = displayed - origin
         let movieTime = Int64(elapsed * UInt64(movieTimescale) / nanosecondsPerSecond)
         if let previous = frames.last, movieTime <= previous.movieTimeValue {
-            failure = .clock
+            failure = .pts
+            return
+        }
+        guard frames.count < frameLimit else {
+            failure = .frames
             return
         }
         let time = CMTime(value: movieTime, timescale: movieTimescale)
-        guard frames.count < frameLimit, input.isReadyForMoreMediaData,
+        guard input.isReadyForMoreMediaData,
             adaptor.append(pixels, withPresentationTime: time)
         else {
             failure = .encoder
@@ -350,13 +375,14 @@ private func validateMovie(_ movie: URL, frames: [Frame]) async throws {
     var index = 0
     while let sample = samples.copyNextSampleBuffer() {
         guard index < frames.count, CMSampleBufferGetNumSamples(sample) == 1
-        else { throw CaptureError.encoder }
+        else { throw CaptureError.pts }
         let expected = CMTime(value: frames[index].movieTimeValue, timescale: movieTimescale)
         guard CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), expected) == 0
-        else { throw CaptureError.encoder }
+        else { throw CaptureError.pts }
         index += 1
     }
-    guard reader.status == .completed, index == frames.count else { throw CaptureError.encoder }
+    guard reader.status == .completed else { throw CaptureError.encoder }
+    guard index == frames.count else { throw CaptureError.pts }
 }
 
 @MainActor
@@ -408,9 +434,10 @@ private func capture(source: CaptureSource, duration: UInt32, directory: String)
             let currentWindow = try selected.findWindow(in: currentSources)
             let currentFilter = SCContentFilter(desktopIndependentWindow: currentWindow)
             guard currentFilter.contentRect.size == filter.contentRect.size,
-                currentFilter.pointPixelScale == filter.pointPixelScale,
-                try selected.checkOwner(outputParent: outputParent) == owner
-            else { throw CaptureError.previewWindow }
+                currentFilter.pointPixelScale == filter.pointPixelScale
+            else { throw CaptureError.geometry }
+            guard try selected.checkOwner(outputParent: outputParent) == owner
+            else { throw CaptureError.previewSession }
         }
     }
     let scale = CGFloat(filter.pointPixelScale)
@@ -457,6 +484,12 @@ private func capture(source: CaptureSource, duration: UInt32, directory: String)
     print("Recorded \(frames.count) frames. See \(basename).json.")
 }
 
+private func reportPreviewWindowFailure(_ error: CaptureError) {
+    if CommandLine.arguments.dropFirst().first == "--qa-preview-window" {
+        FileHandle.standardOutput.write(Data("FAILED \(error.code)\n".utf8))
+    }
+}
+
 do {
     let args = Array(CommandLine.arguments.dropFirst())
     if args == ["--preflight"] {
@@ -483,9 +516,13 @@ do {
         throw CaptureError.usage
     }
 } catch let error as CaptureError {
+    reportPreviewWindowFailure(error)
     FileHandle.standardError.write(Data((error.rawValue + "\n").utf8))
     exit(EXIT_FAILURE)
 } catch {
+    if (error as NSError).domain == SCStreamErrorDomain {
+        reportPreviewWindowFailure(.stream)
+    }
     FileHandle.standardError.write(Data("Could not complete the compositor recording.\n".utf8))
     exit(EXIT_FAILURE)
 }
