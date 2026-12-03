@@ -350,6 +350,14 @@ decode. Two adjacent frames confirmed the first recognized fixture answer at
 The fixture waits two seconds before each chunk. The release check uses the
 composed-display procedure and a real answer route. [Verified timing receipt](../Benchmarks/results/macos-timed-preview-window-f086626.json)
 
+On `f52d16d`, Apple Vision and visual inspection found the first answer text in
+frame 107, 2,149.411 ms after the host timestamp taken before the Ask command.
+Frame 106 still showed the placeholder at 2,127.130 ms. Both presentation
+timestamps matched the original sidecar, leaving a 22.281 ms observation
+interval. This single synthetic Ask included a deliberate two-second fixture
+delay. [Verified receipt](../Benchmarks/results/hosted-native-packages-f52d16d.json) ·
+[Source movie and timestamps](https://github.com/4wl2d/Freely/actions/runs/47039527924/artifacts/15688716194)
+
 #### Time a local playback on macOS
 
 Freeze a short WAV with a distinct warm-up phrase, a quiet interval, one timed utterance with annotated word ends and enough trailing silence for the final revision. In a disposable login, start the local fixture player with only that WAV. If the player's Core Audio object is unavailable, play the fixture once outside the measurement and keep that player process running. Start the packaged app with scene tracing, select the player's application as the system audio source, and use local Parakeet. Confirm the selected player PID and bundle identity, leave screen context off and keep the **Transcript** route visible on the QA display. The player supplies the replay in a local meeting without a remote participant. Wait for **Listening** and for both recorders to signal readiness. Play the measured WAV and retain the timed utterance's final frame before choosing **End**. [Local fixture player](../script/capture_fixture.sh)

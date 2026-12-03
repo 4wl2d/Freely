@@ -78,7 +78,30 @@
         ],
         "askAfterReadyMs": 111.041042,
         "maxFrameIntervalMs": 336.777542,
-        "everyDecodedPtsMatchesFloorAndSidecar": true
+        "everyDecodedPtsMatchesFloorAndSidecar": true,
+        "firstVisibleFixtureAnswer": {
+          "observations": 1,
+          "startEvent": "Host uptime sampled before dispatch of the fixture Ask CLI command",
+          "clock": "macos_uptime_raw",
+          "askDispatchHostNs": 1622156793208,
+          "deliberateFixtureDelayMs": 2000,
+          "expectedText": "Preview fixture answer",
+          "prefixFramesCheckedWithAppleVision": 168,
+          "movieTimeScale": 90000,
+          "lastFrameWithoutText": {
+            "zeroBasedFrame": 106,
+            "moviePts": 201435,
+            "sinceAskDispatchNs": 2127129542
+          },
+          "firstFrameWithText": {
+            "zeroBasedFrame": 107,
+            "moviePts": 203440,
+            "sinceAskDispatchNs": 2149411000
+          },
+          "adjacentFrameIntervalNs": 22281458,
+          "spokenQuestionEndMeasured": false,
+          "releaseLatencyMeasured": false
+        }
       }
     }
   ],
