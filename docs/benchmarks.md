@@ -462,6 +462,13 @@ Each new decode row records `representedStartSeconds` and
 validates the nonempty input frame range when the start is recorded and
 continues to read older traces that contain only the end.
 
+The fixed-tail replay used the same Parakeet model, VAD and 60-second AMI
+excerpt, with an experimental 80 ms cadence. All six earlier windows contained
+the complete annotated word by the 0.9-second deadline. The expected token
+appeared in the matching decode of each case after adding 1.22–3.28 seconds
+of input from the same starting frame. The test checks token presence in
+decoder hypotheses. [Fixed-tail receipt](../Benchmarks/results/macos-parakeet-prefix-window-3dba2e1.json)
+
 The December 2 run on `aa6eb9b` delivered 15,050 frames per source through
 the product coordinator and Core ML worker. Remote p95 to the first
 accepted correct word was 1.530 s across 756 matches from 893 timed words.

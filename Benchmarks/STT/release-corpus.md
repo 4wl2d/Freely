@@ -27,6 +27,8 @@ The optional review index binds both the audio and annotation hashes and contain
 
 `listeningWindows` gives 115 contiguous windows covering all 6,784.991 seconds, including the shorter final window for each meeting. `uncoveredAudio` identifies 758 gaps totalling 1,483.811 seconds outside the union of timed acts from all channels. Listen to these gaps too. `questionAdjacencies` lists 122 publisher adjacency links from 82 pinned questions to timed dialogue acts on another speaker channel. The links provide context for review. The archive does not report addressees for these three meetings.
 
+The private overlap index identifies 59 questions from 10 speakers with simultaneous word intervals on another channel. For 37 questions from nine speakers at least half a second of the question words overlaps. Merging 10 seconds of context on either side yields 45 non-overlapping listening windows and 3,278 complete timed word references across all channels. Review the 73 word intervals that cross window boundaries and determine the actual acoustic conditions and automatic-help eligibility by listening. The private, transcript-free index has SHA-256 `8d1300056808f70a25853cae93b4852e4e31deee28fa790bf936cb33eba623ca`.
+
 Review the full audio without consulting candidate outputs. Establish whose questions warrant help in each replay. Confirm positive questions, record clear negatives and mark intervals with uncertain intent or addressees as ambiguous. Record the observed acoustic condition for each reviewed window. Act decisions, acoustic conditions and review completion start unset or false. Transfer the reviewed labels into the automatic-help replay plan and mark the negative review complete only after checking continuous coverage.
 
 ## Corpus coverage
