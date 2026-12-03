@@ -2,8 +2,10 @@
 """Prepare frozen AMI PCM, or analyze a private product transcript timing trace."""
 
 import argparse
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -11,11 +13,15 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 from tempfile import TemporaryDirectory
 import wave
+import zipfile
 
 from aligned_latency import has_paced_replay_clock, measure, observed_input_clocks
 from analyze import percentile
+from prepare_corpus import read_ami_words
+from prepare_questions import read_ami_questions
 from prepare_release_ami import MANIFEST as RELEASE_AMI_MANIFEST
 from text_metrics import words
 
@@ -96,10 +102,15 @@ def fixture_plan():
     return [{"source": source, "fixture": fixture_id(source)} for source in SOURCES]
 
 
-def prepare(cache, checksums, output):
+def pinned_heldout_hashes(checksums):
     check(sha256(checksums) == CHECKSUMS_SHA256, "Expected the pinned AMI input checksum receipt")
     hashes = dict(line.split("  ", 1)[::-1] for line in checksums.read_text().splitlines())
     check(len(hashes) == 49, "Expected 49 distinct input checksum entries")
+    return hashes
+
+
+def prepare(cache, checksums, output):
+    hashes = pinned_heldout_hashes(checksums)
     paired = cache / "paired-corpus-v1"
     output.mkdir(mode=0o700)
     fixtures, verified_pcm = [], {}
@@ -153,10 +164,75 @@ def short_quality_slices(words_by_time, start, seconds, window_seconds):
         yield [word for _, word in sorted(ending_order[begin:end])]
 
 
-def prepare_short_quality(cache, checksums, output):
+def rebuild_paired_heldout(cache, checksums, paired):
+    hashes = pinned_heldout_hashes(checksums)
+    paired.mkdir(parents=True)
+    manifests = {source: [] for source in SOURCES}
+    with ExitStack() as stack:
+        def open_pinned(name):
+            stream = stack.enter_context((cache / name).open("rb"))
+            check(hashlib.file_digest(stream, "sha256").hexdigest() == hashes[name],
+                  f"Pinned original AMI source changed: {name}")
+            stream.seek(0)
+            return stream
+
+        archive = stack.enter_context(zipfile.ZipFile(open_pinned("ami_public_manual_1.6.2.zip")))
+        labels = read_ami_words(archive)
+        questions = read_ami_questions(archive)
+        headsets = [stack.enter_context(wave.open(open_pinned(f"EN2001a.Headset-{index}.wav"), "rb"))
+                    for index in range(5)]
+        for audio in headsets:
+            check((audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getcomptype())
+                  == (1, 2, SAMPLE_RATE, "NONE"), "Unexpected AMI headset format")
+        sample_count = CLIP_SECONDS * SAMPLE_RATE
+        for start in range(CUT_START, CUT_END, CLIP_SECONDS):
+            end = start + CLIP_SECONDS
+            channels = []
+            for audio in headsets:
+                audio.setpos(start * SAMPLE_RATE)
+                samples = array("h")
+                samples.frombytes(audio.readframes(sample_count))
+                check(len(samples) == sample_count, "Incomplete pinned AMI headset clip")
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                channels.append(samples)
+            # PCM16 scaling and equal weights reconstruct the frozen ffmpeg mix exactly.
+            local = array("f", (sample / 32768 for sample in channels[0]))
+            remote = array("f", ((a + b + c + d) / 131072 for a, b, c, d in zip(*channels[1:], strict=True)))
+            for source, pcm in (("localUser", local), ("systemAudio", remote)):
+                identifier = f"{source}-EN2001a-{start}-{end}"
+                filename = f"{identifier}.f32"
+                if sys.byteorder != "little":
+                    pcm.byteswap()
+                raw = pcm.tobytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                check(digest == hashes[filename], f"Reconstructed AMI PCM changed: {filename}")
+                (paired / filename).write_bytes(raw)
+                is_local = source == "localUser"
+                words_in_clip = [word for word in labels if start <= word["start"] < end
+                                 and (word["channel"] == "A") == is_local]
+                questions_in_clip = [question for question in questions if start <= question["end"] < end
+                                     and (question["channel"] == "A") == is_local]
+                manifests[source].append({
+                    "id": identifier, "file": filename, "duration": float(CLIP_SECONDS), "split": "heldout",
+                    "reference": " ".join(word["text"] for word in words_in_clip), "words": words_in_clip,
+                    "sourceStart": start, "sha256": digest, "questions": questions_in_clip,
+                })
+    for source, manifest in manifests.items():
+        name = f"{source}-endpoint-heldout.json"
+        encoded = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        check(hashlib.sha256(encoded).hexdigest() == hashes[name], f"Reconstructed AMI metadata changed: {name}")
+        (paired / name).write_bytes(encoded)
+
+
+def prepare_short_quality(cache, checksums, output, from_original_ami=False):
     check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
     with TemporaryDirectory(dir=output.parent) as temp:
         staged = Path(temp) / "quality"
+        if from_original_ami:
+            originals = cache
+            cache = Path(temp) / "inputs"
+            rebuild_paired_heldout(originals, checksums, cache / "paired-corpus-v1")
         prepare(cache, checksums, staged)
         paired = json.loads((staged / "timed-fixtures.json").read_text(encoding="utf-8"))
         fixtures, counts = [], {}
@@ -515,12 +591,14 @@ def main():
         if name in ("prepare", "prepare-short-quality"):
             command.add_argument("--checksums", type=Path,
                                  default=Path(__file__).with_name("product-ami-heldout.sha256"))
+        if name == "prepare-short-quality":
+            command.add_argument("--from-original-ami", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             prepare(args.cache, args.checksums, args.output)
         elif args.command == "prepare-short-quality":
-            prepare_short_quality(args.cache, args.checksums, args.output)
+            prepare_short_quality(args.cache, args.checksums, args.output, args.from_original_ami)
         elif args.command == "prepare-hosted-soak":
             prepare_hosted_soak(args.cache, args.output)
         elif args.command == "decompose":

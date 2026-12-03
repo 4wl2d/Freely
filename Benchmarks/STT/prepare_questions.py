@@ -8,19 +8,27 @@ import xml.etree.ElementTree as ET
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / '.cache'
 
-def main():
+def read_ami_questions(archive):
     questions = []
+    for channel in 'ABCDE':
+        sentence = []
+        for token in ET.fromstring(archive.read(f'words/EN2001a.{channel}.words.xml')):
+            if token.tag != 'w':
+                continue
+            text = (token.text or '').strip()
+            if token.get('punc') == 'true':
+                if text == '?' and sentence and token.get('starttime'):
+                    questions.append({'end': float(token.get('starttime')), 'text': ' '.join(sentence), 'channel': channel})
+                if text in ['.', '?', '!']:
+                    sentence = []
+            else:
+                sentence.append(text)
+    return questions
+
+
+def main():
     with zipfile.ZipFile(CACHE / 'ami_public_manual_1.6.2.zip') as archive:
-        for channel in 'ABCDE':
-            sentence = []
-            for token in ET.fromstring(archive.read(f'words/EN2001a.{channel}.words.xml')):
-                if token.tag != 'w': continue
-                text = (token.text or '').strip()
-                if token.get('punc') == 'true':
-                    if text == '?' and sentence and token.get('starttime'):
-                        questions.append({'end': float(token.get('starttime')), 'text': ' '.join(sentence), 'channel': channel})
-                    if text in ['.', '?', '!']: sentence = []
-                else: sentence.append(text)
+        questions = read_ami_questions(archive)
     for directory, name, channels in [
         ('corpus-v1', 'corpus', 'ABCDE'),
         ('paired-corpus-v1', 'localUser', 'A'),

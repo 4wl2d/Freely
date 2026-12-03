@@ -494,6 +494,13 @@ kb run project-script -- script-benchmarks-stt-run product-ami prepare-short-qua
   --cache /absolute/path/to/ami-cache --output /absolute/path/to/private-quality-fixture
 ```
 
+On a new QA host, place the five `EN2001a.Headset-N.wav` files and
+`ami_public_manual_1.6.2.zip` in the input directory and add
+`--from-original-ami`. This path verifies the original SHA-256 values against
+the pinned receipt, reconstructs the held-out local channel and four-headset
+mix, and checks every PCM and metadata digest before generating the same
+short-window plan. It uses Python's standard library.
+
 `short-quality-fixtures.json` contains the reference text and exact PCM sample
 ranges. Keep this file, the PCM, and the output transcripts in private scratch.
 Publish paired measurements, aggregate references and errors, and input hashes.
