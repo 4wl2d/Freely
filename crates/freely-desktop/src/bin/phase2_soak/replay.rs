@@ -284,6 +284,8 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     let mut disable_ort_spinning = false;
     #[cfg(target_os = "windows")]
     let mut crop_actual_mel = false;
+    #[cfg(target_os = "windows")]
+    let mut crop_partial_actual_mel = false;
     let mut trace_memory = false;
     let mut release_memory_gate = false;
     while let Some(arg) = args.next() {
@@ -313,6 +315,8 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
             Some("--ort-no-intra-spinning") => disable_ort_spinning = true,
             #[cfg(target_os = "windows")]
             Some("--ort-crop-actual-mel") => crop_actual_mel = true,
+            #[cfg(target_os = "windows")]
+            Some("--ort-crop-partial-actual-mel") => crop_partial_actual_mel = true,
             Some("--memory-trace") => trace_memory = true,
             Some("--release-memory-gate") => release_memory_gate = true,
             _ => anyhow::bail!("unrecognized soak option"),
@@ -327,6 +331,12 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     ensure!(
         !crop_actual_mel || (!release_memory_gate && !disable_ort_spinning),
         "--ort-crop-actual-mel requires a diagnostic replay with default intra-op spinning"
+    );
+    #[cfg(target_os = "windows")]
+    ensure!(
+        !crop_partial_actual_mel
+            || (!release_memory_gate && !disable_ort_spinning && !crop_actual_mel),
+        "--ort-crop-partial-actual-mel requires an exclusive diagnostic replay with default intra-op spinning"
     );
     let release_duration = memory_gate::RUN_SECONDS as f64;
     let duration_secs = if release_memory_gate {
@@ -419,8 +429,12 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     };
     #[cfg(target_os = "windows")]
     let (engine, helper, native_host, model_manifests) = {
-        let (mut ort, host, manifests) =
-            windows::prepare_engine(model_root, disable_ort_spinning, crop_actual_mel)?;
+        let (mut ort, host, manifests) = windows::prepare_engine(
+            model_root,
+            disable_ort_spinning,
+            crop_actual_mel,
+            crop_partial_actual_mel,
+        )?;
         ort.enable_incident_observation();
         let ort = Arc::new(ort);
         let engine: Arc<dyn SpeechEngine> = ort.clone();
@@ -803,6 +817,7 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
         });
         report["onnx_intra_op_spinning_disabled"] = disable_ort_spinning.into();
         report["onnx_actual_mel_crop_enabled"] = crop_actual_mel.into();
+        report["onnx_partial_actual_mel_crop_enabled"] = crop_partial_actual_mel.into();
         report["model_manifests"] = serde_json::json!(model_manifests);
         report["evidence_scope"] =
             "paced two-source PCM fixture replay with packaged ONNX Runtime".into();

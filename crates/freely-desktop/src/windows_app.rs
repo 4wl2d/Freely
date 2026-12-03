@@ -49,7 +49,8 @@ use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault}
 use freely_platform_win::wasapi_capture::WinAudioDevice;
 use freely_platform_win::{
     run_ort_worker, run_ort_worker_with_cropped_actual_mel,
-    run_ort_worker_without_intra_op_spinning, ORT_CROP_ACTUAL_MEL_WORKER_FLAG,
+    run_ort_worker_with_cropped_partial_actual_mel, run_ort_worker_without_intra_op_spinning,
+    ORT_CROP_ACTUAL_MEL_WORKER_FLAG, ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG,
     ORT_NO_SPINNING_WORKER_FLAG, ORT_WORKER_FLAG,
 };
 #[cfg(feature = "whisper-local")]
@@ -120,7 +121,8 @@ pub fn main() -> ExitCode {
         Some(flag)
             if flag == ORT_WORKER_FLAG
                 || flag == ORT_NO_SPINNING_WORKER_FLAG
-                || flag == ORT_CROP_ACTUAL_MEL_WORKER_FLAG =>
+                || flag == ORT_CROP_ACTUAL_MEL_WORKER_FLAG
+                || flag == ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG =>
         {
             let mut run = || {
                 let root = PathBuf::from(args.next().context("missing speech model path")?);
@@ -133,6 +135,9 @@ pub fn main() -> ExitCode {
                     }
                     Some(ORT_CROP_ACTUAL_MEL_WORKER_FLAG) => {
                         run_ort_worker_with_cropped_actual_mel(root)
+                    }
+                    Some(ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG) => {
+                        run_ort_worker_with_cropped_partial_actual_mel(root)
                     }
                     _ => run_ort_worker(root),
                 }

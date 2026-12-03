@@ -9,7 +9,9 @@ use freely_diag::{
     ClassifiedFailure, DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope,
     DiagnosticValue,
 };
-use freely_stt::{CloudSpeechError, SingleModelWorker, SpeechHypothesis, SttError, SttSource};
+use freely_stt::{
+    CloudSpeechError, SingleModelWorker, SpeechDecodeIntent, SpeechHypothesis, SttError, SttSource,
+};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -107,6 +109,15 @@ pub trait SpeechTranscribing: Send + Sync {
         self.transcribe(&samples, cancel)
     }
 
+    fn transcribe_shared_with_intent(
+        &self,
+        samples: Arc<Vec<f32>>,
+        cancel: &AtomicBool,
+        _intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_shared(samples, cancel)
+    }
+
     fn stop(&self) {}
 
     /// Observes a successful decode, including text that will not become a revision.
@@ -149,10 +160,21 @@ impl SpeechTranscribing for WorkerTranscriberAdapter {
         samples: Arc<Vec<f32>>,
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_shared_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_shared_with_intent(
+        &self,
+        samples: Arc<Vec<f32>>,
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         if cancel.load(Ordering::Acquire) {
             return Err(SttError::Cancelled);
         }
-        let handle = self.worker.submit_shared(self.source, self.epoch, samples);
+        let handle =
+            self.worker
+                .submit_shared_with_intent(self.source, self.epoch, samples, intent);
         // Poll receiver briefly so external cancel flag propagates immediately to the worker handle.
         loop {
             match handle.receiver.recv_timeout(Duration::from_millis(5)) {
@@ -684,10 +706,15 @@ impl SourcePipeline {
         let cancel = Arc::clone(&self.cancelled);
         let samples = Arc::new(std::mem::take(&mut window.samples));
         let worker_samples = Arc::clone(&samples);
+        let intent = if is_final {
+            SpeechDecodeIntent::Final
+        } else {
+            SpeechDecodeIntent::Partial
+        };
         #[cfg(feature = "speech-benchmark")]
         let submitted_uptime_seconds = monotonic_uptime_seconds();
         let result = tokio::task::spawn_blocking(move || {
-            decode_transcriber.transcribe_shared(worker_samples, &cancel)
+            decode_transcriber.transcribe_shared_with_intent(worker_samples, &cancel, intent)
         })
         .await;
         #[cfg(feature = "speech-benchmark")]

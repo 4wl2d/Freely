@@ -14,7 +14,7 @@ pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG}
 #[cfg(target_os = "windows")]
 use crate::OrtInt8TdtEngine;
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
-use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
 #[cfg(any(target_os = "windows", test))]
 use incidents::WorkerReason;
 #[cfg(target_os = "windows")]
@@ -42,6 +42,9 @@ pub const ORT_WORKER_FLAG: &str = "--internal-ort-worker";
 pub const ORT_NO_SPINNING_WORKER_FLAG: &str = "--internal-ort-worker-no-intra-spinning";
 #[cfg(target_os = "windows")]
 pub const ORT_CROP_ACTUAL_MEL_WORKER_FLAG: &str = "--internal-ort-worker-crop-actual-mel";
+#[cfg(target_os = "windows")]
+pub const ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG: &str =
+    "--internal-ort-worker-crop-partial-actual-mel";
 #[cfg(target_os = "windows")]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -177,6 +180,7 @@ fn decode(
     bridge: &PipeBridge,
     id: u64,
     samples: &[f32],
+    intent: SpeechDecodeIntent,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
     stopping: impl Fn() -> bool,
@@ -187,6 +191,7 @@ fn decode(
     bridge.send(Request::Decode {
         id,
         samples: samples.to_vec(),
+        intent,
     })?;
     let decode_deadline = Instant::now() + timeout;
     let mut cancel_deadline = None;
@@ -274,6 +279,7 @@ enum OrtMode {
     Standard,
     WithoutIntraOpSpinning,
     CropActualMel,
+    CropPartialActualMel,
 }
 
 #[cfg(target_os = "windows")]
@@ -283,6 +289,7 @@ impl OrtMode {
             Self::Standard => ORT_WORKER_FLAG,
             Self::WithoutIntraOpSpinning => ORT_NO_SPINNING_WORKER_FLAG,
             Self::CropActualMel => ORT_CROP_ACTUAL_MEL_WORKER_FLAG,
+            Self::CropPartialActualMel => ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG,
         }
     }
 }
@@ -366,6 +373,7 @@ impl WorkerProcess {
     fn decode(
         &mut self,
         samples: &[f32],
+        intent: SpeechDecodeIntent,
         cancelled: impl Fn() -> bool,
         stopping: impl Fn() -> bool,
     ) -> io::Result<Result<SpeechHypothesis, SttError>> {
@@ -375,6 +383,7 @@ impl WorkerProcess {
             self.bridge(),
             id,
             samples,
+            intent,
             self.decode_timeout,
             cancelled,
             stopping,
@@ -531,6 +540,7 @@ impl ProcessEngine {
         &self,
         samples: &[f32],
         cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
     ) -> Result<SpeechHypothesis, SttError> {
         let cancelled = || cancel.load(Ordering::Acquire);
         let stopping = || self.unloading();
@@ -547,7 +557,15 @@ impl ProcessEngine {
         let mut worker = self.worker.lock();
         self.ensure_worker(&mut worker, || cancelled() || stopping())?;
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
-        match active.decode(samples, cancelled, stopping) {
+        let intent = if matches!(
+            &self.backend,
+            WorkerBackend::Ort(OrtMode::CropPartialActualMel)
+        ) {
+            intent
+        } else {
+            SpeechDecodeIntent::Final
+        };
+        match active.decode(samples, intent, cancelled, stopping) {
             Ok(result) => {
                 if matches!(result, Err(SttError::InferenceFailed(_))) {
                     self.record_incident(
@@ -609,6 +627,18 @@ impl OrtProcessEngine {
         )
     }
 
+    /// Crops mel padding only for explicitly partial windows in a diagnostic replay.
+    pub fn new_with_cropped_partial_actual_mel(
+        model_root: impl AsRef<Path>,
+        executable: impl AsRef<Path>,
+    ) -> Self {
+        Self::new_with_mode(
+            model_root.as_ref(),
+            executable.as_ref(),
+            OrtMode::CropPartialActualMel,
+        )
+    }
+
     fn new_with_mode(model_root: &Path, executable: &Path, mode: OrtMode) -> Self {
         Self(ProcessEngine::new(
             model_root,
@@ -664,7 +694,17 @@ impl SpeechEngine for OrtProcessEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
-        self.0.transcribe(samples, cancel)
+        self.0
+            .transcribe(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.0.transcribe(samples, cancel, intent)
     }
 }
 
@@ -688,6 +728,13 @@ pub fn run_ort_worker_with_cropped_actual_mel(
 }
 
 #[cfg(target_os = "windows")]
+pub fn run_ort_worker_with_cropped_partial_actual_mel(
+    model_root: impl AsRef<Path>,
+) -> Result<(), SttError> {
+    run_configured_ort_worker(model_root.as_ref(), OrtMode::CropPartialActualMel)
+}
+
+#[cfg(target_os = "windows")]
 fn run_configured_ort_worker(model_root: &Path, mode: OrtMode) -> Result<(), SttError> {
     if !model_root.is_absolute() {
         return Err(io::Error::new(
@@ -702,8 +749,15 @@ fn run_configured_ort_worker(model_root: &Path, mode: OrtMode) -> Result<(), Stt
         OrtMode::Standard => engine,
         OrtMode::WithoutIntraOpSpinning => engine.without_intra_op_spinning(),
         OrtMode::CropActualMel => engine.with_cropped_actual_mel(),
+        OrtMode::CropPartialActualMel => engine.with_cropped_partial_actual_mel(),
     };
-    serve(io::stdin(), io::stdout().lock(), &engine, MAX_MODEL_SAMPLES)
+    serve(
+        io::stdin(),
+        io::stdout().lock(),
+        &engine,
+        MAX_MODEL_SAMPLES,
+        matches!(mode, OrtMode::CropPartialActualMel),
+    )
 }
 
 #[cfg(test)]

@@ -12,7 +12,8 @@ use freely_llm::{LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedReque
 use freely_platform_mac::CoreMlProcessEngine;
 use freely_storage::{AppPreferences, SystemAudioScope};
 use freely_stt::{
-    ModelInstaller, ModelManifest, SingleModelWorker, SpeechEngine, SpeechHypothesis, SttError,
+    ModelInstaller, ModelManifest, SingleModelWorker, SpeechDecodeIntent, SpeechEngine,
+    SpeechHypothesis, SttError,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -162,6 +163,16 @@ impl SpeechTranscribing for ObservedTranscriber {
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
         self.adapter.transcribe_shared(samples, cancel)
+    }
+
+    fn transcribe_shared_with_intent(
+        &self,
+        samples: Arc<Vec<f32>>,
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.adapter
+            .transcribe_shared_with_intent(samples, cancel, intent)
     }
 
     fn stop(&self) {

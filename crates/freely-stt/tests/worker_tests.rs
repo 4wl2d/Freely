@@ -1,4 +1,6 @@
-use freely_stt::{SingleModelWorker, SpeechEngine, SpeechHypothesis, SttError, SttSource};
+use freely_stt::{
+    SingleModelWorker, SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError, SttSource,
+};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -7,7 +9,7 @@ use std::time::{Duration, Instant};
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct BlockingDecoder {
-    started: mpsc::Sender<f32>,
+    started: mpsc::Sender<(f32, SpeechDecodeIntent)>,
     proceed: Mutex<mpsc::Receiver<()>>,
     loaded: AtomicBool,
 }
@@ -30,9 +32,22 @@ impl SpeechEngine for BlockingDecoder {
         "fixture"
     }
 
-    fn transcribe(&self, samples: &[f32], _: &AtomicBool) -> Result<SpeechHypothesis, SttError> {
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        _: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         let id = samples[0];
-        self.started.send(id).unwrap();
+        self.started.send((id, intent)).unwrap();
         self.proceed
             .lock()
             .recv_timeout(TEST_TIMEOUT)
@@ -57,28 +72,50 @@ fn replacing_a_source_rejects_its_late_decode_without_disturbing_the_other_sourc
     });
     let worker = SingleModelWorker::new(engine.clone());
 
-    let old = worker.submit(SttSource::LocalUser, 1, vec![1.0]);
-    assert_eq!(starts.recv_timeout(TEST_TIMEOUT).unwrap(), 1.0);
+    let old = worker.submit_shared_with_intent(
+        SttSource::LocalUser,
+        1,
+        Arc::new(vec![1.0]),
+        SpeechDecodeIntent::Partial,
+    );
+    assert_eq!(
+        starts.recv_timeout(TEST_TIMEOUT).unwrap(),
+        (1.0, SpeechDecodeIntent::Partial)
+    );
     let other = worker.submit(SttSource::SystemAudio, 1, vec![2.0]);
-    let current = worker.submit(SttSource::LocalUser, 2, vec![3.0]);
+    let superseded = worker.submit(SttSource::LocalUser, 2, vec![3.0]);
+    let current = worker.submit_shared_with_intent(
+        SttSource::LocalUser,
+        2,
+        Arc::new(vec![4.0]),
+        SpeechDecodeIntent::Partial,
+    );
+    assert!(matches!(superseded.recv(), Err(SttError::Cancelled)));
     worker.retire_source(SttSource::LocalUser, 1);
-    let stale = worker.submit(SttSource::LocalUser, 1, vec![4.0]);
+    let stale = worker.submit(SttSource::LocalUser, 1, vec![5.0]);
     assert!(matches!(stale.recv(), Err(SttError::Cancelled)));
 
     release.send(()).unwrap();
     assert!(matches!(old.recv(), Err(SttError::Cancelled)));
-    assert_eq!(starts.recv_timeout(TEST_TIMEOUT).unwrap(), 2.0);
+    assert_eq!(
+        starts.recv_timeout(TEST_TIMEOUT).unwrap(),
+        (2.0, SpeechDecodeIntent::Final)
+    );
     release.send(()).unwrap();
     assert_eq!(other.recv().unwrap().text, "2");
-    assert_eq!(starts.recv_timeout(TEST_TIMEOUT).unwrap(), 3.0);
+    assert_eq!(
+        starts.recv_timeout(TEST_TIMEOUT).unwrap(),
+        (4.0, SpeechDecodeIntent::Partial)
+    );
     release.send(()).unwrap();
-    assert_eq!(current.recv().unwrap().text, "3");
+    assert_eq!(current.recv().unwrap().text, "4");
 
     worker.retire_source(SttSource::LocalUser, 2);
-    let stopped = worker.submit(SttSource::LocalUser, 2, vec![5.0]);
+    let stopped = worker.submit(SttSource::LocalUser, 2, vec![6.0]);
     assert!(matches!(stopped.recv(), Err(SttError::Cancelled)));
     worker.unload_sync();
     assert!(!engine.is_loaded());
+    assert!(matches!(starts.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 struct BlockingLoader {

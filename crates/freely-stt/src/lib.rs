@@ -21,6 +21,12 @@ pub enum SttSource {
     SystemAudio,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechDecodeIntent {
+    Partial,
+    Final,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpeechHypothesis {
     pub text: String,
@@ -102,4 +108,13 @@ pub trait SpeechEngine: Send + Sync {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError>;
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        _intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe(samples, cancel)
+    }
 }

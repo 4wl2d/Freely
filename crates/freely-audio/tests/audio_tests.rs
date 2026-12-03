@@ -4,7 +4,7 @@ use freely_core::{
     TranscriptFinality, TranscriptSegment,
 };
 use freely_diag::{DiagnosticName, FREELY_LOG};
-use freely_stt::{SpeechHypothesis, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechHypothesis, SttError};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -381,6 +381,97 @@ impl SpeechTranscribing for ScriptedTranscriber {
             processing_ms: 0.0,
         })
     }
+}
+
+#[tokio::test]
+async fn short_utterance_keeps_partial_and_final_decode_intent_distinct() {
+    struct RecordingTranscriber {
+        decoder: ScriptedTranscriber,
+        calls: Mutex<Vec<(SpeechDecodeIntent, usize)>>,
+    }
+
+    impl SpeechTranscribing for RecordingTranscriber {
+        fn transcribe(
+            &self,
+            samples: &[f32],
+            cancel: &AtomicBool,
+        ) -> Result<SpeechHypothesis, SttError> {
+            self.decoder.transcribe(samples, cancel)
+        }
+
+        fn transcribe_shared_with_intent(
+            &self,
+            samples: Arc<Vec<f32>>,
+            cancel: &AtomicBool,
+            intent: SpeechDecodeIntent,
+        ) -> Result<SpeechHypothesis, SttError> {
+            self.calls.lock().push((intent, samples.len()));
+            self.decoder.transcribe(&samples, cancel)
+        }
+    }
+
+    let decoder = Arc::new(RecordingTranscriber {
+        decoder: ScriptedTranscriber(Mutex::new(VecDeque::from([Ok("question"), Ok("question")]))),
+        calls: Mutex::new(Vec::new()),
+    });
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::default());
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::LocalUser,
+        SourceEpoch::new(2),
+        Arc::clone(&ingress),
+        decoder.clone(),
+        origin,
+        None,
+    ));
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let running = Arc::clone(&pipeline);
+    let task = tokio::spawn(async move {
+        running.run(|event| events.send(event).unwrap()).await;
+    });
+
+    const FRAME_SAMPLES: usize = 320;
+    let speech_frames = 20;
+    let silence_frames = SpeechWindow::ENDING_SILENCE_SAMPLES.div_ceil(FRAME_SAMPLES);
+    for frame in 0..speech_frames {
+        ingress.offer(
+            &[0.1; FRAME_SAMPLES],
+            16_000.0,
+            origin + frame as f64 / 50.0,
+        );
+    }
+    let TranscriptEvent::Upsert(partial) = next_decode_event(&mut received).await else {
+        panic!("expected a partial during speech");
+    };
+    for frame in speech_frames..speech_frames + silence_frames {
+        ingress.offer(
+            &[0.0; FRAME_SAMPLES],
+            16_000.0,
+            origin + frame as f64 / 50.0,
+        );
+    }
+    let TranscriptEvent::Finalize(finalized) = next_decode_event(&mut received).await else {
+        panic!("expected a final at the end of the short utterance");
+    };
+    assert_eq!(finalized.id, partial.id);
+    assert_eq!(finalized.revision, partial.revision + 1);
+    assert_eq!(finalized.text, partial.text);
+    assert_eq!(
+        *decoder.calls.lock(),
+        [
+            (SpeechDecodeIntent::Partial, speech_frames * FRAME_SAMPLES),
+            (
+                SpeechDecodeIntent::Final,
+                (speech_frames + silence_frames) * FRAME_SAMPLES
+            ),
+        ]
+    );
+
+    pipeline.stop();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[cfg(feature = "speech-benchmark")]

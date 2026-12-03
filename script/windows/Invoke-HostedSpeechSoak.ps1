@@ -7,7 +7,8 @@ param(
     [switch]$ShortDiagnostic,
     [switch]$OrtNoIntraSpinning,
     [switch]$OrtCropActualMel,
-    [switch]$OrtCropPair
+    [switch]$OrtCropPair,
+    [switch]$OrtCropPartialActualMel
 )
 
 Set-StrictMode -Version Latest
@@ -17,6 +18,9 @@ if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
 }
 if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
     throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
+}
+if ($OrtCropPartialActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or $OrtCropPair)) {
+    throw 'Partial-only ONNX mel cropping requires its own short diagnostic with default intra-op spinning.'
 }
 if ($OrtCropPair -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel)) {
     throw 'The ONNX crop pair requires the short diagnostic and neither single-variant switch.'
@@ -215,7 +219,8 @@ try {
     }
     else {
         & $replayScript @replayArgs -ShortDiagnostic:$ShortDiagnostic `
-            -OrtNoIntraSpinning:$OrtNoIntraSpinning -OrtCropActualMel:$OrtCropActualMel
+            -OrtNoIntraSpinning:$OrtNoIntraSpinning -OrtCropActualMel:$OrtCropActualMel `
+            -OrtCropPartialActualMel:$OrtCropPartialActualMel
     }
 }
 catch {

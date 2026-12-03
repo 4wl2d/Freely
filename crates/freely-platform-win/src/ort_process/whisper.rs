@@ -1,7 +1,7 @@
 use super::{serve, ProcessEngine, WorkerBackend, WHISPER_MAX_MODEL_SAMPLES};
 use freely_stt::whisper_cpp::{normalize_whisper_language, WhisperCppEngine};
 use freely_stt::whisper_models::{whisper_models, WhisperModel};
-use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -63,7 +63,8 @@ impl SpeechEngine for WhisperProcessEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
-        self.0.transcribe(samples, cancel)
+        self.0
+            .transcribe(samples, cancel, SpeechDecodeIntent::Final)
     }
 }
 
@@ -83,6 +84,7 @@ pub fn run_whisper_worker(
         io::stdout().lock(),
         &engine,
         WHISPER_MAX_MODEL_SAMPLES,
+        false,
     )
 }
 

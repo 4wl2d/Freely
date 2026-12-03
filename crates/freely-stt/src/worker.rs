@@ -1,4 +1,4 @@
-use crate::{SpeechEngine, SpeechHypothesis, SttError, SttSource};
+use crate::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError, SttSource};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 struct QueuedJob {
     epoch: u64,
     samples: Arc<Vec<f32>>,
+    intent: SpeechDecodeIntent,
     cancel: Arc<AtomicBool>,
     reply: Sender<Result<SpeechHypothesis, SttError>>,
 }
@@ -159,11 +160,22 @@ impl SingleModelWorker {
         epoch: u64,
         samples: Arc<Vec<f32>>,
     ) -> WorkerRequestHandle {
+        self.submit_shared_with_intent(source, epoch, samples, SpeechDecodeIntent::Final)
+    }
+
+    pub fn submit_shared_with_intent(
+        &self,
+        source: SttSource,
+        epoch: u64,
+        samples: Arc<Vec<f32>>,
+        intent: SpeechDecodeIntent,
+    ) -> WorkerRequestHandle {
         let (tx, rx) = bounded(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let job = QueuedJob {
             epoch,
             samples,
+            intent,
             cancel: Arc::clone(&cancel),
             reply: tx,
         };
@@ -295,7 +307,7 @@ impl SingleModelWorker {
             } else {
                 match engine.ensure_loaded_with_cancel(&job.cancel) {
                     Ok(()) if !job.cancel.load(Ordering::Acquire) => {
-                        engine.transcribe(&job.samples, &job.cancel)
+                        engine.transcribe_with_intent(&job.samples, &job.cancel, job.intent)
                     }
                     Ok(()) => Err(SttError::Cancelled),
                     Err(e) => Err(e),

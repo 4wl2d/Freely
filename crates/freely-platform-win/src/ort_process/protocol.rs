@@ -1,4 +1,4 @@
-use freely_stt::{SpeechEngine, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SttError};
 use parking_lot::Mutex;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
@@ -13,6 +13,7 @@ const CANCEL: u8 = 4;
 pub(super) const TRANSCRIPT: u8 = 5;
 pub(super) const CANCELLED: u8 = 6;
 pub(super) const FAILED: u8 = 7;
+const DECODE_PARTIAL: u8 = 8;
 const HEADER_BYTES: usize = 13;
 const PCM_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -31,8 +32,14 @@ pub(super) struct Reply {
 
 pub(super) enum Request {
     Start,
-    Decode { id: u64, samples: Vec<f32> },
-    Cancel { id: u64 },
+    Decode {
+        id: u64,
+        samples: Vec<f32>,
+        intent: SpeechDecodeIntent,
+    },
+    Cancel {
+        id: u64,
+    },
 }
 
 pub(super) fn invalid_protocol() -> io::Error {
@@ -66,8 +73,16 @@ pub(super) fn write_request(writer: &mut impl Write, request: Request) -> io::Re
     match request {
         Request::Start => write_header(writer, START, 0, 0)?,
         Request::Cancel { id } => write_header(writer, CANCEL, id, 0)?,
-        Request::Decode { id, samples } => {
-            write_header(writer, DECODE, id, size_of_val(samples.as_slice()))?;
+        Request::Decode {
+            id,
+            samples,
+            intent,
+        } => {
+            let kind = match intent {
+                SpeechDecodeIntent::Final => DECODE,
+                SpeechDecodeIntent::Partial => DECODE_PARTIAL,
+            };
+            write_header(writer, kind, id, size_of_val(samples.as_slice()))?;
             let mut bytes = [0; PCM_CHUNK_BYTES];
             for chunk in samples.chunks(PCM_CHUNK_BYTES / size_of::<f32>()) {
                 let body = &mut bytes[..size_of_val(chunk)];
@@ -118,6 +133,7 @@ fn read_pcm(reader: &mut impl Read, length: usize) -> io::Result<Vec<f32>> {
 struct DecodeJob {
     id: u64,
     samples: Vec<f32>,
+    intent: SpeechDecodeIntent,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -128,13 +144,15 @@ fn read_requests(
     requests: &mpsc::SyncSender<DecodeJob>,
     active: &ActiveDecode,
     max_pcm_bytes: usize,
+    accept_partial: bool,
 ) -> io::Result<()> {
     let mut last_id = 0;
     loop {
         let header = read_header(&mut reader, max_pcm_bytes)?;
         match header.kind {
-            DECODE
-                if header.id > last_id
+            DECODE | DECODE_PARTIAL
+                if (header.kind == DECODE || accept_partial)
+                    && header.id > last_id
                     && header.length != 0
                     && header.length.is_multiple_of(size_of::<f32>()) =>
             {
@@ -142,6 +160,11 @@ fn read_requests(
                     return Err(invalid_protocol());
                 }
                 last_id = header.id;
+                let intent = if header.kind == DECODE_PARTIAL {
+                    SpeechDecodeIntent::Partial
+                } else {
+                    SpeechDecodeIntent::Final
+                };
                 let samples = read_pcm(&mut reader, header.length)?;
                 let cancelled = Arc::new(AtomicBool::new(false));
                 *active.lock() = Some((header.id, Arc::clone(&cancelled)));
@@ -149,6 +172,7 @@ fn read_requests(
                     .try_send(DecodeJob {
                         id: header.id,
                         samples,
+                        intent,
                         cancelled,
                     })
                     .map_err(|_| invalid_protocol())?;
@@ -170,6 +194,7 @@ pub(super) fn serve(
     mut writer: impl Write,
     engine: &dyn SpeechEngine,
     max_samples: usize,
+    accept_partial: bool,
 ) -> Result<(), SttError> {
     // The parent sends START only after assigning this process to its kill-on-close job.
     let start = read_header(&mut reader, 0)?;
@@ -193,7 +218,7 @@ pub(super) fn serve(
     let control = thread::Builder::new()
         .name("freely-speech-control".into())
         .spawn(move || {
-            let result = read_requests(reader, &send, &receiving, max_pcm_bytes);
+            let result = read_requests(reader, &send, &receiving, max_pcm_bytes, accept_partial);
             if let Some((_, cancel)) = receiving.lock().as_ref() {
                 cancel.store(true, Ordering::Release);
             }
@@ -201,7 +226,7 @@ pub(super) fn serve(
         })?;
 
     for job in receive {
-        let result = engine.transcribe(&job.samples, &job.cancelled);
+        let result = engine.transcribe_with_intent(&job.samples, &job.cancelled, job.intent);
         *active.lock() = None;
         if job.cancelled.load(Ordering::Acquire) || matches!(result, Err(SttError::Cancelled)) {
             write_reply(&mut writer, CANCELLED, job.id, &[])?;
@@ -242,9 +267,35 @@ mod tests {
         write_header(&mut bytes, DECODE, 1, ort_pcm_bytes + size_of::<f32>()).unwrap();
         let (send, _receive) = mpsc::sync_channel(1);
         let active = ActiveDecode::default();
-        let error = read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes).unwrap_err();
+        let error =
+            read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(active.lock().is_none());
+    }
+
+    #[test]
+    fn partial_decode_rejects_disabled_mode_oversized_and_unaligned_pcm() {
+        let ort_pcm_bytes = MAX_MODEL_SAMPLES * size_of::<f32>();
+        for (length, accept_partial) in [
+            (size_of::<f32>(), false),
+            (ort_pcm_bytes + size_of::<f32>(), true),
+            (size_of::<f32>() - 1, true),
+        ] {
+            let mut bytes = Vec::new();
+            write_header(&mut bytes, DECODE_PARTIAL, 1, length).unwrap();
+            let (send, _receive) = mpsc::sync_channel(1);
+            let active = ActiveDecode::default();
+            let error = read_requests(
+                bytes.as_slice(),
+                &send,
+                &active,
+                ort_pcm_bytes,
+                accept_partial,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(active.lock().is_none());
+        }
     }
 
     #[test]

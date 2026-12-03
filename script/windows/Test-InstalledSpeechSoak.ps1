@@ -14,7 +14,8 @@ param(
     [switch]$ShortDiagnostic,
     [ValidateSet(120, 360)][int]$ShortDiagnosticSeconds = 360,
     [switch]$OrtNoIntraSpinning,
-    [switch]$OrtCropActualMel
+    [switch]$OrtCropActualMel,
+    [switch]$OrtCropPartialActualMel
 )
 
 Set-StrictMode -Version Latest
@@ -33,6 +34,9 @@ if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
 }
 if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
     throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
+}
+if ($OrtCropPartialActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel)) {
+    throw 'Partial-only ONNX mel cropping requires its own short diagnostic with default intra-op spinning.'
 }
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
@@ -53,7 +57,7 @@ function Open-FreelySoakInput {
 
 function Get-FreelyShortSoakCheck {
     param($Report, [string]$Trace, [int]$HostPid, [int]$WorkerPid,
-        [bool]$NoIntraSpinning, [bool]$CropActualMel, [int]$Seconds = 360)
+        [bool]$NoIntraSpinning, [bool]$CropActualMel, [int]$Seconds = 360, [bool]$CropPartialActualMel)
 
     $samples = @(Get-Content -LiteralPath $Trace | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable })
     $expectedTicks = @(for ($tick = 0; $tick -lt $Seconds; $tick += 5) { $tick })
@@ -69,6 +73,10 @@ function Get-FreelyShortSoakCheck {
     $cropMatches = if ($Report.Contains('onnx_actual_mel_crop_enabled')) {
         $observedCrop -is [bool] -and $observedCrop -eq $CropActualMel
     } else { !$CropActualMel }
+    $observedPartialCrop = $Report['onnx_partial_actual_mel_crop_enabled']
+    $partialCropMatches = if ($Report.Contains('onnx_partial_actual_mel_crop_enabled')) {
+        $observedPartialCrop -is [bool] -and $observedPartialCrop -eq $CropPartialActualMel
+    } else { !$CropPartialActualMel }
     $checks = [ordered]@{
         shortReplay = $Report.phase -ceq 'phase2-headless-soak' -and
             $Report.duration_seconds -eq $Seconds -and $null -eq $Report.release_memory_growth
@@ -78,7 +86,7 @@ function Get-FreelyShortSoakCheck {
             $Report.local_source.received_frames -eq $expectedFrames -and $Report.remote_source.received_frames -eq $expectedFrames -and
             $Report.local_source.dropped_seconds -eq 0 -and $Report.remote_source.dropped_seconds -eq 0 -and
             $Report.gap_events -eq 0
-        variantMatches = $variantMatches -and $cropMatches
+        variantMatches = $variantMatches -and $cropMatches -and $partialCropMatches
     }
     $reportedFixturePassed = $Report.passed -is [bool] -and $Report.passed
     [ordered]@{
@@ -93,13 +101,20 @@ function Get-FreelyShortSoakCheck {
         observedNoIntraSpinning = $observedSwitch
         requestedActualMelCrop = $CropActualMel
         observedActualMelCrop = $observedCrop
+        requestedPartialActualMelCrop = $CropPartialActualMel
+        observedPartialActualMelCrop = $observedPartialCrop
     }
 }
 
 function Get-FreelySoakWorker {
     param([Diagnostics.Process]$Replay, [string]$Executable,
-        [switch]$NoIntraSpinning, [switch]$CropActualMel, [int]$PinTimeoutMilliseconds = 300000)
-    $workerFlag = if ($CropActualMel) { '--internal-ort-worker-crop-actual-mel' } elseif ($NoIntraSpinning) {
+        [switch]$NoIntraSpinning, [switch]$CropActualMel, [int]$PinTimeoutMilliseconds = 300000,
+        [switch]$CropPartialActualMel)
+    $workerFlag = if ($CropPartialActualMel) {
+        '--internal-ort-worker-crop-partial-actual-mel'
+    } elseif ($CropActualMel) {
+        '--internal-ort-worker-crop-actual-mel'
+    } elseif ($NoIntraSpinning) {
         '--internal-ort-worker-no-intra-spinning'
     } else { '--internal-ort-worker' }
     $workerPattern = '(?:^|\s)' + [regex]::Escape($workerFlag) + '(?:\s|$)'
@@ -200,6 +215,7 @@ if ($ShortDiagnostic) {
     $receipt.durationSeconds = $ShortDiagnosticSeconds
     $receipt.ortNoIntraSpinning = [bool]$OrtNoIntraSpinning
     $receipt.ortCropActualMel = [bool]$OrtCropActualMel
+    $receipt.ortCropPartialActualMel = [bool]$OrtCropPartialActualMel
 }
 
 $handles = [Collections.Generic.List[IO.FileStream]]::new()
@@ -333,6 +349,7 @@ try {
     } else { '--release-memory-gate' }
     if ($OrtNoIntraSpinning) { $replayOptions += '--ort-no-intra-spinning' }
     if ($OrtCropActualMel) { $replayOptions += '--ort-crop-actual-mel' }
+    if ($OrtCropPartialActualMel) { $replayOptions += '--ort-crop-partial-actual-mel' }
     $replayArguments = @('--speech-soak') + $replayOptions + @(
         '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)
     foreach ($argument in $replayArguments) {
@@ -347,7 +364,8 @@ try {
     $copyErr = $replay.StandardError.BaseStream.CopyToAsync($stderr)
     $pinTimeout = if ($ShortDiagnostic -and $ShortDiagnosticSeconds -eq 120) { 120000 } else { 300000 }
     $worker = Get-FreelySoakWorker $replay $exe -NoIntraSpinning:$OrtNoIntraSpinning `
-        -CropActualMel:$OrtCropActualMel -PinTimeoutMilliseconds $pinTimeout
+        -CropActualMel:$OrtCropActualMel -CropPartialActualMel:$OrtCropPartialActualMel `
+        -PinTimeoutMilliseconds $pinTimeout
     $receipt.workerPid = $worker.Id
     $receipt.workerStartedAtUtc = $worker.StartTime.ToUniversalTime().ToString('o')
     $receipt.stage = 'replay'
@@ -383,7 +401,8 @@ try {
         $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
         $diagnosticResult = Get-FreelyShortSoakCheck -Report $report -Trace $tracePath `
             -HostPid $replay.Id -WorkerPid $worker.Id -NoIntraSpinning ([bool]$OrtNoIntraSpinning) `
-            -CropActualMel ([bool]$OrtCropActualMel) -Seconds $ShortDiagnosticSeconds
+            -CropActualMel ([bool]$OrtCropActualMel) -CropPartialActualMel ([bool]$OrtCropPartialActualMel) `
+            -Seconds $ShortDiagnosticSeconds
         $diagnosticResult.reportSha256 = Get-FreelySoakHash $reportPath
         $diagnosticResult.traceSha256 = Get-FreelySoakHash $tracePath
         Write-FreelyResidentEvidence $checkedPath $diagnosticResult

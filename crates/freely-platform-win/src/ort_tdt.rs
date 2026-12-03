@@ -3,7 +3,8 @@ use freely_stt::tdt::{
     TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE, MAX_MODEL_SAMPLES,
 };
 use freely_stt::{
-    ModelInstallError, ModelInstaller, ModelManifest, SpeechEngine, SpeechHypothesis, SttError,
+    ModelInstallError, ModelInstaller, ModelManifest, SpeechDecodeIntent, SpeechEngine,
+    SpeechHypothesis, SttError,
 };
 use ort::environment::Environment;
 use ort::session::{Session, SessionOutputs};
@@ -47,6 +48,27 @@ struct LoadedOrtModels {
     vocab: TdtVocabulary,
 }
 
+#[derive(Clone, Copy)]
+enum MelCrop {
+    Disabled,
+    #[cfg(any(target_os = "windows", test))]
+    AllInitialPasses,
+    #[cfg(any(target_os = "windows", test))]
+    PartialOnly,
+}
+
+impl MelCrop {
+    fn applies_to(self, intent: SpeechDecodeIntent) -> bool {
+        match (self, intent) {
+            (Self::Disabled, _) => false,
+            #[cfg(any(target_os = "windows", test))]
+            (Self::AllInitialPasses, _) => true,
+            #[cfg(any(target_os = "windows", test))]
+            (Self::PartialOnly, intent) => intent == SpeechDecodeIntent::Partial,
+        }
+    }
+}
+
 /// Windows (and cross-platform CPU MLAS) quantized INT8 Parakeet TDT v3 speech engine via `ort`.
 ///
 /// Shares the exact same `transcribe_window_tdt` greedy decoder and `SpeechEngine` trait as
@@ -56,7 +78,7 @@ pub struct OrtInt8TdtEngine {
     config: TdtConfig,
     intra_threads: usize,
     disable_intra_op_spinning: bool,
-    crop_actual_mel: bool,
+    mel_crop: MelCrop,
     loaded: Mutex<Option<LoadedOrtModels>>,
 }
 
@@ -71,7 +93,7 @@ impl OrtInt8TdtEngine {
             config: TdtConfig::default(),
             intra_threads: threads,
             disable_intra_op_spinning: false,
-            crop_actual_mel: false,
+            mel_crop: MelCrop::Disabled,
             loaded: Mutex::new(None),
         })
     }
@@ -89,7 +111,13 @@ impl OrtInt8TdtEngine {
 
     #[cfg(target_os = "windows")]
     pub(crate) fn with_cropped_actual_mel(mut self) -> Self {
-        self.crop_actual_mel = true;
+        self.mel_crop = MelCrop::AllInitialPasses;
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn with_cropped_partial_actual_mel(mut self) -> Self {
+        self.mel_crop = MelCrop::PartialOnly;
         self
     }
 
@@ -238,6 +266,15 @@ impl SpeechEngine for OrtInt8TdtEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         if cancel.load(Ordering::Acquire) {
             return Err(SttError::Cancelled);
         }
@@ -251,7 +288,7 @@ impl SpeechEngine for OrtInt8TdtEngine {
         let models = guard.as_ref().ok_or(SttError::NotLoaded)?;
         let runner = OrtRunner {
             models,
-            crop_actual_mel: self.crop_actual_mel,
+            crop_actual_mel: self.mel_crop.applies_to(intent),
         };
         transcribe_window_tdt(&runner, &models.vocab, &self.config, samples, cancel)
     }
@@ -584,6 +621,16 @@ mod tests {
 
     fn engine_without_model() -> OrtInt8TdtEngine {
         OrtInt8TdtEngine::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap()
+    }
+
+    #[test]
+    fn partial_only_crop_preserves_the_uncropped_final_policy() {
+        assert!(!MelCrop::Disabled.applies_to(SpeechDecodeIntent::Partial));
+        assert!(!MelCrop::Disabled.applies_to(SpeechDecodeIntent::Final));
+        assert!(MelCrop::AllInitialPasses.applies_to(SpeechDecodeIntent::Partial));
+        assert!(MelCrop::AllInitialPasses.applies_to(SpeechDecodeIntent::Final));
+        assert!(MelCrop::PartialOnly.applies_to(SpeechDecodeIntent::Partial));
+        assert!(!MelCrop::PartialOnly.applies_to(SpeechDecodeIntent::Final));
     }
 
     #[test]
