@@ -4,7 +4,10 @@ use crate::{
     LocalAnswerProfile, LocalAnswerProvider, SharedRequestBudget,
 };
 use serde_json::{json, Value};
-use std::{future::Future, io::ErrorKind, sync::Arc, time::Duration};
+use std::{
+    env, fs::OpenOptions, future::Future, io::ErrorKind, num::NonZeroU16, path::PathBuf, sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -241,6 +244,93 @@ async fn lm_studio_and_llama_server_keep_catalog_and_chat_model_ids_byte_exact()
         })
         .await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable hosted LM Studio fixture"]
+async fn hosted_lm_studio_stream() {
+    let port: NonZeroU16 = env::var("FREELY_HOSTED_LM_STUDIO_PORT")
+        .expect("set the fixture server port")
+        .parse()
+        .expect("the fixture server port must be a nonzero u16");
+    let model = env::var("FREELY_HOSTED_LM_STUDIO_MODEL").expect("set the exact fixture model ID");
+    let receipt = PathBuf::from(
+        env::var_os("FREELY_HOSTED_LM_STUDIO_RECEIPT").expect("set the fixture receipt path"),
+    );
+    assert!(
+        receipt.is_absolute(),
+        "use an absolute fixture receipt path"
+    );
+
+    let text_delta_count = tokio::time::timeout(Duration::from_secs(80), async {
+        let connection = LocalAnswerConnection::new(
+            LocalAnswerProfile::LmStudio,
+            &format!("http://127.0.0.1:{port}"),
+            None,
+        )
+        .expect("create the unauthenticated LM Studio connection");
+        let catalog = connection
+            .models()
+            .await
+            .expect("read the LM Studio catalog");
+        assert!(
+            catalog.contains(&model),
+            "exact fixture model missing from catalog"
+        );
+
+        let mut configuration = LocalAnswerConfiguration::new(model.clone());
+        configuration.context_limit = 2_048;
+        configuration.normal_output_tokens = 32;
+        let provider = connection.provider(configuration, Arc::new(SharedRequestBudget::default()));
+        let request = LlmRequest::new(
+            "Answer the question with one word.",
+            "What color is the sky on a clear day?",
+            24,
+            "hosted-lm-studio-fixture",
+        );
+        let mut stream = provider
+            .stream(request)
+            .await
+            .expect("start the LM Studio stream");
+        let mut text_delta_count = 0;
+        loop {
+            match stream
+                .recv()
+                .await
+                .expect("LM Studio stream closed before completion")
+            {
+                Ok(LlmEvent::TextDelta(text)) => {
+                    text_delta_count += usize::from(!text.trim().is_empty())
+                }
+                Ok(LlmEvent::Usage(_)) => {}
+                Ok(LlmEvent::Completed) => break,
+                Ok(_) => panic!("unexpected LM Studio event before completion"),
+                Err(error) => panic!("LM Studio streaming failed: {error}"),
+            }
+        }
+        assert!(text_delta_count > 0, "LM Studio returned no visible text");
+        assert!(stream.recv().await.is_none(), "event followed completion");
+        text_delta_count
+    })
+    .await
+    .expect("hosted LM Studio fixture timed out");
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(receipt)
+        .expect("create the fixture receipt");
+    serde_json::to_writer(
+        &mut file,
+        &json!({
+            "profile": "lm_studio",
+            "modelId": model,
+            "catalogContainsExactModel": true,
+            "textDeltaCount": text_delta_count,
+            "finished": true,
+        }),
+    )
+    .expect("write the fixture receipt");
 }
 
 #[tokio::test]
