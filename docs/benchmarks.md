@@ -480,6 +480,13 @@ appeared in the matching decode of each case after adding 1.22–3.28 seconds
 of input from the same starting frame. The test checks token presence in
 decoder hypotheses. [Fixed-tail receipt](../Benchmarks/results/macos-parakeet-prefix-window-3dba2e1.json)
 
+The standalone macOS CPU Whisper Small q5_1 worker decoded all 12 requests
+for those six prefix pairs. The expected token appeared in one early window
+and four later windows. The earlier Parakeet replay found it in zero early
+windows and all six later windows. The 12 requests used seven distinct PCM
+ranges, and the Whisper socket-to-result time was 564–616 ms. This measures
+token presence and standalone worker time. [Verified comparison receipt](../Benchmarks/results/macos-whisper-fixed-ami-f086626.json)
+
 The December 2 run on `aa6eb9b` delivered 15,050 frames per source through
 the product coordinator and Core ML worker. Remote p95 to the first
 accepted correct word was 1.530 s across 756 matches from 893 timed words.
