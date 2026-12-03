@@ -214,6 +214,8 @@ All four hosted jobs passed again on `3c58608`. Both macOS versions reproduced t
 
 On `69c75bf`, both Windows jobs and macOS 26 passed. The macOS 15 job was cancelled before it received a runner, and the required matrix failed. The macOS 26 scene job archived four verified stills and recorded the timed-window timestamp failure. [Native jobs](https://github.com/4wl2d/Freely/actions/runs/47008931138) · [Verified scene receipt](../Benchmarks/results/macos-timed-preview-window-69c75bf.json)
 
+The `f52d16d` matrix passed all four jobs. Independent checks verified both mounted DMGs, 28 files per bundle, and 25 and 24 payload files in the unsigned Windows x64 and ARM64 MSIs respectively. Both mounted Mac packages retained the 200% English Welcome image after relaunch. The macOS 26 synthetic Preview archived four verified stills and 396 decoded frames with matching timestamps. The two Windows installed smoke checks loaded ONNX Runtime and retired the owned meeting jobs. Signed installation, real capture and accessibility checks remain separate. [Verified package and scene receipts](../Benchmarks/results/hosted-native-packages-f52d16d.json)
+
 ## Rust intake at `8afcbcf`
 
 This table records the starting Rust implementation and the work identified at intake. The integrated paths above track current behavior. The Swift references can be inspected with `git show` from a checkout containing the preserved refs.
