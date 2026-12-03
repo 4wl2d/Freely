@@ -1,5 +1,6 @@
 use super::{
-    accessibility, compact_position, display_share::RevealGuard, InterfaceLanguage, SetupWindow,
+    accessibility, compact_position, display_share::RevealGuard, DesktopSettings,
+    InterfaceLanguage, LocalModelPreparation, SetupWindow,
 };
 use gpui::{
     px, size, AnyWindowHandle, App, Bounds, Context, Entity, TitlebarOptions, Window, WindowBounds,
@@ -78,6 +79,7 @@ impl SetupWindow {
                 settings.guard.set_blocked(false);
                 settings.section = section;
                 let hwnd = settings.hwnd;
+                view.recheck_model_on_settings_entry(None, section, cx);
                 cx.notify();
                 Some(hwnd)
             });
@@ -138,8 +140,23 @@ impl SetupWindow {
             return;
         }
         if let Some(settings) = &mut self.settings_window {
+            let previous = settings.section;
             settings.section = section;
+            self.recheck_model_on_settings_entry(Some(previous), section, cx);
             cx.notify();
+        }
+    }
+
+    fn recheck_model_on_settings_entry(
+        &mut self,
+        previous: Option<Section>,
+        section: Section,
+        cx: &mut Context<Self>,
+    ) {
+        if self.desktop.as_ref().is_some_and(|desktop| {
+            should_recheck_model(previous, section, &desktop.settings, &desktop.local_model)
+        }) {
+            self.prepare_model(false, cx);
         }
     }
 
@@ -180,6 +197,18 @@ impl SetupWindow {
             cx.notify();
         }
     }
+}
+
+fn should_recheck_model(
+    previous: Option<Section>,
+    section: Section,
+    settings: &DesktopSettings,
+    model: &LocalModelPreparation,
+) -> bool {
+    section == Section::Audio
+        && previous != Some(Section::Audio)
+        && settings.cloud_speech.is_none()
+        && model.is_ready_for(&settings.local_speech)
 }
 
 fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
@@ -264,4 +293,62 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
     }
     owner.update(cx, |view, cx| view.settings_window_error(cx));
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{prepare_models, DesktopLocalSpeechModel, ModelState};
+    use super::*;
+    use freely_stt::ModelInstallError;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn entering_audio_rechecks_a_cached_ready_model_missing_from_disk() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut settings = DesktopSettings::default();
+        let mut model = LocalModelPreparation::new(settings.local_speech.clone(), cache.path());
+        let installation = model.installation.clone().unwrap();
+        model.state = ModelState::Ready;
+
+        for (previous, section, recheck) in [
+            (None, Section::Audio, true),
+            (Some(Section::Answers), Section::Audio, true),
+            (Some(Section::Audio), Section::Audio, false),
+            (None, Section::Answers, false),
+        ] {
+            assert_eq!(
+                should_recheck_model(previous, section, &settings, &model),
+                recheck
+            );
+        }
+        assert!(matches!(
+            prepare_models(installation, Arc::<AtomicBool>::default(), false).await,
+            Err(ModelInstallError::NotInstalled)
+        ));
+
+        for state in [
+            ModelState::Checking,
+            ModelState::Downloading,
+            ModelState::DownloadNeeded,
+        ] {
+            model.state = state;
+            assert!(!should_recheck_model(
+                None,
+                Section::Audio,
+                &settings,
+                &model
+            ));
+        }
+        model.state = ModelState::Ready;
+        settings.local_speech = DesktopLocalSpeechModel::Whisper {
+            model_id: "whisper-base-q5_1".into(),
+        };
+        assert!(!should_recheck_model(
+            None,
+            Section::Audio,
+            &settings,
+            &model
+        ));
+    }
 }
