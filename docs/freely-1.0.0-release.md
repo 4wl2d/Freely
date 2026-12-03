@@ -68,6 +68,12 @@ In a fresh QA profile, use VoiceOver to read the local model status and invoke d
 
 Start a meeting and verify the timer, both source states and the transition to **Listening** after audio readiness. Drag the empty top strip to a second display, expand for a hint and collapse again. Check the saved compact origin after Hide → Show and a full relaunch in the same Desktop profile. Disconnect the active display and confirm that the panel returns to a visible work area, that the other app keeps focus, and that neither audio source restarts. Check **End** and its export options from the compact panel. Repeat controls with VoiceOver and at 200% text size. Record a separate full-display sharing check before treating the restored panel as accepted.
 
+## Verify macOS capture interruptions
+
+Use an installed signed candidate in a disposable macOS login. In separate trials, start a meeting with approved test audio and screen context or Presentation active, then put the Mac to sleep, put only the displays to sleep, or switch away from the QA login. Confirm capture pauses and active visual approvals are revoked. After waking or switching back, confirm capture stays paused until **Resume**.
+
+Repeat with one audio source manually paused before the interruption. Confirm **Resume** restarts only the source that was running. Also test screen lock with the displays kept awake and record its outcome separately. [Capture and privacy behavior](privacy-and-permissions.md)
+
 ## Verify macOS graphical display-sharing recovery
 
 In the disposable QA profile, open **Settings → Privacy** and test both recovery keys before choosing full-display Hide. Verify that the panel, Settings, save sheets and status item are absent before the sharing lock reports ready. While the lock is active, invoke Show and restart the host. The receiving machine should continue to see no Freely UI. Stop sharing in the meeting client and have the recipient confirm that the broadcast ended. Press `⌃⌥⌘U` and check that the window is still hidden. Press `⌃⌥⌘O` separately to reopen it.
