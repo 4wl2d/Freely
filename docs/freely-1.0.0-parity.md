@@ -188,6 +188,8 @@ On `9da8336` the macOS 26 retry completed the native matrix. Both mounted macOS 
 
 All four hosted jobs passed on `cf18d65`. Both mounted macOS packages displayed the Russian welcome and retained the English 200% frame across relaunch. Both Windows packages passed unsigned upgrade, first frame, repaint and session teardown at the runner's system settings. Live Windows text scaling remains a client acceptance check. [Verified package and window receipts](../Benchmarks/results/hosted-native-packages-cf18d65.json)
 
+All four hosted jobs passed again on `3c58608`. Both macOS versions reproduced the Russian welcome and the 200% relaunch frame. Both Windows packages rendered the installed window, loaded ONNX Runtime and retired the meeting processes. The macOS 26 fixture archived four stills after the timed recording failed validation. [Verified packages and scenes](../Benchmarks/results/hosted-native-packages-3c58608.json)
+
 ## Rust intake behavior
 
 The Swift source references use `revision:path` so they can be inspected with `git show` from a checkout containing the preserved refs.
