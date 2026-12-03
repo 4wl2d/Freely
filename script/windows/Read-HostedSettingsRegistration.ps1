@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$IncludeActivationIdentity)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -48,6 +48,13 @@ function Read-SettingsRegistration {
     }
 
     $evidence.settingsApplication = 'matched'
+    if ($IncludeActivationIdentity) {
+        $family = $packages[0].PSObject.Properties['PackageFamilyName']
+        if ($family -and $family.Value) {
+            # Used only as captured input to the native probe. Never archived.
+            $evidence.activationIdentity = [string]$family.Value + '!' + $settingsApp[0].GetAttribute('Id')
+        }
+    }
     $routes = @($applications | ForEach-Object {
         $_.SelectNodes("./*[local-name()='Extensions']/*[local-name()='Extension' and @Category='windows.protocol']/*[local-name()='Protocol' and @Name='ms-settings']")
     })

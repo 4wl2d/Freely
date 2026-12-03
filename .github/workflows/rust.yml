@@ -10,6 +10,10 @@ on:
         description: Inspect Windows Text size controls on the hosted ARM64 client without changing them
         type: boolean
         default: false
+      windows_text_size_packaged_activation:
+        description: Use packaged Settings activation for the optional Text size discovery
+        type: boolean
+        default: false
       windows_onnx_soak:
         description: Run the four-hour hosted Windows ONNX component checks
         type: boolean
@@ -594,6 +598,8 @@ jobs:
         id: windows-text-size-discovery
         timeout-minutes: 2
         shell: pwsh
+        env:
+          FREELY_TEXT_SIZE_PACKAGED_ACTIVATION: ${{ inputs.windows_text_size_packaged_activation }}
         run: |
           $directory = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'freely-text-size-discovery')).FullName
           $receipt = Join-Path $directory 'settings-text-size.json'
@@ -610,10 +616,13 @@ jobs:
               settingsApplication = 'notChecked'
               msSettingsProtocol = 'notChecked'
           }
+          $packaged = $env:FREELY_TEXT_SIZE_PACKAGED_ACTIVATION -ceq 'true'
+          $activationIdentity = ''
           $reader = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
           if (Test-Path -LiteralPath $reader -PathType Leaf) {
               try {
-                  $details = & $reader -NoProfile -NonInteractive -File ./script/windows/Read-HostedSettingsRegistration.ps1 2>$null
+                  $identityOption = @(if ($packaged) { '-IncludeActivationIdentity' })
+                  $details = & $reader -NoProfile -NonInteractive -File ./script/windows/Read-HostedSettingsRegistration.ps1 @identityOption 2>$null
                   if ($LASTEXITCODE -eq 0) {
                       $candidate = $details | ConvertFrom-Json -AsHashtable
                       if ($candidate['currentUserPackage'] -cin @('queryUnavailable', 'notFound', 'ambiguous', 'matched') -and
@@ -621,6 +630,10 @@ jobs:
                           $candidate['msSettingsProtocol'] -cin @('notChecked', 'notDeclared', 'ambiguous', 'differentHandler', 'matchedDeclaration')) {
                           foreach ($key in @('currentUserPackage', 'settingsApplication', 'msSettingsProtocol')) {
                               $registration[$key] = $candidate[$key]
+                          }
+                          if ($packaged -and $registration.currentUserPackage -ceq 'matched' -and
+                              $registration.settingsApplication -ceq 'matched') {
+                              $activationIdentity = [string]$candidate['activationIdentity']
                           }
                       }
                   }
@@ -660,7 +673,12 @@ jobs:
               throw 'Expected a native ARM64 Text size discovery probe.'
           }
           $PSNativeCommandUseErrorActionPreference = $false
-          $report = & $probe
+          if ($packaged) {
+              $report = $activationIdentity | & $probe --packaged-launch
+          }
+          else {
+              $report = & $probe
+          }
           $exitCode = $LASTEXITCODE
           $result = $report | ConvertFrom-Json -AsHashtable
           if ($result.schemaVersion -ne 1 -or $result.status -cnotin @('observed', 'noOp', 'failed') -or

@@ -1,6 +1,8 @@
 #include <windows.h>
+#include <appmodel.h>
 #include <oleauto.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <uiautomation.h>
 #include <wrl/client.h>
@@ -10,6 +12,7 @@
 #include <cstdio>
 #include <cwchar>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,6 +24,7 @@ using Microsoft::WRL::ComPtr;
 using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
 using Clock = std::chrono::steady_clock;
 constexpr wchar_t settings_uri[] = L"ms-settings:easeofaccess-display";
+constexpr DWORD identity_capacity = 130;
 
 struct LaunchChecks {
     std::optional<bool> shell_succeeded;
@@ -29,6 +33,9 @@ struct LaunchChecks {
     std::optional<bool> same_session;
     std::optional<bool> created_after_launch;
     std::optional<bool> settings_image;
+    std::optional<bool> packaged_activation_succeeded;
+    std::optional<bool> application_identity_matches;
+    std::optional<bool> uri_navigation_succeeded;
 };
 
 const char* json_bool(std::optional<bool> value) {
@@ -40,12 +47,14 @@ int report(const LaunchChecks& checks, const char* status, const char* reason,
     std::printf("{\"schemaVersion\":1,\"status\":\"%s\",\"reason\":\"%s\","
         "\"uri\":\"ms-settings:easeofaccess-display\",\"settingWritten\":false,"
         "\"launcher\":{\"shellSucceeded\":%s,\"handleReturned\":%s,\"processAlive\":%s,"
-        "\"sameSession\":%s,\"createdAfterLaunch\":%s,\"settingsImage\":%s},"
+        "\"sameSession\":%s,\"createdAfterLaunch\":%s,\"settingsImage\":%s,"
+        "\"packagedActivationSucceeded\":%s,\"applicationIdentityMatches\":%s,\"uriNavigationSucceeded\":%s},"
         "\"cleanup\":\"%s\",\"controls\":%s}\n",
         status, reason, json_bool(checks.shell_succeeded), json_bool(checks.handle_returned),
         json_bool(checks.process_alive), json_bool(checks.same_session),
-        json_bool(checks.created_after_launch), json_bool(checks.settings_image), cleanup,
-        controls.c_str());
+        json_bool(checks.created_after_launch), json_bool(checks.settings_image),
+        json_bool(checks.packaged_activation_succeeded), json_bool(checks.application_identity_matches),
+        json_bool(checks.uri_navigation_succeeded), cleanup, controls.c_str());
     return std::string_view(status) == "failed" ? 1 : 0;
 }
 
@@ -122,6 +131,65 @@ bool is_new_system_settings(HANDLE process, DWORD session, FILETIME launched_at,
     return checks.created_after_launch.value_or(false) && checks.settings_image.value_or(false);
 }
 
+bool environment_equals(const wchar_t* name, std::wstring_view expected) {
+    wchar_t value[32]{};
+    const auto length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+    return length == expected.size() && std::wstring_view(value, length) == expected;
+}
+
+std::wstring read_packaged_identity() {
+    wchar_t line[identity_capacity + 2]{};
+    if (!std::fgetws(line, static_cast<int>(std::size(line)), stdin)) {
+        return {};
+    }
+    std::wstring_view identity(line);
+    if (identity.empty() || identity.back() != L'\n') {
+        return {};
+    }
+    identity.remove_suffix(1);
+    if (!identity.empty() && identity.back() == L'\r') {
+        identity.remove_suffix(1);
+    }
+    const auto separator = identity.find(L'!');
+    constexpr std::wstring_view allowed =
+        L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    if (separator == std::wstring_view::npos || separator == 0 || separator + 1 == identity.size()
+        || identity.size() >= identity_capacity
+        || identity.substr(0, separator).find_first_not_of(allowed) != std::wstring_view::npos
+        || identity.substr(separator + 1).find_first_not_of(allowed) != std::wstring_view::npos) {
+        return {};
+    }
+    return std::wstring(identity);
+}
+
+Handle launch_packaged_settings(const std::wstring& identity, LaunchChecks& checks) {
+    checks.packaged_activation_succeeded = false;
+    ComPtr<IApplicationActivationManager> manager;
+    DWORD pid = 0;
+    if (FAILED(CoCreateInstance(__uuidof(ApplicationActivationManager), nullptr, CLSCTX_LOCAL_SERVER,
+            IID_PPV_ARGS(manager.GetAddressOf()))) || !manager
+        || manager->ActivateApplication(identity.c_str(), nullptr, AO_NOERRORUI, &pid) != S_OK || !pid) {
+        return Handle(nullptr, CloseHandle);
+    }
+    checks.packaged_activation_succeeded = true;
+    return Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+}
+
+bool matches_application_identity(HANDLE process, const std::wstring& identity) {
+    wchar_t actual[identity_capacity]{};
+    UINT32 length = identity_capacity;
+    return GetApplicationUserModelId(process, &length, actual) == ERROR_SUCCESS && identity == actual;
+}
+
+SHELLEXECUTEINFOW settings_uri_request(ULONG mask) {
+    SHELLEXECUTEINFOW request{};
+    request.cbSize = static_cast<DWORD>(sizeof(request));
+    request.fMask = mask | SEE_MASK_FLAG_NO_UI;
+    request.lpFile = settings_uri;
+    request.nShow = SW_SHOWNORMAL;
+    return request;
+}
+
 struct VisibleWindows {
     DWORD pid;
     HWND window = nullptr;
@@ -155,6 +223,19 @@ bool exact_window(HANDLE process, DWORD pid, HWND window) {
 
 bool exact_visible_window(HANDLE process, DWORD pid, HWND window) {
     return exact_window(process, pid, window) && IsWindowVisible(window) && !IsIconic(window);
+}
+
+HWND wait_for_settings_window(HANDLE process, DWORD pid) {
+    const auto deadline = Clock::now() + std::chrono::seconds(8);
+    do {
+        const auto found = visible_windows(pid);
+        if (found.count != 0) {
+            return found.count == 1 && exact_visible_window(process, pid, found.window)
+                ? found.window : nullptr;
+        }
+        Sleep(100);
+    } while (Clock::now() < deadline && WaitForSingleObject(process, 0) == WAIT_TIMEOUT);
+    return nullptr;
 }
 
 std::string cached_json(IUIAutomationElement* node, PROPERTYID property) {
@@ -293,8 +374,23 @@ std::optional<std::string> discover_controls(HWND window, DWORD pid) {
 
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
     LaunchChecks checks;
+    const bool packaged = argc == 2 && std::wstring_view(argv[1]) == L"--packaged-launch";
+    if (argc != 1 && !packaged) {
+        return report(checks, "noOp", "unsupportedLaunchOption");
+    }
+    std::wstring identity;
+    if (packaged) {
+        if (!environment_equals(L"GITHUB_ACTIONS", L"true")
+            || !environment_equals(L"RUNNER_ENVIRONMENT", L"github-hosted")) {
+            return report(checks, "noOp", "packagedLaunchRequiresHostedRunner");
+        }
+        identity = read_packaged_identity();
+        if (identity.empty()) {
+            return report(checks, "noOp", "packageIdentityUnavailable");
+        }
+    }
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || !input_desktop_available()) {
         return report(checks, "noOp", "interactiveDesktopUnavailable");
@@ -308,28 +404,53 @@ int wmain() {
     }
     FILETIME launched_at{};
     GetSystemTimeAsFileTime(&launched_at);
-    SHELLEXECUTEINFOW launch{};
-    launch.cbSize = static_cast<DWORD>(sizeof(launch));
-    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    launch.lpFile = settings_uri;
-    launch.nShow = SW_SHOWNORMAL;
-    const bool launched = ShellExecuteExW(&launch) != FALSE;
-    const Handle process(launch.hProcess, CloseHandle);
+    Handle process(nullptr, CloseHandle);
+    if (packaged) {
+        process = launch_packaged_settings(identity, checks);
+    } else {
+        auto launch = settings_uri_request(SEE_MASK_NOCLOSEPROCESS);
+        checks.shell_succeeded = ShellExecuteExW(&launch) != FALSE;
+        process.reset(launch.hProcess);
+    }
     CoUninitialize();
-    checks.shell_succeeded = launched;
     checks.handle_returned = static_cast<bool>(process);
+    const bool launched = packaged ? *checks.packaged_activation_succeeded : *checks.shell_succeeded;
+    if (!launched && packaged) {
+        return report(checks, "noOp", "packagedActivationUnavailable");
+    }
     if (!launched || !process || !is_new_system_settings(process.get(), session, launched_at, checks)) {
         return report(checks, "noOp", launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
     }
 
     const auto pid = GetProcessId(process.get());
     HWND window = nullptr;
+    if (packaged) {
+        checks.application_identity_matches = matches_application_identity(process.get(), identity);
+        if (!*checks.application_identity_matches) {
+            return report(checks, "noOp", "packagedIdentityUnverified");
+        }
+        window = wait_for_settings_window(process.get(), pid);
+        if (!window) {
+            return report(checks, "noOp", "exactSettingsWindowUnavailable");
+        }
+        checks.uri_navigation_succeeded = false;
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+            const auto found = visible_windows(pid);
+            if (found.count == 1 && found.window == window && exact_visible_window(process.get(), pid, window)) {
+                auto navigation = settings_uri_request(0);
+                checks.uri_navigation_succeeded = ShellExecuteExW(&navigation) != FALSE;
+            }
+            CoUninitialize();
+        }
+    }
     std::optional<std::string> controls;
+    const bool navigated = !packaged || *checks.uri_navigation_succeeded;
     const bool automation_ready = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const auto deadline = Clock::now() + std::chrono::seconds(8);
-    do {
+    while (navigated && Clock::now() < deadline && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT) {
         const auto found = visible_windows(pid);
-        if (found.count > 1 || (window && found.window && window != found.window)) {
+        if (found.count > 1 || (window && found.window && window != found.window)
+            || (packaged && found.count != 1)) {
             break;
         }
         if (found.count == 1) {
@@ -342,7 +463,7 @@ int wmain() {
             }
         }
         Sleep(100);
-    } while (Clock::now() < deadline && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT);
+    }
     if (automation_ready) {
         CoUninitialize();
     }
@@ -360,6 +481,9 @@ int wmain() {
     }
     if (exact_window(process.get(), pid, window)) {
         return report(checks, "failed", "settingsCloseUnconfirmed", "closeFailed", controls.value_or("[]"));
+    }
+    if (!navigated) {
+        return report(checks, "noOp", "settingsNavigationUnavailable", "closed");
     }
     return controls ? report(checks, "observed", "none", "closed", *controls)
                     : report(checks, "noOp", "textSizeControlsUnavailableOrAmbiguous", "closed");

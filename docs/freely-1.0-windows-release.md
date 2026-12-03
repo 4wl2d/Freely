@@ -670,6 +670,14 @@ current user and its `ms-settings` manifest declaration. The declaration
 records a prerequisite for direct activation. Process IDs, window handles,
 package identity strings and raw manifests are excluded from the receipt.
 
+With discovery enabled, `windows_text_size_packaged_activation` selects a
+second read-only launch method. It derives the application identifier from the
+registered Settings package and uses Windows packaged application activation
+to get a process ID. The probe verifies the process and pins its visible window
+before opening the documented Text size URI. It reads and closes only that
+same window. Unsupported activation or loss of the exact window produces a
+`noOp` receipt.
+
 ## Check full-display sharing
 
 Begin **Hide Freely for full-display sharing** during a meeting. From a shell,
