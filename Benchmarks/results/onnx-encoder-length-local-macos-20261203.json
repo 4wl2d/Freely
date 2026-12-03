@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-03",
+  "scope": "Local Mac ARM64 ONNX Runtime CPU tensor and encoder-time diagnostic only, two threads, one alternating A/B pair per fixed PCM window, same uncropped preprocessor, no decode/token/Windows throughput claim",
+  "platform": "macOS ARM64",
+  "os": "26.6.2",
+  "cpu": "Apple M5 Max",
+  "ortVersion": "1.24.4",
+  "provider": "CPUExecutionProvider",
+  "pinnedInputSha256": {
+    "nemo/nemo128.onnx": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+    "parakeet/encoder.int8.onnx": "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
+    "local.f32": "77152b3e820cd394c806fe103078445b303b35ae525abef2d9d66440c7a2346f",
+    "remote.f32": "986c71388b22e4e56450edaca3776a12780a42b44d36f1d8acf5eb38418e3895"
+  },
+  "rawReceiptSha256": "69be64bc053a9590eba361a1d524688562db66ffc1f9740083ac153e70e62e37",
+  "pairedWindows": 16,
+  "unchangedEncoderValidLengths": 16,
+  "exactEqualEncoderOutputs": 2,
+  "largestEncoderAbsoluteDelta": 0.05007459968328476,
+  "byDuration": [
+    {
+      "durationSeconds": 0.32,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        407.163,
+        440.527
+      ],
+      "croppedEncoderMilliseconds": [
+        22.248,
+        23.115
+      ],
+      "largestEncoderAbsoluteDelta": 0.011597864329814911
+    },
+    {
+      "durationSeconds": 0.48,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        410.597,
+        438.512
+      ],
+      "croppedEncoderMilliseconds": [
+        27.713,
+        29.384
+      ],
+      "largestEncoderAbsoluteDelta": 0.011384954676032066
+    },
+    {
+      "durationSeconds": 0.64,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        406.949,
+        432.004
+      ],
+      "croppedEncoderMilliseconds": [
+        30.069,
+        32.127
+      ],
+      "largestEncoderAbsoluteDelta": 0.006382986903190613
+    },
+    {
+      "durationSeconds": 1.0,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        407.283,
+        424.988
+      ],
+      "croppedEncoderMilliseconds": [
+        39.906,
+        41.686
+      ],
+      "largestEncoderAbsoluteDelta": 0.008575700223445892
+    },
+    {
+      "durationSeconds": 2.0,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        406.394,
+        415.023
+      ],
+      "croppedEncoderMilliseconds": [
+        65.583,
+        68.962
+      ],
+      "largestEncoderAbsoluteDelta": 0.011907735839486122
+    },
+    {
+      "durationSeconds": 4.0,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        411.668,
+        435.329
+      ],
+      "croppedEncoderMilliseconds": [
+        120.888,
+        131.969
+      ],
+      "largestEncoderAbsoluteDelta": 0.04638342931866646
+    },
+    {
+      "durationSeconds": 8.0,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        409.447,
+        425.369
+      ],
+      "croppedEncoderMilliseconds": [
+        226.628,
+        229.641
+      ],
+      "largestEncoderAbsoluteDelta": 0.05007459968328476
+    },
+    {
+      "durationSeconds": 14.9,
+      "pairCount": 2,
+      "paddedEncoderMilliseconds": [
+        404.739,
+        406.803
+      ],
+      "croppedEncoderMilliseconds": [
+        408.355,
+        410.154
+      ],
+      "largestEncoderAbsoluteDelta": 0.0
+    }
+  ]
+}

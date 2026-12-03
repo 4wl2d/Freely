@@ -441,6 +441,14 @@ original worker and still reported 26.50 and 20.08 seconds dropped. Both ARM64
 runs also dropped audio. These are four observations from separate hosted
 guests. All four missed the loss threshold. [Diagnostic results and hashes](../Benchmarks/results/windows-onnx-short-diagnostic-a5f4cc9.json)
 
+A separate Apple M5 Max diagnostic ran the pinned Parakeet encoder with ONNX
+Runtime 1.24.4 on two frozen AMI tracks. Cropping the zero mel tail after the
+same preprocessor kept the valid encoder length in all 16 pairs. At 0.32 seconds
+the encoder took 407–441 ms with padding and 22–23 ms after cropping. Valid
+encoder values differed in 14 of 16 pairs. A same-host Windows replay with the
+shipped runtime must measure tokens, WER and queue losses before a production
+change. [Shape diagnostic and input digests](../Benchmarks/results/onnx-encoder-length-local-macos-20261203.json)
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
