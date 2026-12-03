@@ -685,6 +685,76 @@ async fn short_newest_overflow_resets_without_joining_across_missing_audio() {
 }
 
 #[tokio::test]
+async fn consecutive_overflows_do_not_relabel_lost_audio_as_device_changes() {
+    let origin = monotonic_uptime_seconds() - 100.0;
+    let ingress = Arc::new(AudioIngress::new(0.2));
+    let pipeline = SourcePipeline::new(
+        AudioSource::SystemAudio,
+        SourceEpoch::new(9),
+        Arc::clone(&ingress),
+        Arc::new(FixtureTranscriber {
+            calls: AtomicUsize::new(0),
+        }),
+        origin,
+        None,
+    );
+    let offer_batch = |start: f64| {
+        for offset in [0.0, 0.1, 0.2, 0.3] {
+            ingress.offer(&[0.1; 1_600], 16_000.0, origin + start + offset);
+        }
+    };
+    offer_batch(0.0);
+
+    let mut overflows = 0;
+    let mut gaps = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        pipeline.run(|event| {
+            let TranscriptEvent::Gap(gap) = event else {
+                return;
+            };
+            if gap.cause == DiscontinuityCause::Overflow {
+                overflows += 1;
+                // The previous batch has finished draining. Fill the next one
+                // before returning so it contains both resumed frames and a new loss.
+                match overflows {
+                    1 => offer_batch(0.4),
+                    2 => {
+                        // This adjacent rejected frame leaves the next drain empty.
+                        ingress.offer(&[0.1; 4_800], 16_000.0, origin + 0.8);
+                    }
+                    3 => {
+                        ingress.offer(&[0.1; 1_600], 16_000.0, origin + 1.25);
+                        ingress.offer(&[0.1; 400], 8_000.0, origin + 1.35);
+                    }
+                    _ => panic!("unexpected overflow: {gap:?}"),
+                }
+            } else if (gap.start_time - 1.35).abs() < 0.00001 {
+                pipeline.stop();
+            }
+            gaps.push(gap);
+        }),
+    )
+    .await
+    .expect("sample-rate change should finish the test");
+
+    let expected = [
+        (DiscontinuityCause::Overflow, 0.2, 0.4),
+        (DiscontinuityCause::Overflow, 0.6, 0.8),
+        (DiscontinuityCause::Overflow, 0.8, 1.1),
+        (DiscontinuityCause::DeviceChanged, 1.1, 1.25),
+        (DiscontinuityCause::DeviceChanged, 1.35, 1.35),
+    ];
+    assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
+    for (gap, (cause, start, end)) in gaps.iter().zip(expected) {
+        assert_eq!(gap.cause, cause);
+        assert!((gap.start_time - start).abs() < 0.00001, "{gap:?}");
+        assert!((gap.end_time - end).abs() < 0.00001, "{gap:?}");
+    }
+    assert!((pipeline.snapshot().dropped_seconds - 0.7).abs() < 0.00001);
+}
+
+#[tokio::test]
 async fn window_boundary_keeps_tail_of_nondivisible_native_frame() {
     let origin = monotonic_uptime_seconds() - 100.0;
     let ingress = Arc::new(AudioIngress::default());

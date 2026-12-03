@@ -331,7 +331,7 @@ impl SourcePipeline {
         let mut last_decode_end: f64 = 0.0;
         let mut last_frame_end: Option<f64> = None;
         let mut last_frame_sequence: Option<u64> = None;
-        let mut latest_reported_overflow: Option<AudioDiscontinuity> = None;
+        let mut preceding_overflow: Option<(f64, f64)> = None;
         let mut last_sample_rate: Option<f64> = None;
         let mut recovering_worker = false;
 
@@ -377,6 +377,7 @@ impl SourcePipeline {
                 let batch_dur: f64 = batch.frames.iter().map(|f| f.duration()).sum();
                 self.inner.lock().metrics.retained_batch_seconds = batch_dur;
 
+                let mut batch_overflow = None;
                 for loss in &batch.losses {
                     let gap = AudioDiscontinuity {
                         source: self.source,
@@ -386,7 +387,7 @@ impl SourcePipeline {
                         cause: DiscontinuityCause::Overflow,
                         lost_duration: Some(loss.duration),
                     };
-                    latest_reported_overflow = Some(gap.clone());
+                    batch_overflow = Some((gap.start_time, gap.end_time));
                     on_event(TranscriptEvent::Gap(gap));
                 }
                 if !batch.losses.is_empty() {
@@ -432,11 +433,12 @@ impl SourcePipeline {
                             let mut unexplained_start = prev_end.min(time).max(0.0);
                             let unexplained_end = prev_end.max(time).max(0.0);
                             if time >= prev_end {
-                                if let Some(ref ov) = latest_reported_overflow {
-                                    if ov.start_time <= unexplained_start + 0.001
-                                        && ov.end_time > unexplained_start
+                                // A drain may contain frames after the preceding loss and a
+                                // newer loss after those frames. Account for them in timeline order.
+                                for (start, end) in preceding_overflow.into_iter().chain(batch_overflow) {
+                                    if start <= unexplained_start + 0.001 && end > unexplained_start
                                     {
-                                        unexplained_start = unexplained_end.min(ov.end_time);
+                                        unexplained_start = unexplained_end.min(end);
                                     }
                                 }
                             }
@@ -547,6 +549,20 @@ impl SourcePipeline {
                     let mut guard = self.inner.lock();
                     guard.metrics.retained_batch_seconds =
                         (guard.metrics.retained_batch_seconds - frame.duration()).max(0.0);
+                }
+
+                if let Some((start, end)) = batch_overflow {
+                    preceding_overflow = Some(match preceding_overflow {
+                        // Consecutive drains can report adjacent losses before another frame arrives.
+                        Some((previous_start, previous_end))
+                            if start <= previous_end + 0.001
+                                && end >= previous_start
+                                && last_frame_end.is_none_or(|frame_end| previous_end > frame_end) =>
+                        {
+                            (previous_start.min(start), previous_end.max(end))
+                        }
+                        _ => (start, end),
+                    });
                 }
 
                 if window.can_decode() && window.represented_end() - last_decode_end >= 0.32 {
