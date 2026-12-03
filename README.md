@@ -1,18 +1,12 @@
 <p align="center">
-  <img src="docs/assets/freely-banner.svg" alt="Freely meeting assistance with local transcription for macOS and Windows." width="100%">
+  <img src="docs/assets/freely-banner.svg" alt="Freely meeting assistance with local transcription for macOS." width="100%">
 </p>
 
 Freely transcribes the microphone and meeting audio you select, then helps you answer questions and summarize the conversation. The Rust desktop app uses GPUI with native interfaces for audio, screen capture and keyboard shortcuts. Local transcription works without a Freely account.
 
 ## Install
 
-Freely 1.0.0 is in candidate testing. The public [0.2.0 macOS preview](https://github.com/4wl2d/Freely/releases/tag/v0.2.0-preview) is still available.
-
-| Target system | 1.0.0 installer |
-| --- | --- |
-| macOS 15 or later on Apple Silicon | `Freely-1.0.0-macos-arm64.dmg` |
-| Windows 11 25H2 or later on x64 | `Freely-1.0.0-windows-x64.msi` |
-| Windows 11 25H2 or later on ARM64 | `Freely-1.0.0-windows-arm64.msi` |
+Freely 1.0.0 is in candidate testing for Apple Silicon Macs with macOS 15 or later. The candidate installer is `Freely-1.0.0-macos-arm64.dmg`. The public [0.2.0 macOS preview](https://github.com/4wl2d/Freely/releases/tag/v0.2.0-preview) is still available.
 
 Test builds and acceptance evidence are tracked in the [1.0.0 pull request](https://github.com/4wl2d/Freely/pull/12). Use the SHA-256 receipt that accompanies the installer. The 1.0.0 Desktop profile leaves the older preview's files in place. Choose your sources and reconnect the services you want to use during setup.
 
@@ -20,7 +14,7 @@ Test builds and acceptance evidence are tracked in the [1.0.0 pull request](http
 
 1. Choose your microphone and meeting application. Choose **All system audio** explicitly if you want that broader scope.
 2. Download the recommended local Parakeet model or select a multilingual Whisper profile. Once the files are verified, local recognition works offline.
-3. Choose **Start meeting** when you are ready to capture. Connect a local answer server or a supported provider if you want AI answers. Choose **Hint** or press **Cmd+Enter** on Mac or **Ctrl+Enter** on Windows during a meeting.
+3. Choose **Start meeting** when you are ready to capture. Connect a local answer server or a supported provider if you want AI answers. Choose **Hint** or press **Cmd+Enter** during a meeting.
 4. Choose **End** to stop capture and requests. You can explicitly save a transcript or completed summary as TXT or Markdown before ending.
 
 ## Choose what you share
@@ -35,7 +29,7 @@ See the [Desktop privacy and permission details](docs/privacy-and-permissions.md
 ## Development and evidence
 
 - [Build and test the Rust workspace](CONTRIBUTING.md)
-- [Build, sign and verify the three packages](docs/freely-1.0.0-release.md)
+- [Build, sign and verify the macOS package](docs/freely-1.0.0-release.md)
 - [Migration parity and open acceptance checks](docs/freely-1.0.0-parity.md)
 - [Benchmarks and their limits](docs/benchmarks.md)
 - [Project history and the earlier macOS preview](docs/history.md)
