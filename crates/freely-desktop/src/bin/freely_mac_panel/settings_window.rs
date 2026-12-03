@@ -43,6 +43,13 @@ pub(super) enum SettingsScope {
 }
 
 impl SettingsScope {
+    pub(super) fn is_meeting_only(self) -> bool {
+        match self {
+            Self::Preparation => false,
+            Self::MeetingPrivacy | Self::MeetingAnswerLanguage => true,
+        }
+    }
+
     fn initial_section(self) -> SettingsSection {
         match self {
             Self::Preparation => SettingsSection::Interface,

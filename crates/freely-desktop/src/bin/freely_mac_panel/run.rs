@@ -472,7 +472,13 @@ async fn serve(
                                 && panel.window.isVisible()
                                 && !panel.question.editor.hasMarkedText()
                         }
-                        _ => !session_running && (settings.is_some() || panel.window.isVisible()),
+                        _ => {
+                            !session_running
+                                && settings.as_ref().map_or_else(
+                                    || panel.window.isVisible(),
+                                    |opened| !opened.scope().is_meeting_only(),
+                                )
+                        }
                     } =>
             {
                 if let Some(settings) = &mut settings {
@@ -823,14 +829,22 @@ async fn serve(
             Message::Command(PanelCommand::DisplaySharePreparationFailed { revision })
                 if revision == initial.revision =>
             {
-                window.update(cx, |view, _, cx| {
+                let rejected = window.update(cx, |view, _, cx| {
                     if let Some(settings) = &mut view.settings {
                         if settings.sharing == SharingPreparation::Pending {
                             settings.sharing = SharingPreparation::Failed;
                             cx.notify();
+                            return true;
                         }
                     }
+                    false
                 })?;
+                if rejected
+                    && !session_running
+                    && retire_meeting_settings(&mut settings, window, cx, &export_dialog, revision)?
+                {
+                    panel.show()?;
+                }
             }
             Message::ChooseTextSize(selected)
                 if settings.as_ref().is_some_and(SettingsWindow::is_visible) =>
@@ -1008,10 +1022,7 @@ async fn serve(
                             .filter(|settings| settings.id == id)
                             .map(|settings| settings.scope)
                     })?;
-                    if matches!(
-                        scope,
-                        Some(SettingsScope::MeetingPrivacy | SettingsScope::MeetingAnswerLanguage)
-                    ) {
+                    if scope.is_some_and(SettingsScope::is_meeting_only) {
                         if matches!(scope, Some(SettingsScope::MeetingPrivacy))
                             && !can_close_settings(settings.as_ref(), window, cx)?
                         {
@@ -1054,11 +1065,7 @@ async fn serve(
                 {
                     panel.show()?;
                 }
-                let should_recheck_model = desktop && !running && session_running;
-                let retiring_answer_settings = should_recheck_model
-                    && settings.as_ref().is_some_and(|settings| {
-                        matches!(settings.scope(), SettingsScope::MeetingAnswerLanguage)
-                    });
+                let meeting_ended = desktop && !running && session_running;
                 let mut language = None;
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
                     let route = snapshot.screen_context.as_ref().filter(|_| running);
@@ -1094,7 +1101,7 @@ async fn serve(
                 })?;
                 close_plan_settings(close_plans)?;
                 publish_screen_request(revoke)?;
-                if should_recheck_model {
+                if meeting_ended {
                     panel.question.restore("", [0, 0], 0.0);
                     reload_local_model(window, cx, &mut model, &send)?;
                 }
@@ -1107,8 +1114,14 @@ async fn serve(
                     status_item = (!running).then(|| idle_status_item(mtm, send.clone(), language));
                     session_running = running;
                 }
-                if retiring_answer_settings
-                    && close_settings(&mut settings, cx, &export_dialog, initial.revision)?
+                if meeting_ended
+                    && retire_meeting_settings(
+                        &mut settings,
+                        window,
+                        cx,
+                        &export_dialog,
+                        initial.revision,
+                    )?
                 {
                     panel.show()?;
                 }
@@ -2169,6 +2182,30 @@ fn can_close_settings(
         }
         view.can_close_settings()
     })
+}
+
+fn retire_meeting_settings(
+    settings: &mut Option<SettingsWindow>,
+    primary: WindowHandle<PanelView>,
+    cx: &mut AsyncApp,
+    export_dialog: &ExportDialog,
+    revision: u64,
+) -> anyhow::Result<bool> {
+    let Some(opened) = settings
+        .as_ref()
+        .filter(|opened| opened.scope().is_meeting_only())
+    else {
+        return Ok(false);
+    };
+    let id = opened.id();
+    // The host still owns a pending Hide for full-display sharing.
+    // Its Hide command closes both windows, or its rejection lets us show the primary panel.
+    let can_retire = primary.update(cx, |view, _, _| {
+        view.settings.as_ref().is_some_and(|surface| {
+            surface.id == id && surface.sharing != SharingPreparation::Pending
+        })
+    })?;
+    Ok(can_retire && close_settings(settings, cx, export_dialog, revision)?)
 }
 
 fn close_settings(
