@@ -124,6 +124,10 @@ fn closed_reply_pipe_is_a_recoverable_worker_disconnect() {
 
 #[test]
 fn unconfirmed_deadline_and_corrupt_reply_are_fatal() {
+    assert_eq!(
+        transport_reason(&io::ErrorKind::TimedOut.into()),
+        WorkerReason::OtherTransport
+    );
     assert!(matches!(
         decode_transport_error(
             io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
@@ -155,6 +159,7 @@ fn an_elapsed_onnx_decode_is_recoverable_after_confirmed_worker_cleanup() {
     let bridge = PipeBridge::start(reply_read, request_write).unwrap();
     let error = decode(&bridge, 1, &[1.0], Duration::ZERO, || false, || false).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(transport_reason(&error), WorkerReason::Deadline);
     drop(reply_write);
     assert!(bridge.join());
     assert!(matches!(

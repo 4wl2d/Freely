@@ -15,8 +15,10 @@ pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG}
 use crate::OrtInt8TdtEngine;
 use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+#[cfg(any(target_os = "windows", test))]
+use incidents::WorkerReason;
 #[cfg(target_os = "windows")]
-use incidents::{IncidentObserver, WorkerPhase, WorkerReason};
+use incidents::{IncidentObserver, WorkerPhase};
 #[cfg(target_os = "windows")]
 use job::JobChild;
 #[cfg(target_os = "windows")]
@@ -231,6 +233,13 @@ fn is_pipe_disconnect(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_worker_deadline(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<WorkerDeadlineElapsed>())
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn decode_transport_error(
     error: io::Error,
     cancelled_or_stopping: bool,
@@ -240,21 +249,17 @@ fn decode_transport_error(
         SttError::Cancelled
     } else if is_pipe_disconnect(&error) {
         SttError::WorkerDisconnected
-    } else if recover_onnx_deadline
-        && error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<WorkerDeadlineElapsed>())
-    {
+    } else if recover_onnx_deadline && is_worker_deadline(&error) {
         SttError::WorkerTimedOut
     } else {
         SttError::InferenceFailed(error.to_string())
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn transport_reason(error: &io::Error) -> WorkerReason {
     match error.kind() {
-        io::ErrorKind::TimedOut => WorkerReason::Deadline,
+        io::ErrorKind::TimedOut if is_worker_deadline(error) => WorkerReason::Deadline,
         io::ErrorKind::InvalidData => WorkerReason::InvalidReply,
         _ if is_pipe_disconnect(error) => WorkerReason::PipeDisconnected,
         _ => WorkerReason::OtherTransport,
