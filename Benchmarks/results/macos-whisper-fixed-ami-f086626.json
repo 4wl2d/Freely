@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "investigationRevision": "f0866269192cfced3a40d31952a7357d654db9bd",
+  "scope": "Packaged macOS ARM64 native CPU Whisper worker lexical probe on six fixed AMI prefix pairs",
+  "package": {
+    "sourceRevision": "cdd5ff61c80770776d29864477f22b26a103f89a",
+    "sourceTree": "596388a5e5ece0e803afa656cc076531c5f0bf2a",
+    "dmgSha256": "3f467ff80f40b321fbfcfd0e4c7eb4f4b70d504ac7bf503fdd7b7b6d6e85c6f9",
+    "sessionBinarySha256": "8362a55a3f8a43e2ee8bdeff5c563f095d45a0da7a9d3aeb8a57947277bab560",
+    "signature": "ad hoc"
+  },
+  "model": {
+    "id": "whisper-small-q5_1",
+    "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+    "sha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    "sizeBytes": 190085487,
+    "language": "en"
+  },
+  "source": {
+    "preparedReceiptSha256": "8cf55bce28c4041f88c83915478e7944f2c5d038ca7cc65f5fc589758342f706",
+    "remotePcmSha256": "25ae4f8af692c51ab1998eeec90cf00912adb6bfb73553ebaac1d3d1d04cd071",
+    "parakeetReportSha256": "9c09df504d94160034e5fa28245a911b2312baefeaa61d45943ea5b9c3735277",
+    "fixedCasesSha256": "6a1f197a75693b43b35bdd326aa2958795676f133ffc082d2e168db63b827bdc",
+    "parakeetTraceSha256": "b87b14864451735feb0742dea070bee04ab1cdbf6289e8d05c2f62580236f758"
+  },
+  "sampleRateHz": 16000,
+  "requests": 12,
+  "responses": 12,
+  "distinctPcmWindows": 7,
+  "counts": {
+    "early": {
+      "requests": 6,
+      "whisperTokenPresent": 1,
+      "parakeetTokenPresentInPriorReplay": 0
+    },
+    "later": {
+      "requests": 6,
+      "whisperTokenPresent": 4,
+      "parakeetTokenPresentInPriorReplay": 6
+    }
+  },
+  "standaloneWorkerRoundTripMilliseconds": {
+    "min": 563.882,
+    "max": 615.754
+  },
+  "workerExitCode": 0,
+  "packageDetached": true,
+  "networkDeniedLoopbackControl": true,
+  "coordinatorMeasured": false,
+  "visibilityMeasured": false,
+  "privatePlanSha256": "fec8ea7c8694677b0267e608c16f8aa380f4811fdffa35e00ad345bd46c2fbbe",
+  "privateReceiptSha256": "084ff987a8f3200086cd257e5c3fbd2760f96e43c0fc291e2e44182c8bfb659e"
+}

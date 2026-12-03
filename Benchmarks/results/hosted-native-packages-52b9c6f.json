@@ -1,0 +1,233 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "pullRequestHead": "52b9c6fb47cca9bab22bfa0126a61fae580031e7",
+  "workflowCheckout": "99aab42d2dd169ddbb99ffa55ac730f5e42bc602",
+  "sourceTree": "e15901ee9a082bce4b5a66c80afaaccad3be15c8",
+  "workflowRunId": 46978370157,
+  "scope": "Hosted package validation for two ad hoc macOS DMGs and two unsigned Windows MSIs. Windows smoke reports raw GPUI adapter fields. Native client hardware and Direct3D feature level have separate evidence.",
+  "macos": [
+    {
+      "runner": "macos-15",
+      "architecture": "arm64",
+      "minimumMacOS": "15.0",
+      "signing": "ad hoc",
+      "jobId": 143812189655,
+      "artifacts": {
+        "package": 15660157224,
+        "firstRun": 15660603865
+      },
+      "packageSha256": {
+        "installer": "0e118d8c4688cd58e0244de8840fa5612cade751b64c64c5a94532ed3ccfb799",
+        "inventory": "136b74d8ffe9e7eee0f8bb5400cc8f9254c36bda6a34f6ec59f38071eca15bd7",
+        "sbom": "ac04b9024d4d4d9117edb54da97e08e9d6c2b26ebf2bd573683101fbbd53e7db"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "firstRunPngSha256": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4"
+    },
+    {
+      "runner": "macos-26",
+      "architecture": "arm64",
+      "minimumMacOS": "15.0",
+      "signing": "ad hoc",
+      "jobId": 143812189285,
+      "artifacts": {
+        "package": 15661276860,
+        "firstRun": 15661182003
+      },
+      "packageSha256": {
+        "installer": "31c28bca7bc0059102c79c2e150699395fa51fb12ad4a9ba5864638608d7daab",
+        "inventory": "b20f11637e92e3367da89b36446001b8cc378044aca4f52f2a3ae2b061ac69f6",
+        "sbom": "ac04b9024d4d4d9117edb54da97e08e9d6c2b26ebf2bd573683101fbbd53e7db"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "firstRunPngSha256": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+      "syntheticSurfaces": {
+        "artifactId": 15660048955,
+        "receiptSha256": "0b90b05dc553d37c49bdae3fa5d5c8cd8f56f803ab251ea9f664eeb3d6c9dde4",
+        "frames": {
+          "meeting": {
+            "width": 720,
+            "height": 520,
+            "sha256": "88147e8f381657069171f3108a0c1a2b8167e0e229250246722425f65f14e8e6"
+          },
+          "answer": {
+            "width": 720,
+            "height": 520,
+            "sha256": "aca7ba2c9f9045a08d4900206c81f38b90f73ca30e5ec5837559bd7e91e994ac"
+          },
+          "connection-error": {
+            "width": 720,
+            "height": 520,
+            "sha256": "dbd798ae914dba5d198555008afeec0bbc468a6ee66ccc9a669674e0974d88aa"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 572,
+            "sha256": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6"
+          }
+        }
+      }
+    }
+  ],
+  "windows": [
+    {
+      "architecture": "arm64",
+      "operatingSystem": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "jobId": 143812190220,
+      "artifacts": {
+        "package": 15658453159,
+        "upgrade": 15659247431,
+        "installed": 15659602384
+      },
+      "packageSha256": {
+        "installer": "0af7b3f27c1880df0d24e4db620684256745738c5244165a97d26f3a54b0c9d5",
+        "inventory": "d2d9cf4f94fc0e39a6ebb6d3354aa45fc2aee0465a552ffa800f2edb9a0f0398",
+        "sbom": "a0b54a239af16112af386e465347f98f1fe4162e218482ccb37b0dd51f568b97"
+      },
+      "verifiedCabinetPayloadFiles": 24,
+      "installedExecutableSha256": "2d093b05a0fbb3b681ead93600fb2e513bd9a35b4de93bf56cf4e838975d5462",
+      "unsignedUpgradePassed": true,
+      "endToSessionExitMs": 60,
+      "meetingJobEmpty": true,
+      "smokeCaptures": [
+        {
+          "mode": "launch",
+          "sha256": "065c8e4607dea2eeac004612180a9327c14aacbcf6edb8683188c04d803e2cd8",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.9818"
+          }
+        },
+        {
+          "mode": "hosted-panel",
+          "sha256": "065c8e4607dea2eeac004612180a9327c14aacbcf6edb8683188c04d803e2cd8",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.9818"
+          }
+        }
+      ],
+      "syntheticSurfaces": {
+        "artifactId": 15660272581,
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
+    },
+    {
+      "architecture": "x64",
+      "operatingSystem": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "jobId": 143812189808,
+      "artifacts": {
+        "package": 15661335967,
+        "upgrade": 15659408526,
+        "installed": 15661316148
+      },
+      "packageSha256": {
+        "installer": "7dcf07c4ed24ea3f34251d606ad82708b3abf059f3062aea308aa28752f622aa",
+        "inventory": "dfe1593060280f8b7c2b3e2906390c99f91e1fa24fce718e2dd8c979a911740a",
+        "sbom": "53ffd107dbc655285ab842280827831d2b66c775300b6706ee84220c8396a1b9"
+      },
+      "verifiedCabinetPayloadFiles": 25,
+      "installedExecutableSha256": "020158fc9e08517413a622ed5069102659ca570d9b4d442e77a7062020165c70",
+      "unsignedUpgradePassed": true,
+      "endToSessionExitMs": 61,
+      "meetingJobEmpty": true,
+      "smokeCaptures": [
+        {
+          "mode": "launch",
+          "sha256": "ba2fba52866b2c7ef24611e2b1e092c3e6a2e8bac436ab50bc255ee1b60ac828",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.33648"
+          }
+        },
+        {
+          "mode": "hosted-panel",
+          "sha256": "ba2fba52866b2c7ef24611e2b1e092c3e6a2e8bac436ab50bc255ee1b60ac828",
+          "rendered": true,
+          "repainted": true,
+          "onnxRuntimeLoaded": true,
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "renderer": {
+            "is_software_emulated": false,
+            "device_name": "Microsoft Basic Render Driver",
+            "driver_name": "Unknown Vendor (ID: 0x1414)",
+            "driver_info": "10.0.26100.33648"
+          }
+        }
+      ],
+      "syntheticSurfaces": {
+        "artifactId": 15659883829,
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
+    }
+  ],
+  "requiredJobId": 143832420093,
+  "workflowConclusion": "success"
+}

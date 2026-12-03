@@ -1,0 +1,116 @@
+{
+  "phase": "phase0-spike-a-stt",
+  "platform": "macOS",
+  "passed": false,
+  "gate_checks": {
+    "heldout_remote_wer_le_24_percent": true,
+    "dual_dense_processing_rtf_le_0_60": true,
+    "active_cancel_p95_le_45ms": true,
+    "peak_rss_le_380_mib": true,
+    "unload_returns_to_baseline": false,
+    "warm_reload_le_250ms": true
+  },
+  "backend": "coreml-direct-tdt-v3",
+  "binary_sha256": "0a8073f9c0e26c39b025ca83bc7af409bbac58203e13afb75e24f0879263eaaa",
+  "single_shared_model": true,
+  "paced": false,
+  "dense_calibration": {
+    "seconds_per_source": 1200,
+    "partial_updates": 7520,
+    "dual_processing_rtf": 0.5564661012833333,
+    "wall_seconds": 668.687159875
+  },
+  "paired_heldout": {
+    "seconds_per_source": 300,
+    "local_word_errors": 14,
+    "local_reference_words": 28,
+    "local_wer": 0.5,
+    "remote_word_errors": 210,
+    "remote_reference_words": 894,
+    "remote_wer": 0.2348993288590604
+  },
+  "active_cancel_p95_ms": 29.928084000000002,
+  "cancellation_attempts": [
+    {
+      "delay_ms": 5,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 29.928084000000002
+    },
+    {
+      "delay_ms": 20,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 11.481916
+    },
+    {
+      "delay_ms": 50,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 0.052666
+    },
+    {
+      "delay_ms": 5,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 19.742292000000003
+    },
+    {
+      "delay_ms": 20,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 6.422667
+    },
+    {
+      "delay_ms": 50,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 0.292167
+    },
+    {
+      "delay_ms": 5,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 26.348582999999998
+    },
+    {
+      "delay_ms": 20,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 7.101500000000001
+    },
+    {
+      "delay_ms": 50,
+      "active": true,
+      "cancelled": true,
+      "termination_ms": 0.19295900000000002
+    }
+  ],
+  "initial_load_ms": 216.758833,
+  "warm_reload_ms": 91.932125,
+  "memory": {
+    "baseline": {
+      "resident_bytes": 9682944,
+      "phys_footprint_bytes": 1999256,
+      "resident_mib": 9.234375,
+      "phys_footprint_mib": 1.9066390991210938
+    },
+    "after_load": {
+      "resident_bytes": 45940736,
+      "phys_footprint_bytes": 31392512,
+      "resident_mib": 43.8125,
+      "phys_footprint_mib": 29.938232421875
+    },
+    "unloaded_after_200ms": {
+      "resident_bytes": 75464704,
+      "phys_footprint_bytes": 30540568,
+      "resident_mib": 71.96875,
+      "phys_footprint_mib": 29.125755310058594
+    },
+    "sampled_peak_active_rss_bytes": 116490240,
+    "sampled_peak_active_footprint_bytes": 58475288,
+    "kernel_peak_rss_bytes": 116523008,
+    "retained_rss_bytes": 65781760,
+    "retained_footprint_bytes": 28541312
+  }
+}

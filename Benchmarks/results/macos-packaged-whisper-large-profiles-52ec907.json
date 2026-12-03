@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "platform": {
+    "architecture": "arm64",
+    "macOS": "26.6.2",
+    "chip": "Apple M5 Max"
+  },
+  "installerSourceRevision": "52ec907c15a6fb32da683ad9c8b73f4d0d28823a",
+  "installerSourceTree": "c22a99591829d5522374435b6d2ad5706dc8cbc5",
+  "workerPackageRevision": "cdd5ff61c80770776d29864477f22b26a103f89a",
+  "workerPackageTree": "596388a5e5ece0e803afa656cc076531c5f0bf2a",
+  "dmgSha256": "3f467ff80f40b321fbfcfd0e4c7eb4f4b70d504ac7bf503fdd7b7b6d6e85c6f9",
+  "workerSha256": "8362a55a3f8a43e2ee8bdeff5c563f095d45a0da7a9d3aeb8a57947277bab560",
+  "scope": "Fresh temporary model install with the production HTTPS installer, followed by offline decode through the mounted ad hoc macOS package.",
+  "fixtureSelection": "The first three lexical IDs in each previously frozen Russian Common Voice and English AMI plan",
+  "fixtureSources": [
+    {
+      "language": "ru",
+      "collection": "Common Voice 21 read questions",
+      "license": "CC0-1.0"
+    },
+    {
+      "language": "en",
+      "collection": "AMI ES2004d native replay plan",
+      "license": "CC BY 4.0"
+    }
+  ],
+  "requestCount": 12,
+  "installationReceiptSha256": "2f0986d32b81ac25ffc841d07752d43c5176a93d69f4c67ee96388bd47353463",
+  "workerReceiptSha256": "0e1f7bd36c9ee69c1288629e3e5ca77cae4f3aefe20d94686ffa4c4451b24536",
+  "results": [
+    {
+      "model": "whisper-medium-q5_0",
+      "verifiedBytes": 539212467,
+      "sha256": "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+      "languages": [
+        {
+          "hint": "ru",
+          "workerExit": 0,
+          "smokeElapsedSeconds": 5.315,
+          "fixtures": [
+            {
+              "id": "common_voice_ru_18854917",
+              "inputSha256": "145473353ef68a1221316196f6d710bf96725d6a85c9ab839814dc28bd025523",
+              "pcmSha256": "8f4e1ebccefdd8c25d428f7f4b680f84b5e1c1f2113f8a8ab776f232f9c66172",
+              "durationSeconds": 8.568,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "5ff7aa247490f93fe3802558e579c8f9e33a44cbad56c0ab5127bad70fe5fcb4"
+            },
+            {
+              "id": "common_voice_ru_18866252",
+              "inputSha256": "0236552feccd2589437b1fb2cf23674a8811baf5941aac9c4321d35aa593aba2",
+              "pcmSha256": "eefb7f009ba2937d804382311b33f3a98ae15afbb05b4ce7240ac90543434a88",
+              "durationSeconds": 2.304,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "146a313ff78589861781a6a58cde190b2584beaefd1d475afe3f850580c49867"
+            },
+            {
+              "id": "common_voice_ru_18883585",
+              "inputSha256": "cc315117b102d581aeae3232736fa2224da06741adb65c89a3c5166497938b5e",
+              "pcmSha256": "390baec08ae1a05724048fbe4c59aac52cf127df9f05273d39c8a0d1aca33fd9",
+              "durationSeconds": 4.896,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "aa4d0b664fcc2c312e12ec4f05f1e85b0ff96fb15828d9e7f25910c843a7a5a1"
+            }
+          ]
+        },
+        {
+          "hint": "en",
+          "workerExit": 0,
+          "smokeElapsedSeconds": 5.237,
+          "fixtures": [
+            {
+              "id": "ami-native-01",
+              "inputSha256": "2e00d9360bac025d5b45fd482b0428c6f0c91b9371e989e1bc71da417bd8d5f5",
+              "pcmSha256": "cc4d76b457de8b00067a0360e928c94feee37a3f008e2f22506db12e295a6386",
+              "durationSeconds": 5.48,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "a5e78920083cec3126c878c1c276d0ea7f4feae2c39d56e78004a7d505d069ac"
+            },
+            {
+              "id": "ami-native-02",
+              "inputSha256": "082b428d215ae37ed820db3ce05b47b7cf782cb2d79ef464a20b7acf7dcbcba0",
+              "pcmSha256": "61dd71976634f0265d0b30e4fb141a5ac1040f3675cfd2ac37a1f55b70045e5f",
+              "durationSeconds": 7.4,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "3c68dae9a42bfcf0be1e57625ca38e1a2dca6cd2bce786fd8a3cca03d63781f2"
+            },
+            {
+              "id": "ami-native-03",
+              "inputSha256": "cb4e33b7e1e44e35952825bfe8107d5b1e514af7a131ae6905c729c98f207854",
+              "pcmSha256": "9f5997287b7cc86601e402c52e4ec056d7c531ed82b887f7d1ad5d1049d9dd0c",
+              "durationSeconds": 5.12,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "25b6be103ea5db7248339ab5eeb8cadad6a9e5dd730147c99e4be54c61e03185"
+            }
+          ]
+        }
+      ],
+      "modelRevision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "downloadAndVerificationSeconds": 26.025
+    },
+    {
+      "model": "whisper-large-v3-turbo-q5_0",
+      "verifiedBytes": 574041195,
+      "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+      "languages": [
+        {
+          "hint": "ru",
+          "workerExit": 0,
+          "smokeElapsedSeconds": 8.177,
+          "fixtures": [
+            {
+              "id": "common_voice_ru_18854917",
+              "inputSha256": "145473353ef68a1221316196f6d710bf96725d6a85c9ab839814dc28bd025523",
+              "pcmSha256": "8f4e1ebccefdd8c25d428f7f4b680f84b5e1c1f2113f8a8ab776f232f9c66172",
+              "durationSeconds": 8.568,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "1ab3c1e8f17728a8d944324448a58bf881a5bef1ab42223b5bfb941a0de415d7"
+            },
+            {
+              "id": "common_voice_ru_18866252",
+              "inputSha256": "0236552feccd2589437b1fb2cf23674a8811baf5941aac9c4321d35aa593aba2",
+              "pcmSha256": "eefb7f009ba2937d804382311b33f3a98ae15afbb05b4ce7240ac90543434a88",
+              "durationSeconds": 2.304,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "8e9483f8974ca99c81117ffec80809ebfa4c2aeb8ec69e5fa87c693743a047e7"
+            },
+            {
+              "id": "common_voice_ru_18883585",
+              "inputSha256": "cc315117b102d581aeae3232736fa2224da06741adb65c89a3c5166497938b5e",
+              "pcmSha256": "390baec08ae1a05724048fbe4c59aac52cf127df9f05273d39c8a0d1aca33fd9",
+              "durationSeconds": 4.896,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "010d8ffa4d4f3d1550febe0ae747a875fbafd110f809855cba6194d816dad814"
+            }
+          ]
+        },
+        {
+          "hint": "en",
+          "workerExit": 0,
+          "smokeElapsedSeconds": 8.159,
+          "fixtures": [
+            {
+              "id": "ami-native-01",
+              "inputSha256": "2e00d9360bac025d5b45fd482b0428c6f0c91b9371e989e1bc71da417bd8d5f5",
+              "pcmSha256": "cc4d76b457de8b00067a0360e928c94feee37a3f008e2f22506db12e295a6386",
+              "durationSeconds": 5.48,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "a5e78920083cec3126c878c1c276d0ea7f4feae2c39d56e78004a7d505d069ac"
+            },
+            {
+              "id": "ami-native-02",
+              "inputSha256": "082b428d215ae37ed820db3ce05b47b7cf782cb2d79ef464a20b7acf7dcbcba0",
+              "pcmSha256": "61dd71976634f0265d0b30e4fb141a5ac1040f3675cfd2ac37a1f55b70045e5f",
+              "durationSeconds": 7.4,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "3c68dae9a42bfcf0be1e57625ca38e1a2dca6cd2bce786fd8a3cca03d63781f2"
+            },
+            {
+              "id": "ami-native-03",
+              "inputSha256": "cb4e33b7e1e44e35952825bfe8107d5b1e514af7a131ae6905c729c98f207854",
+              "pcmSha256": "9f5997287b7cc86601e402c52e4ec056d7c531ed82b887f7d1ad5d1049d9dd0c",
+              "durationSeconds": 5.12,
+              "hasExpectedScript": true,
+              "hypothesisSha256": "2664ed8ad07fd27e1253b1e274dd30e1ee804952050a610fc2e4d00447a87985"
+            }
+          ]
+        }
+      ],
+      "modelRevision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "downloadAndVerificationSeconds": 27.452
+    }
+  ]
+}

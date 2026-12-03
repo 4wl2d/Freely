@@ -8,16 +8,21 @@ icon = "run"
 command = "./script/build_and_run.sh"
 
 [[actions]]
-name = "Diagnostics"
+name = "Run and verify"
 icon = "run"
-command = "./script/build_and_run.sh --diagnostics"
+command = "./script/build_and_run.sh --verify"
 
 [[actions]]
-name = "Background tests"
+name = "Test Rust"
+icon = "run"
+command = "./script/test.sh"
+
+[[actions]]
+name = "Swift preview background tests"
 icon = "run"
 command = "./script/harness.py start"
 
 [[actions]]
-name = "Stop tests"
+name = "Stop Swift preview tests"
 icon = "run"
 command = "./script/harness.py stop"

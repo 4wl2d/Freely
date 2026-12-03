@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "6bc6c602b834c573bff95fdff23b01521015a5a2",
+  "sourceTree": "034e175d15d848bbe0299ec672af75323e75660b",
+  "scope": "Russian read-question accuracy through the ad hoc packaged macOS Core ML worker, unpaced offline",
+  "acousticConditions": "unknown",
+  "corpus": "Russian scripted Common Voice questions",
+  "referenceSha256": "bbcfa2548d870da644632a9662a58c734ebdd4dccd9afa8635628b90da9a43bb",
+  "model": {
+    "id": "parakeet-tdt-v3-int8",
+    "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe"
+  },
+  "package": {
+    "signature": "Ad hoc",
+    "installerSha256": "e26eb730026a951844ecdc512bfde6942e444916b88e652eceb3668071121c61",
+    "inventorySha256": "0d435c05a2ec4e9032f56df09389f6e9c0ce249621c19d5fbe81a69874739923",
+    "sbomSha256": "fdf63d81aface4b1026a4e20c013b003b646533ecdaa499a9de7fda80752128f",
+    "packagedWorkerSha256": "1227620db3ac102a77bf6ab428b52a6dd1c327a76d0c7cfc37dbc41aea63c980"
+  },
+  "clipCount": 539,
+  "speakerCount": 437,
+  "inputAudioSeconds": 2294.970125,
+  "decodeRequests": 539,
+  "failedClips": 0,
+  "emptyClips": 0,
+  "referenceWords": 3302,
+  "wordErrors": 262,
+  "wer": 0.07934585099939431,
+  "identicalRawHypothesesToHistorical": 539,
+  "workerExitCode": 0,
+  "rawReceiptsSha256": {
+    "summary": "a85d1cd1b2138cf9e31925861f9e52e859602d66662823f51048c166168e3dbf",
+    "trace": "16ac6eb3b5314b9ff4758e4f23ae1360b6f6f1e58588ff60c38d81317ed00540",
+    "score": "519d13498e86612412abe6d5c046ff06c0ca196aa36544d8b0ee485f07e10b15"
+  }
+}

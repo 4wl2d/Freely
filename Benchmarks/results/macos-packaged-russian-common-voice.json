@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-01",
+  "platform": {
+    "chip": "Apple M5 Max",
+    "macOS": "26.6.2",
+    "build": "25G83",
+    "target": "aarch64-apple-darwin"
+  },
+  "candidate": {
+    "sourceRevision": "6f5cc49357e3157789125ade0500d5ccd642f9da",
+    "sourceTree": "03ab19c1cd6691605fa225daa43cdb0216b8b917",
+    "dmgSha256": "17e3d137449c02e6b322e90bbfb2a915a1ded9f71d389228eaa03aac62ad0db6",
+    "sessionBinarySha256": "179258bd872b20eea7f9f60f07c36f0eb118fc25c01e99dcc3befd4f0955f8da",
+    "signature": "ad hoc"
+  },
+  "corpus": {
+    "id": "ru-common-voice-21-scripted-questions-v1",
+    "license": "CC0-1.0",
+    "archiveSha256": "5865b7163a3706bedf362dc5e9d784a7ac4ef664bca2903fd09eba1ce5752cbc",
+    "referenceSha256": "bbcfa2548d870da644632a9662a58c734ebdd4dccd9afa8635628b90da9a43bb",
+    "clips": 539,
+    "speakers": 437,
+    "audioSeconds": 2294.970125,
+    "maximumClipSeconds": 9.504
+  },
+  "method": {
+    "audio": "One mono 16 kHz little-endian float32 window per MP3 using ffmpeg.",
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "inference": "Unpaced anonymous socket replay through the packaged macOS speech worker. Sandbox TCP denial checked against a local listener.",
+    "scorer": "Benchmarks/STT/analyze.py --word-profile unicode",
+    "acousticLabels": "Unknown",
+    "scope": "Read Russian question accuracy. Conversation, mixed-language audio, live capture, UI latency and automatic assistance require separate runs."
+  },
+  "results": [
+    {
+      "model": "parakeet-tdt-v3-int8",
+      "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+      "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+      "languageHint": null,
+      "verifiedModelFiles": 21,
+      "referenceWords": 3302,
+      "wordErrors": 262,
+      "wer": 0.07934585099939431,
+      "failedClips": 0,
+      "emptyClips": 0,
+      "workerExitCode": 0,
+      "replaySha256": "4d74dc72dd8f266b52601d4af0754e0275b606d67acea1562f63f6f985cabc96",
+      "scoringReceiptSha256": "0d9f5bcb84ccbc95262bb192dde7e54256b87199cca8f2aa88f9c5abeac36a58"
+    },
+    {
+      "model": "whisper-base-q5_1",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "manifestSha256": "e95fdbdfa252dc1ffa78820a8615084156bde6d450a20c4727365b555cb1400e",
+      "languageHint": "ru",
+      "verifiedModelFiles": 1,
+      "referenceWords": 3302,
+      "wordErrors": 1005,
+      "wer": 0.30436099333737127,
+      "failedClips": 0,
+      "emptyClips": 0,
+      "workerExitCode": 0,
+      "replaySha256": "4cf990cbb8f0ba679355eda8cbfd62c4d5767924ab44cce48e9c4bf0756bbc81",
+      "scoringReceiptSha256": "fa095a80e52c3d9999dab42b75509280326b12a15e44c943ded54c02e48cd8a0"
+    }
+  ]
+}

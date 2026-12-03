@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 1,
+  "status": "unreviewed-source-candidates",
+  "metadataCheckedUtc": "2026-12-02",
+  "wikiVoices": {
+    "collectionUrl": "https://commons.wikimedia.org/wiki/Category:Oral_History_(videos)",
+    "sourceMediaLicense": "CC0-1.0",
+    "russian": [
+      {
+        "archiveId": 1453,
+        "commonsPageId": 81757819,
+        "commonsPageRevision": 1145367296,
+        "mediaBytes": 178548800,
+        "publisherMediaSha1": "62455800d7d455bdd886998d248287e75c93e015"
+      },
+      {
+        "archiveId": 1465,
+        "commonsPageId": 81696153,
+        "commonsPageRevision": 1241832344,
+        "mediaBytes": 171529128,
+        "publisherMediaSha1": "8d0d79b9865e883f42123ae9fda27a3f46a1911f"
+      },
+      {
+        "archiveId": 1565,
+        "commonsPageId": 81696354,
+        "commonsPageRevision": 1232707962,
+        "mediaBytes": 188509448,
+        "publisherMediaSha1": "32412ec642486e9cc618b40b420a099161d444c9"
+      },
+      {
+        "archiveId": 1599,
+        "commonsPageId": 81767225,
+        "commonsPageRevision": 1168621667,
+        "mediaBytes": 285425857,
+        "publisherMediaSha1": "402540c0aab684bd72a0c4ffeac8104cc3934b1a"
+      },
+      {
+        "archiveId": 1621,
+        "commonsPageId": 36973962,
+        "commonsPageRevision": 1233001274,
+        "mediaBytes": 640213606,
+        "publisherMediaSha1": "c246222bddb9066156e3ebf289cd82c4f840c3d4"
+      },
+      {
+        "archiveId": 1629,
+        "commonsPageId": 36973966,
+        "commonsPageRevision": 1068058381,
+        "mediaBytes": 790473815,
+        "publisherMediaSha1": "cb1c7fe456aab34121c22724bb6bbc959c26240f"
+      },
+      {
+        "archiveId": 1669,
+        "commonsPageId": 49137975,
+        "commonsPageRevision": 744085266,
+        "mediaBytes": 291075862,
+        "publisherMediaSha1": "2fbd150aa8f6a2fdde8a53f624a0a1cc0e2380ba"
+      },
+      {
+        "archiveId": 1677,
+        "commonsPageId": 81758611,
+        "commonsPageRevision": 1102356786,
+        "mediaBytes": 230099883,
+        "publisherMediaSha1": "26d57e90768667a35e1d1b7be4080f9f08848f08"
+      },
+      {
+        "archiveId": 1748,
+        "commonsPageId": 81487567,
+        "commonsPageRevision": 1152352944,
+        "mediaBytes": 174291657,
+        "publisherMediaSha1": "d4619e1b4f624c123cc4c8d98ec40dbae330d1c2"
+      },
+      {
+        "archiveId": 1779,
+        "commonsPageId": 48203614,
+        "commonsPageRevision": 877540388,
+        "mediaBytes": 259564367,
+        "publisherMediaSha1": "022b6d410aa65b53a5b84136e6c8077830aae74f"
+      },
+      {
+        "archiveId": 1819,
+        "commonsPageId": 81486263,
+        "commonsPageRevision": 1219548123,
+        "mediaBytes": 145541248,
+        "publisherMediaSha1": "c34c75995e220ae53f1a5171519731c8b69c3e45"
+      },
+      {
+        "archiveId": 1852,
+        "commonsPageId": 48203599,
+        "commonsPageRevision": 981373488,
+        "mediaBytes": 254842562,
+        "publisherMediaSha1": "b186f56778cdc6bd70c0975aa96d0cd97a30630c"
+      }
+    ],
+    "mixedSeed": {
+      "archiveId": 1532,
+      "commonsPageId": 38440269,
+      "commonsPageRevision": 483524248,
+      "mediaBytes": 563497417,
+      "publisherMediaSha1": "72a87fc097c87c245697b512f6ea1fdbe60c4d37",
+      "publisherTranscriptUrl": "https://oralhistory.ru/talks/orh-1532.pdf#page=2"
+    }
+  },
+  "dataHiveRussian": {
+    "datasetUrl": "https://huggingface.co/datasets/datahiveai/russian-conversations-sample",
+    "revision": "1d22534f5a9ef4a377bc42faeb456d456ce29850",
+    "license": "CC-BY-4.0",
+    "metadataPath": "preview/metadata.jsonl",
+    "metadataBytes": 5037,
+    "metadataSha256": "c5118393782ae5988165f6fb705ddbdb1ff1713a914b703336a6517be2c593e9",
+    "callCount": 20,
+    "totalDurationSeconds": 10876.224,
+    "publisherChannelRoles": {
+      "left": "caller",
+      "right": "callee"
+    },
+    "media": {
+      "ru_000001.mp3": {
+        "bytes": 6418220,
+        "lfsSha256": "d83967d4e62f9214eba0aab72c2d5aac4638c5b2b34ca619907b2101c2894d8f"
+      },
+      "ru_000002.mp3": {
+        "bytes": 2705324,
+        "lfsSha256": "89fa89a61b8564b6261498f4c1ee3cf8cc5982f122caa126ca9cae0a2a64415d"
+      },
+      "ru_000003.mp3": {
+        "bytes": 10551596,
+        "lfsSha256": "a1149d132ddca22a70de658cca59e609b4595df74855b074b2d1ed9cf6889d7f"
+      },
+      "ru_000004.mp3": {
+        "bytes": 3512876,
+        "lfsSha256": "52cd538d26671160492657e54b4cb70dc7f454e15cdd3dd01f679afd7a4b5d21"
+      },
+      "ru_000005.mp3": {
+        "bytes": 5707052,
+        "lfsSha256": "c86ceb01cef6337f2738d45fcca703ddc88c82bceab5be8195d7dbff0cad4a45"
+      },
+      "ru_000006.mp3": {
+        "bytes": 5755820,
+        "lfsSha256": "579b2c44aff45522a7a665c92c86ee0b797417fdbc73166f49214b791a12428f"
+      },
+      "ru_000007.mp3": {
+        "bytes": 3810476,
+        "lfsSha256": "c9b4d949b4fc3ad2becd516b0394ef14a15a7b39c8b190cf6d429534dd595170"
+      },
+      "ru_000008.mp3": {
+        "bytes": 10849580,
+        "lfsSha256": "591495fc0ecd605b3fa0336cc22f1299195de154b0628abb74ad6375c7a61ed1"
+      },
+      "ru_000009.mp3": {
+        "bytes": 9778220,
+        "lfsSha256": "1966945b3fd4c38460533a7c05a2e7f64d96343dd86d1a6e4a746799c3374a42"
+      },
+      "ru_000010.mp3": {
+        "bytes": 34065836,
+        "lfsSha256": "5561f59008a6df48f705217cccd0b7609a97dc22560d6d8a5698c368f5338415"
+      },
+      "ru_000011.mp3": {
+        "bytes": 10129964,
+        "lfsSha256": "b1aa350f145a96a3f6a03d8dab708bd89d3ebed62c971ed3ec34d24caad69481"
+      },
+      "ru_000012.mp3": {
+        "bytes": 6649388,
+        "lfsSha256": "411a28a502bd16069d5d3b64431074f1504f41c720f3e439562d7e6ffdaf815b"
+      },
+      "ru_000013.mp3": {
+        "bytes": 3202988,
+        "lfsSha256": "1f26c64336790dac354e1913183e8e8f8603feea4ee9a6fe78c2e2825d85aaf6"
+      },
+      "ru_000014.mp3": {
+        "bytes": 2462252,
+        "lfsSha256": "fd0b16ab3b13401fc8d3d03ffe50e02f72cc35d75b4e815f2a20ae3c053a68d1"
+      },
+      "ru_000015.mp3": {
+        "bytes": 8809388,
+        "lfsSha256": "04edb9ff4b5ff67cea9a54c0b7a22ca959db0a6230ce74fd7ad23585e55b0d99"
+      },
+      "ru_000016.mp3": {
+        "bytes": 12945068,
+        "lfsSha256": "734e6c14a4c46f41975ef2b35c7538d2efaf3fe57b4b889c6d1b416a0ece4a2f"
+      },
+      "ru_000017.mp3": {
+        "bytes": 3692588,
+        "lfsSha256": "2e0413e1165cb4321ff541579b57c9ed425ebc8a545b339dc1f9c86fa51dd015"
+      },
+      "ru_000018.mp3": {
+        "bytes": 7512236,
+        "lfsSha256": "2ce39189b329ccc048f008d1a0df235e6dc8a98d0a416c8f94d6c50ee44816b3"
+      },
+      "ru_000019.mp3": {
+        "bytes": 18608684,
+        "lfsSha256": "380486e00997f8341167525b2e8d6fd26225c02e1c0d171bff88021d3cde4067"
+      },
+      "ru_000020.mp3": {
+        "bytes": 6860588,
+        "lfsSha256": "fbf85f3dde6ce25b1ca92e59d06a0d44577c53db9ca2b80f57fe7e2c0740cdaa"
+      }
+    }
+  }
+}

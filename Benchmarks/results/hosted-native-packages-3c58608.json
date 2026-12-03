@@ -1,0 +1,187 @@
+{
+  "schemaVersion": 1,
+  "scope": "Exact hosted package, Welcome and installed lifecycle evidence",
+  "workflowRunId": 47004347814,
+  "workflowRunAttempt": 1,
+  "workflowConclusion": "success",
+  "pullRequestHead": "3c586080a464edcd223e7d80bf4e577afcf89b0f",
+  "workflowCheckout": "bd240da40cf0f2940735c4fc73f929d0d86ab18f",
+  "sourceTree": "85b87c792aef09ecdf6870123b87607ff24a92ee",
+  "requiredJobId": 143919129081,
+  "macos": [
+    {
+      "runner": "macos-15",
+      "jobId": 143905279660,
+      "packageArtifactId": 15673321557,
+      "welcomeArtifactId": 15672626382,
+      "packageSha256": {
+        "installer": "a1ccb61f0cccb2bc59cdc431ed3f6200b0175fb2ff14d3a3a0c0a981407dbb0f",
+        "inventory": "33a25ce993ab2539e6198d3c3d48a6b0cbf0e49f9131145b427dc482c98b7bba",
+        "sbom": "a10b094761062fed75cfad3e37e85297ac2cc7146d7c6bd3e11223c7551049aa"
+      },
+      "provenanceSha256": "3e9d719cc940f83b311a0b670b01031e76a24cb84baefd978c80ffefdd04bfd8",
+      "verifiedBundlePayloadFiles": 28,
+      "welcomeReceiptSha256": "7d38f75a93746240229296a33a911801f2216bfec5f641aa83140c28b5b93160",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.57300949096681,
+        "scaled": 43.711349487304616,
+        "relaunched": 43.711349487304616,
+        "welcome-ru": 23.99999999999997
+      },
+      "welcomePngSha256": {
+        "baseline": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4",
+        "scaled": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "relaunched": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "welcome-ru": "c8ff48eabe1f75d4afc7b6ad991ee7c9060569f6644f554bf32b4395c15d4d9a"
+      },
+      "signing": "ad hoc"
+    },
+    {
+      "runner": "macos-26",
+      "jobId": 143905280150,
+      "packageArtifactId": 15673455950,
+      "welcomeArtifactId": 15673715447,
+      "packageSha256": "8cc7dbf6a50e4362155501a77ec27383697c869ace3cedbfd82f611ce625b1ab",
+      "provenanceSha256": "11b597838fb3113d32a086c78e1424414b785484ba43441489501677919b9d51",
+      "verifiedBundlePayloadFiles": 28,
+      "welcomeReceiptSha256": "2db86db21a476fbda1296119cd70d396bdb3edab200901262eda490c2756ecb9",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.573,
+        "scaled": 43.711,
+        "relaunched": 43.711,
+        "welcome-ru": 24.0
+      },
+      "welcomePngSha256": {
+        "baseline.png": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+        "scaled.png": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "relaunched.png": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "welcome-ru.png": "9f52b87eac9384cb4a38cb045c05545bcf2b4873287c3b681d578edc4f931eb3"
+      },
+      "signing": "ad hoc",
+      "syntheticPreviewArtifactId": 15672267936,
+      "timedPreviewWindow": {
+        "status": "failed",
+        "phase": "recording"
+      }
+    }
+  ],
+  "windows": [
+    {
+      "runner": "windows-11-arm",
+      "jobId": 143905280159,
+      "os": "Microsoft Windows 11 Enterprise",
+      "architecture": "arm64",
+      "artifacts": {
+        "install": {
+          "artifactId": 15671592951,
+          "archiveSha256": "cfa1706d4815ee1e4011782bae09a6dbbd66e30e2a3b3ae3fd94dccaef1e9c0b"
+        },
+        "package": {
+          "artifactId": 15671992539,
+          "archiveSha256": "13b2130efd8178cfcd9722b297525bc0d024acf34d7dbc13c3cbab0dd9fcd0e9"
+        },
+        "upgrade": {
+          "artifactId": 15673435976,
+          "archiveSha256": "e469d4a14b1bb70c174d6098b5397b26950fc67b49ce8fd79c4d4cf6435ff560"
+        }
+      },
+      "packageSha256": {
+        "installer": "aed2ecaf8352ff39da21ee4bdee39bdaea889f5128d68005e5dc2f193c4313de",
+        "inventory": "c7e21193ea7f5048672e89fe800796e523295f0bbbd96b50ca00aa659f712437",
+        "sbom": "c100b49f713bef3c24c321819fcdee86b7e1b4371836d17a831f3fcf85cee370"
+      },
+      "provenanceSha256": "f9d2c7ef6faa712aeab9718a2afe71c35b7e97c337caaa75f27c4bde989a7e6d",
+      "installedExecutableSha256": "6a6d8ca88e48e1b0a9374f14872725f4c80612645fa348d068018e7e17001d99",
+      "verifiedCabinetPayloadFiles": 24,
+      "launch": {
+        "firstFrameReadback": "windowReadback",
+        "repaintReadback": "windowReadback",
+        "onnxRuntimeLoaded": true,
+        "rendered": true,
+        "repainted": true,
+        "renderer": {
+          "is_software_emulated": false,
+          "device_name": "Microsoft Basic Render Driver",
+          "driver_name": "Unknown Vendor (ID: 0x1414)",
+          "driver_info": "10.0.26100.9818"
+        }
+      },
+      "endToSessionExitMs": 63,
+      "meetingJobEmpty": true,
+      "surfaceArtifactId": 15673392810,
+      "surfaceSha256": {
+        "answer": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232",
+        "connection-error": "c62c10564cf95928f0c462df0f3836c0cb710b8fdca0b50db5a38b56650105a2",
+        "meeting": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4",
+        "presentation": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+      },
+      "installedTextScaleEvidence": {
+        "scaleValueRecorded": false,
+        "liveScaleChangeRecorded": false,
+        "scope": "Hosted installed render and lifecycle at unreported system text scale"
+      }
+    },
+    {
+      "runner": "windows-2025",
+      "jobId": 143905280217,
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "architecture": "x64",
+      "artifacts": {
+        "package": {
+          "artifactId": 15671613307,
+          "archiveSha256": "62808a74f9c1473953f7f1833b0bd58d118e5ceb4f8d3d5e8bd07f1b9c66ccf9"
+        },
+        "install": {
+          "artifactId": 15672882072,
+          "archiveSha256": "3296e7b6cb240cf1688fae0cb0c44b3749ac6c0cbd68757467896107942382d3"
+        },
+        "upgrade": {
+          "artifactId": 15673301695,
+          "archiveSha256": "3dc3e4786676c1850ba009764d44683fe9841f78537a3af86a496bc49ada5fd2"
+        }
+      },
+      "packageSha256": {
+        "installer": "7a6ac131afc2d0cff44e64567be9aa9bac71649b5d54b6e991f7da86fd325d0f",
+        "inventory": "317640cbe79fbf65b54a6f7f90f0db0405c0aa50bed541e52e41659fbbd8d309",
+        "sbom": "0cd9ab66e398c8c8de149598f5053eadf8d35c05c24637aeaf8da895cf60a812"
+      },
+      "provenanceSha256": "8f92acf8365cde6518c2c23215c1646d85d416a929f6dfc500c4961595885d45",
+      "installedExecutableSha256": "87d0125e48eaf51cea87ead47502de975e087e2b7afaa9948cba26c1d0efc997",
+      "verifiedCabinetPayloadFiles": 25,
+      "launch": {
+        "schemaVersion": 1,
+        "architecture": "x64",
+        "rendered": true,
+        "repainted": true,
+        "firstFrameReadback": "composedDesktop",
+        "repaintReadback": "composedDesktop",
+        "onnxRuntimeLoaded": true,
+        "renderer": {
+          "is_software_emulated": false,
+          "device_name": "Microsoft Basic Render Driver",
+          "driver_name": "Unknown Vendor (ID: 0x1414)",
+          "driver_info": "10.0.26100.33648"
+        }
+      },
+      "endToSessionExitMs": 45,
+      "meetingJobEmpty": true,
+      "surfaceArtifactId": 15672882624,
+      "surfaceSha256": {
+        "meeting": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4",
+        "answer": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232",
+        "presentation": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6",
+        "connection-error": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+      },
+      "installedTextScaleEvidence": {
+        "scaleValueRecorded": false,
+        "liveScaleChangeRecorded": false,
+        "scope": "Hosted installed render and lifecycle at unreported system text scale"
+      }
+    }
+  ],
+  "boundaries": [
+    "macOS 200% was observed in controlled Welcome profiles and on relaunch. The timed Preview movie did not pass validation.",
+    "Windows packages were unsigned and used the runners' unreported text scale. The x64 host ran Windows Server.",
+    "This run covers hosted build, package and smoke evidence. Signed release acceptance has independent requirements."
+  ]
+}

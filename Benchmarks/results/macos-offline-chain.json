@@ -1,0 +1,106 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-01",
+  "sourceRevision": "3fa78a10a96879f2ebe686355e72e442fc475074",
+  "platform": {
+    "macOS": "26.6.2",
+    "architecture": "arm64",
+    "chip": "Apple M5 Max"
+  },
+  "scope": "Paced 16 kHz synthetic PCM through the headless Rust coordinator and its real Core ML worker. Physical capture, installed UI, visible latency and the four-hour gate remain open.",
+  "network": "Localhost only; a nonloopback TCP probe was denied while the verified server used offline mode.",
+  "speech": {
+    "model": "parakeet-tdt-v3-int8",
+    "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+    "verifiedFiles": 21,
+    "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+    "liveWorkerExecutableSha256": "bffe3e4d99f45ef122e5de5895edfeb6aae545844b964c9b3562e3febd73c6f9",
+    "workerStayedActive": true,
+    "recordedGaps": 0,
+    "sources": {
+      "systemAudio": {
+        "pcmSha256": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6",
+        "sourceDurationSeconds": 34.1194375,
+        "sampleRate": 16000.0,
+        "received20msFrames": 1010,
+        "droppedSeconds": 0.0
+      },
+      "localUser": {
+        "pcmSha256": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+        "sourceDurationSeconds": 30.361,
+        "sampleRate": 16000.0,
+        "received20msFrames": 1011,
+        "droppedSeconds": 0.0
+      }
+    }
+  },
+  "answer": {
+    "modelId": "freely-fixture:qwen2.5-7b-instruct-q4_k_m",
+    "weightsSha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49",
+    "server": "llama-server b12900",
+    "serverSha256": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2",
+    "nonEmptyProviderTextDeltas": 7,
+    "evaluatedAnswer": "Each task should have one owner.",
+    "observedBothTranscriptSources": true
+  },
+  "end": {
+    "phase": "idle",
+    "coordinatorMilliseconds": 10.152375,
+    "combinedMilliseconds": 17.393667,
+    "microphoneStopCompletions": 1,
+    "systemStopCompletions": 1,
+    "transcriptCleared": true,
+    "answerCleared": true,
+    "sourceMetricsCleared": true,
+    "workerReaped": true
+  },
+  "rawMeetingReceiptSha256": "e7f41c10b98ee3725bd24475e43a19787df4cecc2b1275620de707079f084220",
+  "fourActionReplay": {
+    "scope": "Paced 16 kHz synthetic PCM through the headless Rust coordinator and its real Core ML worker. Physical capture, installed UI, visible latency and the four-hour gate remain open.",
+    "rawMeetingReceiptSha256": "b4d223e71ee2f8bc5462d16af2b0a6fb2ccda04171f3a09d1e54d0384d43b806",
+    "workerExecutableSha256": "21b10f2fb5a715eae5e53ec631a25cd452634dfb3c5d4085a27525cd2c843e30",
+    "received20msFramesEach": 1190,
+    "droppedSecondsEach": 0,
+    "nonEmptyProviderTextDeltasByAction": {
+      "hint": 134,
+      "say": 71,
+      "clarify": 35,
+      "summary": 89
+    },
+    "combinedTeardownMilliseconds": 12.646708,
+    "workerReaped": true,
+    "quality": {
+      "hintAndSay": "Responses added unsupported claims about screen loss, audio pause or memory.",
+      "clarify": "Repeated three observed questions.",
+      "summary": "Retained open questions and promoted tentative proposals to decisions."
+    }
+  },
+  "endDuringCoreMlLoad": {
+    "sourceRevision": "4015bf9d5f47853201b4e09d992272ccde5fd6d0",
+    "workerExecutableSha256": "8634844f7e0fc60eb1a6ad73d9ece708ac49762c36b329e479fc6d71678f35e7",
+    "scope": "A headless coordinator fixture waits for a real Core ML child while preparing, issues End before native readiness, and verifies cancellation and reaping before separate worker shutdown.",
+    "readyWorkersBeforeEnd": 0,
+    "audioStarts": 0,
+    "providerRequests": 0,
+    "trials": [
+      {
+        "trial": 1,
+        "endIncludingWorkerMilliseconds": 4.280417,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "cef7302fcf3ef4a803fccdff00636300a49d315b98aa5e5aa4bdaa7325275799"
+      },
+      {
+        "trial": 2,
+        "endIncludingWorkerMilliseconds": 4.857917,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "8eb6e5d853a803ab8469a113f47b7432839f311482253f2082e667a76c720dd4"
+      },
+      {
+        "trial": 3,
+        "endIncludingWorkerMilliseconds": 4.597875,
+        "reapedBeforeSeparateWorkerShutdown": true,
+        "rawEndReceiptSha256": "1e57a047a44f94055215928679a40955b9981bafa4bcb209a7268b69e76f680c"
+      }
+    ]
+  }
+}

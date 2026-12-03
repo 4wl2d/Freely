@@ -1,0 +1,304 @@
+function Invoke-FreelyHostedMeetingAction {
+    param([string]$Probe, $Initial, [string]$Action, $Proof)
+
+    $start = [Diagnostics.ProcessStartInfo]::new($Probe)
+    $start.UseShellExecute = $false
+    $start.ArgumentList.Add($Initial.Window.ToInt64().ToString([Globalization.CultureInfo]::InvariantCulture))
+    $start.ArgumentList.Add($Initial.Process.Id.ToString([Globalization.CultureInfo]::InvariantCulture))
+    $start.ArgumentList.Add($Action)
+    try { $actionProcess = [Diagnostics.Process]::Start($start) }
+    catch {
+        $Proof.failedProbe = @{ action = $Action; status = 'couldNotStart' }
+        throw
+    }
+    try {
+        if (!$actionProcess.WaitForExit(12000)) {
+            $Proof.failedProbe = @{ action = $Action; status = 'timedOut' }
+            if (!$actionProcess.HasExited) { $actionProcess.Kill() }
+            [void]$actionProcess.WaitForExit(2000)
+            throw "The hosted owned-meeting action $Action timed out."
+        }
+        if ($actionProcess.ExitCode -ne 0) {
+            $Proof.failedProbe = @{ action = $Action; status = 'exited'; exitCode = $actionProcess.ExitCode }
+            throw "The hosted owned-meeting action $Action failed with exit $($actionProcess.ExitCode)."
+        }
+    }
+    finally {
+        $actionProcess.Dispose()
+    }
+}
+
+function Set-FreelyHostedUnavailableApplication {
+    param([string]$SettingsPath)
+
+    Assert-FreelyFixturePath $SettingsPath
+    $settings = Get-Content -LiteralPath $SettingsPath -Raw | ConvertFrom-Json -AsHashtable
+    if ($settings['format'] -cne 'freely-desktop' -or $settings['schemaVersion'] -ne 1 -or
+        $settings['interfaceLanguage'] -cne 'en' -or !$settings['preferences']['onboardingCompleted']) {
+        throw 'The installed Welcome did not write the expected disposable v1 settings.'
+    }
+    foreach ($key in @('cloudSpeech', 'localAnswer', 'apiAnswer', 'customAnswer', 'grokBuildAnswer', 'chatgptAnswer')) {
+        if ($settings[$key]) { throw 'The hosted fixture requires a profile without existing connections.' }
+    }
+    # The missing application is rejected before the native capture adapter.
+    # A no-auth local endpoint lets speech preparation complete without a model or key.
+    $audio = $settings['preferences']['audio']
+    $audio['microphoneEnabled'] = $false
+    $audio['systemAudioEnabled'] = $true
+    $audio['systemScope'] = 'application'
+    [void]$audio.Remove('applicationBundleID')
+    [void]$audio.Remove('microphoneDeviceUID')
+    $settings['preferences']['ai']['automaticAnswers'] = $false
+    $settings['preferences']['ai']['answerLanguage'] = 'English'
+    $settings['cloudSpeech'] = [ordered]@{
+        provider = 'openAiCompatibleTranscription'
+        region = 'customEndpoint'
+        credentialId = [guid]::NewGuid().ToString()
+        model = 'freely-hosted-no-source'
+        compatibleEndpoint = @{
+            url = 'http://127.0.0.1:9/v1/audio/transcriptions'
+            authentication = 'noAuth'
+        }
+    }
+    $staged = "$SettingsPath.hosted-$([guid]::NewGuid()).tmp"
+    try {
+        $null = New-FreelyFixtureFile $staged ($settings | ConvertTo-Json -Depth 32)
+        [IO.File]::Replace($staged, $SettingsPath, [NullString]::Value)
+    }
+    finally {
+        if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged }
+    }
+    (Get-FileHash -LiteralPath $SettingsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Confirm-FreelyHostedNextAnswerLanguage {
+    param([string]$SettingsPath, [string]$BeforeText)
+
+    Assert-FreelyFixturePath $SettingsPath
+    $expected = [System.Text.Json.Nodes.JsonNode]::Parse($BeforeText)
+    $expected['preferences']['ai']['answerLanguage'] = [System.Text.Json.Nodes.JsonValue]::Create[string]('Russian')
+    $actual = [System.Text.Json.Nodes.JsonNode]::Parse((Get-Content -LiteralPath $SettingsPath -Raw))
+    if (![System.Text.Json.Nodes.JsonNode]::DeepEquals($expected, $actual)) {
+        throw 'The hosted language control did not persist Russian as the only settings change.'
+    }
+    (Get-FileHash -LiteralPath $SettingsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-FreelyHostedMeetingTrace {
+    param([string]$TraceDirectory, [int]$ProcessId)
+
+    $reports = @(Get-ChildItem -LiteralPath $TraceDirectory -File -Filter 'automatic-help-*.json')
+    if ($reports.Count -ne 1 -or
+        $reports[0].Name -cnotmatch "^automatic-help-$ProcessId-([0-9a-f-]{36})\.json$") {
+        throw 'The trace directory did not contain exactly one report from the pinned session PID.'
+    }
+    $session = $Matches[1]
+    $sessionUuid = [guid]::Empty
+    if (![guid]::TryParseExact($session, 'D', [ref]$sessionUuid) -or $sessionUuid -eq [guid]::Empty) {
+        throw 'The pinned session report did not use a valid session UUID.'
+    }
+    $report = $reports[0]
+    $trace = Get-Content -LiteralPath $report.FullName -Raw | ConvertFrom-Json -AsHashtable
+    if ($trace['schemaVersion'] -ne 1 -or $trace['sessionId'] -cne $session -or
+        $trace['traceComplete'] -isnot [bool] -or !$trace['traceComplete'] -or
+        !$trace['sessionStart'] -or !$trace['sessionStop'] -or
+        $trace['sessionStart']['recordId'] -ge $trace['sessionStop']['recordId']) {
+        throw 'The pinned session did not record ordered Start and End boundaries.'
+    }
+    foreach ($key in @('automaticHelp', 'answerTiming', 'transcriptTiming')) {
+        if ($trace[$key] -isnot [array] -or $trace[$key].Count -ne 0) {
+            throw 'The unavailable-source session did not preserve the expected empty activity trace.'
+        }
+    }
+    @{
+        sessionId = $session
+        file = $report.Name
+        sha256 = (Get-FileHash -LiteralPath $report.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        startRecordId = $trace['sessionStart']['recordId']
+        stopRecordId = $trace['sessionStop']['recordId']
+    }
+}
+
+function Invoke-FreelyHostedOwnedMeetingSmoke {
+    param(
+        [string]$Executable, [string]$ExeSha256, [string]$Directory, [string]$Probe,
+        [string]$ProfileRoot, [bool]$ProfileExisted, [string]$Report, [scriptblock]$Checkpoint,
+        [string]$LiveTextSizeProbe
+    )
+
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $ProfileExisted) {
+        throw 'The owned-meeting smoke requires a fresh disposable GitHub-hosted Windows profile.'
+    }
+    $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    $settingsPath = Join-Path $ProfileRoot 'Desktop/settings.json'
+    if (!$local -or $ProfileRoot -ne (Join-Path $local 'Freely') -or
+        (Test-Path -LiteralPath $settingsPath) -or
+        !(Test-Path -LiteralPath $Probe -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExeSha256) {
+        throw 'The hosted owned-meeting fixture could not bind the fresh profile and installed executable.'
+    }
+    . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
+    Assert-FreelyFixturePath $local
+    $state = Get-FreelyResidentStatus $Executable $Directory
+    if (!$state -or $state['mode'] -cne 'inactive' -or $state['active'] -or $state['visible_windows'] -ne 0) {
+        throw 'The hosted owned-meeting fixture requires an inactive profile and no visible Freely windows.'
+    }
+
+    $proof = [ordered]@{
+        schemaVersion = 1; status = 'failed'; stage = 'welcome'
+        scenario = 'unavailableApplication'; launchWithoutArguments = $true
+        executableSha256 = $ExeSha256
+    }
+    $oldMode = $env:FREELY_SEPARATE_LOCAL_SESSION
+    $oldTrace = $env:FREELY_BENCHMARK_SCENE_DIR
+    $job = [Freely.InstalledTests.ResidentSmokeJob]::new()
+    $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+    try {
+        $env:FREELY_SEPARATE_LOCAL_SESSION = $null
+        $env:FREELY_BENCHMARK_SCENE_DIR = $null
+        if ($Checkpoint) { & $Checkpoint 'ownedWelcome' }
+        $welcome = $job.Start($Executable, '', $Directory)
+        $processes.Add($welcome)
+        $initial = Wait-FreelyResidentPanel $job $welcome $Executable $Directory 0
+        $processes.Add($initial.Process)
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'commit-welcome' $proof
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Path -LiteralPath $settingsPath -PathType Leaf) -and
+            !$initial.Process.HasExited -and $wait.ElapsedMilliseconds -lt 5000) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (!(Test-Path -LiteralPath $settingsPath -PathType Leaf)) {
+            throw 'The installed Welcome did not commit settings.'
+        }
+        $null = Close-FreelyResidentPanel $job $welcome $initial.Process "$Report.welcome-close-failure.json" $Executable $initial.StartedAt $Checkpoint
+
+        $proof.stage = 'settings'
+        if ($Checkpoint) { & $Checkpoint 'ownedSettings' }
+        $proof.settingsSha256 = Set-FreelyHostedUnavailableApplication $settingsPath
+        $traceDirectory = (New-Item -ItemType Directory -Path (Join-Path $Directory "owned-meeting-$([guid]::NewGuid())")).FullName
+        $proof.traceDirectory = Split-Path -Leaf $traceDirectory
+        $env:FREELY_BENCHMARK_SCENE_DIR = $traceDirectory
+        $owner = $job.Start($Executable, '', $Directory)
+        $processes.Add($owner)
+        $initial = Wait-FreelyResidentPanel $job $owner $Executable $Directory 0
+        $panel = $initial.Process
+        $processes.Add($panel)
+        $proof.ownerPid = $owner.Id
+        $proof.panelPid = $panel.Id
+
+        $proof.stage = 'startMeeting'
+        if ($Checkpoint) { & $Checkpoint 'ownedStartMeeting' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'start-meeting' $proof
+        $proof.stage = 'confirmSpeech'
+        if ($Checkpoint) { & $Checkpoint 'ownedConfirmSpeech' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-speech' $proof
+        $proof.stage = 'observeRecovering'
+        if ($Checkpoint) { & $Checkpoint 'ownedObserveRecovering' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-recovering' $proof
+        $proof.stage = 'bindSession'
+        if ($Checkpoint) { & $Checkpoint 'ownedBindSession' }
+        $ids = @($job.ProcessIds())
+        $childIds = @($ids | Where-Object { $_ -ne $owner.Id -and $_ -ne $panel.Id })
+        if ($ids.Count -ne 3 -or $childIds.Count -ne 1 -or $ids -notcontains $owner.Id -or $ids -notcontains $panel.Id) {
+            throw 'The installed Start did not produce exactly one session child alongside its resident owner and panel.'
+        }
+        $child = [Diagnostics.Process]::GetProcessById($childIds[0])
+        $processes.Add($child)
+        [void]$child.Handle
+        $childInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Id)" -OperationTimeoutSec 10
+        if ($child.HasExited -or $child.MainModule.FileName -ne $Executable -or
+            !$childInfo -or $childInfo.ParentProcessId -ne $panel.Id -or
+            $job.ProcessIds() -notcontains $child.Id -or $child.StartTime -lt $panel.StartTime) {
+            throw 'Could not pin the exact installed child process and its panel parent.'
+        }
+        $proof.sessionPid = $child.Id
+        $proof.sessionStartedAtUtc = $child.StartTime.ToUniversalTime().ToString('o')
+        $proof.jobBeforeEnd = $ids
+
+        if ($LiveTextSizeProbe) {
+            $proof.stage = 'liveTextSize'
+            if ($Checkpoint) { & $Checkpoint 'ownedLiveTextSize' }
+            . (Join-Path $PSScriptRoot 'HostedLiveTextSize.ps1')
+            $proof.liveTextSizeReport = Invoke-FreelyHostedLiveTextSize -Job $job -Initial $initial `
+                -Executable $Executable -Directory $Directory -Probe $LiveTextSizeProbe
+        }
+
+        $proof.stage = 'revokeCloudAudio'
+        if ($Checkpoint) { & $Checkpoint 'ownedRevokeCloudAudio' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'stop-cloud-audio' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-cloud-audio-stopped' $proof
+        if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
+            throw 'The installed session process did not survive cloud audio revocation.'
+        }
+        $proof.cloudAudioRevocation = @{ acknowledged = $true; sessionPid = $child.Id }
+
+        $proof.stage = 'nextAnswerLanguage'
+        if ($Checkpoint) { & $Checkpoint 'ownedNextAnswerLanguage' }
+        Assert-FreelyFixturePath $settingsPath
+        $beforeLanguage = Get-Content -LiteralPath $settingsPath -Raw
+        if ((Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.settingsSha256) {
+            throw 'The fixture settings changed before the hosted language control.'
+        }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'expand-meeting' $proof
+        $proof.stage = 'observeExpandedMeeting'
+        if ($Checkpoint) { & $Checkpoint 'ownedObserveExpandedMeeting' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-expanded-meeting' $proof
+        $proof.expandedPanelObserved = $true
+        $proof.stage = 'chooseNextAnswerLanguage'
+        if ($Checkpoint) { & $Checkpoint 'ownedChooseNextAnswerLanguage' }
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'choose-russian-next-meeting' $proof
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'observe-russian-next-meeting' $proof
+        $updatedSettings = Confirm-FreelyHostedNextAnswerLanguage $settingsPath $beforeLanguage
+        if ($child.HasExited -or $job.ProcessIds() -notcontains $child.Id) {
+            throw 'The installed session process did not survive the next-meeting language change.'
+        }
+        $proof.answerLanguageChange = @{
+            before = 'English'; after = 'Russian'; settingsSha256 = $updatedSettings
+        }
+
+        $proof.stage = 'end'
+        if ($Checkpoint) { & $Checkpoint 'ownedEnd' }
+        $panel.Refresh()
+        if ($panel.HasExited -or $panel.MainWindowHandle -ne $initial.Window -or
+            $job.ProcessIds() -notcontains $panel.Id -or !$panel.CloseMainWindow()) {
+            throw 'Could not open the exact panel End confirmation.'
+        }
+        $endAction = [Diagnostics.Stopwatch]::StartNew()
+        Invoke-FreelyHostedMeetingAction $Probe $initial 'confirm-end' $proof
+        if (!$child.WaitForExit(15000) -or $child.ExitCode -ne 0) {
+            throw 'End did not cleanly exit the exact installed session child.'
+        }
+        $proof.hostedEndActionToChildExitMs = $endAction.ElapsedMilliseconds
+        if (!$panel.WaitForExit(15000) -or $panel.ExitCode -ne 0 -or
+            !$owner.WaitForExit(15000) -or $owner.ExitCode -ne 0) {
+            throw 'Close did not cleanly exit the original installed panel and resident owner after End.'
+        }
+        $proof.exitCodes = @{ session = $child.ExitCode; panel = $panel.ExitCode; owner = $owner.ExitCode }
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (@($job.ProcessIds()).Count -ne 0 -and $wait.ElapsedMilliseconds -lt 2000) {
+            Start-Sleep -Milliseconds 20
+        }
+        $proof.jobAfterEnd = @($job.ProcessIds())
+        if ($proof.jobAfterEnd.Count -ne 0) { throw 'The installed owned-meeting Job did not empty.' }
+
+        $proof.stage = 'trace'
+        if ($Checkpoint) { & $Checkpoint 'ownedTrace' }
+        $proof.trace = Get-FreelyHostedMeetingTrace $traceDirectory $child.Id
+        if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExeSha256 -or
+            (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $updatedSettings) {
+            throw 'The installed executable or saved language settings changed during the remainder of the smoke.'
+        }
+        $proof.status = 'passed'
+        $proof.stage = 'finished'
+    }
+    finally {
+        try { $job.Stop() }
+        finally {
+            $job.Dispose()
+            foreach ($process in $processes) { $process.Dispose() }
+            $env:FREELY_SEPARATE_LOCAL_SESSION = $oldMode
+            $env:FREELY_BENCHMARK_SCENE_DIR = $oldTrace
+            Write-FreelyResidentEvidence $Report $proof
+        }
+    }
+}

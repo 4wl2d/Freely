@@ -1,0 +1,34 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Freely" Manufacturer="Freely" Version="$(var.Version)"
+           Scope="perMachine" UpgradeCode="FCBC13A3-9C96-4F37-99A9-19DE82CC36CE">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Freely is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Freely">
+        <Component Id="FreelyDesktop" Guid="*">
+          <File Id="FreelyExecutable" Source="$(var.PayloadDir)\freely-desktop.exe" KeyPath="yes">
+            <Shortcut Id="FreelyStartMenu" Directory="ProgramMenuFolder" Name="Freely"
+                      WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+            <Shortcut Id="FreelyEndDisplayShare" Directory="ProgramMenuFolder"
+                      Name="Freely End Display Sharing" WorkingDirectory="INSTALLFOLDER"
+                      Advertise="no" Arguments="--end-display-share" />
+            <Shortcut Id="FreelyShow" Directory="ProgramMenuFolder"
+                      Name="Freely Show" WorkingDirectory="INSTALLFOLDER"
+                      Advertise="no" Arguments="--show" />
+          </File>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Desktop" Title="Freely">
+      <ComponentRef Id="FreelyDesktop" />
+      <ComponentGroupRef Id="FreelyPayload" />
+    </Feature>
+  </Package>
+  <Fragment>
+    <ComponentGroup Id="FreelyPayload" Directory="INSTALLFOLDER">
+      <Files Include="$(var.PayloadDir)\**">
+        <Exclude Files="$(var.PayloadDir)\freely-desktop.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "scope": "Sequential two-source headless AMI Core ML timing on the same Apple M5 Max and macOS 26.6.2. The trial ran first. Measurements end at coordinator acceptance.",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "visibleObservations": 0,
+  "experimentalChange": {
+    "file": "crates/freely-audio/src/pipeline.rs",
+    "baseMilliseconds": 320,
+    "experimentMilliseconds": 160,
+    "gitDiffSha256": "2533d46984f5c1fad9402be288ccdf2df87e72c88f27602dd8de4030b98bf1ec"
+  },
+  "runs": [
+    {
+      "run": "control_320ms",
+      "sourceRevision": "aa6eb9b0813f6d64fc3928c06bd6006616e62f26",
+      "sourceTree": "01e8cd87107ffe27e535456a03d66f7003c85650",
+      "binarySha256": "a9807587630d75f77be24d6ad8de95acb92cad94a601bc2760875f4c7250a4a8",
+      "traceSha256": "3f1bab2a10663c2fcc8baed7472e7598492ad4620ce41b55a6f2556f691bf8dd",
+      "preparedReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+      "startedAtUtc": "2026-12-02T22:40:01Z",
+      "finishedAtUtc": "2026-12-02T22:45:02Z",
+      "remoteDecodeWindows": 841,
+      "sources": [
+        {
+          "source": "localUser",
+          "referenceWords": 28,
+          "firstMatchedWords": 13,
+          "finalStableMatchedWords": 12,
+          "observedInputFrames": 15050,
+          "firstCorrectWordLatencyP95Seconds": 0.7789725420000195
+        },
+        {
+          "source": "systemAudio",
+          "referenceWords": 893,
+          "firstMatchedWords": 763,
+          "finalStableMatchedWords": 683,
+          "observedInputFrames": 15050,
+          "firstCorrectWordLatencyP95Seconds": 1.625017416999981
+        }
+      ]
+    },
+    {
+      "run": "experiment_160ms",
+      "sourceRevision": "23f70a5b3156e0016ce41971abf5e685df5c271a",
+      "sourceTree": "458e7817c76198861cd23bef2ea6045fc018f00a",
+      "binarySha256": "b61ffda705a99980af3f2006fbe4769a42392a4d11b8196bebbbec61af5cfd91",
+      "traceSha256": "367f60b8c941691838255012529375165e99f92d9c75656a7e501e2c4d1a5c13",
+      "preparedReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+      "startedAtUtc": "2026-12-02T22:34:20Z",
+      "finishedAtUtc": "2026-12-02T22:39:33Z",
+      "remoteDecodeWindows": 1483,
+      "sources": [
+        {
+          "source": "localUser",
+          "referenceWords": 28,
+          "firstMatchedWords": 13,
+          "finalStableMatchedWords": 12,
+          "observedInputFrames": 15050,
+          "firstCorrectWordLatencyP95Seconds": 0.31569658300008996
+        },
+        {
+          "source": "systemAudio",
+          "referenceWords": 893,
+          "firstMatchedWords": 770,
+          "finalStableMatchedWords": 683,
+          "observedInputFrames": 15050,
+          "firstCorrectWordLatencyP95Seconds": 1.390777000000071
+        }
+      ]
+    }
+  ],
+  "sameRemoteReferenceWords": {
+    "matchedByBoth": 759,
+    "matchedOnlyByControl": 4,
+    "matchedOnlyByExperiment": 11,
+    "controlP95Seconds": 1.5375536249998731,
+    "experimentP95Seconds": 1.3923866669999825
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "scope": "GitHub-hosted macOS 26 isolated synthetic Preview stills and timed-window diagnostic",
+  "workflowRunId": 47008931138,
+  "jobId": 143921419507,
+  "artifactId": 15674352754,
+  "pullRequestHead": "69c75bf035d67a4f773647ba13dcf14ddb9408c4",
+  "sourceTree": "f57b38699dafc5a024531e2e897ac1a1110d5624",
+  "artifactSha256": "d5b55a21806cdfe6ecad51c35da59293607f3325a6a70f518e00611e3e845b5d",
+  "archiveReceiptSha256": "089f22a925c278e5039d452c883f2b91c5400d502ea901017827831e7fc450ef",
+  "verifiedStills": {
+    "meeting": {
+      "sha256": "04a73d159a67d2df428afd502b80160aed86ce437c3bb1d5ca8f7d3bf77e00f8",
+      "sizePx": [
+        720,
+        520
+      ]
+    },
+    "answer": {
+      "sha256": "fb94aae95e0b09b39643259b77fb060d4319486ff593f6b5c3354e6b07d99fe1",
+      "sizePx": [
+        720,
+        520
+      ]
+    },
+    "presentation": {
+      "sha256": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6",
+      "sizePx": [
+        960,
+        572
+      ]
+    },
+    "connection-error": {
+      "sha256": "9825271d613e5a0cbb460db450adb3b574c93e827429e87a08c7ab92b3aa76e6",
+      "sizePx": [
+        720,
+        520
+      ]
+    }
+  },
+  "timedPreviewWindow": {
+    "status": "failed",
+    "phase": "recording",
+    "reason": "pts"
+  },
+  "timedMovieArchived": false,
+  "visibleLatencyMeasured": false
+}

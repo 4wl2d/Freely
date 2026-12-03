@@ -1,0 +1,94 @@
+[package]
+name = "freely-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+ami-product-benchmark = ["freely-app/speech-benchmark", "freely-platform-mac/speech-benchmark"]
+whisper-local = [
+    "freely-stt/whisper",
+    "freely-platform-mac/whisper-local",
+    "freely-platform-win/whisper-local",
+]
+
+[[bin]]
+name = "ami_product_timing"
+path = "src/bin/ami_product_timing.rs"
+required-features = ["ami-product-benchmark"]
+
+[dependencies]
+freely-core = { path = "../freely-core" }
+freely-diag = { path = "../freely-diag" }
+freely-audio = { path = "../freely-audio" }
+freely-stt = { path = "../freely-stt" }
+freely-platform-mac = { path = "../freely-platform-mac" }
+freely-platform-win = { path = "../freely-platform-win" }
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+gpui.workspace = true
+raw-window-handle = "0.6"
+reqwest.workspace = true
+semver = "1"
+zeroize = { version = "1", features = ["serde"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+accesskit = "=0.25.2"
+accesskit_windows = "=0.35.2"
+freely-app = { path = "../freely-app" }
+freely-cloud-stt = { path = "../freely-cloud-stt" }
+freely-storage = { path = "../freely-storage" }
+freely-llm = { path = "../freely-llm" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
+windows-core = "0.62"
+windows = { workspace = true, features = [
+    "UI_ViewManagement",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_TextServices",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+sha2.workspace = true
+freely-app = { path = "../freely-app" }
+freely-cloud-stt = { path = "../freely-cloud-stt" }
+freely-storage = { path = "../freely-storage" }
+freely-llm = { path = "../freely-llm" }
+freely-mac-host = { path = "../freely-mac-host" }
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-av-foundation.workspace = true
+libc = "0.2"
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tempfile.workspace = true

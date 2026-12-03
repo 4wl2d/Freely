@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "a81f85900ddf76a51b793e150dc8b551ee258805",
+  "sourceTree": "fe8e586580f43ee9443ba5b5a98abc178b84f4d5",
+  "observedDate": "2026-12-03",
+  "durationSeconds": 120,
+  "expectedFramesPerSource": 6000,
+  "scope": "Same-guest installed Windows ONNX component replay with default then crop. Transcript quality was outside this test.",
+  "runs": [
+    {
+      "architecture": "arm64",
+      "runId": 47046023064,
+      "jobId": 144045885794,
+      "conclusion": "failure",
+      "attempts": [
+        {
+          "variant": "default",
+          "status": "failed",
+          "cleanupVerified": true,
+          "receiptStage": "verification",
+          "reportedPass": false,
+          "gapEvents": 26,
+          "receivedFrames": [
+            6000,
+            6000
+          ],
+          "lostSeconds": [
+            5.6,
+            7.02
+          ],
+          "workerIncidents": {
+            "count": 0,
+            "recent": []
+          }
+        },
+        {
+          "variant": "crop",
+          "status": "failed",
+          "cleanupVerified": true,
+          "receiptStage": "verification",
+          "reportedPass": false,
+          "gapEvents": 8,
+          "receivedFrames": [
+            6000,
+            6000
+          ],
+          "lostSeconds": [
+            4.32,
+            4.1
+          ],
+          "workerIncidents": {
+            "count": 0,
+            "recent": []
+          }
+        }
+      ],
+      "artifactId": 15691270831,
+      "archiveSha256": "459537baa1cb4dbfa72c8b2f0651eecb005c00eb21b045f3ffbd42ded4755c65",
+      "pairStatus": "failed"
+    },
+    {
+      "architecture": "x64",
+      "runId": 47046023064,
+      "jobId": 144045886120,
+      "conclusion": "failure",
+      "attempts": [
+        {
+          "variant": "default",
+          "status": "failed",
+          "cleanupVerified": true,
+          "receiptStage": "verification",
+          "reportedPass": false,
+          "gapEvents": 47,
+          "receivedFrames": [
+            6000,
+            6000
+          ],
+          "lostSeconds": [
+            74.42,
+            77.68
+          ],
+          "workerIncidents": {
+            "count": 4,
+            "recent": [
+              {
+                "phase": "decode",
+                "reason": "deadline",
+                "milliseconds_since_observation_started": 20462,
+                "exit_code": null
+              },
+              {
+                "phase": "decode",
+                "reason": "deadline",
+                "milliseconds_since_observation_started": 55739,
+                "exit_code": null
+              },
+              {
+                "phase": "decode",
+                "reason": "deadline",
+                "milliseconds_since_observation_started": 86795,
+                "exit_code": null
+              },
+              {
+                "phase": "decode",
+                "reason": "deadline",
+                "milliseconds_since_observation_started": 97453,
+                "exit_code": null
+              }
+            ]
+          }
+        },
+        {
+          "variant": "crop",
+          "status": "failed",
+          "cleanupVerified": true,
+          "receiptStage": "verification",
+          "reportedPass": false,
+          "gapEvents": 36,
+          "receivedFrames": [
+            6000,
+            6000
+          ],
+          "lostSeconds": [
+            35.28,
+            32.1
+          ],
+          "workerIncidents": {
+            "count": 0,
+            "recent": []
+          }
+        }
+      ],
+      "artifactId": 15691035745,
+      "archiveSha256": "59fa71a66e941196b301545a30a3e0f40a2b12af009bf6ddabd78c76170b1901",
+      "pairStatus": "failed"
+    }
+  ]
+}

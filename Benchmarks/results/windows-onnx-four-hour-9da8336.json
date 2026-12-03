@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "scope": "Unsigned installed Windows ONNX component, paced two-source AMI fixture",
+  "sourceHead": "9da83361cac2d9e0db3c145d3799325782333109",
+  "workflowRunId": 46997993588,
+  "releaseAcceptancePassed": false,
+  "runs": [
+    {
+      "architecture": "arm64",
+      "os": {
+        "build": 26200,
+        "productType": 1,
+        "caption": "Microsoft Windows 11 Enterprise"
+      },
+      "jobId": 143882546077,
+      "artifactId": 15683832418,
+      "archiveSha256": "be4656146722f6687bc52a74b4ccb1440651804dbe699e42741446ec3f2f3013",
+      "sourceTree": "911a51ecae3bf65e06e37bf8f96677c483ef896b",
+      "installerSha256": "fd15f73badd8393011c0eeba1fa15430bb2e5d05d6d14d8fb1657b5cced7a9d2",
+      "provenanceSha256": "c11ebcb8180c9a5f7cc89fbcb22901be90539c7ec001e8e15f64316a53a1cf3a",
+      "resultSha256": "bda473546712da10dbcd51e16135617d9e81534faba32457b748bb9ff42880e2",
+      "traceSha256": "1cb9a41f59f2f763f2591d53801a9e508bceac26cdb7a168f1bacb64d9896d43",
+      "durationSeconds": 14490.0,
+      "actualWallSeconds": 14491.36,
+      "sampleCount": 2898,
+      "expectedFramesPerSource": 724500,
+      "firstSampleWithoutWorkerSeconds": null,
+      "gapEvents": 4756,
+      "lossBySource": {
+        "local_source": {
+          "receivedFrames": 724500,
+          "droppedSeconds": 1246.64,
+          "maxQueueSeconds": 2.0
+        },
+        "remote_source": {
+          "receivedFrames": 724500,
+          "droppedSeconds": 1186.62,
+          "maxQueueSeconds": 2.0
+        }
+      },
+      "comparisonWorkingSetGrowthPercent": -23.738735838121826,
+      "hostEndTeardownMs": 75.0,
+      "gateChecks": {
+        "active_and_post_stop_working_sets_sampled": true,
+        "all_frames_received": true,
+        "both_sources_finalized_in_tail": true,
+        "both_sources_transcribed": true,
+        "four_hour_rss_growth_lt_5_percent": true,
+        "no_input_loss": false,
+        "queue_drained": true,
+        "sampled_queues_within_ingress_caps": true,
+        "teardown_le_2000_ms": true,
+        "worker_memory_sampled": true,
+        "worker_reaped": true
+      },
+      "verifierExitCode": 1
+    },
+    {
+      "architecture": "x64",
+      "os": {
+        "caption": "Microsoft Windows Server 2025 Datacenter",
+        "build": 26100,
+        "productType": 3
+      },
+      "jobId": 143882546093,
+      "artifactId": 15682848151,
+      "archiveSha256": "6b550a8ec577baac950cf7b02a3746989533461068afbac9fb86e78676850f95",
+      "sourceTree": "911a51ecae3bf65e06e37bf8f96677c483ef896b",
+      "installerSha256": "92ff12678e2a61152a19a8ba4b047fc009d3925a9ea3b857ebe622822945a02c",
+      "provenanceSha256": "bc07f2a1ee8642b424100fe2faf3346c9170e6a64c7c739e1c8cebc7c882e7d8",
+      "resultSha256": "5ac62bc5e8015c113db50c007efee1dce92f924b37d32206dc3ade23c409dd0c",
+      "traceSha256": "be6605d98fa22c68b037fcf8ba165a65de1a3c90e84bb84c18a569a4f3b8fe61",
+      "durationSeconds": 14490.0,
+      "actualWallSeconds": 14490.18,
+      "sampleCount": 2898,
+      "expectedFramesPerSource": 724500,
+      "firstSampleWithoutWorkerSeconds": 315,
+      "gapEvents": 76,
+      "lossBySource": {
+        "local_source": {
+          "receivedFrames": 837,
+          "droppedSeconds": 10.22,
+          "maxQueueSeconds": 2.0
+        },
+        "remote_source": {
+          "receivedFrames": 15591,
+          "droppedSeconds": 85.94,
+          "maxQueueSeconds": 2.0
+        }
+      },
+      "comparisonWorkingSetGrowthPercent": null,
+      "hostEndTeardownMs": 0.6,
+      "gateChecks": {
+        "active_and_post_stop_working_sets_sampled": true,
+        "all_frames_received": false,
+        "both_sources_finalized_in_tail": false,
+        "both_sources_transcribed": true,
+        "four_hour_rss_growth_lt_5_percent": false,
+        "no_input_loss": false,
+        "queue_drained": true,
+        "sampled_queues_within_ingress_caps": true,
+        "teardown_le_2000_ms": true,
+        "worker_memory_sampled": true,
+        "worker_reaped": false
+      },
+      "verifierExitCode": 2
+    }
+  ]
+}

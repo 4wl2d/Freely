@@ -1,0 +1,306 @@
+use super::{
+    settings::PlanSettings, ChatGptPlanVaultFactory, DesktopChatGptPlan, DesktopChatGptPlanError,
+    DesktopChatGptSignInChoice,
+};
+use freely_llm::{
+    ChatGptPlanSignOut, ChatGptPlanVault, ChatGptPlanVaultError, SharedRequestBudget,
+};
+use freely_storage::{
+    ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
+    DesktopSettings, DesktopSettingsStore, InterfaceLanguage, LocalAnswerProfile,
+    LocalAnswerSettings,
+};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const SUBJECT: &str = "account:verified-fixture";
+const MODEL: &str = "plan:Cafe\u{301}/v1";
+
+fn settings(path: &Path) -> PlanSettings {
+    PlanSettings::new(DesktopSettingsStore::new(path))
+}
+
+fn pending(client_id: &str) -> ChatGptPendingRegistration {
+    ChatGptPendingRegistration {
+        account_id: Uuid::new_v4(),
+        issued_client_id: client_id.into(),
+    }
+}
+
+fn attach(settings: &PlanSettings, host_id: Uuid, client_id: &str) -> ChatGptAccountRegistration {
+    let issued = pending(client_id);
+    settings.persist_issued(host_id, issued.clone()).unwrap();
+    settings.attach(host_id, &issued, SUBJECT.into()).unwrap()
+}
+
+fn edit_saved(path: &Path, edit: impl FnOnce(&mut DesktopSettings)) {
+    let store = DesktopSettingsStore::new(path);
+    let mut writer = store.open_writer().unwrap();
+    let mut current = store.read_existing().unwrap();
+    edit(&mut current);
+    writer.save(&current).unwrap();
+}
+
+fn local_route() -> LocalAnswerSettings {
+    LocalAnswerSettings {
+        profile: LocalAnswerProfile::Ollama,
+        endpoint: "http://127.0.0.1:11434".into(),
+        model: "local-fixture".into(),
+    }
+}
+
+#[derive(Clone)]
+struct FakePlanVault(Arc<Mutex<Option<Vec<u8>>>>);
+
+impl ChatGptPlanVault for FakePlanVault {
+    fn load(&self) -> Result<Option<Vec<u8>>, ChatGptPlanVaultError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn replace(&mut self, record: &[u8]) -> Result<(), ChatGptPlanVaultError> {
+        *self.0.lock().unwrap() = Some(record.to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn begin_persists_and_reuses_an_installation_id_without_opening_a_browser() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    assert!(!store.file_path().exists());
+    let vault_factory: ChatGptPlanVaultFactory =
+        Arc::new(|_| panic!("the pre-browser registration stage must not open a credential vault"));
+
+    let mut runtime = DesktopChatGptPlan::new(
+        DesktopSettingsStore::new(temp.path()),
+        vault_factory.clone(),
+    )
+    .unwrap();
+    let attempt = runtime
+        .begin(DesktopChatGptSignInChoice::NewAccount)
+        .await
+        .unwrap();
+
+    let saved = store.read_existing().unwrap().chatgpt.unwrap();
+    assert!(saved.pending_registration().is_none());
+    assert!(saved.accounts().is_empty());
+    let first_url = attempt.authorization_url();
+    assert_eq!(first_url.host_str(), Some("auth.openai.com"));
+    let expected_host = format!("urn:uuid:{}", saved.host_id());
+    assert!(
+        first_url
+            .query_pairs()
+            .any(|(key, value)| key == "ext_agent_host_id"
+                && value.as_ref() == expected_host.as_str())
+    );
+    drop(attempt);
+    drop(runtime);
+
+    let mut reopened =
+        DesktopChatGptPlan::new(DesktopSettingsStore::new(temp.path()), vault_factory).unwrap();
+    let next = reopened
+        .begin(DesktopChatGptSignInChoice::NewAccount)
+        .await
+        .unwrap();
+    assert!(
+        next.authorization_url()
+            .query_pairs()
+            .any(|(key, value)| key == "ext_agent_host_id"
+                && value.as_ref() == expected_host.as_str())
+    );
+    assert_eq!(store.read_existing().unwrap().chatgpt.unwrap(), saved);
+}
+
+#[test]
+fn a_new_writer_preserves_pending_registration_and_rejects_stale_callbacks() {
+    let temp = TempDir::new().unwrap();
+    let first_writer = settings(temp.path());
+    let second_writer = settings(temp.path());
+    let host_id = first_writer.installation().unwrap().host_id();
+    let first = pending("oaiapp_first");
+    let next = pending("oaiapp_next");
+    first_writer.persist_issued(host_id, first.clone()).unwrap();
+
+    let reopened = second_writer.installation().unwrap();
+    assert_eq!(reopened.host_id(), host_id);
+    assert_eq!(reopened.pending_registration(), Some(&first));
+    assert!(matches!(
+        second_writer.persist_issued(host_id, next.clone()),
+        Err(DesktopChatGptPlanError::PendingExists)
+    ));
+    second_writer.cancel_pending(host_id, &first).unwrap();
+    second_writer.persist_issued(host_id, next.clone()).unwrap();
+    assert!(matches!(
+        first_writer.attach(host_id, &first, SUBJECT.into()),
+        Err(DesktopChatGptPlanError::PendingMissing)
+    ));
+    assert!(matches!(
+        first_writer.cancel_pending(host_id, &first),
+        Err(DesktopChatGptPlanError::PendingMissing)
+    ));
+
+    let current = first_writer.snapshot().unwrap().chatgpt.unwrap();
+    assert_eq!(current.pending_registration(), Some(&next));
+    assert!(current.accounts().is_empty());
+    let account = second_writer
+        .attach(host_id, &next, SUBJECT.into())
+        .unwrap();
+    assert_eq!(account.account_id, next.account_id);
+    assert_eq!(account.issued_client_id, next.issued_client_id);
+}
+
+#[test]
+fn verified_plan_selection_compares_the_route_and_preserves_unrelated_edits() {
+    let temp = TempDir::new().unwrap();
+    let settings = settings(temp.path());
+    let host_id = settings.installation().unwrap().host_id();
+    let account = attach(&settings, host_id, "oaiapp_fixture");
+    let before_local = settings.snapshot().unwrap();
+    let local = local_route();
+    edit_saved(temp.path(), |current| {
+        current.local_answer = Some(local.clone())
+    });
+
+    assert!(matches!(
+        settings.select_verified(&before_local, host_id, &account, MODEL.into()),
+        Err(DesktopChatGptPlanError::SelectionChanged)
+    ));
+    let reviewed = settings.snapshot().unwrap();
+    assert_eq!(reviewed.local_answer.as_ref(), Some(&local));
+    assert!(reviewed.chatgpt_answer.is_none());
+
+    edit_saved(temp.path(), |current| {
+        current.interface_language = InterfaceLanguage::Russian
+    });
+    settings
+        .select_verified(&reviewed, host_id, &account, MODEL.into())
+        .unwrap();
+    let selected = settings.snapshot().unwrap();
+    assert_eq!(selected.interface_language, InterfaceLanguage::Russian);
+    assert!(selected.local_answer.is_none());
+    assert!(selected.api_answer.is_none());
+    let plan = selected.chatgpt_answer.unwrap();
+    assert_eq!(plan.account_id, account.account_id);
+    assert_eq!(plan.model_slug.as_bytes(), MODEL.as_bytes());
+}
+
+#[tokio::test]
+async fn runtime_opens_only_the_selected_plan_vault_and_locally_disconnects_a_fenced_grant() {
+    let temp = TempDir::new().unwrap();
+    let settings = settings(temp.path());
+    let host_id = settings.installation().unwrap().host_id();
+    let account = attach(&settings, host_id, "oaiapp_fixture");
+    edit_saved(temp.path(), |current| {
+        current.local_answer = Some(local_route())
+    });
+
+    let vault = FakePlanVault(Arc::new(Mutex::new(Some(
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "registration": {
+                "host_id": host_id,
+                "client_id": &account.issued_client_id,
+                "subject": &account.subject,
+            },
+            "state": {"phase": "refreshing"},
+        }))
+        .unwrap(),
+    ))));
+    let requested_ids = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = DesktopChatGptPlan::new(
+        DesktopSettingsStore::new(temp.path()),
+        Arc::new({
+            let vault = vault.clone();
+            let requested_ids = requested_ids.clone();
+            move |id| {
+                requested_ids.lock().unwrap().push(id);
+                Ok(Box::new(vault.clone()) as Box<dyn ChatGptPlanVault>)
+            }
+        }),
+    )
+    .unwrap();
+    let budget = Arc::new(SharedRequestBudget::default());
+    assert!(matches!(
+        runtime.resume_selected_provider(None, budget.clone()).await,
+        Err(DesktopChatGptPlanError::SelectionMissing)
+    ));
+    assert!(runtime.resume(Uuid::new_v4()).is_err());
+    assert!(requested_ids.lock().unwrap().is_empty());
+    assert_eq!(
+        settings.snapshot().unwrap().local_answer,
+        Some(local_route())
+    );
+
+    let reviewed = settings.snapshot().unwrap();
+    settings
+        .select_verified(&reviewed, host_id, &account, MODEL.into())
+        .unwrap();
+    let stale_selection = freely_storage::ChatGptPlanAnswerSettings {
+        account_id: account.account_id,
+        model_slug: "different-model".into(),
+    };
+    assert!(matches!(
+        runtime
+            .resume_selected_provider(Some(&stale_selection), budget.clone())
+            .await,
+        Err(DesktopChatGptPlanError::SelectionChanged)
+    ));
+    assert!(requested_ids.lock().unwrap().is_empty());
+    assert!(matches!(
+        runtime.resume(account.account_id),
+        Err(DesktopChatGptPlanError::SignInRequired)
+    ));
+    assert!(matches!(
+        runtime.resume_selected_provider(None, budget).await,
+        Err(DesktopChatGptPlanError::SignInRequired)
+    ));
+    assert!(matches!(
+        runtime.disconnect(account.account_id).await,
+        Ok(ChatGptPlanSignOut::LocalOnly)
+    ));
+    let requests = requested_ids.lock().unwrap();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|id| *id == account.account_id));
+
+    let after = settings.snapshot().unwrap();
+    assert!(after.chatgpt_answer.is_none());
+    assert!(after.local_answer.is_none());
+    assert!(after.api_answer.is_none());
+    assert_eq!(
+        after.chatgpt.unwrap().account(account.account_id),
+        Some(&account)
+    );
+    let protected: Value = serde_json::from_slice(&vault.load().unwrap().unwrap()).unwrap();
+    assert_eq!(protected["state"], json!({"phase":"signed_out"}));
+}
+
+#[test]
+fn disconnect_metadata_does_not_clear_another_selected_account() {
+    let temp = TempDir::new().unwrap();
+    let settings = settings(temp.path());
+    let host_id = settings.installation().unwrap().host_id();
+    let first = attach(&settings, host_id, "oaiapp_first");
+    let second = attach(&settings, host_id, "oaiapp_second");
+    settings
+        .select_verified(
+            &settings.snapshot().unwrap(),
+            host_id,
+            &second,
+            MODEL.into(),
+        )
+        .unwrap();
+
+    settings.clear_signed_out(host_id, &first).unwrap();
+    assert_eq!(
+        settings.snapshot().unwrap().chatgpt_answer,
+        Some(ChatGptPlanAnswerSettings {
+            account_id: second.account_id,
+            model_slug: MODEL.into(),
+        }),
+    );
+}

@@ -1,0 +1,192 @@
+{
+  "schemaVersion": 1,
+  "pullRequestHead": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+  "workflowCheckout": "d47b97839040f087eafc7ac123f75af29d34ec0d",
+  "sourceTree": "9f0d0ae0183004b48348fc57d6906c3b63e1fa58",
+  "workflowRunId": 47039527924,
+  "scope": "Hosted native CI and independent checks of ad hoc DMGs, unsigned MSIs, and fixture UI evidence.",
+  "macos": [
+    {
+      "runner": "macos-15",
+      "jobId": 144024052803,
+      "signing": "ad hoc",
+      "artifacts": {
+        "package": {
+          "artifactId": 15688616559,
+          "archiveSha256": "93ae763b0a51d28d5d561c8b0b04b627f0a65d3c4bdbdbe208e1941a1ff29b1f"
+        },
+        "firstRun": {
+          "artifactId": 15689900693,
+          "archiveSha256": "521e98ebc777725910088b64c9a49e6e3d62d80ced380b3f949779a85f9ba640"
+        },
+        "welcomeScale": {
+          "artifactId": 15688846324,
+          "archiveSha256": "7f3a592c546d8c24b23c5b58bd5249110a4abfd1ad7675a647ecf247896c4119"
+        }
+      },
+      "installerSha256": "0cfc77ade6d0cc555c39014478a48128c06c46818822c382244ff3fa11211f0f",
+      "provenanceSha256": "cd4f05dde3b6755e9c1ae866e36d12aba9eeadfd7f96d09e09f9fe1084cad0ec",
+      "verifiedBundlePayloadFiles": 28,
+      "welcomeEnglishTitleHeightPxByPercent": {
+        "100": 24.573,
+        "200": 43.803
+      },
+      "welcome200PercentRelaunchIdentical": true
+    },
+    {
+      "runner": "macos-26",
+      "jobId": 144024052343,
+      "signing": "ad hoc",
+      "artifacts": {
+        "package": {
+          "artifactId": 15687894899,
+          "archiveSha256": "d3e6504a68036b4935ad07e6e89e1f79af6eb97ccbc469c6894e5075b8477456"
+        },
+        "firstRun": {
+          "artifactId": 15688572300,
+          "archiveSha256": "c738d7bc9aa73c9eb666e7cb539e8465c67ae9cb8f48e1fa69baef229f401bc8"
+        },
+        "welcomeScale": {
+          "artifactId": 15689400307,
+          "archiveSha256": "e408ad005be6d466583e324a607f217ecb84ac894a801bef7af71ab8ced200f3"
+        }
+      },
+      "installerSha256": "e60ed94ad81e60487061d20cee0d2c72b45a8dc69dd7c24018fed39b0c9cb52d",
+      "provenanceSha256": "a9afb84d024be62dceb7dc12404cc89669a0b99ee5233a2cabee8ec7b4685bf4",
+      "verifiedBundlePayloadFiles": 28,
+      "welcomeEnglishTitleHeightPxByPercent": {
+        "100": 24.573,
+        "200": 43.803
+      },
+      "welcome200PercentRelaunchIdentical": true,
+      "syntheticSurfaces": {
+        "artifactId": 15688716194,
+        "archiveSha256": "76d0dd0779af097e57bc27f512896309507f1092794ec3b2d8fd2846804389ae",
+        "method": "owned_preview_window",
+        "stills": {
+          "meeting": "41d1155c4616010e851c9a105c2098779ffb7ffb2ccb1ce4cdce280225d18f99",
+          "answer": "6f04283c6cb019ae8ad31e13c51f20e52003ed75e7dfa33cf19cf823afd3f8dd",
+          "presentation": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6",
+          "connection-error": "3fd28f328c2ec0f8d00f47287c141ad310d5caffd4530ae15011a8ad19297b0a"
+        },
+        "movieSha256": "d5274732e42e9ad4629ce40aee33ec8fc41c5803896ec5a95b0a4f8ca718cd7d",
+        "sidecarSha256": "2d0e8c6af8c41169be671ecd70e6f76bc2021a73f9466aeb2a3c1ab11cb437be",
+        "frameCount": 396,
+        "h264Dimensions": [
+          720,
+          520
+        ],
+        "askAfterReadyMs": 111.041042,
+        "maxFrameIntervalMs": 336.777542,
+        "everyDecodedPtsMatchesFloorAndSidecar": true,
+        "firstVisibleFixtureAnswer": {
+          "observations": 1,
+          "startEvent": "Host uptime sampled before dispatch of the fixture Ask CLI command",
+          "clock": "macos_uptime_raw",
+          "askDispatchHostNs": 1622156793208,
+          "deliberateFixtureDelayMs": 2000,
+          "expectedText": "Preview fixture answer",
+          "prefixFramesCheckedWithAppleVision": 168,
+          "movieTimeScale": 90000,
+          "lastFrameWithoutText": {
+            "zeroBasedFrame": 106,
+            "moviePts": 201435,
+            "sinceAskDispatchNs": 2127129542
+          },
+          "firstFrameWithText": {
+            "zeroBasedFrame": 107,
+            "moviePts": 203440,
+            "sinceAskDispatchNs": 2149411000
+          },
+          "adjacentFrameIntervalNs": 22281458,
+          "spokenQuestionEndMeasured": false,
+          "releaseLatencyMeasured": false
+        }
+      }
+    }
+  ],
+  "windows": [
+    {
+      "architecture": "x64",
+      "runner": "windows-2025",
+      "jobId": 144024052763,
+      "signing": "unsigned",
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "artifacts": {
+        "package": {
+          "artifactId": 15687414186,
+          "archiveSha256": "46a988946d7c8df63056fb4d403d4ea1890a4c89f8c8812d976234b1f45e9176"
+        },
+        "install": {
+          "artifactId": 15687509171,
+          "archiveSha256": "0a31d5b2a223a0fa433be5dddef53963389a7508de083165f8d5926c9a177794"
+        },
+        "upgrade": {
+          "artifactId": 15689105101,
+          "archiveSha256": "645cafc5658273f48c0b75ca94c51cebe9a81d5e2f6ebd280e2fbfdfdc8716fd"
+        }
+      },
+      "provenanceSha256": "ed6dabfa0978955670b05e83c2fd2994b27a17c675df7f0e71d271c11f169d99",
+      "packageSha256": {
+        "installer": "09739937328460a727901fbf450cc2b37c1766420bc26b8c2f6fa34b9fcad226",
+        "inventory": "5f5e66b9a6ad247cbfac1e10bddc8274cb6cec2c5d97fdb367b53b0579c6182b",
+        "sbom": "dbfabb3ab2ffe9e752eeabf10760a2da0bdec34e42f569927b3e45667884186a"
+      },
+      "verifiedCabinetPayloadFiles": 25,
+      "installedExecutableSha256": "8bb93c0344b0f7dd70d8c325010238e20d1d2e34ba7098124dcd745c3e4f16bd",
+      "unsignedUpgrade": {
+        "from": "0.9.0",
+        "to": "1.0.0",
+        "retainedAfterUpgrade": true,
+        "retainedAfterUninstall": true,
+        "emptyInstallationAndProfileRestored": true,
+        "applicationStarted": false
+      },
+      "endToSessionExitMs": 40,
+      "meetingJobEmpty": true,
+      "verifiedInstallerReceiptSha256": "061695e976a4cc265513988c02d0f9fc150d754e4fb834a6c72116cef5967196"
+    },
+    {
+      "architecture": "arm64",
+      "runner": "windows-11-arm",
+      "jobId": 144024052624,
+      "signing": "unsigned",
+      "os": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "artifacts": {
+        "package": {
+          "artifactId": 15687889649,
+          "archiveSha256": "c35c656abe0b9329bd0d47204a957d7c5de7c236cd573b1b305cee05d4ee1909"
+        },
+        "install": {
+          "artifactId": 15689076189,
+          "archiveSha256": "d17954ccd87278d0126d02f1597e6ebeae2a60553d93a7f8487b898c85991dab"
+        },
+        "upgrade": {
+          "artifactId": 15688995576,
+          "archiveSha256": "da91e61e33304120026d80442ae6bc464641b1d67d2aa127e3c716863ff112ab"
+        }
+      },
+      "provenanceSha256": "447c91d8d6b4b10ebf2acd08eeb00ce5103c1e4018cce7b52a7b47ce4edd30f6",
+      "packageSha256": {
+        "installer": "6b850077e740771fc8da3260ed35bd687a5b5924de4c6421f645f1e84e952365",
+        "inventory": "bde928d7ba2ed9b4fcfaf9a1228c0944756545fc9d90f25c8a4353bf08008944",
+        "sbom": "a08e4097ebfc369835ed15945709f5363ebd21813bde7d3d31f26317fb7e0d6b"
+      },
+      "verifiedCabinetPayloadFiles": 24,
+      "installedExecutableSha256": "b69261c788a8baf3c0d727ad82cd8d82705c7dd0c6d5bcc9c452eb5aa65cf4b3",
+      "unsignedUpgrade": {
+        "from": "0.9.0",
+        "to": "1.0.0",
+        "retainedAfterUpgrade": true,
+        "retainedAfterUninstall": true,
+        "emptyInstallationAndProfileRestored": true,
+        "applicationStarted": false
+      },
+      "endToSessionExitMs": 50,
+      "meetingJobEmpty": true,
+      "verifiedInstallerReceiptSha256": "02a9b1ad3ae6de572d1a07763bdbe5de5e5f70902ee21df4a8693c99a684ce7d"
+    }
+  ]
+}

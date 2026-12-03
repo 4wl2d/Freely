@@ -1,0 +1,127 @@
+{
+  "scope": "Native ARM64 exact-revision named-provider adapter API probe with one synthetic request per completed condition. Not installed desktop, full meeting, answer accuracy, visible latency, or signed acceptance.",
+  "sourceRevision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+  "sourceTree": "9f0d0ae0183004b48348fc57d6906c3b63e1fa58",
+  "hostModel": "Mac17,6",
+  "hostCpu": "Apple M5 Max",
+  "hostOs": "macOS 26.6.2",
+  "model": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+  "modelRevision": "9217f5db79a29953eb74d5343926648285ec7e67",
+  "upstreamLlamaServerRelease": "b12900",
+  "upstreamLlamaServerReleaseArchiveSha256": "bdd085f886c173251c0b5eb7481581e1bab1a631dcd3a07584c5344cfda8cb5e",
+  "registryLockRowsMatchCandidate": true,
+  "adapterFixtureSourceSha256": "c7d450920b9d52d25b56218725f901fe1b5ebe192bb57e5c522bfd5c38e8b893",
+  "environmentControls": {
+    "llama-server": {
+      "IPv4TCP": 1,
+      "IPv4UDP": 1,
+      "IPv6TCP": 1,
+      "IPv6UDP": 1,
+      "outsideProfileWrite": 1
+    },
+    "ollama": {
+      "IPv4TCP": 1,
+      "IPv4UDP": 1,
+      "IPv6TCP": 1,
+      "IPv6UDP": 1,
+      "outsideProfileWrite": 1
+    },
+    "ollama-cpu": {
+      "IPv4TCP": 1,
+      "IPv4UDP": 1,
+      "IPv6TCP": 1,
+      "IPv6UDP": 1,
+      "outsideProfileWrite": 1
+    },
+    "ollama-cpu-warm": {
+      "IPv4TCP": 1,
+      "IPv4UDP": 1,
+      "IPv6TCP": 1,
+      "IPv6UDP": 1,
+      "outsideProfileWrite": 1
+    }
+  },
+  "completed": [
+    {
+      "catalogExact": true,
+      "completionSeen": true,
+      "modelId": "freely-fixture:qwen2.5-0.5b-instruct-q4_k_m",
+      "profile": "llama-server",
+      "streamEnded": true,
+      "visibleTextDeltas": 2,
+      "sourceRevision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "sourceTree": "9f0d0ae0183004b48348fc57d6906c3b63e1fa58",
+      "serverBinarySha256": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2",
+      "ggufSha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "serverVersion": "version: 1.1.0-dev (build 12900, commit 441d04598)\nbuilt with AppleClang 21.0.0.21000101 for Darwin arm64",
+      "fixtureBinarySha256": "fcb97c722f757da2fb4377ae945bccdd95c649042516dbf2b7425f959632f573",
+      "probeEgressDenied": true,
+      "exclusiveListener": true,
+      "receiptSha256": "c3956d0a7f4a3a05016bbf6efef783dad6eae05b4d3c04fb3485f3baf8c5eb8d",
+      "teardownSha256": "a3079dacab1b435aa2008f168c1e5c16df6f938011cc1d5c6257165d337cfada",
+      "controlSha256": "0822978b49602540450abfc272baabfc1bb49fa24088f56b76cbd59b8d672126"
+    },
+    {
+      "catalogExact": true,
+      "completionSeen": true,
+      "modelId": "freely-fixture:qwen2.5-0.5b-instruct-q4_k_m",
+      "profile": "ollama",
+      "streamEnded": true,
+      "visibleTextDeltas": 1,
+      "sourceRevision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "sourceTree": "9f0d0ae0183004b48348fc57d6906c3b63e1fa58",
+      "serverBinarySha256": "add45eb02df0252fb888549d277a66d6b551801869140d1c280bf11689e81b77",
+      "ggufSha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+      "serverVersion": "0.35.0",
+      "fixtureBinarySha256": "fcb97c722f757da2fb4377ae945bccdd95c649042516dbf2b7425f959632f573",
+      "probeEgressDenied": true,
+      "exclusiveListener": true,
+      "numGpuRequested": 0,
+      "explicitCliPreload": true,
+      "receiptSha256": "85f647d98d9cd2ac71a118abb84f5bcdf71212dba691ec209c0546a47a85c7a0",
+      "teardownSha256": "a3079dacab1b435aa2008f168c1e5c16df6f938011cc1d5c6257165d337cfada",
+      "controlSha256": "0822978b49602540450abfc272baabfc1bb49fa24088f56b76cbd59b8d672126"
+    }
+  ],
+  "ollamaCold": [
+    {
+      "numGpuForcedZero": false,
+      "streamStatus": "firstResponseTimeout",
+      "firstResponseLimitSeconds": 10,
+      "adapterLogSha256": "11d68bf70a15c0d6970dd010d51890ed74cfeb7ec7062a50c46b44ca97d439cf",
+      "serverLogSha256": "885fe6e139382cf0f6a07bf2cb53da73af61c6cae3dd2460402fd07370196b3f",
+      "teardownSha256": "a3079dacab1b435aa2008f168c1e5c16df6f938011cc1d5c6257165d337cfada"
+    },
+    {
+      "numGpuForcedZero": true,
+      "streamStatus": "firstResponseTimeout",
+      "firstResponseLimitSeconds": 10,
+      "adapterLogSha256": "3b8d85e0ba112ab4dd735cf8b9b8d85a06dbf08da4f1282d8bcfba405d3cf94c",
+      "serverLogSha256": "f0fadac33522dd85baf645f83c1c50f2a3fb7a7116a47a658d732465c707efc9",
+      "teardownSha256": "a3079dacab1b435aa2008f168c1e5c16df6f938011cc1d5c6257165d337cfada"
+    }
+  ],
+  "ownedTeardowns": {
+    "llama-server": {
+      "exitCode": 0,
+      "remainingOwnedPids": []
+    },
+    "ollama": {
+      "exitCode": 0,
+      "remainingOwnedPids": []
+    },
+    "ollama-cpu": {
+      "exitCode": 0,
+      "remainingOwnedPids": []
+    },
+    "ollama-cpu-warm": {
+      "exitCode": 0,
+      "remainingOwnedPids": []
+    }
+  },
+  "ollamaCpuWarmHttpWallSeconds": {
+    "explicitCliPreload": 16.532694208,
+    "steadyStateAdapterPost": 0.14663925
+  },
+  "durationScope": "Ollama server-side HTTP elapsed time from logs, not visible text or release latency"
+}

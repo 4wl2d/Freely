@@ -1,0 +1,205 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "sourceRevision": "b9dcbf55d59dde54bc98dcd1827a6ca979b2871b",
+  "sourceTree": "a5a31acbe57a9583471ed3fd30abdcec4c072416",
+  "hardware": {
+    "architecture": "arm64",
+    "macOS": "26.6.2",
+    "cpu": "Apple M5 Max"
+  },
+  "scope": "Ad hoc Rust Preview in a private fixture profile with verified synthetic PCM and a native Core ML worker.",
+  "samplerAnchor": "Monotonic timestamp when kqueue observed exit of the exact acknowledged panel process.",
+  "sampleTimingAllowanceMilliseconds": 125,
+  "previewMemoryLimitMiB": 30,
+  "inputSha256": {
+    "local.f32": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+    "remote.f32": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6"
+  },
+  "modelManifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+  "sampleCount": 20,
+  "hostRssMiBRange": [
+    7.296875,
+    7.84375
+  ],
+  "maxSampleDelayMilliseconds": 74.261,
+  "maxEndToObservedExitMilliseconds": 155.214,
+  "sameHostAllCycles": true,
+  "cleanupPassed": true,
+  "previewDiagnosticPassed": true,
+  "signedCandidateVerified": false,
+  "rawReportSha256": "d53e7b2fff1d8535ba5c39dff4de6d9925596df15f14c885ae6bc6a70073938c",
+  "privateObserverSha256": "ac4da3dd8c53e9e7f12b6bfd1822fab1b0195ede9b275789b72d3c6f785b3d52",
+  "cycles": [
+    {
+      "cycle": 1,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 70.525,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.3125,
+          "sampleDelayMilliseconds": 72.634
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.296875,
+          "sampleDelayMilliseconds": 66.249
+        }
+      ]
+    },
+    {
+      "cycle": 2,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.587,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.46875,
+          "sampleDelayMilliseconds": 74.261
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.453125,
+          "sampleDelayMilliseconds": 46.216
+        }
+      ]
+    },
+    {
+      "cycle": 3,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 155.214,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.5625,
+          "sampleDelayMilliseconds": 72.449
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.546875,
+          "sampleDelayMilliseconds": 53.245
+        }
+      ]
+    },
+    {
+      "cycle": 4,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.755,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.71875,
+          "sampleDelayMilliseconds": 58.615
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.703125,
+          "sampleDelayMilliseconds": 67.052
+        }
+      ]
+    },
+    {
+      "cycle": 5,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.991,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.765625,
+          "sampleDelayMilliseconds": 56.948
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.75,
+          "sampleDelayMilliseconds": 73.426
+        }
+      ]
+    },
+    {
+      "cycle": 6,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 81.092,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.765625,
+          "sampleDelayMilliseconds": 73.142
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.75,
+          "sampleDelayMilliseconds": 70.811
+        }
+      ]
+    },
+    {
+      "cycle": 7,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.551,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.796875,
+          "sampleDelayMilliseconds": 71.643
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.78125,
+          "sampleDelayMilliseconds": 65.151
+        }
+      ]
+    },
+    {
+      "cycle": 8,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 81.122,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.84375,
+          "sampleDelayMilliseconds": 65.375
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.828125,
+          "sampleDelayMilliseconds": 50.926
+        }
+      ]
+    },
+    {
+      "cycle": 9,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.692,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.84375,
+          "sampleDelayMilliseconds": 53.797
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.828125,
+          "sampleDelayMilliseconds": 71.118
+        }
+      ]
+    },
+    {
+      "cycle": 10,
+      "transcriptSegmentsObserved": 2,
+      "endToObservedExitMilliseconds": 80.177,
+      "samples": [
+        {
+          "offsetSeconds": 2,
+          "hostRssMiB": 7.84375,
+          "sampleDelayMilliseconds": 49.953
+        },
+        {
+          "offsetSeconds": 30,
+          "hostRssMiB": 7.828125,
+          "sampleDelayMilliseconds": 49.114
+        }
+      ]
+    }
+  ]
+}

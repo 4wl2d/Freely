@@ -1,4 +1,4 @@
-# Background test harness
+# Swift preview background test harness
 
 Use the short background checks while continuing to work on the Mac:
 
@@ -8,7 +8,7 @@ Use the short background checks while continuing to work on the Mac:
 ./script/harness.py stop
 ```
 
-`start` returns immediately. **Background tests** and **Stop tests** are also available in the Codex project actions. `./script/test.sh` without arguments runs the same safe profile synchronously.
+`start` returns immediately. **Swift preview background tests** and **Stop Swift preview tests** are also available in the Codex project actions. `./script/test.sh --legacy-swift` runs the same profile synchronously. The ordinary `./script/test.sh` command tests the Rust workspace.
 
 The default profile runs the core tests, builds the native test target and runs the application regressions. It:
 

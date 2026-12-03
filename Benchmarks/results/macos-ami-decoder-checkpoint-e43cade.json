@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "scope": "Headless native Core ML product replay through opt-in private decoder checkpoints, exported as aggregate timings and hashes.",
+  "sourceRevision": "e43cade4d84f323ca40cfff1331a1ff2b9704b5c",
+  "sourceTree": "5799c0d938f5e16f904c3c393ffd133bbbb1d419",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "binarySha256": "856050105ecf5da75bbf3996a0f30c57abb31149ba19dd4f95f29ba56ad1eb1c",
+  "traceSha256": "b24b3727048e843aeea956f194c6e923aebe89498bb9dee3a325bede5b935112",
+  "preparedReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+  "observedDateUtc": "2026-12-02",
+  "nativeStartedAtUtc": "2026-12-02T22:59:20Z",
+  "nativeFinishedAtUtc": "2026-12-02T23:04:22Z",
+  "successfulDecodeCheckpoints": {
+    "localUser": {
+      "emitted": 13,
+      "repeatOfEmittedText": 5
+    },
+    "systemAudio": {
+      "emitted": 630,
+      "repeatOfEmittedText": 118,
+      "empty": 100
+    }
+  },
+  "emittedAndAcceptedTextMismatches": {},
+  "remoteFirstMatchesAbove1Point2Seconds": {
+    "observedAbove1Point2Seconds": 61,
+    "firstMatchOnAcceptedRevision": 61,
+    "withEarlierSuccessfulDecodeInSegment": 58,
+    "withEarlierPublishedCandidateInSegment": 24,
+    "withEarlierNovelSuppressedCandidateInSegment": 0,
+    "withEarlierDecodePastWordEndInMatchingSegment": 58,
+    "referenceTokenAbsentFromAllThoseEarlierHypotheses": 48
+  },
+  "remoteTiming": {
+    "source": "systemAudio",
+    "referenceWords": 893,
+    "matchedWords": 755,
+    "matchingFinalRevisions": 13,
+    "stageTimings": {
+      "wordToAcceptedRevision": {
+        "samples": 755,
+        "p50Seconds": 0.3498933329999545,
+        "p95Seconds": 1.3980721249999988
+      },
+      "wordToFirstRepresentedBoundary": {
+        "samples": 755,
+        "p50Seconds": 0.15663641700007247,
+        "p95Seconds": 0.31737712500012094
+      },
+      "firstToMatchingRepresentedBoundary": {
+        "samples": 755,
+        "p50Seconds": 0.0,
+        "p95Seconds": 1.0410045420001097
+      },
+      "wordToMatchingRepresentedBoundary": {
+        "samples": 755,
+        "p50Seconds": 0.2793546249999963,
+        "p95Seconds": 1.3216406669998833
+      },
+      "matchingRepresentedBoundaryToAcceptedRevision": {
+        "samples": 755,
+        "p50Seconds": 0.06965854200007016,
+        "p95Seconds": 0.10131341699991481
+      },
+      "matchingRepresentedBoundaryToDecodeSubmit": {
+        "samples": 755,
+        "p50Seconds": 0.007377625000117405,
+        "p95Seconds": 0.01971683299984761
+      },
+      "decodeSubmitToObservedWorkerResponse": {
+        "samples": 755,
+        "p50Seconds": 0.060402624999824184,
+        "p95Seconds": 0.09624800000005962
+      },
+      "reportedNativeProcessing": {
+        "samples": 755,
+        "p50Seconds": 0.059957958,
+        "p95Seconds": 0.09573483299999999
+      },
+      "observedWorkerResponseToAcceptedRevision": {
+        "samples": 755,
+        "p50Seconds": 0.00003674999993563688,
+        "p95Seconds": 0.00008733300001040334
+      },
+      "oneTokenWordToAcceptedRevision": {
+        "samples": 755,
+        "p50Seconds": 0.3359100000000126,
+        "p95Seconds": 1.388292999999976
+      }
+    },
+    "oneTokenEarlierMatches": 29,
+    "p95Tail": {
+      "minimumWordToAcceptedRevisionSeconds": 1.3980721249999988,
+      "words": 38,
+      "matchingFinalRevisions": 1,
+      "wordToMatchingRepresentedBoundaryShare": 0.9603803857866836,
+      "additionalAudioAfterFirstRepresentedBoundaryShare": 0.8377655396203989
+    }
+  },
+  "visibleObservations": 0
+}

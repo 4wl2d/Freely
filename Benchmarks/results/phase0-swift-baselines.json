@@ -1,0 +1,41 @@
+{
+  "phase": "phase0-swift-baselines",
+  "recorded_at": "2026-11-22T00:27:01Z",
+  "host": {
+    "arch": "arm64",
+    "os": "macOS 26",
+    "swift": "6.4.2",
+    "rustc": "1.100.0"
+  },
+  "swift_bundled_app": {
+    "binary": "dist/Freely.app/Contents/MacOS/Freely",
+    "visible_idle_after_3s": {
+      "rss_mib": 509.55,
+      "phys_footprint_mib": 469.0,
+      "footprint_breakdown_top": {
+        "MALLOC_SMALL_dirty_mib": 444.0,
+        "graphics_reclaimable_mib": 152.0,
+        "CoreAnimation_dirty_kib": 2080
+      }
+    },
+    "sigterm_graceful_exit_ms": 18.42,
+    "hidden_idle_note": "Freely.app launches visible at 720x520 without a headless-hide CLI flag; idle hidden baseline is covered separately after UI hide teardown in Rust Spike B."
+  },
+  "simultaneous_mic_sckit_audio_only": {
+    "status": "not_measured_live_tcc",
+    "note": "Live simultaneous microphone + ScreenCaptureKit audio capture requires interactive TCC grants and live audio routing; existing 60s/4h fixture baseline in docs/benchmarks.md records 635-670 MiB RSS for dual FluidAudio TDT decoders."
+  },
+  "grok_build_cli": {
+    "binary": "~/.local/bin/grok",
+    "version": "1.0.88",
+    "models_preflight": {
+      "exit_code": 0,
+      "latency_ms": 571.84,
+      "max_rss_mib": 76.16,
+      "peak_footprint_mib": 33.45,
+      "logged_in_grok_com": true,
+      "model_count": 1
+    },
+    "live_turn_latency_note": "Skipped to avoid spending external subscription quota without explicit live-provider authorization (matching ordinary CI policy in docs/oauth-evidence.md)."
+  }
+}

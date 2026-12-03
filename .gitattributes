@@ -1,2 +1,5 @@
 # Preserve verified upstream license bytes, including their original line endings.
 Resources/Licenses/** -text
+
+# Keep the frozen AMI checksum receipt byte-identical on Windows.
+Benchmarks/STT/product-ami-heldout.sha256 text eol=lf

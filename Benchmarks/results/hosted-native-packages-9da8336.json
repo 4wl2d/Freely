@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "scope": "Hosted native package and installed smoke evidence from the pre-ONNX source matrix.",
+  "pullRequestHead": "9da83361cac2d9e0db3c145d3799325782333109",
+  "workflowCheckout": "7355f66af004d72be48e45c5a56f8e3210de8875",
+  "sourceTree": "911a51ecae3bf65e06e37bf8f96677c483ef896b",
+  "workflowRunId": 46989399760,
+  "workflowRunAttempt": 2,
+  "requiredJobId": 143882253940,
+  "workflowConclusion": "success",
+  "macos": [
+    {
+      "runner": "macos-15",
+      "jobId": 143869058494,
+      "packageArtifactId": 15666041184,
+      "welcomeArtifactId": 15664794872,
+      "provenanceSha256": "52e3f79e0eedd0d4d5665b4c3f15187b8acb040148e32410e00e8ac9ff605315",
+      "packageSha256": {
+        "installer": "faf158e70be30e3c52e885c71ea1f95d3ac14e140cba7f6c5a6d35abae3b91e0",
+        "inventory": "136b74d8ffe9e7eee0f8bb5400cc8f9254c36bda6a34f6ec59f38071eca15bd7",
+        "sbom": "afbc7dd232be77dd652b4b4dc7ca2e53e9aa8559e84801917ff41629c15983e4"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "signing": "ad hoc",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.57300949096681,
+        "scaled": 43.711349487304616,
+        "relaunched": 43.711349487304616,
+        "welcome-ru": 23.99999999999997
+      },
+      "welcomePngSha256": {
+        "baseline": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4",
+        "scaled": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "relaunched": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "welcome-ru": "c8ff48eabe1f75d4afc7b6ad991ee7c9060569f6644f554bf32b4395c15d4d9a"
+      }
+    },
+    {
+      "runner": "macos-26",
+      "jobId": 143869055373,
+      "packageArtifactId": 15668730337,
+      "welcomeArtifactId": 15668605705,
+      "provenanceSha256": "f94d19965db16905ba31179295c47bd5dd8bcc667976b359d34c9c4cb348d745",
+      "packageSha256": {
+        "installer": "3764a8fcd933172cc2a9de79bdc2748efe741a8469464fcc962caa4dae178844",
+        "inventory": "f8fea93cad5d35fabc0e250ada6771e1f739c18f3b1b70a1cf2bcefd36c9c246",
+        "sbom": "afbc7dd232be77dd652b4b4dc7ca2e53e9aa8559e84801917ff41629c15983e4"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "signing": "ad hoc",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.57300949096681,
+        "scaled": 43.711349487304616,
+        "relaunched": 43.711349487304616,
+        "welcome-ru": 23.99999999999997
+      },
+      "welcomePngSha256": {
+        "baseline": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+        "scaled": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "relaunched": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "welcome-ru": "9f52b87eac9384cb4a38cb045c05545bcf2b4873287c3b681d578edc4f931eb3"
+      }
+    }
+  ],
+  "windows": [
+    {
+      "architecture": "arm64",
+      "runner": "windows-11-arm",
+      "jobId": 143869151728,
+      "os": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "packageArtifactId": 15664827295,
+      "installedSmokeArtifactId": 15665561183,
+      "provenanceSha256": "c11ebcb8180c9a5f7cc89fbcb22901be90539c7ec001e8e15f64316a53a1cf3a",
+      "packageSha256": {
+        "installer": "fd15f73badd8393011c0eeba1fa15430bb2e5d05d6d14d8fb1657b5cced7a9d2",
+        "inventory": "b46da9c5b7995e30693fe0725ba6b2e379aaef8c44e86dff843ffc4d7c98d05c",
+        "sbom": "20ff030c05c3703d57b5cd295eaf6ba07176b8ed14162659ad92b83cc8a63d22"
+      },
+      "verifiedCabinetPayloadFiles": 24,
+      "installedExecutableSha256": "ac120394f01f7cf21f1c7d68cb470498b06d871c45885470552ff66cbf343680",
+      "unsignedUpgradePassed": true,
+      "meetingJobEmpty": true,
+      "endToSessionExitMs": 64,
+      "renderer": {
+        "is_software_emulated": false,
+        "device_name": "Microsoft Basic Render Driver",
+        "driver_name": "Unknown Vendor (ID: 0x1414)",
+        "driver_info": "10.0.26100.9818"
+      },
+      "firstFrameReadback": "windowReadback",
+      "repaintReadback": "windowReadback"
+    },
+    {
+      "architecture": "x64",
+      "runner": "windows-2025",
+      "jobId": 143869057410,
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "packageArtifactId": 15666360536,
+      "installedSmokeArtifactId": 15665836036,
+      "provenanceSha256": "bc07f2a1ee8642b424100fe2faf3346c9170e6a64c7c739e1c8cebc7c882e7d8",
+      "packageSha256": {
+        "installer": "92ff12678e2a61152a19a8ba4b047fc009d3925a9ea3b857ebe622822945a02c",
+        "inventory": "9db69ab344fce1805e012bd84d4803affb48ed3bbc0958ac68452b2ec6666697",
+        "sbom": "48de52e5c629c8d2650ee2d83ceabbc38d888fe564152fd8760ae5474b2c3a40"
+      },
+      "verifiedCabinetPayloadFiles": 25,
+      "installedExecutableSha256": "402d219ada280ae683754e1985148c18e5927f0d97d2907f0ddd6a7ef6cc456a",
+      "unsignedUpgradePassed": true,
+      "meetingJobEmpty": true,
+      "endToSessionExitMs": 40,
+      "renderer": {
+        "is_software_emulated": false,
+        "device_name": "Microsoft Basic Render Driver",
+        "driver_name": "Unknown Vendor (ID: 0x1414)",
+        "driver_info": "10.0.26100.33648"
+      },
+      "firstFrameReadback": "composedDesktop",
+      "repaintReadback": "composedDesktop"
+    }
+  ],
+  "onnxSoakDispatch": {
+    "workflowRunId": 46997993588,
+    "sourceWorkflowRunId": 46989399760,
+    "jobIds": {
+      "arm64": 143882546077,
+      "x64": 143882546093
+    }
+  }
+}

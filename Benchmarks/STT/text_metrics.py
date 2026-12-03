@@ -1,19 +1,44 @@
-"""Normalize annotation spelling without changing identifier case."""
+"""Tokenize references and hypotheses for speech measurement."""
 import re
+from unicodedata import normalize
+
+AMI_WORD_PROFILE = "ami"
+UNICODE_WORD_PROFILE = "unicode"
+WORD_NORMALIZATIONS = {
+    AMI_WORD_PROFILE: "Lowercase; ASCII alphanumeric words; internal apostrophes retained; punctuation/hyphens split; fillers/repetitions retained. No numeric expansion.",
+    UNICODE_WORD_PROFILE: (
+        "Lowercase NFC with Unicode alphanumeric words. Straight and curly internal apostrophes "
+        "are equivalent. Other punctuation and hyphens split words. Fillers and repetitions "
+        "are retained. е and ё are distinct. Numbers are scored as written."
+    ),
+}
+AMI_WORD = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
+UNICODE_WORD = re.compile(r"[^\W_]+(?:'[^\W_]+)?")
+
+def _word_tokens(text, word_profile):
+    if word_profile == AMI_WORD_PROFILE:
+        return AMI_WORD.findall(text)
+    if word_profile == UNICODE_WORD_PROFILE:
+        return UNICODE_WORD.findall(normalize("NFC", text).replace("’", "'"))
+    raise ValueError(f"Unknown word profile {word_profile!r}")
+
+def words(text, *, word_profile=AMI_WORD_PROFILE):
+    return _word_tokens(text.lower(), word_profile)
 
 def annotation_acronyms(text):
     text=re.sub(r'\b(?:[A-Za-z]_){2,}[A-Za-z]?',lambda m:m.group().replace('_',''),text)
     return re.sub(r'\b[A-Za-z]\.(?:\s*[A-Za-z]\.)+',lambda m:re.sub(r'[.\s]','',m.group()),text)
 
-def technical_tokens(text):
-    return re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?",annotation_acronyms(text))
+def technical_tokens(text, *, word_profile=AMI_WORD_PROFILE):
+    return _word_tokens(annotation_acronyms(text), word_profile)
 
-def question_tokens(text):
+def question_tokens(text, *, word_profile=AMI_WORD_PROFILE):
     text=annotation_acronyms(text).lower()
     text=re.sub(r'\bon[- ]line\b','online',text)
     text=re.sub(r'\boff[- ]line\b','offline',text)
-    return re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?",text)
+    return _word_tokens(text, word_profile)
 
-def recognizes_tail(text,reference):
-    actual=question_tokens(text);expected=question_tokens(reference)[-2:]
+def recognizes_tail(text, reference, *, word_profile=AMI_WORD_PROFILE):
+    actual = question_tokens(text, word_profile=word_profile)
+    expected = question_tokens(reference, word_profile=word_profile)[-2:]
     return bool(expected) and any(actual[i:i+len(expected)]==expected for i in range(len(actual)-len(expected)+1))

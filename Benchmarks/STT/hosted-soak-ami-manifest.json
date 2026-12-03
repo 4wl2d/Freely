@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "fixtureProfile": "ami-public-300s-v1",
+  "cutStartSeconds": 120,
+  "loopSeconds": 300,
+  "fixtures": [
+    {
+      "meeting": "ES2004d",
+      "name": "local.f32",
+      "size": 19200000,
+      "sha256": "77152b3e820cd394c806fe103078445b303b35ae525abef2d9d66440c7a2346f"
+    },
+    {
+      "meeting": "TS3003d",
+      "name": "remote.f32",
+      "size": 19200000,
+      "sha256": "986c71388b22e4e56450edaca3776a12780a42b44d36f1d8acf5eb38418e3895"
+    }
+  ]
+}

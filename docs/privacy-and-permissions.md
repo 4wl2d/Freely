@@ -1,17 +1,43 @@
 # Privacy, permissions and capture coverage
 
-## Controlled presentation output
+## Freely 1.0.0 Desktop
+
+Freely begins capture when you choose **Start meeting**. The microphone and application-audio selections are independent. Choose **All system audio** explicitly to widen capture. Selecting a browser for audio covers the application and may include other tabs. Losing the selected application stops that source. macOS uses its native microphone and screen or system-audio permissions. Windows uses native microphone and app-audio capture and the Windows Graphics Capture picker for eligible screen sources.
+
+| Data | Destination and controls |
+| --- | --- |
+| Meeting audio | The default Parakeet engine and the optional Whisper engine decode audio on the device. A selected cloud speech route requires separate approval for each meeting. The approval names the provider, region or service profile, model and audio sources. Streaming routes send live audio. Chunked routes send completed audio fragments. Revoking cloud speech pauses the sources and stops sending new audio. |
+| Answer context | Freely sends the relevant selected transcript, question and context to the configured answer model. Local answer servers can handle this on the device. For remote connections, the provider's terms govern handling of transmitted content. |
+| Screen context | Each meeting starts with screen context off. Preview the selected window, display or region and the recipient before approving one frame or enabling automatic context separately. Changing the source, revoking approval or ending the meeting invalidates the previous frame. |
+| Presentation | The separate **Freely Presentation** window shows an explicitly selected source. A completed answer is added only after separate approval. A lost source clears the output. When sharing the full display, use Freely's display-sharing hide control and check the recipient's view. |
+| Settings and credentials | The versioned Freely Desktop settings file holds preferences separately from the earlier preview's profile. API credentials use Keychain or Windows Credential Manager. Plan credentials use protected per-account storage. Older files and explicit exports remain separate from the meeting state. |
+| Retention and diagnostics | Freely keeps its meeting state in bounded session memory until End. Explicit transcript and summary exports use the chosen file path. Desktop diagnostic reports contain lifecycle state, versions, counters and error codes. Review OS crash reports and memory dumps before sharing. |
+
+Grok Build stages the selected context, request instructions and any approved
+image in a private temporary workspace for its official client. On macOS, Freely
+confirms that the owned process group has exited before removing that workspace.
+Launch failures before a child starts remove the staged files. Abrupt termination
+or an unconfirmed teardown can leave a workspace behind. The Desktop data-removal
+command clears these workspaces while Freely is stopped.
+
+Provider checks explain what they send. A completed-chunk speech check needs approval before sending a synthetic audio sample. Choosing an answer provider does not approve cloud speech or screen context. [Migration and native acceptance checks](freely-1.0.0-parity.md)
+
+## Earlier Swift preview evidence
+
+The following behavior and checks apply to the previous macOS Swift app. Candidate acceptance for both desktop platforms is tracked in the [1.0.0 pull request](https://github.com/4wl2d/Freely/pull/12).
+
+### Controlled presentation output
 
 The redesigned panel can prepare a separate **Freely Presentation** window. Its own ScreenCaptureKit stream excludes the Freely process; the compositor adds the interface only when requested and visible. Hide removes that layer before acknowledging the published visibility revision. Source failure, system UI and session end neutralize the output. The source has no audio and does not enable AI image consent. See the [guide](unified-panel.md) and [receiver acceptance ledger](redesign-verification.md). The historical capture matrix below remains historical; it is not acceptance of this new output.
 
-## Freely subscription transport
+### Freely subscription transport
 
 The default subscription connection invokes official Grok Build with a private temporary workspace, tools/rules/hooks/memory disabled, and conversation writeback disabled. Its auth file remains owned by Grok Build. Selected text and any explicitly enabled image pass through that client's subscription route. Temporary request and CLI-history files are deleted after normal completion or cancellation; force quits can interrupt cleanup. Provider retention and subscription billing follow the account's policies. API-key requests continue to use the direct Responses route. See [connection details](oauth-evidence.md).
 
 
 Freely processes microphone and meeting audio locally. It sends only selected, bounded text context and explicitly enabled images for Grok inference. Screen context starts **Off** for each session. Freely does not create a permanent meeting recording or transcript archive. The Grok Build path creates temporary request/client files with the cleanup behavior described above.
 
-## Data flow
+### Data flow
 
 | Data | Processing and destination | Lifetime or persistence |
 | --- | --- | --- |
@@ -34,7 +60,7 @@ The direct API provider's [current data policy](https://docs.x.ai/developers/faq
 
 Observed speech, imported material and images are untrusted context. They cannot enable tools or change application permissions. V1 requests do not expose browsing, shell, remote MCP or computer-control tools. Generated suggestions are not represented as statements the user actually spoke.
 
-## Capture scope and consent
+### Capture scope and consent
 
 Audio and visual source choices are independent. Selecting Chrome for audio means Chrome application audio, potentially including other tabs; selecting one Chrome window for a screenshot does not create browser-tab audio isolation. The all-system-audio option must be selected explicitly. If an application disappears, the app reports a source failure instead of broadening capture.
 
@@ -44,7 +70,7 @@ Visual modes are **Off**, **Manual capture only**, and **Automatic for relevant 
 
 The app excludes its own windows from its own display screenshots and rejects its own windows as a visual source. This says nothing about whether another meeting or recording application captures the overlay. It does not use process hiding, security-product evasion or falsified window/process enumeration.
 
-## macOS permissions
+### macOS permissions
 
 | Capability | Native mechanism | What a successful check proves |
 | --- | --- | --- |
@@ -57,11 +83,11 @@ The app excludes its own windows from its own display screenshots and rejects it
 
 Only the inputs enabled for a session are started. An explicit microphone UID never changes the system-wide default device. When following the default input, a device/default-route change can stop the affected source and ask the user to resume against the new route. Permission denial and source failure remain independent, so a working source can continue.
 
-Workspace sleep, display sleep and session-deactivation notifications request a pause, never an automatic resume. The app additionally listens for `com.apple.screenIsLocked` through the distributed notification center. Apple does not document that notification name as a stable contract; its presence in code is not proof of physical lock handling on the current OS or the deployment minimum. The physical lock/sleep matrix below remains **NOT TESTED**.
+The Rust session pauses capture and revokes active screen context and Presentation when macOS reports system sleep, display sleep or a switch out of the login session. Capture requires an explicit resume after every active interruption clears. The legacy Swift app also observes the undocumented `com.apple.screenIsLocked` notification. Verify lock-only behavior separately on the signed candidate. [AppKit workspace notifications](https://developer.apple.com/documentation/appkit/nsworkspace?language=objc) · [Native acceptance procedure](freely-1.0.0-release.md#verify-macos-capture-interruptions)
 
 Capture errors now retain an allowlisted native error domain and numeric code. ScreenCaptureKit `-3801` is identified as denied authorization. Other failures are not automatically attributed to permission. Raw localized error bodies, unknown domain strings and private window titles are excluded from this diagnostic.
 
-## Signing, TCC and local storage
+### Signing, TCC and local storage
 
 The app is configured for direct distribution with hardened runtime, without App Sandbox or broad JIT/library-validation exceptions. A local artifact without an owner-supplied Developer ID identity is ad-hoc signed and not notarized. The permission record for an earlier binary is not proof that a changed ad-hoc binary is currently authorized. A visible entry in System Settings, a prior successful grant and a current successful capture are different pieces of evidence.
 
@@ -69,7 +95,7 @@ If macOS requests confirmation, complete the native prompt and quit/reopen when 
 
 Preference directories/files use user-only filesystem permissions. These permissions are not profile encryption. Credentials use Keychain instead of those files. **Clear local data** cancels pending saves/imports and removes local settings, saved profiles and credentials, with downloaded-model deletion as a separate explicit choice. A failed local Keychain deletion is reported as a failure; successful local deletion with unconfirmed remote OAuth revocation is reported separately. Existing exports, backups and data already transmitted to a provider cannot be recalled, and no forensic-erasure guarantee is made.
 
-## Verified local primitives
+### Verified local primitives
 
 | Check | Evidence | Result and limit |
 | --- | --- | --- |
@@ -79,7 +105,7 @@ Preference directories/files use user-only filesystem permissions. These permiss
 | Four-hour local-processing retention | [raw soak](../Benchmarks/results/integrated-soak-14400s.json), [method](benchmarks.md#completed-four-hour-paced-integration-soak) | **Passed within its fixture boundary:** real local decoders, paced licensed source files, recorded LLM and hidden production views. Zero audio loss; 11.391 MiB warm-to-final RSS growth; no owned work after 69.206 ms teardown. Sparse local inference, no actual capture, no visible long-answer UI, no provider cancellation in this run. |
 | Context/consent and crop fencing | [App-surface evidence](app-surface-evidence.md), [native-adapter evidence](native-adapter-evidence.md) | Deterministic tests pass. Geometry and scripted image acquisition do not establish actual multi-display screenshot contents. |
 
-## Meeting and capture compatibility matrix
+### Meeting and capture compatibility matrix
 
 No actual meeting receiver or recording output has been examined for the combinations below. The current test host is macOS 26.6.2 (25G83); macOS 15 is the deployment minimum, not an exercised compatibility matrix. Application versions must be recorded when each test is conducted.
 

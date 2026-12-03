@@ -1,0 +1,33 @@
+{
+  "phase": "phase0-spike-b-gpui",
+  "gpui_version": "0.2.2",
+  "panel_size": [
+    720,
+    520
+  ],
+  "passive_updates_sent": 100,
+  "cadence_ms": 40,
+  "accessibility_prefs": {
+    "reduce_transparency": false,
+    "reduce_motion": false
+  },
+  "focus_contract": {
+    "own_pid": 15364,
+    "initial_frontmost_pid": 402,
+    "final_frontmost_pid": 402,
+    "activated_during_100_updates": false,
+    "frontmost_changed_to_self": false,
+    "passed": true
+  },
+  "memory_mib": {
+    "visible_rss": 52.59,
+    "visible_footprint": 30.69,
+    "hidden_after_window_teardown_rss": 52.75,
+    "hidden_after_window_teardown_footprint": 30.74
+  },
+  "gate_checks": {
+    "passive_focus_zero_activation": true,
+    "hidden_footprint_le_30_mib": false,
+    "hidden_rss_le_30_mib": false
+  }
+}

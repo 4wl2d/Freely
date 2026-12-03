@@ -27,6 +27,46 @@ case "$mode" in
     python3 prepare_dual_corpus.py
     python3 prepare_questions.py
     ;;
+  release-ami)
+    shift
+    python3 prepare_release_ami.py "$@"
+    ;;
+  automatic-help)
+    shift
+    python3 automatic_help.py "$@"
+    ;;
+  answer-latency)
+    shift
+    python3 answer_latency.py "$@"
+    ;;
+  transcript-latency)
+    shift
+    python3 transcript_latency.py "$@"
+    ;;
+  product-ami)
+    shift
+    python3 product_ami.py "$@"
+    ;;
+  verify-release-soak)
+    shift
+    python3 verify_release_soak.py "$@"
+    ;;
+  visibility-review)
+    shift
+    python3 visibility_review.py "$@"
+    ;;
+  recipient-review)
+    shift
+    /usr/bin/swift "$STT_ROOT/../../script/review_recipient_frames.swift" "$@"
+    ;;
+  release-russian-scripted)
+    shift
+    python3 prepare_release_russian_scripted.py "$@"
+    ;;
+  datahive-review)
+    shift
+    python3 prepare_datahive_review.py "$@"
+    ;;
   synthetic) .cache/venv/bin/python prepare_synthetic.py ;;
   synthetic-test)
     .cache/venv/bin/python prepare_synthetic.py
@@ -66,5 +106,5 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|datahive-review|automatic-help|answer-latency|transcript-latency|product-ami|visibility-review|verify-release-soak|recipient-review|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
 esac

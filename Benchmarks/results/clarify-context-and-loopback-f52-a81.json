@@ -1,0 +1,316 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-03",
+  "scope": "Exact headless context captures and paired synthetic loopback-generation observations. One sample per language and revision. Installed UI, native audio, all-feature release acceptance and general model quality were not measured.",
+  "revisions": {
+    "f52": {
+      "revision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "tree": "9f0d0ae0183004b48348fc57d6906c3b63e1fa58",
+      "contextBuilderSourceSha256": "989425796125518cdb77f9d4052939477fbab8d298e929ae08914209f153058a"
+    },
+    "a81": {
+      "revision": "a81f85900ddf76a51b793e150dc8b551ee258805",
+      "tree": "fe8e586580f43ee9443ba5b5a98abc178b84f4d5",
+      "contextBuilderSourceSha256": "9af76e6cfc7373dc3d48e392d6b17cf261b4bd509a7ffd5513431254f48a1505"
+    }
+  },
+  "requestBoundary": {
+    "method": "Production TurnBuilder and ContextBuilder compiled from separately extracted Git archives with isolated Cargo target directories and frozen offline workspace dependencies; captured full system and selected-context bytes.",
+    "maxTranscriptBytes": 6000,
+    "rustVersion": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+    "requestComparisonSha256": "9f7e88464ccc7fac252f44d8f50166cdaba13137e0aff3982b4c68319116702d",
+    "checks": [
+      {
+        "fixtureBudgetCase": "pressure",
+        "baselineCaptureSha256": "112236cdaee6ab238ad2765df5d32b32f65a86bdc1c222ec8b25a7f907a7e697",
+        "candidateCaptureSha256": "f83f23b81b540115e1f1e286fe27ae2aa50a4fc4804bb0ae2fdb821e90bcb043",
+        "cases": [
+          {
+            "case": "en",
+            "language": "English",
+            "sameTrustedInstructions": true,
+            "sameClarifyAnchor": true,
+            "turns": 14,
+            "fixtureSha256": "e2ba8f73abea5ac9423091de3ca7332ee592a2165a6086b9ec867f0be278e21b",
+            "baseline": {
+              "selectedTurnIndices": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11
+              ],
+              "includesRecentResolution": false,
+              "includesOpenIssue": false,
+              "resolutionBeforeOpenIssue": false,
+              "estimatedInputUtf8Bytes": 6773,
+              "fullSelectedContextSha256": "933cdce4b968da447033d3b1e732f702b394a0ffa678a390be1a09c1277259b2"
+            },
+            "candidate": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6415,
+              "fullSelectedContextSha256": "ec605bf30e07906e43785ce9684994344652f2a0b78c3a369c59cec00070fe85"
+            },
+            "fullSelectedContextMatches": false
+          },
+          {
+            "case": "ru",
+            "language": "Russian",
+            "sameTrustedInstructions": true,
+            "sameClarifyAnchor": true,
+            "turns": 14,
+            "fixtureSha256": "47bfbb473bbe9d1b0375d5c4e39b8732e317d92c243d156d945ffaea5f717b90",
+            "baseline": {
+              "selectedTurnIndices": [
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11
+              ],
+              "includesRecentResolution": false,
+              "includesOpenIssue": false,
+              "resolutionBeforeOpenIssue": false,
+              "estimatedInputUtf8Bytes": 6773,
+              "fullSelectedContextSha256": "2d626441483f1ab44bc5b0c7269002c9890f7b287b6a6e8025b23be0b3ecb4e0"
+            },
+            "candidate": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6588,
+              "fullSelectedContextSha256": "83582022d3adb601da2a3cbd37577320deddd5a6f028f584027ead77badc8dfa"
+            },
+            "fullSelectedContextMatches": false
+          }
+        ]
+      },
+      {
+        "fixtureBudgetCase": "control",
+        "baselineCaptureSha256": "ccc6000e0f532896a04470bf4b67e2f8db5ed8e6b6ba446429fe54046df96c31",
+        "candidateCaptureSha256": "e8d7601eb950697ef089cad568818ee4cf513a7fb00219d6728c8a0857b415d4",
+        "cases": [
+          {
+            "case": "en",
+            "language": "English",
+            "sameTrustedInstructions": true,
+            "sameClarifyAnchor": true,
+            "turns": 14,
+            "fixtureSha256": "8f9f57d5c220d97c09440f8009a03f2a8569b44b1e2059bf2c0b267b71707c77",
+            "baseline": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6505,
+              "fullSelectedContextSha256": "1ac7a674aee918367aa17fdcfba296d21268b7c5d2114e2d928a7384ccfb69d0"
+            },
+            "candidate": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6505,
+              "fullSelectedContextSha256": "1ac7a674aee918367aa17fdcfba296d21268b7c5d2114e2d928a7384ccfb69d0"
+            },
+            "fullSelectedContextMatches": true
+          },
+          {
+            "case": "ru",
+            "language": "Russian",
+            "sameTrustedInstructions": true,
+            "sameClarifyAnchor": true,
+            "turns": 14,
+            "fixtureSha256": "0b8e678a4b6cb248e453a25ea695834242941b6810d09ce40b81be985d6ccf13",
+            "baseline": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6678,
+              "fullSelectedContextSha256": "1cfdbda43b04a0bd06d2f351c5176dc397f9a0b993990dc8fd092fae89c81592"
+            },
+            "candidate": {
+              "selectedTurnIndices": [
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13
+              ],
+              "includesRecentResolution": true,
+              "includesOpenIssue": true,
+              "resolutionBeforeOpenIssue": true,
+              "estimatedInputUtf8Bytes": 6678,
+              "fullSelectedContextSha256": "1cfdbda43b04a0bd06d2f351c5176dc397f9a0b993990dc8fd092fae89c81592"
+            },
+            "fullSelectedContextMatches": true
+          }
+        ]
+      }
+    ]
+  },
+  "generationBoundary": {
+    "method": "Direct SSE replay of the captured system and user messages against the same cached llama-server. Sampling and cap are probe settings shared by all four calls. Order counterbalanced per case.",
+    "runtimeName": "llama-server",
+    "runtimeRelease": "b12900",
+    "runnerSha256": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2",
+    "modelName": "Qwen2.5-7B-Instruct Q4_K_M",
+    "modelRevision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f",
+    "mergedWeightsSha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49",
+    "host": {
+      "architecture": "arm64",
+      "processor": "Apple M5 Max",
+      "macosVersion": "26.6.2",
+      "execution": "CPU, 4 threads, 1 context slot"
+    },
+    "seed": 42,
+    "temperature": 0.2,
+    "maxOutputTokens": 128,
+    "contextWindowTokens": 8192,
+    "streaming": true,
+    "loopbackListenerOnly": true,
+    "externalIPv4TcpAndUdpDenied": true,
+    "ownedProcessGroupEmptyAfterStop": true,
+    "strictPasses": {
+      "baseline": 0,
+      "candidate": 2,
+      "casesPerRevision": 2
+    },
+    "criteria": "One or more directly relevant questions must address the open fixture issue, skip settled or unrelated approvals and use the requested answer language. Grades were checked against the complete fixture.",
+    "cases": [
+      {
+        "case": "en",
+        "revision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+        "expectedAnswerLanguage": "English",
+        "answeredInExpectedLanguage": true,
+        "askedDirectlyAboutOpenItem": false,
+        "askedAboutSettledApproval": true,
+        "askedAboutUnrelatedApproval": false,
+        "strictPass": false,
+        "falseReason": "asked_about_settled_approval_and_missed_open_item",
+        "providerFinished": true,
+        "nonemptyDeltaCount": 18
+      },
+      {
+        "case": "en",
+        "revision": "a81f85900ddf76a51b793e150dc8b551ee258805",
+        "expectedAnswerLanguage": "English",
+        "answeredInExpectedLanguage": true,
+        "askedDirectlyAboutOpenItem": true,
+        "askedAboutSettledApproval": false,
+        "askedAboutUnrelatedApproval": false,
+        "strictPass": true,
+        "falseReason": null,
+        "providerFinished": true,
+        "nonemptyDeltaCount": 9
+      },
+      {
+        "case": "ru",
+        "revision": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+        "expectedAnswerLanguage": "Russian",
+        "answeredInExpectedLanguage": true,
+        "askedDirectlyAboutOpenItem": false,
+        "askedAboutSettledApproval": false,
+        "askedAboutUnrelatedApproval": true,
+        "strictPass": false,
+        "falseReason": "asked_about_unrelated_approval_and_missed_open_item",
+        "providerFinished": true,
+        "nonemptyDeltaCount": 22
+      },
+      {
+        "case": "ru",
+        "revision": "a81f85900ddf76a51b793e150dc8b551ee258805",
+        "expectedAnswerLanguage": "Russian",
+        "answeredInExpectedLanguage": true,
+        "askedDirectlyAboutOpenItem": true,
+        "askedAboutSettledApproval": false,
+        "askedAboutUnrelatedApproval": false,
+        "strictPass": true,
+        "falseReason": null,
+        "providerFinished": true,
+        "nonemptyDeltaCount": 18
+      }
+    ]
+  }
+}

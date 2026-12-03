@@ -1,0 +1,32 @@
+[package]
+name = "freely-platform-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+whisper-local = ["freely-stt/whisper"]
+
+[dependencies]
+freely-audio = { path = "../freely-audio" }
+freely-core = { path = "../freely-core" }
+freely-stt = { path = "../freely-stt" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+ort.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Security",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.62"
+tokio.workspace = true

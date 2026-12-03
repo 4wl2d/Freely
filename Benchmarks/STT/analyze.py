@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Summarize actual JSONL samples; distinguish cadence/dispatch from speech latency."""
 import argparse
-import difflib
 import json
 import math
 from pathlib import Path
-import re
-from text_metrics import technical_tokens
-
-def words(text):
-    return re.findall(r"[a-z0-9]+(?:'[a-z0-9]+)?", text.lower())
+from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS, technical_tokens, words
 
 def edit_distance(a, b):
     previous = list(range(len(b) + 1))
@@ -23,15 +18,19 @@ def edit_distance(a, b):
 def percentile(values, fraction):
     return sorted(values)[max(0, math.ceil(fraction * len(values)) - 1)] if values else None
 
-def summarize(path):
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+def summarize(path, *, word_profile=AMI_WORD_PROFILE):
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     partials = [r for r in rows if r['event'] == 'partial']
     finals = [r for r in rows if r['event'] == 'final' and r.get('completeFixture')]
     ending = next((r for r in rows if r['event'] == 'end'), None)
     loaded_sources = {r.get('source', 'systemAudio') for r in rows if r['event'] == 'load'}
     ended_sources = {r.get('source', 'systemAudio') for r in rows if r['event'] == 'end'}
-    total_words = sum(len(words(r['reference'])) for r in finals)
-    errors = sum(edit_distance(words(r['reference']), words(r['text'])) for r in finals)
+    total_words = errors = 0
+    for row in finals:
+        reference = words(row['reference'], word_profile=word_profile)
+        hypothesis = words(row['text'], word_profile=word_profile)
+        total_words += len(reference)
+        errors += edit_distance(reference, hypothesis)
     durations = [r['inferenceSeconds'] for r in partials]
     audio = sum(r['duration'] for r in finals)
     revisions = 0
@@ -39,7 +38,7 @@ def summarize(path):
     for r in partials:
         key = (r.get('source', 'systemAudio'), r['fixture'])
         before = previous.get(key, [])
-        after = words(r['text'])
+        after = words(r['text'], word_profile=word_profile)
         prefix = 0
         for x, y in zip(before, after):
             if x != y: break
@@ -48,7 +47,7 @@ def summarize(path):
         previous[key] = after
     technical_terms = ['XML', 'API', 'Java', 'database', 'interface', 'specification', 'prototype', 'annotation']
     def case_words(text):
-        return technical_tokens(text)
+        return technical_tokens(text, word_profile=word_profile)
     expected = sum(case_words(r['reference']).count(t) for r in finals for t in technical_terms)
     predicted = sum(case_words(r['text']).count(t) for r in finals for t in technical_terms)
     recovered = sum(min(case_words(r['reference']).count(t), case_words(r['text']).count(t)) for r in finals for t in technical_terms)
@@ -59,10 +58,11 @@ def summarize(path):
     return {
         'input': str(path), 'engine': rows[0]['engine'] if rows else None,
         'complete': bool(loaded_sources) and loaded_sources == ended_sources,
-        'loadedSources': sorted(loaded_sources), 'endedSources': sorted(ended_sources), 'metricVersion': 2,
+        'loadedSources': sorted(loaded_sources), 'endedSources': sorted(ended_sources),
+        'metricVersion': 2 if word_profile == AMI_WORD_PROFILE else 3,
         'fixtures': len(finals), 'audioSeconds': audio, 'referenceWords': total_words, 'wordErrors': errors,
         'WER': errors / total_words if total_words else None,
-        'normalization': "Lowercase; ASCII alphanumeric words; internal apostrophes retained; punctuation/hyphens split; fillers/repetitions retained. No numeric expansion.",
+        'normalization': WORD_NORMALIZATIONS[word_profile],
         'caseSensitiveTechnicalTermRecall': recovered / expected if expected else None,
         'caseSensitiveTechnicalTermPrecision': recovered / predicted if predicted else None,
         'technicalNormalization': 'AMI acronym spellings X_M_L_ and X. M. L. map to XML; identifier case preserved; punctuation removed.',
@@ -82,9 +82,11 @@ def summarize(path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('inputs', nargs='+', type=Path)
+    p.add_argument('--word-profile', choices=WORD_NORMALIZATIONS, default=AMI_WORD_PROFILE,
+                   help='Use unicode for Russian and mixed-language speech (default: %(default)s)')
     p.add_argument('--output', type=Path)
     args = p.parse_args()
-    result = [summarize(path) for path in args.inputs]
+    result = [summarize(path, word_profile=args.word_profile) for path in args.inputs]
     text = json.dumps(result, indent=2) + '\n'
     if args.output: args.output.write_text(text)
     else: print(text, end='')

@@ -1,0 +1,43 @@
+[package]
+name = "freely-platform-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+whisper-local = ["freely-stt/whisper"]
+speech-benchmark = []
+
+[dependencies]
+freely-audio = { path = "../freely-audio" }
+freely-core = { path = "../freely-core" }
+freely-stt = { path = "../freely-stt" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-ml.workspace = true
+objc2-app-kit.workspace = true
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
+objc2-audio-toolbox.workspace = true
+objc2-av-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-metal.workspace = true
+objc2-quartz-core.workspace = true
+objc2-screen-capture-kit.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-io-surface.workspace = true
+objc2-security.workspace = true
+block2.workspace = true
+dispatch2 = "0.3"
+libc = "0.2"
+tokio.workspace = true

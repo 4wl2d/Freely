@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 TASK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+case "${1:-}" in
+  --legacy-swift) shift ;;
+  --ci-unsigned|--notarize|--help|-h) exec "$TASK_ROOT/script/package_rust_macos.sh" "$@" ;;
+  *) exec "$TASK_ROOT/script/package_rust_macos.sh" --ci-unsigned "$@" ;;
+esac
+
 cd "$TASK_ROOT"
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer; fi
-FREELY_CONFIGURATION=release ./script/build_and_run.sh --build-only
+FREELY_CONFIGURATION=release ./script/build_and_run.sh --legacy-swift --build-only
 APP="$TASK_ROOT/dist/Freely.app"
 ZIP="$TASK_ROOT/dist/Freely-0.2.0-macOS-arm64.zip"
 archive_app() {
