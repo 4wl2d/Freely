@@ -87,6 +87,8 @@ A paired local Summary probe recorded 92 streaming responses. Requiring explicit
 
 On macOS, `Appearance and shortcuts` in meeting preparation offers backdrop opacity of 85%, 94%, or 100%, and a Freely text-size setting from 100% to 200%. An older opacity setting below 85% still tints the backdrop at that opacity, with an opaque inset behind the controls and text. macOS Increase Contrast and Reduce Transparency make the whole panel solid and retain the saved setting.
 
+In the `2d81b11` mounted macOS 26 Welcome capture, both English action labels were visible in the first 720×520 viewport at 100%, at 200%, and after relaunch at 200%. Apple Vision identified the labels independently in the archived images. Interactive keyboard and VoiceOver validation still requires a client session. [Native Welcome receipt](../Benchmarks/results/macos-welcome-actions-2d81b11.json)
+
 ## Provider contract fixtures
 
 | Routes | Local contract evidence |
