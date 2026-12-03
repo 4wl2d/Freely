@@ -41,8 +41,10 @@ fi
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] ||
   die 'Use a native Apple Silicon macOS signing host.'
-project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$project_root"
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$PROJECT_ROOT"
+# shellcheck source=script/rust_macos_bundle.sh
+source "$PROJECT_ROOT/script/rust_macos_bundle.sh"
 
 check_checkout() {
   local current_revision current_tree changes
@@ -86,6 +88,10 @@ if ! command -v cmake >/dev/null || ! xcrun --find notarytool >/dev/null 2>&1; t
   printf '%s\n' 'The signing host needs Xcode with notarytool and CMake on PATH.' >&2
   missing=true
 fi
+if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
+  printf '%s\n' 'The signing host needs Python 3.11 or newer for provenance and SBOM generation.' >&2
+  missing=true
+fi
 [[ "$missing" == false ]] || exit 1
 
 printf 'Reviewed source: %s / %s\n' "$revision" "$tree"
@@ -94,5 +100,47 @@ if [[ "$preflight" == true ]]; then
   exit 0
 fi
 
-"$project_root/script/package_rust_macos.sh" --notarize --output-dir "$output_dir"
+output_parent="$(dirname "$output_dir")"
+mkdir -p "$output_parent"
+output_parent="$(cd "$output_parent" && pwd -P)"
+output_dir="${output_parent%/}/$(basename "$output_dir")"
+stage="$(mktemp -d "$output_parent/.freely-macos-release.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+candidate="$stage/candidate"
+for path in "$output_dir" "$stage"; do
+  case "$path" in
+    "$PROJECT_ROOT"/*)
+      git check-ignore --quiet -- "$path/" ||
+        die 'Choose an output directory outside the checkout or under a Git-ignored directory such as dist/.'
+      ;;
+  esac
+done
+
+"$PROJECT_ROOT/script/package_rust_macos.sh" --notarize --output-dir "$candidate"
+python3 "$PROJECT_ROOT/script/release_sbom.py" --target "$freely_macos_target" \
+  --directory "$candidate" --version "$freely_macos_product_version"
 check_checkout
+
+python3 - "$candidate" "$output_dir" "$revision" "$tree" \
+  "$freely_macos_target" "$freely_macos_product_version" <<'PY'
+import ctypes
+import json
+import os
+from pathlib import Path
+import sys
+
+candidate, output_dir, revision, tree, target, version = sys.argv[1:]
+receipt = Path(candidate) / f"Freely-{version}-macos-arm64-provenance.json"
+provenance = json.loads(receipt.read_bytes())
+if (provenance["sourceRevision"], provenance["sourceTree"], provenance["target"]) != (revision, tree, target):
+    sys.exit("Signed package provenance does not match the reviewed source and native target.")
+
+# Darwin's exclusive rename publishes the complete directory without replacing an existing path.
+rename_exclusive = ctypes.CDLL(None, use_errno=True).renamex_np
+rename_exclusive.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+rename_exclusive.restype = ctypes.c_int
+RENAME_EXCL = 0x00000004
+if rename_exclusive(os.fsencode(candidate), os.fsencode(output_dir), RENAME_EXCL) != 0:
+    sys.exit(f"Could not publish the signed candidate: {os.strerror(ctypes.get_errno())}: {output_dir}")
+PY
+printf 'Signed candidate and build evidence: %s\n' "$output_dir"
