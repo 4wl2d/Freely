@@ -35,6 +35,8 @@ The intake carried forward 115 changed paths, including the existing `.gitignore
 
 The model installer makes one full request after a resume gets HTTP 416. It checks the expected length and SHA-256 before publishing. After interrupted Windows publication, it can restore a pinned, verified backup before checking download capacity. Local installer tests cover the loopback responses, recovery from a corrupt live directory, cancellation and unsafe removal paths. Native Windows recovery remains part of installer acceptance.
 
+Opening Sound and Speech on Windows rechecks the selected local model when the panel still reports it ready. If a local Start fails before capture, confirmed End rechecks the same committed model and lets the installer show the download or verification retry action. Both paths use the existing offline verifier.
+
 Windows preparation shows Parakeet, the fast Whisper option and the quality profile before the user opens the complete model catalog. The recommendations use the pinned multilingual catalog and are available through the keyboard and UI Automation. A valid selected model stays visible. Native CI for `0294918` caught a test fixture that used private settings fields. After the fixture fix, Clippy compiled the test code with Whisper enabled on both Windows MSVC targets. Native selection and Narrator interaction still need a Windows client run.
 
 Answer Models in Settings offers English and Russian before the first meeting on both platforms. The shared coordinator test changes the saved answer language while an English meeting is active. The active request stays in English and the next meeting requests Russian. Panel checks cover stale language controls tied to a closed window, a previous meeting, or a changed saved value.
