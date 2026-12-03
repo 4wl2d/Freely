@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match the three Freely 1.0.0 package sets to archived native checks."""
+"""Match Freely 1.0.0 release packages to archived native checks."""
 
 import argparse
 from hashlib import sha256
@@ -212,10 +212,12 @@ def verify_package(directory, target, expected_tree, native_path, signer):
     }
 
 
-def verify_set(directory, expected_tree, native_receipts, signers):
+def verify_set(directory, expected_tree, native_receipts, signers, *, macos_only=False):
     expected_tree = hex_value(expected_tree, (40, 64), "expected Git tree")
     packages = []
     for target, platform in PLATFORMS.items():
+        if macos_only and platform != "macos-arm64":
+            continue
         try:
             signer = signers[platform]
             if platform == "macos-arm64":
@@ -239,12 +241,26 @@ def main():
     parser.add_argument("--tree", required=True, help="accepted Git tree")
     parser.add_argument("--macos-team", required=True, help="expected Developer ID team")
     parser.add_argument("--macos-receipt", required=True, type=Path, help="native macOS hidden-idle report")
+    parser.add_argument("--macos-only", action="store_true", help="audit a macOS-only release")
     for architecture in ("x64", "arm64"):
-        parser.add_argument(f"--windows-{architecture}-signer", required=True, help="expected signing thumbprint")
-        parser.add_argument(f"--windows-{architecture}-receipt", required=True, type=Path,
+        parser.add_argument(f"--windows-{architecture}-signer", help="expected signing thumbprint")
+        parser.add_argument(f"--windows-{architecture}-receipt", type=Path,
                             help="native Windows standard launch report")
     parser.add_argument("--output", type=Path, help="new optional audit report path")
     args = parser.parse_args()
+    windows_options = {
+        "--windows-x64-signer": args.windows_x64_signer,
+        "--windows-x64-receipt": args.windows_x64_receipt,
+        "--windows-arm64-signer": args.windows_arm64_signer,
+        "--windows-arm64-receipt": args.windows_arm64_receipt,
+    }
+    if args.macos_only:
+        if any(value is not None for value in windows_options.values()):
+            parser.error("--macos-only cannot be combined with Windows signer or receipt options")
+    else:
+        missing_options = [option for option, value in windows_options.items() if value is None]
+        if missing_options:
+            parser.error("the following arguments are required: " + ", ".join(missing_options))
     try:
         report = verify_set(args.directory, args.tree, {
             "macos-arm64": args.macos_receipt,
@@ -254,7 +270,7 @@ def main():
             "macos-arm64": args.macos_team,
             "windows-x64": args.windows_x64_signer,
             "windows-arm64": args.windows_arm64_signer,
-        })
+        }, macos_only=args.macos_only)
         payload = json.dumps(report, indent=2) + "\n"
         if args.output is None:
             print(payload, end="")

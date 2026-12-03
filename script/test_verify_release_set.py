@@ -210,19 +210,61 @@ class VerifyReleaseSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "canonical package receipt differs"):
             self.verify()
 
+    def run_cli(self, directory, *options):
+        return subprocess.run([
+            sys.executable, str(Path(__file__).with_name("verify_release_set.py")),
+            "--directory", str(directory), "--tree", TREE,
+            "--macos-team", TEAM, "--macos-receipt", str(directory / "macos-arm64-native.json"),
+            *options,
+        ], check=False, capture_output=True, text=True)
+
+    def test_cli_verifies_macos_only_archive_and_binds_notary_response(self):
+        directory = self.directory / "macos-only"
+        directory.mkdir()
+        for path in self.directory.glob("*macos-arm64*"):
+            (directory / path.name).write_bytes(path.read_bytes())
+
+        result = self.run_cli(directory, "--macos-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["sourceTree"], TREE)
+        self.assertEqual([item["target"] for item in report["packages"]], ["aarch64-apple-darwin"])
+        self.assertEqual(report["packages"][0], self.verify()["packages"][0])
+
+        receipt = directory / "macos-arm64-native.json"
+        native = json.loads(receipt.read_bytes())
+        native["notary_response_sha256"] = "0" * 64
+        receipt.write_text(json.dumps(native), encoding="utf-8")
+        result = self.run_cli(directory, "--macos-only")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("macOS notarization response SHA-256", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_cli_requires_explicit_macos_only_mode_and_rejects_windows_options(self):
+        result = self.run_cli(self.directory)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("the following arguments are required: --windows-x64-signer", result.stderr)
+
+        for option, value in (
+            ("--windows-x64-signer", self.signers["windows-x64"]),
+            ("--windows-arm64-receipt", str(self.receipts["windows-arm64"])),
+        ):
+            with self.subTest(option=option):
+                result = self.run_cli(self.directory, "--macos-only", option, value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--macos-only cannot be combined with Windows", result.stderr)
+
     def test_cli_preserves_existing_output(self):
         output = self.directory / "audit.json"
         output.write_bytes(b"keep this report")
-        result = subprocess.run([
-            sys.executable, str(Path(__file__).with_name("verify_release_set.py")),
-            "--directory", str(self.directory), "--tree", TREE,
-            "--macos-team", TEAM, "--macos-receipt", str(self.receipts["macos-arm64"]),
+        result = self.run_cli(
+            self.directory,
             "--windows-x64-signer", self.signers["windows-x64"],
             "--windows-x64-receipt", str(self.receipts["windows-x64"]),
             "--windows-arm64-signer", self.signers["windows-arm64"],
             "--windows-arm64-receipt", str(self.receipts["windows-arm64"]),
             "--output", str(output),
-        ], check=False, capture_output=True, text=True)
+        )
         self.assertEqual(result.returncode, 2)
         self.assertIn(output.name, result.stderr)
         self.assertEqual(output.read_bytes(), b"keep this report")
