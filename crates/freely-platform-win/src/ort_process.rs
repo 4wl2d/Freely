@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 pub const ORT_WORKER_FLAG: &str = "--internal-ort-worker";
 #[cfg(target_os = "windows")]
+pub const ORT_NO_SPINNING_WORKER_FLAG: &str = "--internal-ort-worker-no-intra-spinning";
+#[cfg(target_os = "windows")]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(any(all(target_os = "windows", feature = "whisper-local"), test))]
@@ -224,6 +226,7 @@ fn decode_transport_error(error: io::Error, cancelled_or_stopping: bool) -> SttE
 #[cfg(target_os = "windows")]
 enum WorkerBackend {
     Ort,
+    OrtWithoutIntraOpSpinning,
     #[cfg(feature = "whisper-local")]
     Whisper {
         model_id: String,
@@ -236,6 +239,9 @@ impl WorkerBackend {
     fn spawn(&self, executable: &Path, model_root: &Path) -> io::Result<JobChild> {
         match self {
             Self::Ort => JobChild::spawn(executable, model_root, ORT_WORKER_FLAG, &[]),
+            Self::OrtWithoutIntraOpSpinning => {
+                JobChild::spawn(executable, model_root, ORT_NO_SPINNING_WORKER_FLAG, &[])
+            }
             #[cfg(feature = "whisper-local")]
             Self::Whisper { model_id, language } => {
                 let mut arguments = vec![model_id.as_str()];
@@ -247,7 +253,7 @@ impl WorkerBackend {
 
     fn max_samples(&self) -> usize {
         match self {
-            Self::Ort => MAX_MODEL_SAMPLES,
+            Self::Ort | Self::OrtWithoutIntraOpSpinning => MAX_MODEL_SAMPLES,
             #[cfg(feature = "whisper-local")]
             Self::Whisper { .. } => WHISPER_MAX_MODEL_SAMPLES,
         }
@@ -255,7 +261,7 @@ impl WorkerBackend {
 
     fn decode_timeout(&self) -> Duration {
         match self {
-            Self::Ort => DECODE_TIMEOUT,
+            Self::Ort | Self::OrtWithoutIntraOpSpinning => DECODE_TIMEOUT,
             #[cfg(feature = "whisper-local")]
             Self::Whisper { .. } => WHISPER_DECODE_TIMEOUT,
         }
@@ -470,6 +476,18 @@ impl OrtProcessEngine {
         ))
     }
 
+    /// Starts a separate worker for a short ONNX speech probe with idle spinning disabled.
+    pub fn new_without_intra_op_spinning(
+        model_root: impl AsRef<Path>,
+        executable: impl AsRef<Path>,
+    ) -> Self {
+        Self(ProcessEngine::new(
+            model_root.as_ref(),
+            executable.as_ref(),
+            WorkerBackend::OrtWithoutIntraOpSpinning,
+        ))
+    }
+
     /// The worker being loaded or serving inference, without locking the engine.
     pub fn worker_pid(&self) -> Option<u32> {
         self.0.worker_pid()
@@ -509,7 +527,21 @@ impl SpeechEngine for OrtProcessEngine {
 
 #[cfg(target_os = "windows")]
 pub fn run_ort_worker(model_root: impl AsRef<Path>) -> Result<(), SttError> {
-    let model_root = model_root.as_ref();
+    run_configured_ort_worker(model_root.as_ref(), false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_ort_worker_without_intra_op_spinning(
+    model_root: impl AsRef<Path>,
+) -> Result<(), SttError> {
+    run_configured_ort_worker(model_root.as_ref(), true)
+}
+
+#[cfg(target_os = "windows")]
+fn run_configured_ort_worker(
+    model_root: &Path,
+    disable_intra_op_spinning: bool,
+) -> Result<(), SttError> {
     if !model_root.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -519,6 +551,11 @@ pub fn run_ort_worker(model_root: impl AsRef<Path>) -> Result<(), SttError> {
     }
     let engine = OrtInt8TdtEngine::new(model_root)
         .map_err(|error| SttError::LoadFailed(error.to_string()))?;
+    let engine = if disable_intra_op_spinning {
+        engine.without_intra_op_spinning()
+    } else {
+        engine
+    };
     serve(io::stdin(), io::stdout().lock(), &engine, MAX_MODEL_SAMPLES)
 }
 

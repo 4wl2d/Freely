@@ -47,7 +47,10 @@ use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_platform_win::wasapi_capture::WinAudioDevice;
-use freely_platform_win::{run_ort_worker, ORT_WORKER_FLAG};
+use freely_platform_win::{
+    run_ort_worker, run_ort_worker_without_intra_op_spinning, ORT_NO_SPINNING_WORKER_FLAG,
+    ORT_WORKER_FLAG,
+};
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::{run_whisper_worker, WHISPER_WORKER_FLAG};
 use freely_storage::{
@@ -113,13 +116,21 @@ pub fn main() -> ExitCode {
         }
         Some(flag) if flag == "--speech-soak" => crate::speech_soak::run(args),
         Some(flag) if flag == "--hidden-idle-audit" => hidden_idle::run(args),
-        Some(flag) if flag == ORT_WORKER_FLAG => (|| {
-            let root = PathBuf::from(args.next().context("missing speech model path")?);
-            if args.next().is_some() || !root.is_absolute() {
-                bail!("local speech worker requires exactly one absolute model directory");
-            }
-            run_ort_worker(root).context("running local speech worker")
-        })(),
+        Some(flag) if flag == ORT_WORKER_FLAG || flag == ORT_NO_SPINNING_WORKER_FLAG => {
+            let mut run = || {
+                let root = PathBuf::from(args.next().context("missing speech model path")?);
+                if args.next().is_some() || !root.is_absolute() {
+                    bail!("local speech worker requires exactly one absolute model directory");
+                }
+                if flag == ORT_NO_SPINNING_WORKER_FLAG {
+                    run_ort_worker_without_intra_op_spinning(root)
+                } else {
+                    run_ort_worker(root)
+                }
+                .context("running local speech worker")
+            };
+            run()
+        }
         #[cfg(feature = "whisper-local")]
         Some(flag) if flag == WHISPER_WORKER_FLAG => (|| {
             let root = PathBuf::from(args.next().context("missing Whisper model root")?);

@@ -144,6 +144,7 @@ pub(super) struct ModelIdentity {
 
 pub(super) fn prepare_engine(
     model_root: Option<PathBuf>,
+    disable_ort_spinning: bool,
 ) -> Result<(WorkerEngine, NativeArchitecture, Vec<ModelIdentity>)> {
     let architecture = require_native_process(unsafe { GetCurrentProcess() })?;
     let model_root = match model_root {
@@ -164,6 +165,11 @@ pub(super) fn prepare_engine(
             revision: installer.manifest.revision.clone(),
         })
         .collect();
-    let engine = WorkerEngine::new(&model_root, std::env::current_exe()?);
+    let executable = std::env::current_exe()?;
+    let engine = if disable_ort_spinning {
+        WorkerEngine::new_without_intra_op_spinning(&model_root, executable)
+    } else {
+        WorkerEngine::new(&model_root, executable)
+    };
     Ok((engine, architecture, manifests))
 }

@@ -281,6 +281,8 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     let isolated = true;
     #[cfg(target_os = "windows")]
     let mut model_root = None;
+    #[cfg(target_os = "windows")]
+    let mut disable_ort_spinning = false;
     let mut trace_memory = false;
     let mut release_memory_gate = false;
     while let Some(arg) = args.next() {
@@ -306,11 +308,18 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
                     args.next().context("missing --model-root path")?,
                 ));
             }
+            #[cfg(target_os = "windows")]
+            Some("--ort-no-intra-spinning") => disable_ort_spinning = true,
             Some("--memory-trace") => trace_memory = true,
             Some("--release-memory-gate") => release_memory_gate = true,
             _ => anyhow::bail!("unrecognized soak option"),
         }
     }
+    #[cfg(target_os = "windows")]
+    ensure!(
+        !release_memory_gate || !disable_ort_spinning,
+        "--ort-no-intra-spinning is only available for diagnostic replays"
+    );
     let release_duration = memory_gate::RUN_SECONDS as f64;
     let duration_secs = if release_memory_gate {
         #[cfg(target_os = "macos")]
@@ -402,7 +411,7 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
     };
     #[cfg(target_os = "windows")]
     let (engine, helper, native_host, model_manifests) = {
-        let (ort, host, manifests) = windows::prepare_engine(model_root)?;
+        let (ort, host, manifests) = windows::prepare_engine(model_root, disable_ort_spinning)?;
         let ort = Arc::new(ort);
         let engine: Arc<dyn SpeechEngine> = ort.clone();
         (engine, Some(ort), host, manifests)
@@ -778,6 +787,7 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
             "worker": native_worker,
             "rust_target_arch": std::env::consts::ARCH,
         });
+        report["onnx_intra_op_spinning_disabled"] = disable_ort_spinning.into();
         report["model_manifests"] = serde_json::json!(model_manifests);
         report["evidence_scope"] =
             "paced two-source PCM fixture replay with packaged ONNX Runtime".into();

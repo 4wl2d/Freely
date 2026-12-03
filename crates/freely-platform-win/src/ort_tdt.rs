@@ -55,6 +55,7 @@ pub struct OrtInt8TdtEngine {
     installation: OrtModelInstallation,
     config: TdtConfig,
     intra_threads: usize,
+    disable_intra_op_spinning: bool,
     loaded: Mutex<Option<LoadedOrtModels>>,
 }
 
@@ -68,6 +69,7 @@ impl OrtInt8TdtEngine {
             installation: OrtModelInstallation::new(model_root)?,
             config: TdtConfig::default(),
             intra_threads: threads,
+            disable_intra_op_spinning: false,
             loaded: Mutex::new(None),
         })
     }
@@ -77,16 +79,28 @@ impl OrtInt8TdtEngine {
         self
     }
 
+    #[cfg(target_os = "windows")]
+    pub(crate) fn without_intra_op_spinning(mut self) -> Self {
+        self.disable_intra_op_spinning = true;
+        self
+    }
+
     fn load_session(
         &self,
         env: &Environment,
         directory: &Path,
         filename: &str,
     ) -> Result<Session, SttError> {
-        Session::builder(env)
+        let mut options = Session::builder(env)
             .map_err(|e| SttError::LoadFailed(format!("ort builder: {e}")))?
             .with_intra_threads(self.intra_threads)
-            .map_err(|e| SttError::LoadFailed(format!("ort threads: {e}")))?
+            .map_err(|e| SttError::LoadFailed(format!("ort threads: {e}")))?;
+        if self.disable_intra_op_spinning {
+            options = options
+                .with_intra_op_spinning(false)
+                .map_err(|e| SttError::LoadFailed(format!("ort intra-op spinning: {e}")))?;
+        }
+        options
             .commit_from_file(directory.join(filename))
             .map_err(|e| SttError::LoadFailed(format!("{filename}: {e}")))
     }
