@@ -1,15 +1,15 @@
 use crate::api_answers::Action as ApiAnswerAction;
-use crate::appearance::colors;
+use crate::appearance::{colors, scaled_length, PANEL_GAP};
 use crate::local_answers::Action as LocalAnswerAction;
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
-use crate::preparation::{activates_model_control, option, text, Preparation};
+use crate::preparation::{activates_model_control, option, option_with_label, text, Preparation};
 use crate::run::Message;
 use crate::view::chatgpt_settings::Action as ChatGptAction;
 use crate::view::custom_answers::Action as CustomAnswerAction;
 use crate::view::grok_build_settings::Action as GrokBuildAction;
 use crate::view::PanelView;
 use freely_mac_host::protocol::MeetingLanguage;
-use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful};
+use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent, Stateful};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SetupPage {
@@ -81,7 +81,21 @@ fn control(
     accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
-    option(target.identifier(), label, selected)
+    let button = if matches!(action, Action::Local | Action::ConnectAi) {
+        option_with_label(
+            target.identifier(),
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .line_height(scaled_length(21.0))
+                .child(label),
+            selected,
+        )
+        .max_w_full()
+    } else {
+        option(target.identifier(), label, selected)
+    };
+    button
         .on_click(cx.listener(move |view, _, _, _| {
             let _ = view.send.send(Message::Welcome(action));
         }))
@@ -136,6 +150,31 @@ pub(super) fn render(
         )
     };
 
+    let disclosures = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_3()
+        .child(
+            detail(Target::WelcomeTitle, title)
+                .text_xl()
+                .text_color(rgb(colors().foreground)),
+        )
+        .child(detail(Target::WelcomeCapture, capture))
+        .child(detail(Target::WelcomeData, data));
+    let first_page = prep.page == SetupPage::Welcome;
+    let disclosures = if first_page {
+        div()
+            .id("first-launch-disclosures")
+            .flex_initial()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(disclosures)
+            .into_any_element()
+    } else {
+        disclosures.into_any_element()
+    };
+
     div()
         .id("first-launch-welcome")
         .flex()
@@ -143,19 +182,19 @@ pub(super) fn render(
         .flex_1()
         .min_h_0()
         .gap_3()
-        .overflow_y_scroll()
-        .child(
-            detail(Target::WelcomeTitle, title)
-                .text_xl()
-                .text_color(rgb(colors().foreground)),
-        )
-        .child(detail(Target::WelcomeCapture, capture))
-        .child(detail(Target::WelcomeData, data))
+        .when_some(prep.welcome_focus.as_ref(), |body, focus| {
+            body.track_focus(focus)
+        })
+        .when(first_page, |body| body.gap(px(PANEL_GAP)))
+        .when(!first_page, |body| body.overflow_y_scroll())
+        .child(disclosures)
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_wrap()
                 .gap_2()
+                .when(first_page, |row| row.gap(px(8.0)))
                 .child(button(
                     Target::WelcomeLocal,
                     tr(
@@ -247,6 +286,7 @@ pub(super) fn render(
         .child(
             div()
                 .flex()
+                .flex_none()
                 .gap_2()
                 .child(language_button(
                     Target::WelcomeEnglish,

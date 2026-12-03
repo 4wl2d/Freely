@@ -23,8 +23,8 @@ use freely_platform_mac::audio_capture::{
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallError;
 use gpui::{
-    div, prelude::*, px, rgb, Context, Div, ElementId, FontWeight, KeyDownEvent, SharedString,
-    Stateful, WindowId,
+    div, prelude::*, px, rgb, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent,
+    SharedString, Stateful, WindowId,
 };
 use std::collections::HashMap;
 
@@ -33,6 +33,7 @@ use super::view::PanelView;
 pub(super) struct Preparation {
     pub choices: MeetingPreparation,
     pub(super) page: SetupPage,
+    pub(super) welcome_focus: Option<FocusHandle>,
     inventory: SourceInventory,
     pub submitting: bool,
     pub model: Option<ModelPreparation>,
@@ -62,6 +63,7 @@ impl Preparation {
         }
         Self {
             page,
+            welcome_focus: None,
             choices,
             inventory: if page == SetupPage::Preparation {
                 SourceInventory::read()
@@ -1041,6 +1043,14 @@ pub(super) fn option(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
+    option_with_label(id, div().min_w_0().truncate().child(label.into()), selected)
+}
+
+pub(super) fn option_with_label(
+    id: impl Into<ElementId>,
+    label: Div,
+    selected: bool,
+) -> Stateful<Div> {
     let control = div()
         .id(id)
         .tab_index(0)
@@ -1050,7 +1060,7 @@ pub(super) fn option(
         .px_2()
         .rounded(px(5.0))
         .cursor_pointer()
-        .child(div().min_w_0().truncate().child(label.into()));
+        .child(label);
     colors().style_control(control, selected)
 }
 

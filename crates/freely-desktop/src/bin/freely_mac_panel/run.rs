@@ -304,7 +304,7 @@ async fn serve(
     } else {
         (None, None)
     };
-    let preparation = initial
+    let mut preparation = initial
         .preparation
         .zip(setup_page)
         .map(|(choices, page)| Preparation::new(choices, initial.local_speech, page, model_view));
@@ -339,7 +339,16 @@ async fn serve(
                     window_background: WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
-                |_, cx| {
+                |window, cx| {
+                    if let Some(prep) = preparation
+                        .as_mut()
+                        .filter(|prep| prep.page == SetupPage::Welcome && !initial.session_running)
+                    {
+                        // Give the first Tab a GPUI dispatch path without making the panel key.
+                        let focus = cx.focus_handle().tab_index(0).tab_stop(false);
+                        window.focus(&focus);
+                        prep.welcome_focus = Some(focus);
+                    }
                     cx.new(|_| {
                         let mut view = PanelView::new(
                             &initial.snapshot,
