@@ -212,6 +212,7 @@ pub(super) fn run(plan_fd: Option<&OsStr>) -> Result<()> {
     let (send, receive) = mpsc::channel(32);
     let (notify_power, power_events) = mpsc::unbounded_channel();
     let _power_watch = PowerWatch::start(notify_power);
+    let (did_finish_launching, launch_ready) = oneshot::channel();
     let ui = Arc::new(SessionUi::new());
     let commands = send.clone();
     let authorization = ui.audio_authorization.clone();
@@ -222,6 +223,7 @@ pub(super) fn run(plan_fd: Option<&OsStr>) -> Result<()> {
     let session = runtime.spawn(serve(
         receive,
         power_events,
+        launch_ready,
         ui.clone(),
         retirement.clone(),
         plan_endpoint,
@@ -232,6 +234,9 @@ pub(super) fn run(plan_fd: Option<&OsStr>) -> Result<()> {
     let mut failed = None;
 
     app.finishLaunching();
+    // Workspace may report an initially inactive session during AppKit launch.
+    // Let the service handle power events before it starts capture.
+    let _ = did_finish_launching.send(());
     // An AVFoundation prompt belongs to the system until the completion callback runs.
     // Keep the service's UI lease until that dialog settles if teardown races
     // the share request or the host dies before it can send its saved lock.
@@ -813,6 +818,7 @@ struct SessionExit {
 async fn serve(
     mut receive: mpsc::Receiver<Input>,
     mut power_events: mpsc::UnboundedReceiver<PowerEvent>,
+    launch_ready: oneshot::Receiver<()>,
     ui: Arc<SessionUi>,
     retirement: Arc<SessionGrokRetirement>,
     plan_endpoint: Option<PlanEndpoint>,
@@ -821,11 +827,14 @@ async fn serve(
     let mut applied = ui.applied.subscribe();
     let initial = tokio::select! {
         biased;
-        power = power_events.recv() => {
+        power = power::next_interruption(&mut power_events) => {
             interrupted_preparation(&mut output, power)?;
             return Ok(None);
         }
-        initial = receive.recv() => initial,
+        initial = async {
+            launch_ready.await.ok()?;
+            receive.recv().await
+        } => initial,
     };
     let (revision, active, cloud_speech, context, plan_scope) = match initial {
         Some(Input::Command(SessionCommand::Initialize {
@@ -860,7 +869,7 @@ async fn serve(
     let prepared = loop {
         let interrupted = tokio::select! {
             biased;
-            power = power_events.recv() => Some(interrupted_preparation(&mut output, power)),
+            power = power::next_interruption(&mut power_events) => Some(interrupted_preparation(&mut output, power)),
             input = receive.recv() => match input {
                 Some(Input::Command(SessionCommand::End)) => Some(Ok(())),
                 Some(Input::Disconnected(result)) => Some(result.map_err(anyhow::Error::from)),
@@ -908,7 +917,7 @@ async fn serve(
         screen_capture,
         cloud_speech,
     } = prepared;
-    if let Ok(power) = power_events.try_recv() {
+    if let Some(power) = power::pending_interruption(&mut power_events) {
         interrupted_preparation(&mut output, Some(power))?;
         return Ok(None);
     }
@@ -1006,6 +1015,14 @@ async fn serve(
 }
 
 fn interrupted_preparation(output: &mut impl Write, event: Option<PowerEvent>) -> Result<()> {
+    let error = if matches!(
+        &event,
+        Some(PowerEvent::DisplaySleep | PowerEvent::SessionInactive)
+    ) {
+        "A system event interrupted meeting preparation. Start the meeting again."
+    } else {
+        "Sleep interrupted meeting preparation. Start the meeting again."
+    };
     if let Some(PowerEvent::Sleep(acknowledge)) = event {
         let _ = acknowledge.try_send(());
     }
@@ -1013,7 +1030,7 @@ fn interrupted_preparation(output: &mut impl Write, event: Option<PowerEvent>) -
         output,
         SessionSnapshot {
             status: "Stopped".into(),
-            error: Some("Sleep interrupted meeting preparation. Start the meeting again.".into()),
+            error: Some(error.into()),
             ..Default::default()
         },
     )?;
@@ -1063,8 +1080,9 @@ async fn drive(
             biased;
             power = power_events.recv() => {
                 let Some(power) = power else { return Ok(false) };
-                let sleeping = matches!(&power, PowerEvent::Sleep(_));
-                power_pause.interrupt(sleeping, &coordinator.slices.session_status.borrow());
+                if !power_pause.apply(&power, &coordinator.slices.session_status.borrow()) {
+                    continue;
+                }
                 if let PowerEvent::Sleep(acknowledge) = power {
                     sleep_acknowledgement = Some(acknowledge);
                 }
