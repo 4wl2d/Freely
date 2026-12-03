@@ -5,8 +5,8 @@ use crate::view::meeting_context::Action as ContextAction;
 use crate::view::{DiagnosticsOrigin, EndChoice};
 use crate::welcome;
 use freely_mac_host::protocol::{
-    AnswerGenerationId, AnswerRetry, MeetingAudioAction, MeetingQuickAction, ShellAction,
-    TranscriptExportFormat,
+    AnswerGenerationId, AnswerRetry, AudioSourceRetry, MeetingAudioAction, MeetingAudioSource,
+    MeetingQuickAction, ShellAction, TranscriptExportFormat,
 };
 use freely_storage::{MeetingContextPreset, ShortcutChord};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled, WindowId};
@@ -131,9 +131,11 @@ pub(crate) enum Target {
     MeetingPause,
     MeetingResume,
     MeetingStopCloudAudio,
+    MeetingRetryMicrophone,
+    MeetingRetrySystemAudio,
 }
 
-const NODE_COUNT: usize = Target::MeetingStopCloudAudio as usize + 1;
+const NODE_COUNT: usize = Target::MeetingRetrySystemAudio as usize + 1;
 
 impl Target {
     const ALL: [Self; NODE_COUNT] = [
@@ -242,6 +244,8 @@ impl Target {
         Self::MeetingPause,
         Self::MeetingResume,
         Self::MeetingStopCloudAudio,
+        Self::MeetingRetryMicrophone,
+        Self::MeetingRetrySystemAudio,
     ];
 
     fn action(self) -> Option<MeetingQuickAction> {
@@ -361,6 +365,8 @@ impl Target {
             Self::MeetingPause => "freely-meeting-pause",
             Self::MeetingResume => "freely-meeting-resume",
             Self::MeetingStopCloudAudio => "freely-meeting-stop-cloud-audio",
+            Self::MeetingRetryMicrophone => "freely-meeting-retry-microphone",
+            Self::MeetingRetrySystemAudio => "freely-meeting-retry-system-audio",
         }
     }
 
@@ -435,6 +441,22 @@ pub(crate) struct MeetingAudioControl {
     pub(crate) compact: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeetingAudioRetryControl {
+    pub(crate) session: Uuid,
+    pub(crate) source: MeetingAudioSource,
+    pub(crate) revision: u64,
+}
+
+impl MeetingAudioRetryControl {
+    pub(crate) fn request(self) -> AudioSourceRetry {
+        AudioSourceRetry {
+            session_id: self.session.to_string(),
+            source: self.source,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum MeetingPanelControl {
     Hint,
@@ -445,6 +467,7 @@ pub(crate) enum MeetingPanelControl {
     SharingPrivacy,
     NextAnswerLanguage,
     Audio(MeetingAudioControl),
+    RetryAudio(MeetingAudioRetryControl),
 }
 
 impl MeetingPanelControl {
@@ -460,6 +483,7 @@ impl MeetingPanelControl {
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
             Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
             Self::Audio(control) => Message::MeetingAudio(control),
+            Self::RetryAudio(control) => Message::RetryMeetingAudio(control),
         }
     }
 }
@@ -580,6 +604,10 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
         Some(Press::MeetingPanel(MeetingPanelControl::Audio(control))) => !matches!(
             previous,
             Some(Press::MeetingPanel(MeetingPanelControl::Audio(current))) if current == control
+        ),
+        Some(Press::MeetingPanel(MeetingPanelControl::RetryAudio(control))) => !matches!(
+            previous,
+            Some(Press::MeetingPanel(MeetingPanelControl::RetryAudio(current))) if current == control
         ),
         _ => false,
     }
@@ -879,6 +907,10 @@ impl Frame {
                 MeetingAudioAction::Resume => Target::MeetingResume,
                 MeetingAudioAction::RevokeCloudSpeech => Target::MeetingStopCloudAudio,
             },
+            MeetingPanelControl::RetryAudio(control) => match control.source {
+                MeetingAudioSource::Microphone => Target::MeetingRetryMicrophone,
+                MeetingAudioSource::SystemAudio => Target::MeetingRetrySystemAudio,
+            },
         };
         self.sample(
             target,
@@ -1096,6 +1128,29 @@ mod tests {
         ] {
             assert!(replace_action_view(press(control), press(current)));
         }
+        assert!(replace_action_view(None, press(control)));
+    }
+
+    #[test]
+    fn retry_audio_retires_retained_ax_action_when_replaced() {
+        let control = MeetingAudioRetryControl {
+            session: Uuid::new_v4(),
+            source: MeetingAudioSource::Microphone,
+            revision: 1,
+        };
+        let press = |control| {
+            Some(Press::MeetingPanel(MeetingPanelControl::RetryAudio(
+                control,
+            )))
+        };
+        assert!(!replace_action_view(press(control), press(control)));
+        assert!(replace_action_view(
+            press(control),
+            press(MeetingAudioRetryControl {
+                revision: 2,
+                ..control
+            }),
+        ));
         assert!(replace_action_view(None, press(control)));
     }
 

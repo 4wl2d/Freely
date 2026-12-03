@@ -24,7 +24,7 @@ use super::local_answers::{self, LocalAnswers};
 use super::model::{ModelControl, ModelControlOrigin};
 use super::native::meeting_accessibility::{
     AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingAudioControl,
-    MeetingPanelControl, Target,
+    MeetingAudioRetryControl, MeetingPanelControl, Target,
 };
 use super::preparation::{self, text, Preparation};
 use super::{Message, EDITOR_HEIGHT};
@@ -154,6 +154,7 @@ pub struct PanelView {
     pub session_running: bool,
     pub(super) compact_meeting: bool,
     meeting_audio_revision: u64,
+    audio_retry_revision: u64,
     pub probe_tick: Option<usize>,
     pub preparation: Option<Preparation>,
     pub(super) local_answers: Option<LocalAnswers>,
@@ -221,6 +222,7 @@ impl PanelView {
             session_running,
             compact_meeting: snapshot.compact && session_running && preparation.is_some(),
             meeting_audio_revision: 0,
+            audio_retry_revision: 0,
             probe_tick: None,
             local_answers: preparation
                 .as_ref()
@@ -482,6 +484,7 @@ impl PanelView {
     pub fn select_route(&mut self, route: Route) {
         if std::mem::discriminant(&self.route) != std::mem::discriminant(&route) {
             self.route = route;
+            self.audio_retry_revision = self.audio_retry_revision.wrapping_add(1);
             self.reset_scroll();
         }
     }
@@ -530,6 +533,32 @@ impl PanelView {
             action,
             revision: self.meeting_audio_revision,
             compact: self.compact_meeting,
+        })
+    }
+
+    pub(super) fn meeting_audio_retry_control(
+        &self,
+        source: MeetingAudioSource,
+    ) -> Option<MeetingAudioRetryControl> {
+        if !self.session_running
+            || self.preparation.is_none()
+            || self.settings.is_some()
+            || self.compact_meeting
+            || self.end_confirmation.is_some()
+            || self.diagnostics_pending.is_some()
+            || self.screen_picker.is_open()
+        {
+            return None;
+        }
+        let session_id = self.session.active_session_id()?;
+        self.session
+            .audio_source_retries
+            .iter()
+            .find(|retry| retry.source == source && retry.session_id == session_id)?;
+        Some(MeetingAudioRetryControl {
+            session: session_id.parse().ok()?,
+            source,
+            revision: self.audio_retry_revision,
         })
     }
 
@@ -710,6 +739,9 @@ impl PanelView {
             || self.session.cloud_speech_active != snapshot.cloud_speech_active
         {
             self.meeting_audio_revision = self.meeting_audio_revision.wrapping_add(1);
+        }
+        if self.session.audio_source_retries != snapshot.audio_source_retries {
+            self.audio_retry_revision = self.audio_retry_revision.wrapping_add(1);
         }
         self.session = snapshot;
         self.session_running = running;
@@ -2462,7 +2494,7 @@ impl PanelView {
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,
-                |panel| panel.child(audio_sources(self, language)),
+                |panel| panel.child(audio_sources(self, language, accessibility.as_ref(), cx)),
             )
             .when(self.can_quick_actions(), |panel| {
                 panel.child(div().flex().flex_wrap().flex_none().gap_2().children(
@@ -2517,7 +2549,12 @@ fn audio_activity(activity: AudioSourceActivity, language: MeetingLanguage) -> &
     }
 }
 
-fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
+fn audio_sources(
+    view: &PanelView,
+    language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
+    cx: &Context<PanelView>,
+) -> Div {
     let session = &view.session;
     let tr = |english, russian| text(language, english, russian);
     let needs_input = |activity| {
@@ -2534,19 +2571,15 @@ fn audio_sources(view: &PanelView, language: MeetingLanguage) -> Div {
                 .items_center()
                 .gap_2()
                 .child(format!("{name} · {}", audio_activity(activity, language)))
-                .when_some(
-                    session
-                        .audio_source_retries
-                        .iter()
-                        .find(|retry| view.end_confirmation.is_none() && retry.source == source),
-                    |row, retry| {
-                        row.child(view.action(
-                            id,
-                            retry_label,
-                            ShellAction::RetryAudioSource(retry.clone()),
-                        ))
-                    },
-                )
+                .when_some(view.meeting_audio_retry_control(source), |row, retry| {
+                    row.child(view.meeting_panel_control(
+                        id,
+                        retry_label,
+                        MeetingPanelControl::RetryAudio(retry),
+                        accessibility,
+                        cx,
+                    ))
+                })
         };
     div()
         .flex()
@@ -2623,6 +2656,73 @@ fn answer_status(session: &SessionSnapshot) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_audio_retry_expires_after_route_or_source_change() {
+        use freely_mac_host::protocol::{
+            AudioSourceRetry, MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
+        };
+
+        let microphone = AudioSourceRetry {
+            session_id: Uuid::new_v4().to_string(),
+            source: MeetingAudioSource::Microphone,
+        };
+        let failed = SessionSnapshot {
+            status: "Running".into(),
+            diagnostics_session_id: Some(microphone.session_id.clone()),
+            audio_source_retries: vec![microphone.clone()],
+            ..SessionSnapshot::default()
+        };
+        let mut view = PanelView::new(
+            &PanelSnapshot::default(),
+            failed.clone(),
+            true,
+            Some(Preparation::new(
+                MeetingPreparation {
+                    onboarding_completed: true,
+                    interface_language: MeetingLanguage::English,
+                    speech_language: None,
+                    microphone: MeetingMicrophone::SystemDefault,
+                    system_audio: MeetingSystemAudio::Off,
+                },
+                DesktopLocalSpeechModel::default(),
+                welcome::SetupPage::Welcome,
+                None,
+            )),
+            SavedConnections {
+                local_answer: None,
+                api_answer: None,
+                custom_answer: None,
+                chatgpt_answer: None,
+                grok_build_answer: None,
+                cloud_speech: None,
+            },
+            None,
+            None,
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        let retry = |view: &PanelView| view.meeting_audio_retry_control(microphone.source);
+        let initial = retry(&view).unwrap();
+        assert_eq!(initial.request(), microphone);
+        assert!(view
+            .meeting_audio_retry_control(MeetingAudioSource::SystemAudio)
+            .is_none());
+
+        view.select_route(Route::Transcript);
+        view.select_route(Route::Answer);
+        let current = retry(&view).unwrap();
+        assert!(current != initial);
+        view.update_session(
+            true,
+            SessionSnapshot {
+                audio_source_retries: Vec::new(),
+                ..failed.clone()
+            },
+        );
+        assert!(retry(&view).is_none());
+        view.update_session(true, failed);
+        assert!(retry(&view).unwrap() != current);
+    }
 
     #[test]
     fn meeting_status_requires_capture_readiness_before_listening() {

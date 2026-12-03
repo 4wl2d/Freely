@@ -5,7 +5,7 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{
     ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelPreparation, ModelState,
 };
-use crate::native::meeting_accessibility::MeetingAudioControl;
+use crate::native::meeting_accessibility::{MeetingAudioControl, MeetingAudioRetryControl};
 use crate::native::{InstructionsHost, NativePanel};
 use crate::placement::{CompactPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
@@ -109,6 +109,7 @@ pub enum Message {
     DisplaysChanged,
     ConfirmEnd,
     MeetingAudio(MeetingAudioControl),
+    RetryMeetingAudio(MeetingAudioRetryControl),
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
     SubmitDraft,
@@ -1862,6 +1863,25 @@ async fn serve(
                 }
             }
             Message::MeetingAudio(_) => {}
+            Message::RetryMeetingAudio(control)
+                if desktop
+                    && session_running
+                    && settings.is_none()
+                    && panel.window.isVisible()
+                    && !panel
+                        .window
+                        .attachedSheet()
+                        .is_some_and(|sheet| sheet.isVisible()) =>
+            {
+                if window.update(cx, |view, _, _| {
+                    view.meeting_audio_retry_control(control.source) == Some(control)
+                })? {
+                    publish(&PanelEvent::Action(ShellAction::RetryAudioSource(
+                        control.request(),
+                    )))?;
+                }
+            }
+            Message::RetryMeetingAudio(_) => {}
             Message::CloudSpeech(action) if !session_running => {
                 let event = window.update(cx, |view, _, cx| {
                     if view.plan_settings_open()
