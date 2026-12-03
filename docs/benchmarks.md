@@ -481,6 +481,15 @@ kb run project-script -- script-benchmarks-stt-run product-ami prepare-short-qua
 ranges. Keep this file, the PCM, and the output transcripts in private scratch.
 Publish paired measurements, aggregate references and errors, and input hashes.
 
+A local comparison on the same Mac with ORT 1.24.4 alternated both modes
+across all 240 windows. At five seconds, system-audio errors rose from 343 to
+346 over 893 reference words. Median decoding for both tracks together fell
+from 486 to 178 ms, and 32 of 120 windows changed final token IDs. At one
+second, system-audio errors rose from 134 to 135 over 153 reference words, and
+the median fell from 426 to 51 ms. The direct window probe ran without VAD.
+Windows correctness and the release WER threshold require separate evidence.
+[Paired quality measurements](../Benchmarks/results/onnx-short-quality-local-macos-20261203.json)
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
