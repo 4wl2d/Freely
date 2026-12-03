@@ -15,11 +15,16 @@ param(
     [ValidateSet(120, 360)][int]$ShortDiagnosticSeconds = 360,
     [switch]$OrtNoIntraSpinning,
     [switch]$OrtCropActualMel,
-    [switch]$OrtCropPartialActualMel
+    [switch]$OrtCropPartialActualMel,
+    [switch]$ShortQuality
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($ShortQuality -and (!$HostedAmiFixture -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+    $ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or $OrtCropPartialActualMel)) {
+    throw 'The five-second ONNX quality run requires its own hosted public AMI fixture mode.'
+}
 if ($HostedAmiFixture -and (!$HostedComponent -or $ExpectedSigningCertificateThumbprint)) {
     throw 'The public AMI fixture requires the unsigned hosted component lane.'
 }
@@ -42,6 +47,7 @@ Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
 . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
 . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
+if ($ShortQuality) { . (Join-Path $PSScriptRoot 'ShortQualityEvidence.ps1') }
 
 function Get-FreelySoakHash {
     param([string]$Path)
@@ -174,7 +180,8 @@ $corpus = (Resolve-Path -LiteralPath $CorpusDirectory).Path
 $models = (Resolve-Path -LiteralPath $ModelRoot).Path
 $parent = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 Assert-FreelyFixturePath $parent
-$evidence = (New-Item -ItemType Directory -Path (Join-Path $parent "windows-soak-$Architecture-$([guid]::NewGuid())")).FullName
+$evidenceName = if ($ShortQuality) { 'short-quality' } else { "windows-soak-$Architecture-$([guid]::NewGuid())" }
+$evidence = (New-Item -ItemType Directory -Path (Join-Path $parent $evidenceName)).FullName
 $machine = if ($Architecture -eq 'x64') { 0x8664 } else { 0xAA64 }
 $rustArch = if ($Architecture -eq 'x64') { 'x86_64' } else { 'aarch64' }
 $stem = "Freely-$Version-windows-$Architecture"
@@ -217,6 +224,11 @@ if ($ShortDiagnostic) {
     $receipt.ortCropActualMel = [bool]$OrtCropActualMel
     $receipt.ortCropPartialActualMel = [bool]$OrtCropPartialActualMel
 }
+if ($ShortQuality) {
+    $receipt.scope = 'five-second installed ONNX fixed-window quality diagnostic'
+    $receipt.lane = 'githubHostedShortQuality'
+    $receipt.windowSeconds = 5
+}
 
 $handles = [Collections.Generic.List[IO.FileStream]]::new()
 $replay = $null
@@ -229,7 +241,7 @@ try {
     $null = Get-Command uv -ErrorAction Stop
     & uv run --no-project --offline --no-python-downloads python --version
     if ($LASTEXITCODE -ne 0) { throw 'The offline verification interpreter is unavailable.' }
-    if (!$ShortDiagnostic) {
+    if (!$ShortDiagnostic -and !$ShortQuality) {
         $verifier = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../Benchmarks/STT/verify_release_soak.py')).Path
         Open-FreelySoakInput $verifier $handles
         $receipt.verifierSha256 = Get-FreelySoakHash $verifier
@@ -285,7 +297,27 @@ try {
         @{ name = 'remote.f32'; size = 2183644; sha256 = 'fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6' }
     )
     $fixtureDescription = 'two-source Mac replay fixture'
-    if ($HostedAmiFixture) {
+    if ($ShortQuality) {
+        $frozenReceipt = Join-Path $PSScriptRoot '../../Benchmarks/results/onnx-short-quality-ami-en2001a.json'
+        $preparedReceipt = Join-Path $corpus 'short-quality-receipt.json'
+        $plan = Join-Path $corpus 'short-quality-fixtures.json'
+        foreach ($inputFile in @($frozenReceipt, $preparedReceipt, $plan)) { Open-FreelySoakInput $inputFile $handles }
+        $frozenText = (Get-Content -LiteralPath $frozenReceipt -Raw).Replace("`r`n", "`n")
+        $actualText = Get-Content -LiteralPath $preparedReceipt -Raw
+        if ($actualText -cne $frozenText) { throw 'The prepared AMI quality receipt differs from the frozen receipt.' }
+        $frozen = ConvertFrom-Json -InputObject $frozenText -AsHashtable
+        if ((Get-FreelySoakHash $plan) -cne $frozen.fixturePlanSha256) {
+            throw 'The private AMI quality plan differs from the frozen plan hash.'
+        }
+        $receipt.fixturePlanSha256 = $frozen.fixturePlanSha256
+        $receipt.fixtureReceiptSha256 = Get-FreelySoakHash $preparedReceipt
+        $receipt.fixtureProfile = 'ami-short-quality-en2001a-v1'
+        $fixtures = @(foreach ($name in @('local.f32', 'remote.f32')) {
+            @{ name = $name; size = 19200000; sha256 = $frozen.pcmSha256[$name] }
+        })
+        $fixtureDescription = 'frozen public AMI quality fixture'
+    }
+    elseif ($HostedAmiFixture) {
         $fixtureManifestPath = Join-Path $PSScriptRoot '../../Benchmarks/STT/hosted-soak-ami-manifest.json'
         Open-FreelySoakInput $fixtureManifestPath $handles
         $fixtureManifest = Get-Content -LiteralPath $fixtureManifestPath -Raw | ConvertFrom-Json -AsHashtable
@@ -331,27 +363,38 @@ try {
     })
 
     $receipt.stage = 'launch'
-    $reportPath = Join-Path $evidence 'result.json'
+    $reportPath = if ($ShortQuality) { Join-Path $corpus 'private-native-quality.json' } else { Join-Path $evidence 'result.json' }
     $tracePath = Join-Path $evidence 'result.memory.jsonl'
     $checkedPath = Join-Path $evidence 'verification.json'
-    $stdout = [IO.File]::Open((Join-Path $evidence 'stdout.log'), [IO.FileMode]::CreateNew)
-    $stderr = [IO.File]::Open((Join-Path $evidence 'stderr.log'), [IO.FileMode]::CreateNew)
+    if (!$ShortQuality) {
+        $stdout = [IO.File]::Open((Join-Path $evidence 'stdout.log'), [IO.FileMode]::CreateNew)
+        $stderr = [IO.File]::Open((Join-Path $evidence 'stderr.log'), [IO.FileMode]::CreateNew)
+    }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    $start.WorkingDirectory = $evidence
+    $start.WorkingDirectory = if ($ShortQuality) { $corpus } else { $evidence }
     $start.Environment.Clear()
     $start.Environment['SystemRoot'] = $env:SystemRoot
     $start.Environment['PATH'] = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
-    $replayOptions = if ($ShortDiagnostic) {
-        @('--seconds', $ShortDiagnosticSeconds.ToString([Globalization.CultureInfo]::InvariantCulture), '--memory-trace')
-    } else { '--release-memory-gate' }
-    if ($OrtNoIntraSpinning) { $replayOptions += '--ort-no-intra-spinning' }
-    if ($OrtCropActualMel) { $replayOptions += '--ort-crop-actual-mel' }
-    if ($OrtCropPartialActualMel) { $replayOptions += '--ort-crop-partial-actual-mel' }
-    $replayArguments = @('--speech-soak') + $replayOptions + @(
-        '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)
+    if ($ShortQuality) {
+        $receipt.onnxRuntimeSha256 = Get-FreelySoakHash (Join-Path $installed 'onnxruntime.dll')
+        $replayArguments = @('--speech-soak', '--quality-pair', '--seconds', '5',
+            '--fixture-plan', $plan, '--fixture-plan-sha256', $receipt.fixturePlanSha256,
+            '--model-root', $models, '--output', $reportPath,
+            '--installed-exe-sha256', $receipt.executableSha256, '--installed-onnx-sha256', $receipt.onnxRuntimeSha256)
+    }
+    else {
+        $replayOptions = if ($ShortDiagnostic) {
+            @('--seconds', $ShortDiagnosticSeconds.ToString([Globalization.CultureInfo]::InvariantCulture), '--memory-trace')
+        } else { '--release-memory-gate' }
+        if ($OrtNoIntraSpinning) { $replayOptions += '--ort-no-intra-spinning' }
+        if ($OrtCropActualMel) { $replayOptions += '--ort-crop-actual-mel' }
+        if ($OrtCropPartialActualMel) { $replayOptions += '--ort-crop-partial-actual-mel' }
+        $replayArguments = @('--speech-soak') + $replayOptions + @(
+            '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)
+    }
     foreach ($argument in $replayArguments) {
         $start.ArgumentList.Add($argument)
     }
@@ -360,6 +403,33 @@ try {
     [void]$replay.Handle
     $receipt.hostPid = $replay.Id
     $receipt.hostStartedAtUtc = $replay.StartTime.ToUniversalTime().ToString('o')
+    if ($ShortQuality) {
+        $copyOut = $replay.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $copyErr = $replay.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $receipt.stage = 'quality'
+        if (!$replay.WaitForExit(315000)) { throw 'The native ONNX quality pair exceeded its harness deadline.' }
+        $receipt.exitCode = $replay.ExitCode
+        if (!$copyOut.Wait(5000) -or !$copyErr.Wait(5000)) {
+            throw 'The native ONNX quality pair did not close its output streams.'
+        }
+        $receipt.stage = 'verification'
+        Open-FreelySoakInput $reportPath $handles
+        if ((Get-Item -LiteralPath $reportPath).Length -gt 64KB) { throw 'The native quality report exceeded its size bound.' }
+        try { $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable }
+        catch { throw 'The native quality report was not valid JSON.' }
+        try { $aggregate = Get-FreelyQualityAggregate $report $receipt $frozen.profiles $machine }
+        catch { throw 'The native ONNX quality report did not match its aggregate schema or pinned inputs.' }
+        $published = Join-Path $evidence 'quality-result.json'
+        Write-FreelyResidentEvidence $published $aggregate
+        $receipt.resultSha256 = Get-FreelySoakHash $published
+        $receipt.nativeResultSha256 = Get-FreelySoakHash $reportPath
+        if (!$aggregate.complete -or $receipt.exitCode -ne 0) {
+            throw 'The installed ONNX quality pair did not complete. See the aggregate report.'
+        }
+        $receipt.status = 'passed'
+        $receipt.stage = 'finished'
+        return
+    }
     $copyOut = $replay.StandardOutput.BaseStream.CopyToAsync($stdout)
     $copyErr = $replay.StandardError.BaseStream.CopyToAsync($stderr)
     $pinTimeout = if ($ShortDiagnostic -and $ShortDiagnosticSeconds -eq 120) { 120000 } else { 300000 }

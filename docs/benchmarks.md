@@ -513,6 +513,13 @@ short-window plan. It uses Python's standard library.
 ranges. Keep this file, the PCM, and the output transcripts in private scratch.
 Publish paired measurements, aggregate references and errors, and input hashes.
 
+For the hosted Windows comparison, dispatch **Rust desktop** with
+`windows_onnx_soak` and `windows_onnx_short_quality`. Supply the completed
+PR run for the same head and both provenance hashes. Each guest reconstructs
+the frozen AMI fixture and compares default and crop using the installed MSI.
+The artifact contains the input hashes, run receipt and aggregate window,
+error, timing and worker counts.
+
 The installed Windows quality probe uses the verified EXE and ONNX Runtime
 hashes from the candidate inventory. Supply the frozen plan SHA-256 and the
 verified model directory. Each mode gets a fresh owned worker and an explicit

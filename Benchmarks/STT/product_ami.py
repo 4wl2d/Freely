@@ -50,8 +50,8 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+def write_json(path, value, *, newline=None):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline=newline)
 
 
 def prepare_hosted_soak(cache, output):
@@ -265,7 +265,7 @@ def prepare_short_quality(cache, checksums, output, from_original_ami=False):
                 if window_seconds == 5:
                     check(count["referenceWords"] == expected_words, f"Lost reference words for {source}")
                 counts[profile] = count
-        write_json(staged / "short-quality-fixtures.json", fixtures)
+        write_json(staged / "short-quality-fixtures.json", fixtures, newline="\n")
         write_json(staged / "short-quality-receipt.json", {
             "schemaVersion": 1,
             "sampleRate": SAMPLE_RATE,
@@ -273,7 +273,7 @@ def prepare_short_quality(cache, checksums, output, from_original_ami=False):
             "fixturePlanSha256": sha256(staged / "short-quality-fixtures.json"),
             "pcmSha256": {filename: sha256(staged / filename) for filename, _ in SOURCES.values()},
             "profiles": counts,
-        })
+        }, newline="\n")
         check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
         staged.rename(output)
 

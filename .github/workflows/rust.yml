@@ -42,6 +42,10 @@ on:
         description: With the short diagnostic, run 120 seconds each of default and crop on the same guest
         type: boolean
         default: false
+      windows_onnx_short_quality:
+        description: With windows_onnx_soak, compare default and crop on five-second AMI windows
+        type: boolean
+        default: false
       hosted_lm_studio:
         description: Check the Freely LM Studio adapter with a bundled CPU runtime on hosted macOS ARM64
         type: boolean
@@ -61,7 +65,7 @@ permissions:
 
 concurrency:
   # An explicit check of one commit must leave other manually selected revisions running.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_crop_partial_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && !inputs.windows_onnx_crop_pair && '-windows-onnx-diagnostic-crop-partial-actual-mel' || '-windows-onnx-invalid-partial-crop') || inputs.windows_onnx_crop_pair && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && '-windows-onnx-diagnostic-crop-pair' || '-windows-onnx-invalid-crop-pair') || inputs.windows_onnx_crop_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-crop-actual-mel' || '-windows-onnx-invalid-crop') || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_short_quality && ((inputs.windows_onnx_short_diagnostic || inputs.windows_onnx_no_intra_spinning || inputs.windows_onnx_crop_actual_mel || inputs.windows_onnx_crop_partial_actual_mel || inputs.windows_onnx_crop_pair) && '-windows-onnx-invalid-short-quality' || '-windows-onnx-short-quality') || inputs.windows_onnx_crop_partial_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && !inputs.windows_onnx_crop_pair && '-windows-onnx-diagnostic-crop-partial-actual-mel' || '-windows-onnx-invalid-partial-crop') || inputs.windows_onnx_crop_pair && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && !inputs.windows_onnx_crop_actual_mel && '-windows-onnx-diagnostic-crop-pair' || '-windows-onnx-invalid-crop-pair') || inputs.windows_onnx_crop_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-crop-actual-mel' || '-windows-onnx-invalid-crop') || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
   cancel-in-progress: ${{ !inputs.windows_installed_text_size }}
 
 jobs:
@@ -898,12 +902,13 @@ jobs:
           if-no-files-found: warn
 
   windows-onnx-soak:
-    name: Hosted Windows ONNX ${{ inputs.windows_onnx_crop_partial_actual_mel && 'diagnostic (crop partial actual mel)' || inputs.windows_onnx_crop_pair && 'diagnostic (default/crop pair)' || inputs.windows_onnx_crop_actual_mel && 'diagnostic (crop actual mel)' || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic (no intra-op spinning)' || 'diagnostic') || 'soak' }} · ${{ matrix.architecture }}
+    name: Hosted Windows ONNX ${{ inputs.windows_onnx_short_quality && 'short quality' || inputs.windows_onnx_crop_partial_actual_mel && 'diagnostic (crop partial actual mel)' || inputs.windows_onnx_crop_pair && 'diagnostic (default/crop pair)' || inputs.windows_onnx_crop_actual_mel && 'diagnostic (crop actual mel)' || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic (no intra-op spinning)' || 'diagnostic') || 'soak' }} · ${{ matrix.architecture }}
     if: github.event_name == 'workflow_dispatch' && inputs.windows_onnx_soak && !inputs.windows_installed_text_size && github.event.repository.private == false
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ inputs.windows_onnx_short_diagnostic && 15 || 320 }}
+    timeout-minutes: ${{ (inputs.windows_onnx_short_quality || inputs.windows_onnx_short_diagnostic) && 15 || 320 }}
     env:
       SHORT_DIAGNOSTIC: ${{ inputs.windows_onnx_short_diagnostic }}
+      SHORT_QUALITY: ${{ inputs.windows_onnx_short_quality }}
       ORT_NO_INTRA_SPINNING: ${{ inputs.windows_onnx_no_intra_spinning }}
       ORT_CROP_ACTUAL_MEL: ${{ inputs.windows_onnx_crop_actual_mel }}
       ORT_CROP_PARTIAL_ACTUAL_MEL: ${{ inputs.windows_onnx_crop_partial_actual_mel }}
@@ -940,6 +945,12 @@ jobs:
           EXPECTED_PROVENANCE_SHA256: ${{ inputs[matrix.provenance_input] }}
           PACKAGE_ARTIFACT: freely-hosted-package-${{ matrix.runner }}
         run: |
+          if ($env:SHORT_QUALITY -ceq 'true' -and
+              ($env:SHORT_DIAGNOSTIC -ceq 'true' -or $env:ORT_NO_INTRA_SPINNING -ceq 'true' -or
+               $env:ORT_CROP_ACTUAL_MEL -ceq 'true' -or $env:ORT_CROP_PARTIAL_ACTUAL_MEL -ceq 'true' -or
+               $env:ORT_CROP_PAIR -ceq 'true')) {
+            throw 'The five-second ONNX quality run requires its own hosted replay mode.'
+          }
           if ($env:ORT_CROP_PARTIAL_ACTUAL_MEL -ceq 'true' -and
               ($env:SHORT_DIAGNOSTIC -cne 'true' -or $env:ORT_NO_INTRA_SPINNING -ceq 'true' -or
                $env:ORT_CROP_ACTUAL_MEL -ceq 'true' -or $env:ORT_CROP_PAIR -ceq 'true')) {
@@ -1016,7 +1027,7 @@ jobs:
 
       - name: Prepare public fixtures and run the installed ONNX replay
         shell: pwsh
-        timeout-minutes: ${{ inputs.windows_onnx_short_diagnostic && 13 || 305 }}
+        timeout-minutes: ${{ (inputs.windows_onnx_short_quality || inputs.windows_onnx_short_diagnostic) && 13 || 305 }}
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
           EXPECTED_SOURCE_TREE: ${{ steps.source.outputs.tree }}
@@ -1030,10 +1041,11 @@ jobs:
             -OrtNoIntraSpinning:($env:ORT_NO_INTRA_SPINNING -ceq 'true') `
             -OrtCropActualMel:($env:ORT_CROP_ACTUAL_MEL -ceq 'true') `
             -OrtCropPartialActualMel:($env:ORT_CROP_PARTIAL_ACTUAL_MEL -ceq 'true') `
-            -OrtCropPair:($env:ORT_CROP_PAIR -ceq 'true')
+            -OrtCropPair:($env:ORT_CROP_PAIR -ceq 'true') `
+            -ShortQuality:($env:SHORT_QUALITY -ceq 'true')
 
       - name: Store hosted ONNX replay evidence
-        if: always()
+        if: always() && !inputs.windows_onnx_short_quality
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freely-hosted-onnx-${{ inputs.windows_onnx_crop_partial_actual_mel && 'diagnostic-crop-partial-actual-mel' || inputs.windows_onnx_crop_pair && 'diagnostic-crop-pair' || inputs.windows_onnx_crop_actual_mel && 'diagnostic-crop-actual-mel' || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic-no-intra-spinning' || 'diagnostic') || 'soak' }}-${{ matrix.architecture }}
@@ -1048,4 +1060,15 @@ jobs:
             ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/*.log
             ${{ runner.temp }}/freely-hosted-onnx/evidence/onnx-crop-pair.json
             ${{ runner.temp }}/freely-hosted-onnx/evidence/crop-pair-*/windows-soak-*/*
+          if-no-files-found: warn
+
+      - name: Store hosted ONNX short quality aggregates
+        if: always() && inputs.windows_onnx_short_quality
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-onnx-short-quality-${{ matrix.architecture }}
+          path: |
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/source-run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/short-quality/run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/short-quality/quality-result.json
           if-no-files-found: warn

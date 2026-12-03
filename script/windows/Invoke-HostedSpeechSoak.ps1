@@ -8,11 +8,16 @@ param(
     [switch]$OrtNoIntraSpinning,
     [switch]$OrtCropActualMel,
     [switch]$OrtCropPair,
-    [switch]$OrtCropPartialActualMel
+    [switch]$OrtCropPartialActualMel,
+    [switch]$ShortQuality
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($ShortQuality -and ($ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or
+    $OrtCropPartialActualMel -or $OrtCropPair)) {
+    throw 'The five-second ONNX quality run requires its own hosted replay mode.'
+}
 if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
     throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
 }
@@ -55,6 +60,7 @@ $stem = "Freely-1.0.0-windows-$Architecture"
 $msi = Join-Path $packageDir "$stem.msi"
 $inventory = Join-Path $packageDir "$stem-components.json"
 $provenance = Join-Path $packageDir "$stem-provenance.json"
+$logDirectory = if ($ShortQuality) { $work } else { $evidence }
 
 function Invoke-SoakPython {
     param([string[]]$PythonArguments)
@@ -180,22 +186,41 @@ try {
         Invoke-SoakPython @($fetch, '--manifest', $path, '--output', (Join-Path $modelRoot "$($model.id)-$($model.revision)"))
     }
 
-    $ami = Get-Content -LiteralPath (Join-Path $benchmark 'release-ami-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
-    $hosted = Get-Content -LiteralPath (Join-Path $benchmark 'hosted-soak-ami-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
     $wavManifest = Join-Path $work 'ami-downloads.json'
-    @{
-        revision = $hosted.fixtureProfile
-        files = @(foreach ($fixture in $hosted.fixtures) {
+    if ($ShortQuality) {
+        $dual = Get-Content -LiteralPath (Join-Path $benchmark 'dual-corpus-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $references = Get-Content -LiteralPath (Join-Path $benchmark 'corpus-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $annotation = @($references.sources | Where-Object { $_.file -ceq 'ami_public_manual_1.6.2.zip' })
+        $headsets = @(0..4 | ForEach-Object { "EN2001a.Headset-$_.wav" })
+        if (($dual.sources.file -join ',') -cne ($headsets -join ',') -or $annotation.Count -ne 1) {
+            throw 'The quality fixture must identify the five pinned headsets and original annotation archive.'
+        }
+        $recordings = @($dual.sources) + $annotation
+    }
+    else {
+        $ami = Get-Content -LiteralPath (Join-Path $benchmark 'release-ami-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $hosted = Get-Content -LiteralPath (Join-Path $benchmark 'hosted-soak-ami-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $recordings = @(foreach ($fixture in $hosted.fixtures) {
             $recording = @($ami.recordings | Where-Object { $_.meeting -ceq $fixture.meeting })
             if ($recording.Count -ne 1) { throw 'AMI fixture does not identify one pinned recording.' }
-            @{ path = $recording[0].file; url = $recording[0].url; size = $recording[0].bytes; sha256 = $recording[0].sha256 }
+            $recording[0]
         })
+    }
+    @{
+        revision = if ($ShortQuality) { 'ami-short-quality-en2001a-v1' } else { $hosted.fixtureProfile }
+        files = @($recordings | ForEach-Object { @{ path = $_.file; url = $_.url; size = $_.bytes; sha256 = $_.sha256 } })
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $wavManifest -Encoding utf8NoBOM
     Invoke-SoakPython @($fetch, '--manifest', $wavManifest, '--output', $amiCache)
-    Invoke-SoakPython @((Join-Path $benchmark 'product_ami.py'), 'prepare-hosted-soak', '--cache', $amiCache, '--output', $corpus)
-    Copy-Item -LiteralPath (Join-Path $corpus 'prepared.json') -Destination (Join-Path $evidence 'ami-attribution.json')
+    if ($ShortQuality) {
+        Invoke-SoakPython @((Join-Path $benchmark 'product_ami.py'), 'prepare-short-quality',
+            '--from-original-ami', '--cache', $amiCache, '--output', $corpus)
+    }
+    else {
+        Invoke-SoakPython @((Join-Path $benchmark 'product_ami.py'), 'prepare-hosted-soak', '--cache', $amiCache, '--output', $corpus)
+        Copy-Item -LiteralPath (Join-Path $corpus 'prepared.json') -Destination (Join-Path $evidence 'ami-attribution.json')
+    }
 
-    Invoke-SoakMsi '/i' (Join-Path $evidence 'msi-install.log')
+    Invoke-SoakMsi '/i' (Join-Path $logDirectory 'msi-install.log')
     $installedByJob = $true
     foreach ($name in $manifestNames) {
         $committed = Get-FreelyFixtureHash (Join-Path $speechManifests $name)
@@ -218,9 +243,10 @@ try {
         Invoke-SoakCropPair $replayScript $replayArgs (Join-Path $installed 'freely-desktop.exe')
     }
     else {
+        if ($ShortQuality) { Assert-SoakReplayExited (Join-Path $installed 'freely-desktop.exe') }
         & $replayScript @replayArgs -ShortDiagnostic:$ShortDiagnostic `
             -OrtNoIntraSpinning:$OrtNoIntraSpinning -OrtCropActualMel:$OrtCropActualMel `
-            -OrtCropPartialActualMel:$OrtCropPartialActualMel
+            -OrtCropPartialActualMel:$OrtCropPartialActualMel -ShortQuality:$ShortQuality
     }
 }
 catch {
@@ -230,7 +256,8 @@ catch {
 finally {
     try {
         if ($installedByJob) {
-            Invoke-SoakMsi '/x' (Join-Path $evidence 'msi-uninstall.log')
+            if ($ShortQuality) { Assert-SoakReplayExited (Join-Path $installed 'freely-desktop.exe') }
+            Invoke-SoakMsi '/x' (Join-Path $logDirectory 'msi-uninstall.log')
         }
     }
     catch {
