@@ -7,6 +7,7 @@
 #include <uiautomation.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -37,6 +39,7 @@ struct LaunchChecks {
     std::optional<bool> application_identity_matches;
     std::optional<bool> uri_navigation_succeeded;
     std::optional<bool> navigation_window_repinned;
+    std::optional<bool> hosted_frame_verified;
 };
 
 const char* json_bool(std::optional<bool> value) {
@@ -50,14 +53,14 @@ int report(const LaunchChecks& checks, const char* status, const char* reason,
         "\"launcher\":{\"shellSucceeded\":%s,\"handleReturned\":%s,\"processAlive\":%s,"
         "\"sameSession\":%s,\"createdAfterLaunch\":%s,\"settingsImage\":%s,"
         "\"packagedActivationSucceeded\":%s,\"applicationIdentityMatches\":%s,\"uriNavigationSucceeded\":%s,"
-        "\"navigationWindowRepinned\":%s},"
+        "\"navigationWindowRepinned\":%s,\"hostedFrameVerified\":%s},"
         "\"cleanup\":\"%s\",\"controls\":%s}\n",
         status, reason, json_bool(checks.shell_succeeded), json_bool(checks.handle_returned),
         json_bool(checks.process_alive), json_bool(checks.same_session),
         json_bool(checks.created_after_launch), json_bool(checks.settings_image),
         json_bool(checks.packaged_activation_succeeded), json_bool(checks.application_identity_matches),
         json_bool(checks.uri_navigation_succeeded), json_bool(checks.navigation_window_repinned),
-        cleanup, controls.c_str());
+        json_bool(checks.hosted_frame_verified), cleanup, controls.c_str());
     return std::string_view(status) == "failed" ? 1 : 0;
 }
 
@@ -334,7 +337,161 @@ bool packaged_close_confirmed(const PackagedSettingsOwner& owner, HWND window) {
     return remaining.enumerated && remaining.count == 0;
 }
 
-std::string cached_json(IUIAutomationElement* node, PROPERTYID property) {
+struct WindowSnapshot {
+    std::array<HWND, 512> windows{};
+    size_t count = 0;
+    bool complete = false;
+
+    bool contains(HWND target) const {
+        for (size_t i = 0; i < count; ++i) {
+            if (windows[i] == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+BOOL CALLBACK snapshot_window(HWND window, LPARAM context) {
+    auto& snapshot = *reinterpret_cast<WindowSnapshot*>(context);
+    if (snapshot.count == snapshot.windows.size()) {
+        return FALSE;
+    }
+    snapshot.windows[snapshot.count++] = window;
+    return TRUE;
+}
+
+WindowSnapshot top_level_windows() {
+    WindowSnapshot snapshot;
+    snapshot.complete = EnumWindows(snapshot_window, reinterpret_cast<LPARAM>(&snapshot)) != FALSE;
+    return snapshot;
+}
+
+bool window_class_is(HWND window, std::wstring_view expected) {
+    wchar_t actual[64]{};
+    const auto length = GetClassNameW(window, actual, static_cast<int>(std::size(actual)));
+    return length > 0 && std::wstring_view(actual, static_cast<size_t>(length)) == expected;
+}
+
+struct SettingsChildren {
+    HWND frame;
+    DWORD settings_pid;
+    HWND child = nullptr;
+    DWORD thread = 0;
+    unsigned inspected = 0;
+    bool ambiguous = false;
+};
+
+BOOL CALLBACK collect_settings_child(HWND window, LPARAM context) {
+    auto& children = *reinterpret_cast<SettingsChildren*>(context);
+    if (++children.inspected > 256) {
+        children.ambiguous = true;
+        return FALSE;
+    }
+    DWORD pid = 0;
+    const auto thread = GetWindowThreadProcessId(window, &pid);
+    if (thread && pid == children.settings_pid
+        && window_class_is(window, L"Windows.UI.Core.CoreWindow")
+        && GetAncestor(window, GA_ROOT) == children.frame) {
+        if (children.child) {
+            children.ambiguous = true;
+            return FALSE;
+        }
+        children.child = window;
+        children.thread = thread;
+    }
+    return TRUE;
+}
+
+bool is_system_frame_host(HANDLE process, DWORD session) {
+    DWORD process_session = 0;
+    if (!ProcessIdToSessionId(GetProcessId(process), &process_session) || process_session != session) {
+        return false;
+    }
+    wchar_t system[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(system, MAX_PATH);
+    if (!length || length >= MAX_PATH) {
+        return false;
+    }
+    const std::wstring expected = std::wstring(system, length) + L"\\ApplicationFrameHost.exe";
+    wchar_t image[MAX_PATH]{};
+    DWORD capacity = MAX_PATH;
+    return QueryFullProcessImageNameW(process, 0, image, &capacity)
+        && CompareStringOrdinal(image, -1, expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+struct HostedSettingsFrame {
+    HWND window;
+    DWORD thread;
+    DWORD pid;
+    HWND child;
+    DWORD child_thread;
+    Handle host_process;
+
+    bool same_as(const HostedSettingsFrame& other) const {
+        return window == other.window && thread == other.thread && pid == other.pid
+            && child == other.child && child_thread == other.child_thread
+            && exact_visible_window(host_process.get(), pid, window, thread);
+    }
+};
+
+struct HostedFrameSample {
+    std::optional<HostedSettingsFrame> frame;
+    const char* reason = nullptr;
+};
+
+HostedFrameSample sample_hosted_frame(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting) {
+    if (!owner.verified()) {
+        return {std::nullopt, "hostedSettingsProcessUnverified"};
+    }
+    const auto direct = visible_windows(owner.pid, true);
+    const auto snapshot = top_level_windows();
+    if (!preexisting.complete || !direct.enumerated || !snapshot.complete) {
+        return {std::nullopt, "hostedFrameSnapshotUnavailable"};
+    }
+    if (direct.count != 0) {
+        return {std::nullopt, "hostedFrameDirectWindowPresent"};
+    }
+    std::optional<HostedSettingsFrame> match;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto window = snapshot.windows[i];
+        if (!IsWindowVisible(window) || IsIconic(window)
+            || !window_class_is(window, L"ApplicationFrameWindow")) {
+            continue;
+        }
+        SettingsChildren children{window, owner.pid};
+        EnumChildWindows(window, collect_settings_child, reinterpret_cast<LPARAM>(&children));
+        if (children.ambiguous) {
+            return {std::nullopt, "hostedFrameAmbiguous"};
+        }
+        if (!children.child) {
+            continue;
+        }
+        if (match) {
+            return {std::nullopt, "hostedFrameAmbiguous"};
+        }
+        if (preexisting.contains(window)) {
+            return {std::nullopt, "hostedFramePreexisting"};
+        }
+        DWORD pid = 0;
+        const auto thread = GetWindowThreadProcessId(window, &pid);
+        if (!thread || !pid || pid == owner.pid) {
+            return {std::nullopt, "hostedFrameOwnershipUnverified"};
+        }
+        Handle host(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+        if (!host || GetProcessId(host.get()) != pid || !is_system_frame_host(host.get(), owner.session)
+            || !exact_visible_window(host.get(), pid, window, thread)
+            || !exact_window(owner.process, owner.pid, children.child, children.thread)
+            || GetAncestor(children.child, GA_ROOT) != window) {
+            return {std::nullopt, "hostedFrameOwnershipUnverified"};
+        }
+        match = HostedSettingsFrame{window, thread, pid, children.child, children.thread, std::move(host)};
+    }
+    return {std::move(match)};
+}
+
+std::string cached_json(IUIAutomationElement* node, PROPERTYID property, bool include_text) {
     VARIANT value{};
     std::string json("null");
     if (SUCCEEDED(node->GetCachedPropertyValueEx(property, TRUE, &value))) {
@@ -342,7 +499,7 @@ std::string cached_json(IUIAutomationElement* node, PROPERTYID property) {
             json = value.boolVal == VARIANT_TRUE ? "true" : "false";
         } else if (value.vt == VT_R8 && std::isfinite(value.dblVal)) {
             json = std::to_string(value.dblVal);
-        } else if (value.vt == VT_BSTR) {
+        } else if (value.vt == VT_BSTR && include_text) {
             const auto length = SysStringLen(value.bstrVal);
             if (length <= 200) {
                 json = '"';
@@ -394,7 +551,33 @@ bool cached_name_matches(IUIAutomationElement* node, std::wstring_view expected)
     return matches;
 }
 
-std::optional<std::string> discover_controls(HWND window, DWORD pid) {
+bool hosted_control_in_child(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomationElement> element,
+        HWND frame, HWND child, DWORD settings_pid) {
+    for (unsigned depth = 0; depth < 24; ++depth) {
+        UIA_HWND native = nullptr;
+        if (FAILED(element->get_CurrentNativeWindowHandle(&native)) || native == frame) {
+            return false;
+        }
+        if (native) {
+            const auto window = static_cast<HWND>(native);
+            DWORD pid = 0;
+            if ((window == child || IsChild(child, window))
+                && GetWindowThreadProcessId(window, &pid)
+                && pid == settings_pid && GetAncestor(window, GA_ROOT) == frame) {
+                return true;
+            }
+        }
+        ComPtr<IUIAutomationElement> parent;
+        if (FAILED(walker->GetParentElement(element.Get(), parent.GetAddressOf())) || !parent) {
+            return false;
+        }
+        element = std::move(parent);
+    }
+    return false;
+}
+
+std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD settings_pid,
+        HWND hosted_child = nullptr) {
     ComPtr<IUIAutomation2> automation;
     ComPtr<IUIAutomationElement> root;
     ComPtr<IUIAutomationCacheRequest> cache;
@@ -405,12 +588,24 @@ std::optional<std::string> discover_controls(HWND window, DWORD pid) {
         || FAILED(automation->put_TransactionTimeout(1000))
         || FAILED(automation->put_AutoSetFocus(FALSE))
         || FAILED(automation->ElementFromHandle(window, root.GetAddressOf())) || !root
-        || FAILED(root->get_CurrentProcessId(&owner)) || static_cast<DWORD>(owner) != pid
+        || FAILED(root->get_CurrentProcessId(&owner)) || static_cast<DWORD>(owner) != root_pid
         || FAILED(automation->CreateCacheRequest(cache.GetAddressOf())) || !cache) {
         return std::nullopt;
     }
+    const bool hosted = root_pid != settings_pid;
+    ComPtr<IUIAutomationTreeWalker> walker;
+    if (hosted) {
+        UIA_HWND actual = nullptr;
+        if (!hosted_child || FAILED(root->get_CurrentNativeWindowHandle(&actual)) || actual != window
+            || FAILED(automation->get_RawViewWalker(walker.GetAddressOf())) || !walker
+            || FAILED(cache->AddProperty(UIA_IsOffscreenPropertyId))) {
+            return std::nullopt;
+        }
+    } else if (FAILED(cache->AddProperty(UIA_AutomationIdPropertyId))) {
+        return std::nullopt;
+    }
     for (const auto property : {UIA_ProcessIdPropertyId, UIA_ControlTypePropertyId,
-            UIA_NamePropertyId, UIA_AutomationIdPropertyId, UIA_IsEnabledPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
+            UIA_NamePropertyId, UIA_IsEnabledPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
             UIA_IsInvokePatternAvailablePropertyId, UIA_RangeValueValuePropertyId,
             UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId,
             UIA_RangeValueSmallChangePropertyId, UIA_RangeValueIsReadOnlyPropertyId}) {
@@ -438,8 +633,13 @@ std::optional<std::string> discover_controls(HWND window, DWORD pid) {
         ComPtr<IUIAutomationElement> node;
         CONTROLTYPEID control = 0;
         if (FAILED(elements->GetElement(index, node.GetAddressOf())) || !node
-            || FAILED(node->get_CachedProcessId(&owner)) || static_cast<DWORD>(owner) != pid
+            || FAILED(node->get_CachedProcessId(&owner)) || static_cast<DWORD>(owner) != settings_pid
             || FAILED(node->get_CachedControlType(&control))) {
+            return std::nullopt;
+        }
+        BOOL offscreen = TRUE;
+        if (hosted && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen
+            || !hosted_control_in_child(walker.Get(), node, window, hosted_child, settings_pid))) {
             return std::nullopt;
         }
         const bool is_slider = control == UIA_SliderControlTypeId;
@@ -450,22 +650,61 @@ std::optional<std::string> discover_controls(HWND window, DWORD pid) {
         }
         json += is_slider ? "{\"kind\":\"slider\",\"name\":\"Text size\""
                           : "{\"kind\":\"button\",\"name\":\"Apply\"";
-        json += ",\"automationId\":" + cached_json(node.Get(), UIA_AutomationIdPropertyId);
-        json += ",\"enabled\":" + cached_json(node.Get(), UIA_IsEnabledPropertyId);
+        const auto property_json = [&](PROPERTYID property) {
+            return cached_json(node.Get(), property, !hosted);
+        };
+        if (!hosted) {
+            json += ",\"automationId\":" + property_json(UIA_AutomationIdPropertyId);
+        }
+        json += ",\"enabled\":" + property_json(UIA_IsEnabledPropertyId);
         if (is_slider) {
-            json += ",\"rangeValue\":" + cached_json(node.Get(), UIA_IsRangeValuePatternAvailablePropertyId);
-            json += ",\"value\":" + cached_json(node.Get(), UIA_RangeValueValuePropertyId);
-            json += ",\"minimum\":" + cached_json(node.Get(), UIA_RangeValueMinimumPropertyId);
-            json += ",\"maximum\":" + cached_json(node.Get(), UIA_RangeValueMaximumPropertyId);
-            json += ",\"smallChange\":" + cached_json(node.Get(), UIA_RangeValueSmallChangePropertyId);
-            json += ",\"readOnly\":" + cached_json(node.Get(), UIA_RangeValueIsReadOnlyPropertyId);
+            json += ",\"rangeValue\":" + property_json(UIA_IsRangeValuePatternAvailablePropertyId);
+            json += ",\"value\":" + property_json(UIA_RangeValueValuePropertyId);
+            json += ",\"minimum\":" + property_json(UIA_RangeValueMinimumPropertyId);
+            json += ",\"maximum\":" + property_json(UIA_RangeValueMaximumPropertyId);
+            json += ",\"smallChange\":" + property_json(UIA_RangeValueSmallChangePropertyId);
+            json += ",\"readOnly\":" + property_json(UIA_RangeValueIsReadOnlyPropertyId);
         } else {
-            json += ",\"invoke\":" + cached_json(node.Get(), UIA_IsInvokePatternAvailablePropertyId);
+            json += ",\"invoke\":" + property_json(UIA_IsInvokePatternAvailablePropertyId);
         }
         json += '}';
     }
     return !slider_json.empty() && !apply_json.empty()
         ? std::optional<std::string>('[' + slider_json + ',' + apply_json + ']') : std::nullopt;
+}
+
+int observe_hosted_frame(LaunchChecks& checks, const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting) {
+    checks.hosted_frame_verified = false;
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    std::optional<HostedSettingsFrame> previous;
+    bool saw_frame = false;
+    while (Clock::now() < deadline) {
+        auto sample = sample_hosted_frame(owner, preexisting);
+        if (sample.reason) {
+            return report(checks, "noOp", sample.reason);
+        }
+        if (previous && sample.frame && previous->same_as(*sample.frame)) {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+                return report(checks, "noOp", "hostedFrameAutomationUnavailable");
+            }
+            const auto controls = discover_controls(previous->window, previous->pid, owner.pid, previous->child);
+            CoUninitialize();
+            const auto after = sample_hosted_frame(owner, preexisting);
+            if (!after.frame || !previous->same_as(*after.frame)) {
+                return report(checks, "noOp", after.reason ? after.reason : "hostedFrameChangedDuringRead");
+            }
+            checks.hosted_frame_verified = true;
+            // The hosted frame belongs to the system broker. The disposable
+            // runner can reclaim it without sending any window input here.
+            return controls ? report(checks, "observed", "none", "notAttempted", *controls)
+                            : report(checks, "noOp", "hostedFrameControlsUnavailableOrAmbiguous");
+        }
+        saw_frame = saw_frame || sample.frame.has_value();
+        previous = std::move(sample.frame);
+        Sleep(100);
+    }
+    return report(checks, "noOp", saw_frame ? "hostedFrameUnstable" : "hostedFrameUnavailable");
 }
 
 } // namespace
@@ -495,6 +734,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!preexisting || *preexisting) {
         return report(checks, "noOp", preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
     }
+    // Exclude every preexisting HWND, including hidden frames that may be reused.
+    const auto prelaunch_windows = packaged ? top_level_windows() : WindowSnapshot{};
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
         return report(checks, "noOp", "shellApartmentUnavailable");
     }
@@ -587,7 +828,7 @@ int wmain(int argc, wchar_t** argv) {
         if (found.count == 1) {
             window = found.window;
             if (automation_ready && exact_visible_window(process.get(), pid, window, window_thread)) {
-                controls = discover_controls(window, pid);
+                controls = discover_controls(window, pid, pid);
                 if (controls) {
                     break;
                 }
@@ -599,6 +840,9 @@ int wmain(int argc, wchar_t** argv) {
         CoUninitialize();
     }
     if (navigation_issue) {
+        if (packaged && navigated && std::string_view(navigation_issue) == "postNavigationWindowUnavailable") {
+            return observe_hosted_frame(checks, packaged_owner, prelaunch_windows);
+        }
         return report(checks, "noOp", navigation_issue);
     }
     if (packaged && !packaged_owner.verified()) {
