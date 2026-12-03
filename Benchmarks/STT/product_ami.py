@@ -2,7 +2,7 @@
 """Prepare frozen AMI PCM, or analyze a private product transcript timing trace."""
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import hashlib
 import json
@@ -141,6 +141,65 @@ def prepare(cache, checksums, output):
             **{name: sha256(output / name) for name in ("timed-fixtures.json", "replay-plan.json")},
         },
     })
+
+
+def short_quality_slices(words_by_time, start, seconds, window_seconds):
+    # Assign each word by its end time and keep crossing words in the denominator.
+    ending_order = sorted(enumerate(words_by_time), key=lambda entry: entry[1]["end"])
+    stops = [word["end"] for _, word in ending_order]
+    index_by_second = [bisect_right(stops, start + offset)
+                       for offset in range(0, seconds + 1, window_seconds)]
+    for begin, end in zip(index_by_second, index_by_second[1:]):
+        yield [word for _, word in sorted(ending_order[begin:end])]
+
+
+def prepare_short_quality(cache, checksums, output):
+    check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
+    with TemporaryDirectory(dir=output.parent) as temp:
+        staged = Path(temp) / "quality"
+        prepare(cache, checksums, staged)
+        paired = json.loads((staged / "timed-fixtures.json").read_text(encoding="utf-8"))
+        fixtures, counts = [], {}
+        for (source, (filename, expected_words)), source_data in zip(SOURCES.items(), paired, strict=True):
+            check(source_data["id"] == fixture_id(source), f"Unexpected prepared source: {source}")
+            pcm = (staged / filename).read_bytes()
+            for seconds, window_seconds in ((CUT_END - CUT_START, 5), (60, 1)):
+                profile = f"{source}-{window_seconds}s"
+                count = {"windows": 0, "referenceWords": 0, "boundaryCrossingWords": 0,
+                         "emptyReferenceWindows": 0}
+                label_slices = short_quality_slices(source_data["words"], CUT_START, seconds, window_seconds)
+                for offset, labels in zip(range(0, seconds, window_seconds), label_slices, strict=True):
+                    start_sample = offset * SAMPLE_RATE
+                    sample_count = window_seconds * SAMPLE_RATE
+                    samples = pcm[4 * start_sample:4 * (start_sample + sample_count)]
+                    check(len(samples) == 4 * sample_count, f"Incomplete short AMI clip for {source}")
+                    reference = " ".join(word["text"] for word in labels)
+                    token_count = len(words(reference))
+                    count["windows"] += 1
+                    count["referenceWords"] += token_count
+                    count["emptyReferenceWindows"] += token_count == 0
+                    count["boundaryCrossingWords"] += sum(
+                        len(words(word["text"])) for word in labels if word["start"] < CUT_START + offset
+                    )
+                    fixtures.append({
+                        "id": f"{profile}-{CUT_START + offset}", "source": source, "file": filename,
+                        "startSample": start_sample, "sampleCount": sample_count,
+                        "sha256": hashlib.sha256(samples).hexdigest(), "reference": reference,
+                    })
+                if window_seconds == 5:
+                    check(count["referenceWords"] == expected_words, f"Lost reference words for {source}")
+                counts[profile] = count
+        write_json(staged / "short-quality-fixtures.json", fixtures)
+        write_json(staged / "short-quality-receipt.json", {
+            "schemaVersion": 1,
+            "sampleRate": SAMPLE_RATE,
+            "upstreamChecksumReceiptSha256": CHECKSUMS_SHA256,
+            "fixturePlanSha256": sha256(staged / "short-quality-fixtures.json"),
+            "pcmSha256": {filename: sha256(staged / filename) for filename, _ in SOURCES.values()},
+            "profiles": counts,
+        })
+        check(not output.exists() and not output.is_symlink(), f"Output already exists: {output}")
+        staged.rename(output)
 
 
 def elapsed(row, field):
@@ -446,19 +505,22 @@ def decompose(trace, prepared, source_receipt, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, arguments in (("prepare", ("cache",)), ("score", ("trace", "prepared")),
+    for name, arguments in (("prepare", ("cache",)), ("prepare-short-quality", ("cache",)),
+                            ("score", ("trace", "prepared")),
                             ("decompose", ("trace", "prepared", "source-receipt")),
                             ("prepare-hosted-soak", ("cache",))):
         command = commands.add_parser(name)
         for argument in (*arguments, "output"):
             command.add_argument(f"--{argument}", required=True, type=Path)
-        if name == "prepare":
+        if name in ("prepare", "prepare-short-quality"):
             command.add_argument("--checksums", type=Path,
                                  default=Path(__file__).with_name("product-ami-heldout.sha256"))
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             prepare(args.cache, args.checksums, args.output)
+        elif args.command == "prepare-short-quality":
+            prepare_short_quality(args.cache, args.checksums, args.output)
         elif args.command == "prepare-hosted-soak":
             prepare_hosted_soak(args.cache, args.output)
         elif args.command == "decompose":

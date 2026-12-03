@@ -451,6 +451,26 @@ encoder values differed in 14 of 16 pairs. A same-host Windows replay with the
 shipped runtime must measure tokens, WER and queue losses before a production
 change. [Shape diagnostic and input digests](../Benchmarks/results/onnx-encoder-length-local-macos-20261203.json)
 
+#### Short-window recognition quality
+
+Build a private quality fixture from the verified AMI `paired-corpus-v1` inputs.
+The five-second profile divides the existing 300-second interval on each
+track. The one-second profile uses the first minute on both tracks, including
+the quiet local track. A word belongs to the window that contains its annotated
+end. The receipt counts words that cross a window boundary and windows with no
+reference words. Score all planned windows and record empty and failed decodes.
+Use the same PCM and references for both modes. The 15-second WER regression
+and its 24% threshold remain separate. [Frozen short-window receipt](../Benchmarks/results/onnx-short-quality-ami-en2001a.json)
+
+```sh
+kb run project-script -- script-benchmarks-stt-run product-ami prepare-short-quality \
+  --cache /absolute/path/to/ami-cache --output /absolute/path/to/private-quality-fixture
+```
+
+`short-quality-fixtures.json` contains the reference text and exact PCM sample
+ranges. Keep this file, the PCM, and the output transcripts in private scratch.
+Publish paired measurements, aggregate references and errors, and input hashes.
+
 ## STT gate
 
 [docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.

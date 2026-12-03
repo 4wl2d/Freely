@@ -38,6 +38,21 @@ def revision(frame, segment, sequence, revision_number, text, final=False, sourc
 
 
 class ProductAmiTests(unittest.TestCase):
+    def test_short_quality_slices_keep_reference_order_and_boundary_words(self):
+        words = [
+            {"start": 9.5, "end": 10, "text": "before"},
+            {"start": 10.1, "end": 15, "text": "first"},
+            {"start": 13, "end": 14, "text": "overlap"},
+            {"start": 14.9, "end": 15.1, "text": "crossing"},
+            {"start": 19.5, "end": 20, "text": "last"},
+            {"start": 24.8, "end": 25.1, "text": "after"},
+        ]
+        self.assertEqual(
+            [[word["text"] for word in window]
+             for window in product_ami.short_quality_slices(words, 10, 15, 5)],
+            [["first", "overlap"], ["crossing", "last"], []],
+        )
+
     def test_hosted_soak_publishes_verified_little_endian_pair(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
