@@ -436,6 +436,12 @@ The December 2 run on `162c1bd` reproduced 210 errors across 894 remote referenc
 
 To repeat the same unpaced WER check through a packaged Parakeet worker, build `spike_a_stt` with `--features freely-desktop/ami-product-benchmark`. Add `--packaged-worker` with the absolute path to the verified DMG's `Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession` executable after `MODEL_DIR`. Record the DMG and helper hashes. Use the same verified AMI cache and model, a fresh private results directory and the endpoint scorer's default AMI word profile. This launches the helper's headless Core ML entry point. The replay still feeds the same paired sources in 20 ms frames and applies the same VAD and endpoint rules.
 
+The paired unpaced replay through the `f086626` packaged worker matched the
+in-process control's decode schedule, endpoint boundaries and hypothesis
+bytes. Both scored 210 errors over 894 system-audio words (23.49% WER) and
+14 over 28 local words (50%). Each processed 15,000 frames per source with
+external networking blocked. [Packaged held-out receipt](../Benchmarks/results/macos-parakeet-ami-packaged-f086626.json)
+
 Use the opt-in `ami-heldout-paced` mode of the same benchmark binary for direct Core ML component timing. Use the exact verified model and paired AMI cache and a fresh output directory.
 
 ```sh
