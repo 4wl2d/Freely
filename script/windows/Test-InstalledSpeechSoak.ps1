@@ -12,7 +12,8 @@ param(
     [switch]$HostedComponent,
     [switch]$HostedAmiFixture,
     [switch]$ShortDiagnostic,
-    [switch]$OrtNoIntraSpinning
+    [switch]$OrtNoIntraSpinning,
+    [switch]$OrtCropActualMel
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +26,9 @@ if ($ShortDiagnostic -and !$HostedAmiFixture) {
 }
 if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
     throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
+}
+if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
+    throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
 }
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
@@ -44,7 +48,7 @@ function Open-FreelySoakInput {
 }
 
 function Get-FreelyShortSoakCheck {
-    param($Report, [string]$Trace, [int]$HostPid, [int]$WorkerPid, [bool]$NoIntraSpinning)
+    param($Report, [string]$Trace, [int]$HostPid, [int]$WorkerPid, [bool]$NoIntraSpinning, [bool]$CropActualMel)
 
     $samples = @(Get-Content -LiteralPath $Trace | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable })
     $expectedTicks = @(0..71 | ForEach-Object { $_ * 5 })
@@ -55,6 +59,10 @@ function Get-FreelyShortSoakCheck {
     $variantMatches = if ($null -eq $observedSwitch) { !$NoIntraSpinning } else {
         $observedSwitch -is [bool] -and $observedSwitch -eq $NoIntraSpinning
     }
+    $observedCrop = $Report['onnx_actual_mel_crop_enabled']
+    $cropMatches = if ($Report.Contains('onnx_actual_mel_crop_enabled')) {
+        $observedCrop -is [bool] -and $observedCrop -eq $CropActualMel
+    } else { !$CropActualMel }
     $checks = [ordered]@{
         shortReplay = $Report.phase -ceq 'phase2-headless-soak' -and
             $Report.duration_seconds -eq 360 -and $null -eq $Report.release_memory_growth
@@ -64,7 +72,7 @@ function Get-FreelyShortSoakCheck {
             $Report.local_source.received_frames -eq 18000 -and $Report.remote_source.received_frames -eq 18000 -and
             $Report.local_source.dropped_seconds -eq 0 -and $Report.remote_source.dropped_seconds -eq 0 -and
             $Report.gap_events -eq 0
-        variantMatches = $variantMatches
+        variantMatches = $variantMatches -and $cropMatches
     }
     $reportedFixturePassed = $Report.passed -is [bool] -and $Report.passed
     [ordered]@{
@@ -77,12 +85,16 @@ function Get-FreelyShortSoakCheck {
         traceSamples = $samples.Count
         requestedNoIntraSpinning = $NoIntraSpinning
         observedNoIntraSpinning = $observedSwitch
+        requestedActualMelCrop = $CropActualMel
+        observedActualMelCrop = $observedCrop
     }
 }
 
 function Get-FreelySoakWorker {
-    param([Diagnostics.Process]$Replay, [string]$Executable, [switch]$NoIntraSpinning)
-    $workerFlag = if ($NoIntraSpinning) { '--internal-ort-worker-no-intra-spinning' } else { '--internal-ort-worker' }
+    param([Diagnostics.Process]$Replay, [string]$Executable, [switch]$NoIntraSpinning, [switch]$CropActualMel)
+    $workerFlag = if ($CropActualMel) { '--internal-ort-worker-crop-actual-mel' } elseif ($NoIntraSpinning) {
+        '--internal-ort-worker-no-intra-spinning'
+    } else { '--internal-ort-worker' }
     $workerPattern = '(?:^|\s)' + [regex]::Escape($workerFlag) + '(?:\s|$)'
     $wait = [Diagnostics.Stopwatch]::StartNew()
     while (!$Replay.HasExited -and $wait.ElapsedMilliseconds -lt 300000) {
@@ -156,6 +168,7 @@ if ($ShortDiagnostic) {
     $receipt.scope = '360-second paced installed ONNX diagnostic'
     $receipt.lane = 'githubHostedShortDiagnostic'
     $receipt.ortNoIntraSpinning = [bool]$OrtNoIntraSpinning
+    $receipt.ortCropActualMel = [bool]$OrtCropActualMel
 }
 
 $handles = [Collections.Generic.List[IO.FileStream]]::new()
@@ -286,6 +299,7 @@ try {
     $start.Environment['PATH'] = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
     $replayOptions = if ($ShortDiagnostic) { @('--seconds', '360', '--memory-trace') } else { '--release-memory-gate' }
     if ($OrtNoIntraSpinning) { $replayOptions += '--ort-no-intra-spinning' }
+    if ($OrtCropActualMel) { $replayOptions += '--ort-crop-actual-mel' }
     $replayArguments = @('--speech-soak') + $replayOptions + @(
         '--corpus-dir', $corpus, '--model-root', $models, '--output', $reportPath)
     foreach ($argument in $replayArguments) {
@@ -298,7 +312,7 @@ try {
     $receipt.hostStartedAtUtc = $replay.StartTime.ToUniversalTime().ToString('o')
     $copyOut = $replay.StandardOutput.BaseStream.CopyToAsync($stdout)
     $copyErr = $replay.StandardError.BaseStream.CopyToAsync($stderr)
-    $worker = Get-FreelySoakWorker $replay $exe -NoIntraSpinning:$OrtNoIntraSpinning
+    $worker = Get-FreelySoakWorker $replay $exe -NoIntraSpinning:$OrtNoIntraSpinning -CropActualMel:$OrtCropActualMel
     $receipt.workerPid = $worker.Id
     $receipt.workerStartedAtUtc = $worker.StartTime.ToUniversalTime().ToString('o')
     $receipt.stage = 'replay'
@@ -333,7 +347,8 @@ try {
     if ($ShortDiagnostic) {
         $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
         $diagnosticResult = Get-FreelyShortSoakCheck -Report $report -Trace $tracePath `
-            -HostPid $replay.Id -WorkerPid $worker.Id -NoIntraSpinning ([bool]$OrtNoIntraSpinning)
+            -HostPid $replay.Id -WorkerPid $worker.Id -NoIntraSpinning ([bool]$OrtNoIntraSpinning) `
+            -CropActualMel ([bool]$OrtCropActualMel)
         $diagnosticResult.reportSha256 = Get-FreelySoakHash $reportPath
         $diagnosticResult.traceSha256 = Get-FreelySoakHash $tracePath
         Write-FreelyResidentEvidence $checkedPath $diagnosticResult

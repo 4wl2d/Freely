@@ -170,7 +170,9 @@ It uses the same MSI and AMI pair, checks both 18,000-frame channels and
 retains the five-second process and memory trace under a separate artifact
 name. Enable `windows_onnx_no_intra_spinning` with the short diagnostic to
 compare ONNX Runtime with intra-op thread spinning disabled against the
-default on the same build. The short runs have a 15-minute job budget and
+default on the same build. To compare cropping the encoder input to actual
+mel frames, enable `windows_onnx_crop_actual_mel` instead and keep intra-op
+spinning at its default. The short runs have a 15-minute job budget and
 provide component diagnostics. The four-hour replay establishes the memory
 growth gate.
 

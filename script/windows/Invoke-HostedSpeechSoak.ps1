@@ -5,13 +5,17 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedSourceTree,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedProvenanceSha256,
     [switch]$ShortDiagnostic,
-    [switch]$OrtNoIntraSpinning
+    [switch]$OrtNoIntraSpinning,
+    [switch]$OrtCropActualMel
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
     throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
+}
+if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
+    throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
 }
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
@@ -136,7 +140,8 @@ try {
         -PackageDirectory $packageDir -ExpectedSourceTree $ExpectedSourceTree `
         -ExpectedProvenanceSha256 $ExpectedProvenanceSha256 -CorpusDirectory $corpus `
         -ModelRoot $modelRoot -EvidenceDirectory $evidence -HostedComponent -HostedAmiFixture `
-        -ShortDiagnostic:$ShortDiagnostic -OrtNoIntraSpinning:$OrtNoIntraSpinning
+        -ShortDiagnostic:$ShortDiagnostic -OrtNoIntraSpinning:$OrtNoIntraSpinning `
+        -OrtCropActualMel:$OrtCropActualMel
 }
 catch {
     $soakFailed = $true

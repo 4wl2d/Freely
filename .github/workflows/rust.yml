@@ -30,6 +30,10 @@ on:
         description: Disable ONNX intra-op thread spinning in the short diagnostic
         type: boolean
         default: false
+      windows_onnx_crop_actual_mel:
+        description: Crop ONNX encoder input to actual mel frames in the short diagnostic with default spinning
+        type: boolean
+        default: false
       hosted_lm_studio:
         description: Check the Freely LM Studio adapter with a bundled CPU runtime on hosted macOS ARM64
         type: boolean
@@ -49,7 +53,7 @@ permissions:
 
 concurrency:
   # An explicit check of one commit must leave other manually selected revisions running.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && (inputs.windows_onnx_crop_actual_mel && (inputs.windows_onnx_short_diagnostic && !inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-crop-actual-mel' || '-windows-onnx-invalid-crop') || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && '-windows-onnx-diagnostic-no-intra-spinning' || '-windows-onnx-diagnostic') || '-windows-onnx-soak') || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
   cancel-in-progress: ${{ !inputs.windows_installed_text_size }}
 
 jobs:
@@ -886,10 +890,14 @@ jobs:
           if-no-files-found: warn
 
   windows-onnx-soak:
-    name: Hosted Windows ONNX ${{ inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic (no intra-op spinning)' || 'diagnostic') || 'soak' }} · ${{ matrix.architecture }}
+    name: Hosted Windows ONNX ${{ inputs.windows_onnx_crop_actual_mel && 'diagnostic (crop actual mel)' || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic (no intra-op spinning)' || 'diagnostic') || 'soak' }} · ${{ matrix.architecture }}
     if: github.event_name == 'workflow_dispatch' && inputs.windows_onnx_soak && !inputs.windows_installed_text_size && github.event.repository.private == false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.windows_onnx_short_diagnostic && 15 || 320 }}
+    env:
+      SHORT_DIAGNOSTIC: ${{ inputs.windows_onnx_short_diagnostic }}
+      ORT_NO_INTRA_SPINNING: ${{ inputs.windows_onnx_no_intra_spinning }}
+      ORT_CROP_ACTUAL_MEL: ${{ inputs.windows_onnx_crop_actual_mel }}
     permissions:
       contents: read
       actions: read
@@ -922,6 +930,10 @@ jobs:
           EXPECTED_PROVENANCE_SHA256: ${{ inputs[matrix.provenance_input] }}
           PACKAGE_ARTIFACT: freely-hosted-package-${{ matrix.runner }}
         run: |
+          if ($env:ORT_CROP_ACTUAL_MEL -ceq 'true' -and
+              ($env:SHORT_DIAGNOSTIC -cne 'true' -or $env:ORT_NO_INTRA_SPINNING -ceq 'true')) {
+            throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
+          }
           if ($env:SOURCE_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
               $env:EXPECTED_PROVENANCE_SHA256 -notmatch '^[0-9a-f]{64}$') {
             throw 'Supply a completed PR run ID and the expected provenance digest for this architecture.'
@@ -989,21 +1001,20 @@ jobs:
           ARCHITECTURE: ${{ matrix.architecture }}
           EXPECTED_SOURCE_TREE: ${{ steps.source.outputs.tree }}
           EXPECTED_PROVENANCE_SHA256: ${{ inputs[matrix.provenance_input] }}
-          SHORT_DIAGNOSTIC: ${{ inputs.windows_onnx_short_diagnostic }}
-          ORT_NO_INTRA_SPINNING: ${{ inputs.windows_onnx_no_intra_spinning }}
         run: |
           ./script/windows/Invoke-HostedSpeechSoak.ps1 -Architecture $env:ARCHITECTURE `
             -WorkDirectory (Join-Path $env:RUNNER_TEMP 'freely-hosted-onnx') `
             -ExpectedSourceTree $env:EXPECTED_SOURCE_TREE `
             -ExpectedProvenanceSha256 $env:EXPECTED_PROVENANCE_SHA256.ToLowerInvariant() `
             -ShortDiagnostic:($env:SHORT_DIAGNOSTIC -ceq 'true') `
-            -OrtNoIntraSpinning:($env:ORT_NO_INTRA_SPINNING -ceq 'true')
+            -OrtNoIntraSpinning:($env:ORT_NO_INTRA_SPINNING -ceq 'true') `
+            -OrtCropActualMel:($env:ORT_CROP_ACTUAL_MEL -ceq 'true')
 
       - name: Store hosted ONNX replay evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: freely-hosted-onnx-${{ inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic-no-intra-spinning' || 'diagnostic') || 'soak' }}-${{ matrix.architecture }}
+          name: freely-hosted-onnx-${{ inputs.windows_onnx_crop_actual_mel && 'diagnostic-crop-actual-mel' || inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic-no-intra-spinning' || 'diagnostic') || 'soak' }}-${{ matrix.architecture }}
           path: |
             ${{ runner.temp }}/freely-hosted-onnx/evidence/source-run.json
             ${{ runner.temp }}/freely-hosted-onnx/evidence/ami-attribution.json

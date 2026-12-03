@@ -563,7 +563,8 @@ impl ProcessEngine {
                     self.record_incident(active, WorkerPhase::Decode, transport_reason(&error));
                 }
                 let stopped = self.remove_worker(&mut worker);
-                let recover_onnx_deadline = stopped && matches!(&self.backend, WorkerBackend::Ort(_));
+                let recover_onnx_deadline =
+                    stopped && matches!(&self.backend, WorkerBackend::Ort(_));
                 Err(decode_transport_error(
                     error,
                     cancelled() || stopping(),
