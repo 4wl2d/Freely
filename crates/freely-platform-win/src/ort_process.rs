@@ -206,6 +206,21 @@ fn decode(
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn decode_transport_error(error: io::Error, cancelled_or_stopping: bool) -> SttError {
+    if cancelled_or_stopping {
+        return SttError::Cancelled;
+    }
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected => SttError::WorkerDisconnected,
+        _ => SttError::InferenceFailed(error.to_string()),
+    }
+}
+
 #[cfg(target_os = "windows")]
 enum WorkerBackend {
     Ort,
@@ -435,11 +450,7 @@ impl ProcessEngine {
             Ok(result) => result,
             Err(error) => {
                 self.remove_worker(&mut worker);
-                Err(if cancelled() || stopping() {
-                    SttError::Cancelled
-                } else {
-                    SttError::InferenceFailed(error.to_string())
-                })
+                Err(decode_transport_error(error, cancelled() || stopping()))
             }
         }
     }

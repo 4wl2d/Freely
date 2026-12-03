@@ -100,6 +100,43 @@ fn engine() -> TestEngine {
 }
 
 #[test]
+fn closed_reply_pipe_is_a_recoverable_worker_disconnect() {
+    let (reply_read, reply_write) = pipe().unwrap();
+    let (_request_read, request_write) = pipe().unwrap();
+    let bridge = PipeBridge::start(reply_read, request_write).unwrap();
+    drop(reply_write);
+    let error = decode(
+        &bridge,
+        1,
+        &[1.0],
+        Duration::from_secs(2),
+        || false,
+        || false,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(matches!(
+        decode_transport_error(error, false),
+        SttError::WorkerDisconnected
+    ));
+    assert!(bridge.join());
+}
+
+#[test]
+fn deadline_and_corrupt_reply_are_fatal_and_cancellation_takes_precedence() {
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
+        assert!(matches!(
+            decode_transport_error(kind.into(), false),
+            SttError::InferenceFailed(_)
+        ));
+    }
+    assert!(matches!(
+        decode_transport_error(io::ErrorKind::BrokenPipe.into(), true),
+        SttError::Cancelled
+    ));
+}
+
+#[test]
 fn startup_is_gated_and_can_be_cancelled_while_model_loads() {
     let (release, signal) = mpsc::channel();
     let engine = TestEngine {
