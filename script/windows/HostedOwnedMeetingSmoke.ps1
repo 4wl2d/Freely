@@ -122,7 +122,8 @@ function Get-FreelyHostedMeetingTrace {
 function Invoke-FreelyHostedOwnedMeetingSmoke {
     param(
         [string]$Executable, [string]$ExeSha256, [string]$Directory, [string]$Probe,
-        [string]$ProfileRoot, [bool]$ProfileExisted, [string]$Report, [scriptblock]$Checkpoint
+        [string]$ProfileRoot, [bool]$ProfileExisted, [string]$Report, [scriptblock]$Checkpoint,
+        [string]$LiveTextSizeProbe
     )
 
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $ProfileExisted) {
@@ -213,6 +214,14 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
         $proof.sessionPid = $child.Id
         $proof.sessionStartedAtUtc = $child.StartTime.ToUniversalTime().ToString('o')
         $proof.jobBeforeEnd = $ids
+
+        if ($LiveTextSizeProbe) {
+            $proof.stage = 'liveTextSize'
+            if ($Checkpoint) { & $Checkpoint 'ownedLiveTextSize' }
+            . (Join-Path $PSScriptRoot 'HostedLiveTextSize.ps1')
+            $proof.liveTextSizeReport = Invoke-FreelyHostedLiveTextSize -Job $job -Initial $initial `
+                -Executable $Executable -Directory $Directory -Probe $LiveTextSizeProbe
+        }
 
         $proof.stage = 'revokeCloudAudio'
         if ($Checkpoint) { & $Checkpoint 'ownedRevokeCloudAudio' }

@@ -13,6 +13,7 @@ param(
     [Parameter(ParameterSetName = 'CleanInstall')][switch]$CaptureHostedSetup,
     [Parameter(ParameterSetName = 'CleanInstall')][string]$HostedWelcomeProbe,
     [Parameter(ParameterSetName = 'CleanInstall')][switch]$VerifyHostedOwnedMeeting,
+    [Parameter(ParameterSetName = 'CleanInstall')][string]$HostedLiveTextSizeProbe,
     [Parameter(ParameterSetName = 'CleanInstall')][scriptblock]$HostedCheckpoint,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')][string]$PreviousMsi,
     [Parameter(Mandatory, ParameterSetName = 'Upgrade')]
@@ -46,6 +47,11 @@ if ($VerifyHostedOwnedMeeting -and !$HostedWelcomeProbe) {
 }
 if ($HostedCheckpoint -and !$VerifyHostedOwnedMeeting) {
     throw 'Hosted checkpoints require the installed owned-meeting check.'
+}
+if ($HostedLiveTextSizeProbe -and (!$VerifyHostedOwnedMeeting -or $Architecture -cne 'arm64' -or
+    $env:FREELY_HOSTED_TEXT_SIZE_LIVE -cne '1' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+    !$ExpectedMsiSha256 -or !$ExpectedComponentInventorySha256)) {
+    throw 'Live Text size proof requires the explicitly dispatched, bound hosted ARM64 installed check.'
 }
 if ($CaptureHostedSetup -or $HostedWelcomeProbe) {
     if (!$VerifyHostedPanel -or $ResidentPanelCheck -cne 'Startup' -or
@@ -293,7 +299,8 @@ try {
             if ($HostedCheckpoint) { & $HostedCheckpoint 'ownedPreflight' }
             Invoke-FreelyHostedOwnedMeetingSmoke -Executable $app -ExeSha256 ($installedExe[0].sha256) `
                 -Directory $evidence -Probe $HostedWelcomeProbe -ProfileRoot $setupProfileRoot `
-                -ProfileExisted $setupProfileExisted -Report $ownedMeetingReport -Checkpoint $HostedCheckpoint
+                -ProfileExisted $setupProfileExisted -Report $ownedMeetingReport -Checkpoint $HostedCheckpoint `
+                -LiveTextSizeProbe $HostedLiveTextSizeProbe
         }
     }
     finally {

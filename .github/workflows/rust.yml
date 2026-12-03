@@ -14,6 +14,10 @@ on:
         description: Use packaged Settings activation for the optional Text size discovery
         type: boolean
         default: false
+      windows_installed_text_size:
+        description: Verify and restore live 200% Text size on installed Freely on a disposable ARM64 client
+        type: boolean
+        default: false
       windows_onnx_soak:
         description: Run the four-hour hosted Windows ONNX component checks
         type: boolean
@@ -37,13 +41,13 @@ permissions:
 
 concurrency:
   # An explicit check of one commit must leave other manually selected revisions running.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_onnx_soak && '-windows-onnx-soak' || '' }}${{ !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}${{ inputs.windows_installed_text_size && '-windows-installed-text-size' || '' }}${{ !inputs.windows_installed_text_size && inputs.windows_onnx_soak && '-windows-onnx-soak' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && inputs.windows_text_size_discovery && '-windows-text-size-discovery' || '' }}${{ !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && inputs.hosted_lm_studio && '-hosted-lm-studio' || '' }}
+  cancel-in-progress: ${{ !inputs.windows_installed_text_size }}
 
 jobs:
   verify:
     name: Rust desktop · ${{ matrix.runner }}
-    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio) }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 65
     strategy:
@@ -588,7 +592,7 @@ jobs:
 
   windows-text-size-discovery:
     name: Hosted Windows Text size discovery · arm64
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_text_size_discovery && !inputs.windows_onnx_soak
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_text_size_discovery && !inputs.windows_onnx_soak && !inputs.windows_installed_text_size
     runs-on: windows-11-arm
     timeout-minutes: 5
     steps:
@@ -707,10 +711,120 @@ jobs:
           path: ${{ runner.temp }}/freely-text-size-discovery/settings-text-size.json
           if-no-files-found: ignore
 
+  windows-installed-text-size:
+    name: Installed Windows live Text size · arm64
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_installed_text_size
+    runs-on: windows-11-arm
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify the disposable native ARM64 client
+        shell: pwsh
+        run: |
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ine 'Arm64' -or
+              [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ine 'Arm64') {
+              throw 'Live Text size proof requires the disposable GitHub-hosted ARM64 client.'
+          }
+          $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26200) {
+              throw 'Live Text size proof requires Windows 11 25H2 or newer client.'
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind the exact completed ARM64 PR package
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          EXPECTED_PROVENANCE_SHA256: ${{ inputs.arm64_provenance_sha256 }}
+        run: |
+          if ($env:SOURCE_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
+              $env:EXPECTED_PROVENANCE_SHA256 -notmatch '^[0-9a-f]{64}$') {
+              throw 'Supply the successful PR run ID and independently expected ARM64 package provenance digest.'
+          }
+          $head = git rev-parse --verify 'HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
+              throw 'The dispatch checkout does not match GITHUB_SHA.'
+          }
+          $tree = git rev-parse --verify 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$') {
+              throw 'Could not identify the dispatch Git tree.'
+          }
+          $runJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN_ID"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the pinned PR workflow run.' }
+          $source = $runJson | ConvertFrom-Json -AsHashtable
+          if ([string]$source.id -cne $env:SOURCE_RUN_ID -or
+              $source.path -cne '.github/workflows/rust.yml' -or $source.event -cne 'pull_request' -or
+              $source.status -cne 'completed' -or $source.conclusion -cne 'success' -or
+              $source.head_sha -cne $head) {
+              throw 'The source must be a successful Rust desktop PR run for this commit.'
+          }
+          $artifact = 'freely-hosted-package-windows-11-arm'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          [void](New-Item -ItemType Directory -Path $dist)
+          gh run download $env:SOURCE_RUN_ID --repo $env:GITHUB_REPOSITORY --name $artifact --dir $dist
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned ARM64 package.' }
+          $evidence = (New-Item -ItemType Directory -Path (Join-Path $dist 'install-smoke')).FullName
+          $digest = $env:EXPECTED_PROVENANCE_SHA256.ToLowerInvariant()
+          @{
+              runId = $source.id
+              runAttempt = $source.run_attempt
+              headSha = $head
+              expectedSourceTree = $tree
+              expectedProvenanceSha256 = $digest
+              artifact = $artifact
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'live-text-size-source.json')
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FREELY_HOSTED_TEXT_SIZE_SOURCE_TREE=$tree"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FREELY_HOSTED_TEXT_SIZE_PROVENANCE_SHA256=$digest"
+
+      - name: Check installed Freely at 100%, 200%, and restored 100%
+        timeout-minutes: 14
+        shell: pwsh
+        env:
+          FREELY_HOSTED_TEXT_SIZE_LIVE: '1'
+        run: |
+          $env:FREELY_HOSTED_SMOKE_CUTOFF_TICKS = [Diagnostics.Stopwatch]::GetTimestamp() + 12L * 60L * [Diagnostics.Stopwatch]::Frequency
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $studio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$studio) { throw 'Native ARM64 Visual Studio C++ tools are unavailable.' }
+          $vcvars = Join-Path $studio 'VC/Auxiliary/Build/vcvarsall.bat'
+          if (!(Test-Path -LiteralPath $vcvars -PathType Leaf)) { throw 'Native ARM64 vcvarsall is unavailable.' }
+          $command = Join-Path $env:RUNNER_TEMP 'freely-installed-text-size.cmd'
+          $pwsh = Join-Path $PSHOME 'pwsh.exe'
+          @"
+          @echo off
+          call "$vcvars" arm64 10.0.26100.0
+          if errorlevel 1 exit /b %errorlevel%
+          if /i not "%VSCMD_ARG_HOST_ARCH%"=="arm64" exit /b 1
+          if /i not "%VSCMD_ARG_TGT_ARCH%"=="arm64" exit /b 1
+          if /i not "%WindowsSDKVersion%"=="10.0.26100.0\" if /i not "%WindowsSDKVersion%"=="10.0.26100.0" exit /b 1
+          "$pwsh" -NoLogo -NoProfile -NonInteractive -File "script\windows\Test-HostedInstalled.ps1" -Architecture arm64
+          exit /b %errorlevel%
+          "@ | Set-Content -LiteralPath $command -Encoding ascii
+          & (Join-Path $env:SystemRoot 'System32/cmd.exe') /d /c $command
+          if ($LASTEXITCODE -ne 0) { throw "Installed live Text size proof exited $LASTEXITCODE." }
+
+      - name: Store installed live Text size evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-installed-text-size-arm64
+          path: dist/install-smoke/
+          if-no-files-found: warn
+
   required:
     name: Rust desktop required
     runs-on: ubuntu-24.04
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio)) }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio)) }}
     needs: [verify]
     steps:
       - name: Require all four platform checks
@@ -726,7 +840,7 @@ jobs:
     name: Hosted LM Studio adapter · macos-26
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.hosted_lm_studio &&
-      !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && github.event.repository.private == false
+      !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && github.event.repository.private == false
     runs-on: macos-26
     timeout-minutes: 35
     env:
@@ -765,7 +879,7 @@ jobs:
 
   windows-onnx-soak:
     name: Hosted Windows ONNX soak · ${{ matrix.architecture }}
-    if: github.event_name == 'workflow_dispatch' && inputs.windows_onnx_soak && github.event.repository.private == false
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_onnx_soak && !inputs.windows_installed_text_size && github.event.repository.private == false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 320
     permissions:

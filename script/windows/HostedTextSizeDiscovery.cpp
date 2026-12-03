@@ -1,15 +1,27 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <appmodel.h>
 #include <oleauto.h>
+#include <roapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <uiautomation.h>
+#include <windows.ui.viewmanagement.h>
 #include <wrl/client.h>
 
+#ifdef _MSC_VER
+#pragma comment(lib, "runtimeobject.lib")
+#endif
+
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <initializer_list>
@@ -552,8 +564,8 @@ bool cached_name_matches(IUIAutomationElement* node, std::wstring_view expected)
 }
 
 bool hosted_control_in_child(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomationElement> element,
-        HWND frame, HWND child, DWORD settings_pid) {
-    for (unsigned depth = 0; depth < 24; ++depth) {
+        HWND frame, HWND child, DWORD settings_pid, Clock::time_point deadline) {
+    for (unsigned depth = 0; depth < 24 && Clock::now() < deadline; ++depth) {
         UIA_HWND native = nullptr;
         if (FAILED(element->get_CurrentNativeWindowHandle(&native)) || native == frame) {
             return false;
@@ -576,8 +588,15 @@ bool hosted_control_in_child(IUIAutomationTreeWalker* walker, ComPtr<IUIAutomati
     return false;
 }
 
-std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD settings_pid,
-        HWND hosted_child = nullptr) {
+struct TextSizeControls {
+    ComPtr<IUIAutomationElement> slider;
+    ComPtr<IUIAutomationElement> apply;
+    std::string evidence;
+};
+
+std::optional<TextSizeControls> discover_controls(HWND window, DWORD root_pid, DWORD settings_pid,
+        HWND hosted_child = nullptr, Clock::time_point deadline = Clock::time_point::max(),
+        bool require_visible = true) {
     ComPtr<IUIAutomation2> automation;
     ComPtr<IUIAutomationElement> root;
     ComPtr<IUIAutomationCacheRequest> cache;
@@ -598,7 +617,7 @@ std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD 
         UIA_HWND actual = nullptr;
         if (!hosted_child || FAILED(root->get_CurrentNativeWindowHandle(&actual)) || actual != window
             || FAILED(automation->get_RawViewWalker(walker.GetAddressOf())) || !walker
-            || FAILED(cache->AddProperty(UIA_IsOffscreenPropertyId))) {
+            || (require_visible && FAILED(cache->AddProperty(UIA_IsOffscreenPropertyId)))) {
             return std::nullopt;
         }
     } else if (FAILED(cache->AddProperty(UIA_AutomationIdPropertyId))) {
@@ -628,6 +647,7 @@ std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD 
         || length != 2) {
         return std::nullopt;
     }
+    TextSizeControls controls;
     std::string slider_json, apply_json;
     for (int index = 0; index < length; ++index) {
         ComPtr<IUIAutomationElement> node;
@@ -638,8 +658,8 @@ std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD 
             return std::nullopt;
         }
         BOOL offscreen = TRUE;
-        if (hosted && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen
-            || !hosted_control_in_child(walker.Get(), node, window, hosted_child, settings_pid))) {
+        if (hosted && ((require_visible && (FAILED(node->get_CachedIsOffscreen(&offscreen)) || offscreen))
+            || !hosted_control_in_child(walker.Get(), node, window, hosted_child, settings_pid, deadline))) {
             return std::nullopt;
         }
         const bool is_slider = control == UIA_SliderControlTypeId;
@@ -668,76 +688,593 @@ std::optional<std::string> discover_controls(HWND window, DWORD root_pid, DWORD 
             json += ",\"invoke\":" + property_json(UIA_IsInvokePatternAvailablePropertyId);
         }
         json += '}';
+        auto& element = is_slider ? controls.slider : controls.apply;
+        element = std::move(node);
     }
-    return !slider_json.empty() && !apply_json.empty()
-        ? std::optional<std::string>('[' + slider_json + ',' + apply_json + ']') : std::nullopt;
+    if (slider_json.empty() || apply_json.empty() || Clock::now() >= deadline) {
+        return std::nullopt;
+    }
+    controls.evidence = '[' + slider_json + ',' + apply_json + ']';
+    return controls;
 }
 
-int observe_hosted_frame(LaunchChecks& checks, const PackagedSettingsOwner& owner,
-        const WindowSnapshot& preexisting) {
-    checks.hosted_frame_verified = false;
-    const auto deadline = Clock::now() + std::chrono::seconds(2);
+HostedFrameSample wait_for_hosted_frame(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting, Clock::time_point deadline) {
     std::optional<HostedSettingsFrame> previous;
     bool saw_frame = false;
     while (Clock::now() < deadline) {
         auto sample = sample_hosted_frame(owner, preexisting);
         if (sample.reason) {
-            return report(checks, "noOp", sample.reason);
+            return sample;
         }
         if (previous && sample.frame && previous->same_as(*sample.frame)) {
-            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-                return report(checks, "noOp", "hostedFrameAutomationUnavailable");
-            }
-            const auto controls = discover_controls(previous->window, previous->pid, owner.pid, previous->child);
-            CoUninitialize();
-            const auto after = sample_hosted_frame(owner, preexisting);
-            if (!after.frame || !previous->same_as(*after.frame)) {
-                return report(checks, "noOp", after.reason ? after.reason : "hostedFrameChangedDuringRead");
-            }
-            checks.hosted_frame_verified = true;
-            // The hosted frame belongs to the system broker. The disposable
-            // runner can reclaim it without sending any window input here.
-            return controls ? report(checks, "observed", "none", "notAttempted", *controls)
-                            : report(checks, "noOp", "hostedFrameControlsUnavailableOrAmbiguous");
+            return {std::move(previous)};
         }
         saw_frame = saw_frame || sample.frame.has_value();
         previous = std::move(sample.frame);
         Sleep(100);
     }
-    return report(checks, "noOp", saw_frame ? "hostedFrameUnstable" : "hostedFrameUnavailable");
+    return {std::nullopt, saw_frame ? "hostedFrameUnstable" : "hostedFrameUnavailable"};
+}
+
+int observe_hosted_frame(LaunchChecks& checks, const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting) {
+    checks.hosted_frame_verified = false;
+    const auto pinned = wait_for_hosted_frame(owner, preexisting, Clock::now() + std::chrono::seconds(2));
+    if (!pinned.frame) {
+        return report(checks, "noOp", pinned.reason);
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+        return report(checks, "noOp", "hostedFrameAutomationUnavailable");
+    }
+    const auto& frame = *pinned.frame;
+    const auto controls = discover_controls(frame.window, frame.pid, owner.pid, frame.child);
+    CoUninitialize();
+    const auto after = sample_hosted_frame(owner, preexisting);
+    if (!after.frame || !frame.same_as(*after.frame)) {
+        return report(checks, "noOp", after.reason ? after.reason : "hostedFrameChangedDuringRead");
+    }
+    checks.hosted_frame_verified = true;
+    // Reclaiming the verified broker frame is the disposable VM's responsibility.
+    return controls ? report(checks, "observed", "none", "notAttempted", controls->evidence)
+                    : report(checks, "noOp", "hostedFrameControlsUnavailableOrAmbiguous");
+}
+
+struct LiveScaleRequest {
+    HWND window;
+    DWORD pid;
+    ULONGLONG created;
+    std::wstring image;
+    std::wstring receipt;
+};
+
+std::optional<ULONGLONG> decimal_argument(const wchar_t* value) {
+    const std::wstring_view text(value);
+    if (text.empty() || text.find_first_not_of(L"0123456789") != std::wstring_view::npos) {
+        return std::nullopt;
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    const auto parsed = std::wcstoull(value, &end, 10);
+    return errno == 0 && end == value + text.size() && parsed != 0
+        ? std::optional<ULONGLONG>(parsed) : std::nullopt;
+}
+
+std::optional<LiveScaleRequest> parse_live_scale_request(wchar_t** argv) {
+    const auto hwnd = decimal_argument(argv[2]);
+    const auto pid = decimal_argument(argv[3]);
+    const auto created = decimal_argument(argv[4]);
+    if (!hwnd || static_cast<ULONGLONG>(static_cast<std::uintptr_t>(*hwnd)) != *hwnd
+        || !pid || *pid > MAXDWORD || !created || !*argv[5] || !*argv[6]) {
+        return std::nullopt;
+    }
+    return LiveScaleRequest{reinterpret_cast<HWND>(static_cast<std::uintptr_t>(*hwnd)),
+        static_cast<DWORD>(*pid), *created, argv[5], argv[6]};
+}
+
+bool native_arm64(HANDLE process) {
+    USHORT image = 0, system = 0;
+    return IsWow64Process2(process, &image, &system)
+        && image == IMAGE_FILE_MACHINE_UNKNOWN && system == IMAGE_FILE_MACHINE_ARM64;
+}
+
+struct PanelGeometry {
+    HMONITOR monitor;
+    UINT dpi;
+    LONG width;
+    LONG height;
+};
+
+struct CompactPanelPin {
+    const LiveScaleRequest& request;
+    Handle process;
+    DWORD thread;
+    DWORD session;
+
+    bool verified() const {
+        DWORD process_session = 0;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        wchar_t image[MAX_PATH]{};
+        DWORD capacity = MAX_PATH;
+        if (GetProcessId(process.get()) != request.pid
+            || !ProcessIdToSessionId(request.pid, &process_session) || process_session != session
+            || !GetProcessTimes(process.get(), &created, &exited, &kernel, &user)
+            || !QueryFullProcessImageNameW(process.get(), 0, image, &capacity)
+            || CompareStringOrdinal(image, -1, request.image.c_str(), -1, TRUE) != CSTR_EQUAL) {
+            return false;
+        }
+        ULARGE_INTEGER start{};
+        start.LowPart = created.dwLowDateTime;
+        start.HighPart = created.dwHighDateTime;
+        return start.QuadPart == request.created && GetAncestor(request.window, GA_ROOT) == request.window
+            && exact_visible_window(process.get(), request.pid, request.window, thread);
+    }
+
+    std::optional<PanelGeometry> measure() const {
+        if (!verified()) {
+            return std::nullopt;
+        }
+        const auto monitor = MonitorFromWindow(request.window, MONITOR_DEFAULTTONULL);
+        const auto dpi = GetDpiForWindow(request.window);
+        RECT rect{};
+        if (!monitor || !dpi || !GetClientRect(request.window, &rect)
+            || rect.left != 0 || rect.top != 0 || rect.right <= 0 || rect.bottom <= 0
+            || !verified()) {
+            return std::nullopt;
+        }
+        return PanelGeometry{monitor, dpi, rect.right, rect.bottom};
+    }
+};
+
+std::optional<CompactPanelPin> pin_compact_panel(const LiveScaleRequest& request, DWORD session) {
+    DWORD creator = 0;
+    const auto thread = GetWindowThreadProcessId(request.window, &creator);
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, request.pid), CloseHandle);
+    if (!thread || creator != request.pid || !process || !native_arm64(process.get())) {
+        return std::nullopt;
+    }
+    CompactPanelPin panel{request, std::move(process), thread, session};
+    return panel.verified() ? std::optional<CompactPanelPin>(std::move(panel)) : std::nullopt;
+}
+
+struct ScaleSample {
+    double slider;
+    double factor;
+    PanelGeometry panel;
+};
+
+std::string scale_sample_json(const std::optional<ScaleSample>& sample) {
+    if (!sample) {
+        return "null";
+    }
+    return "{\"sliderValue\":" + std::to_string(sample->slider)
+        + ",\"winrtFactor\":" + std::to_string(sample->factor)
+        + ",\"dpi\":" + std::to_string(sample->panel.dpi)
+        + ",\"clientWidth\":" + std::to_string(sample->panel.width)
+        + ",\"clientHeight\":" + std::to_string(sample->panel.height) + '}';
+}
+
+struct LiveScaleEvidence {
+    const char* status = "noOp";
+    const char* reason = "liveScalePreflightIncomplete";
+    bool hosted_frame_verified = false;
+    bool write_attempted = false;
+    bool mutation_pending = false;
+    bool restore_attempted = false;
+    bool restore_verified = false;
+    std::optional<ScaleSample> baseline;
+    std::optional<ScaleSample> scaled;
+    std::optional<ScaleSample> restored;
+};
+
+bool write_live_scale_evidence(const std::wstring& path, const LiveScaleEvidence& evidence) {
+    const std::string json = std::string("{\"schemaVersion\":1,\"status\":\"") + evidence.status
+        + "\",\"reason\":\"" + evidence.reason + "\""
+        + ",\"hostedFrameVerified\":" + json_bool(evidence.hosted_frame_verified)
+        + ",\"writeAttempted\":" + json_bool(evidence.write_attempted)
+        + ",\"mutationPending\":" + json_bool(evidence.mutation_pending)
+        + ",\"restoreAttempted\":" + json_bool(evidence.restore_attempted)
+        + ",\"restoreVerified\":" + json_bool(evidence.restore_verified)
+        + ",\"baseline\":" + scale_sample_json(evidence.baseline)
+        + ",\"scaled\":" + scale_sample_json(evidence.scaled)
+        + ",\"restored\":" + scale_sample_json(evidence.restored) + "}\n";
+    const std::wstring temporary = path + L".tmp";
+    const auto opened = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (opened == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const auto size = static_cast<DWORD>(json.size());
+    DWORD written = 0;
+    const bool flushed = WriteFile(opened, json.data(), size, &written, nullptr)
+        && written == size && FlushFileBuffers(opened);
+    const bool closed = CloseHandle(opened) != FALSE;
+    if (!flushed || !closed
+        || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+    return true;
+}
+
+int finish_live_scale(const LiveScaleRequest& request, const LiveScaleEvidence& evidence) {
+    return write_live_scale_evidence(request.receipt, evidence)
+        && std::string_view(evidence.status) == "observed" ? 0 : 1;
+}
+
+struct WinRtApartment {
+    HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
+    ~WinRtApartment() {
+        if (SUCCEEDED(result)) {
+            RoUninitialize();
+        }
+    }
+};
+
+struct PerMonitorDpi {
+    DPI_AWARENESS_CONTEXT previous =
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~PerMonitorDpi() {
+        if (previous) {
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+};
+
+using UiSettings2 = ABI::Windows::UI::ViewManagement::IUISettings2;
+
+ComPtr<UiSettings2> open_text_scale() {
+    constexpr wchar_t class_name[] = L"Windows.UI.ViewManagement.UISettings";
+    HSTRING name = nullptr;
+    ComPtr<UiSettings2> settings;
+    if (SUCCEEDED(WindowsCreateString(class_name, static_cast<UINT32>(std::size(class_name) - 1), &name))) {
+        ComPtr<IInspectable> instance;
+        const auto result = RoActivateInstance(name, instance.GetAddressOf());
+        WindowsDeleteString(name);
+        if (SUCCEEDED(result) && instance) {
+            instance->QueryInterface(IID_PPV_ARGS(settings.GetAddressOf()));
+        }
+    }
+    return settings;
+}
+
+std::optional<double> read_text_scale(UiSettings2& settings) {
+    double factor = 0;
+    return SUCCEEDED(settings.get_TextScaleFactor(&factor)) && factor >= 1.0 && factor <= 2.25
+        ? std::optional<double>(factor) : std::nullopt;
+}
+
+struct LiveControls {
+    ComPtr<IUIAutomationRangeValuePattern> range;
+    ComPtr<IUIAutomationInvokePattern> apply;
+    double value = 0;
+    double minimum = 0;
+    double maximum = 0;
+    BOOL apply_enabled = FALSE;
+};
+
+bool current_settings_control(IUIAutomationElement& element, DWORD pid, bool require_visible) {
+    int provider = 0;
+    BOOL offscreen = TRUE;
+    return SUCCEEDED(element.get_CurrentProcessId(&provider)) && static_cast<DWORD>(provider) == pid
+        && (!require_visible || (SUCCEEDED(element.get_CurrentIsOffscreen(&offscreen)) && !offscreen));
+}
+
+struct LiveSettingsScope {
+    const PackagedSettingsOwner& owner;
+    const WindowSnapshot& preexisting;
+    const HostedSettingsFrame& frame;
+    bool require_visible = true;
+
+    bool verified() const {
+        const auto sample = sample_hosted_frame(owner, preexisting);
+        return sample.frame && frame.same_as(*sample.frame);
+    }
+
+    std::optional<LiveControls> controls() const {
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        if (!verified()) {
+            return std::nullopt;
+        }
+        const auto nodes = discover_controls(frame.window, frame.pid, owner.pid, frame.child,
+            deadline, require_visible);
+        LiveControls result;
+        BOOL enabled = FALSE, read_only = TRUE;
+        if (!nodes || !current_settings_control(*nodes->slider.Get(), owner.pid, require_visible)
+            || !current_settings_control(*nodes->apply.Get(), owner.pid, require_visible)
+            || FAILED(nodes->slider->get_CurrentIsEnabled(&enabled)) || !enabled
+            || FAILED(nodes->slider->GetCurrentPatternAs(UIA_RangeValuePatternId,
+                IID_PPV_ARGS(result.range.GetAddressOf()))) || !result.range
+            || FAILED(result.range->get_CurrentIsReadOnly(&read_only)) || read_only
+            || FAILED(result.range->get_CurrentValue(&result.value))
+            || FAILED(result.range->get_CurrentMinimum(&result.minimum))
+            || FAILED(result.range->get_CurrentMaximum(&result.maximum))
+            || !std::isfinite(result.value) || !std::isfinite(result.minimum) || !std::isfinite(result.maximum)
+            || result.minimum > result.value || result.value > result.maximum
+            || FAILED(nodes->apply->get_CurrentIsEnabled(&result.apply_enabled))
+            || FAILED(nodes->apply->GetCurrentPatternAs(UIA_InvokePatternId,
+                IID_PPV_ARGS(result.apply.GetAddressOf()))) || !result.apply
+            || !verified() || Clock::now() >= deadline) {
+            return std::nullopt;
+        }
+        return result;
+    }
+};
+
+bool settled_text_size(const LiveSettingsScope& scope, UiSettings2& winrt, double percent) {
+    const auto controls = scope.controls();
+    return controls && controls->value == percent && !controls->apply_enabled
+        && read_text_scale(winrt) == percent / 100;
+}
+
+bool select_text_size(const LiveSettingsScope& scope, double percent,
+        std::optional<double> expected_original = std::nullopt, bool* attempted = nullptr) {
+    const auto controls = scope.controls();
+    if (!controls || percent < controls->minimum || percent > controls->maximum
+        || (expected_original && (controls->value != *expected_original || controls->apply_enabled))) {
+        return false;
+    }
+    if (controls->value == percent) {
+        return true;
+    }
+    if (!scope.verified()) {
+        return false;
+    }
+    if (attempted) {
+        *attempted = true;
+    }
+    return SUCCEEDED(controls->range->SetValue(percent));
+}
+
+bool apply_text_size(const LiveSettingsScope& scope, UiSettings2& winrt, double percent,
+        Clock::time_point deadline) {
+    while (Clock::now() < deadline) {
+        const auto controls = scope.controls();
+        if (!controls) {
+            return false;
+        }
+        if (controls->value == percent) {
+            if (controls->apply_enabled) {
+                return scope.verified() && SUCCEEDED(controls->apply->Invoke());
+            }
+            if (read_text_scale(winrt) == percent / 100) {
+                return true;
+            }
+        }
+        Sleep(100);
+    }
+    return false;
+}
+
+bool same_panel_extent(const PanelGeometry& first, const PanelGeometry& next) {
+    return first.monitor == next.monitor && first.dpi == next.dpi && first.width == next.width;
+}
+
+bool expected_compact_size(const PanelGeometry& value, double factor) {
+    // Freely's compact layout uses a 108-DIP baseline and scales only client height.
+    return value.height == std::lround(108.0 * factor * value.dpi / 96.0);
+}
+
+std::optional<ScaleSample> wait_for_compact_scale(const CompactPanelPin& panel,
+        const LiveSettingsScope& scope, UiSettings2& winrt, double percent, Clock::time_point deadline,
+        const PanelGeometry* baseline = nullptr) {
+    const auto factor = percent / 100;
+    std::optional<PanelGeometry> previous;
+    while (Clock::now() < deadline) {
+        const auto geometry = panel.measure();
+        if (!geometry || (baseline && !same_panel_extent(*baseline, *geometry))) {
+            return std::nullopt;
+        }
+        if (read_text_scale(winrt) == factor && expected_compact_size(*geometry, factor)) {
+            if (previous && same_panel_extent(*previous, *geometry) && previous->height == geometry->height
+                && settled_text_size(scope, winrt, percent)) {
+                const auto after = panel.measure();
+                if (after && same_panel_extent(*geometry, *after) && after->height == geometry->height
+                    && read_text_scale(winrt) == factor) {
+                    return ScaleSample{percent, factor, *after};
+                }
+                return std::nullopt;
+            }
+            previous = geometry;
+        } else {
+            previous.reset();
+        }
+        Sleep(100);
+    }
+    return std::nullopt;
+}
+
+std::optional<HostedSettingsFrame> wait_for_settled_hosted_scale(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting, UiSettings2& winrt, double percent, Clock::time_point deadline) {
+    while (Clock::now() < deadline) {
+        if (read_text_scale(winrt) == percent / 100) {
+            auto pin = wait_for_hosted_frame(owner, preexisting,
+                std::min(deadline, Clock::now() + std::chrono::seconds(2)));
+            if (pin.frame) {
+                const LiveSettingsScope scope{owner, preexisting, *pin.frame, false};
+                if (settled_text_size(scope, winrt, percent)) {
+                    Sleep(100);
+                    if (Clock::now() < deadline && settled_text_size(scope, winrt, percent)) {
+                        return std::move(pin.frame);
+                    }
+                }
+            }
+        }
+        Sleep(100);
+    }
+    return std::nullopt;
+}
+
+std::optional<HostedSettingsFrame> restore_text_size(const PackagedSettingsOwner& owner,
+        const WindowSnapshot& preexisting, UiSettings2& winrt, double original, Clock::time_point deadline) {
+    for (unsigned attempt = 0; attempt < 2 && Clock::now() < deadline; ++attempt) {
+        const auto pin = wait_for_hosted_frame(owner, preexisting,
+            std::min(deadline, Clock::now() + std::chrono::seconds(3)));
+        if (pin.frame) {
+            // Larger text can push a control below the viewport. Only rollback
+            // may write through an offscreen control with fully verified ancestry.
+            const LiveSettingsScope scope{owner, preexisting, *pin.frame, false};
+            if (select_text_size(scope, original)
+                && apply_text_size(scope, winrt, original,
+                    std::min(deadline, Clock::now() + std::chrono::seconds(3)))) {
+                break;
+            }
+        }
+    }
+    return wait_for_settled_hosted_scale(owner, preexisting, winrt, original, deadline);
+}
+
+int observe_installed_text_scale(const LiveScaleRequest& request, const CompactPanelPin& panel,
+        const PackagedSettingsOwner& owner, const WindowSnapshot& preexisting) {
+    LiveScaleEvidence evidence;
+    WinRtApartment apartment;
+    PerMonitorDpi dpi_context;
+    if (FAILED(apartment.result) || !dpi_context.previous) {
+        evidence.reason = "liveScaleApartmentUnavailable";
+        return finish_live_scale(request, evidence);
+    }
+    auto winrt = open_text_scale();
+    if (!winrt) {
+        evidence.reason = "winRtTextScaleUnavailable";
+        return finish_live_scale(request, evidence);
+    }
+    const auto pinned = wait_for_hosted_frame(owner, preexisting, Clock::now() + std::chrono::seconds(3));
+    if (!pinned.frame) {
+        evidence.reason = pinned.reason;
+        return finish_live_scale(request, evidence);
+    }
+    const LiveSettingsScope scope{owner, preexisting, *pinned.frame};
+    evidence.hosted_frame_verified = true;
+    evidence.baseline = wait_for_compact_scale(panel, scope, *winrt.Get(), 100,
+        Clock::now() + std::chrono::seconds(5));
+    if (!evidence.baseline) {
+        evidence.reason = "baselineScaleOrCompactGeometryUnverified";
+        return finish_live_scale(request, evidence);
+    }
+    const auto original = evidence.baseline->slider;
+    const auto& baseline = evidence.baseline->panel;
+    evidence.status = "failed";
+    evidence.reason = "restorePending";
+    evidence.mutation_pending = true;
+    if (!write_live_scale_evidence(request.receipt, evidence)) {
+        return 1;
+    }
+
+    const char* scale_failure = nullptr;
+    try {
+        if (!panel.verified() || !settled_text_size(scope, *winrt.Get(), original)
+            || !select_text_size(scope, 200, original, &evidence.write_attempted)) {
+            scale_failure = "sliderSetUnconfirmed";
+        } else if (!panel.verified()
+            || !apply_text_size(scope, *winrt.Get(), 200, Clock::now() + std::chrono::seconds(6))) {
+            scale_failure = "scaleApplyUnconfirmed";
+        } else {
+            const auto scaled_pin = wait_for_settled_hosted_scale(owner, preexisting, *winrt.Get(), 200,
+                Clock::now() + std::chrono::seconds(8));
+            if (!scaled_pin) {
+                scale_failure = "appliedTextSizeUnverified";
+            } else {
+                const LiveSettingsScope scaled_scope{owner, preexisting, *scaled_pin, false};
+                evidence.scaled = wait_for_compact_scale(panel, scaled_scope, *winrt.Get(), 200,
+                    Clock::now() + std::chrono::seconds(8), &baseline);
+                if (!evidence.scaled) {
+                    scale_failure = "scaledCompactGeometryUnverified";
+                }
+            }
+        }
+    } catch (...) {
+        scale_failure = "liveScaleObservationFailed";
+    }
+
+    if (!evidence.write_attempted) {
+        evidence.status = "noOp";
+        evidence.reason = scale_failure ? scale_failure : "liveScaleWriteNotAttempted";
+        evidence.mutation_pending = false;
+        return finish_live_scale(request, evidence);
+    }
+
+    // Restore even when applying the change or observing Freely failed. Re-pin
+    // only within the still-held Settings process, independently of the panel.
+    evidence.restore_attempted = true;
+    try {
+        const auto restore_pin = restore_text_size(owner, preexisting, *winrt.Get(), original,
+            Clock::now() + std::chrono::seconds(18));
+        if (restore_pin) {
+            const LiveSettingsScope restore_scope{owner, preexisting, *restore_pin, false};
+            evidence.restore_verified = true;
+            evidence.restored = wait_for_compact_scale(panel, restore_scope, *winrt.Get(), original,
+                Clock::now() + std::chrono::seconds(6), &baseline);
+        }
+    } catch (...) {
+        // Until the original slider and WinRT values have both been observed,
+        // neither successful Apply nor VM disposal counts as restoration.
+    }
+    evidence.mutation_pending = !evidence.restore_verified;
+    if (!evidence.restore_verified) {
+        evidence.reason = "originalTextSizeRestoreUnverified";
+    } else if (scale_failure) {
+        evidence.reason = scale_failure;
+    } else if (!evidence.restored || evidence.restored->panel.height != baseline.height) {
+        evidence.reason = "restoredCompactGeometryUnverified";
+    } else {
+        evidence.status = "observed";
+        evidence.reason = "none";
+    }
+    return finish_live_scale(request, evidence);
 }
 
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     LaunchChecks checks;
-    const bool packaged = argc == 2 && std::wstring_view(argv[1]) == L"--packaged-launch";
+    const bool live = argc == 7 && std::wstring_view(argv[1]) == L"--packaged-live-scale";
+    const bool packaged = live || (argc == 2 && std::wstring_view(argv[1]) == L"--packaged-launch");
     if (argc != 1 && !packaged) {
         return report(checks, "noOp", "unsupportedLaunchOption");
     }
+    const auto request = live ? parse_live_scale_request(argv) : std::nullopt;
+    if (live && (!request || !environment_equals(L"FREELY_HOSTED_TEXT_SIZE_LIVE", L"1")
+        || !environment_equals(L"GITHUB_ACTIONS", L"true")
+        || !environment_equals(L"GITHUB_EVENT_NAME", L"workflow_dispatch")
+        || !environment_equals(L"RUNNER_ENVIRONMENT", L"github-hosted")
+        || !native_arm64(GetCurrentProcess()))) {
+        return report(checks, "failed", "liveScaleRequiresDisposableArm64Runner");
+    }
+    const auto no_op = [&](const char* reason) {
+        if (!request) {
+            return report(checks, "noOp", reason);
+        }
+        LiveScaleEvidence evidence;
+        evidence.reason = reason;
+        return finish_live_scale(*request, evidence);
+    };
     std::wstring identity;
     if (packaged) {
         if (!environment_equals(L"GITHUB_ACTIONS", L"true")
             || !environment_equals(L"RUNNER_ENVIRONMENT", L"github-hosted")) {
-            return report(checks, "noOp", "packagedLaunchRequiresHostedRunner");
+            return no_op("packagedLaunchRequiresHostedRunner");
         }
         identity = read_packaged_identity();
         if (identity.empty()) {
-            return report(checks, "noOp", "packageIdentityUnavailable");
+            return no_op("packageIdentityUnavailable");
         }
     }
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || !input_desktop_available()) {
-        return report(checks, "noOp", "interactiveDesktopUnavailable");
+        return no_op("interactiveDesktopUnavailable");
+    }
+    const auto panel = request ? pin_compact_panel(*request, session) : std::nullopt;
+    if (request && !panel) {
+        return no_op("installedCompactPanelUnverified");
     }
     const auto preexisting = preexisting_settings(session);
     if (!preexisting || *preexisting) {
-        return report(checks, "noOp", preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
+        return no_op(preexisting ? "settingsAlreadyRunning" : "processSnapshotUnavailable");
     }
     // Exclude every preexisting HWND, including hidden frames that may be reused.
     const auto prelaunch_windows = packaged ? top_level_windows() : WindowSnapshot{};
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
-        return report(checks, "noOp", "shellApartmentUnavailable");
+        return no_op("shellApartmentUnavailable");
     }
     FILETIME launched_at{};
     GetSystemTimeAsFileTime(&launched_at);
@@ -753,10 +1290,10 @@ int wmain(int argc, wchar_t** argv) {
     checks.handle_returned = static_cast<bool>(process);
     const bool launched = packaged ? *checks.packaged_activation_succeeded : *checks.shell_succeeded;
     if (!launched && packaged) {
-        return report(checks, "noOp", "packagedActivationUnavailable");
+        return no_op("packagedActivationUnavailable");
     }
     if (!launched || !process || !is_new_system_settings(process.get(), session, launched_at, checks)) {
-        return report(checks, "noOp", launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
+        return no_op(launched ? "settingsOwnershipUnverified" : "settingsLaunchUnavailable");
     }
 
     const auto pid = GetProcessId(process.get());
@@ -766,16 +1303,16 @@ int wmain(int argc, wchar_t** argv) {
     if (packaged) {
         checks.application_identity_matches = matches_application_identity(process.get(), identity);
         if (!*checks.application_identity_matches) {
-            return report(checks, "noOp", "packagedIdentityUnverified");
+            return no_op("packagedIdentityUnverified");
         }
         window = wait_for_settings_window(process.get(), pid);
         if (!window) {
-            return report(checks, "noOp", "exactSettingsWindowUnavailable");
+            return no_op("exactSettingsWindowUnavailable");
         }
         DWORD window_pid = 0;
         window_thread = GetWindowThreadProcessId(window, &window_pid);
         if (!window_thread || window_pid != pid) {
-            return report(checks, "noOp", "exactSettingsWindowUnavailable");
+            return no_op("exactSettingsWindowUnavailable");
         }
         checks.uri_navigation_succeeded = false;
         if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
@@ -828,8 +1365,9 @@ int wmain(int argc, wchar_t** argv) {
         if (found.count == 1) {
             window = found.window;
             if (automation_ready && exact_visible_window(process.get(), pid, window, window_thread)) {
-                controls = discover_controls(window, pid, pid);
-                if (controls) {
+                auto discovered = discover_controls(window, pid, pid);
+                if (discovered) {
+                    controls = std::move(discovered->evidence);
                     break;
                 }
             }
@@ -841,9 +1379,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (navigation_issue) {
         if (packaged && navigated && std::string_view(navigation_issue) == "postNavigationWindowUnavailable") {
+            if (request && panel) {
+                return observe_installed_text_scale(*request, *panel, packaged_owner, prelaunch_windows);
+            }
             return observe_hosted_frame(checks, packaged_owner, prelaunch_windows);
         }
-        return report(checks, "noOp", navigation_issue);
+        return no_op(navigation_issue);
+    }
+    if (request) {
+        return no_op(navigated ? "liveScaleRequiresVerifiedHostedFrame" : "settingsNavigationUnavailable");
     }
     if (packaged && !packaged_owner.verified()) {
         return report(checks, "noOp", navigated ? "postNavigationProcessUnverified" : "settingsOwnershipUnverified");
