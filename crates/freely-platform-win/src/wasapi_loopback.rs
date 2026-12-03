@@ -128,9 +128,6 @@ pub fn resolve_process_tree_root_for_image<T>(
         .iter()
         .filter(|process| process.pid != 0 && process.exe_name.eq_ignore_ascii_case(name))
     {
-        if process.pid == own_pid {
-            return Err(WasapiLoopbackError::InvalidScope);
-        }
         let (handle, image) = open_image(process.pid).ok_or(WasapiLoopbackError::InvalidScope)?;
         if !image
             .file_name()
@@ -139,6 +136,9 @@ pub fn resolve_process_tree_root_for_image<T>(
             return Err(WasapiLoopbackError::InvalidScope);
         }
         if expected.matches(&image) {
+            if process.pid == own_pid {
+                return Err(WasapiLoopbackError::InvalidScope);
+            }
             matching.push((process, handle));
         }
     }
@@ -568,6 +568,21 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(error, WasapiLoopbackError::AmbiguousTarget));
+    }
+
+    #[test]
+    fn own_process_with_an_unrelated_path_does_not_block_the_selected_application() {
+        let processes = [meeting_process(200, 100), meeting_process(300, 100)];
+        let selected = meeting_image("authorized");
+        let own = meeting_image("freely");
+        let open = |pid| Some((pid, if pid == 300 { &own } else { &selected }.clone()));
+        let (config, _) = resolve_process_tree_root_for_image(&processes, &selected, 300, open)
+            .expect("an unrelated path should not affect the selected application");
+        assert_eq!(config.target_pid, 200);
+        assert!(matches!(
+            resolve_process_tree_root_for_image(&processes, &own, 300, open),
+            Err(WasapiLoopbackError::InvalidScope)
+        ));
     }
 
     #[test]
