@@ -53,7 +53,9 @@ Windows exposes Expand, Collapse, and the command to open the End dialog through
 
 VoiceOver and UI Automation expose Pause and Resume in the expanded meeting panel and Stop cloud audio in both layouts when a grant is active. Requests are scoped to the current action and meeting. The Windows installed smoke checks the worker acknowledgment of cloud revocation and verifies that the same session process can continue to End. The receiver-side cutoff still needs a live cloud audio test.
 
-Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Settings exposes diagnostic report saving and its localized status through UI Automation. The shared coordinator tests cover source teardown and retry. Exercise the controls with Narrator on the Windows client.
+Windows offers a separate recovery action for a failed computer-audio source. It retries the configured source without restarting an active microphone. Process selection matches the saved executable path before resolving a unique process tree. The native worker checks that path again before activating capture. Settings exposes diagnostic report saving and its localized status through UI Automation. Exercise these controls with Narrator on the Windows client.
+
+On macOS, the meeting panel exposes separate source retries to Tab, Enter, Space and VoiceOver. The panel checks the current meeting and retry offer before sending the action. Focused tests reject stale offers and retire stale accessibility buttons. Live device retry and screen-reader verification remain client acceptance checks.
 
 During a display change Windows makes the visible background panel temporarily ineligible for activation while GPUI handles monitor geometry and DPI. The guard restores the original enabled state for the same live window. Verify focus and geometry on a client by unplugging the monitor that holds the compact panel while another editor owns the foreground.
 
