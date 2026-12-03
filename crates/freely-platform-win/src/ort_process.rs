@@ -3,11 +3,15 @@ mod incidents;
 #[cfg(target_os = "windows")]
 mod job;
 mod protocol;
+#[cfg(any(target_os = "windows", test))]
+mod timing;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 mod whisper;
 
 #[cfg(target_os = "windows")]
 pub use incidents::OrtWorkerIncidents;
+#[cfg(target_os = "windows")]
+pub use timing::OrtDecodeTiming;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG};
 
@@ -37,6 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use timing::DecodeTimingObserver;
 
 #[cfg(target_os = "windows")]
 pub const ORT_WORKER_FLAG: &str = "--internal-ort-worker";
@@ -422,6 +428,7 @@ struct ProcessEngine {
     backend: WorkerBackend,
     worker: Mutex<Option<WorkerProcess>>,
     observer: Option<Mutex<IncidentObserver>>,
+    decode_timing: Option<Box<Mutex<DecodeTimingObserver>>>,
     pid: AtomicU32,
     unloads: AtomicUsize,
 }
@@ -435,6 +442,7 @@ impl ProcessEngine {
             backend,
             worker: Mutex::new(None),
             observer: None,
+            decode_timing: None,
             pid: AtomicU32::new(0),
             unloads: AtomicUsize::new(0),
         }
@@ -571,7 +579,7 @@ impl ProcessEngine {
             self.ensure_worker(&mut worker, || cancelled() || stopping())?;
         }
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
-        let intent = if matches!(
+        let worker_intent = if matches!(
             &self.backend,
             WorkerBackend::Ort(OrtMode::CropPartialActualMel)
         ) {
@@ -579,7 +587,20 @@ impl ProcessEngine {
         } else {
             SpeechDecodeIntent::Final
         };
-        match active.decode(samples, intent, cancelled, stopping) {
+        let started = self.decode_timing.as_ref().map(|_| Instant::now());
+        let decoded = active.decode(samples, worker_intent, cancelled, stopping);
+        if let Some((observer, started)) = self.decode_timing.as_ref().zip(started) {
+            let elapsed = started.elapsed();
+            let native_ms = decoded
+                .as_ref()
+                .ok()
+                .and_then(|response| response.as_ref().ok())
+                .map(|hypothesis| hypothesis.processing_ms);
+            observer
+                .lock()
+                .record(intent, samples.len(), elapsed, native_ms);
+        }
+        match decoded {
             Ok(result) => {
                 if matches!(result, Err(SttError::InferenceFailed(_))) {
                     self.record_incident(
@@ -703,6 +724,19 @@ impl OrtProcessEngine {
             .map_or_else(OrtWorkerIncidents::default, |observer| {
                 observer.lock().snapshot()
             })
+    }
+
+    /// Opt-in timing for a bounded offline replay. Normal speech does not read this clock.
+    pub fn enable_decode_timing(&mut self) {
+        self.0.decode_timing = Some(Box::new(Mutex::new(DecodeTimingObserver::default())));
+    }
+
+    /// Consumes the timing samples and returns aggregate values only.
+    pub fn take_decode_timing(&self) -> Option<OrtDecodeTiming> {
+        self.0
+            .decode_timing
+            .as_ref()
+            .map(|observer| std::mem::take(&mut *observer.lock()).finish())
     }
 }
 

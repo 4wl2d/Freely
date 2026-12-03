@@ -436,6 +436,9 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
             crop_partial_actual_mel,
         )?;
         ort.enable_incident_observation();
+        if !release_memory_gate && duration_secs <= 360.0 {
+            ort.enable_decode_timing();
+        }
         let ort = Arc::new(ort);
         let engine: Arc<dyn SpeechEngine> = ort.clone();
         (engine, Some(ort), host, manifests)
@@ -818,6 +821,9 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
         report["onnx_intra_op_spinning_disabled"] = disable_ort_spinning.into();
         report["onnx_actual_mel_crop_enabled"] = crop_actual_mel.into();
         report["onnx_partial_actual_mel_crop_enabled"] = crop_partial_actual_mel.into();
+        if let Some(timing) = helper.as_deref().and_then(WorkerEngine::take_decode_timing) {
+            report["onnx_decode_timing"] = serde_json::to_value(timing)?;
+        }
         report["model_manifests"] = serde_json::json!(model_manifests);
         report["evidence_scope"] =
             "paced two-source PCM fixture replay with packaged ONNX Runtime".into();
