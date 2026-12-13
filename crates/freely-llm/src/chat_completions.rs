@@ -1,3 +1,4 @@
+use crate::credentials::CredentialFilter;
 use crate::jobs::RequestOutput;
 use crate::sse::{SseEvent, SseParser};
 use crate::types::{LlmError, LlmEvent, LlmIncompleteReason, LlmRequest, LlmUsage};
@@ -136,6 +137,13 @@ struct OpenRouterRouting {
     allow_fallbacks: bool,
 }
 
+pub(crate) fn input_token_limit(context: usize, output: usize) -> usize {
+    context
+        .saturating_sub(output)
+        .saturating_sub(1_024)
+        .min(16_000)
+}
+
 pub(crate) fn encode(
     wire: ChatWire,
     model: &str,
@@ -157,8 +165,7 @@ pub(crate) fn encode(
     if request.estimated_input_tokens == 0
         || request.selected_context.trim().is_empty()
         || text_bytes > MAX_TEXT_BYTES
-        || input_tokens > 16_000
-        || input_tokens + output_limit + 1_024 > context_limit
+        || input_tokens > input_token_limit(context_limit, output_limit)
     {
         return Err(ChatError::ContextTooLarge);
     }
@@ -215,7 +222,7 @@ pub(crate) async fn receive(
     }
     let mut parser = SseParser::default();
     let mut chat = ChatStream::default();
-    let mut secret = key.filter(|value| !value.is_empty()).map(KeyFence::new);
+    let mut secret = CredentialFilter::new(key.unwrap_or_default());
     let mut total_bytes = 0;
     let mut first_text = false;
     loop {
@@ -245,30 +252,14 @@ pub(crate) async fn receive(
                 .append_byte(byte)
                 .map_err(|_| ChatError::MalformedStream)?;
             if let Some(event) = event {
-                for event in chat.decode(wire, event, expected_model)? {
-                    if chat.done {
-                        if let Some(fence) = secret.as_mut() {
-                            let tail = std::mem::take(&mut fence.pending);
-                            if !tail.is_empty() {
-                                output
-                                    .emit(LlmEvent::TextDelta(tail))
-                                    .map_err(ChatError::Job)?;
-                            }
-                        }
+                let events = chat.decode(wire, event, expected_model)?;
+                for event in secret
+                    .filter(events)
+                    .map_err(|_| ChatError::ReflectedCredential)?
+                {
+                    if let LlmEvent::TextDelta(text) = &event {
+                        first_text |= !text.trim().is_empty();
                     }
-                    let event = match event {
-                        LlmEvent::TextDelta(mut text) => {
-                            if let Some(fence) = secret.as_mut() {
-                                text = fence.push(text)?;
-                            }
-                            if text.is_empty() {
-                                continue;
-                            }
-                            first_text |= !text.trim().is_empty();
-                            LlmEvent::TextDelta(text)
-                        }
-                        other => other,
-                    };
                     output.emit(event).map_err(ChatError::Job)?;
                 }
                 if chat.done {
@@ -508,50 +499,4 @@ struct PromptDetails {
 #[derive(Deserialize)]
 struct CompletionDetails {
     reasoning_tokens: Option<usize>,
-}
-
-/// Holds only the trailing possible key prefix so splitting across deltas cannot expose a key.
-struct KeyFence<'a> {
-    key: &'a [u8],
-    prefix: Vec<usize>,
-    pending: String,
-}
-
-impl<'a> KeyFence<'a> {
-    fn new(key: &'a str) -> Self {
-        let key = key.as_bytes();
-        let mut prefix = vec![0; key.len()];
-        for index in 1..key.len() {
-            prefix[index] = Self::advance(key, &prefix, prefix[index - 1], key[index]);
-        }
-        Self {
-            key,
-            prefix,
-            pending: String::new(),
-        }
-    }
-
-    fn advance(key: &[u8], prefix: &[usize], mut matched: usize, byte: u8) -> usize {
-        while matched > 0 && key[matched] != byte {
-            matched = prefix[matched - 1];
-        }
-        matched + usize::from(key[matched] == byte)
-    }
-
-    fn push(&mut self, text: String) -> Result<String, ChatError> {
-        let mut matched = self.pending.len();
-        for byte in text.bytes() {
-            matched = Self::advance(self.key, &self.prefix, matched, byte);
-            if matched == self.key.len() {
-                return Err(ChatError::ReflectedCredential);
-            }
-        }
-        let mut safe = std::mem::take(&mut self.pending);
-        safe.push_str(&text);
-        // Both inputs are UTF-8, and any matching suffix starts with the key's first
-        // byte, so its start is also a character boundary.
-        let visible = safe.len() - matched;
-        self.pending = safe.split_off(visible);
-        Ok(safe)
-    }
 }

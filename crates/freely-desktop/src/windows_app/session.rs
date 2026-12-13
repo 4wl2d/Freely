@@ -30,7 +30,7 @@ use freely_desktop::windows_session::{Meeting as NativeMeeting, MeetingContext};
 use freely_platform_win::OrtProcessEngine;
 #[cfg(feature = "whisper-local")]
 use freely_platform_win::WhisperProcessEngine;
-use freely_storage::{ApiAnswerSettings, AppPreferences, DesktopLocalSpeechModel};
+use freely_storage::{AppPreferences, DesktopLocalSpeechModel, DesktopSettings};
 use freely_stt::{ModelInstallError, SpeechEngine};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,22 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 const END_GRACE: Duration = Duration::from_secs(2);
+
+// Run in both the panel and the authenticated child, on a disposable snapshot.
+pub(super) fn meeting_settings(
+    mut settings: DesktopSettings,
+    transcription_only: bool,
+) -> DesktopSettings {
+    if transcription_only {
+        settings.disable_automatic_answers();
+        settings.api_answer = None;
+        settings.local_answer = None;
+        settings.custom_answer = None;
+        settings.chatgpt_answer = None;
+        settings.grok_build_answer = None;
+    }
+    settings
+}
 
 pub(super) struct Meeting {
     backend: MeetingBackend,
@@ -66,13 +82,6 @@ impl Meeting {
             screen: Arc::clone(&meeting.screen),
             backend: MeetingBackend::Direct(meeting),
         })
-    }
-
-    fn direct_meeting(&self) -> Option<&NativeMeeting> {
-        match &self.backend {
-            MeetingBackend::Direct(meeting) => Some(meeting),
-            MeetingBackend::Isolated(_) => None,
-        }
     }
 
     pub(super) fn is_isolated(&self) -> bool {
@@ -132,15 +141,25 @@ impl Meeting {
         revision: [u8; 32],
         speech: cloud_consent::SpeechStart,
         context: MeetingContext,
-        grok_build: bool,
-        api: Option<&ApiAnswerSettings>,
+        transcription_only: bool,
+        settings: &DesktopSettings,
         plan: Option<DesktopChatGptSession>,
         runtime: &Handle,
     ) -> Result<Arc<Self>> {
+        let api = settings
+            .api_answer
+            .as_ref()
+            .filter(|_| !transcription_only && settings.local_answer.is_none());
         Ok(Arc::new(Self {
             screen: Arc::new(WindowsScreenContext::new(api)),
             backend: MeetingBackend::Isolated(isolated::IsolatedMeeting::start(
-                revision, speech, context, grok_build, plan, runtime,
+                revision,
+                speech,
+                context,
+                transcription_only,
+                settings.grok_build_answer.is_some(),
+                plan,
+                runtime,
             )?),
         }))
     }
@@ -152,20 +171,60 @@ impl Meeting {
         }
     }
 
-    pub(super) fn pause_or_resume(&self, runtime: &Handle, was_paused: bool) {
+    pub(super) fn pause_or_resume(
+        &self,
+        runtime: &Handle,
+        was_paused: bool,
+        interruption_revision: u64,
+    ) {
         let requested_at = freely_desktop::scene_trace::clock_ns();
         match &self.backend {
             MeetingBackend::Direct(meeting) => {
-                meeting.pause_or_resume(runtime, was_paused, requested_at);
+                meeting.pause_or_resume(runtime, was_paused, requested_at, interruption_revision);
             }
-            MeetingBackend::Isolated(meeting) => meeting.toggle_pause(was_paused, requested_at),
+            MeetingBackend::Isolated(meeting) => {
+                meeting.toggle_pause(was_paused, requested_at, interruption_revision)
+            }
         }
     }
 
-    pub(super) fn resume_failed_source(&self, source: AudioSource, runtime: &Handle) {
+    pub(super) fn pause_or_resume_source(
+        &self,
+        source: AudioSource,
+        was_paused: bool,
+        interruption_revision: u64,
+        runtime: &Handle,
+    ) {
+        let requested_at = freely_desktop::scene_trace::clock_ns();
         match &self.backend {
-            MeetingBackend::Direct(meeting) => meeting.resume_failed_source(source, runtime),
-            MeetingBackend::Isolated(meeting) => meeting.resume_failed_source(source),
+            MeetingBackend::Direct(meeting) => {
+                meeting.pause_or_resume_source(
+                    source,
+                    was_paused,
+                    requested_at,
+                    interruption_revision,
+                    runtime,
+                );
+            }
+            MeetingBackend::Isolated(meeting) => {
+                meeting.toggle_source(source, was_paused, requested_at, interruption_revision);
+            }
+        }
+    }
+
+    pub(super) fn resume_failed_source(
+        &self,
+        source: AudioSource,
+        interruption_revision: u64,
+        runtime: &Handle,
+    ) {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => {
+                meeting.resume_failed_source(source, interruption_revision, runtime)
+            }
+            MeetingBackend::Isolated(meeting) => {
+                meeting.resume_failed_source(source, interruption_revision)
+            }
         }
     }
 
@@ -317,6 +376,18 @@ impl Meeting {
         match &self.backend {
             MeetingBackend::Direct(meeting) => meeting.stop_answer(generation, runtime),
             MeetingBackend::Isolated(meeting) => meeting.stop_answer(generation),
+        }
+    }
+
+    pub(super) fn edit_answer(
+        &self,
+        generation: GenerationId,
+        edit: freely_app::AnswerEdit,
+        runtime: &Handle,
+    ) {
+        match &self.backend {
+            MeetingBackend::Direct(meeting) => meeting.edit_answer(generation, edit, runtime),
+            MeetingBackend::Isolated(meeting) => meeting.edit_answer(generation, edit),
         }
     }
 }

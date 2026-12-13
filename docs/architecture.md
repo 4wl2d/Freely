@@ -1,10 +1,30 @@
-# Architecture and source ledger
+# Freely Desktop architecture
+
+The Cargo workspace builds native GPUI clients for Apple Silicon macOS and Windows x64 and ARM64. The small resident process can retire the panel on Hide while a separate meeting process continues transcription. End retires the meeting and its speech worker. The [migration ledger](freely-1.0.0-parity.md) distinguishes application behavior from installed-client acceptance.
+
+## Ownership in the Rust workspace
+
+| Owner | Responsibilities |
+| --- | --- |
+| [macOS host](../crates/freely-mac-host/src) and [Windows desktop](../crates/freely-desktop/src/windows_app) | Own the application instance, visibility, shortcuts, private child processes and display-sharing lock. Recovery and shortcuts follow the native platform. |
+| [Desktop](../crates/freely-desktop/src) | Renders GPUI panels and Settings. Native editors, accessibility adapters and separate Presentation output follow the window lifecycle. Preparation is separate from permission to capture. |
+| [Application](../crates/freely-app/src) and [domain](../crates/freely-core/src) | Pin meeting settings and context, reconcile transcript revisions, fence actions by meeting and generation, bound retained state, and retire outstanding work. |
+| [Audio](../crates/freely-audio/src) | Each selected source has an independent bounded ingress and processing task. The capture callback copies PCM into a preallocated ring. Lost input produces an explicit gap. |
+| [Local speech](../crates/freely-stt/src), [macOS](../crates/freely-platform-mac/src) and [Windows](../crates/freely-platform-win/src) | Verify pinned model files before use. The sources share one inference worker. Parakeet uses Core ML on macOS and ONNX Runtime on Windows. Whisper is an explicit local CPU option. |
+| [Cloud speech](../crates/freely-cloud-stt/src) and [answers](../crates/freely-llm/src) | Use the selected service and scoped credentials. Audio transmission, text requests and screen input have separate authorization. |
+| [Storage](../crates/freely-storage/src) and [diagnostics](../crates/freely-diag/src) | Keep versioned Desktop preferences separate from secrets and the old preview. Diagnostics retain classified events and measurements. |
+
+The macOS build uses system frameworks through native bindings. Windows uses Win32, WASAPI and UI Automation. The app does not require the Swift package manager or the SwiftUI preview. See [privacy and permissions](privacy-and-permissions.md) and [platform checks](ci.md).
+
+## Swift preview reference
+
+The remainder records the earlier macOS implementation at `4f79b8f`. Its process model, integration choices and limits describe that preview.
 
 The default subscription path uses `GrokBuildConnection` and `GrokBuildProvider`, composed through `SelectedLLMProvider`. The optional API/native-registration route retains `XAILLMProvider`. Both implement `LLMProviding`; the conversation engine and session coordinator retain their cancellation and context ownership. [Connection contract](oauth-evidence.md).
 
 Freely is one Swift 6 macOS application, packaged from a checked-in SwiftPM executable target. `Packages/FreelyCore` contains platform-independent value types, actors, bounded domain algorithms and tests. No bot, cloud backend, meeting SDK, Python inference server, event bus or DI framework is shipped.
 
-## Ownership and flow
+### Preview ownership and flow
 
 ```mermaid
 flowchart LR
@@ -32,7 +52,7 @@ flowchart LR
 - `PresentationCoordinator` independently owns ScreenCaptureKit capture, one newest source-frame slot, synchronous revision-checked composition, a bounded panel bitmap cache and a non-key output window. System UI and source failure neutralize that output before asynchronous cleanup. See [panel architecture and behavior](unified-panel.md).
 - OAuth and API-key credentials are separate Keychain owners. Subscription OAuth is preferred; a router never silently substitutes a stored API key when subscription authentication fails.
 
-## Invariants and limits
+### Preview invariants and limits
 
 Session, source, question, selection and generation identities fence asynchronous work. Partial hypotheses replace their segment; higher-revision final corrections remain allowed. Retractions and bounded retirement watermarks reject late resurrection. Source timestamps and deterministic tie-breakers determine presentation, not callback arrival.
 
@@ -42,7 +62,7 @@ Text requests allocate 16,000 estimated input tokens across instructions, select
 
 Summary construction is asynchronous and lower priority than answers. Commits check source references/revisions/epochs and gaps. Offline/failing summary work uses bounded extractive preservation; incomplete history remains visible. Profile or material context deselection invalidates pending generations and prior suggestions that could carry that context.
 
-## Native distribution decisions
+### Preview distribution decisions
 
 - Minimum macOS 15, arm64, Swift 6. Stable Xcode selected per process. Native resources use `Bundle.main` in `Contents/Resources`, avoiding SwiftPM's development resource path fallback.
 - Direct distribution with hardened runtime and audio-input entitlement; App Sandbox is not enabled. No JIT/unsigned-memory/library-validation exceptions are added.
@@ -52,7 +72,7 @@ Summary construction is asynchronous and lower priority than answers. Commits ch
 - Carbon hotkeys provide twelve configurable actions without blanket keyboard observation or Accessibility permission. The presentation-visibility action has no default global binding.
 - `NSPanel` stays at ordinary floating level and becomes key only after interaction. Hosting views do not determine window size. No `sharingType` guarantee is used; own-process exclusion belongs to the controlled ScreenCaptureKit output. Native selectable text is included through AppKit bitmap caching.
 
-## Source ledger
+### Preview source ledger
 
 Accessed 2026-09-07. Documentation evidence is distinct from local runtime tests. Exact dependency source was also inspected under resolved checkouts.
 

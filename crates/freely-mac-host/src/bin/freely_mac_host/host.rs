@@ -31,7 +31,7 @@ use freely_mac_host::protocol::{
     SessionSnapshot, ShellAction, TextSizeError, TranscriptExportError, WhisperLanguage,
     GROK_RETIREMENT_UNCONFIRMED, PANEL_OPACITY_CHOICES,
 };
-use freely_mac_host::protocol::{DiagnosticsOwner, DiagnosticsReply};
+use freely_mac_host::protocol::{AnswerEdit, DiagnosticsOwner, DiagnosticsReply, MeetingShortcut};
 use freely_storage::{
     ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettings,
     DesktopSettingsStore, HotkeyAction, InterfaceLanguage, LocalAnswerSettings, PanelGeometry,
@@ -64,6 +64,7 @@ const CONNECTION_SETTINGS_UNCONFIRMED: &str =
 enum Event {
     Request(Request, UnixStream),
     Hotkey(HotkeyAction),
+    MeetingShortcut((u64, u32), MeetingShortcut),
     DisplayShareRecoveryKey(RecoveryMode, RecoveryKey),
     Panel(u32, PanelEvent),
     Session(u32, SessionEvent),
@@ -114,6 +115,7 @@ struct Panel {
     visible: bool,
     hint_shortcut_sent: Option<HintShortcutState>,
     panel_opacity_result: Option<Result<f64, PanelOpacityError>>,
+    position_lock_result: Option<Result<bool, ()>>,
     text_size_result: Option<Result<u8, TextSizeError>>,
     answer_language_result: Option<(u64, Result<MeetingLanguage, LanguageSaveError>)>,
     whisper_language_result: Option<(u64, Result<WhisperLanguage, LanguageSaveError>)>,
@@ -157,6 +159,7 @@ struct Session {
     plan_failure: Option<&'static str>,
     uses_plan: bool,
     startup_context: MeetingStartContext,
+    startup_settings_revision: Option<[u8; 32]>,
     start_request: Option<MeetingStartId>,
     revoke_cloud_speech: bool,
 }
@@ -177,6 +180,13 @@ impl Session {
             });
         }
     }
+}
+
+struct PendingMeeting {
+    request_id: MeetingStartId,
+    context: MeetingStartContext,
+    settings_revision: [u8; 32],
+    transcription_only: bool,
 }
 
 struct Host {
@@ -205,6 +215,7 @@ struct Host {
     panel: Option<Panel>,
     panel_exit: Option<PanelExit>,
     panel_snapshot: PanelSnapshot,
+    panel_writes: PanelWrites,
     chatgpt_setup: Option<ChatGptSetup>,
     grok_build_setup: Option<GrokBuildSetup>,
     session: Option<Session>,
@@ -215,7 +226,7 @@ struct Host {
     plan_startup_until: Option<Instant>,
     plan_launching: Option<[u8; 16]>,
     plan_owner: Option<PlanOwnerProcess>,
-    startup_context: Option<(MeetingStartId, MeetingStartContext)>,
+    startup_context: Option<PendingMeeting>,
     meeting_ready: Option<MeetingStartId>,
     session_exit: Option<ProcessExit>,
     hidden_idle_end_generation: u64,
@@ -262,6 +273,7 @@ impl Host {
             panel: None,
             panel_exit: None,
             panel_snapshot: PanelSnapshot::default(),
+            panel_writes: PanelWrites::default(),
             chatgpt_setup: None,
             grok_build_setup: None,
             session: None,
@@ -300,6 +312,17 @@ impl Host {
                 freely_mac_host::local::PreviewEvidenceStatus {
                     run_id,
                     capture_ready: self.session_snapshot.capture_ready,
+                    interim_segments: self
+                        .session_snapshot
+                        .transcript
+                        .iter()
+                        .filter(|line| {
+                            matches!(
+                                line.timing.map(|timing| timing.detail),
+                                Some(freely_mac_host::protocol::TranscriptDetail::Interim)
+                            )
+                        })
+                        .count(),
                 }
             }),
             hidden_idle: self.hidden_idle_attempt.filter(|proof| {
@@ -347,6 +370,20 @@ impl Host {
                         .push((Instant::now() + DISPLAY_SHARE_TIMEOUT, reply));
                 } else {
                     let _ = write_message(&mut reply, &status);
+                }
+            }
+            Event::MeetingShortcut(target, shortcut) => {
+                if self.visible_meeting() == Some(target) {
+                    if let (Some(panel), Some(session_id)) =
+                        (&self.panel, self.session_snapshot.active_session_id())
+                    {
+                        // A busy panel may drop navigation. Never replay it on a successor.
+                        let _ = panel.process.send(PanelCommand::MeetingShortcut {
+                            revision: target.0,
+                            session_id: session_id.to_owned(),
+                            shortcut,
+                        });
+                    }
                 }
             }
             Event::Hotkey(action) => {
@@ -679,7 +716,9 @@ impl Host {
             ShellAction::RetryAnswer { generation } => {
                 self.session_command(SessionCommand::RetryAnswer { generation });
             }
-            ShellAction::TogglePause => self.session_command(SessionCommand::TogglePause),
+            ShellAction::TogglePause => self.session_command(SessionCommand::TogglePause {
+                power_revision: self.session_snapshot.power_revision,
+            }),
             ShellAction::EnableShortcuts if self.session.is_none() => {
                 self.set_hotkeys(true);
                 self.session_snapshot.error = self.error.clone().or_else(|| {
@@ -690,15 +729,48 @@ impl Host {
                 self.session_changed = true;
             }
             ShellAction::EnableShortcuts => {}
-            ShellAction::ToggleMicrophone => self.session_command(SessionCommand::ToggleMicrophone),
+            ShellAction::ToggleMicrophone => {
+                self.session_command(SessionCommand::ToggleMicrophone {
+                    power_revision: self.session_snapshot.power_revision,
+                })
+            }
             ShellAction::ToggleSystemAudio => {
-                self.session_command(SessionCommand::ToggleSystemAudio)
+                self.session_command(SessionCommand::ToggleSystemAudio {
+                    power_revision: self.session_snapshot.power_revision,
+                })
             }
             // Audio recovery requires the authenticated panel's current snapshot.
             ShellAction::RetryAudioSource(_) => {}
-            ShellAction::ClearAnswer => self.session_command(SessionCommand::ClearAnswer),
-            ShellAction::TogglePin => self.session_command(SessionCommand::TogglePin),
+            ShellAction::ClearAnswer | ShellAction::TogglePin => {
+                let controls = self.session_snapshot.answer_controls;
+                let Some(generation) = controls.displayed else {
+                    return;
+                };
+                let edit = if matches!(action, ShellAction::ClearAnswer) {
+                    AnswerEdit::Clear
+                } else if controls.frozen {
+                    AnswerEdit::Unfreeze
+                } else {
+                    AnswerEdit::Freeze
+                };
+                self.session_command(SessionCommand::EditAnswer { generation, edit });
+            }
         }
+    }
+
+    fn visible_meeting(&self) -> Option<(u64, u32)> {
+        let panel = self.panel.as_ref()?;
+        let session = self.session.as_ref()?;
+        self.session_snapshot.active_session_id()?;
+        (DESKTOP_RELEASE
+            && !self.quitting
+            && !session.end_requested
+            && self.shell.display_share() == DisplayShare::Inactive
+            && self.desired_visible
+            && panel.visible
+            && panel.closing.is_none()
+            && self.revision == panel.revision)
+            .then(|| (panel.revision, session.process.pid()))
     }
 
     fn show(&mut self, explicit: bool) -> bool {
@@ -820,6 +892,7 @@ impl Host {
         let Some(store) = self.desktop_settings.as_ref() else {
             return;
         };
+        self.panel_snapshot.transcription_only = start.transcription_only;
         if !start.context.is_valid() {
             self.session_snapshot.error = Some(match start.preparation.interface_language {
                 MeetingLanguage::English => "Shorten the meeting notes or pinned facts.".into(),
@@ -828,8 +901,12 @@ impl Host {
             self.session_changed = true;
             return;
         }
-        let preparation = match save_meeting_preparation(store, start.preparation, confirmed_speech)
-        {
+        let preparation = match save_meeting_preparation(
+            store,
+            start.preparation,
+            confirmed_speech,
+            start.transcription_only,
+        ) {
             Ok(preparation) => preparation,
             Err(error) => {
                 self.session_snapshot.error = Some(error.to_string());
@@ -851,7 +928,12 @@ impl Host {
             .startup_plan
             .as_ref()
             .map(|_| Instant::now() + PLAN_STARTUP_TIMEOUT);
-        self.startup_context = Some((start.request_id, start.context));
+        self.startup_context = Some(PendingMeeting {
+            request_id: start.request_id,
+            context: start.context,
+            settings_revision: preparation.settings_revision,
+            transcription_only: start.transcription_only,
+        });
         self.hidden_idle_end_pid = None;
         self.start_session = true;
     }
@@ -1059,6 +1141,9 @@ impl Host {
     }
 
     fn quick_action(&mut self, action: MeetingQuickAction) {
+        if self.session_snapshot.transcription_only {
+            return;
+        }
         if self
             .session
             .as_ref()
@@ -1084,7 +1169,14 @@ impl Host {
                 SessionCommand::Ask { .. }
                     | SessionCommand::QuickAction { .. }
                     | SessionCommand::RetryAnswer { .. }
+                    | SessionCommand::EditAnswer {
+                        edit: freely_mac_host::protocol::AnswerEdit::Detailed,
+                        ..
+                    }
             );
+            if asks_for_answer && self.session_snapshot.transcription_only {
+                return;
+            }
             if asks_for_answer
                 && (session.screen_revoke_pending
                     || session.screen_owner.is_some_and(|owner| {
@@ -1120,11 +1212,15 @@ impl Host {
                     revision,
                     snapshot,
                     completed_compact_drag,
+                    completed_expanded_drag,
                 } if revision == closing.revision && !closing.acknowledged && !closing.forced => {
                     closing.acknowledged = true;
                     panel.visible = false;
-                    let completed_compact_drag =
-                        completed_compact_drag.filter(|_| snapshot.compact);
+                    let completed_drag = if snapshot.compact {
+                        completed_compact_drag.filter(|g| !g.expanded)
+                    } else {
+                        completed_expanded_drag.filter(|g| g.expanded)
+                    };
                     if self.desktop_settings.is_none()
                         || self
                             .session
@@ -1132,10 +1228,12 @@ impl Host {
                             .is_some_and(|session| !session.end_requested)
                     {
                         self.panel_snapshot = snapshot;
+                    } else if self.session.is_none() {
+                        self.panel_snapshot = preparation_snapshot(&snapshot, false);
                     }
                     if self.shell.display_share() == DisplayShare::Inactive {
-                        if let Some(geometry) = completed_compact_drag {
-                            save_compact_placement(self.desktop_settings.as_ref(), geometry);
+                        if let Some(geometry) = completed_drag {
+                            self.panel_writes.moved(geometry);
                         }
                     }
                 }
@@ -1197,8 +1295,29 @@ impl Host {
                     }
                 }
             }
+            PanelEvent::SetPositionLock { revision, locked }
+                if DESKTOP_RELEASE
+                    && self.desired_visible
+                    && panel.visible
+                    && panel.revision == revision
+                    && self.revision == revision
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive =>
+            {
+                self.panel_writes.lock = Some((revision, locked));
+            }
+            PanelEvent::MovedExpandedPanel(geometry)
+                if geometry.expanded
+                    && panel.visible
+                    && self.desired_visible
+                    && !self.quitting
+                    && self.shell.display_share() == DisplayShare::Inactive =>
+            {
+                self.panel_writes.moved(geometry);
+            }
             PanelEvent::MovedCompactPanel(geometry)
-                if panel.visible
+                if !geometry.expanded
+                    && panel.visible
                     && self.desired_visible
                     && !self.quitting
                     && self.shell.display_share() == DisplayShare::Inactive
@@ -1207,7 +1326,7 @@ impl Host {
                         .as_ref()
                         .is_some_and(|session| !session.end_requested) =>
             {
-                save_compact_placement(self.desktop_settings.as_ref(), geometry);
+                self.panel_writes.moved(geometry);
             }
             PanelEvent::SaveDiagnostics(export)
                 if export.request_id > panel.last_diagnostics_request =>
@@ -1350,10 +1469,26 @@ impl Host {
                     panel.whisper_language_result = Some((request_id, result));
                 }
             }
+            PanelEvent::EditAnswer {
+                revision,
+                generation,
+                edit,
+            } if panel.visible
+                && panel.closing.is_none()
+                && self.desired_visible
+                && !self.quitting
+                && panel.revision == revision
+                && self.revision == revision
+                && self.shell.display_share() == DisplayShare::Inactive
+                && self.session_snapshot.answer_controls.displayed == Some(generation) =>
+            {
+                self.session_command(SessionCommand::EditAnswer { generation, edit });
+            }
             PanelEvent::MeetingAudio {
                 revision,
                 session_id,
                 action,
+                power_revision,
             } if panel.visible
                 && panel.closing.is_none()
                 && self.desired_visible
@@ -1366,6 +1501,15 @@ impl Host {
                     MeetingAudioAction::Pause | MeetingAudioAction::Resume => {
                         self.session_command(SessionCommand::TogglePauseIf {
                             was_paused: action == MeetingAudioAction::Resume,
+                            power_revision,
+                        });
+                    }
+                    MeetingAudioAction::PauseSource(source)
+                    | MeetingAudioAction::ResumeSource(source) => {
+                        self.session_command(SessionCommand::ToggleSourceIf {
+                            source,
+                            was_paused: action == MeetingAudioAction::ResumeSource(source),
+                            power_revision,
                         });
                     }
                     MeetingAudioAction::RevokeCloudSpeech => {
@@ -1505,6 +1649,7 @@ impl Host {
         };
         match event {
             SessionEvent::Snapshot(mut snapshot) => {
+                session.startup_settings_revision = None;
                 if let Some(error) = session.plan_failure {
                     snapshot.status = "Failed".into();
                     snapshot.error = Some(error.into());
@@ -1514,6 +1659,7 @@ impl Host {
                 }
                 if snapshot.capture_ready && !session.end_requested {
                     if let Some(request_id) = session.start_request.take() {
+                        self.panel_snapshot.transcription_only = false;
                         self.meeting_ready = Some(request_id);
                     }
                 }
@@ -1622,6 +1768,23 @@ impl Host {
     fn reconcile(&mut self) -> io::Result<()> {
         self.hotkeys.refresh();
         self.reap()?;
+        let starting = self.startup_context.is_some()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.startup_settings_revision.is_some());
+        if let Some((revision, result)) = self
+            .panel_writes
+            .flush(self.desktop_settings.as_ref(), starting)
+        {
+            if let Some(panel) = self
+                .panel
+                .as_mut()
+                .filter(|panel| panel.revision == revision)
+            {
+                panel.position_lock_result = Some(result);
+            }
+        }
         if self
             .plan_startup_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1665,8 +1828,10 @@ impl Host {
             self.start_session = !self.launch_session();
         }
         if DESKTOP_RELEASE {
+            self.hotkeys.set_visible_meeting(self.visible_meeting());
             self.hotkeys.set_hint_available(
                 !self.quitting
+                    && !self.session_snapshot.transcription_only
                     && self.shell.display_share() == DisplayShare::Inactive
                     && self
                         .session
@@ -1691,6 +1856,8 @@ impl Host {
                     SessionCommand::Initialize {
                         revision: self.ui_revision,
                         display_share_active: active,
+                        settings_revision: session.startup_settings_revision,
+                        transcription_only: self.session_snapshot.transcription_only,
                         cloud_speech: session.startup_speech.clone(),
                         context: session.startup_context.clone(),
                         plan: session.startup_plan.clone(),
@@ -1980,6 +2147,15 @@ impl Host {
                         panel.panel_opacity_result = None;
                     }
                 }
+                if let Some(result) = panel.position_lock_result {
+                    if panel
+                        .process
+                        .send(PanelCommand::PositionLockResult(result))
+                        .unwrap_or(true)
+                    {
+                        panel.position_lock_result = None;
+                    }
+                }
                 if let Some(result) = panel.text_size_result {
                     if panel
                         .process
@@ -2158,10 +2334,17 @@ impl Host {
             .map_or(DEFAULT_TEXT_SIZE_PERCENT, |settings| {
                 settings.appearance.text_size_percent
             });
-        let compact_placement = settings
+        let position_locked = settings
             .as_ref()
-            .and_then(|settings| last_compact_placement(&settings.preferences.panel))
-            .cloned();
+            .is_some_and(|s| s.preferences.panel.position_locked);
+        let placement = |expanded| {
+            settings
+                .as_ref()
+                .and_then(|settings| last_panel_placement(&settings.preferences.panel, expanded))
+                .cloned()
+        };
+        let compact_placement = placement(false);
+        let expanded_placement = placement(true);
         let answer_language = settings
             .as_ref()
             .map(|settings| settings.preferences.ai.answer_language.clone());
@@ -2188,6 +2371,7 @@ impl Host {
             visible: false,
             hint_shortcut_sent: hint_shortcut,
             panel_opacity_result: None,
+            position_lock_result: None,
             text_size_result: None,
             answer_language_result: None,
             whisper_language_result: None,
@@ -2227,6 +2411,8 @@ impl Host {
             panel_opacity,
             text_size_percent,
             compact_placement,
+            expanded_placement,
+            position_locked,
             probe_passive: std::mem::take(&mut self.probe_passive),
             preparation,
             answer_language,
@@ -2289,10 +2475,10 @@ impl Host {
             Ok(Some(process)) => {
                 self.session_exit = None;
                 self.session_snapshot = idle_snapshot("Preparing");
-                let (start_request, startup_context) = self.startup_context.take().map_or_else(
-                    || (None, MeetingStartContext::default()),
-                    |(id, context)| (Some(id), context),
-                );
+                let pending = self.startup_context.take();
+                self.session_snapshot.transcription_only = pending
+                    .as_ref()
+                    .is_some_and(|start| start.transcription_only);
                 self.session = Some(Session {
                     process,
                     hidden_idle_end_ack: false,
@@ -2312,8 +2498,11 @@ impl Host {
                     uses_plan,
                     plan_drained: false,
                     plan_failure: None,
-                    startup_context,
-                    start_request,
+                    startup_settings_revision: pending
+                        .as_ref()
+                        .map(|start| start.settings_revision),
+                    start_request: pending.as_ref().map(|start| start.request_id),
+                    startup_context: pending.map(|start| start.context).unwrap_or_default(),
                     revoke_cloud_speech: false,
                 });
                 if uses_plan
@@ -2552,7 +2741,8 @@ impl Host {
                         .get_or_insert_with(|| "Freely session exited unexpectedly".into());
                 }
                 if self.desktop_settings.is_some() {
-                    self.panel_snapshot = PanelSnapshot::default();
+                    self.panel_snapshot =
+                        preparation_snapshot(&self.panel_snapshot, session.start_request.is_none());
                     self.session_snapshot = SessionSnapshot {
                         status: if stopped_cleanly { "Stopped" } else { "Failed" }.into(),
                         error: self.session_snapshot.error.take(),
@@ -2645,6 +2835,15 @@ fn hide_acknowledgment_time() -> Option<u64> {
         .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
+fn preparation_snapshot(previous: &PanelSnapshot, captured: bool) -> PanelSnapshot {
+    // Preserve an unconsumed opt-out across Hide or failed setup without
+    // retaining a question, selection or any other private meeting content.
+    PanelSnapshot {
+        transcription_only: previous.transcription_only && !captured,
+        ..Default::default()
+    }
+}
+
 fn idle_snapshot(status: &str) -> SessionSnapshot {
     SessionSnapshot {
         status: status.into(),
@@ -2709,27 +2908,71 @@ fn save_panel_opacity(
     }
 }
 
-fn last_compact_placement(preferences: &PanelPreferences) -> Option<&PanelGeometry> {
+fn last_panel_placement(preferences: &PanelPreferences, expanded: bool) -> Option<&PanelGeometry> {
     preferences
         .last_display_id
-        .and_then(|id| preferences.geometry(id, preferences.last_display_uuid.as_deref(), false))
+        .and_then(|id| preferences.geometry(id, preferences.last_display_uuid.as_deref(), expanded))
         .or_else(|| {
             preferences
                 .geometries
                 .iter()
                 .rev()
-                .find(|geometry| !geometry.expanded)
+                .find(|geometry| geometry.expanded == expanded)
         })
 }
 
-fn save_compact_placement(store: Option<&DesktopSettingsStore>, geometry: PanelGeometry) {
-    let Some(store) = store.filter(|_| !geometry.expanded && geometry.is_valid()) else {
+// Placement shares the settings document with capture and provider choices.
+// Keep its revision stable until the child has admitted the committed Start.
+#[derive(Default)]
+struct PanelWrites {
+    moves: Vec<PanelGeometry>,
+    lock: Option<(u64, bool)>,
+}
+
+impl PanelWrites {
+    fn moved(&mut self, geometry: PanelGeometry) {
+        if !geometry.is_valid() || self.lock.is_some_and(|(_, locked)| locked) {
+            return;
+        }
+        let id = geometry.id();
+        self.moves.retain(|saved| saved.id() != id);
+        if self.moves.len() < 32 {
+            self.moves.push(geometry);
+        }
+    }
+
+    fn flush(
+        &mut self,
+        store: Option<&DesktopSettingsStore>,
+        starting: bool,
+    ) -> Option<(u64, Result<bool, ()>)> {
+        if starting {
+            return None;
+        }
+        for geometry in self.moves.drain(..) {
+            save_panel_placement(store, geometry);
+        }
+        let (revision, locked) = self.lock.take()?;
+        let result = store
+            .ok_or(())
+            .and_then(|store| store.save_panel_position_lock(locked).map_err(|_| ()))
+            .map(|()| locked);
+        Some((revision, result))
+    }
+}
+
+fn save_panel_placement(store: Option<&DesktopSettingsStore>, geometry: PanelGeometry) {
+    let Some(store) = store.filter(|_| geometry.is_valid()) else {
         return;
     };
     let persist = || -> Result<(), PreferencesError> {
         let mut writer = store.open_writer()?;
         let mut settings = store.read_existing()?;
         let panel = &mut settings.preferences.panel;
+        // A queued drag or final Hide receipt can outlive the move it describes.
+        if panel.position_locked {
+            return Ok(());
+        }
         let key = geometry.id();
         let existing = panel.geometries.iter().position(|saved| saved.id() == key);
         if panel.last_display_id == Some(geometry.display_id)
@@ -2748,7 +2991,7 @@ fn save_compact_placement(store: Option<&DesktopSettingsStore>, geometry: PanelG
         writer.save(&settings)
     };
     if persist().is_err() {
-        eprintln!("Could not save Freely's compact panel position");
+        eprintln!("Could not save Freely's panel position");
     }
 }
 
@@ -2889,6 +3132,7 @@ fn meeting_preparation(settings: DesktopSettings) -> MeetingPreparation {
 
 #[derive(Debug, PartialEq)]
 struct CommittedMeetingPreparation {
+    settings_revision: [u8; 32],
     speech: Option<CloudSpeechStart>,
     plan: Option<PlanScope>,
 }
@@ -2897,6 +3141,7 @@ fn save_meeting_preparation(
     store: &DesktopSettingsStore,
     preparation: MeetingPreparation,
     confirmed_speech: Option<CloudSpeechSettings>,
+    transcription_only: bool,
 ) -> Result<CommittedMeetingPreparation, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
@@ -2946,13 +3191,14 @@ fn save_meeting_preparation(
     };
     settings.preferences.onboarding_completed = true;
     writer.save(&settings)?;
-    let plan = if let Some(selected) = settings.chatgpt_answer {
-        // Capture the exact committed document under the same settings writer.
-        let (saved, revision) = store.read_with_revision()?;
-        let revision = revision.ok_or(PreferencesError::InvalidConfiguration)?;
-        if saved.chatgpt_answer.as_ref() != Some(&selected) {
-            return Err(PreferencesError::InvalidConfiguration);
-        }
+    // Pin every route and the selected profile to the document committed
+    // under this writer, before another settings owner can replace it.
+    let (saved, revision) = store.read_with_revision()?;
+    let revision = revision.ok_or(PreferencesError::InvalidConfiguration)?;
+    if saved != settings {
+        return Err(PreferencesError::InvalidConfiguration);
+    }
+    let plan = if let Some(selected) = settings.chatgpt_answer.filter(|_| !transcription_only) {
         let mut lease = [0_u8; 16];
         unsafe { libc::arc4random_buf(lease.as_mut_ptr().cast(), lease.len()) };
         Some(PlanScope {
@@ -2967,7 +3213,11 @@ fn save_meeting_preparation(
         connection,
         audio: settings.preferences.audio,
     });
-    Ok(CommittedMeetingPreparation { speech, plan })
+    Ok(CommittedMeetingPreparation {
+        settings_revision: revision,
+        speech,
+        plan,
+    })
 }
 
 fn save_local_speech_model(
@@ -3111,7 +3361,10 @@ fn save_api_answer(
             Some(current)
         }
         ApiAnswerSelection::Replace(connection)
-            if connection.as_ref().and_then(current_scope).is_none() =>
+            if connection.as_ref().and_then(current_scope).is_none()
+                && !connection
+                    .as_ref()
+                    .is_some_and(ApiAnswerSettings::image_input_verified) =>
         {
             connection
         }
@@ -3402,6 +3655,69 @@ mod desktop_settings_tests {
     }
 
     #[test]
+    fn failed_meeting_keeps_only_the_pending_transcription_only_choice() {
+        let previous = PanelSnapshot {
+            transcription_only: true,
+            draft: "Private draft".into(),
+            selection: [2, 8],
+            compact: true,
+            ..Default::default()
+        };
+        let retry = preparation_snapshot(&previous, false);
+        assert!(retry.transcription_only);
+        assert!(retry.draft.is_empty());
+        assert_eq!(retry.selection, [0, 0]);
+        assert!(!retry.compact);
+        assert!(!preparation_snapshot(&previous, true).transcription_only);
+        assert!(!preparation_snapshot(&PanelSnapshot::default(), false).transcription_only);
+    }
+
+    #[test]
+    fn dragging_and_locking_during_launch_preserves_start_until_the_first_snapshot() {
+        let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+        let directory = TestDirectory::for_connection(&connection);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let committed = save_meeting_preparation(
+            &store,
+            MeetingPreparation {
+                onboarding_completed: true,
+                interface_language: MeetingLanguage::English,
+                speech_language: Some("en".into()),
+                microphone: MeetingMicrophone::SystemDefault,
+                system_audio: MeetingSystemAudio::Off,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        let mut geometry = PanelGeometry {
+            display_id: 3,
+            expanded: true,
+            x: 24.0,
+            y: 36.0,
+            width: 720.0,
+            height: 520.0,
+            display_uuid: None,
+        };
+        let mut writes = PanelWrites::default();
+        writes.moved(geometry.clone());
+        geometry.x = 66.0;
+        writes.moved(geometry.clone());
+        writes.lock = Some((8, true));
+        assert_eq!(writes.flush(Some(&store), true), None);
+        assert_eq!(
+            store.read_with_revision().unwrap().1,
+            Some(committed.settings_revision)
+        );
+        assert_eq!(writes.flush(Some(&store), false), Some((8, Ok(true))));
+        let settings = store.read_existing().unwrap();
+        assert_eq!(settings.preferences.panel.geometries, [geometry]);
+        assert!(settings.preferences.panel.position_locked);
+        assert!(settings.preferences.audio.microphone_enabled);
+        assert!(!settings.preferences.audio.system_audio_enabled);
+    }
+
+    #[test]
     fn saving_compact_placement_preserves_expanded_and_disconnected_frames() {
         let connection = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
         let directory = TestDirectory::for_connection(&connection);
@@ -3435,10 +3751,26 @@ mod desktop_settings_tests {
             x: -510.0,
             ..compact
         };
-        save_compact_placement(Some(&store), moved.clone());
+        save_panel_placement(Some(&store), moved.clone());
 
         let panel = store.read_existing().unwrap().preferences.panel;
-        assert_eq!(last_compact_placement(&panel), Some(&moved));
+        assert_eq!(last_panel_placement(&panel, false), Some(&moved));
+        assert_eq!(last_panel_placement(&panel, true), Some(&expanded));
+        let new_expanded = PanelGeometry {
+            expanded: true,
+            height: 612.0,
+            ..moved.clone()
+        };
+        save_panel_placement(Some(&store), new_expanded.clone());
+        store.save_panel_position_lock(true).unwrap();
+        let stale = PanelGeometry {
+            x: 700.0,
+            ..moved.clone()
+        };
+        save_panel_placement(Some(&store), stale);
+        let locked = store.read_existing().unwrap().preferences.panel;
+        assert_eq!(last_panel_placement(&locked, false), Some(&moved));
+        assert_eq!(last_panel_placement(&locked, true), Some(&new_expanded));
         assert_eq!(panel.geometries, vec![expanded, disconnected, moved]);
         assert_eq!(
             store.read_existing().unwrap().api_answer,
@@ -3587,7 +3919,7 @@ mod desktop_settings_tests {
         assert_eq!(store.read_existing().unwrap(), settings);
         let next = meeting_preparation(store.read_existing().unwrap());
         assert_eq!(next.speech_language.as_deref(), Some("ru"));
-        save_meeting_preparation(&store, next, None).unwrap();
+        save_meeting_preparation(&store, next, None, false).unwrap();
         assert_eq!(
             store
                 .read_existing()
@@ -3644,7 +3976,7 @@ mod desktop_settings_tests {
         let mut preparation = meeting_preparation(settings);
         preparation.interface_language = MeetingLanguage::English;
         preparation.speech_language = Some("ru".into());
-        save_meeting_preparation(&store, preparation, None).unwrap();
+        save_meeting_preparation(&store, preparation, None, false).unwrap();
         let started = store.read_existing().unwrap();
         assert_eq!(started.interface_language, InterfaceLanguage::English);
         assert_eq!(started.preferences.audio.speech_language, "ru");
@@ -3775,20 +4107,23 @@ mod desktop_settings_tests {
         store.open_writer().unwrap().save(&settings).unwrap();
         let (_, previous) = store.read_with_revision().unwrap();
 
-        let committed = save_meeting_preparation(
-            &store,
-            MeetingPreparation {
-                onboarding_completed: true,
-                interface_language: MeetingLanguage::Russian,
-                speech_language: Some("ru".into()),
-                microphone: MeetingMicrophone::SystemDefault,
-                system_audio: MeetingSystemAudio::Off,
-            },
-            None,
-        )
-        .unwrap();
+        let choices = MeetingPreparation {
+            onboarding_completed: true,
+            interface_language: MeetingLanguage::Russian,
+            speech_language: Some("ru".into()),
+            microphone: MeetingMicrophone::SystemDefault,
+            system_audio: MeetingSystemAudio::Off,
+        };
+        let transcript = save_meeting_preparation(&store, choices.clone(), None, true).unwrap();
+        assert!(transcript.plan.is_none());
+        assert_eq!(
+            store.read_existing().unwrap().chatgpt_answer,
+            settings.chatgpt_answer
+        );
+        let committed = save_meeting_preparation(&store, choices, None, false).unwrap();
         let (current, revision) = store.read_with_revision().unwrap();
         let scope = committed.plan.unwrap();
+        assert_eq!(scope.revision, committed.settings_revision);
         assert_ne!(previous, revision);
         assert!(scope.matches_settings(&current, revision));
         assert!(!scope.matches_settings(&current, previous));
@@ -3818,20 +4153,23 @@ mod desktop_settings_tests {
         };
         for unconfirmed in [None, Some(stale)] {
             assert_eq!(
-                save_meeting_preparation(&store, prepare.clone(), unconfirmed),
+                save_meeting_preparation(&store, prepare.clone(), unconfirmed, true),
                 Err(PreferencesError::CloudSpeechConsentRequired)
             );
         }
         assert_eq!(
-            save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone())),
+            save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone()), false),
             Err(PreferencesError::CloudSpeechConsentRequired)
         );
         let mut approved = prepare.clone();
         approved.speech_language = Some("en".into());
-        let grant = save_meeting_preparation(&store, approved, Some(cloud.clone()))
-            .unwrap()
-            .speech
-            .unwrap();
+        let committed =
+            save_meeting_preparation(&store, approved, Some(cloud.clone()), true).unwrap();
+        assert_eq!(
+            store.read_with_revision().unwrap().1,
+            Some(committed.settings_revision)
+        );
+        let grant = committed.speech.unwrap();
         assert_eq!(grant.connection, cloud);
         assert_eq!(grant.audio.speech_language, "en");
         assert!(!grant.audio.microphone_enabled);
@@ -3843,7 +4181,7 @@ mod desktop_settings_tests {
         );
         save_cloud_speech(&store, None).unwrap();
         assert_eq!(
-            save_meeting_preparation(&store, prepare, None)
+            save_meeting_preparation(&store, prepare, None, false)
                 .unwrap()
                 .speech,
             None
@@ -3936,6 +4274,32 @@ mod desktop_settings_tests {
             assert_eq!(saved.api_answer, (!select_local).then(|| api.clone()));
             assert!(saved.grok_build_answer.is_none());
         }
+    }
+
+    #[test]
+    fn xai_image_confirmation_requires_a_separate_probe_on_the_selected_provider() {
+        let current = ApiAnswerSettings::new(ApiAnswerProvider::Xai, "selected-image".into());
+        let directory = TestDirectory::for_connection(&current);
+        let store = DesktopSettingsStore::new(&directory.0);
+        let mut bundled = current.clone();
+        assert!(bundled.record_image_input_verification());
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::Replace(Some(bundled))),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+        save_api_answer(&store, ApiAnswerSelection::Replace(Some(current.clone()))).unwrap();
+        let mut other_provider = current.clone();
+        other_provider.provider = ApiAnswerProvider::OpenAi;
+        assert!(matches!(
+            save_api_answer(&store, ApiAnswerSelection::ConfirmImage(other_provider)),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        ));
+        assert_eq!(
+            store.read_existing().unwrap().api_answer,
+            Some(current.clone())
+        );
+        let update = save_api_answer(&store, ApiAnswerSelection::ConfirmImage(current)).unwrap();
+        assert!(update.saved.unwrap().image_input_verified());
     }
 
     #[test]

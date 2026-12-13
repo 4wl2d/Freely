@@ -400,8 +400,8 @@ fn rejects_malformed_manifest_without_overflow_and_validates_bundled_manifest() 
 
     // Validate the real bundled Core ML manifest (21 files, 483,105,645 bytes).
     let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../Freely/Resources/model-manifest.json");
-    let raw = fs::read(&manifest_path).expect("read bundled model-manifest.json");
+        .join("../../Resources/Models/macos-parakeet-v3.json");
+    let raw = fs::read(&manifest_path).expect("read bundled Parakeet manifest");
     let bundled = ModelManifest::from_json_bytes(&raw).expect("bundled manifest must validate");
     assert_eq!(bundled.files.len(), 21);
     assert_eq!(bundled.bytes, 483_105_645);

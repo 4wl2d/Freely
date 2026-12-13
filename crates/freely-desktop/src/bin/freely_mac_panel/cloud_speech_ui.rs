@@ -1,6 +1,7 @@
 use super::PanelView;
 use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
+use crate::native::provider_fields::{Field, ProviderFields};
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::Message;
@@ -163,12 +164,14 @@ impl CloudSpeechPanel {
         &mut self,
         preparation: &MeetingPreparation,
         context: &MeetingStartContext,
+        transcription_only: bool,
     ) -> Option<PanelEvent> {
         let consent = self.consent.take()?;
         if self.blocks_start()
             || self.saved.as_ref() != Some(&consent.connection)
             || &consent.start.preparation != preparation
             || &consent.start.context != context
+            || consent.start.transcription_only != transcription_only
         {
             return None;
         }
@@ -344,6 +347,7 @@ impl CloudSpeechPanel {
             }
             _ if matches!(self.status, Status::ConfirmingChunked(_)) => return None,
             Action::Select(provider) if provider != self.provider => {
+                panel.provider_fields.reset();
                 self.provider = provider;
                 let saved = self
                     .saved
@@ -885,9 +889,6 @@ fn region_label(region: Region, language: MeetingLanguage) -> &'static str {
         Region::AzureSpeech(region) => region.code(),
         Region::YandexSpeechKit(region) => region.code(),
         Region::CustomEndpoint => text(language, "Configured server", "Настроенный сервер"),
-        Region::GoogleCloudSpeech(region) => region.code(),
-        Region::AzureSpeech(region) => region.code(),
-        Region::YandexSpeechKit(region) => region.code(),
     }
 }
 
@@ -898,22 +899,9 @@ pub(crate) fn control(
     action: Action,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
-    option(id, label, selected)
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::CloudSpeech(action));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            let key = &event.keystroke;
-            if !key.modifiers.platform
-                && !key.modifiers.alt
-                && !key.modifiers.control
-                && !key.modifiers.shift
-                && matches!(key.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                let _ = view.send.send(Message::CloudSpeech(action));
-            }
-        }))
+    option(id, label, selected).on_click(cx.listener(move |view, _, _, _| {
+        let _ = view.send.send(Message::CloudSpeech(action));
+    }))
 }
 
 fn keyboard_panel() -> Div {
@@ -944,6 +932,7 @@ fn keyboard_panel() -> Div {
 pub(super) fn render(
     view: &CloudSpeechPanel,
     language: MeetingLanguage,
+    fields: &ProviderFields,
     cx: &Context<PanelView>,
 ) -> Div {
     if let Status::ConfirmingChunked(probe) = &view.status {
@@ -973,35 +962,35 @@ pub(super) fn render(
     let regional = view
         .provider
         .is_some_and(|provider| Provider::REGIONAL_PROVIDERS.contains(&provider));
-    // Keep the AppKit field frames in NativePanel aligned with these rows.
     keyboard_panel()
         .child(div().id("speech-providers").flex().flex_none().min_w_0().overflow_x_scroll().items_center().h(scaled_length(PROFILE_ROW_HEIGHT)).gap_2().children(
             options.map(|(id, label, provider)| {
                 control(id, label, view.provider == provider, Action::Select(provider), cx).flex_none()
             }),
         ))
+        .child(fields.body("speech-settings-details")
         .when_some(view.provider, |body, provider| {
-            body.when(provider != Provider::AzureFast, |body| body.child(native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx)))
+            body.when(provider != Provider::AzureFast, |body| body.child(fields.row(Field::Model, native_row("speech-model-focus", if aws { tr("AWS language model", "Языковая модель AWS") } else { tr("Exact model ID", "Точный ID модели") }, Action::FocusModel, cx))))
                 .when(provider == Provider::AzureFast, |body| body.child(
                     div().flex().flex_none().h(scaled_length(ENDPOINT_FIELD_HEIGHT)).items_center().text_sm()
                         .child(tr("Model managed by Azure", "Модель под управлением Azure"))
                 ))
-                .when(!custom, |body| body.child(native_row("speech-key-focus", credential_label(provider, language), Action::FocusKey, cx)))
-                .when(custom, |body| body.child(authentication_row(view.authentication, language, cx)))
+                .when(!custom, |body| body.child(fields.row(Field::Key, native_row("speech-key-focus", credential_label(provider, language), Action::FocusKey, cx))))
+                .when(custom, |body| body.child(fields.row(Field::Key, authentication_row(view.authentication, language, cx))))
         })
         .when(aws, |body| {
-            body.child(native_row("speech-aws-language-focus", tr("AWS speech language", "Язык речи AWS"), Action::FocusRouteDetail, cx))
+            body.child(fields.row(Field::Route, native_row("speech-aws-language-focus", tr("AWS speech language", "Язык речи AWS"), Action::FocusRouteDetail, cx)))
         })
         .when(custom, |body| {
-            body.child(native_row("speech-url-focus", tr("Transcription URL", "Адрес распознавания"), Action::FocusRouteDetail, cx))
+            body.child(fields.row(Field::Route, native_row("speech-url-focus", tr("Transcription URL", "Адрес распознавания"), Action::FocusRouteDetail, cx)))
         })
         .when(regional, |body| {
-            body.child(native_row("speech-locale-focus", tr("Speech locale", "Локаль речи"), Action::FocusRouteDetail, cx))
+            body.child(fields.row(Field::Route, native_row("speech-locale-focus", tr("Speech locale", "Локаль речи"), Action::FocusRouteDetail, cx)))
         })
         .when(view.provider == Some(Provider::GoogleCloudSpeech), |body| {
-            body.child(native_row("speech-project-focus", tr("Project ID or number", "ID или номер проекта"), Action::FocusProject, cx))
+            body.child(fields.row(Field::Project, native_row("speech-project-focus", tr("Project ID or number", "ID или номер проекта"), Action::FocusProject, cx)))
         })
-        .child(div().id("speech-settings-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
+        .child(div().flex().flex_col().flex_none().gap_2()
             .when_some(view.provider, |details, provider| {
                 details.when(!custom, |details| {
                         details.child(div().flex().flex_wrap().items_center().gap_2().child(tr("Region", "Регион")).children(
@@ -1064,7 +1053,7 @@ pub(super) fn render(
                 }
             })
             .child(control("speech-close", tr("Back", "Назад"), false, Action::Close, cx)),
-        )
+        ))
 }
 
 fn regional_note(provider: Provider, language: MeetingLanguage) -> Option<&'static str> {
@@ -1370,6 +1359,7 @@ mod tests {
     fn choices() -> MeetingStart {
         MeetingStart {
             request_id: [1; 16],
+            transcription_only: false,
             preparation: MeetingPreparation {
                 onboarding_completed: true,
                 interface_language: MeetingLanguage::English,
@@ -1383,6 +1373,29 @@ mod tests {
             },
             context: MeetingStartContext::default(),
         }
+    }
+
+    #[test]
+    fn transcription_only_still_requires_audio_consent_for_the_same_meeting_mode() {
+        let connection =
+            CloudSpeechSettings::new(Provider::Deepgram, Region::EuropeanUnion, "Model-ID".into());
+        let mut panel = CloudSpeechPanel::new(Some(connection));
+        let mut start = choices();
+        start.transcription_only = true;
+        let labels = ["Studio microphone".into(), "Test meeting".into()];
+        assert!(panel
+            .prepare_start(start.clone(), labels.clone(), Some("en".into()))
+            .is_none());
+        assert!(panel
+            .confirm_start(&start.preparation, &start.context, false)
+            .is_none());
+        assert!(panel
+            .prepare_start(start.clone(), labels, Some("en".into()))
+            .is_none());
+        assert!(
+            matches!(panel.confirm_start(&start.preparation, &start.context, true),
+            Some(PanelEvent::StartWithCloudSpeech { start, .. }) if start.transcription_only)
+        );
     }
 
     #[test]
@@ -1400,10 +1413,18 @@ mod tests {
         let mut changed = choices.clone();
         changed.preparation.system_audio = MeetingSystemAudio::AllSystemAudio;
         assert!(panel
-            .confirm_start(&changed.preparation, &changed.context)
+            .confirm_start(
+                &changed.preparation,
+                &changed.context,
+                changed.transcription_only
+            )
             .is_none());
         assert!(panel
-            .confirm_start(&choices.preparation, &choices.context)
+            .confirm_start(
+                &choices.preparation,
+                &choices.context,
+                choices.transcription_only
+            )
             .is_none());
         assert!(panel
             .prepare_start(choices.clone(), labels.clone(), Some("en".into()))
@@ -1411,7 +1432,11 @@ mod tests {
         changed = choices.clone();
         changed.context.notes = "New notes require fresh confirmation.".into();
         assert!(panel
-            .confirm_start(&changed.preparation, &changed.context)
+            .confirm_start(
+                &changed.preparation,
+                &changed.context,
+                changed.transcription_only
+            )
             .is_none());
         assert!(panel
             .prepare_start(choices.clone(), labels.clone(), Some("en".into()))
@@ -1419,18 +1444,30 @@ mod tests {
         changed = choices.clone();
         changed.preparation.speech_language = Some("ru".into());
         assert!(panel
-            .confirm_start(&changed.preparation, &changed.context)
+            .confirm_start(
+                &changed.preparation,
+                &changed.context,
+                changed.transcription_only
+            )
             .is_none());
         assert!(panel
             .prepare_start(choices.clone(), labels, Some("en".into()))
             .is_none());
-        let confirmed = panel.confirm_start(&choices.preparation, &choices.context);
+        let confirmed = panel.confirm_start(
+            &choices.preparation,
+            &choices.context,
+            choices.transcription_only,
+        );
         assert!(
             matches!(confirmed, Some(PanelEvent::StartWithCloudSpeech { start, connection: confirmed })
             if start == choices && confirmed == connection)
         );
         assert!(panel
-            .confirm_start(&choices.preparation, &choices.context)
+            .confirm_start(
+                &choices.preparation,
+                &choices.context,
+                choices.transcription_only
+            )
             .is_none());
     }
 
@@ -1457,7 +1494,7 @@ mod tests {
             Some("en")
         );
         let accepted = panel
-            .confirm_start(&draft.preparation, &draft.context)
+            .confirm_start(&draft.preparation, &draft.context, draft.transcription_only)
             .unwrap();
         let PanelEvent::StartWithCloudSpeech {
             start,
@@ -1544,7 +1581,11 @@ mod tests {
         changed.credential_id = settings.credential_id;
         panel.saved = Some(changed);
         assert!(panel
-            .confirm_start(&choices.preparation, &choices.context)
+            .confirm_start(
+                &choices.preparation,
+                &choices.context,
+                choices.transcription_only
+            )
             .is_none());
         assert!(!panel.awaiting_consent());
     }
@@ -1575,7 +1616,11 @@ mod tests {
             .is_none());
         panel.saved = Some(other_project);
         assert!(panel
-            .confirm_start(&choices.preparation, &choices.context)
+            .confirm_start(
+                &choices.preparation,
+                &choices.context,
+                choices.transcription_only
+            )
             .is_none());
     }
 

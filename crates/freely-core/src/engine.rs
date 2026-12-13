@@ -21,7 +21,7 @@ pub struct ConversationUpdate {
     pub turns: Arc<Vec<ConversationTurn>>,
     pub new_question: Option<QuestionState>,
     pub invalidated_question_ids: Vec<QuestionId>,
-    /// Only the one prepared answer context whose selected finalized source was corrected.
+    /// The prepared answer context whose selected evidence changed or was withdrawn.
     pub invalidated_context_id: Option<Uuid>,
     pub revision: u64,
     pub context_limited: bool,
@@ -47,6 +47,7 @@ pub struct ConversationEngine {
     turns: Arc<Vec<ConversationTurn>>,
     cached_segments: Arc<Vec<TranscriptSegment>>,
     reconciled_revision: Option<u64>,
+    last_reconciliation_time: f64,
     next_stability_time: Option<f64>,
     summary: Option<RollingSummary>,
     pending_summary: Option<SummaryRequest>,
@@ -72,6 +73,7 @@ impl ConversationEngine {
             turns: Arc::default(),
             cached_segments: Arc::default(),
             reconciled_revision: None,
+            last_reconciliation_time: 0.0,
             next_stability_time: None,
             summary: None,
             pending_summary: None,
@@ -100,6 +102,7 @@ impl ConversationEngine {
         self.turns = Arc::default();
         self.cached_segments = Arc::default();
         self.reconciled_revision = None;
+        self.last_reconciliation_time = 0.0;
         self.next_stability_time = None;
         self.summary = None;
         self.pending_summary = None;
@@ -133,12 +136,44 @@ impl ConversationEngine {
         source_epoch: SourceEpoch,
         source: AudioSource,
         session_epoch: SessionEpoch,
-    ) {
+    ) -> ConversationUpdate {
         if self.session_id.is_none() || session_epoch != self.epoch {
-            return;
+            return self.update(ReconciliationResult::WrongEpoch, None, Vec::new());
         }
+        let revision = self.store.revision();
         self.store.set_source_epoch(source_epoch, source);
+        if revision == self.store.revision() {
+            return self.update(ReconciliationResult::Duplicate, None, Vec::new());
+        }
         self.pending_summary = None;
+        let retired: HashSet<_> = self
+            .cached_segments
+            .iter()
+            .filter(|segment| {
+                segment.source == source && segment.finality == TranscriptFinality::Partial
+            })
+            .map(|segment| segment.id)
+            .collect();
+        if retired.is_empty() {
+            return self.current_update();
+        }
+        if let Some(watch) = &mut self.generation_context {
+            if retired.iter().any(|id| watch.references.contains_key(id)) {
+                watch.valid = false;
+            }
+        }
+        let affected = self
+            .turns
+            .iter()
+            .filter(|turn| turn.segment_ids.iter().any(|id| retired.contains(id)))
+            .map(|turn| turn.id)
+            .collect();
+        let invalidated = self.detector.retract_turns(&affected);
+        self.reconcile(
+            self.last_reconciliation_time,
+            ReconciliationResult::Accepted,
+            invalidated,
+        )
     }
 
     pub fn apply(
@@ -242,10 +277,8 @@ impl ConversationEngine {
         let mut material_text = HashMap::new();
         for &id in &selected_ids {
             if let Some(seg) = self.store.segment(id) {
-                if seg.finality == TranscriptFinality::Final {
-                    references.insert(id, SegmentReference::from_segment(seg));
-                    material_text.insert(id, IntentHeuristics::material_text(&seg.text));
-                }
+                references.insert(id, SegmentReference::from_segment(seg));
+                material_text.insert(id, IntentHeuristics::material_text(&seg.text));
             }
         }
         if let Some(sum) = &self.summary {
@@ -307,38 +340,56 @@ impl ConversationEngine {
     }
 
     pub fn prepare_summary(&mut self, now: f64) -> Option<SummaryRequest> {
+        self.prepare_summary_with_budget(now, 8_000)
+    }
+
+    /// Select whole referenced segments before building the request. Truncating
+    /// the wire text afterwards would attribute a summary to unseen speech.
+    pub fn prepare_summary_with_budget(
+        &mut self,
+        now: f64,
+        text_budget: usize,
+    ) -> Option<SummaryRequest> {
+        let text_budget = text_budget.min(8_000);
         if self.session_id.is_none() || self.pending_summary.is_some() {
             return None;
         }
-        let segments = self.store.segments();
+        // Accepted events already publish an ordered, immutable transcript.
+        // The once-a-second summary check need not sort and copy it again.
+        let segments = &self.cached_segments;
         let threshold = ((self.limits.maximum_segments as f64) * 0.75) as usize;
         if segments.len() < 4
             || !(segments.len() >= threshold || now - self.last_summary_time >= 300.0)
         {
             return None;
         }
-        let older: Vec<&TranscriptSegment> = segments
+        let older = segments
             .iter()
             .filter(|s| {
                 s.finality == TranscriptFinality::Final
                     && s.end_time < now - 30.0
+                    && s.text.len() + 32 <= text_budget
                     && !self.overlaps_gap(s)
             })
-            .take(256)
-            .collect();
-        if older.is_empty() {
-            return None;
-        }
+            .take(256);
         let mut included = Vec::new();
         let mut bytes = 0usize;
         for value in older {
-            if bytes + value.text.len() + 32 > 8_000 {
+            if bytes + value.text.len() + 32 > text_budget {
                 break;
             }
             bytes += value.text.len() + 32;
             included.push(value);
         }
-        if included.is_empty() {
+        if included.is_empty()
+            || self.summary.as_ref().is_some_and(|summary| {
+                !summary.is_extractive_fallback
+                    && included
+                        .iter()
+                        .map(|s| SegmentReference::from_segment(s))
+                        .eq(summary.references.iter().cloned())
+            })
+        {
             return None;
         }
         let request = SummaryRequest {
@@ -356,6 +407,17 @@ impl ConversationEngine {
         };
         self.pending_summary = Some(request.clone());
         Some(request)
+    }
+
+    /// Check the selected excerpt again at provider admission. A source
+    /// change, correction, retraction, eviction or gap can retire it in queue.
+    pub fn summary_request_is_current(&self, id: Uuid) -> bool {
+        self.pending_summary.as_ref().is_some_and(|pending| {
+            pending.id == id
+                && self.session_id.is_some()
+                && pending.session_epoch == self.epoch
+                && self.store.matches(&pending.references)
+        })
     }
 
     pub fn commit_summary(
@@ -414,6 +476,7 @@ impl ConversationEngine {
         result: ReconciliationResult,
         invalidated: Vec<QuestionId>,
     ) -> ConversationUpdate {
+        self.last_reconciliation_time = now;
         let transcript_changed = self.reconciled_revision != Some(self.store.revision());
         if !transcript_changed
             && invalidated.is_empty()
@@ -500,15 +563,19 @@ impl ConversationEngine {
             | TranscriptEvent::Finalize(seg)
             | TranscriptEvent::Revise(seg) => {
                 if let Some(prev) = watch.references.get(&seg.id) {
-                    seg.finality == TranscriptFinality::Final
-                        && seg.source == prev.source
+                    seg.source == prev.source
                         && seg.stream_epoch == prev.stream_epoch
                         && seg.sequence == prev.sequence
                         && seg.revision > prev.revision
-                        && watch
-                            .material_text
-                            .get(&seg.id)
-                            .is_none_or(|m| *m != IntentHeuristics::material_text(&seg.text))
+                        && watch.material_text.get(&seg.id).is_none_or(|selected| {
+                            let revised = IntentHeuristics::material_text(&seg.text);
+                            // Ongoing speech can append words while an answer
+                            // runs. A replacement or a changed final still
+                            // invalidates the original selection.
+                            revised != *selected
+                                && (seg.finality == TranscriptFinality::Final
+                                    || !revised.starts_with(selected))
+                        })
                 } else {
                     false
                 }

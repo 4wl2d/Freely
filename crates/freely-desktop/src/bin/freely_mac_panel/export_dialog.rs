@@ -6,7 +6,7 @@ use freely_mac_host::protocol::{
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSSavePanel, NSWindow,
+    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSString};
 use std::cell::RefCell;
@@ -119,7 +119,44 @@ impl ExportDialog {
         panel.setExtensionHidden(false);
         panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem}.{suffix}")));
         panel.setMessage(Some(&NSString::from_str(prompt)));
+        self.present(window, panel, respond)
+    }
 
+    pub fn import_profile(
+        &self,
+        window: &NSWindow,
+        mtm: MainThreadMarker,
+        language: MeetingLanguage,
+        respond: impl Fn(Result<Option<String>, TranscriptExportError>) + 'static,
+    ) -> bool {
+        if !window.isVisible()
+            || self.0.borrow().panel.is_some()
+            || window.attachedSheet().is_some()
+        {
+            return false;
+        }
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        let extensions = ["txt", "md", "markdown"].map(NSString::from_str);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&extensions)));
+        panel.setAllowsOtherFileTypes(false);
+        panel.setMessage(Some(&NSString::from_str(text(
+            language,
+            "Import a copy into this profile. Choose a UTF-8 text or Markdown file up to 128 KiB.",
+            "Импорт копии в профиль. Выберите файл UTF-8 в формате TXT или Markdown до 128 КиБ.",
+        ))));
+        self.present(window, panel.into_super(), respond)
+    }
+
+    fn present(
+        &self,
+        window: &NSWindow,
+        panel: Retained<NSSavePanel>,
+        respond: impl Fn(Result<Option<String>, TranscriptExportError>) + 'static,
+    ) -> bool {
         let revision = {
             let mut state = self.0.borrow_mut();
             state.revision = state.revision.wrapping_add(1);

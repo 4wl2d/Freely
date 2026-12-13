@@ -261,9 +261,9 @@ fn stop_matches_review(
     review: VisualSnapshotId,
 ) -> bool {
     answer.controls.stop == Some(generation)
-        && answer.presentation.displayed().is_some_and(|displayed| {
-            displayed.identity.generation_id == generation
-                && displayed.identity.question_id.raw_value() == review.raw_value()
+        && answer.presentation.active_identity().is_some_and(|active| {
+            active.generation_id == generation
+                && active.question_id.raw_value() == review.raw_value()
         })
 }
 
@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_matches_only_the_displayed_generation_and_its_review() {
+    fn stop_matches_only_the_active_generation_and_its_review_even_while_frozen() {
         let current = VisualSnapshotId::new();
         let replacement = VisualSnapshotId::new();
         let generation = GenerationId::new();
@@ -332,6 +332,19 @@ mod tests {
         assert!(!stop_matches_review(&answer, generation, replacement));
         assert!(!stop_matches_review(&answer, GenerationId::new(), current));
         answer.controls.stop = None;
+        assert!(!stop_matches_review(&answer, generation, current));
+        answer.presentation.pin();
+        let mut question = QuestionState::manual("New reviewed frame");
+        question.id = QuestionId::from_uuid(replacement.raw_value());
+        let next = GenerationIdentity::new(identity.session_epoch, question.id, question.revision);
+        answer.presentation.begin(next, question);
+        answer.controls.stop = Some(next.generation_id);
+        assert!(stop_matches_review(
+            &answer,
+            next.generation_id,
+            replacement
+        ));
+        assert!(!stop_matches_review(&answer, next.generation_id, current));
         assert!(!stop_matches_review(&answer, generation, current));
     }
 }

@@ -193,6 +193,25 @@ async fn local_chat_restricts_endpoints_and_rejects_unconfirmed_images() {
 }
 
 #[tokio::test]
+async fn loopback_selection_budget_matches_request_admission_for_both_answer_lengths() {
+    let listener = listen().await;
+    let server = connect(&listener, LocalAnswerProfile::LlamaServer, None);
+    let provider = provider(&server);
+    for (detailed, expected) in [(false, 6_912), (true, 6_144)] {
+        let mut question = request();
+        question.detailed = detailed;
+        let limit = provider.input_token_limit(detailed);
+        assert_eq!(limit, expected);
+        question.estimated_input_tokens = limit + 1;
+        assert_open_error(
+            provider.stream(question).await,
+            LocalAnswerError::ContextTooLarge,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn lm_studio_and_llama_server_keep_catalog_and_chat_model_ids_byte_exact() {
     for (profile, key) in [
         (LocalAnswerProfile::LmStudio, Some(KEY)),
@@ -498,6 +517,57 @@ async fn ollama_blocks_generation_when_cloud_is_enabled() {
                 .await
                 .is_err()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keyed_loopback_rejects_reflected_key_before_model_selection() {
+    within(async {
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::LmStudio, Some(KEY));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(&listener, "GET /v1/models HTTP/1.1", Some(BEARER)).await;
+            send_json(
+                &mut socket,
+                json!({"data": [{"id": MODEL}, {"id": format!("model-{KEY}")}]}),
+            )
+            .await;
+        });
+        assert_eq!(
+            connection.models().await,
+            Err(LocalAnswerError::MalformedResponse)
+        );
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keyed_loopback_rejects_reflected_key_across_answer_deltas() {
+    within(async {
+        let listener = listen().await;
+        let connection = connect(&listener, LocalAnswerProfile::LlamaServer, Some(KEY));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept(
+                &listener,
+                "POST /v1/chat/completions HTTP/1.1",
+                Some(BEARER),
+            )
+            .await;
+            let (prefix, suffix) = KEY.split_at(8);
+            let first = DELTA.replace("Ответ", &format!("Ответ {prefix}"));
+            let second = DELTA.replace("Ответ", suffix);
+            let body = [first.as_str(), second.as_str(), STOP, DONE].concat();
+            send_sse(&mut socket, &body, body.len()).await;
+        });
+        let mut stream = provider(&connection).stream(request()).await.unwrap();
+        assert_eq!(
+            stream.recv().await,
+            Some(Ok(LlmEvent::TextDelta("Ответ ".into())))
+        );
+        assert_open_error(Ok(stream), LocalAnswerError::MalformedStream).await;
+        server.await.unwrap();
     })
     .await;
 }

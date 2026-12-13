@@ -1,5 +1,6 @@
 use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
+use crate::native::meeting_accessibility::{Frame, Target};
 use crate::native::NativePanel;
 use crate::preparation::{option, text};
 use crate::view::PanelView;
@@ -7,7 +8,6 @@ use crate::Message;
 use freely_llm::macos_keychain::{KeychainCredentialStore, KeychainInteraction};
 use freely_llm::{
     desktop_api_keychain, CredentialStoring, DesktopApiAnswerConnection, InMemoryCredentialStore,
-    OpenAiResponsesProvider,
 };
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate, MeetingLanguage, PanelEvent,
@@ -31,7 +31,7 @@ pub(super) enum Action {
     LoadModels,
     UseAnotherKey,
     Verify,
-    VerifyImage,
+    VerifyImage(u64),
     Disconnect,
 }
 
@@ -40,6 +40,7 @@ pub(super) enum Failure {
     Key,
     Catalog,
     Verification,
+    PendingKey,
     ImageVerification,
     Vault,
     Publication,
@@ -52,6 +53,7 @@ enum Status {
     Idle,
     Loading,
     Testing,
+    TestingImage,
     Saving(Option<ApiAnswerSettings>),
     DurabilityWarning,
     RetirementWarning,
@@ -120,7 +122,7 @@ impl ApiAnswers {
     fn busy(&self) -> bool {
         matches!(
             self.status,
-            Status::Loading | Status::Testing | Status::Saving(_)
+            Status::Loading | Status::Testing | Status::TestingImage | Status::Saving(_)
         )
     }
 
@@ -226,10 +228,16 @@ impl ApiAnswers {
                     self.request(credentials, ConnectionCheck::Text(model), send);
                 }
             }
-            Action::VerifyImage if self.can_verify_image() => match self.draft_for_key("") {
-                Ok(credentials) => self.request(credentials, ConnectionCheck::Image, send),
-                Err(error) => self.status = Status::Error(error),
-            },
+            Action::VerifyImage(revision) if self.image_probe_target(revision).is_some() => {
+                if panel.has_api_key_input() {
+                    self.status = Status::Error(Failure::PendingKey);
+                } else {
+                    match self.draft_for_key("") {
+                        Ok(credentials) => self.request(credentials, ConnectionCheck::Image, send),
+                        Err(error) => self.status = Status::Error(error),
+                    }
+                }
+            }
             Action::Disconnect if self.saved.is_some() => {
                 self.reset_draft();
                 self.status = Status::Saving(None);
@@ -252,10 +260,10 @@ impl ApiAnswers {
         let revision = self.revision;
         let provider = self.provider;
         let (cancel, cancelled) = oneshot::channel();
-        self.status = if matches!(check, ConnectionCheck::Catalog) {
-            Status::Loading
-        } else {
-            Status::Testing
+        self.status = match check {
+            ConnectionCheck::Catalog => Status::Loading,
+            ConnectionCheck::Text(_) => Status::Testing,
+            ConnectionCheck::Image => Status::TestingImage,
         };
         let worker = std::thread::Builder::new()
             .name("freely-api-answer-setup".into())
@@ -341,12 +349,13 @@ impl ApiAnswers {
         None
     }
 
-    fn can_verify_image(&self) -> bool {
-        self.provider == ApiAnswerProvider::OpenAi
-            && self.models.is_empty()
-            && self
-                .saved_for_provider()
-                .is_some_and(|saved| !saved.image_input_verified())
+    fn image_probe_target(&self, revision: u64) -> Option<&ApiAnswerSettings> {
+        self.saved_for_provider().filter(|saved| {
+            self.revision == revision
+                && self.models.is_empty()
+                && saved.provider.supports_image_probe()
+                && !saved.image_input_verified()
+        })
     }
 
     fn select_verified_model(
@@ -428,6 +437,10 @@ impl ApiAnswers {
         matches!(self.status, Status::RetirementWarning)
     }
 
+    pub fn warn_about_retired_key(&mut self) {
+        self.status = Status::RetirementWarning;
+    }
+
     pub fn replaced_by_grok_build(
         &mut self,
         selected: &GrokBuildAnswerSettings,
@@ -435,14 +448,7 @@ impl ApiAnswers {
     ) -> bool {
         self.saved = None;
         let cleared = retired.is_none_or(|retired| {
-            let Ok(directory) = DesktopSettingsStore::default_directory() else {
-                return false;
-            };
-            let store = DesktopSettingsStore::new(directory);
-            let Ok(_writer) = store.open_writer() else {
-                return false;
-            };
-            store.read_existing().is_ok_and(|settings| {
+            with_current_routes(|settings| {
                 settings.grok_build_answer.as_ref() == Some(selected)
                     && settings.api_answer.is_none()
                     && retire(retired)
@@ -457,10 +463,29 @@ impl ApiAnswers {
     }
 }
 
+// The panel may receive a save acknowledgement after another writer has
+// reselected an earlier key. Keep the lock until the scoped deletion finishes.
+pub(crate) fn with_current_routes(f: impl FnOnce(freely_storage::DesktopSettings) -> bool) -> bool {
+    let Ok(directory) = DesktopSettingsStore::default_directory() else {
+        return false;
+    };
+    let store = DesktopSettingsStore::new(directory);
+    let Ok(_writer) = store.open_writer() else {
+        return false;
+    };
+    store.read_existing().is_ok_and(f)
+}
+
 fn retirement_status(retired: Option<&ApiAnswerSettings>, warning: bool) -> Status {
     if warning {
         Status::DurabilityWarning
-    } else if retired.is_some_and(|settings| !retire(settings)) {
+    } else if retired.is_some_and(|prior| {
+        !with_current_routes(|settings| {
+            settings.api_answer.is_some_and(|active| {
+                active.provider == prior.provider && active.credential_id == prior.credential_id
+            }) || retire(prior)
+        })
+    }) {
         Status::RetirementWarning
     } else {
         Status::Idle
@@ -491,12 +516,18 @@ async fn check_connection(
         let DraftCredential::Saved(saved, store) = credentials else {
             return Finished::Error(Failure::ImageVerification);
         };
-        if saved.provider != ApiAnswerProvider::OpenAi {
+        if saved.provider != provider || !provider.supports_image_probe() {
             return Finished::Error(Failure::ImageVerification);
         }
+        let committed = DesktopSettingsStore::default_directory()
+            .and_then(|directory| DesktopSettingsStore::new(directory).read_existing());
+        if !committed.is_ok_and(|settings| settings.api_answer.as_ref() == Some(&saved)) {
+            return Finished::Error(Failure::PublicationUnknown);
+        }
+        let connection = DesktopApiAnswerConnection::new(provider, store);
         return match tokio::time::timeout(
             Duration::from_secs(30),
-            OpenAiResponsesProvider::verify_image_input(store, &saved.model),
+            connection.verify_image_input(&saved.model),
         )
         .await
         {
@@ -523,6 +554,7 @@ async fn check_connection(
 pub(super) fn render(
     api: &ApiAnswers,
     language: MeetingLanguage,
+    accessibility: Option<&Frame>,
     cx: &mut Context<PanelView>,
 ) -> Div {
     let tr = |en, ru| text(language, en, ru);
@@ -530,6 +562,20 @@ pub(super) fn render(
         cx.listener(move |view, _, _, _| {
             let _ = view.send.send(Message::ApiAnswer(action));
         })
+    };
+    let probe = api.image_probe_target(api.revision);
+    let disclosure = tr(
+        "The image test sends a synthetic picture to the saved model and uses API billing.",
+        "Проверка отправляет тестовое изображение в сохранённую модель и оплачивается по тарифу API.",
+    );
+    let accessible_text = |target, label: &'static str, value: String| {
+        div()
+            .text_sm()
+            .child(value.clone())
+            .when_some(accessibility, |row, frame| {
+                row.relative()
+                    .child(frame.marker(target, label.into(), Some(value)))
+            })
     };
     let mut choices = div()
         .flex()
@@ -607,28 +653,32 @@ pub(super) fn render(
                 saved.provider.label(),
                 saved.model
             );
-            body.child(div().text_sm().child(description)).when(
+            body.child(accessible_text(
+                Target::ApiSavedModel,
+                tr("Saved API model", "Сохранённая модель API"),
+                description,
+            )).when(
                 saved.image_input_verified(),
                 |body| {
-                    body.child(div().text_sm().child(tr(
-                        "Image input verified",
-                        "Приём изображений проверен",
-                    )))
+                    body.child(accessible_text(
+                        Target::ApiImageStatus,
+                        tr("Image input", "Приём изображений"),
+                        tr("Image input verified", "Приём изображений проверен").into(),
+                    ))
                 },
             )
         })
-        .when(api.can_verify_image(), |body| {
-            body.child(div().text_sm().child(tr(
-                "The image test sends a synthetic picture to the saved OpenAI model and uses API billing.",
-                "Проверка отправляет тестовое изображение в сохранённую модель OpenAI и оплачивается по тарифу API.",
-            )))
+        .when(probe.is_some(), |body| {
+            body.child(div().text_sm().child(disclosure))
         });
     if let Some(status) = status_text(&api.status, language) {
         body = body.child(
-            div()
-                .text_sm()
-                .text_color(rgb(crate::appearance::colors().muted))
-                .child(status),
+            accessible_text(
+                Target::ApiProbeStatus,
+                tr("Connection test", "Проверка подключения"),
+                status.into(),
+            )
+            .text_color(rgb(crate::appearance::colors().muted)),
         );
     }
     if !api.models.is_empty() {
@@ -728,14 +778,21 @@ pub(super) fn render(
             .on_click(action(Action::Disconnect)),
         );
     }
-    if api.can_verify_image() {
+    if let Some(saved) = probe {
+        let label = tr("Test image input", "Проверить приём изображений");
         controls = controls.child(
-            option(
-                "api-answer-verify-image",
-                tr("Test image input", "Проверить приём изображений"),
-                false,
-            )
-            .on_click(action(Action::VerifyImage)),
+            option("api-answer-verify-image", label, false)
+                .when_some(accessibility, |button, frame| {
+                    let name = format!(
+                        "{label} · {} · {}. {disclosure}",
+                        saved.provider.label(),
+                        saved.model
+                    );
+                    button
+                        .relative()
+                        .child(frame.image_probe_marker(name, api.revision))
+                })
+                .on_click(action(Action::VerifyImage(api.revision))),
         );
     }
     body.child(controls)
@@ -768,6 +825,10 @@ fn status_text(status: &Status, language: MeetingLanguage) -> Option<&'static st
             "Sending a short test prompt…",
             "Отправляем короткий тестовый запрос…",
         ),
+        Status::TestingImage => tr(
+            "Testing image input with a synthetic picture…",
+            "Проверяем приём изображений с помощью тестовой картинки…",
+        ),
         Status::Saving(_) => tr("Saving settings…", "Сохраняем настройки…"),
         Status::DurabilityWarning => tr(
             "The selection changed. Disk confirmation was unavailable.",
@@ -787,6 +848,10 @@ fn status_text(status: &Status, language: MeetingLanguage) -> Option<&'static st
         Status::Error(Failure::Verification) => tr(
             "The test request failed. Check model access and API billing.",
             "Тестовый запрос не прошёл. Проверьте доступ к модели и оплату API.",
+        ),
+        Status::Error(Failure::PendingKey) => tr(
+            "Clear the new key to test the saved connection, or load models and save the new key first.",
+            "Очистите поле ключа для проверки сохранённого подключения или загрузите модели и сохраните новый ключ.",
         ),
         Status::Error(Failure::ImageVerification) => tr(
             "The saved model did not pass the image test.",
@@ -833,6 +898,30 @@ mod tests {
 
         fn delete(&self) -> Result<(), CredentialStoreError> {
             panic!("Publishing reused metadata must not remove a key")
+        }
+    }
+
+    #[test]
+    fn image_test_follows_the_saved_responses_route_and_stops_after_verification() {
+        for provider in [ApiAnswerProvider::OpenAi, ApiAnswerProvider::Xai] {
+            let saved = ApiAnswerSettings::new(provider, "exact-model".into());
+            let mut api = ApiAnswers::new(Some(saved.clone()));
+            let revision = api.revision;
+            assert_eq!(api.image_probe_target(revision), Some(&saved));
+            api.provider = ApiAnswerProvider::Anthropic;
+            assert!(api.image_probe_target(revision).is_none());
+            api.provider = provider;
+            api.models.push("new-model".into());
+            assert!(api.image_probe_target(revision).is_none());
+            api.reset_draft();
+            assert!(api.image_probe_target(revision).is_none());
+            assert_eq!(api.image_probe_target(api.revision), Some(&saved));
+            assert!(api
+                .saved
+                .as_mut()
+                .unwrap()
+                .record_image_input_verification());
+            assert!(api.image_probe_target(api.revision).is_none());
         }
     }
 

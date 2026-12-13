@@ -1,5 +1,7 @@
 # Packaging the Freely 0.2.0 Swift preview
 
+These instructions refer to revision `5e324d2`. Current packaging uses [Rust Desktop](../CONTRIBUTING.md).
+
 `script/package.sh --legacy-swift` builds the preview Release executable and stages `dist/Freely.app` with bundle identifier `local.freely.app`, version `0.2.0`, and build `2`. It checks the code signature, archives the bundle as `Freely-0.2.0-macOS-arm64.zip`, and writes a SHA-256 sidecar. Resources, the model manifest, icon and license notices are included. Speech weights are downloaded separately; Grok Build is an external prerequisite for subscription mode. [Freely 1.0.0 packaging](freely-1.0.0-release.md)
 
 The first-meeting check and final artifact verification are recorded in [first-meeting-ux.md](first-meeting-ux.md). The [current release](https://github.com/4wl2d/Freely/releases/tag/v0.2.0-preview) is a preview.

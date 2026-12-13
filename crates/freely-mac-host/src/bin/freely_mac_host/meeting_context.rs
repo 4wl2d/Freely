@@ -12,10 +12,11 @@ pub(super) fn save(
     };
 
     let selected = proposed.selected.ok_or(InvalidInstructions)?;
-    if proposed
-        .instructions
-        .iter()
-        .any(|instructions| instructions.len() > MeetingContextPreset::MAX_INSTRUCTIONS_BYTES)
+    if proposed.custom_profile_id.is_some()
+        || proposed
+            .instructions
+            .iter()
+            .any(|instructions| instructions.len() > MeetingContextPreset::MAX_INSTRUCTIONS_BYTES)
     {
         return Err(InvalidInstructions);
     }

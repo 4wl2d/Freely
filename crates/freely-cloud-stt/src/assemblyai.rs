@@ -3,7 +3,6 @@ use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
-use freely_core::{AudioDiscontinuity, DiscontinuityCause, TranscriptEvent};
 use freely_stt::{CloudSpeechError, SttError};
 use futures_util::{stream::SplitSink, stream::SplitStream, FutureExt, SinkExt, StreamExt};
 use std::{
@@ -44,7 +43,6 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const MIN_ROLLOVER_INTERVAL: Duration = Duration::from_secs(60);
 const SESSION_EXPIRED: u16 = 3008;
 const SESSION_RATE_LIMIT_REASON: &str = "Unauthorized Connection: Too many concurrent sessions";
 
@@ -248,7 +246,7 @@ impl AssemblyAiRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
-        let mut last_rollover: Option<time::Instant> = None;
+        let mut last_rollover = None;
         let mut expired_boundary: Option<f64> = None;
         while let Some(frame) = first_audio(&mut input).await {
             if !frame.timestamp.is_finite() {
@@ -261,14 +259,7 @@ impl AssemblyAiRecognizer {
             if let Some(boundary) = expired_boundary.take() {
                 // Only the next real frame can bound the interval omitted by the rollover.
                 output
-                    .publish(TranscriptEvent::Gap(AudioDiscontinuity {
-                        source: source.source,
-                        stream_epoch: source.stream_epoch,
-                        start_time: boundary,
-                        end_time: origin.max(boundary),
-                        cause: DiscontinuityCause::DecodingFailure,
-                        lost_duration: None,
-                    }))
+                    .publish(crate::decoding_gap(source, boundary, origin.max(boundary)))
                     .await?;
             }
             let socket = self.connect().await?;
@@ -289,12 +280,7 @@ impl AssemblyAiRecognizer {
                 ConnectionEnd::InputClosed => break,
                 ConnectionEnd::CaptureBoundary => {}
                 ConnectionEnd::SessionExpired { written_samples } => {
-                    let now = time::Instant::now();
-                    // A provider that immediately expires a new session must not cause a redial loop.
-                    if last_rollover.is_some_and(|last| now - last < MIN_ROLLOVER_INTERVAL) {
-                        return Err(CloudSpeechError::Disconnected.into());
-                    }
-                    last_rollover = Some(now);
+                    crate::record_rollover(&mut last_rollover)?;
                     expired_boundary =
                         Some((origin + written_samples as f64 / SAMPLE_RATE as f64).max(0.0));
                 }

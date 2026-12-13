@@ -3,11 +3,12 @@ use crate::windows_app::{Desktop, SetupWindow};
 use anyhow::Context as _;
 use freely_desktop::custom_answer::{
     commit_verified_custom_answer, disconnect_custom_answer as disconnect_saved_custom_answer,
-    verify_custom_answer, CustomAnswerCommit, DesktopCustomAnswerError, VerifiedCustomAnswer,
+    retire_displaced_credentials, verify_custom_answer, CustomAnswerCommit,
+    DesktopCustomAnswerError, VerifiedCustomAnswer,
 };
 use freely_llm::{
-    desktop_api_credential_store, desktop_custom_answer_credential_store, CredentialStoreError,
-    CredentialStoring, CustomAnswerConnection, InMemoryCredentialStore,
+    desktop_custom_answer_credential_store, CredentialStoreError, CredentialStoring,
+    CustomAnswerConnection, InMemoryCredentialStore,
 };
 use freely_storage::{
     CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings, DesktopSettings,
@@ -368,49 +369,6 @@ fn finish_custom_change(
             }
         }
     }
-}
-
-pub(in crate::windows_app) fn retire_displaced_credentials(
-    store: &DesktopSettingsStore,
-    retired_api: Option<freely_storage::ApiAnswerSettings>,
-    retired_custom: Option<CustomAnswerSettings>,
-) -> anyhow::Result<()> {
-    if retired_api.is_none() && retired_custom.is_none() {
-        return Ok(());
-    }
-    let _writer = store.open_writer()?;
-    let committed = store.read_existing()?;
-    let retired_api = retired_api.filter(|prior| {
-        committed
-            .api_answer
-            .as_ref()
-            .is_none_or(|current| !super::same_api_scope(current, prior))
-    });
-    let api_result = retired_api.map_or(Ok(()), |retired| {
-        desktop_api_credential_store(&retired).delete()
-    });
-    let custom_result = retired_custom.as_ref().map_or(Ok(()), |retired| {
-        retire_unreferenced_custom(&committed, retired)
-    });
-    api_result.and(custom_result)?;
-    Ok(())
-}
-
-pub(super) fn retire_unreferenced_custom(
-    committed: &DesktopSettings,
-    retired: &CustomAnswerSettings,
-) -> Result<(), CredentialStoreError> {
-    if committed
-        .custom_answer
-        .as_ref()
-        .is_some_and(|active| active.endpoint == retired.endpoint)
-    {
-        return Ok(());
-    }
-    if let Some(vault) = desktop_custom_answer_credential_store(&retired.endpoint) {
-        vault.delete()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

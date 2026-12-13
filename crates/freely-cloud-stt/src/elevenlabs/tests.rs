@@ -346,6 +346,103 @@ async fn capture_gap_retires_the_previous_socket_and_sends_only_fresh_audio() {
 }
 
 #[tokio::test]
+async fn delayed_final_on_expiry_leaves_the_unfinished_tail_visible_as_a_gap() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = Client::start(listener.local_addr().unwrap());
+    client.offer(0.25, OFFSET);
+    let mut socket = accept_scribe(&listener).await;
+    start_session(&mut socket, MODEL).await;
+    expect_pcm(&mut socket, 8_192).await;
+    for frame in 1..10 {
+        client.offer(0.25, OFFSET + f64::from(frame) * FRAME_DURATION);
+        expect_pcm(&mut socket, 8_192).await;
+    }
+
+    // A full second is on the wire before the first 200 ms is committed.
+    commit(&mut socket, 0.0, 0.2).await;
+    let Some(TranscriptEvent::Finalize(done)) = within(client.events.recv()).await else {
+        panic!("expected the delayed final");
+    };
+    assert!((done.end_time - OFFSET - 0.2).abs() < 1e-6);
+    partial(&mut socket, "Незавершённый фрагмент").await;
+    let Some(TranscriptEvent::Upsert(pending)) = within(client.events.recv()).await else {
+        panic!("expected the pending turn");
+    };
+    assert_eq!(pending.start_time, done.end_time);
+    send_event(
+        &mut socket,
+        json!({"message_type": "session_time_limit_exceeded"}),
+    )
+    .await;
+    expect_disconnected(&mut socket).await;
+    assert!(matches!(
+        within(client.events.recv()).await,
+        Some(TranscriptEvent::Retract { id, .. }) if id == pending.id
+    ));
+    let Some(TranscriptEvent::Gap(gap)) = within(client.events.recv()).await else {
+        panic!("expected the unfinished tail after the delayed final");
+    };
+    assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
+    assert_eq!(gap.start_time, done.end_time);
+    assert!((gap.end_time - OFFSET - 1.0).abs() < 1e-6);
+    client.pipeline.stop();
+    within(client.worker).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_time_limit_preserves_completed_text_and_reopens_for_new_pcm_only() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = Client::start(listener.local_addr().unwrap());
+    client.offer(0.25, OFFSET);
+    let mut first = accept_scribe(&listener).await;
+    start_session(&mut first, MODEL).await;
+    expect_pcm(&mut first, 8_192).await;
+    // The server commits the first turn but never supplies word timestamps.
+    send_event(
+        &mut first,
+        json!({"message_type": "committed_transcript", "text": "Первый фрагмент."}),
+    )
+    .await;
+    send_event(
+        &mut first,
+        json!({"message_type": "session_time_limit_exceeded"}),
+    )
+    .await;
+    expect_disconnected(&mut first).await;
+    let Some(TranscriptEvent::Finalize(done)) = within(client.events.recv()).await else {
+        panic!("expected the committed transcript before reopening");
+    };
+    assert_eq!(done.text, "Первый фрагмент.");
+    assert!(client.audio.is_accepting());
+    assert!(listener.accept().now_or_never().is_none());
+
+    let next = OFFSET + FRAME_DURATION;
+    client.offer(-0.5, next);
+    let mut second = accept_scribe(&listener).await;
+    start_session(&mut second, MODEL).await;
+    expect_pcm(&mut second, -16_384).await;
+    partial(&mut second, "Новый фрагмент").await;
+    let Some(TranscriptEvent::Upsert(fresh)) = within(client.events.recv()).await else {
+        panic!("expected text from the next connection");
+    };
+    assert!(fresh.sequence > done.sequence);
+    assert!((fresh.start_time - next).abs() < 1e-6);
+    send_event(
+        &mut second,
+        json!({"message_type": "session_time_limit_exceeded"}),
+    )
+    .await;
+    expect_disconnected(&mut second).await;
+    within(client.worker).await.unwrap();
+    assert_eq!(
+        client.pipeline.snapshot().cloud_failure,
+        Some(CloudSpeechError::Disconnected)
+    );
+    assert!(!client.audio.is_accepting());
+    assert!(listener.accept().now_or_never().is_none());
+}
+
+#[tokio::test]
 async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut client = Client::start(listener.local_addr().unwrap());

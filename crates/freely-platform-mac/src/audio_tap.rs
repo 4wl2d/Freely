@@ -197,7 +197,11 @@ fn matching_processes(
     is_descendant: impl Fn(i32) -> bool,
 ) -> Result<Vec<u32>, AudioTapError> {
     let identifier = target_bundle_id.trim().to_ascii_lowercase();
-    if target_pid <= 0 || target_pid == own_pid || identifier.is_empty() {
+    if target_pid <= 0
+        || target_pid == own_pid
+        || identifier.is_empty()
+        || crate::is_freely_bundle(&identifier)
+    {
         return Err(AudioTapError::TargetNotRunning);
     }
     let helper_prefix = format!("{identifier}.");
@@ -340,11 +344,20 @@ fn own_objects(processes: &[AudioProcessEntry]) -> Vec<u32> {
     let own_pid = std::process::id() as i32;
     let mut ids: Vec<_> = processes
         .iter()
-        .filter_map(|entry| (entry.pid == own_pid).then_some(entry.object_id))
+        .filter(|entry| entry.pid == own_pid || crate::is_freely_bundle(&entry.bundle_id))
+        .map(|entry| entry.object_id)
         .collect();
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+fn exclusions_cover_helpers(processes: &[AudioProcessEntry], excluded: &[u32]) -> bool {
+    // Hiding a panel may remove its object. A new helper outside the tap's
+    // exclusion list must stop this source until a fresh tap is authorized.
+    own_objects(processes)
+        .iter()
+        .all(|id| excluded.binary_search(id).is_ok())
 }
 
 /// RAII handle around a Core Audio Process Tap (`AudioHardwareCreateProcessTap`).
@@ -510,7 +523,9 @@ impl CoreAudioProcessTap {
                     )
                     .is_ok_and(|ids| ids == self.included_objects)
             }
-            CaptureScope::AllSystemAudio => own_objects(&processes) == self.excluded_objects,
+            CaptureScope::AllSystemAudio => {
+                exclusions_cover_helpers(&processes, &self.excluded_objects)
+            }
         }
     }
 }
@@ -558,6 +573,31 @@ fn read_tap_uid(tap_id: AudioObjectID) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_excludes_separate_freely_helpers_but_not_similar_application_names() {
+        let entries = [
+            (1, std::process::id() as i32, ""),
+            (2, 42, "local.freely.app.panel"),
+            (3, 43, "local.freely.rust-preview.session"),
+            (4, 44, "local.freely.app"),
+            (5, 45, "local.freely.application"),
+        ]
+        .map(|(object_id, pid, bundle_id)| AudioProcessEntry {
+            object_id,
+            pid,
+            bundle_id: bundle_id.into(),
+        });
+        let excluded = own_objects(&entries);
+        assert_eq!(excluded, [1, 2, 3, 4]);
+        assert!(exclusions_cover_helpers(&entries[2..], &excluded));
+        assert!(!exclusions_cover_helpers(&entries, &[1, 3, 4]));
+        assert!(matching_processes(&entries, 42, "local.freely.app.panel", 99, |_| false).is_err());
+        assert_eq!(
+            matching_processes(&entries, 45, "local.freely.application", 99, |_| false).unwrap(),
+            [5]
+        );
+    }
 
     #[test]
     fn scopes_to_selected_instance_and_its_matching_helpers() {

@@ -1,6 +1,7 @@
 use crate::whisper_models::WhisperModel;
 use crate::{
-    ModelInstallError, ModelInstaller, ModelManifest, SpeechEngine, SpeechHypothesis, SttError,
+    ModelInstallError, ModelInstaller, ModelManifest, SpeechDecodeIntent, SpeechEngine,
+    SpeechHypothesis, SttError,
 };
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -93,6 +94,15 @@ impl SpeechEngine for WhisperCppEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         check_cancel(cancel)?;
         if samples.is_empty()
             || samples.len() > MAXIMUM_WINDOW_SAMPLES
@@ -108,6 +118,11 @@ impl SpeechEngine for WhisperCppEngine {
         let started = Instant::now();
         let mut state = context.create_state().map_err(|_| inference_failed())?;
         let mut parameters = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        if intent == SpeechDecodeIntent::Partial {
+            // Skip temperature fallback on speculative windows. The next revision
+            // has more context and the final still uses whisper.cpp's full search.
+            parameters.set_temperature_inc(0.0);
+        }
         parameters.set_n_threads(
             std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(4))
                 as i32,

@@ -80,9 +80,7 @@ impl Event {
                 CloudSpeechError::Rejected
             }
             Self::InputError | Self::ChunkSizeExceeded => CloudSpeechError::InvalidAudio,
-            Self::SessionTimeLimitExceeded | Self::InsufficientAudioActivity => {
-                CloudSpeechError::Disconnected
-            }
+            Self::InsufficientAudioActivity => CloudSpeechError::Disconnected,
             other => return Ok(other),
         })
     }
@@ -200,9 +198,21 @@ impl Results {
         self.release_ready()
     }
 
-    pub(super) fn finish(&mut self) -> Vec<TranscriptEvent> {
+    pub(super) fn finish(&mut self, expired_at: Option<u64>) -> Vec<TranscriptEvent> {
         let mut events = self.expire_timestamps();
         events.extend(self.retract());
+        if let Some(sent_samples) = expired_at {
+            // A late timestamp can place the final well before the PCM cursor
+            // at receipt. Use the released turn's endpoint, capped by sent audio.
+            let sent = sent_samples as f64 / f64::from(SAMPLE_RATE);
+            if self.approximate_start < sent {
+                events.push(crate::decoding_gap(
+                    self.source,
+                    self.origin + self.approximate_start,
+                    self.origin + sent,
+                ));
+            }
+        }
         events
     }
 
@@ -221,7 +231,7 @@ impl Results {
             }) {
                 commit.segment.start_time = self.origin + range.start;
                 commit.segment.end_time = self.origin + range.end;
-                if self.commits.is_empty() && self.partial.is_none() {
+                if self.commits.is_empty() {
                     self.approximate_start = range.end;
                 }
                 self.last_native = Some(range);

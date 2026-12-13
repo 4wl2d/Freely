@@ -147,10 +147,32 @@ fn imported_file_remains_unchanged_and_invalid_inputs_are_rejected() {
         "# Experience\nNative Rust applications 👋"
     );
     assert_eq!(fs::read(&file).unwrap(), bytes);
+    let folder = dir.path().join("folder.md");
+    fs::create_dir(&folder).unwrap();
+    assert_eq!(
+        ProfileTextImporter::read(&folder),
+        Err(PreferencesError::UnsupportedImport)
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("other.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            ProfileTextImporter::read(&link),
+            Err(PreferencesError::UnsupportedImport)
+        );
+    }
+    let maximum = "я".repeat(65_536);
+    fs::write(&file, maximum.as_bytes()).unwrap();
+    assert_eq!(ProfileTextImporter::read(&file).unwrap(), maximum);
 
     for (data, expected) in [
         (vec![b'x'; 131_073], PreferencesError::ImportTooLarge),
         (vec![0xFF, 0xFE], PreferencesError::InvalidTextEncoding),
+        (
+            b"value\0binary".to_vec(),
+            PreferencesError::InvalidTextEncoding,
+        ),
         (b" \n".to_vec(), PreferencesError::EmptyImport),
     ] {
         fs::write(&file, &data).unwrap();

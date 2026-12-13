@@ -1,4 +1,6 @@
-# Native shortcuts and local preferences
+# Native shortcuts and local preferences in the Swift preview
+
+This record applies to the preview at `4f79b8f`. The [Desktop settings and shortcut model](freely-1.0.0-parity.md) uses separate files and credentials.
 
 `HotkeyController` is `@MainActor @Observable`. Construct one at the application composition root with an action callback, call `configure(preferences.shortcuts)` after loading/saving preferences, and keep it alive until app termination. Read `statuses[action]?.message` in Settings. Each of the ten `HotkeyAction` cases has a menu equivalent; registration failure must leave that menu action usable. Call `unregisterAll()` before termination. Reconfiguration removes old registrations and disables unresolved conflicts instead of silently assigning two actions to one key.
 

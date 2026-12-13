@@ -17,13 +17,20 @@ pub fn desktop_answer_factory(
         (Some(settings), None) => {
             let connection = LocalAnswerConnection::new(settings.profile, &settings.endpoint, None);
             let config = LocalAnswerConfiguration::new(settings.model);
-            Arc::new(move |_, budget, _| match &connection {
-                Ok(connection) => Arc::new(connection.provider(config.clone(), budget)),
+            Arc::new(move |ai, budget, _| match &connection {
+                Ok(connection) => {
+                    let mut limits = config.clone();
+                    limits.normal_output_tokens =
+                        limits.normal_output_tokens.min(ai.normal_output_tokens);
+                    limits.detailed_output_tokens =
+                        limits.detailed_output_tokens.min(ai.detailed_output_tokens);
+                    Arc::new(connection.provider(limits, budget))
+                }
                 Err(error) => Arc::new(UnavailableAnswer(error.clone().into())),
             })
         }
         (None, Some((connection, model))) => {
-            Arc::new(move |_, budget, _| connection.answer_provider(&model, budget))
+            Arc::new(move |ai, budget, _| connection.meeting_provider(&model, budget, ai))
         }
         _ => Arc::new(|_, _, _| Arc::new(UnavailableAnswer(LlmError::NoAnswerConnection))),
     }

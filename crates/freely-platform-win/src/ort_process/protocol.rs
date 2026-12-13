@@ -144,15 +144,13 @@ fn read_requests(
     requests: &mpsc::SyncSender<DecodeJob>,
     active: &ActiveDecode,
     max_pcm_bytes: usize,
-    accept_partial: bool,
 ) -> io::Result<()> {
     let mut last_id = 0;
     loop {
         let header = read_header(&mut reader, max_pcm_bytes)?;
         match header.kind {
             DECODE | DECODE_PARTIAL
-                if (header.kind == DECODE || accept_partial)
-                    && header.id > last_id
+                if header.id > last_id
                     && header.length != 0
                     && header.length.is_multiple_of(size_of::<f32>()) =>
             {
@@ -194,7 +192,6 @@ pub(super) fn serve(
     mut writer: impl Write,
     engine: &dyn SpeechEngine,
     max_samples: usize,
-    accept_partial: bool,
 ) -> Result<(), SttError> {
     // The parent sends START only after assigning this process to its kill-on-close job.
     let start = read_header(&mut reader, 0)?;
@@ -218,7 +215,7 @@ pub(super) fn serve(
     let control = thread::Builder::new()
         .name("freely-speech-control".into())
         .spawn(move || {
-            let result = read_requests(reader, &send, &receiving, max_pcm_bytes, accept_partial);
+            let result = read_requests(reader, &send, &receiving, max_pcm_bytes);
             if let Some((_, cancel)) = receiving.lock().as_ref() {
                 cancel.store(true, Ordering::Release);
             }
@@ -267,32 +264,20 @@ mod tests {
         write_header(&mut bytes, DECODE, 1, ort_pcm_bytes + size_of::<f32>()).unwrap();
         let (send, _receive) = mpsc::sync_channel(1);
         let active = ActiveDecode::default();
-        let error =
-            read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes, false).unwrap_err();
+        let error = read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(active.lock().is_none());
     }
 
     #[test]
-    fn partial_decode_rejects_disabled_mode_oversized_and_unaligned_pcm() {
+    fn partial_decode_rejects_empty_oversized_and_unaligned_pcm() {
         let ort_pcm_bytes = MAX_MODEL_SAMPLES * size_of::<f32>();
-        for (length, accept_partial) in [
-            (size_of::<f32>(), false),
-            (ort_pcm_bytes + size_of::<f32>(), true),
-            (size_of::<f32>() - 1, true),
-        ] {
+        for length in [0, ort_pcm_bytes + size_of::<f32>(), size_of::<f32>() - 1] {
             let mut bytes = Vec::new();
             write_header(&mut bytes, DECODE_PARTIAL, 1, length).unwrap();
             let (send, _receive) = mpsc::sync_channel(1);
             let active = ActiveDecode::default();
-            let error = read_requests(
-                bytes.as_slice(),
-                &send,
-                &active,
-                ort_pcm_bytes,
-                accept_partial,
-            )
-            .unwrap_err();
+            let error = read_requests(bytes.as_slice(), &send, &active, ort_pcm_bytes).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(active.lock().is_none());
         }

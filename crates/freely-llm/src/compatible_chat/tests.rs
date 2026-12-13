@@ -176,6 +176,49 @@ async fn custom_verification_uses_the_exact_base_key_model_and_synthetic_text() 
 }
 
 #[tokio::test]
+async fn custom_answer_caps_apply_per_request_without_raising_the_service_limit() {
+    within(async {
+        let listener = listen().await;
+        let endpoint = CustomAnswerEndpoint::new(
+            &format!("http://{}/v1", listener.local_addr().unwrap()),
+            CustomAnswerAuth::None,
+        )
+        .unwrap();
+        let connection = CustomAnswerConnection::new(&endpoint, None).unwrap();
+        let saved = CustomAnswerSettings::new(endpoint, MODEL.into()).unwrap();
+        let ai = freely_storage::AiPreferences {
+            normal_output_tokens: 128,
+            detailed_output_tokens: 2_048,
+            ..Default::default()
+        };
+        let provider = connection
+            .meeting_provider(&saved, Arc::default(), &ai)
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for expected in [128, 1_024] {
+                let (mut socket, body) =
+                    accept_auth(&listener, "POST", "/v1/chat/completions", None).await;
+                assert_eq!(body["max_tokens"], expected);
+                let reply = frame(json!({
+                    "model": MODEL,
+                    "choices": [{"index":0, "delta":{"content":VISIBLE}, "finish_reason":"stop"}],
+                })) + DONE;
+                send_sse(&mut socket, &reply, reply.len()).await;
+            }
+        });
+        for detailed in [false, true] {
+            let mut question = request();
+            question.detailed = detailed;
+            collect(provider.stream(question).await)
+                .await
+                .assert_completed(VISIBLE);
+        }
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn custom_no_auth_stream_rejects_a_different_model_before_emitting_its_text() {
     within(async {
         let listener = listen().await;

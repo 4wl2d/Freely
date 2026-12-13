@@ -1,6 +1,6 @@
 use block2::RcBlock;
 use freely_app::{AudioCaptureBackend, SystemAudioSelection};
-use freely_audio::{AudioCaptureError, AudioIngress};
+use freely_audio::{ingress::AudioAdmission, AudioCaptureError, AudioIngress};
 use freely_platform_mac::audio_capture::{
     list_audio_applications, microphone_authorization_status, CoreAudioInputStream,
 };
@@ -10,6 +10,7 @@ use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAud
 use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 
@@ -43,11 +44,13 @@ impl AudioCaptureBackend for NativeCapture {
         ingress: Arc<AudioIngress>,
     ) -> Pin<Box<dyn Future<Output = CaptureResult> + Send + '_>> {
         Box::pin(async move {
+            if !ingress.is_accepting() {
+                return Err(AudioCaptureError::Configuration(
+                    "Capture was stopped.".into(),
+                ));
+            }
             let operation = Arc::new(self.authorization.begin()?);
             authorize_microphone(self.stopping.clone(), operation.clone()).await?;
-            if !ingress.is_accepting() {
-                return Err(AudioCaptureError::Denied);
-            }
             let stream = tokio::task::spawn_blocking(move || {
                 let _operation = operation;
                 autoreleasepool(|_| {
@@ -92,11 +95,6 @@ impl AudioCaptureBackend for NativeCapture {
                             }
                         }
                     };
-                    if !ingress.is_accepting() {
-                        return Err(AudioCaptureError::Configuration(
-                            "Capture was stopped.".into(),
-                        ));
-                    }
                     CoreAudioInputStream::start_process_tap(scope, ingress)
                 })
             })
@@ -126,6 +124,7 @@ async fn stop_stream(slot: &Mutex<Option<CoreAudioInputStream>>) {
 #[derive(Default)]
 pub(super) struct AudioAuthorization {
     state: Mutex<AuthorizationState>,
+    cloud_speech_revoked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -136,6 +135,15 @@ struct AuthorizationState {
 }
 
 impl AudioAuthorization {
+    pub(super) fn cloud_speech_admission(self: &Arc<Self>) -> AudioAdmission {
+        let authorization = self.clone();
+        Arc::new(move || !authorization.cloud_speech_revoked.load(Ordering::Acquire))
+    }
+
+    pub(super) fn revoke_cloud_speech(&self) {
+        self.cloud_speech_revoked.store(true, Ordering::Release);
+    }
+
     pub(super) fn set_suppressed(&self, suppressed: bool) {
         self.state.lock().suppressed = suppressed;
     }
@@ -145,6 +153,7 @@ impl AudioAuthorization {
     }
 
     pub(super) fn disconnect(&self) {
+        self.revoke_cloud_speech();
         self.state.lock().disconnected = true;
     }
 

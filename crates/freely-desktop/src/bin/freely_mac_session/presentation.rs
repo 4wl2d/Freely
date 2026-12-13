@@ -218,8 +218,17 @@ impl<'a> PresentationSession<'a> {
                 self.stop_output();
                 Some(target.reply(Ok(PresentationData::Accepted)))
             }
-            PresentationAction::ApproveAnswer { answer_id } => {
-                let result = self.approve_answer(coordinator, published, &target, &answer_id);
+            PresentationAction::ApproveAnswer {
+                output_revision,
+                answer_id,
+            } => {
+                let result = self.approve_answer(
+                    coordinator,
+                    published,
+                    &target,
+                    output_revision,
+                    &answer_id,
+                );
                 Some(target.reply(result))
             }
             PresentationAction::ClearAnswer => {
@@ -282,6 +291,7 @@ impl<'a> PresentationSession<'a> {
             ScreenCaptureSelection {
                 id,
                 display_crop: None,
+                reviewed_geometry: None,
             },
             visibility_revision,
         );
@@ -293,15 +303,18 @@ impl<'a> PresentationSession<'a> {
         coordinator: &SessionCoordinator,
         published: &SessionSnapshot,
         target: &RequestTarget,
+        output_revision: u64,
         answer_id: &str,
     ) -> Result<PresentationData, PresentationFailure> {
         let reviewed = published.presentation.as_ref().is_some_and(|status| {
             status.session_id == target.session_id
+                && status.output_revision == output_revision
                 && status.phase == PresentationPhase::Live
                 && status.current_answer_id.as_deref() == Some(answer_id)
         });
         let native = *self.bridge.native.borrow();
         if !reviewed
+            || native.revision != output_revision
             || native.phase != PresentationPhase::Live
             || self.published_revision != Some(native.revision)
         {
@@ -458,6 +471,7 @@ impl<'a> PresentationSession<'a> {
         };
         PresentationStatus {
             session_id,
+            output_revision: intent.revision,
             phase,
             source: self.selected.clone(),
             current_answer_id: answer

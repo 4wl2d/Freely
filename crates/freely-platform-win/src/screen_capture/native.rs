@@ -81,7 +81,7 @@ impl CaptureAdmission {
 
     fn reserve(&'static self) -> Result<WorkerLease, ScreenCaptureError> {
         self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 if state < WORKER_COUNT_MASK {
                     Some(state + 1)
                 } else {

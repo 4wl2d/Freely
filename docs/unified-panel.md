@@ -1,4 +1,6 @@
-# Freely panel and presentation
+# Freely panel and presentation in the Swift preview
+
+This page describes the original interaction reference at `4f79b8f`. See [Desktop parity](freely-1.0.0-parity.md) for the current GPUI controls, platform differences and checks.
 
 The interface is in English. Set the response language in **Settings → Answers**.
 

@@ -16,13 +16,3 @@ command = "./script/build_and_run.sh --verify"
 name = "Test Rust"
 icon = "run"
 command = "./script/test.sh"
-
-[[actions]]
-name = "Swift preview background tests"
-icon = "run"
-command = "./script/harness.py start"
-
-[[actions]]
-name = "Stop Swift preview tests"
-icon = "run"
-command = "./script/harness.py stop"

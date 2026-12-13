@@ -156,6 +156,17 @@ impl Default for ContextConfiguration {
     }
 }
 
+impl ContextConfiguration {
+    /// Maximum selected input with the requested completion and framing reserves.
+    pub fn input_ceiling(&self, output_reserve: usize) -> usize {
+        let model_cap = self
+            .model_context_limit
+            .saturating_sub(output_reserve)
+            .saturating_sub(500);
+        16_000usize.min(self.maximum_input_tokens).min(model_cap)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContextTask {
     #[default]
@@ -316,13 +327,7 @@ impl ContextBuilder {
             configuration.answer_style.raw_value(),
         );
 
-        let model_cap = configuration
-            .model_context_limit
-            .saturating_sub(configuration.output_reserve)
-            .saturating_sub(500);
-        let ceiling = 16_000usize
-            .min(configuration.maximum_input_tokens)
-            .min(model_cap);
+        let ceiling = configuration.input_ceiling(configuration.output_reserve);
 
         let mut body = String::new();
         let mut provenance: Vec<ContextProvenance> = Vec::new();

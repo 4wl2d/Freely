@@ -76,6 +76,7 @@ enum Command {
     Start {
         revision: [u8; 32],
         speech: SpeechStart,
+        transcription_only: bool,
         revoke_handle: Option<u64>,
         context: MeetingContext,
         grok_workspace: Option<Uuid>,
@@ -87,9 +88,16 @@ enum Command {
     TogglePause {
         was_paused: bool,
         requested_at: Option<u64>,
+        interruption_revision: u64,
     },
-    ResumeMicrophone,
-    ResumeSystemAudio,
+    ToggleSource {
+        source: AudioSource,
+        was_paused: bool,
+        requested_at: Option<u64>,
+        interruption_revision: u64,
+    },
+    ResumeMicrophone(u64),
+    ResumeSystemAudio(u64),
     QuickAction {
         #[serde(with = "WireQuickAction")]
         action: QuickAction,
@@ -102,6 +110,10 @@ enum Command {
     },
     RetryAnswer {
         generation: GenerationId,
+    },
+    EditAnswer {
+        generation: GenerationId,
+        edit: freely_app::AnswerEdit,
     },
     VisualQuestion(VisualQuestion),
     EnableAutomatic(AutomaticGrant),
@@ -231,11 +243,17 @@ impl IsolatedMeeting {
         revision: [u8; 32],
         speech: SpeechStart,
         context: MeetingContext,
+        transcription_only: bool,
         grok_build: bool,
         plan: Option<DesktopChatGptSession>,
         runtime: &Handle,
     ) -> Result<Self> {
         validate_context(&context)?;
+        ensure!(
+            !transcription_only || (!grok_build && plan.is_none()),
+            "Transcription-only meetings cannot open a plan."
+        );
+        let admission = Meeting::prepare_capture()?;
         let (commands, incoming) = mpsc::channel(COMMAND_QUEUE);
         let (visual_commands, visual_incoming) = mpsc::channel(1);
         let visual = Arc::new(VisualOwner::default());
@@ -276,6 +294,8 @@ impl IsolatedMeeting {
                     revision,
                     speech,
                     context,
+                    transcription_only,
+                    admission,
                 },
                 workspace,
                 plan,
@@ -344,20 +364,41 @@ impl IsolatedMeeting {
         self.diagnostics.cancel_request(request_id);
     }
 
-    pub(super) fn toggle_pause(&self, was_paused: bool, requested_at: Option<u64>) {
+    pub(super) fn toggle_pause(
+        &self,
+        was_paused: bool,
+        requested_at: Option<u64>,
+        interruption_revision: u64,
+    ) {
         if !was_paused {
             self.revoke_screen();
         }
         self.queue(Command::TogglePause {
             was_paused,
             requested_at,
+            interruption_revision,
         });
     }
 
-    pub(super) fn resume_failed_source(&self, source: AudioSource) {
+    pub(super) fn toggle_source(
+        &self,
+        source: AudioSource,
+        was_paused: bool,
+        requested_at: Option<u64>,
+        interruption_revision: u64,
+    ) {
+        self.queue(Command::ToggleSource {
+            source,
+            was_paused,
+            requested_at,
+            interruption_revision,
+        });
+    }
+
+    pub(super) fn resume_failed_source(&self, source: AudioSource, interruption_revision: u64) {
         self.queue(match source {
-            AudioSource::LocalUser => Command::ResumeMicrophone,
-            AudioSource::SystemAudio => Command::ResumeSystemAudio,
+            AudioSource::LocalUser => Command::ResumeMicrophone(interruption_revision),
+            AudioSource::SystemAudio => Command::ResumeSystemAudio(interruption_revision),
         });
     }
 
@@ -405,6 +446,10 @@ impl IsolatedMeeting {
 
     pub(super) fn retry_answer(&self, generation: GenerationId) {
         self.queue(Command::RetryAnswer { generation });
+    }
+
+    pub(super) fn edit_answer(&self, generation: GenerationId, edit: freely_app::AnswerEdit) {
+        self.queue(Command::EditAnswer { generation, edit });
     }
 
     pub(super) fn can_retry_screen(&self, generation: GenerationId) -> bool {
@@ -557,7 +602,9 @@ fn stop_deadline(event: Option<&RevocationEvent>) -> Instant {
 struct StartSettings {
     revision: [u8; 32],
     speech: SpeechStart,
+    transcription_only: bool,
     context: MeetingContext,
+    admission: freely_desktop::windows_session::CaptureAdmission,
 }
 
 async fn supervise(
@@ -804,9 +851,12 @@ async fn run_owned(
         .map_err(|_| PreparationFailure::AnswerConnection)?;
     let uses_plan = listener.is_some();
     let cloud = matches!(start.speech, SpeechStart::ConfirmedCloud { .. });
+    let admission = start.admission;
+    admission.check()?;
     let start = Command::Start {
         revision: start.revision,
         speech: start.speech,
+        transcription_only: start.transcription_only,
         revoke_handle,
         context: start.context,
         grok_workspace,
@@ -866,6 +916,7 @@ async fn run_owned(
                 return Err(anyhow!("Cloud audio admission was revoked."));
             }
             admitted = async {
+                admission.check()?;
                 if let Some(plan) = &plan {
                     if !plan.begin()? {
                         return Ok(false);
@@ -885,6 +936,8 @@ async fn run_owned(
     } else {
         send_command(&mut writer, start).await?;
     }
+    // The session process keeps its own watch until End.
+    drop(admission);
     let end_sent = AtomicBool::new(false);
     let revoke_requested = revoking.clone();
     let end_requested = ending.clone();
@@ -1144,6 +1197,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         let Some(Command::Start {
             revision,
             speech,
+            transcription_only,
             revoke_handle,
             context,
             grok_workspace,
@@ -1154,6 +1208,9 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         };
         validate_context(&context)?;
 
+        // Provider setup can take several seconds. Invalidate the pending
+        // Start even if the user has already unlocked by the time it returns.
+        let admission = Meeting::prepare_capture()?;
         let directory = DesktopSettingsStore::default_directory()?;
         let store = DesktopSettingsStore::new(&directory);
         // Pin the persisted revision and all credential reads under the
@@ -1174,7 +1231,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 ))
             }
         };
-        let (lock, mut settings) = match read_start_settings(&store, revision) {
+        let (lock, settings) = match read_start_settings(&store, revision) {
             Ok(snapshot) => snapshot,
             Err(failure) => {
                 send_preparation_failure(&mut writer, failure).await?;
@@ -1183,6 +1240,7 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
         };
         let mut settings_lock = Some(lock);
         speech.validate(&settings, &revision)?;
+        let mut settings = super::meeting_settings(settings, transcription_only);
         ensure!(
             settings.grok_build_answer.is_some() == grok_workspace.is_some(),
             "The Grok Build workspace did not match the selected answer connection."
@@ -1277,7 +1335,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
             // Neither capture nor streaming starts before this second command.
             await_admission(&mut reader, &mut writer, Some(&event)).await?;
             drop(settings_lock);
-            Meeting::start_cloud(
+            Meeting::start_cloud_prepared(
+                admission,
                 capture,
                 settings.preferences,
                 answers,
@@ -1299,7 +1358,8 @@ pub(in crate::windows_app) fn run_child(args: impl Iterator<Item = OsString>) ->
                 &std::env::current_exe()?,
                 &settings.preferences.audio.speech_language,
             )?;
-            Meeting::start(
+            Meeting::start_prepared(
+                admission,
                 capture,
                 engine,
                 settings.preferences,
@@ -1346,7 +1406,8 @@ fn prepare_answers(
         Ok(MeetingAnswers::pinned_api(api))
     } else if let Some(custom) = &settings.custom_answer {
         settings.preferences.ai.automatic_answers = false;
-        MeetingAnswers::custom(custom).map_err(|_| PreparationFailure::AnswerConnection)
+        MeetingAnswers::custom(custom, &settings.preferences.ai)
+            .map_err(|_| PreparationFailure::AnswerConnection)
     } else {
         Ok(MeetingAnswers::Desktop {
             local: settings.local_answer.take(),
@@ -1424,6 +1485,7 @@ async fn run_meeting(
                 Some(Command::TogglePause {
                     was_paused,
                     requested_at,
+                    interruption_revision,
                 }) => {
                     if !was_paused {
                         let was_visual = active_visual.take().is_some();
@@ -1432,13 +1494,32 @@ async fn run_meeting(
                             meeting.revoke_screen(handle);
                         }
                     }
-                    meeting.pause_or_resume(handle, was_paused, requested_at);
+                    meeting.pause_or_resume(
+                        handle,
+                        was_paused,
+                        requested_at,
+                        interruption_revision,
+                    );
                 }
-                Some(Command::ResumeMicrophone) => {
-                    meeting.resume_failed_source(AudioSource::LocalUser, handle);
+                Some(Command::ToggleSource {
+                    source,
+                    was_paused,
+                    requested_at,
+                    interruption_revision,
+                }) => {
+                    meeting.pause_or_resume_source(
+                        source,
+                        was_paused,
+                        requested_at,
+                        interruption_revision,
+                        handle,
+                    );
                 }
-                Some(Command::ResumeSystemAudio) => {
-                    meeting.resume_failed_source(AudioSource::SystemAudio, handle);
+                Some(Command::ResumeMicrophone(revision)) => {
+                    meeting.resume_failed_source(AudioSource::LocalUser, revision, handle);
+                }
+                Some(Command::ResumeSystemAudio(revision)) => {
+                    meeting.resume_failed_source(AudioSource::SystemAudio, revision, handle);
                 }
                 Some(Command::RevokeCloudSpeech) if revocation.is_some() => {
                     revoked = true;
@@ -1456,7 +1537,10 @@ async fn run_meeting(
                 Some(Command::RetryAnswer { generation }) if has_answers => {
                     meeting.retry_text_answer(generation, handle);
                 }
-                Some(Command::VisualQuestion(request)) => {
+                Some(Command::EditAnswer { generation, edit }) if has_answers => {
+                    meeting.edit_answer(generation, edit, handle);
+                }
+                Some(Command::VisualQuestion(request)) if has_answers => {
                     let id = request.id;
                     let was_visual = active_visual.take().is_some();
                     let was_automatic = automatic.take().is_some();
@@ -1473,7 +1557,7 @@ async fn run_meeting(
                         })
                         .await?;
                 }
-                Some(Command::EnableAutomatic(grant)) => {
+                Some(Command::EnableAutomatic(grant)) if has_answers => {
                     let id = grant.grant;
                     let was_visual = active_visual.take().is_some();
                     let was_automatic = automatic.take().is_some();
@@ -1493,7 +1577,7 @@ async fn run_meeting(
                         automatic.activate_forwarding(visual_receipts.clone());
                     }
                 }
-                Some(Command::AutomaticResult(result)) => {
+                Some(Command::AutomaticResult(result)) if has_answers => {
                     ChildAutomatic::receive_result(automatic.as_ref(), &mut reader, result).await?;
                 }
                 Some(Command::ReadDiagnostics {
@@ -1615,7 +1699,12 @@ async fn receive_control(
     let command = read_frame(reader, COMMAND_BYTES).await?;
     if matches!(
         command,
-        Some(Command::TogglePause { .. } | Command::ResumeMicrophone | Command::ResumeSystemAudio)
+        Some(
+            Command::TogglePause { .. }
+                | Command::ToggleSource { .. }
+                | Command::ResumeMicrophone(_)
+                | Command::ResumeSystemAudio(_)
+        )
     ) && revocation.is_some_and(RevocationEvent::is_signalled)
     {
         return Ok(Some(Command::RevokeCloudSpeech));
@@ -1882,19 +1971,33 @@ mod tests {
             Command::TogglePause {
                 was_paused: true,
                 requested_at: Some(10),
+                interruption_revision: 1,
             },
         )
         .await
         .unwrap();
-        send_command(&mut owner, Command::ResumeMicrophone)
+        for source in AudioSource::ALL {
+            send_command(
+                &mut owner,
+                Command::ToggleSource {
+                    source,
+                    was_paused: true,
+                    requested_at: Some(11),
+                    interruption_revision: 1,
+                },
+            )
             .await
             .unwrap();
-        send_command(&mut owner, Command::ResumeSystemAudio)
+        }
+        send_command(&mut owner, Command::ResumeMicrophone(1))
+            .await
+            .unwrap();
+        send_command(&mut owner, Command::ResumeSystemAudio(1))
             .await
             .unwrap();
         send_command(&mut owner, Command::End).await.unwrap();
         event.signal().unwrap();
-        for _ in 0..3 {
+        for _ in 0..5 {
             assert!(matches!(
                 receive_control(&mut child, Some(&event)).await.unwrap(),
                 Some(Command::RevokeCloudSpeech)
@@ -2023,6 +2126,73 @@ mod tests {
             prepare_answers(&mut settings),
             Err(PreparationFailure::AnswerConnection)
         ));
+        let mut speech_only = super::super::meeting_settings(settings, true);
+        assert!(speech_only.chatgpt_answer.is_none());
+        assert!(!prepare_answers(&mut speech_only).unwrap().has_answers());
+    }
+
+    #[test]
+    fn transcription_only_drops_saved_answers_but_keeps_the_exact_speech_grant() {
+        use crate::windows_app::speech_setup::SpeechConsent;
+        use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+
+        let mut saved = DesktopSettings::default();
+        saved.api_answer = Some(ApiAnswerSettings::new(
+            ApiAnswerProvider::OpenAi,
+            "fixture-model".into(),
+        ));
+        saved.approve_automatic_answers(true).unwrap();
+        let cloud = CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "nova-3".into(),
+        );
+        saved.cloud_speech = Some(cloud.clone());
+        let revision = [7; 32];
+        let consent = SpeechConsent {
+            settings: cloud,
+            audio: saved.preferences.audio.clone(),
+        };
+        let approved = SpeechStart::approve(&consent, &revision).unwrap();
+        let mut meeting = super::super::meeting_settings(saved.clone(), true);
+        assert!(meeting.api_answer.is_none());
+        assert!(!meeting.preferences.ai.automatic_answers);
+        assert!(!meeting.preferences.ai.local_speech_triggers_answers);
+        assert!(!prepare_answers(&mut meeting).unwrap().has_answers());
+        assert!(SpeechStart::Local.validate(&meeting, &revision).is_err());
+        assert!(approved.validate(&meeting, &revision).is_ok());
+        assert!(approved.validate(&meeting, &[8; 32]).is_err());
+
+        let next = super::super::meeting_settings(saved.clone(), false);
+        assert_eq!(next, saved);
+        assert!(next.preferences.ai.automatic_answers);
+        assert!(next.api_answer.is_some());
+    }
+
+    #[test]
+    fn owned_start_requires_the_panels_explicit_answer_choice() {
+        let start = Command::Start {
+            revision: [11; 32],
+            speech: SpeechStart::Local,
+            transcription_only: true,
+            revoke_handle: None,
+            context: MeetingContext::default(),
+            grok_workspace: None,
+            plan_nonce: None,
+        };
+        let mut wire = serde_json::to_value(start).unwrap();
+        assert!(matches!(
+            serde_json::from_value::<Command>(wire.clone()).unwrap(),
+            Command::Start {
+                transcription_only: true,
+                ..
+            }
+        ));
+        wire["start"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transcription_only");
+        assert!(serde_json::from_value::<Command>(wire).is_err());
     }
 
     #[tokio::test]
@@ -2039,6 +2209,7 @@ mod tests {
                 &mut owner,
                 Command::Start {
                     revision: [255; 32],
+                    transcription_only: false,
                     speech: SpeechStart::ConfirmedCloud {
                         consent_digest: [255; 32],
                     },
@@ -2127,27 +2298,65 @@ mod tests {
             .unwrap();
         assert!(matches!(retry, Some(Command::RetryAnswer { generation: id }) if id == generation));
 
-        send_command(&mut sender, Command::ResumeMicrophone)
+        for edit in [
+            freely_app::AnswerEdit::Freeze,
+            freely_app::AnswerEdit::Unfreeze,
+            freely_app::AnswerEdit::Detailed,
+            freely_app::AnswerEdit::Clear,
+        ] {
+            send_command(&mut sender, Command::EditAnswer { generation, edit })
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive_control(&mut receiver, None).await.unwrap(),
+                Some(Command::EditAnswer { generation: id, edit: received })
+                    if id == generation && received == edit
+            ));
+        }
+
+        for source in AudioSource::ALL {
+            send_command(
+                &mut sender,
+                Command::ToggleSource {
+                    source,
+                    was_paused: true,
+                    requested_at: Some(14),
+                    interruption_revision: 3,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                receive_control(&mut receiver, None).await.unwrap(),
+                Some(Command::ToggleSource {
+                    source: received,
+                    was_paused: true,
+                    requested_at: Some(14),
+                    interruption_revision: 3,
+                }) if source == received
+            ));
+        }
+        send_command(&mut sender, Command::ResumeMicrophone(3))
             .await
             .unwrap();
         assert!(matches!(
             read_frame::<Command>(&mut receiver, COMMAND_BYTES)
                 .await
                 .unwrap(),
-            Some(Command::ResumeMicrophone)
+            Some(Command::ResumeMicrophone(3))
         ));
         assert_eq!(
-            serde_json::to_value(Command::ResumeMicrophone).unwrap(),
-            "resume_microphone"
+            serde_json::to_value(Command::ResumeMicrophone(3)).unwrap(),
+            serde_json::json!({"resume_microphone": 3})
         );
-        send_command(&mut sender, Command::ResumeSystemAudio)
+        send_command(&mut sender, Command::ResumeSystemAudio(4))
             .await
             .unwrap();
         assert!(matches!(
             read_frame::<Command>(&mut receiver, COMMAND_BYTES)
                 .await
                 .unwrap(),
-            Some(Command::ResumeSystemAudio)
+            Some(Command::ResumeSystemAudio(4))
         ));
     }
 }

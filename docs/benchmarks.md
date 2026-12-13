@@ -4,6 +4,8 @@ Machine: Apple M5 Max, 18-core CPU, 128 GiB; macOS 26.6.2 (25G83), arm64. Stable
 
 ## Domain replay
 
+Run `./script/benchmark.sh --core` to replay four hours of transcript events through the Rust domain logic at accelerated speed. The script writes a new report under `Benchmarks/results/local/`. For paced synthetic audio, use `./script/benchmark.sh --soak 120 --corpus-dir "$corpus"` for a short diagnostic. Omit the duration to run the full Core ML memory comparison. Both use the verified Desktop model. The original Swift results below provide a historical baseline.
+
 `Benchmarks/results/core-replay-4h.json` contains 14,400 events representing 4 h of conversation, 240/240 expected questions and 100 rejected stale callbacks. Actual replay time was 130.91 s; this is explicitly accelerated and contains no native audio/model/network processing.
 
 | Metric | p50 | p95 |
@@ -17,6 +19,14 @@ Maximum retained state: 601 segments, 43,230 transcript bytes, 20 questions, 5,4
 A retained baseline records context construction around 220/235 ms before the ranking optimization. The old sort comparator repeatedly normalized each turn; the final code scores each turn once. Valid assertions were preserved. See [core evidence](core-evidence.md) for the method and exact commands.
 
 ## Rust Core ML memory measurement
+
+**December 12, 2026.** The [post-fix four-hour comparison](../Benchmarks/results/macos-parakeet-paced-4h-20261212.json) passed all fixture and independent checks. The host and worker processed 724,500 paced frames per source without drops, gaps or worker incidents. The 2,898 observations showed median combined RSS rising from 113.59 to 116.19 MiB, or 2.28% against the 5% limit. Both source queues peaked at 0.18 seconds. Teardown took 31.41 ms, and post-stop RSS was 19.72 MiB. The kernel observer confirmed both exits. This was a headless synthetic run alongside other development activity. The installed-client scenario with real capture still needs verification.
+
+The post-fix 120-second diagnostic delivered all 6,000 frames per source with zero drops, gaps or worker incidents. It measured 114.59 MiB peak combined RSS, 19.13 MiB after Stop and 30.52 ms teardown. The same release-profile executable was used for the long comparison. [Executable and report digests](../Benchmarks/results/macos-migration-fixtures-20261212.json)
+
+The December 12 replay with provisional silence exposed a worker transfer failure during concurrent compilation. At 12.717 seconds the meeting-audio lane reported a decoding gap. The next five-second observation recorded one request-write timeout and a replacement worker. That trial failed the no-loss and same-worker requirements and was stopped. A controlled 320 ms interruption while transferring a full window reproduced the failure. The transport now allows up to one second for the PCM transfer within the existing decode deadline. An actual deadline failure permits one recovery on fresh audio after the previous child is reaped. Neither the ingress cap nor the release thresholds changed.
+
+Two December 12 short runs used the same two synthetic tracks and the release-profile Core ML worker. Each delivered 6,000 frames per track in 120 seconds with no loss or gaps. Post-stop RSS was 19.25 MiB at baseline and 19.45 MiB with bounded draft recovery, below the 25 MiB diagnostic threshold. Teardown took 28.33 and 24.72 ms respectively. Other builds and inference jobs were active, so these runs do not isolate the impact of each edit. [Short-run and native Preview measurements](../Benchmarks/results/macos-migration-fixtures-20261212.json)
 
 The November 22 Rust headless soak processed 720,000 paced frames per source without drops or gaps. The worker exited and teardown took 37.14 ms. A single 30-second sampled RSS of 109.17 MiB and a pre-stop sample of 122.77 MiB gave 12.45% growth. The old result's pass flag covered frame delivery, teardown and memory ceilings. It did not include a growth gate.
 
@@ -70,6 +80,10 @@ four-hour comparison, an increase of 2.22%. The measured teardown took
 32.24 ms and the kernel observer confirmed process exit. [Result and input digests](../Benchmarks/results/macos-parakeet-paced-4h-e1af1a1.json)
 
 ## macOS hidden idle
+
+The later Preview build passed the first three cycles of a repeat. The Mac locked during the fourth. The app reported capture paused, and the observer retired the session without forcing Resume. This repeat cannot establish ten-cycle acceptance on that build.
+
+On December 12 an isolated ad hoc Preview completed ten Start, End and Hide cycles with synthetic audio and a real Core ML worker. The same resident host was alone at all 20 checkpoints. Peak RSS was 8.19 MiB at +2 seconds and 8.17 MiB at +30 seconds. End to observed session exit took at most 155.76 ms. An earlier attempt was discarded because separate language-test workers overlapped the measurement. The signed-client gate uses real sources. [Fixture measurements](../Benchmarks/results/macos-migration-fixtures-20261212.json)
 
 Use the installed signed candidate on a logged-in Apple Silicon QA profile. Complete local Parakeet setup, select both audio sources, and leave the answer provider disconnected. Close all Freely instances before starting. Take both expected SHA-256 values from the retained signed build log. The observer checks the signed DMG and its adjacent `<DMG filename>.notary.json` against those digests, checks Developer ID and Gatekeeper, and compares the installed bundle with the mounted read-only image before opening the actual application.
 
@@ -199,6 +213,10 @@ acceptance have separate release gates.
 The Windows replay uses the Mac comparison schedule and requires both channels to accept every frame, produce final text in the last comparison window, drain their bounded queues and release the owned worker within two seconds. Memory growth uses the sum of the host and worker Win32 working sets. Private committed bytes are recorded separately, and termination is verified against the retained worker process handle. The replay covers production speech inference on paced fixtures. Native audio devices, provider requests, visibility and recipient-side sharing remain separate acceptance scenarios.
 
 ## macOS Preview window fixtures
+
+The separately mounted ad hoc Desktop DMG passed its signature, SHA-256 and 28-file inventory checks. With an isolated home, 100 passive updates kept the same foreground application and left the panel non-key. Explicit Accessibility actions switched the welcome language, navigated answer settings, created a profile draft and saved 200% text size. This used the mounted host and bundled launcher IPC, with no user audio, network or personal profile.
+
+The December 12 ad hoc Preview passed window-specific checks for the meeting, answer, connection error and Presentation. In a separate run, the same session and worker continued while the display lock kept the panel hidden. The answer completed, End retired the worker, and a restarted host kept the lock until an explicit unlock and Show. The first attempt asked while selected speech was being corrected. The revised check waits for finalized speech before asking, so a legitimate cancellation cannot mask the display-lock result. [Window and lock evidence](../Benchmarks/results/macos-migration-fixtures-20261212.json)
 
 Use a separately packaged **Freely Rust Preview** build on a disposable GitHub-hosted macOS login with Screen Recording already authorized. Stage the verified Parakeet model in a separate QA cache outside the ordinary Freely profile. The suite checks the Preview bundle identifiers before invoking its launcher and selects a fresh runtime and settings directory for the run.
 
@@ -450,6 +468,8 @@ The observer runs the ordinary installed app in a Windows Job Object and keeps a
 
 ### Windows paced ONNX replay
 
+The December 12 [direct ONNX diagnostic](../Benchmarks/results/macos-onnx-draft-diagnostic-20261212.json) ran on Apple Silicon with two CPU threads. Four empty-decode tone pairs took a median 971 ms with limited partial recovery versus 2,906 ms with full recovery. On 24 five-second AMI speech pairs, all texts matched and the medians were 502 and 498 ms respectively. No general speech throughput gain was observed. Native Windows scheduling and queue losses remain open.
+
 Windows replay receipts record the guest CPU model, visible memory and process
 CPU count. Hosted receipts also record the runner image version when available.
 
@@ -596,6 +616,10 @@ On December 2, `c3c244a` delivered all 30,000 paired input frames in 300.00549 s
 
 ### macOS product-path AMI timing
 
+A second controlled comparison on December 12 added 160 ms of silence to Core ML draft inference only. The extra samples never enter the transcript clock, the capture queue or final inference. Both 300-second coordinator trials delivered all frames and identical text and endpoints for all 81 finals. First-correct-word p95 was 1.719 s for the control and 1.468 s with silence. Stable-word p95 moved from 2.356 s to 1.973 s. Of 921 timed words, 775 and 777 matched respectively, with 653 and 693 matched within 900 ms. The 900 ms p95 target remains unmet. Three earlier trials missed the input timing bound. [Calibration, failed attempts and paired results](../Benchmarks/results/macos-parakeet-draft-padding-20261212.json)
+
+In the earlier December 12 comparison, limiting draft recovery to one retry produced 769 matched words from 921 timed references across both tracks. The baseline matched 775. Correct words reaching the coordinator within 900 ms rose from 658 to 665. The matched-word p95 went from 1.591 s to 1.533 s. All final hypotheses matched the baseline. Two runs missed the feeder deadline and remain recorded. The held-out final regression measured 210 errors in 894 system-audio words and 14 in 28 microphone words through both the direct and packaged Core ML paths. [Method, tradeoffs and digests](../Benchmarks/results/macos-parakeet-draft-recovery-20261212.json)
+
 Use the same fixed paired AMI data and prepare outside the checkout. This opt-in benchmark feeds both production source pipelines through a headless SessionCoordinator and one Core ML child. The response timestamp records when the source task receives the worker result. The accepted revision time follows conversation reconciliation and precedes transcript watch publication.
 
 ```sh
@@ -711,6 +735,8 @@ On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read 
 | Core ML Parakeet TDT v3 int8 | 262 | 7.93% |
 | Whisper base q5_1 with Russian language selected | 1,005 | 30.44% |
 
+On December 12 a separate ad hoc Desktop worker repeated the 539 Russian clips with all three local profiles. Parakeet measured 7.93% WER, Whisper base 30.44% and Whisper small 15.93%. All 1,617 final hypotheses matched earlier results. On one 8.1-second RUEG retelling, none of nine model and language combinations preserved the complete English insertion. This single failure cannot estimate overall mixed-language accuracy. [Russian and mixed-language diagnostic](../Benchmarks/results/macos-packaged-russian-mixed-20261212.json)
+
 The recordings have unknown acoustic conditions. Conversation, mixed-language speech, live capture, visible-text timing and automatic assistance require separate runs.
 
 The packaged Core ML worker from `6bc6c60` repeated the offline Parakeet run on all 539 questions. It made 262 errors across 3,302 reference words for 7.93% WER. All decoded texts matched the earlier run, with zero failed or empty clips. The receipt binds the result to the DMG and the packaged worker. [Packaged Parakeet receipt](../Benchmarks/results/macos-packaged-russian-wer-6bc6c60.json)
@@ -725,7 +751,7 @@ The packaged Core ML worker from `6bc6c60` repeated the offline Parakeet run on 
 
 - No real Grok credentials/registered OAuth client are configured. Text/vision first-delta/useful-answer timing, provider token/cache/cost usage and internet p95 are **unmeasured**.
 
-## Completed four-hour paced integration soak
+## Historical Swift four-hour paced integration soak
 
 The [raw result](../Benchmarks/results/integrated-soak-14400s.json) and [run/audit metadata](../Benchmarks/results/integrated-soak-14400s-run.json) bind the immutable packaged source, test binary, corpus manifests and complete log. The original process completed normally; four selected tests in two suites passed in 14,401.149 seconds. The raw result SHA-256 is `2346be8a0d9769b573a01a08a0e03e6c2e1954ab8db386daaf7069d7cfddcbdd`.
 
@@ -751,7 +777,7 @@ The hidden production views received 171,232 state updates and 1,260 answer upda
 
 OAuth fixture diagnosis/regression builds and the [clean-checkout build intervals](../Benchmarks/results/clean-checkout-verification.json) overlapped the run; no other model jobs ran. Power/thermal and overlap context are preserved rather than presenting this as an isolated laboratory run. The passing paced soak is separate from the accelerated core replay and does not override failed STT latency objectives or blocked live integrations.
 
-## Reproduce
+### Reproduce the Swift preview benchmarks at revision `5e324d2`
 
 ```sh
 ./script/benchmark.sh --core

@@ -1,3 +1,4 @@
+use super::accessibility::{Choice, Frame};
 use super::session::{Meeting, ScreenApproval};
 use super::text_field::TextField;
 use super::view::Style;
@@ -54,7 +55,7 @@ enum Notice {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ReviewAction {
+pub(super) enum ReviewAction {
     #[default]
     Question,
     Retry(GenerationId),
@@ -612,7 +613,57 @@ fn screen_picker_owner(window: &Window) -> Option<HWND> {
     Some(HWND(handle.hwnd.get() as *mut _))
 }
 
-pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Open,
+    Close,
+    Choose,
+    Edit(VisualSnapshotId),
+    Region(VisualSnapshotId),
+    Back(VisualSnapshotId),
+    Automatic(VisualSnapshotId),
+    Approve(VisualSnapshotId, ReviewAction),
+}
+
+impl Action {
+    pub(super) fn invoke(
+        self,
+        view: &mut SetupWindow,
+        window: &mut Window,
+        cx: &mut Context<SetupWindow>,
+    ) {
+        if let Self::Edit(id) | Self::Region(id) | Self::Back(id) | Self::Automatic(id) = self {
+            let current = view
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.meeting.as_ref())
+                .and_then(|live| live.screen_control.preview.as_ref())
+                .is_some_and(|preview| preview.frame.id == id);
+            if !current {
+                return;
+            }
+        }
+        match self {
+            Self::Open => view.open_screen_context(cx),
+            Self::Close => view.close_screen_context(window, cx),
+            Self::Choose => view.choose_screen_source(window, cx),
+            Self::Approve(reviewed, action) => {
+                view.apply_screen_approval(reviewed, action, window, cx)
+            }
+            Self::Edit(_) => view.edit_screen_region(cx),
+            Self::Region(_) => view.preview_screen_region(window, cx),
+            Self::Back(_) => view.back_to_screen_preview(cx),
+            Self::Automatic(_) => view.review_automatic_screen(cx),
+        }
+    }
+}
+
+pub(super) fn render(
+    live: &LiveMeeting,
+    style: Style,
+    accessibility: Option<&Frame>,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let state = &live.screen_control;
     let Some(recipient) = live.meeting.screen.recipient() else {
         return div();
@@ -623,45 +674,50 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
             .flex_col()
             .gap_2()
             .when_some(state.source_label.as_ref(), |status, label| {
-                status.child(style.muted(format!(
-                    "{} · {}",
-                    style.t("Automatic screen context", "Автоматический контекст экрана"),
-                    label
-                )))
+                status.child(style.choice_label(
+                    accessibility,
+                    format!(
+                        "{} · {}",
+                        style.t("Automatic screen context", "Автоматический контекст экрана"),
+                        label
+                    ),
+                ))
             })
-            .child(style.window_control(
+            .child(style.choice_control(
                 cx,
+                accessibility,
                 "screen-auto-turn-off",
                 style.t(
                     "Turn automatic screen context off",
                     "Отключить автоматический контекст экрана",
                 ),
                 true,
-                SetupWindow::close_screen_context,
+                Choice::Screen(Action::Close),
             ));
     }
     if !state.open {
-        return div().child(style.control(
+        return div().child(style.choice_control(
             cx,
+            accessibility,
             "screen-context-open",
             style.t("Screen context", "Контекст экрана"),
             false,
-            SetupWindow::open_screen_context,
+            Choice::Screen(Action::Open),
         ));
     }
     style.box_()
-        .child(format!("{} · {} · {}",
-            style.t("Image recipient", "Получатель кадра"), recipient.provider_label, recipient.model_id))
+        .child(style.choice_label(accessibility, format!("{} · {} · {}",
+            style.t("Image recipient", "Получатель кадра"), recipient.provider_label, recipient.model_id)))
         .when(matches!(state.review, ReviewAction::Retry(_)), |card| {
-            card.child(style.muted(style.t(
+            card.child(style.choice_label(accessibility, style.t(
                 "Review and approve a new frame to retry this answer.",
                 "Просмотрите и подтвердите новый кадр, чтобы повторить ответ.",
             )))
         })
-        .when_some(state.source_label.as_ref(), |card, label| card.child(style.muted(format!(
+        .when_some(state.source_label.as_ref(), |card, label| card.child(style.choice_label(accessibility, format!(
             "{} · {}", style.t("Selected source", "Выбранный источник"), label))))
-        .when(state.picking, |card| card.child(style.muted(style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
-        .when(state.preparing, |card| card.child(style.muted(style.t("Preparing preview…", "Готовим предпросмотр…"))))
+        .when(state.picking, |card| card.child(style.choice_label(accessibility, style.t("Waiting for Windows source picker…", "Ожидаем выбора источника Windows…"))))
+        .when(state.preparing, |card| card.child(style.choice_label(accessibility, style.t("Preparing preview…", "Готовим предпросмотр…"))))
         .when(state.pending_approval.is_some(), |card| {
             let pending = if state.review == ReviewAction::Automatic {
                 style.t(
@@ -674,9 +730,9 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                     "Ожидаем подтверждения кадра от сессии…",
                 )
             };
-            card.child(style.muted(pending))
+            card.child(style.choice_label(accessibility, pending))
         })
-        .when_some(state.notice, |card, notice| card.child(style.muted(match notice {
+        .when_some(state.notice, |card, notice| card.child(style.choice_label(accessibility, match notice {
             Notice::Picker => style.t("Could not open the Windows source picker.", "Не удалось открыть выбор источника Windows."),
             Notice::Preview => style.t("Could not preview the source. Choose it again.", "Не удалось показать кадр. Выберите источник снова."),
             Notice::SourceLost => style.t("The selected source is unavailable.", "Выбранный источник недоступен."),
@@ -690,7 +746,7 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
             let action = state.review;
             card.child(img(preview.image.clone()).object_fit(ObjectFit::Contain).w_full().h(px(196.0)))
                 .when_some(preview.frame.selection.display_crop, |card, [x, y, width, height]| {
-                    card.child(style.muted(format!("{} · {width} × {height} · {x}, {y}",
+                    card.child(style.choice_label(accessibility, format!("{} · {width} × {height} · {x}, {y}",
                         style.t("Region", "Область"))))
                 })
                 .when(state.region.is_none() && action != ReviewAction::Automatic, |card| {
@@ -699,29 +755,29 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                     } else {
                         style.t("Send once with question", "Отправить один кадр с вопросом")
                     };
-                    card.child(style.control(cx, "screen-region-edit", style.t("Choose region", "Выбрать область"),
-                            false, SetupWindow::edit_screen_region))
-                        .child(style.window_control(cx, "screen-send-once", label, true,
-                            move |view, window, cx| view.apply_screen_approval(reviewed, action, window, cx)))
-                        .when(action == ReviewAction::Question && live.meeting.supports_automatic_screen(), |card| card.child(style.control(
-                            cx, "screen-auto-review",
+                    card.child(style.choice_control(cx, accessibility, "screen-region-edit", style.t("Choose region", "Выбрать область"),
+                            false, Choice::Screen(Action::Edit(reviewed))))
+                        .child(style.choice_control(cx, accessibility, "screen-send-once", label, true,
+                            Choice::Screen(Action::Approve(reviewed, action))))
+                        .when(action == ReviewAction::Question && live.meeting.supports_automatic_screen(), |card| card.child(style.choice_control(cx, accessibility, "screen-auto-review",
                             style.t("Automatic screen context", "Автоматический контекст экрана"),
-                            false, SetupWindow::review_automatic_screen)))
+                            false, Choice::Screen(Action::Automatic(reviewed)))))
                 })
                 .when(action == ReviewAction::Automatic, |card| {
-                    card.child(style.muted(style.t(
+                    card.child(style.choice_label(accessibility, style.t(
                         "The model above may receive a fresh frame of this source for questions about the screen, including automatic answers if enabled.",
                         "Эта модель может получать новый кадр источника для вопросов об экране, в том числе для автоматических ответов, если они включены.",
                     )))
-                        .child(style.window_control(cx, "screen-auto-enable",
+                        .child(style.choice_control(cx, accessibility, "screen-auto-enable",
                             style.t("Enable automatic screen context", "Включить автоматический контекст экрана"),
-                            true, move |view, window, cx| view.apply_screen_approval(reviewed, action, window, cx)))
-                        .child(style.control(cx, "screen-auto-cancel",
+                            true, Choice::Screen(Action::Approve(reviewed, action))))
+                        .child(style.choice_control(cx, accessibility, "screen-auto-cancel",
                             style.t("Back to preview", "Назад к предпросмотру"),
-                            false, SetupWindow::back_to_screen_preview))
+                            false, Choice::Screen(Action::Back(reviewed))))
                 })
         })
-        .when_some(state.region.as_ref(), |card, region| {
+        .when_some(state.region.as_ref().zip(state.preview.as_ref()), |card, (region, preview)| {
+            let reviewed = preview.frame.id;
             let labels = [
                 style.t("Left (px)", "Слева (пиксели)"),
                 style.t("Top (px)", "Сверху (пиксели)"),
@@ -729,21 +785,21 @@ pub(super) fn render(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>
                 style.t("Height (px)", "Высота (пиксели)"),
             ];
             card.children(labels.into_iter().zip(region.fields.iter()).map(|(label, field)| {
-                div().flex().items_center().gap_2().child(style.muted(label)).child(field.clone())
+                div().flex().items_center().gap_2().child(style.choice_label(accessibility, label)).child(field.clone())
             }))
-                .child(style.window_control(cx, "screen-region-preview", style.t("Preview region", "Предпросмотр области"),
-                    true, SetupWindow::preview_screen_region))
-                .child(style.control(cx, "screen-region-cancel", style.t("Back to preview", "Назад к предпросмотру"),
-                    false, SetupWindow::back_to_screen_preview))
+                .child(style.choice_control(cx, accessibility, "screen-region-preview", style.t("Preview region", "Предпросмотр области"),
+                    true, Choice::Screen(Action::Region(reviewed))))
+                .child(style.choice_control(cx, accessibility, "screen-region-cancel", style.t("Back to preview", "Назад к предпросмотру"),
+                    false, Choice::Screen(Action::Back(reviewed))))
         })
         .child(div().flex().flex_wrap().gap_2()
             .when(!state.picking && state.pending_approval.is_none(), |controls| {
-                controls.child(style.window_control(cx, "screen-source-choose",
+                controls.child(style.choice_control(cx, accessibility, "screen-source-choose",
                     style.t("Choose window or display", "Выбрать окно или дисплей"),
-                    false, SetupWindow::choose_screen_source))
+                    false, Choice::Screen(Action::Choose)))
             })
-            .child(style.window_control(cx, "screen-context-close", style.t("Close and revoke", "Закрыть и отозвать"),
-                false, SetupWindow::close_screen_context)))
+            .child(style.choice_control(cx, accessibility, "screen-context-close", style.t("Close and revoke", "Закрыть и отозвать"),
+                false, Choice::Screen(Action::Close))))
 }
 
 #[cfg(test)]

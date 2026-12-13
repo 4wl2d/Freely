@@ -1243,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_exact_verified_openai_route_can_receive_screen_frames() {
+    fn only_the_exact_verified_responses_route_can_receive_screen_frames() {
         let mut settings = verified_settings();
         assert!(WindowsScreenContext::new(None).recipient().is_none());
         let context = WindowsScreenContext::new(Some(&settings));
@@ -1258,6 +1258,16 @@ mod tests {
             .recipient()
             .is_none());
         let mut settings = verified_settings();
+        settings.provider = ApiAnswerProvider::Xai;
+        assert!(WindowsScreenContext::new(Some(&settings))
+            .recipient()
+            .is_none());
+        assert!(settings.record_image_input_verification());
+        let xai = WindowsScreenContext::new(Some(&settings));
+        let recipient = xai.recipient().unwrap();
+        assert_eq!(recipient.provider_label, ApiAnswerProvider::Xai.label());
+        assert_eq!(recipient.connection_id, settings.credential_id.to_string());
+        assert_eq!(recipient.model_id, settings.model);
         settings.provider = ApiAnswerProvider::Anthropic;
         assert!(WindowsScreenContext::new(Some(&settings))
             .recipient()

@@ -14,9 +14,9 @@ use freely_llm::{
     ChatGptSubscriptionClient, LlmError, LlmEvent, LlmProviding, LlmRequest, SharedRequestBudget,
 };
 use freely_storage::{
-    ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
-    ChatGptPlanMetadata, CustomAnswerSettings, DesktopSettings, DesktopSettingsStore,
-    PreferencesError,
+    ApiAnswerSettings, ChatGptAccountRegistration, ChatGptPendingRegistration,
+    ChatGptPlanAnswerSettings, ChatGptPlanMetadata, CustomAnswerSettings, DesktopSettings,
+    DesktopSettingsStore, PreferencesError,
 };
 use settings::PlanSettings;
 use std::future::{poll_fn, Future};
@@ -113,6 +113,12 @@ pub struct DesktopChatGptAccount {
     pub email: Option<String>,
     pub plan_permission_granted: bool,
     pub plan_use_approved: bool,
+}
+
+/// Only returned once the verified plan selection is durable and read back.
+pub struct ChatGptPlanCommit {
+    pub retired_api: Option<ApiAnswerSettings>,
+    pub retired_custom: Option<CustomAnswerSettings>,
 }
 
 impl DesktopChatGptPlan {
@@ -311,21 +317,11 @@ impl DesktopChatGptPlan {
 
     /// Run only a synthetic verification request with the approved plan.
     /// Commit the chosen model only if the account and prior route still match.
-    pub async fn verify_and_select_model(
-        &mut self,
-        account_id: Uuid,
-        model_slug: &str,
-    ) -> Result<(), DesktopChatGptPlanError> {
-        self.verify_and_select_model_with_retirement(account_id, model_slug)
-            .await?;
-        Ok(())
-    }
-
     pub async fn verify_and_select_model_with_retirement(
         &mut self,
         account_id: Uuid,
         model_slug: &str,
-    ) -> Result<Option<CustomAnswerSettings>, DesktopChatGptPlanError> {
+    ) -> Result<ChatGptPlanCommit, DesktopChatGptPlanError> {
         let before = self.settings.snapshot()?;
         let (host_id, registration) = binding(&before, account_id)?;
         self.open_registered(host_id, &registration)?;

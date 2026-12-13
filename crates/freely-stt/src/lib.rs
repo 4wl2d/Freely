@@ -83,7 +83,7 @@ pub enum SttError {
     /// Local decoder transport broke before delivering a hypothesis.
     #[error("local speech worker disconnected during inference")]
     WorkerDisconnected,
-    /// The ONNX worker reached its decode deadline and its cleanup was confirmed.
+    /// The local worker reached its decode deadline and its cleanup was confirmed.
     #[error("local speech worker timed out during inference")]
     WorkerTimedOut,
     #[error(transparent)]

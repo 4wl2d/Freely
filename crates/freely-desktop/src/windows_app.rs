@@ -1,5 +1,8 @@
 mod accessibility;
+mod actions;
+mod answer_options;
 mod answer_setup;
+mod audio_choices;
 mod backdrop;
 mod capture;
 mod chatgpt_settings;
@@ -36,13 +39,15 @@ use anyhow::{bail, Context as _, Result};
 use capture::{NativeCapture, WinAudioApplication};
 use display_share_control::{Command as PrivacyCommand, DisplayShareControl};
 use display_share_owner::{DisplayShareOwner, PanelPrivacy};
-use freely_app::{AnswerRetry, AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice};
-use freely_core::{
-    AudioSource, GenerationId, SessionPhase, SourceStatus, TranscriptFinality, TranscriptSegment,
+use freely_app::{
+    AnswerControls, AnswerRetry, AnswerSlice, QuickAction, SessionStatusSlice, TranscriptSlice,
 };
+use freely_core::{AudioSource, GenerationId, SessionPhase, SourceStatus};
+use freely_desktop::answer_actions::AnswerAction;
 use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route};
 use freely_desktop::grok_build::DesktopGrokBuild;
+use freely_desktop::meeting_export::{format_summary, format_transcript};
 use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
@@ -572,6 +577,7 @@ struct LiveMeeting {
     status: SessionStatusSlice,
     system_audio_name: Option<String>,
     transcript: TranscriptSlice,
+    transcript_selection: Option<Entity<TextField>>,
     answer: AnswerSlice,
     answer_text: Option<Entity<TextField>>,
     presentation: presentation::Presentation,
@@ -581,6 +587,7 @@ struct LiveMeeting {
     cloud_speech_revoked: bool,
     cloud_speech_revocation_pending: bool,
     has_answers: bool,
+    transcription_only: bool,
     hotkey: Option<hotkey::HintHotkey>,
     hotkey_chord: Option<freely_storage::ShortcutChord>,
     hotkey_issue: Option<hotkey::HintShortcutIssue>,
@@ -593,14 +600,40 @@ struct LiveMeeting {
     saving: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceAction {
+    Pause,
+    Resume,
+    Retry,
+}
+
+impl SourceAction {
+    fn available(status: &SessionStatusSlice, source: AudioSource) -> Option<Self> {
+        if status.system_paused || status.cloud_speech_revoked {
+            return None;
+        }
+        match (status.phase, status.sources.get(&source)?) {
+            (SessionPhase::Running | SessionPhase::Recovering, SourceStatus::Running) => {
+                Some(Self::Pause)
+            }
+            (
+                SessionPhase::Running | SessionPhase::Recovering | SessionPhase::Paused,
+                SourceStatus::Paused,
+            ) => Some(Self::Resume),
+            (SessionPhase::Running | SessionPhase::Recovering, SourceStatus::Failed(_)) => {
+                Some(Self::Retry)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl LiveMeeting {
     fn can_export(&self, kind: MeetingFile) -> bool {
         match kind {
-            MeetingFile::Transcript => self
-                .transcript
-                .segments
-                .iter()
-                .any(|segment| segment.finality == TranscriptFinality::Final),
+            MeetingFile::Transcript => {
+                !self.transcript.segments.is_empty() || !self.transcript.gaps.is_empty()
+            }
             MeetingFile::Summary => self.answer.completed_summary().is_some(),
         }
     }
@@ -620,8 +653,59 @@ impl LiveMeeting {
             && !self.screen_control.blocks_questions()
     }
 
+    fn answer_action(&self, action: AnswerAction) -> Option<GenerationId> {
+        if !self.expanded
+            || !self.can_control_answer()
+            || self.status.system_paused
+            || self.cloud_speech_revocation_pending
+            || (action == AnswerAction::Clear && self.answer.controls.stop.is_some())
+            || (action != AnswerAction::Copy && self.status.phase == SessionPhase::Paused)
+            || !matches!(
+                self.status.phase,
+                SessionPhase::Running | SessionPhase::Recovering | SessionPhase::Paused
+            )
+        {
+            return None;
+        }
+        let answer = self.answer.presentation.displayed()?;
+        action
+            .available(
+                &answer.text,
+                self.answer.presentation.is_pinned(),
+                self.answer.can_detail(),
+            )
+            .then_some(answer.id())
+    }
+
+    fn answer_controls(&self) -> AnswerControls {
+        if !self.expanded || !self.can_control_answer() {
+            return AnswerControls::default();
+        }
+        let mut controls = self.answer.controls;
+        controls.retry = controls.retry.filter(|retry| {
+            !self.answer.presentation.is_pinned()
+                && screen_context::active(self.status.phase)
+                && match retry {
+                    AnswerRetry::Text(_) => true,
+                    AnswerRetry::Screen(generation) => {
+                        self.meeting.screen.recipient().is_some()
+                            && (!self.meeting.is_isolated()
+                                || self.meeting.can_retry_screen(*generation))
+                    }
+                }
+        });
+        controls
+    }
+
     fn is_compact(&self) -> bool {
         !self.expanded && !self.confirm_end
+    }
+
+    fn can_jump_to_latest(&self) -> bool {
+        self.expanded
+            && !self.saving
+            && !self.confirm_end
+            && (self.transcript_selection.is_some() || self.can_export(MeetingFile::Transcript))
     }
 
     fn pause_control_phase(&self) -> Option<SessionPhase> {
@@ -641,24 +725,17 @@ impl LiveMeeting {
         self.cloud_speech_active && !self.cloud_speech_revocation_pending
     }
 
-    fn failed_source_session(&self, source: AudioSource) -> Option<Uuid> {
+    fn source_action(&self, source: AudioSource) -> Option<SourceAction> {
         if !self.expanded
             || self.confirm_end
             || self.saving
             || self.cloud_speech_revoked
             || self.cloud_speech_revocation_pending
-            || !matches!(
-                self.status.phase,
-                SessionPhase::Running | SessionPhase::Recovering
-            )
-            || !matches!(
-                self.status.sources.get(&source),
-                Some(SourceStatus::Failed(_))
-            )
+            || self.status.session_id.is_none()
         {
             return None;
         }
-        self.status.session_id
+        SourceAction::available(&self.status, source)
     }
 
     fn update_answer(&mut self, answer: AnswerSlice, cx: &mut Context<SetupWindow>) {
@@ -706,6 +783,7 @@ struct PendingPlanStart {
     token: Arc<()>,
     abort: Option<tokio::task::AbortHandle>,
     context: MeetingContext,
+    admission: freely_desktop::windows_session::CaptureAdmission,
 }
 
 impl Drop for PendingPlanStart {
@@ -1234,6 +1312,14 @@ impl Desktop {
         Ok(())
     }
 
+    fn has_answer_provider(&self) -> bool {
+        self.settings.local_answer.is_some()
+            || self.settings.api_answer.is_some()
+            || self.settings.custom_answer.is_some()
+            || self.settings.chatgpt_answer.is_some()
+            || self.settings.grok_build_answer.is_some()
+    }
+
     fn can_start(&self) -> bool {
         (self.settings.cloud_speech.is_some()
             || self.local_model.is_ready_for(&self.settings.local_speech))
@@ -1252,6 +1338,8 @@ impl Desktop {
 }
 
 struct SetupWindow {
+    actions: Option<actions::Actions>,
+    action_focus: gpui::FocusHandle,
     accessibility: Option<Rc<accessibility::Bridge>>,
     settings_window: Option<settings_window::SettingsWindow>,
     diagnostic_export: diagnostics::Export,
@@ -1263,6 +1351,7 @@ struct SetupWindow {
     grok_build_settings: Option<grok_build_settings::GrokBuildSettings>,
     context_settings: Option<context_settings::ContextSettings>,
     meeting_context_draft: Option<MeetingContextDraft>,
+    transcription_only: bool,
     speech_setup: Option<SpeechSetup>,
     speech_consent: Option<PendingSpeechStart>,
     local_model_options_open: bool,
@@ -1281,7 +1370,12 @@ impl SetupWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let smoke_color = desktop.is_none().then_some(smoke::INITIAL_COLOR);
+        if let (Some(owner), Some(desktop)) = (&display_share, &desktop) {
+            owner.set_position_locked(desktop.settings.preferences.panel.position_locked);
+        }
         let mut setup = Self {
+            actions: None,
+            action_focus: cx.focus_handle().tab_stop(false),
             accessibility: None,
             settings_window: None,
             diagnostic_export: diagnostics::Export::Idle,
@@ -1293,6 +1387,7 @@ impl SetupWindow {
             grok_build_settings: None,
             context_settings: None,
             meeting_context_draft: None,
+            transcription_only: false,
             speech_setup: None,
             speech_consent: None,
             local_model_options_open: false,
@@ -1799,6 +1894,22 @@ impl SetupWindow {
         });
     }
 
+    fn toggle_transcription_only(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.primary_window(window)
+            && self.can_open_settings()
+            && self.settings_window.is_none()
+            && self.actions.is_none()
+            && (self.transcription_only
+                || self
+                    .desktop
+                    .as_ref()
+                    .is_some_and(Desktop::has_answer_provider))
+        {
+            self.transcription_only = !self.transcription_only;
+            cx.notify();
+        }
+    }
+
     fn start_meeting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.display_ui_hidden()
             || self.settings_window.is_some()
@@ -1864,8 +1975,16 @@ impl SetupWindow {
         // A ChatGPT renewal may be updating durable credentials. Grok's start
         // only checks the installed client's catalog and can be aborted.
         let abortable = expected.grok_build_answer.is_some();
-        let Some(desktop) = self.desktop.as_ref() else {
+        let Some(desktop) = self.desktop.as_mut() else {
             return;
+        };
+        let admission = match freely_desktop::windows_session::Meeting::prepare_capture() {
+            Ok(admission) => admission,
+            Err(error) => {
+                desktop.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
         };
         let pending_settings = desktop.pending_settings.clone();
         let durable_work = (!abortable).then(|| pending_settings.track());
@@ -1909,6 +2028,7 @@ impl SetupWindow {
             token: pending.clone(),
             abort: abortable.then(|| job.abort_handle()),
             context,
+            admission,
         });
         let window = self.window;
         cx.spawn(async move |this, cx| {
@@ -1924,7 +2044,10 @@ impl SetupWindow {
                     else {
                         return;
                     };
-                    match result {
+                    match result.and_then(|prepared| {
+                        active.admission.check()?;
+                        Ok(prepared)
+                    }) {
                         Ok(prepared) => this.start_confirmed_meeting(
                             consent,
                             Some(prepared),
@@ -2018,10 +2141,18 @@ impl SetupWindow {
         let expected = prepared_plan
             .as_ref()
             .map_or(&desktop.settings, |prepared| &prepared.expected);
-        let unchanged_plan = same_chatgpt_selection(expected, &selected);
-        let unchanged_grok = same_grok_build_selection(expected, &selected);
-        let unchanged_custom = expected.custom_answer == selected.custom_answer;
-        let unchanged_answers = same_answer_start_selection(expected, &selected);
+        let transcription_only = self.transcription_only;
+        if transcription_only && prepared_plan.is_some() {
+            // A deferred plan result must never restore an answer connection
+            // after the meeting has opted out.
+            return;
+        }
+        let unchanged_plan = transcription_only || same_chatgpt_selection(expected, &selected);
+        let unchanged_grok = transcription_only || same_grok_build_selection(expected, &selected);
+        let unchanged_custom =
+            transcription_only || expected.custom_answer == selected.custom_answer;
+        let unchanged_answers =
+            transcription_only || same_answer_start_selection(expected, &selected);
         let unchanged = same_speech_selection(expected, &selected)
             && consent
                 .as_ref()
@@ -2100,7 +2231,11 @@ impl SetupWindow {
                 return;
             }
         }
-        if isolated_requested && !session::isolated::eligible(&desktop.settings) {
+        // Keep the persisted settings and revision intact. Only the meeting
+        // snapshot can lose its answer routes, independently of speech consent.
+        let meeting_settings =
+            session::meeting_settings(desktop.settings.clone(), transcription_only);
+        if isolated_requested && !session::isolated::eligible(&meeting_settings) {
             desktop.error = Some(
                 match desktop.settings.interface_language {
                     InterfaceLanguage::English => {
@@ -2116,11 +2251,11 @@ impl SetupWindow {
             return;
         }
         let isolated_revision = isolated_requested.then_some(settings_revision);
-        let chatgpt_selected = desktop.settings.chatgpt_answer.is_some();
+        let chatgpt_selected = meeting_settings.chatgpt_answer.is_some();
         let answers = match (isolated_revision, prepared_plan) {
             (Some(_), _) if !chatgpt_selected => None,
             (_, Some(prepared)) => Some(prepared.answers),
-            (_, None) if chatgpt_selected || desktop.settings.grok_build_answer.is_some() => {
+            (_, None) if chatgpt_selected || meeting_settings.grok_build_answer.is_some() => {
                 let Some(directory) = desktop.settings_store.file_path().parent() else {
                     desktop.error =
                         Some("The answer connection settings location is unavailable.".into());
@@ -2135,11 +2270,11 @@ impl SetupWindow {
                 self.begin_plan_start(&runtime, directory, expected, consent, context, cx);
                 return;
             }
-            (None, None) if desktop.settings.custom_answer.is_some() => {
-                let Some(settings) = desktop.settings.custom_answer.as_ref() else {
+            (None, None) if meeting_settings.custom_answer.is_some() => {
+                let Some(settings) = meeting_settings.custom_answer.as_ref() else {
                     return;
                 };
-                match MeetingAnswers::custom(settings) {
+                match MeetingAnswers::custom(settings, &desktop.settings.preferences.ai) {
                     Ok(answers) => Some(answers),
                     Err(error) => {
                         desktop.error = Some(error.to_string());
@@ -2149,8 +2284,8 @@ impl SetupWindow {
                 }
             }
             (_, None) => Some(MeetingAnswers::Desktop {
-                local: desktop.settings.local_answer.clone(),
-                api: desktop.settings.api_answer.clone(),
+                local: meeting_settings.local_answer.clone(),
+                api: meeting_settings.api_answer.clone(),
             }),
         };
         let (grant, isolated_speech) = match (
@@ -2183,15 +2318,11 @@ impl SetupWindow {
             (None, None, None) => (None, None),
             _ => return,
         };
-        let has_answers = answers.as_ref().map_or_else(
-            || {
-                desktop.settings.local_answer.is_some()
-                    || desktop.settings.api_answer.is_some()
-                    || desktop.settings.custom_answer.is_some()
-                    || desktop.settings.grok_build_answer.is_some()
-            },
-            MeetingAnswers::has_answers,
-        );
+        let has_answers = !transcription_only
+            && answers.as_ref().map_or_else(
+                || desktop.has_answer_provider(),
+                MeetingAnswers::has_answers,
+            );
         let system_audio_name = audio
             .application_bundle_id
             .as_deref()
@@ -2202,8 +2333,8 @@ impl SetupWindow {
             .map(|app| app.name.clone());
         let cloud_speech_active = desktop.settings.cloud_speech.is_some();
         let capture = Arc::new(NativeCapture::default());
-        let mut preferences = desktop.settings.preferences.clone();
-        if desktop.settings.grok_build_answer.is_some() || desktop.settings.custom_answer.is_some()
+        let mut preferences = meeting_settings.preferences.clone();
+        if meeting_settings.grok_build_answer.is_some() || meeting_settings.custom_answer.is_some()
         {
             preferences.ai.automatic_answers = false;
         }
@@ -2239,12 +2370,8 @@ impl SetupWindow {
                     revision,
                     speech,
                     context,
-                    desktop.settings.grok_build_answer.is_some(),
-                    desktop
-                        .settings
-                        .api_answer
-                        .as_ref()
-                        .filter(|_| desktop.settings.local_answer.is_none()),
+                    transcription_only,
+                    &meeting_settings,
                     plan,
                     &desktop.runtime,
                 )
@@ -2310,6 +2437,7 @@ impl SetupWindow {
             has_answers && (!defer_plan_controls || initial_status.session_id.is_some());
         if initial_status.capture_started {
             self.meeting_context_draft = None;
+            self.transcription_only = false;
         }
         let initial_answer = answer.borrow_and_update().clone();
         let answer_text = has_answers.then(|| {
@@ -2355,11 +2483,13 @@ impl SetupWindow {
             status: initial_status,
             system_audio_name,
             transcript: transcript.borrow_and_update().clone(),
+            transcript_selection: None,
             answer: initial_answer,
             answer_text,
             presentation: presentation::Presentation::default(),
             screen_control: screen_context::ScreenControls::default(),
             has_answers: initial_has_answers,
+            transcription_only,
             hotkey,
             hotkey_chord,
             hotkey_issue,
@@ -2415,12 +2545,14 @@ impl SetupWindow {
                     if live.isolated_start_failed(&status) {
                         if !this.display_ui_hidden() {
                             window.resize(this.expanded_size);
+                            compact_position::restore(window, cx);
                         }
                         this.end_meeting(cx);
                         return false;
                     }
                     if status.capture_started {
                         this.meeting_context_draft = None;
+                        this.transcription_only = false;
                     }
                     if defer_plan_controls && !live.has_answers && status.session_id.is_some() {
                         // The child only creates a meeting after the exact
@@ -2437,6 +2569,7 @@ impl SetupWindow {
                         live.cloud_speech_revoked = true;
                     }
                     if status.system_paused && !live.status.system_paused {
+                        live.transcript_selection = None;
                         if live.meeting.is_isolated() {
                             live.meeting.revoke_screen(&desktop.runtime);
                         }
@@ -2454,6 +2587,17 @@ impl SetupWindow {
                         &desktop.runtime,
                         window,
                     );
+                    if live.can_jump_to_latest()
+                        && live.transcript_selection.is_none()
+                        && live.panel_scroll.max_offset().height > px(0.)
+                        && live.panel_scroll.max_offset().height + live.panel_scroll.offset().y
+                            <= px(1.)
+                        && (!Arc::ptr_eq(&live.transcript.segments, &transcript.segments)
+                            || live.transcript.gaps != transcript.gaps)
+                    {
+                        // Only follow if the user was reading at the bottom before this update.
+                        live.panel_scroll.scroll_to_bottom();
+                    }
                     live.transcript = transcript;
                     live.update_answer(answer, cx);
                     cx.notify();
@@ -2491,6 +2635,47 @@ impl SetupWindow {
         {
             active.expanded = true;
             window.resize(self.expanded_size);
+            compact_position::restore(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn select_transcript(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() || self.native_dialog_open() {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_mut() else {
+            return;
+        };
+        let Some(live) = desktop
+            .meeting
+            .as_mut()
+            .filter(|live| live.can_jump_to_latest() && live.transcript_selection.is_none())
+        else {
+            return;
+        };
+        // Freeze the selected excerpt while the live session keeps transcribing.
+        let text = format_transcript(&live.transcript, false, desktop.settings.interface_language);
+        live.transcript_selection = Some(cx.new(|cx| TextField::answer(&text, cx)));
+        live.panel_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        if self.display_ui_hidden()
+            || self.native_dialog_open()
+            || self.hint_shortcut_editor.is_some()
+        {
+            return;
+        }
+        if let Some(active) = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.meeting.as_mut())
+            .filter(|active| active.can_jump_to_latest())
+        {
+            active.transcript_selection = None;
+            active.panel_scroll.scroll_to_bottom();
             cx.notify();
         }
     }
@@ -2506,6 +2691,7 @@ impl SetupWindow {
             .filter(|active| active.expanded && !active.confirm_end && !active.saving)
         {
             active.expanded = false;
+            active.transcript_selection = None;
             if let Some(question) = &active.question {
                 question.input.update(cx, TextField::deactivate_tsf);
             }
@@ -2607,6 +2793,7 @@ impl SetupWindow {
                 let capture_started = status.borrow().capture_started;
                 if capture_started {
                     this.meeting_context_draft = None;
+                    this.transcription_only = false;
                 }
                 if capture_started && result.is_ok() && desktop.close_after_stop.is_none() {
                     if let Some(owner) = &mut this.display_share {
@@ -2657,36 +2844,62 @@ impl SetupWindow {
         cx.notify();
     }
 
-    fn pause_or_resume(&mut self, expected: SessionPhase) {
+    fn pause_or_resume(&mut self, expected: SessionPhase, interruption_revision: u64) {
         let Some(desktop) = self.desktop.as_ref().filter(|desktop| !desktop.stopping) else {
             return;
         };
-        if let Some(active) = desktop
-            .meeting
-            .as_ref()
-            .filter(|active| active.pause_control_phase() == Some(expected))
-        {
-            active
-                .meeting
-                .pause_or_resume(&desktop.runtime, expected == SessionPhase::Paused);
+        if let Some(active) = desktop.meeting.as_ref().filter(|active| {
+            active.pause_control_phase() == Some(expected)
+                && active.status.interruption_revision == interruption_revision
+        }) {
+            active.meeting.pause_or_resume(
+                &desktop.runtime,
+                expected == SessionPhase::Paused,
+                interruption_revision,
+            );
         }
     }
 
-    fn resume_failed_source(&mut self, session_id: Uuid, source: AudioSource) {
-        if self.display_ui_hidden() {
+    fn control_source(
+        &mut self,
+        session_id: Uuid,
+        source: AudioSource,
+        action: SourceAction,
+        interruption_revision: u64,
+    ) {
+        if self.display_ui_hidden()
+            || self.native_dialog_open()
+            || self.settings_window.is_some()
+            || self
+                .display_share
+                .as_ref()
+                .is_some_and(|owner| owner.confirming)
+        {
             return;
         }
-        let Some(desktop) = &self.desktop else {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| !desktop.stopping) else {
             return;
         };
-        if let Some(active) = desktop
-            .meeting
-            .as_ref()
-            .filter(|active| active.failed_source_session(source) == Some(session_id))
-        {
-            active
-                .meeting
-                .resume_failed_source(source, &desktop.runtime);
+        if let Some(active) = desktop.meeting.as_ref().filter(|active| {
+            active.status.session_id == Some(session_id)
+                && active.status.interruption_revision == interruption_revision
+                && active.source_action(source) == Some(action)
+        }) {
+            match action {
+                SourceAction::Retry => active.meeting.resume_failed_source(
+                    source,
+                    interruption_revision,
+                    &desktop.runtime,
+                ),
+                SourceAction::Pause | SourceAction::Resume => {
+                    active.meeting.pause_or_resume_source(
+                        source,
+                        action == SourceAction::Resume,
+                        interruption_revision,
+                        &desktop.runtime,
+                    )
+                }
+            }
         }
     }
 
@@ -2762,11 +2975,11 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut() else {
             return;
         };
-        let Some(active) = desktop.meeting.as_mut().filter(|meeting| {
-            meeting.can_control_answer()
-                && screen_context::active(meeting.status.phase)
-                && meeting.answer.controls.retry == Some(retry)
-        }) else {
+        let Some(active) = desktop
+            .meeting
+            .as_mut()
+            .filter(|meeting| meeting.answer_controls().retry == Some(retry))
+        else {
             return;
         };
         match retry {
@@ -2789,23 +3002,51 @@ impl SetupWindow {
             return;
         }
         if let Some(desktop) = self.desktop.as_ref() {
-            if let Some(active) = desktop.meeting.as_ref().filter(|meeting| {
-                meeting.can_control_answer() && meeting.answer.controls.stop == Some(generation)
-            }) {
+            if let Some(active) = desktop
+                .meeting
+                .as_ref()
+                .filter(|meeting| meeting.answer_controls().stop == Some(generation))
+            {
                 active.meeting.stop_answer(generation, &desktop.runtime);
             }
         }
     }
 
-    fn copy_answer(&mut self, cx: &mut Context<Self>) {
-        if let Some(answer) = self
-            .desktop
-            .as_ref()
-            .and_then(|desktop| desktop.meeting.as_ref())
-            .and_then(|meeting| meeting.answer.presentation.displayed())
-        {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.text.clone()));
+    fn perform_answer_action(
+        &mut self,
+        action: AnswerAction,
+        generation: GenerationId,
+        cx: &mut Context<Self>,
+    ) {
+        use freely_app::AnswerEdit;
+        if self.display_ui_hidden() || self.native_dialog_open() {
+            return;
         }
+        let Some(desktop) = self.desktop.as_ref() else {
+            return;
+        };
+        let Some(active) = desktop
+            .meeting
+            .as_ref()
+            .filter(|meeting| meeting.answer_action(action) == Some(generation))
+        else {
+            return;
+        };
+        let edit = match action {
+            AnswerAction::Copy => {
+                if let Some(answer) = active.answer.presentation.displayed() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.text.clone()));
+                }
+                return;
+            }
+            AnswerAction::Freeze => AnswerEdit::Freeze,
+            AnswerAction::Unfreeze => AnswerEdit::Unfreeze,
+            AnswerAction::Detailed => AnswerEdit::Detailed,
+            AnswerAction::Clear => AnswerEdit::Clear,
+        };
+        active
+            .meeting
+            .edit_answer(generation, edit, &desktop.runtime);
     }
 
     fn save_transcript(&mut self, cx: &mut Context<Self>) {
@@ -2823,6 +3064,7 @@ impl SetupWindow {
         {
             if active.is_compact() {
                 window.resize(self.expanded_size);
+                compact_position::restore(window, cx);
             }
             if !active.confirm_end {
                 active.end_dialog_generation += 1;
@@ -2925,7 +3167,11 @@ impl SetupWindow {
                     let slices = active.meeting.slices();
                     let text = match kind {
                         MeetingFile::Transcript => {
-                            format_transcript(&slices.transcript.borrow().segments, markdown)
+                            let transcript = slices.transcript.borrow();
+                            if transcript.segments.is_empty() && transcript.gaps.is_empty() {
+                                bail!(meeting_unavailable);
+                            }
+                            format_transcript(&transcript, markdown, desktop.settings.interface_language)
                         }
                         MeetingFile::Summary => {
                             let answer = slices.answer.borrow();
@@ -2940,7 +3186,7 @@ impl SetupWindow {
                             let (period, text) = answer
                                 .completed_summary()
                                 .context(summary_missing)?;
-                            format_summary(period, text, markdown)
+                            format_summary(period, text, markdown, desktop.settings.interface_language)
                         }
                     };
                     Ok::<_, anyhow::Error>((
@@ -3012,58 +3258,4 @@ fn resize_to_compact(window: &mut Window, cx: &Context<SetupWindow>) {
         COMPACT_SIZE.height * text_scale::factor(cx),
     ));
     compact_position::restore(window, cx);
-}
-
-fn format_summary(period: freely_core::MeetingPeriod, answer: &str, markdown: bool) -> String {
-    let title = format!("Freely summary · {}", period.label());
-    let answer = answer.replace("\r\n", "\n").replace('\r', "\n");
-    if markdown {
-        let literal = answer
-            .lines()
-            .map(|line| format!("    {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("# {title}\n\n{literal}\n")
-    } else {
-        format!("{title}\n\n{answer}\n")
-    }
-}
-
-fn format_transcript(segments: &[TranscriptSegment], markdown: bool) -> String {
-    use std::fmt::Write as _;
-    let mut text = if markdown {
-        "# Freely transcript\n\n".into()
-    } else {
-        String::new()
-    };
-    for segment in segments
-        .iter()
-        .filter(|segment| segment.finality == TranscriptFinality::Final)
-    {
-        let source = match segment.source {
-            AudioSource::LocalUser => "Microphone",
-            AudioSource::SystemAudio => "Computer audio",
-        };
-        let time = segment.start_time.max(0.0) as u64;
-        if markdown {
-            let _ = writeln!(
-                &mut text,
-                "- `{:02}:{:02}` **{}** — {}",
-                time / 60,
-                time % 60,
-                source,
-                segment.text
-            );
-        } else {
-            let _ = writeln!(
-                &mut text,
-                "{:02}:{:02} {} — {}",
-                time / 60,
-                time % 60,
-                source,
-                segment.text
-            );
-        }
-    }
-    text
 }

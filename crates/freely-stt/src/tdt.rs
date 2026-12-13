@@ -1,4 +1,4 @@
-use crate::{SpeechHypothesis, SttError};
+use crate::{SpeechDecodeIntent, SpeechHypothesis, SttError};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,7 +188,12 @@ impl LengthPolicy {
 }
 
 pub trait TdtRunner {
-    /// Encodes the initial pass with the actual audio and mel lengths.
+    /// Additional trailing silence for draft inference, in 16 kHz samples.
+    fn draft_padding_samples(&self) -> usize {
+        0
+    }
+
+    /// Encodes the initial pass with the declared audio and mel lengths.
     fn run_actual_encoder(
         &self,
         padded_audio: &[f32],
@@ -291,6 +296,27 @@ pub fn transcribe_window_tdt<R: TdtRunner>(
     samples: &[f32],
     cancel: &AtomicBool,
 ) -> Result<SpeechHypothesis, SttError> {
+    transcribe_window_tdt_with_intent(
+        runner,
+        vocab,
+        config,
+        samples,
+        cancel,
+        SpeechDecodeIntent::Final,
+    )
+}
+
+/// A draft will be decoded again as the window grows. Retain the first
+/// full-encoder recovery for speech missed by the initial pass. Reserve the
+/// remaining recovery attempts for final windows so the other source can run.
+pub fn transcribe_window_tdt_with_intent<R: TdtRunner>(
+    runner: &R,
+    vocab: &TdtVocabulary,
+    config: &TdtConfig,
+    samples: &[f32],
+    cancel: &AtomicBool,
+    intent: SpeechDecodeIntent,
+) -> Result<SpeechHypothesis, SttError> {
     check_cancel(cancel)?;
     if samples.is_empty() || samples.len() > MAX_MODEL_SAMPLES {
         return Err(SttError::InvalidWindow(format!(
@@ -308,7 +334,16 @@ pub fn transcribe_window_tdt<R: TdtRunner>(
     }
 
     let started = Instant::now();
-    let aligned_len = frame_aligned_length(samples.len());
+    // Only the model sees this silence. The captured samples and their time
+    // range stay unchanged, including when the same window is finalized.
+    let model_len = match intent {
+        SpeechDecodeIntent::Partial => samples
+            .len()
+            .saturating_add(runner.draft_padding_samples())
+            .min(MAX_MODEL_SAMPLES),
+        SpeechDecodeIntent::Final => samples.len(),
+    };
+    let aligned_len = frame_aligned_length(model_len);
     let mut padded = vec![0.0f32; MAX_MODEL_SAMPLES];
     padded[..samples.len()].copy_from_slice(samples);
 
@@ -322,7 +357,11 @@ pub fn transcribe_window_tdt<R: TdtRunner>(
     )?;
 
     if hyp.tokens.is_empty() && should_recover_empty_decode(&padded, aligned_len) {
-        for policy in LengthPolicy::RECOVERY_LADDER {
+        let attempts = match intent {
+            SpeechDecodeIntent::Partial => 1,
+            SpeechDecodeIntent::Final => LengthPolicy::RECOVERY_LADDER.len(),
+        };
+        for policy in LengthPolicy::RECOVERY_LADDER.into_iter().take(attempts) {
             check_cancel(cancel)?;
             let retry = run_single_pass(runner, config, &padded, aligned_len, policy, cancel)?;
             if recovery_is_credible(&retry) {
@@ -511,14 +550,22 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Default)]
     struct ScriptedRunner {
         decisions: Vec<JointDecision>,
+        empty_passes: usize,
+        draft_padding: usize,
+        initial_length: AtomicUsize,
         cursor: AtomicUsize,
         actual_encoder_calls: AtomicUsize,
         encoder_calls: AtomicUsize,
     }
 
     impl TdtRunner for ScriptedRunner {
+        fn draft_padding_samples(&self) -> usize {
+            self.draft_padding
+        }
+
         fn run_actual_encoder(
             &self,
             padded_audio: &[f32],
@@ -526,6 +573,8 @@ mod tests {
             cancel: &AtomicBool,
         ) -> Result<EncodedFrames, SttError> {
             self.actual_encoder_calls.fetch_add(1, Ordering::Relaxed);
+            self.initial_length
+                .store(declared_audio_len, Ordering::Relaxed);
             self.run_encoder(padded_audio, declared_audio_len, false, cancel)
         }
 
@@ -558,12 +607,17 @@ mod tests {
             _encoder_frame: &[f32],
             _decoder_proj: &[f32],
         ) -> Result<JointDecision, SttError> {
-            let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
-            Ok(self.decisions.get(idx).copied().unwrap_or(JointDecision {
+            if self.encoder_calls.load(Ordering::Relaxed) > self.empty_passes {
+                let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
+                if let Some(decision) = self.decisions.get(idx) {
+                    return Ok(*decision);
+                }
+            }
+            Ok(JointDecision {
                 token_id: 8192,
                 token_prob: 0.99,
                 duration_bin: 1,
-            }))
+            })
         }
     }
 
@@ -597,9 +651,7 @@ mod tests {
                     duration_bin: 2,
                 },
             ],
-            cursor: AtomicUsize::new(0),
-            actual_encoder_calls: AtomicUsize::new(0),
-            encoder_calls: AtomicUsize::new(0),
+            ..Default::default()
         };
         let audio = vec![0.05f32; 16_000];
         let cancel = AtomicBool::new(false);
@@ -615,14 +667,103 @@ mod tests {
     }
 
     #[test]
-    fn empty_decode_recovery_never_uses_the_initial_encoder_path() {
+    fn draft_silence_is_opt_in_and_does_not_expand_finals_or_admit_short_audio() {
+        let vocab = TdtVocabulary::from_map(HashMap::new());
+        let config = TdtConfig::default();
+        let cancel = AtomicBool::new(false);
+        for (samples, padding, draft_len, final_len) in [
+            (5_120, 0, 5_120, 5_120),
+            (5_120, 2_560, 7_680, 5_120),
+            (5_440, 2_560, 8_960, 6_400),
+            (239_999, 2_560, MAX_MODEL_SAMPLES, 239_999),
+            (
+                MAX_MODEL_SAMPLES,
+                2_560,
+                MAX_MODEL_SAMPLES,
+                MAX_MODEL_SAMPLES,
+            ),
+            (MIN_AUDIO_SAMPLES - 1, 2_560, 0, 0),
+        ] {
+            let runner = ScriptedRunner {
+                draft_padding: padding,
+                ..Default::default()
+            };
+            let audio = vec![0.0; samples];
+            for (intent, expected) in [
+                (SpeechDecodeIntent::Partial, draft_len),
+                (SpeechDecodeIntent::Final, final_len),
+            ] {
+                transcribe_window_tdt_with_intent(
+                    &runner, &vocab, &config, &audio, &cancel, intent,
+                )
+                .unwrap();
+                assert_eq!(runner.initial_length.load(Ordering::Relaxed), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn draft_padding_never_truncates_oversized_input_into_a_valid_window() {
         let runner = ScriptedRunner {
-            decisions: Vec::new(),
-            cursor: AtomicUsize::new(0),
-            actual_encoder_calls: AtomicUsize::new(0),
-            encoder_calls: AtomicUsize::new(0),
+            draft_padding: 2_560,
+            ..Default::default()
         };
+        let result = transcribe_window_tdt_with_intent(
+            &runner,
+            &TdtVocabulary::from_map(HashMap::new()),
+            &TdtConfig::default(),
+            &vec![0.0; MAX_MODEL_SAMPLES + 1],
+            &AtomicBool::new(false),
+            SpeechDecodeIntent::Partial,
+        );
+        assert!(matches!(result, Err(SttError::InvalidWindow(_))));
+        assert_eq!(runner.encoder_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn draft_keeps_credible_speech_recovered_on_the_first_retry() {
+        let runner = ScriptedRunner {
+            empty_passes: 1,
+            decisions: [10, 11]
+                .map(|token_id| JointDecision {
+                    token_id,
+                    token_prob: 0.95,
+                    duration_bin: 1,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let vocab = TdtVocabulary::from_map(HashMap::from([
+            (10, "▁Hello".to_string()),
+            (11, "▁again".to_string()),
+        ]));
+        let draft = transcribe_window_tdt_with_intent(
+            &runner,
+            &vocab,
+            &TdtConfig::default(),
+            &vec![0.05; 3 * SAMPLE_RATE],
+            &AtomicBool::new(false),
+            SpeechDecodeIntent::Partial,
+        )
+        .unwrap();
+        assert_eq!(draft.text, "Hello again");
+    }
+
+    #[test]
+    fn empty_drafts_retry_once_and_the_final_retains_full_recovery() {
+        let runner = ScriptedRunner::default();
         let audio = vec![0.05; 3 * SAMPLE_RATE];
+        let draft = transcribe_window_tdt_with_intent(
+            &runner,
+            &TdtVocabulary::from_map(HashMap::new()),
+            &TdtConfig::default(),
+            &audio,
+            &AtomicBool::new(false),
+            SpeechDecodeIntent::Partial,
+        )
+        .unwrap();
+        assert_eq!(draft.token_count, 0);
+        assert_eq!(runner.encoder_calls.load(Ordering::Relaxed), 2);
         let hypothesis = transcribe_window_tdt(
             &runner,
             &TdtVocabulary::from_map(HashMap::new()),
@@ -632,10 +773,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hypothesis.token_count, 0);
-        assert_eq!(runner.actual_encoder_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(runner.actual_encoder_calls.load(Ordering::Relaxed), 2);
         assert_eq!(
             runner.encoder_calls.load(Ordering::Relaxed),
-            1 + LengthPolicy::RECOVERY_LADDER.len()
+            3 + LengthPolicy::RECOVERY_LADDER.len()
         );
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     OpenAiConfiguration, OpenAiResponsesProvider, SharedRequestBudget, XaiConfiguration,
     XaiResponsesProvider,
 };
-use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
+use freely_storage::{AiPreferences, ApiAnswerProvider, ApiAnswerSettings};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,22 +120,22 @@ impl DesktopApiAnswerConnection {
             .models()
             .await?),
             ApiAnswerProvider::DeepSeek => {
-                self.named_chat(NamedChatProfile::DeepSeek, "", budget, None)
+                self.named_chat(NamedChatProfile::DeepSeek, "", budget)
                     .models()
                     .await
             }
             ApiAnswerProvider::Mistral => {
-                self.named_chat(NamedChatProfile::Mistral, "", budget, None)
+                self.named_chat(NamedChatProfile::Mistral, "", budget)
                     .models()
                     .await
             }
             ApiAnswerProvider::Groq => {
-                self.named_chat(NamedChatProfile::Groq, "", budget, None)
+                self.named_chat(NamedChatProfile::Groq, "", budget)
                     .models()
                     .await
             }
             ApiAnswerProvider::OpenRouter => {
-                self.named_chat(NamedChatProfile::OpenRouter, "", budget, None)
+                self.named_chat(NamedChatProfile::OpenRouter, "", budget)
                     .models()
                     .await
             }
@@ -147,30 +147,62 @@ impl DesktopApiAnswerConnection {
         model: &str,
         budget: Arc<SharedRequestBudget>,
     ) -> Arc<dyn LlmProviding> {
-        self.create_provider(model, budget, None)
+        self.meeting_provider(model, budget, &AiPreferences::default())
     }
 
     /// Sends a fixed prompt without transcript, user notes or other session contents.
     /// The caller owns the explicit confirmation of the provider's API billing.
     pub async fn verify(&self, model: &str) -> Result<(), LlmError> {
-        let provider = self.create_provider(model, Arc::default(), Some(128));
+        let sample = AiPreferences {
+            normal_output_tokens: 128,
+            detailed_output_tokens: 128,
+            ..Default::default()
+        };
+        let provider = self.meeting_provider(model, Arc::default(), &sample);
         verify_text(provider.as_ref(), "api-connection-test").await
     }
 
-    fn create_provider(
+    /// Run only after approval for one billable synthetic image on this exact route.
+    /// This verifies the model's capability and grants no meeting capture permission.
+    pub async fn verify_image_input(&self, model: &str) -> Result<(), LlmError> {
+        match self.provider {
+            ApiAnswerProvider::OpenAi => {
+                OpenAiResponsesProvider::verify_image_input(self.credentials.clone(), model).await
+            }
+            ApiAnswerProvider::Xai => {
+                XaiResponsesProvider::verify_image_at(
+                    self.credentials.clone(),
+                    model,
+                    crate::types::RESPONSES_ENDPOINT,
+                    std::array::from_fn(|_| rand::random_range(0..10)),
+                )
+                .await
+            }
+            _ => Err(LlmError::AnswerVerificationFailed),
+        }
+    }
+
+    /// Apply the meeting's approved limits without changing the verified model or route.
+    pub fn meeting_provider(
         &self,
         model: &str,
         budget: Arc<SharedRequestBudget>,
-        sample_limit: Option<usize>,
+        ai: &AiPreferences,
     ) -> Arc<dyn LlmProviding> {
+        let named = |profile| -> Arc<dyn LlmProviding> {
+            Arc::new(
+                self.named_chat(profile, model, budget.clone())
+                    .with_output_caps(ai),
+            )
+        };
         match self.provider {
             ApiAnswerProvider::OpenAi => {
                 let mut config = OpenAiConfiguration::new(model);
                 config.vision_supported = self.verified_image_model.as_deref() == Some(model);
-                if let Some(limit) = sample_limit {
-                    config.normal_output_tokens = limit;
-                    config.detailed_output_tokens = limit;
-                }
+                config.normal_output_tokens =
+                    config.normal_output_tokens.min(ai.normal_output_tokens);
+                config.detailed_output_tokens =
+                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
                 Arc::new(OpenAiResponsesProvider::new(
                     self.credentials.clone(),
                     config,
@@ -179,10 +211,10 @@ impl DesktopApiAnswerConnection {
             }
             ApiAnswerProvider::Anthropic => {
                 let mut config = AnthropicConfiguration::new(model);
-                if let Some(limit) = sample_limit {
-                    config.normal_output_tokens = limit;
-                    config.detailed_output_tokens = limit;
-                }
+                config.normal_output_tokens =
+                    config.normal_output_tokens.min(ai.normal_output_tokens);
+                config.detailed_output_tokens =
+                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
                 Arc::new(AnthropicMessagesProvider::new(
                     self.credentials.clone(),
                     config,
@@ -191,10 +223,10 @@ impl DesktopApiAnswerConnection {
             }
             ApiAnswerProvider::Gemini => {
                 let mut config = GeminiConfiguration::new(model);
-                if let Some(limit) = sample_limit {
-                    config.normal_output_tokens = limit;
-                    config.detailed_output_tokens = limit;
-                }
+                config.normal_output_tokens =
+                    config.normal_output_tokens.min(ai.normal_output_tokens);
+                config.detailed_output_tokens =
+                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
                 Arc::new(GeminiProvider::new(
                     self.credentials.clone(),
                     config,
@@ -202,33 +234,16 @@ impl DesktopApiAnswerConnection {
                 ))
             }
             ApiAnswerProvider::Xai => {
-                let mut config = XaiConfiguration {
-                    model: model.to_owned(),
-                    max_retries: 0,
-                    ..XaiConfiguration::default()
-                };
-                if let Some(limit) = sample_limit {
-                    config.normal_output_tokens = limit;
-                    config.detailed_output_tokens = limit;
-                }
-                Arc::new(XaiResponsesProvider::new(
-                    self.credentials.clone(),
-                    config,
-                    budget,
-                ))
+                let config = xai_meeting_configuration(model, ai);
+                Arc::new(
+                    XaiResponsesProvider::new(self.credentials.clone(), config, budget)
+                        .with_image_capability(self.verified_image_model.as_deref() == Some(model)),
+                )
             }
-            ApiAnswerProvider::DeepSeek => {
-                Arc::new(self.named_chat(NamedChatProfile::DeepSeek, model, budget, sample_limit))
-            }
-            ApiAnswerProvider::Mistral => {
-                Arc::new(self.named_chat(NamedChatProfile::Mistral, model, budget, sample_limit))
-            }
-            ApiAnswerProvider::Groq => {
-                Arc::new(self.named_chat(NamedChatProfile::Groq, model, budget, sample_limit))
-            }
-            ApiAnswerProvider::OpenRouter => {
-                Arc::new(self.named_chat(NamedChatProfile::OpenRouter, model, budget, sample_limit))
-            }
+            ApiAnswerProvider::DeepSeek => named(NamedChatProfile::DeepSeek),
+            ApiAnswerProvider::Mistral => named(NamedChatProfile::Mistral),
+            ApiAnswerProvider::Groq => named(NamedChatProfile::Groq),
+            ApiAnswerProvider::OpenRouter => named(NamedChatProfile::OpenRouter),
         }
     }
 
@@ -237,15 +252,16 @@ impl DesktopApiAnswerConnection {
         profile: NamedChatProfile,
         model: &str,
         budget: Arc<SharedRequestBudget>,
-        sample_limit: Option<usize>,
     ) -> CompatibleChatProvider {
-        CompatibleChatProvider::new(
-            profile,
-            self.credentials.clone(),
-            model,
-            budget,
-            sample_limit,
-        )
+        CompatibleChatProvider::new(profile, self.credentials.clone(), model, budget, None)
+    }
+}
+
+fn xai_meeting_configuration(model: &str, ai: &AiPreferences) -> XaiConfiguration {
+    XaiConfiguration {
+        model: model.to_owned(),
+        max_retries: 0,
+        ..XaiConfiguration::from(ai)
     }
 }
 
@@ -280,4 +296,32 @@ pub(crate) async fn verify_text(
     .await;
     provider.cancel_all().await;
     proof.unwrap_or(Err(LlmError::AnswerVerificationFailed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ResponsesRequest;
+    use freely_storage::XaiReasoningEffort;
+
+    #[test]
+    fn selected_xai_model_keeps_meeting_reasoning_and_output_limits() {
+        let ai = AiPreferences {
+            model: "previous-model".into(),
+            normal_output_tokens: 256,
+            detailed_output_tokens: 512,
+            reasoning_effort: XaiReasoningEffort::High,
+            ..Default::default()
+        };
+        let config = xai_meeting_configuration("verified-model", &ai);
+        for (detailed, expected) in [(false, 256), (true, 512)] {
+            let mut input = LlmRequest::new("Answer briefly.", "What is next?", 42, "test");
+            input.detailed = detailed;
+            let request = ResponsesRequest::build(&input, &config).unwrap();
+            assert_eq!(request.model, "verified-model");
+            assert_eq!(request.max_output_tokens, expected);
+            assert_eq!(request.reasoning.effort, XaiReasoningEffort::High);
+        }
+        assert_eq!(config.max_retries, 0);
+    }
 }

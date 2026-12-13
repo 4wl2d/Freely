@@ -1,5 +1,5 @@
 use crate::chatgpt_subscription::ChatGptPlanError;
-use crate::credentials::{validate_credential, CredentialStoring};
+use crate::credentials::{validate_credential, CredentialFilter, CredentialStoring};
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::openai::OpenAiError;
 use crate::sse::{ResponsesStreamDecoder, SseParser};
@@ -242,17 +242,19 @@ pub(crate) async fn load_api_key(store: Arc<dyn CredentialStoring>) -> Result<St
         .map_err(|_| XaiError::MissingCredential)
 }
 
-struct StreamProgress {
+struct StreamProgress<'a> {
+    secret: CredentialFilter<'a>,
     began: Instant,
     last_activity: Instant,
     has_first_output: bool,
     emitted_text: bool,
 }
 
-impl StreamProgress {
-    fn new() -> Self {
+impl<'a> StreamProgress<'a> {
+    fn new(credential: &'a str) -> Self {
         let now = Instant::now();
         Self {
+            secret: CredentialFilter::new(credential),
             began: now,
             last_activity: now,
             has_first_output: false,
@@ -438,7 +440,7 @@ impl ResponsesHttpExecution {
                 starts.push(now);
             }
 
-            let mut progress = StreamProgress::new();
+            let mut progress = StreamProgress::new(credential);
             freely_diag::record(
                 DiagnosticName::RequestStarted,
                 DiagnosticLevel::Info,
@@ -513,7 +515,7 @@ impl ResponsesHttpExecution {
         request: reqwest::RequestBuilder,
         output: &ResponsesOutput<'_, impl ResponsesOutputGate>,
         deadline: Instant,
-        progress: &mut StreamProgress,
+        progress: &mut StreamProgress<'_>,
         scope: &DiagnosticScope,
         admission: Option<&UploadAdmission>,
     ) -> Result<(), LlmError> {
@@ -590,13 +592,16 @@ impl ResponsesHttpExecution {
                     progress.activity();
                 }
                 if let Some(event) = event {
-                    for decoded in decoder.decode(&event)? {
+                    let events = decoder.decode(&event)?;
+                    for decoded in progress
+                        .secret
+                        .filter(events)
+                        .map_err(|_| XaiError::MalformedStream)?
+                    {
                         if let LlmEvent::TextDelta(text) = &decoded {
-                            if self.protocol != ResponsesProtocol::Xai {
-                                answer_bytes += text.len();
-                                if answer_bytes > 128 * 1_024 {
-                                    return Err(XaiError::OutputBufferOverflow.into());
-                                }
+                            answer_bytes += text.len();
+                            if answer_bytes > 128 * 1_024 {
+                                return Err(XaiError::OutputBufferOverflow.into());
                             }
                             progress.text(text);
                         }

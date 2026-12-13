@@ -1,4 +1,10 @@
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod action_menu;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod answer_actions;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod answer_preferences;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod chatgpt_plan;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod cloud_speech;
@@ -24,7 +30,11 @@ pub mod macos_screen_context;
 #[cfg(target_os = "macos")]
 pub mod macos_status_item;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod meeting_export;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod pending_settings;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod profiles;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod scene_trace;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

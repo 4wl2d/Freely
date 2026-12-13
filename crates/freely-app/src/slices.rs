@@ -6,7 +6,6 @@ use freely_core::{
 };
 use freely_llm::LlmUsage;
 use freely_storage::AppPreferences;
-use freely_stt::ModelInstallProgress;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -52,6 +51,8 @@ pub struct SessionStatusSlice {
     /// Resets when a new session is accepted.
     pub capture_started: bool,
     pub system_paused: bool,
+    /// Changes for every lock or sleep notification, including while paused.
+    pub interruption_revision: u64,
     /// Cloud speech was irrevocably disabled and both source operations settled.
     pub cloud_speech_revoked: bool,
     pub preparation_stage: Option<String>,
@@ -69,6 +70,7 @@ impl Default for SessionStatusSlice {
             phase: SessionPhase::Idle,
             capture_started: false,
             system_paused: false,
+            interruption_revision: 0,
             cloud_speech_revoked: false,
             preparation_stage: None,
             sources: HashMap::new(),
@@ -121,6 +123,8 @@ pub struct AnswerSlice {
 pub struct AnswerControls {
     pub stop: Option<freely_core::GenerationId>,
     pub retry: Option<AnswerRetry>,
+    pub can_detail: bool,
+    pub new_answer_available: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +134,14 @@ pub enum AnswerRetry {
 }
 
 impl AnswerSlice {
+    pub fn can_detail(&self) -> bool {
+        self.controls.can_detail
+            && !self.presentation.is_pinned()
+            && self.presentation.displayed().is_some_and(|answer| {
+                answer.lifecycle == AnswerLifecycle::Completed && !answer.text.trim().is_empty()
+            })
+    }
+
     /// Restore the period of a completed summary in a panel's mirrored presentation.
     pub fn with_completed_summary_period(mut self, period: MeetingPeriod) -> Option<Self> {
         self.summary_period = Some(period);
@@ -157,31 +169,9 @@ impl Default for AnswerSlice {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SettingsSlice {
     pub preferences: AppPreferences,
-    pub grok_connected: bool,
-    pub grok_status: String,
-    pub available_models: Vec<String>,
-    pub model_progress: ModelInstallProgress,
-}
-
-impl Default for SettingsSlice {
-    fn default() -> Self {
-        Self {
-            preferences: AppPreferences::default(),
-            grok_connected: false,
-            grok_status:
-                "Connect your Grok subscription. An existing Grok Build sign-in can be used."
-                    .to_string(),
-            available_models: Vec::new(),
-            model_progress: ModelInstallProgress {
-                phase: "Not installed".to_string(),
-                completed_bytes: 0,
-                total_bytes: 483_105_645,
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]

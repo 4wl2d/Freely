@@ -13,6 +13,10 @@ pub(super) struct MeetingContextDraft {
 }
 
 impl MeetingContextDraft {
+    pub(super) fn composing(&self, cx: &Context<SetupWindow>) -> bool {
+        self.notes.read(cx).composing() || self.pinned_facts.read(cx).composing()
+    }
+
     fn new(cx: &mut Context<SetupWindow>) -> Self {
         Self {
             notes: cx.new(TextField::meeting_notes),

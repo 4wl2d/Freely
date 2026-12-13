@@ -3,6 +3,7 @@ name = "freely-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 ami-product-benchmark = ["freely-app/speech-benchmark", "freely-platform-mac/speech-benchmark"]
@@ -22,8 +23,6 @@ freely-core = { path = "../freely-core" }
 freely-diag = { path = "../freely-diag" }
 freely-audio = { path = "../freely-audio" }
 freely-stt = { path = "../freely-stt" }
-freely-platform-mac = { path = "../freely-platform-mac" }
-freely-platform-win = { path = "../freely-platform-win" }
 anyhow.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -39,6 +38,7 @@ semver = "1"
 zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+freely-platform-win = { path = "../freely-platform-win" }
 accesskit = "=0.25.2"
 accesskit_windows = "=0.35.2"
 freely-app = { path = "../freely-app" }
@@ -66,6 +66,7 @@ windows = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
     "Win32_System_WindowsProgramming",
@@ -75,6 +76,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+freely-platform-mac = { path = "../freely-platform-mac" }
 base64.workspace = true
 sha2.workspace = true
 freely-app = { path = "../freely-app" }

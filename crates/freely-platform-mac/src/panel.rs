@@ -5,7 +5,7 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{ClassType, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
-    NSColor, NSPanel, NSRunningApplication, NSScreen, NSUserInterfaceItemIdentification, NSView,
+    NSColor, NSPanel, NSRunningApplication, NSScreen, NSUserInterfaceItemIdentification,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowDidBecomeKeyNotification, NSWindowStyleMask,
     NSWorkspace,

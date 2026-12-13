@@ -165,6 +165,11 @@ impl TranscriptStore {
         }
         self.source_epochs.insert(source, epoch);
         self.retired_sequence.remove(&source);
+        // Old-epoch finals and retractions will be rejected. Only committed
+        // speech may outlive the recognizer that produced it.
+        self.entries.retain(|_, segment| {
+            segment.source != source || segment.finality == TranscriptFinality::Final
+        });
         self.revision = self.revision.wrapping_add(1);
     }
 

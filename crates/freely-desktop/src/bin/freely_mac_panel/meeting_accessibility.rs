@@ -1,12 +1,14 @@
 use super::Message;
 use crate::model::ModelControl;
+use crate::preparation::SetupChoice;
 use crate::settings_window::SettingsControl;
 use crate::view::meeting_context::Action as ContextAction;
-use crate::view::{DiagnosticsOrigin, EndChoice};
+use crate::view::{presentation, screen_context, DiagnosticsOrigin, EndChoice};
 use crate::welcome;
+use freely_desktop::answer_actions::AnswerAction;
 use freely_mac_host::protocol::{
     AnswerGenerationId, AnswerRetry, AudioSourceRetry, MeetingAudioAction, MeetingAudioSource,
-    MeetingQuickAction, ShellAction, TranscriptExportFormat,
+    MeetingQuickAction, Route, ShellAction, TranscriptExportFormat,
 };
 use freely_storage::{MeetingContextPreset, ShortcutChord};
 use gpui::{canvas, px, Bounds, IntoElement, Pixels, Styled, WindowId};
@@ -32,8 +34,25 @@ pub(crate) enum Target {
     Clarify,
     Summary,
     Answer,
+    AnswerStatus,
+    MeetingError,
+    Transcript,
+    AnswerTab,
+    TranscriptTab,
+    JumpToLatest,
+    CopySelection,
+    ActionSelection,
+    ActionFilter,
+    FocusQuestion,
+    SubmitDraft,
+    EnableShortcuts,
     StopAnswer,
     RetryAnswer,
+    CopyAnswer,
+    FreezeAnswer,
+    UnfreezeAnswer,
+    DetailedAnswer,
+    ClearAnswer,
     WelcomeTitle,
     WelcomeCapture,
     WelcomeData,
@@ -64,6 +83,12 @@ pub(crate) enum Target {
     MeetingEnd,
     MeetingHide,
     MeetingSharingPrivacy,
+    ScreenRecipient,
+    ScreenSelection,
+    ScreenNotice,
+    PresentationState,
+    PresentationNotice,
+    PresentationInstructions,
     HintSetting,
     OpacitySetting,
     HintChoice0,
@@ -91,6 +116,34 @@ pub(crate) enum Target {
     SettingsSpeechLanguageRussian,
     SettingsContextAndInstructions,
     ContextOpen,
+    ProfilesOpen,
+    ProfilePrevious,
+    ProfileNext,
+    ProfileNew,
+    ProfileNone,
+    ProfilePreviousField,
+    ProfileNextField,
+    ProfileImport,
+    ProfileDelete,
+    ProfileConfirm,
+    ProfileCancelDelete,
+    ProfileSave,
+    ProfileClose,
+    AnswerOptionsStatus,
+    AnswerOptionStyle,
+    AnswerOptionLowerRate,
+    AnswerOptionRaiseRate,
+    AnswerOptionEnableAutomatic,
+    AnswerOptionDisableAutomatic,
+    AnswerOptionEnableMicrophone,
+    AnswerOptionDisableMicrophone,
+    AnswerOptionEnableSpeculation,
+    AnswerOptionDisableSpeculation,
+    AnswerOptionLowerNormal,
+    AnswerOptionRaiseNormal,
+    AnswerOptionLowerDetailed,
+    AnswerOptionRaiseDetailed,
+    AnswerOptionReasoning,
     ContextGeneral,
     ContextWorkMeeting,
     ContextInterview,
@@ -106,6 +159,10 @@ pub(crate) enum Target {
     SettingsLocalAnswerOpen,
     SettingsApiAnswerSummary,
     SettingsApiAnswerOpen,
+    ApiSavedModel,
+    ApiImageTest,
+    ApiImageStatus,
+    ApiProbeStatus,
     SettingsCustomAnswerSummary,
     SettingsCustomAnswerOpen,
     SettingsChatGptSummary,
@@ -130,6 +187,10 @@ pub(crate) enum Target {
     SettingsSpeechLanguageStatus,
     MeetingPause,
     MeetingResume,
+    MicrophonePause,
+    MicrophoneResume,
+    SystemAudioPause,
+    SystemAudioResume,
     MeetingStopCloudAudio,
     MeetingRetryMicrophone,
     MeetingRetrySystemAudio,
@@ -145,8 +206,25 @@ impl Target {
         Self::Clarify,
         Self::Summary,
         Self::Answer,
+        Self::AnswerStatus,
+        Self::MeetingError,
+        Self::Transcript,
+        Self::AnswerTab,
+        Self::TranscriptTab,
+        Self::JumpToLatest,
+        Self::CopySelection,
+        Self::ActionSelection,
+        Self::ActionFilter,
+        Self::FocusQuestion,
+        Self::SubmitDraft,
+        Self::EnableShortcuts,
         Self::StopAnswer,
         Self::RetryAnswer,
+        Self::CopyAnswer,
+        Self::FreezeAnswer,
+        Self::UnfreezeAnswer,
+        Self::DetailedAnswer,
+        Self::ClearAnswer,
         Self::WelcomeTitle,
         Self::WelcomeCapture,
         Self::WelcomeData,
@@ -177,6 +255,12 @@ impl Target {
         Self::MeetingEnd,
         Self::MeetingHide,
         Self::MeetingSharingPrivacy,
+        Self::ScreenRecipient,
+        Self::ScreenSelection,
+        Self::ScreenNotice,
+        Self::PresentationState,
+        Self::PresentationNotice,
+        Self::PresentationInstructions,
         Self::HintSetting,
         Self::OpacitySetting,
         Self::HintChoice0,
@@ -204,6 +288,34 @@ impl Target {
         Self::SettingsSpeechLanguageRussian,
         Self::SettingsContextAndInstructions,
         Self::ContextOpen,
+        Self::ProfilesOpen,
+        Self::ProfilePrevious,
+        Self::ProfileNext,
+        Self::ProfileNew,
+        Self::ProfileNone,
+        Self::ProfilePreviousField,
+        Self::ProfileNextField,
+        Self::ProfileImport,
+        Self::ProfileDelete,
+        Self::ProfileConfirm,
+        Self::ProfileCancelDelete,
+        Self::ProfileSave,
+        Self::ProfileClose,
+        Self::AnswerOptionsStatus,
+        Self::AnswerOptionStyle,
+        Self::AnswerOptionLowerRate,
+        Self::AnswerOptionRaiseRate,
+        Self::AnswerOptionEnableAutomatic,
+        Self::AnswerOptionDisableAutomatic,
+        Self::AnswerOptionEnableMicrophone,
+        Self::AnswerOptionDisableMicrophone,
+        Self::AnswerOptionEnableSpeculation,
+        Self::AnswerOptionDisableSpeculation,
+        Self::AnswerOptionLowerNormal,
+        Self::AnswerOptionRaiseNormal,
+        Self::AnswerOptionLowerDetailed,
+        Self::AnswerOptionRaiseDetailed,
+        Self::AnswerOptionReasoning,
         Self::ContextGeneral,
         Self::ContextWorkMeeting,
         Self::ContextInterview,
@@ -219,6 +331,10 @@ impl Target {
         Self::SettingsLocalAnswerOpen,
         Self::SettingsApiAnswerSummary,
         Self::SettingsApiAnswerOpen,
+        Self::ApiSavedModel,
+        Self::ApiImageTest,
+        Self::ApiImageStatus,
+        Self::ApiProbeStatus,
         Self::SettingsCustomAnswerSummary,
         Self::SettingsCustomAnswerOpen,
         Self::SettingsChatGptSummary,
@@ -243,6 +359,10 @@ impl Target {
         Self::SettingsSpeechLanguageStatus,
         Self::MeetingPause,
         Self::MeetingResume,
+        Self::MicrophonePause,
+        Self::MicrophoneResume,
+        Self::SystemAudioPause,
+        Self::SystemAudioResume,
         Self::MeetingStopCloudAudio,
         Self::MeetingRetryMicrophone,
         Self::MeetingRetrySystemAudio,
@@ -261,13 +381,36 @@ impl Target {
     pub(crate) fn identifier(self) -> &'static str {
         match self {
             Self::Status => "freely-meeting-status",
+            Self::ScreenRecipient => "freely-screen-recipient",
+            Self::ScreenSelection => "freely-screen-selection",
+            Self::ScreenNotice => "freely-screen-notice",
+            Self::PresentationState => "freely-presentation-state",
+            Self::PresentationNotice => "freely-presentation-notice",
+            Self::PresentationInstructions => "freely-presentation-instructions",
             Self::Hint => "freely-quick-hint",
             Self::Say => "freely-quick-say",
             Self::Clarify => "freely-quick-clarify",
             Self::Summary => "freely-quick-summary",
             Self::Answer => "freely-meeting-answer",
+            Self::AnswerStatus => "freely-meeting-answer-status",
+            Self::MeetingError => "freely-meeting-error",
+            Self::Transcript => "freely-meeting-transcript",
+            Self::AnswerTab => "freely-meeting-answer-tab",
+            Self::TranscriptTab => "freely-meeting-transcript-tab",
+            Self::JumpToLatest => "freely-transcript-jump-to-latest",
+            Self::CopySelection => "freely-copy-selection",
+            Self::ActionSelection => "freely-action-selection",
+            Self::ActionFilter => "freely-action-filter",
+            Self::FocusQuestion => "freely-focus-question",
+            Self::SubmitDraft => "freely-submit-question",
+            Self::EnableShortcuts => "freely-enable-shortcuts",
             Self::StopAnswer => "freely-answer-stop",
             Self::RetryAnswer => "freely-answer-retry",
+            Self::CopyAnswer => "freely-answer-copy",
+            Self::FreezeAnswer => "freely-answer-freeze",
+            Self::UnfreezeAnswer => "freely-answer-unfreeze",
+            Self::DetailedAnswer => "freely-answer-detailed",
+            Self::ClearAnswer => "freely-answer-clear",
             Self::WelcomeTitle => "freely-welcome-title",
             Self::WelcomeCapture => "freely-welcome-capture",
             Self::WelcomeData => "freely-welcome-data",
@@ -325,6 +468,34 @@ impl Target {
             Self::SettingsSpeechLanguageRussian => "freely-speech-language-ru",
             Self::SettingsContextAndInstructions => "freely-settings-context-and-instructions",
             Self::ContextOpen => "freely-context-open",
+            Self::ProfilesOpen => "freely-profiles-open",
+            Self::ProfilePrevious => "freely-profile-previous",
+            Self::ProfileNext => "freely-profile-next",
+            Self::ProfileNew => "freely-profile-new",
+            Self::ProfileNone => "freely-profile-none",
+            Self::ProfilePreviousField => "freely-profile-previous-field",
+            Self::ProfileNextField => "freely-profile-next-field",
+            Self::ProfileImport => "freely-profile-import",
+            Self::ProfileDelete => "freely-profile-delete",
+            Self::ProfileConfirm => "freely-profile-confirm",
+            Self::ProfileCancelDelete => "freely-profile-cancel-delete",
+            Self::ProfileSave => "freely-profile-save",
+            Self::ProfileClose => "freely-profile-close",
+            Self::AnswerOptionsStatus => "freely-answer-options-status",
+            Self::AnswerOptionStyle => "freely-answer-option-style",
+            Self::AnswerOptionLowerRate => "freely-answer-option-lower-rate",
+            Self::AnswerOptionRaiseRate => "freely-answer-option-raise-rate",
+            Self::AnswerOptionEnableAutomatic => "freely-answer-option-enable-automatic",
+            Self::AnswerOptionDisableAutomatic => "freely-answer-option-disable-automatic",
+            Self::AnswerOptionEnableMicrophone => "freely-answer-option-enable-microphone",
+            Self::AnswerOptionDisableMicrophone => "freely-answer-option-disable-microphone",
+            Self::AnswerOptionEnableSpeculation => "freely-answer-option-enable-speculation",
+            Self::AnswerOptionDisableSpeculation => "freely-answer-option-disable-speculation",
+            Self::AnswerOptionLowerNormal => "freely-answer-option-lower-normal",
+            Self::AnswerOptionRaiseNormal => "freely-answer-option-raise-normal",
+            Self::AnswerOptionLowerDetailed => "freely-answer-option-lower-detailed",
+            Self::AnswerOptionRaiseDetailed => "freely-answer-option-raise-detailed",
+            Self::AnswerOptionReasoning => "freely-answer-option-reasoning",
             Self::ContextGeneral => "freely-context-general",
             Self::ContextWorkMeeting => "freely-context-work-meeting",
             Self::ContextInterview => "freely-context-interview",
@@ -340,6 +511,10 @@ impl Target {
             Self::SettingsLocalAnswerOpen => "freely-settings-local-answer-open",
             Self::SettingsApiAnswerSummary => "freely-settings-api-answer-summary",
             Self::SettingsApiAnswerOpen => "freely-settings-api-answer-open",
+            Self::ApiSavedModel => "freely-api-saved-model",
+            Self::ApiImageTest => "freely-api-test-image",
+            Self::ApiImageStatus => "freely-api-image-status",
+            Self::ApiProbeStatus => "freely-api-probe-status",
             Self::SettingsCustomAnswerSummary => "freely-settings-custom-answer-summary",
             Self::SettingsCustomAnswerOpen => "freely-settings-custom-answer-open",
             Self::SettingsChatGptSummary => "freely-settings-chatgpt-summary",
@@ -364,6 +539,10 @@ impl Target {
             Self::SettingsSpeechLanguageStatus => "freely-settings-speech-language-status",
             Self::MeetingPause => "freely-meeting-pause",
             Self::MeetingResume => "freely-meeting-resume",
+            Self::MicrophonePause => "freely-meeting-pause-microphone",
+            Self::MicrophoneResume => "freely-meeting-resume-microphone",
+            Self::SystemAudioPause => "freely-meeting-pause-system-audio",
+            Self::SystemAudioResume => "freely-meeting-resume-system-audio",
             Self::MeetingStopCloudAudio => "freely-meeting-stop-cloud-audio",
             Self::MeetingRetryMicrophone => "freely-meeting-retry-microphone",
             Self::MeetingRetrySystemAudio => "freely-meeting-retry-system-audio",
@@ -374,6 +553,12 @@ impl Target {
         matches!(
             self,
             Self::Status
+                | Self::ScreenRecipient
+                | Self::ScreenSelection
+                | Self::ScreenNotice
+                | Self::PresentationState
+                | Self::PresentationNotice
+                | Self::PresentationInstructions
                 | Self::MeetingTimer
                 | Self::MeetingSources
                 | Self::HintSetting
@@ -382,11 +567,15 @@ impl Target {
                 | Self::SettingsAnswerStatus
                 | Self::SettingsLocalAnswerSummary
                 | Self::SettingsApiAnswerSummary
+                | Self::ApiSavedModel
+                | Self::ApiImageStatus
+                | Self::ApiProbeStatus
                 | Self::SettingsCustomAnswerSummary
                 | Self::SettingsChatGptSummary
                 | Self::SettingsGrokBuildSummary
                 | Self::DiagnosticsStatus
                 | Self::ContextStatus
+                | Self::AnswerOptionsStatus
                 | Self::EndPrompt
                 | Self::EndSummary
                 | Self::EndStatus
@@ -394,6 +583,11 @@ impl Target {
                 | Self::SettingsAnswerLanguageStatus
                 | Self::SettingsSpeechLanguageStatus
                 | Self::Answer
+                | Self::AnswerStatus
+                | Self::MeetingError
+                | Self::Transcript
+                | Self::ActionSelection
+                | Self::ActionFilter
                 | Self::WelcomeTitle
                 | Self::WelcomeCapture
                 | Self::WelcomeData
@@ -413,15 +607,17 @@ impl From<MeetingQuickAction> for Target {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnswerControl {
     Stop(AnswerGenerationId),
     Retry(AnswerRetry),
+    Displayed(AnswerAction, AnswerGenerationId),
 }
 
 impl AnswerControl {
     pub(crate) fn message(self) -> Message {
         match self {
+            Self::Displayed(action, generation) => Message::DisplayedAnswer(action, generation),
             Self::Stop(generation) => Message::Action(ShellAction::StopAnswer { generation }),
             Self::Retry(AnswerRetry::Text(generation)) => {
                 Message::Action(ShellAction::RetryAnswer { generation })
@@ -438,6 +634,7 @@ pub(crate) struct MeetingAudioControl {
     pub(crate) session: Uuid,
     pub(crate) action: MeetingAudioAction,
     pub(crate) revision: u64,
+    pub(crate) power_revision: u64,
     pub(crate) compact: bool,
 }
 
@@ -460,6 +657,12 @@ impl MeetingAudioRetryControl {
 #[derive(Clone, Copy)]
 pub(crate) enum MeetingPanelControl {
     Hint,
+    SelectRoute(Route),
+    JumpToLatest,
+    CopySelection(Uuid),
+    FocusQuestion,
+    SubmitDraft(Option<Uuid>),
+    EnableShortcuts,
     Collapse,
     Expand,
     End,
@@ -476,6 +679,12 @@ impl MeetingPanelControl {
             Self::Hint => Message::Action(ShellAction::QuickAction {
                 action: MeetingQuickAction::Hint,
             }),
+            Self::SelectRoute(route) => Message::SelectRoute(route),
+            Self::JumpToLatest => Message::JumpToLatest,
+            Self::CopySelection(id) => Message::CopySelection(Some(id)),
+            Self::FocusQuestion => Message::Action(ShellAction::FocusQuestion),
+            Self::SubmitDraft(session) => Message::SubmitDraft(session, None),
+            Self::EnableShortcuts => Message::Action(ShellAction::EnableShortcuts),
             Self::Collapse => Message::SetCompactMeeting(true),
             Self::Expand => Message::SetCompactMeeting(false),
             Self::End => Message::ConfirmEnd,
@@ -490,6 +699,7 @@ impl MeetingPanelControl {
 
 #[derive(Clone, Copy)]
 enum Press {
+    ApiImageTest(u64),
     Quick(MeetingQuickAction),
     Answer(AnswerControl),
     Welcome(welcome::Action),
@@ -515,6 +725,9 @@ enum Press {
 impl Press {
     fn message(self) -> Message {
         match self {
+            Self::ApiImageTest(revision) => {
+                Message::ApiAnswer(crate::api_answers::Action::VerifyImage(revision))
+            }
             Self::Quick(action) => Message::Action(ShellAction::QuickAction { action }),
             Self::Answer(action) => action.message(),
             Self::Welcome(action) => Message::Welcome(action),
@@ -537,8 +750,46 @@ impl Press {
     }
 }
 
+// Dynamic rows carry the action that was actually painted. In particular a retained
+// VoiceOver button must not approve a new preview or a different Presentation.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Choice {
+    Setup(SetupChoice),
+    Screen(screen_context::Action),
+    Presentation(presentation::Action),
+}
+
+impl From<SetupChoice> for Choice {
+    fn from(value: SetupChoice) -> Self {
+        Self::Setup(value)
+    }
+}
+
+impl From<screen_context::Action> for Choice {
+    fn from(value: screen_context::Action) -> Self {
+        Self::Screen(value)
+    }
+}
+
+impl From<presentation::Action> for Choice {
+    fn from(value: presentation::Action) -> Self {
+        Self::Presentation(value)
+    }
+}
+
+impl Choice {
+    pub(crate) fn message(self) -> Message {
+        match self {
+            Self::Setup(choice) => Message::SetupChoice(choice),
+            Self::Screen(action) => Message::ScreenContext(action),
+            Self::Presentation(action) => Message::Presentation(action),
+        }
+    }
+}
+
 struct Action {
     press: Rc<Cell<Option<Press>>>,
+    choice: Option<Choice>,
     send: UnboundedSender<Message>,
 }
 
@@ -549,7 +800,17 @@ struct Node {
 
 impl Node {
     fn new(target: Target, mtm: MainThreadMarker, send: &UnboundedSender<Message>) -> Self {
-        let (view, role, press) = if target.is_text() {
+        Self::create(target.identifier(), target.is_text(), None, mtm, send)
+    }
+
+    fn create(
+        id: &str,
+        text: bool,
+        choice: Option<Choice>,
+        mtm: MainThreadMarker,
+        send: &UnboundedSender<Message>,
+    ) -> Self {
+        let (view, role, press) = if text {
             (
                 NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO),
                 unsafe { NSAccessibilityStaticTextRole },
@@ -559,6 +820,7 @@ impl Node {
             let press = Rc::new(Cell::new(None));
             let view = ActionView::alloc(mtm).set_ivars(Action {
                 press: press.clone(),
+                choice,
                 send: send.clone(),
             });
             let view: Retained<ActionView> =
@@ -571,7 +833,7 @@ impl Node {
         };
         view.setAccessibilityElement(true);
         view.setAccessibilityRole(Some(role));
-        view.setAccessibilityIdentifier(Some(&NSString::from_str(target.identifier())));
+        view.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
         view.setHidden(true);
         Self { view, press }
     }
@@ -585,6 +847,9 @@ impl Node {
 
 fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
     match next {
+        Some(Press::ApiImageTest(revision)) => {
+            !matches!(previous, Some(Press::ApiImageTest(current)) if current == revision)
+        }
         Some(Press::EndChoice(revision, _)) => {
             !matches!(previous, Some(Press::EndChoice(current, _)) if current == revision)
         }
@@ -605,6 +870,14 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
             previous,
             Some(Press::MeetingPanel(MeetingPanelControl::Audio(current))) if current == control
         ),
+        Some(Press::MeetingPanel(MeetingPanelControl::CopySelection(id))) => !matches!(
+            previous,
+            Some(Press::MeetingPanel(MeetingPanelControl::CopySelection(current))) if current == id
+        ),
+        Some(Press::MeetingPanel(MeetingPanelControl::SubmitDraft(session))) => !matches!(
+            previous,
+            Some(Press::MeetingPanel(MeetingPanelControl::SubmitDraft(current))) if current == session
+        ),
         Some(Press::MeetingPanel(MeetingPanelControl::RetryAudio(control))) => !matches!(
             previous,
             Some(Press::MeetingPanel(MeetingPanelControl::RetryAudio(current))) if current == control
@@ -615,6 +888,7 @@ fn replace_action_view(previous: Option<Press>, next: Option<Press>) -> bool {
 
 pub(crate) struct Projection {
     nodes: [RefCell<Rc<Node>>; NODE_COUNT],
+    choices: RefCell<Vec<(Choice, Node)>>,
     send: UnboundedSender<Message>,
 }
 
@@ -643,7 +917,9 @@ define_class!(
                 && action
                     .press
                     .get()
-                    .is_some_and(|press| action.send.send(press.message()).is_ok())
+                    .map(Press::message)
+                    .or_else(|| action.choice.clone().map(Choice::message))
+                    .is_some_and(|message| action.send.send(message).is_ok())
         }
     }
 );
@@ -671,7 +947,11 @@ impl MeetingAccessibility {
         send: UnboundedSender<Message>,
     ) -> Retained<Self> {
         let nodes = Target::ALL.map(|target| RefCell::new(Rc::new(Node::new(target, mtm, &send))));
-        let group = Self::alloc(mtm).set_ivars(Projection { nodes, send });
+        let group = Self::alloc(mtm).set_ivars(Projection {
+            nodes,
+            choices: RefCell::default(),
+            send,
+        });
         let group: Retained<Self> =
             unsafe { msg_send![super(group), initWithFrame: content.bounds()] };
         group.setAccessibilityElement(true);
@@ -691,10 +971,10 @@ impl MeetingAccessibility {
     }
 
     pub(crate) fn clear(&self) {
-        self.publish(std::array::from_fn(|_| None));
+        self.publish(std::array::from_fn(|_| None), Vec::new());
     }
 
-    fn publish(&self, frame: [Option<Sample>; NODE_COUNT]) {
+    fn publish(&self, frame: [Option<Sample>; NODE_COUNT], choices: Vec<ChoiceSample>) {
         // A deferred render may outlive Hide. Never republish into an ordered-out window.
         let visible = self.window().is_some_and(|window| window.isVisible());
         let height = self.bounds().size.height;
@@ -752,6 +1032,16 @@ impl MeetingAccessibility {
                     if matches!(
                         target,
                         Target::Status
+                            | Target::ContextStatus
+                            | Target::AnswerOptionsStatus
+                            | Target::ScreenNotice
+                            | Target::PresentationState
+                            | Target::PresentationNotice
+                            | Target::AnswerStatus
+                            | Target::ApiImageStatus
+                            | Target::ApiProbeStatus
+                            | Target::MeetingError
+                            | Target::ActionSelection
                             | Target::EndStatus
                             | Target::LocalSpeechModelStatus
                             | Target::SettingsAnswerLanguageStatus
@@ -772,6 +1062,49 @@ impl MeetingAccessibility {
                 layout_changed = true;
             }
         }
+        // The inventory is variable in size. Keep each visible button bound to
+        // its exact choice. A retained AX reference must never select the app
+        // or device that later occupies the same row.
+        let mut previous = projection.choices.take();
+        let mut current = Vec::with_capacity(choices.len());
+        for sample in choices.into_iter().filter(|_| visible) {
+            let node = if let Some(index) = previous
+                .iter()
+                .position(|(choice, _)| *choice == sample.choice)
+            {
+                previous.swap_remove(index).1
+            } else {
+                let node = Node::create(
+                    &sample.id,
+                    false,
+                    Some(sample.choice.clone()),
+                    self.mtm(),
+                    &projection.send,
+                );
+                self.addSubview(&node.view);
+                layout_changed = true;
+                node
+            };
+            let rect = cocoa_frame(sample.bounds, height);
+            if rect != node.view.frame() {
+                node.view.setFrame(rect);
+                layout_changed = true;
+            }
+            let label = NSString::from_str(&sample.label);
+            if node.view.accessibilityLabel().as_deref() != Some(&*label) {
+                node.view.setAccessibilityLabel(Some(&label));
+                layout_changed = true;
+            }
+            node.view.setHidden(false);
+            current.push((sample.choice, node));
+        }
+        projection.choices.replace(current);
+        for (_, retired) in previous {
+            retired.view.setHidden(true);
+            retired.view.setAccessibilityLabel(None);
+            retired.view.removeFromSuperview();
+            layout_changed = true;
+        }
         if visible && layout_changed {
             // This event refreshes the tree without moving keyboard or VoiceOver focus.
             unsafe {
@@ -788,11 +1121,19 @@ struct Sample {
     action: Option<Press>,
 }
 
+struct ChoiceSample {
+    bounds: Bounds<Pixels>,
+    id: String,
+    label: String,
+    choice: Choice,
+}
+
 pub(crate) struct Frame(Rc<FrameState>);
 
 struct FrameState {
     bridge: Weak<MeetingAccessibility>,
     samples: RefCell<[Option<Sample>; NODE_COUNT]>,
+    choices: RefCell<Vec<ChoiceSample>>,
     scheduled: Cell<bool>,
 }
 
@@ -801,6 +1142,7 @@ impl Frame {
         Self(Rc::new(FrameState {
             bridge,
             samples: RefCell::new(std::array::from_fn(|_| None)),
+            choices: RefCell::default(),
             scheduled: Cell::new(false),
         }))
     }
@@ -812,6 +1154,19 @@ impl Frame {
         value: Option<String>,
     ) -> impl IntoElement + use<> {
         self.sample(target, label, value, None)
+    }
+
+    pub(crate) fn image_probe_marker(
+        &self,
+        name: String,
+        revision: u64,
+    ) -> impl IntoElement + use<> {
+        self.sample(
+            Target::ApiImageTest,
+            name,
+            None,
+            Some(Press::ApiImageTest(revision)),
+        )
     }
 
     pub(crate) fn settings_marker(
@@ -831,6 +1186,24 @@ impl Frame {
     ) -> Option<impl IntoElement + use<>> {
         let target = match action {
             ContextAction::Open => Target::ContextOpen,
+            ContextAction::OpenProfiles => Target::ProfilesOpen,
+            ContextAction::Profile(_, action) => {
+                use freely_desktop::profiles::Action;
+                match action {
+                    Action::Previous => Target::ProfilePrevious,
+                    Action::Next => Target::ProfileNext,
+                    Action::New => Target::ProfileNew,
+                    Action::None => Target::ProfileNone,
+                    Action::PreviousField => Target::ProfilePreviousField,
+                    Action::NextField => Target::ProfileNextField,
+                    Action::Import => Target::ProfileImport,
+                    Action::Delete => Target::ProfileDelete,
+                    Action::Confirm => Target::ProfileConfirm,
+                    Action::CancelDelete => Target::ProfileCancelDelete,
+                    Action::Save => Target::ProfileSave,
+                    Action::Close => Target::ProfileClose,
+                }
+            }
             ContextAction::Select(MeetingContextPreset::General) => Target::ContextGeneral,
             ContextAction::Select(MeetingContextPreset::WorkMeeting) => Target::ContextWorkMeeting,
             ContextAction::Select(MeetingContextPreset::Interview) => Target::ContextInterview,
@@ -885,6 +1258,13 @@ impl Frame {
         let target = match action {
             AnswerControl::Stop(_) => Target::StopAnswer,
             AnswerControl::Retry(_) => Target::RetryAnswer,
+            AnswerControl::Displayed(action, _) => match action {
+                AnswerAction::Copy => Target::CopyAnswer,
+                AnswerAction::Freeze => Target::FreezeAnswer,
+                AnswerAction::Unfreeze => Target::UnfreezeAnswer,
+                AnswerAction::Detailed => Target::DetailedAnswer,
+                AnswerAction::Clear => Target::ClearAnswer,
+            },
         };
         self.sample(target, label.to_owned(), None, Some(Press::Answer(action)))
     }
@@ -896,6 +1276,13 @@ impl Frame {
     ) -> impl IntoElement + use<> {
         let target = match control {
             MeetingPanelControl::Hint => Target::Hint,
+            MeetingPanelControl::SelectRoute(Route::Answer) => Target::AnswerTab,
+            MeetingPanelControl::SelectRoute(Route::Transcript) => Target::TranscriptTab,
+            MeetingPanelControl::JumpToLatest => Target::JumpToLatest,
+            MeetingPanelControl::CopySelection(_) => Target::CopySelection,
+            MeetingPanelControl::FocusQuestion => Target::FocusQuestion,
+            MeetingPanelControl::SubmitDraft(_) => Target::SubmitDraft,
+            MeetingPanelControl::EnableShortcuts => Target::EnableShortcuts,
             MeetingPanelControl::Collapse => Target::MeetingCollapse,
             MeetingPanelControl::Expand => Target::MeetingExpand,
             MeetingPanelControl::End => Target::MeetingEnd,
@@ -905,6 +1292,18 @@ impl Frame {
             MeetingPanelControl::Audio(control) => match control.action {
                 MeetingAudioAction::Pause => Target::MeetingPause,
                 MeetingAudioAction::Resume => Target::MeetingResume,
+                MeetingAudioAction::PauseSource(MeetingAudioSource::Microphone) => {
+                    Target::MicrophonePause
+                }
+                MeetingAudioAction::ResumeSource(MeetingAudioSource::Microphone) => {
+                    Target::MicrophoneResume
+                }
+                MeetingAudioAction::PauseSource(MeetingAudioSource::SystemAudio) => {
+                    Target::SystemAudioPause
+                }
+                MeetingAudioAction::ResumeSource(MeetingAudioSource::SystemAudio) => {
+                    Target::SystemAudioResume
+                }
                 MeetingAudioAction::RevokeCloudSpeech => Target::MeetingStopCloudAudio,
             },
             MeetingPanelControl::RetryAudio(control) => match control.source {
@@ -1041,6 +1440,23 @@ impl Frame {
         self.sample(targets[index], label, None, Some(Press::TextSize(percent)))
     }
 
+    pub(crate) fn choice_marker<T: Into<Choice>>(
+        &self,
+        id: String,
+        label: String,
+        choice: T,
+    ) -> impl IntoElement + use<T> {
+        let choice = choice.into();
+        self.observe(move |frame, bounds| {
+            frame.choices.borrow_mut().push(ChoiceSample {
+                bounds,
+                id,
+                label,
+                choice,
+            });
+        })
+    }
+
     fn sample(
         &self,
         target: Target,
@@ -1048,23 +1464,32 @@ impl Frame {
         value: Option<String>,
         action: Option<Press>,
     ) -> impl IntoElement + use<> {
+        self.observe(move |frame, bounds| {
+            frame.samples.borrow_mut()[target as usize] = Some(Sample {
+                bounds,
+                label,
+                value,
+                action,
+            });
+        })
+    }
+
+    fn observe(
+        &self,
+        record: impl FnOnce(&FrameState, Bounds<Pixels>) + 'static,
+    ) -> impl IntoElement {
         let frame = self.0.clone();
         canvas(
             move |bounds, window, cx| {
                 let bounds = bounds.intersect(&window.content_mask().bounds);
                 if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
-                    frame.samples.borrow_mut()[target as usize] = Some(Sample {
-                        bounds,
-                        label,
-                        value,
-                        action,
-                    });
+                    record(&frame, bounds);
                 }
                 if !frame.scheduled.replace(true) {
                     window.defer(cx, move |_, _| {
                         if let Some(bridge) = frame.bridge.load() {
                             let samples = frame.samples.replace(std::array::from_fn(|_| None));
-                            bridge.publish(samples);
+                            bridge.publish(samples, frame.choices.take());
                         }
                     });
                 }
@@ -1103,11 +1528,20 @@ mod tests {
     }
 
     #[test]
+    fn image_test_retires_the_old_accessibility_button_on_route_change() {
+        let press = |revision| Some(Press::ApiImageTest(revision));
+        assert!(!replace_action_view(press(1), press(1)));
+        assert!(replace_action_view(press(1), press(2)));
+        assert!(replace_action_view(None, press(1)));
+    }
+
+    #[test]
     fn meeting_audio_retires_retained_ax_actions_when_their_owner_changes() {
         let control = MeetingAudioControl {
             session: Uuid::new_v4(),
             action: MeetingAudioAction::RevokeCloudSpeech,
             revision: 1,
+            power_revision: 0,
             compact: true,
         };
         let press = |control| Some(Press::MeetingPanel(MeetingPanelControl::Audio(control)));
@@ -1119,6 +1553,10 @@ mod tests {
             },
             MeetingAudioControl {
                 revision: 2,
+                ..control
+            },
+            MeetingAudioControl {
+                power_revision: 1,
                 ..control
             },
             MeetingAudioControl {

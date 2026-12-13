@@ -572,6 +572,106 @@ async fn benchmark_decode_observes_suppressed_windows_and_emitted_revisions() {
 }
 
 #[tokio::test]
+async fn queued_endpoint_overtakes_stale_partial_after_busy_decoder() {
+    let origin = monotonic_uptime_seconds() - 10.0;
+    let ingress = Arc::new(AudioIngress::default());
+    let pipeline = Arc::new(SourcePipeline::new(
+        AudioSource::SystemAudio,
+        SourceEpoch::new(1),
+        ingress.clone(),
+        Arc::new(ScriptedTranscriber(Mutex::new(VecDeque::from([
+            Ok("first"),
+            Ok("second"),
+            Ok("unnecessary decode"),
+        ])))),
+        origin,
+        None,
+    ));
+    // While the first final is being processed, the end of the second
+    // utterance arrives. Both utterances must retain their full boundaries.
+    for frame in 0..63 {
+        let sample = if (20..43).contains(&frame) { 0.0 } else { 0.1 };
+        ingress.offer(&[sample; 320], 16_000.0, origin + frame as f64 / 50.0);
+    }
+    let mut events = Vec::new();
+    let run = pipeline.run(|event| {
+        if events.is_empty() {
+            for frame in 63..86 {
+                ingress.offer(&[0.0; 320], 16_000.0, origin + frame as f64 / 50.0);
+            }
+        } else if matches!(event, TranscriptEvent::Finalize(_)) {
+            pipeline.stop();
+        }
+        events.push(event);
+    });
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [TranscriptEvent::Finalize(first), TranscriptEvent::Finalize(second)]
+            if first.text == "first" && second.text == "second"
+                && first.end_time < second.start_time && second.end_time > 1.25
+    ));
+    assert_eq!(pipeline.snapshot().received_frames, 86);
+    assert_eq!(pipeline.snapshot().dropped_seconds, 0.0);
+}
+
+#[tokio::test]
+async fn terminal_source_failure_retracts_only_the_unfinished_window() {
+    for device_lost in [true, false] {
+        let origin = monotonic_uptime_seconds() - 1.0;
+        let ingress = Arc::new(AudioIngress::default());
+        let pipeline = Arc::new(SourcePipeline::new(
+            AudioSource::SystemAudio,
+            SourceEpoch::new(7),
+            ingress.clone(),
+            Arc::new(ScriptedTranscriber(Mutex::new(VecDeque::from([
+                Ok("unfinished"),
+                Err(SttError::InferenceFailed("fixture error".into())),
+            ])))),
+            origin,
+            None,
+        ));
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let running = pipeline.clone();
+        let task = tokio::spawn(async move {
+            running.run(|event| events.send(event).unwrap()).await;
+        });
+        ingress.offer(&[0.1; 8_000], 16_000.0, origin);
+        let TranscriptEvent::Upsert(partial) = next_decode_event(&mut received).await else {
+            panic!("expected partial before failure");
+        };
+        let expected = if device_lost {
+            ingress.fail("disconnected");
+            DiscontinuityCause::SourceUnavailable
+        } else {
+            ingress.offer(&[0.1; 8_000], 16_000.0, origin + 0.5);
+            DiscontinuityCause::DecodingFailure
+        };
+        assert!(matches!(
+            next_decode_event(&mut received).await,
+            TranscriptEvent::Retract { id, source, stream_epoch, revision, sequence }
+                if id == partial.id && source == partial.source && stream_epoch == partial.stream_epoch
+                    && revision == partial.revision + 1 && sequence == Some(partial.sequence)
+        ));
+        let TranscriptEvent::Gap(gap) = next_decode_event(&mut received).await else {
+            panic!("expected one terminal gap");
+        };
+        assert_eq!(gap.cause, expected);
+        assert_eq!(gap.start_time, partial.start_time);
+        assert!(gap.end_time >= partial.end_time);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.try_recv().is_err());
+        assert!(pipeline.snapshot().failure.is_some());
+        assert!(!ingress.is_accepting());
+    }
+}
+
+#[tokio::test]
 async fn disconnected_worker_retracts_its_partial_and_keeps_receiving_new_audio() {
     assert_recovery_then_terminal_loss(
         SttError::WorkerDisconnected,

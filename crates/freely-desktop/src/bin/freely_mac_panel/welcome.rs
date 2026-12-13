@@ -2,14 +2,14 @@ use crate::api_answers::Action as ApiAnswerAction;
 use crate::appearance::{colors, scaled_length, PANEL_GAP};
 use crate::local_answers::Action as LocalAnswerAction;
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
-use crate::preparation::{activates_model_control, option, option_with_label, text, Preparation};
+use crate::preparation::{option, option_with_label, text, Preparation};
 use crate::run::Message;
 use crate::view::chatgpt_settings::Action as ChatGptAction;
 use crate::view::custom_answers::Action as CustomAnswerAction;
 use crate::view::grok_build_settings::Action as GrokBuildAction;
 use crate::view::PanelView;
 use freely_mac_host::protocol::MeetingLanguage;
-use gpui::{div, prelude::*, px, rgb, Context, Div, KeyDownEvent, Stateful};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Stateful};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SetupPage {
@@ -98,12 +98,6 @@ fn control(
     button
         .on_click(cx.listener(move |view, _, _, _| {
             let _ = view.send.send(Message::Welcome(action));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            if !event.is_held && activates_model_control(event) {
-                cx.stop_propagation();
-                let _ = view.send.send(Message::Welcome(action));
-            }
         }))
         .relative()
         .when_some(accessibility, |button, accessibility| {

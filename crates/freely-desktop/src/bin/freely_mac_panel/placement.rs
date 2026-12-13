@@ -2,7 +2,7 @@ use crate::Message;
 use block2::RcBlock;
 use freely_platform_mac::panel::panel_display_identity;
 use freely_storage::PanelGeometry;
-use gpui::{AppContext, AsyncApp};
+use gpui::AsyncApp;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_app_kit::{
@@ -15,39 +15,57 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const DRAG_POLL: Duration = Duration::from_millis(50);
 
-pub(super) struct CompactPlacement {
+pub(super) struct PanelPlacement {
     mtm: MainThreadMarker,
-    saved: Option<PanelGeometry>,
+    compact: Option<PanelGeometry>,
+    expanded: Option<PanelGeometry>,
+    expanded_frame: Option<NSRect>,
     drag: Option<(u64, [f64; 2])>,
     revision: u64,
 }
 
-impl CompactPlacement {
-    pub(super) fn new(mtm: MainThreadMarker, saved: Option<PanelGeometry>) -> Self {
+impl PanelPlacement {
+    pub(super) fn new(
+        mtm: MainThreadMarker,
+        compact: Option<PanelGeometry>,
+        expanded: Option<PanelGeometry>,
+    ) -> Self {
         Self {
             mtm,
-            saved: saved.filter(|geometry| !geometry.expanded && geometry.is_valid()),
+            compact: compact.filter(|geometry| !geometry.expanded && geometry.is_valid()),
+            expanded: expanded.filter(|geometry| geometry.expanded && geometry.is_valid()),
+            expanded_frame: None,
             drag: None,
             revision: 0,
         }
     }
 
-    pub(super) fn restore(&self, window: &NSWindow) {
+    pub(super) fn restore(&mut self, window: &NSWindow, compact: bool) {
         let mut frame = window.frame();
-        if let Some(saved) = &self.saved {
-            frame.origin = NSPoint::new(saved.x, saved.y + saved.height - frame.size.height);
+        let saved = if compact {
+            self.compact.as_ref()
+        } else {
+            self.expanded.as_ref()
+        };
+        if let Some(saved) = saved {
+            frame = restored_frame(frame, saved, window.minSize());
         }
-        if let Some(screen) = select_screen(self.mtm, frame, self.saved.as_ref()) {
+        if let Some(screen) = select_screen(self.mtm, frame, saved) {
             set_frame_if_changed(window, clamp_frame(frame, screen.visibleFrame()));
         }
+        self.expanded_frame = (!compact).then(|| window.frame());
     }
 
-    pub(super) fn displays_changed(&mut self, visible_compact_window: Option<&NSWindow>) {
+    pub(super) fn displays_changed(&mut self, visible_window: Option<&NSWindow>) {
         self.drag = None;
-        if let Some(window) = visible_compact_window {
+        if let Some(window) = visible_window {
             let frame = window.frame();
             if let Some(screen) = select_screen(self.mtm, frame, None) {
                 set_frame_if_changed(window, clamp_frame(frame, screen.visibleFrame()));
+            }
+            // Monitor recovery must not overwrite a placement on a detached display.
+            if self.expanded_frame.is_some() {
+                self.expanded_frame = Some(window.frame());
             }
         }
     }
@@ -77,13 +95,19 @@ impl CompactPlacement {
             schedule_drag_poll(cx, send, revision);
             return None;
         }
-        self.finish_drag(window)
+        self.finish_placement(window)
     }
 
-    pub(super) fn finish_drag(&mut self, window: &NSWindow) -> Option<PanelGeometry> {
-        let (_, origin) = self.drag.take()?;
+    pub(super) fn finish_placement(&mut self, window: &NSWindow) -> Option<PanelGeometry> {
         let frame = window.frame();
-        if left_pressed() || [frame.origin.x, frame.origin.y] == origin || !window.isVisible() {
+        let moved = self
+            .drag
+            .take()
+            .is_some_and(|(_, origin)| [frame.origin.x, frame.origin.y] != origin);
+        let resized = self
+            .expanded_frame
+            .is_some_and(|previous| previous.size != frame.size);
+        if (!moved && !resized) || left_pressed() || !window.isVisible() || !window.isMovable() {
             return None;
         }
         let screen = select_screen(self.mtm, frame, None)?;
@@ -91,7 +115,7 @@ impl CompactPlacement {
         let frame = clamp_frame(frame, screen.visibleFrame());
         let geometry = PanelGeometry {
             display_id,
-            expanded: false,
+            expanded: self.expanded_frame.is_some(),
             x: frame.origin.x,
             y: frame.origin.y,
             width: frame.size.width,
@@ -102,9 +126,28 @@ impl CompactPlacement {
             return None;
         }
         set_frame_if_changed(window, frame);
-        self.saved = Some(geometry.clone());
+        if geometry.expanded {
+            self.expanded = Some(geometry.clone());
+            self.expanded_frame = Some(frame);
+        } else {
+            self.compact = Some(geometry.clone());
+        }
         Some(geometry)
     }
+}
+
+fn restored_frame(
+    mut frame: NSRect,
+    saved: &PanelGeometry,
+    minimum: objc2_foundation::NSSize,
+) -> NSRect {
+    // Compact height follows text size. Expanded dimensions are user-resizable.
+    if saved.expanded {
+        frame.size.width = saved.width.max(minimum.width);
+        frame.size.height = saved.height.max(minimum.height);
+    }
+    frame.origin = NSPoint::new(saved.x, saved.y + saved.height - frame.size.height);
+    frame
 }
 
 fn schedule_drag_poll(cx: &AsyncApp, send: &UnboundedSender<Message>, revision: u64) {
@@ -114,7 +157,7 @@ fn schedule_drag_poll(cx: &AsyncApp, send: &UnboundedSender<Message>, revision: 
     executor
         .spawn(async move {
             timer.await;
-            let _ = send.send(Message::PollCompactDrag(revision));
+            let _ = send.send(Message::PollPanelDrag(revision));
         })
         .detach();
 }
@@ -212,6 +255,34 @@ impl Drop for ScreenChangeWatch {
 mod tests {
     use super::*;
     use objc2_foundation::NSSize;
+
+    #[test]
+    fn expanded_dimensions_restore_without_reverting_compact_text_scale() {
+        let mut saved = PanelGeometry {
+            display_id: 2,
+            display_uuid: None,
+            x: -800.0,
+            y: 120.0,
+            width: 940.0,
+            height: 640.0,
+            expanded: true,
+        };
+        let current = NSRect::new(NSPoint::new(15.0, 26.0), NSSize::new(720.0, 192.0));
+        let minimum = NSSize::new(520.0, 360.0);
+        let restored = restored_frame(current, &saved, minimum);
+        assert_eq!(
+            restored,
+            NSRect::new(NSPoint::new(-800.0, 120.0), NSSize::new(940.0, 640.0))
+        );
+        let available = NSRect::new(NSPoint::new(0.0, 24.0), NSSize::new(800.0, 600.0));
+        assert_eq!(clamp_frame(restored, available), available);
+        saved.expanded = false;
+        saved.height = 128.0;
+        assert_eq!(
+            restored_frame(current, &saved, minimum),
+            NSRect::new(NSPoint::new(-800.0, 56.0), current.size,)
+        );
+    }
 
     #[test]
     fn frame_on_removed_left_display_moves_inside_the_remaining_work_area() {

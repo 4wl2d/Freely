@@ -15,6 +15,125 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 #[test]
+fn automatic_requests_require_an_explicit_choice_for_the_same_model_and_credential() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = DesktopSettings::default();
+    assert!(settings.approve_automatic_answers(true).is_err());
+    let selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "one".into());
+    settings.api_answer = Some(selected.clone());
+    settings.preferences.ai.automatic_answers = true;
+    writer.save(&settings).unwrap();
+    assert!(
+        !store
+            .read_existing()
+            .unwrap()
+            .preferences
+            .ai
+            .automatic_answers
+    );
+
+    settings.approve_automatic_answers(false).unwrap();
+    assert!(settings
+        .api_answer
+        .as_mut()
+        .unwrap()
+        .record_image_input_verification());
+    writer.save(&settings).unwrap();
+    let mut saved = store.read_existing().unwrap();
+    assert!(saved.preferences.ai.automatic_answers);
+    assert!(!saved.preferences.ai.local_speech_triggers_answers);
+    saved.preferences.ai.local_speech_triggers_answers = true;
+    writer.save(&saved).unwrap();
+    let downgraded = store.read_existing().unwrap();
+    assert!(!downgraded.preferences.ai.automatic_answers);
+    assert!(!downgraded.preferences.ai.local_speech_triggers_answers);
+
+    settings.approve_automatic_answers(true).unwrap();
+    writer.save(&settings).unwrap();
+    assert!(
+        store
+            .read_existing()
+            .unwrap()
+            .preferences
+            .ai
+            .local_speech_triggers_answers
+    );
+    for replacement in [
+        ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "one".into()),
+        {
+            let mut changed = selected.clone();
+            changed.set_model("two".into());
+            changed
+        },
+        {
+            let mut changed = selected.clone();
+            changed.provider = ApiAnswerProvider::Xai;
+            changed
+        },
+    ] {
+        settings.api_answer = Some(replacement);
+        writer.save(&settings).unwrap();
+        let mut changed = store.read_existing().unwrap();
+        assert!(!changed.preferences.ai.automatic_answers);
+        assert!(!changed.preferences.ai.local_speech_triggers_answers);
+        changed.api_answer = Some(selected.clone());
+        writer.save(&changed).unwrap();
+        assert!(
+            !store
+                .read_existing()
+                .unwrap()
+                .preferences
+                .ai
+                .automatic_answers
+        );
+    }
+}
+
+#[test]
+fn changing_a_loopback_destination_or_enabling_speculation_retires_the_prior_approval() {
+    let temp = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(temp.path());
+    let mut writer = store.open_writer().unwrap();
+    let mut settings = DesktopSettings::default();
+    settings.local_answer = Some(LocalAnswerSettings {
+        profile: LocalAnswerProfile::Ollama,
+        endpoint: "http://127.0.0.1:11434".into(),
+        model: "demo".into(),
+    });
+    settings.approve_automatic_answers(false).unwrap();
+    writer.save(&settings).unwrap();
+    let mut doc = serde_json::to_value(&settings).unwrap();
+    doc["localAnswer"]["endpoint"] = json!("http://127.0.0.1:11435");
+    fs::write(store.file_path(), serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(
+        !store
+            .read_existing()
+            .unwrap()
+            .preferences
+            .ai
+            .automatic_answers
+    );
+    settings.preferences.ai.experimental_speculation = true;
+    writer.save(&settings).unwrap();
+    let saved = store.read_with_revision().unwrap().0;
+    assert!(!saved.preferences.ai.automatic_answers);
+    assert!(!saved.preferences.ai.experimental_speculation);
+    assert!(settings.set_speculative_answers(true).is_err());
+    settings.approve_automatic_answers(false).unwrap();
+    settings.set_speculative_answers(true).unwrap();
+    writer.save(&settings).unwrap();
+    let mut approved = store.read_existing().unwrap();
+    assert!(approved.preferences.ai.experimental_speculation);
+    approved.local_answer.as_mut().unwrap().model = "replacement".into();
+    writer.save(&approved).unwrap();
+    let changed = store.read_existing().unwrap();
+    assert!(!changed.preferences.ai.automatic_answers);
+    assert!(!changed.preferences.ai.experimental_speculation);
+}
+
+#[test]
 fn hosted_windows_upgrade_seed_is_valid_desktop_v1_settings() {
     let root = TempDir::new().unwrap();
     let store = DesktopSettingsStore::new(root.path());
@@ -49,6 +168,31 @@ fn desktop_revision_binds_to_the_committed_bytes_of_the_parsed_snapshot() {
     let (loaded, new_revision) = store.read_with_revision().unwrap();
     assert_eq!(loaded, changed);
     assert_ne!(revision, new_revision);
+}
+
+#[test]
+fn position_lock_preserves_other_settings_and_obeys_writer_ownership() {
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    let mut settings = store.read_existing().unwrap();
+    assert!(!settings.preferences.panel.position_locked);
+    settings.interface_language = InterfaceLanguage::Russian;
+    let mut writer = store.open_writer().unwrap();
+    writer.save(&settings).unwrap();
+    assert!(matches!(
+        store.save_panel_position_lock(true),
+        Err(PreferencesError::SettingsInUse)
+    ));
+    assert_eq!(store.read_existing().unwrap(), settings);
+    drop(writer);
+
+    store.save_panel_position_lock(true).unwrap();
+    settings.preferences.panel.position_locked = true;
+    let reopened = DesktopSettingsStore::new(root.path());
+    assert_eq!(reopened.read_existing().unwrap(), settings);
+    reopened.save_panel_position_lock(false).unwrap();
+    settings.preferences.panel.position_locked = false;
+    assert_eq!(store.read_existing().unwrap(), settings);
 }
 
 #[test]
@@ -325,6 +469,37 @@ fn confirmed_image_input_is_bound_to_the_saved_provider_credential_and_model() {
     assert!(!changed_model.image_input_verified());
     changed_model.set_model("exact:model".into());
     assert!(!changed_model.image_input_verified());
+}
+
+#[test]
+fn xai_image_proof_cannot_cross_responses_providers_or_reuse_an_older_openai_proof() {
+    let mut selected = ApiAnswerSettings::new(ApiAnswerProvider::Xai, "fixture-model".into());
+    assert!(!selected.image_input_verified());
+    assert!(selected.record_image_input_verification());
+    let bytes = serde_json::to_vec(&selected).unwrap();
+    let mut reopened: ApiAnswerSettings = serde_json::from_slice(&bytes).unwrap();
+    assert!(reopened.image_input_verified());
+    reopened.provider = ApiAnswerProvider::OpenAi;
+    assert!(!reopened.image_input_verified());
+
+    // Desktop v1 only offered OpenAI probes before the proof stored its provider.
+    let mut old: ApiAnswerSettings = serde_json::from_value(json!({
+        "provider": "openAi",
+        "credentialId": selected.credential_id,
+        "model": selected.model,
+        "imageVerification": {
+            "credentialId": selected.credential_id,
+            "model": selected.model
+        }
+    }))
+    .unwrap();
+    assert!(old.image_input_verified());
+    old.provider = ApiAnswerProvider::Xai;
+    assert!(!old.image_input_verified());
+    assert!(old.record_image_input_verification());
+    assert!(old.image_input_verified());
+    old.set_model("Fixture-model".into());
+    assert!(!old.image_input_verified());
 }
 
 #[test]

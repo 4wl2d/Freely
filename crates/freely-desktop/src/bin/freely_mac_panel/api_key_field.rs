@@ -74,6 +74,14 @@ impl ApiKeyField {
         self.field.setHidden(!visible);
     }
 
+    pub fn has_input(&self) -> bool {
+        !self.field.isHidden()
+            && self.field.currentEditor().map_or_else(
+                || self.field.stringValue().length() > 0,
+                |editor| editor.string().length() > 0,
+            )
+    }
+
     /// Returns the user's pending input and clears both the active edit and the committed value.
     pub fn read_and_clear(&self) -> String {
         let value = if self.field.isHidden() {

@@ -1,5 +1,8 @@
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod desktop_scopes;
+mod reflection;
+
+pub(crate) use reflection::CredentialFilter;
 
 use parking_lot::Mutex;
 use thiserror::Error;

@@ -1,6 +1,6 @@
 use freely_llm::{
-    desktop_custom_answer_credential_store, validate_credential, CredentialStoreError,
-    CredentialStoring, CustomAnswerConnection, LlmError,
+    desktop_api_credential_store, desktop_custom_answer_credential_store, validate_credential,
+    CredentialStoreError, CredentialStoring, CustomAnswerConnection, LlmError,
 };
 use freely_storage::{
     ApiAnswerSettings, CustomAnswerEndpoint, CustomAnswerSettings, DesktopSettings,
@@ -38,6 +38,61 @@ pub struct CustomAnswerCommit {
     pub settings: DesktopSettings,
     pub retired_api: Option<ApiAnswerSettings>,
     pub retired_custom: Option<CustomAnswerSettings>,
+}
+
+/// Retire only the credential scopes displaced by a confirmed selection. Recheck
+/// under the writer lock in case another settings window has selected one again.
+pub fn retire_displaced_credentials(
+    store: &DesktopSettingsStore,
+    retired_api: Option<ApiAnswerSettings>,
+    retired_custom: Option<CustomAnswerSettings>,
+) -> anyhow::Result<()> {
+    retire_with(store, retired_api, retired_custom, |prior| {
+        desktop_api_credential_store(prior).delete()
+    })
+}
+
+fn retire_with(
+    store: &DesktopSettingsStore,
+    retired_api: Option<ApiAnswerSettings>,
+    retired_custom: Option<CustomAnswerSettings>,
+    delete_api: impl FnOnce(&ApiAnswerSettings) -> Result<(), CredentialStoreError>,
+) -> anyhow::Result<()> {
+    if retired_api.is_none() && retired_custom.is_none() {
+        return Ok(());
+    }
+    let _writer = store.open_writer()?;
+    let committed = store.read_existing()?;
+    let api_result = retired_api
+        .filter(|prior| {
+            committed.api_answer.as_ref().is_none_or(|current| {
+                current.provider != prior.provider || current.credential_id != prior.credential_id
+            })
+        })
+        .as_ref()
+        .map_or(Ok(()), delete_api);
+    let custom_result = retired_custom.as_ref().map_or(Ok(()), |prior| {
+        retire_unreferenced_custom(&committed, prior)
+    });
+    api_result.and(custom_result)?;
+    Ok(())
+}
+
+pub fn retire_unreferenced_custom(
+    committed: &DesktopSettings,
+    retired: &CustomAnswerSettings,
+) -> Result<(), CredentialStoreError> {
+    if committed
+        .custom_answer
+        .as_ref()
+        .is_some_and(|active| active.endpoint == retired.endpoint)
+    {
+        return Ok(());
+    }
+    if let Some(vault) = desktop_custom_answer_credential_store(&retired.endpoint) {
+        vault.delete()?;
+    }
+    Ok(())
 }
 
 /// Run only after the caller confirms the exact destination and possible charges.
@@ -168,6 +223,31 @@ fn publish(
 mod tests {
     use super::*;
     use freely_storage::{ApiAnswerProvider, CustomAnswerAuth};
+
+    #[test]
+    fn delayed_cleanup_preserves_a_reselected_key_even_after_a_model_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = DesktopSettingsStore::new(directory.path());
+        let retired = ApiAnswerSettings::new(ApiAnswerProvider::Xai, "old-model".into());
+        let mut new_model = retired.clone();
+        new_model.set_model("next-model".into());
+        let mut settings = DesktopSettings::default();
+        settings.api_answer = Some(new_model);
+        store.open_writer().unwrap().save(&settings).unwrap();
+
+        let key = freely_llm::InMemoryCredentialStore::new(Some("synthetic".into()));
+        let remove = |scope: &ApiAnswerSettings| {
+            assert_eq!(scope, &retired);
+            key.delete()
+        };
+        retire_with(&store, Some(retired.clone()), None, remove).unwrap();
+        assert!(key.load().unwrap().is_some());
+
+        settings.api_answer = None;
+        store.open_writer().unwrap().save(&settings).unwrap();
+        retire_with(&store, Some(retired.clone()), None, remove).unwrap();
+        assert!(key.load().unwrap().is_none());
+    }
 
     #[test]
     fn a_verified_custom_route_can_only_publish_against_its_reviewed_selection() {

@@ -190,6 +190,12 @@ impl DisplayShareOwner {
         self.guard.is_some()
     }
 
+    pub(super) fn set_position_locked(&self, locked: bool) {
+        if let Some(guard) = &self.guard {
+            guard.set_position_locked(locked);
+        }
+    }
+
     pub(super) fn confirmation_generation(&self) -> Option<u64> {
         self.confirming.then_some(self.confirmation_generation)
     }
@@ -436,6 +442,10 @@ impl SetupWindow {
 
     pub(super) fn native_dialog_open(&self) -> bool {
         self.diagnostic_export.busy()
+            || self
+                .context_settings
+                .as_ref()
+                .is_some_and(|settings| settings.importing())
             || self.tray().is_some_and(|tray| tray.menu_open())
             || self
                 .desktop

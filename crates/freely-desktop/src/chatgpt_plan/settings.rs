@@ -1,10 +1,10 @@
 use freely_storage::{
     ChatGptAccountRegistration, ChatGptPendingRegistration, ChatGptPlanAnswerSettings,
-    ChatGptPlanMetadata, CustomAnswerSettings, DesktopSettings, DesktopSettingsStore,
+    ChatGptPlanMetadata, DesktopSettings, DesktopSettingsStore,
 };
 use uuid::Uuid;
 
-use super::DesktopChatGptPlanError;
+use super::{ChatGptPlanCommit, DesktopChatGptPlanError};
 
 pub(super) struct PlanSettings {
     store: DesktopSettingsStore,
@@ -102,20 +102,27 @@ impl PlanSettings {
         host_id: Uuid,
         registration: &ChatGptAccountRegistration,
         model_slug: String,
-    ) -> Result<Option<CustomAnswerSettings>, DesktopChatGptPlanError> {
+    ) -> Result<ChatGptPlanCommit, DesktopChatGptPlanError> {
         let mut writer = self.store.open_writer()?;
         let mut settings = self.snapshot()?;
         require_selection(&settings, expected, host_id, registration)?;
-        let retired_custom = settings
-            .custom_answer
-            .clone()
-            .filter(|answer| answer.endpoint.auth.credential_id().is_some());
         settings.select_chatgpt_answer(Some(ChatGptPlanAnswerSettings {
             account_id: registration.account_id,
             model_slug,
         }))?;
         writer.save(&settings)?;
-        Ok(retired_custom)
+        if !settings.same_answer_routes(&self.snapshot()?) {
+            return Err(DesktopChatGptPlanError::SelectionChanged);
+        }
+        // The locked comparison above bound both old scopes to the reviewed route.
+        Ok(ChatGptPlanCommit {
+            retired_api: expected.api_answer.clone(),
+            retired_custom: expected
+                .custom_answer
+                .as_ref()
+                .filter(|answer| answer.endpoint.auth.credential_id().is_some())
+                .cloned(),
+        })
     }
 
     pub(super) fn clear_signed_out(

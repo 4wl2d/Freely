@@ -1,9 +1,11 @@
 use super::accessibility::{
-    readable_answer_text, Frame as AccessibilityFrame, Target as AccessibilityTarget,
+    readable_answer_text, Choice as AccessibilityChoice, Frame as AccessibilityFrame,
+    Target as AccessibilityTarget,
 };
 use super::answer_setup::{
     AnswerSetup, AnswerSource, CustomAuthChoice, Probe, PAGE_SIZE, PROFILES,
 };
+use super::audio_choices::Action as AudioChoice;
 use super::backdrop::{Backdrop, OPACITIES};
 use super::chatgpt_settings;
 use super::context_settings;
@@ -19,12 +21,14 @@ use super::settings_window::{Section, SettingsWindow};
 use super::speech_setup::{exact_locale, SpeechConsent, SpeechSetup};
 use super::{
     can_choose_whisper_language, model_bytes, AnswerLanguageOwner, Desktop, LiveMeeting,
-    ModelState, SetupWindow, SourceChooser, UpdateCheck, WhisperLanguageSelection,
+    ModelState, SetupWindow, SourceAction, SourceChooser, UpdateCheck, WhisperLanguageSelection,
 };
 use freely_app::{AnswerRetry, AudioInputLevel, QuickAction, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AudioSource, SessionPhase, SourceStatus, TranscriptFinality};
+use freely_desktop::answer_actions::AnswerAction;
 use freely_desktop::cloud_speech::{chunked_speech_details, ChunkedSpeechDetails};
 use freely_desktop::local_speech::{whisper_models, WhisperModel, WHISPER_ENGINE_LINKED};
+use freely_desktop::meeting_export::{panel_entries, Entry};
 use freely_desktop::scene_trace::{self, TextScene};
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_storage::{
@@ -49,6 +53,29 @@ pub(super) struct Style {
 }
 
 impl Style {
+    pub(super) fn action_colors(self) -> freely_desktop::action_menu::Colors {
+        freely_desktop::action_menu::Colors {
+            panel: self.surface,
+            ink: self.ink,
+            muted: self.muted,
+            accent: self.accent,
+        }
+    }
+
+    fn actions_button(self, cx: &Context<SetupWindow>) -> Stateful<Div> {
+        self.window_control(
+            cx,
+            "open-actions",
+            self.t("Actions · Ctrl+K", "Действия · Ctrl+K"),
+            false,
+            SetupWindow::toggle_actions,
+        )
+    }
+
+    pub(super) fn russian(self) -> bool {
+        self.language == InterfaceLanguage::Russian
+    }
+
     fn new(window: &Window, language: InterfaceLanguage, cx: &Context<SetupWindow>) -> Self {
         let contrast = Palette::current(cx);
         let (canvas, surface, ink, muted, outline, accent) = match (contrast, window.appearance()) {
@@ -130,12 +157,44 @@ impl Style {
         self.window_control(cx, id, text, emphasis, move |view, _, cx| apply(view, cx))
     }
 
+    pub(super) fn choice_control(
+        self,
+        cx: &Context<SetupWindow>,
+        frame: Option<&AccessibilityFrame>,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        emphasis: bool,
+        action: AccessibilityChoice,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        let painted = action.clone();
+        self.window_control(cx, id, label.clone(), emphasis, move |view, window, cx| {
+            action.clone().invoke(view, window, cx);
+        })
+        .when_some(frame, |button, frame| {
+            button
+                .relative()
+                .child(frame.choice_marker(label.to_string(), Some(painted)))
+        })
+    }
+
+    pub(super) fn choice_label(
+        self,
+        frame: Option<&AccessibilityFrame>,
+        label: impl Into<String>,
+    ) -> Div {
+        let label = label.into();
+        self.muted(label.clone()).when_some(frame, |row, frame| {
+            row.relative().child(frame.choice_marker(label, None))
+        })
+    }
+
     pub(super) fn setup_control(
         self,
         cx: &Context<SetupWindow>,
         frame: Option<&AccessibilityFrame>,
         target: AccessibilityTarget,
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: &str,
         emphasis: bool,
     ) -> Stateful<Div> {
@@ -214,7 +273,7 @@ impl Style {
             .child(text.into())
             // GPUI invokes the focused element's click handler on Enter or Space.
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.settings_accepts_control(window) {
+                if this.actions.is_none() && this.settings_accepts_control(window) {
                     apply(this, window, cx);
                 }
             }))
@@ -325,6 +384,9 @@ impl Render for SetupWindow {
                 })
         });
         let style = Style::new(window, language, cx);
+        if self.primary_window(window) {
+            self.prepare_actions(window, cx);
+        }
         let accessibility = self.accessibility_frame(window, cx);
         if !self.primary_window(window) {
             return self
@@ -333,6 +395,8 @@ impl Render for SetupWindow {
                     render_settings_window(self, settings, accessibility.as_ref(), style, cx)
                 });
         }
+        let action_frame = accessibility.as_ref().filter(|_| self.actions.is_some());
+        let accessibility = accessibility.as_ref().filter(|_| self.actions.is_none());
         let live = self
             .desktop
             .as_ref()
@@ -356,17 +420,15 @@ impl Render for SetupWindow {
                 "Закройте настройки Freely, чтобы продолжить подготовку к встрече.",
             )),
             (_, Some(owner), _, _) => {
-                render_display_share_confirmation(owner, accessibility.as_ref(), style, cx)
+                render_display_share_confirmation(owner, accessibility, style, cx)
             }
             (_, _, _, Some(live)) if compact => {
-                render_compact_meeting(live, accessibility.as_ref(), style, cx)
+                render_compact_meeting(live, accessibility, style, cx)
             }
             (_, _, Some(desktop), _) if welcome_language.is_some() => {
-                render_welcome(desktop, accessibility.as_ref(), style, cx)
+                render_welcome(desktop, accessibility, style, cx)
             }
-            (_, _, Some(desktop), _) => {
-                render_desktop(desktop, self, accessibility.as_ref(), style, cx)
-            }
+            (_, _, Some(desktop), _) => render_desktop(desktop, self, accessibility, style, cx),
             _ => div()
                 .child(
                     div()
@@ -385,7 +447,7 @@ impl Render for SetupWindow {
                 div()
                     .child(style.setup_control(
                         cx,
-                        accessibility.as_ref(),
+                        accessibility,
                         AccessibilityTarget::PrepareDisplayPrivacy,
                         "display-privacy-confirm",
                         style.t(
@@ -408,6 +470,10 @@ impl Render for SetupWindow {
             .relative()
             .size_full()
             .bg(backdrop.fill)
+            .track_focus(&self.action_focus)
+            .capture_key_down(cx.listener(Self::actions_key_down))
+            .capture_key_up(cx.listener(Self::actions_key_up))
+            .on_key_down(cx.listener(Self::panel_navigation))
             .when(backdrop.inset_content, |root| root.p_2())
             .text_color(rgb(style.ink))
             .child(
@@ -439,19 +505,10 @@ impl Render for SetupWindow {
                     )
                     .children(above_screen)
                     .child(screen)
-                    .children(below_screen)
-                    .on_key_down(|event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "tab" {
-                            cx.stop_propagation();
-                            if event.keystroke.modifiers.shift {
-                                window.focus_prev();
-                            } else {
-                                window.focus_next();
-                            }
-                        }
-                    }),
+                    .children(below_screen),
             )
-            .when_some(accessibility.as_ref(), |root, frame| {
+            .children(self.render_actions(window, action_frame, style, cx))
+            .when_some(accessibility.or(action_frame), |root, frame| {
                 root.child(frame.flush_marker())
             })
             .when_some(self.smoke_color, |root, color| {
@@ -465,6 +522,108 @@ impl Render for SetupWindow {
                         .bg(rgb(color)),
                 )
             })
+    }
+}
+
+impl SetupWindow {
+    fn panel_navigation(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.actions.is_some()
+            || self.display_ui_hidden()
+            || self.native_dialog_open()
+            || !self.settings_accepts_control(window)
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        if mods.alt || mods.platform {
+            return;
+        }
+        if key == "tab" && !mods.control {
+            if mods.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+        } else if !mods.shift
+            && ((!mods.control && key == "escape") || (mods.control && matches!(key, "[" | "х")))
+        {
+            if !event.is_held {
+                self.back_from_panel(window, cx);
+            }
+        } else {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn back_from_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let live = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.meeting.as_ref());
+        if self
+            .display_share
+            .as_ref()
+            .is_some_and(|owner| owner.confirming)
+        {
+            self.cancel_display_privacy(cx);
+        } else if live.is_some_and(|meeting| meeting.confirm_end) {
+            self.continue_meeting(window, cx);
+        } else if self.hint_shortcut_editor.is_some() {
+            self.close_hint_shortcuts(cx);
+        } else if self.speech_consent.is_some() {
+            self.cancel_speech_consent(cx);
+        } else if self.pending_plan_start.is_some() {
+            self.cancel_pending_plan_start(cx);
+            cx.notify();
+        } else if let Some(editor) = &self.speech_setup {
+            if editor.chunked_review.is_some() {
+                self.cancel_chunked_test(cx);
+            } else {
+                self.close_speech_setup(cx);
+            }
+        } else if self.chatgpt_settings.is_some() {
+            self.close_chatgpt_settings(cx);
+        } else if self.grok_build_settings.is_some() {
+            self.close_grok_build_settings(cx);
+        } else if self.answer_setup.is_some() {
+            self.close_answers(cx);
+        } else if let Some(context) = &self.context_settings {
+            if context.confirming_delete() {
+                self.profile_action(freely_desktop::profiles::Action::CancelDelete, window, cx);
+            } else {
+                self.close_context_settings(cx);
+            }
+        } else if let Some(meeting) = live {
+            if meeting.screen_control.blocks_questions() {
+                self.close_screen_context(window, cx);
+            } else if meeting.presentation.picker.is_some() {
+                self.close_presentation_picker(cx);
+            } else if meeting.transcript_selection.is_some() {
+                self.jump_to_latest(cx);
+            } else if meeting.expanded {
+                self.collapse_meeting(window, cx);
+            }
+        } else if self
+            .settings_for_window(window)
+            .is_some_and(|settings| settings.section != Section::Audio)
+        {
+            self.close_settings(cx);
+        } else if let Some(chooser) = self.desktop.as_ref().and_then(|desktop| desktop.chooser) {
+            self.toggle_chooser(chooser, cx);
+        } else if self.local_model_options_open {
+            self.local_model_options_open = false;
+            cx.notify();
+        } else if !self.primary_window(window) {
+            self.close_settings(cx);
+        }
     }
 }
 
@@ -527,9 +686,16 @@ fn render_settings_window(
     let content = if let Some(owner) = confirmation {
         render_display_share_confirmation(owner, accessibility, style, cx)
     } else if let Some(editor) = &view.context_settings {
-        context_settings::render(editor, style, cx)
+        context_settings::render_settings(editor, style, accessibility, cx)
     } else if let Some(editor) = &view.hint_shortcut_editor {
-        render_hint_shortcut_editor(desktop, editor, view.translucent_backdrop, style, cx)
+        render_hint_shortcut_editor(
+            desktop,
+            editor,
+            view.translucent_backdrop,
+            accessibility,
+            style,
+            cx,
+        )
     } else if let Some(editor) = &view.speech_setup {
         render_speech_setup(desktop, editor, true, style, cx)
     } else if let Some(editor) = &view.chatgpt_settings {
@@ -544,7 +710,7 @@ fn render_settings_window(
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(render_sources(desktop, style, cx))
+                .child(render_sources(desktop, accessibility, style, cx))
                 .when(
                     desktop.settings.cloud_speech.is_none()
                         || matches!(desktop.local_model.state, ModelState::Downloading),
@@ -568,12 +734,18 @@ fn render_settings_window(
                         cx,
                     ))
                 })
-                .child(render_speech_preferences(desktop, style, cx)),
+                .child(render_speech_preferences(desktop, accessibility, style, cx)),
             Section::Answers => div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(render_answer_preferences(desktop, accessibility, style, cx))
+                .child(super::answer_options::render(
+                    desktop,
+                    accessibility,
+                    style,
+                    cx,
+                ))
                 .when_some(view.settings_answer_language(settings), |body, saved| {
                     body.child(style.box_().child(render_answer_language(
                         AnswerLanguageOwner::Settings(settings.handle.window_id()),
@@ -583,16 +755,40 @@ fn render_settings_window(
                         cx,
                     )))
                 }),
-            Section::Context => style.box_().child(style.control(
-                cx,
-                "edit-context",
-                style.t(
-                    "Edit meeting presets and instructions",
-                    "Изменить сценарии встреч и инструкции",
-                ),
-                false,
-                SetupWindow::open_context_settings,
-            )),
+            Section::Context => style
+                .box_()
+                .when(
+                    desktop.settings.preferences.selected_profile_id.is_some()
+                        && desktop
+                            .settings
+                            .preferences
+                            .selected_meeting_preset()
+                            .is_none(),
+                    |pane| {
+                        pane.child(style.muted(style.t(
+                            "A custom profile is selected for the next meeting.",
+                            "Для следующей встречи выбран свой профиль.",
+                        )))
+                    },
+                )
+                .child(style.control(
+                    cx,
+                    "edit-context",
+                    style.t(
+                        "Edit meeting presets and instructions",
+                        "Изменить сценарии встреч и инструкции",
+                    ),
+                    false,
+                    SetupWindow::open_context_settings,
+                ))
+                .child(style.setup_control(
+                    cx,
+                    accessibility,
+                    AccessibilityTarget::ProfilesOpen,
+                    "custom-profiles",
+                    style.t("Custom profiles", "Свои профили"),
+                    false,
+                )),
             Section::Interface => style
                 .box_()
                 .child(style.setup_control(
@@ -606,16 +802,18 @@ fn render_settings_window(
                     },
                     false,
                 ))
-                .child(style.window_control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::OpenShortcuts,
                     "settings-hint-shortcut",
-                    configured_hint_label(desktop, style),
+                    &configured_hint_label(desktop, style),
                     false,
-                    SetupWindow::open_hint_shortcuts,
                 ))
                 .child(render_backdrop_controls(
                     view.translucent_backdrop,
                     desktop.settings.preferences.overlay.opacity,
+                    accessibility,
                     style,
                     cx,
                 )),
@@ -652,6 +850,7 @@ fn render_settings_window(
         .child(
             div()
                 .id("freely-settings")
+                .track_focus(&settings.focus)
                 .tab_group()
                 .size_full()
                 .overflow_y_scroll()
@@ -659,16 +858,7 @@ fn render_settings_window(
                 .flex()
                 .flex_col()
                 .gap_4()
-                .on_key_down(|event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "tab" {
-                        cx.stop_propagation();
-                        if event.keystroke.modifiers.shift {
-                            window.focus_prev();
-                        } else {
-                            window.focus_next();
-                        }
-                    }
-                })
+                .on_key_down(cx.listener(SetupWindow::panel_navigation))
                 .child(
                     div()
                         .flex()
@@ -843,7 +1033,14 @@ fn render_desktop(
                 .is_none_or(|live| !live.confirm_end)
     });
     let content = if let Some(editor) = shortcut_editor {
-        render_hint_shortcut_editor(desktop, editor, view.translucent_backdrop, style, cx)
+        render_hint_shortcut_editor(
+            desktop,
+            editor,
+            view.translucent_backdrop,
+            accessibility,
+            style,
+            cx,
+        )
     } else {
         match desktop.meeting.as_ref() {
             Some(live) => render_meeting(live, view, accessibility, style, cx),
@@ -897,6 +1094,7 @@ fn render_desktop(
                 }
                 _ => render_setup(
                     desktop,
+                    view.transcription_only,
                     view.local_model_options_open,
                     view.meeting_context_draft.as_ref(),
                     accessibility,
@@ -911,6 +1109,9 @@ fn render_desktop(
         .flex_col()
         .gap_3()
         .child(content)
+        .when(view.can_open_settings(), |column| {
+            column.child(style.actions_button(cx))
+        })
         .when(view.diagnostics_visible(), |column| {
             column.child(diagnostics::render(view, None, style, cx))
         })
@@ -1089,6 +1290,7 @@ fn render_welcome(
 
 fn render_setup(
     desktop: &Desktop,
+    transcription_only: bool,
     model_options_open: bool,
     context_draft: Option<&MeetingContextDraft>,
     accessibility: Option<&AccessibilityFrame>,
@@ -1158,20 +1360,46 @@ fn render_setup(
                 ))
             },
         )
-        .child(render_speech_preferences(desktop, style, cx))
-        .child(render_sources(desktop, style, cx))
+        .child(render_speech_preferences(desktop, accessibility, style, cx))
+        .child(render_sources(desktop, accessibility, style, cx))
         .child(meeting_context::render(context_draft, style, cx))
-        .child(render_answer_preferences(desktop, accessibility, style, cx))
-        .child(style.window_control(
+        .child(render_answer_preferences(desktop, accessibility, style, cx).when(
+            desktop.has_answer_provider(),
+            |card| {
+                let (status, target, label) = if transcription_only {
+                    (
+                        style.t(
+                            "Transcription only for this meeting. Freely will skip the saved answer model.",
+                            "На этой встрече будет только расшифровка. Freely не будет использовать сохранённую модель ответов.",
+                        ),
+                        AccessibilityTarget::UseSavedAnswerModel,
+                        style.t("Use saved answer model", "Использовать сохранённую модель ответов"),
+                    )
+                } else {
+                    (
+                        style.t(
+                            "Answers are enabled for this meeting.",
+                            "На этой встрече включены ответы.",
+                        ),
+                        AccessibilityTarget::UseTranscriptionOnly,
+                        style.t("Transcription only", "Только расшифровка"),
+                    )
+                };
+                card.child(transcription_status(status, accessibility, style))
+                    .child(style.setup_control(cx, accessibility, target, "meeting-answer-mode", label, false))
+            },
+        ))
+        .child(style.setup_control(
             cx,
+            accessibility,
+            AccessibilityTarget::OpenShortcuts,
             "hint-shortcut-settings",
-            format!(
+            &format!(
                 "{} · {}",
                 style.t("Interface and shortcuts", "Интерфейс и клавиши"),
                 configured_hint_label(desktop, style),
             ),
             false,
-            SetupWindow::open_hint_shortcuts,
         ))
         .when(desktop.can_start(), |container| {
             container.child(style.setup_control(
@@ -1183,6 +1411,20 @@ fn render_setup(
                 true,
             ))
         })
+}
+
+fn transcription_status(
+    status: &'static str,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+) -> Div {
+    style.muted(status).when_some(accessibility, |row, frame| {
+        row.relative().child(frame.marker(
+            AccessibilityTarget::AnswerModeStatus,
+            status.into(),
+            None,
+        ))
+    })
 }
 
 fn render_whisper_language(
@@ -1285,7 +1527,12 @@ fn render_whisper_language(
         )
 }
 
-fn render_speech_preferences(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_speech_preferences(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     style
         .box_()
         .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
@@ -1302,15 +1549,16 @@ fn render_speech_preferences(desktop: &Desktop, style: Style, cx: &Context<Setup
                 card.child(render_chunked_details(&details, style))
             })
         })
-        .child(style.control(
+        .child(style.choice_control(
             cx,
+            accessibility,
             "configure-cloud-speech",
             style.t(
                 "Cloud transcription settings",
                 "Настройки облачной расшифровки",
             ),
             false,
-            SetupWindow::open_speech_setup,
+            AccessibilityChoice::Audio(AudioChoice::SpeechSettings),
         ))
 }
 
@@ -2030,6 +2278,17 @@ fn render_answer_setup(
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
+    let probe_status = |text: &str| {
+        style
+            .muted(text.to_owned())
+            .when_some(accessibility, |status, frame| {
+                status.relative().child(frame.marker(
+                    AccessibilityTarget::AnswerProbeStatus,
+                    text.to_owned(),
+                    None,
+                ))
+            })
+    };
     let answering_in_russian = desktop.settings.preferences.ai.answer_language == "Russian";
     let custom = editor.source == AnswerSource::Custom;
     let custom_base = custom.then(|| editor.canonical_custom_base(cx)).flatten();
@@ -2160,28 +2419,34 @@ fn render_answer_setup(
         })
         .when_some(
             desktop.settings.api_answer.as_ref().filter(|saved| {
-                saved.provider == ApiAnswerProvider::OpenAi
+                saved.provider.supports_image_probe()
                     && editor.source == AnswerSource::Api(saved.provider)
             }),
             |body, saved| {
-                body.when(saved.image_input_verified(), |body| {
-                    body.child(style.muted(style.t(
+                body.when(saved.image_input_verified() && editor.probing.is_none() && editor.error.is_none(), |body| {
+                    body.child(probe_status(style.t(
                         "Image input verified",
                         "Приём изображений проверен",
                     )))
                 })
                 .when(editor.can_verify_saved_image(saved, cx), |body| {
-                    body.child(style.muted(style.t(
+                    let shown = saved.clone();
+                    let label = style.t("Test image input", "Проверить приём изображений");
+                    let disclosure = style.t(
                         "This sends a synthetic image to the saved model and may incur API charges.",
                         "Проверка отправляет искусственное изображение в сохранённую модель. За запрос может взиматься плата по API.",
-                    )))
+                    );
+                    body.child(style.muted(disclosure))
                     .child(style.control(
                         cx,
                         "verify-saved-answer-image",
-                        style.t("Test image input", "Проверить приём изображений"),
+                        label,
                         false,
-                        SetupWindow::verify_saved_answer_image,
-                    ))
+                        move |view, cx| view.verify_saved_answer_image(&shown, cx),
+                    ).when_some(accessibility, |button, frame| {
+                        let name = format!("{label} · {} · {}. {disclosure}", saved.provider.label(), saved.model);
+                        button.relative().child(frame.marker(AccessibilityTarget::TestImage, name, None))
+                    }))
                 })
             },
         )
@@ -2236,13 +2501,13 @@ fn render_answer_setup(
                     ))
                 })
         )
-        .when_some(editor.error.as_ref(), |body, error| body.child(style.muted(error.clone())))
+        .when_some(editor.error.as_ref(), |body, error| body.child(probe_status(error)))
         .when(editor.cleanup_error, |body| body.child(style.muted(style.t(
             "Connection updated. Windows could not remove the previous key from Credential Manager.",
             "Подключение обновлено. Windows не удалось удалить предыдущий ключ из диспетчера учётных данных.",
         ))));
     if let Some(probe) = editor.probing {
-        return body.child(style.muted(match probe {
+        return body.child(probe_status(match probe {
             Probe::Catalog => style.t("Reading model catalog…", "Читаем список моделей…"),
             Probe::Model => style.t(
                 "Testing streaming with a sample prompt…",
@@ -2646,7 +2911,12 @@ mod local_model_choice_tests {
     }
 }
 
-fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) -> Div {
+fn render_sources(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let audio = &desktop.settings.preferences.audio;
     let off = style.t("Off", "Выкл.");
     let default = style.t("Windows default", "По умолчанию в Windows");
@@ -2688,63 +2958,78 @@ fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) ->
 
     let mut card = style
         .box_()
-        .child(style.control(
+        .child(style.choice_control(
             cx,
+            accessibility,
             "choose-mic",
             format!("{} · {mic}", style.source_name(AudioSource::LocalUser)),
             false,
-            |view, cx| {
-                view.toggle_chooser(SourceChooser::Microphone, cx);
-            },
+            AccessibilityChoice::Audio(AudioChoice::Toggle(
+                SourceChooser::Microphone,
+                desktop.chooser,
+            )),
         ))
-        .child(style.control(
+        .child(style.choice_control(
             cx,
+            accessibility,
             "choose-app",
             format!(
                 "{} · {application}",
                 style.source_name(AudioSource::SystemAudio)
             ),
             false,
-            |view, cx| {
-                view.toggle_chooser(SourceChooser::Application, cx);
-            },
+            AccessibilityChoice::Audio(AudioChoice::Toggle(
+                SourceChooser::Application,
+                desktop.chooser,
+            )),
         ));
 
     if let Some(chooser) = desktop.chooser {
         card = match chooser {
             SourceChooser::Microphone => card
-                .child(style.control(cx, "mic-off", off, false, |view, cx| {
-                    view.choose_microphone(false, None, cx)
-                }))
-                .child(
-                    style.control(cx, "mic-default", default, false, |view, cx| {
-                        view.choose_microphone(true, None, cx)
-                    }),
-                )
+                .child(style.choice_control(
+                    cx,
+                    accessibility,
+                    "mic-off",
+                    off,
+                    false,
+                    AccessibilityChoice::Audio(AudioChoice::MicrophoneOff),
+                ))
+                .child(style.choice_control(
+                    cx,
+                    accessibility,
+                    "mic-default",
+                    default,
+                    false,
+                    AccessibilityChoice::Audio(AudioChoice::DefaultMicrophone),
+                ))
                 .children(desktop.microphones.iter().map(|device| {
                     let id = device.id.clone();
-                    style.control(
+                    style.choice_control(
                         cx,
+                        accessibility,
                         SharedString::from(format!("mic-device:{id}")),
                         device.name.clone(),
                         false,
-                        move |view, cx| {
-                            view.choose_microphone(true, Some(id.clone()), cx);
-                        },
+                        AccessibilityChoice::Audio(AudioChoice::Device(id)),
                     )
                 })),
             SourceChooser::Application => card
-                .child(style.control(cx, "loopback-off", off, false, |view, cx| {
-                    view.choose_system(None, false, cx)
-                }))
-                .child(style.control(
+                .child(style.choice_control(
                     cx,
+                    accessibility,
+                    "loopback-off",
+                    off,
+                    false,
+                    AccessibilityChoice::Audio(AudioChoice::ComputerAudioOff),
+                ))
+                .child(style.choice_control(
+                    cx,
+                    accessibility,
                     "loopback-all",
                     style.t("All system audio", "Весь системный звук"),
                     false,
-                    |view, cx| {
-                        view.choose_system(None, true, cx);
-                    },
+                    AccessibilityChoice::Audio(AudioChoice::AllComputerAudio),
                 ))
                 .children(desktop.applications.iter().map(|app| {
                     let id = app.id.clone();
@@ -2759,26 +3044,26 @@ fn render_sources(desktop: &Desktop, style: Style, cx: &Context<SetupWindow>) ->
                     } else {
                         app.name.clone()
                     };
-                    style.control(
+                    style.choice_control(
                         cx,
+                        accessibility,
                         SharedString::from(format!("audio-app:{id}")),
                         label,
                         false,
-                        move |view, cx| {
-                            view.choose_system(Some(id.clone()), false, cx);
-                        },
+                        AccessibilityChoice::Audio(AudioChoice::Application(id)),
                     )
                 })),
         };
         card = if desktop.sources_busy {
             card.child(style.muted(style.t("Looking for sources…", "Ищем источники звука…")))
         } else {
-            card.child(style.control(
+            card.child(style.choice_control(
                 cx,
+                accessibility,
                 "refresh-sources",
                 style.t("Refresh sources", "Обновить список"),
                 false,
-                SetupWindow::reload_sources,
+                AccessibilityChoice::Audio(AudioChoice::Refresh(chooser)),
             ))
         };
     }
@@ -2838,11 +3123,23 @@ fn render_hint_shortcut_editor(
     desktop: &Desktop,
     editor: &HintShortcutEditor,
     translucent_backdrop: bool,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
-    let current = configured_hint_label(desktop, style);
+    let current = editor
+        .choice
+        .and_then(hotkey::label)
+        .unwrap_or_else(|| style.t("Off", "Выкл.").to_owned());
     let active_issue = desktop.meeting.as_ref().and_then(|live| live.hotkey_issue);
+    let mut status = format!(
+        "{} · {current}",
+        style.t("Hint shortcut", "Клавиши подсказки")
+    );
+    if let Some(issue) = editor.issue.or(active_issue) {
+        status.push_str(" · ");
+        status.push_str(hint_issue_message(issue, style));
+    }
     style
         .box_()
         .child(
@@ -2851,38 +3148,45 @@ fn render_hint_shortcut_editor(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(style.t("Interface and shortcuts", "Интерфейс и клавиши")),
         )
-        .child(style.muted(format!(
-            "{} · {current}",
-            style.t("Hint shortcut", "Клавиши подсказки")
-        )))
-        .when_some(editor.issue.or(active_issue), |card, issue| {
-            card.child(style.muted(hint_issue_message(issue, style)))
-        })
+        .child(
+            style
+                .muted(status.clone())
+                .when_some(accessibility, |row, frame| {
+                    row.relative().child(frame.marker(
+                        AccessibilityTarget::ShortcutStatus,
+                        status,
+                        None,
+                    ))
+                }),
+        )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
                 .children(hotkey::choices().enumerate().filter_map(|(index, chord)| {
-                    Some(style.control(
+                    Some(style.setup_control(
                         cx,
+                        accessibility,
+                        AccessibilityTarget::shortcut_target(index)?,
                         ("hint-shortcut-choice", index),
-                        hotkey::label(chord)?,
+                        &hotkey::label(chord)?,
                         editor.choice == Some(chord),
-                        move |view, cx| view.choose_hint_shortcut(Some(chord), cx),
                     ))
                 })),
         )
-        .child(style.control(
+        .child(style.setup_control(
             cx,
+            accessibility,
+            AccessibilityTarget::DisableShortcut,
             "hint-shortcut-disabled",
             style.t("Disable shortcut", "Отключить сочетание"),
             editor.choice.is_none(),
-            |view, cx| view.choose_hint_shortcut(None, cx),
         ))
         .child(render_backdrop_controls(
             translucent_backdrop,
             desktop.settings.preferences.overlay.opacity,
+            accessibility,
             style,
             cx,
         ))
@@ -2891,19 +3195,21 @@ fn render_hint_shortcut_editor(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::CloseShortcuts,
                     "cancel-hint-shortcut",
                     style.t("Back", "Назад"),
                     false,
-                    SetupWindow::close_hint_shortcuts,
                 ))
-                .child(style.control(
+                .child(style.setup_control(
                     cx,
+                    accessibility,
+                    AccessibilityTarget::SaveShortcut,
                     "save-hint-shortcut",
                     style.t("Save shortcut", "Сохранить сочетание"),
                     true,
-                    SetupWindow::save_hint_shortcut,
                 )),
         )
 }
@@ -2911,6 +3217,7 @@ fn render_hint_shortcut_editor(
 fn render_backdrop_controls(
     available: bool,
     opacity: f64,
+    accessibility: Option<&AccessibilityFrame>,
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
@@ -2920,38 +3227,59 @@ fn render_backdrop_controls(
         .flex_col()
         .gap_2()
         .child(div().font_weight(FontWeight::SEMIBOLD).child(label));
-    if !available {
-        return section.child(style.muted(style.t(
-            "The current Windows renderer uses a solid background.",
-            "Текущий режим отрисовки Windows использует сплошной фон.",
-        )));
-    }
-    section
-        .child(style.muted(format!(
+    let status = if !available {
+        style
+            .t(
+                "The current Windows renderer uses a solid background.",
+                "Текущий режим отрисовки Windows использует сплошной фон.",
+            )
+            .to_owned()
+    } else {
+        let mut value = format!(
             "{} · {:.0}%",
             style.t("Saved opacity", "Сохранённая непрозрачность"),
             opacity * 100.0,
-        )))
-        .when(style.contrast.is_some(), |section| {
-            section.child(style.muted(style.t(
+        );
+        if style.contrast.is_some() {
+            value.push_str(" · ");
+            value.push_str(style.t(
                 "The current Windows contrast theme uses a solid background.",
                 "Текущая контрастная тема Windows использует сплошной фон.",
-            )))
-        })
+            ));
+        }
+        value
+    };
+    section
         .child(
-            div()
-                .flex()
-                .gap_2()
-                .children(OPACITIES.into_iter().map(|percent| {
-                    style.control(
-                        cx,
-                        ("backdrop-opacity", usize::from(percent)),
-                        format!("{percent}%"),
-                        opacity == f64::from(percent) / 100.0,
-                        move |view, cx| view.set_backdrop_opacity(percent, cx),
-                    )
-                })),
+            style
+                .muted(status.clone())
+                .when_some(accessibility, |row, frame| {
+                    row.relative().child(frame.marker(
+                        AccessibilityTarget::OpacityStatus,
+                        status,
+                        None,
+                    ))
+                }),
         )
+        .when(available, |section| {
+            section.child(
+                div().flex().gap_2().children(
+                    OPACITIES
+                        .into_iter()
+                        .zip(AccessibilityTarget::OPACITY_TARGETS)
+                        .map(|(percent, target)| {
+                            style.setup_control(
+                                cx,
+                                accessibility,
+                                target,
+                                ("backdrop-opacity", usize::from(percent)),
+                                &format!("{percent}%"),
+                                opacity == f64::from(percent) / 100.0,
+                            )
+                        }),
+                ),
+            )
+        })
 }
 
 fn hint_label(live: &LiveMeeting, style: Style) -> String {
@@ -3105,8 +3433,10 @@ fn render_compact_meeting(
                     },
                 )
                 .when_some(live.hotkey_issue, |actions, issue| {
-                    actions.child(style.window_control(
+                    actions.child(style.setup_control(
                         cx,
+                        accessibility,
+                        AccessibilityTarget::OpenShortcuts,
                         "compact-hint-conflict",
                         if issue == HintShortcutIssue::InUse {
                             style.t("Shortcut in use", "Клавиши заняты")
@@ -3114,7 +3444,6 @@ fn render_compact_meeting(
                             style.t("Shortcut unavailable", "Клавиши недоступны")
                         },
                         false,
-                        SetupWindow::open_hint_shortcuts,
                     ))
                 })
                 .child(style.meeting_panel_button(
@@ -3291,10 +3620,15 @@ fn render_meeting(
                 ),
         )
         .when(can_present(status), |panel| {
-            panel.child(presentation::render_controls(live, style, cx))
+            panel.child(presentation::render_controls(
+                live,
+                style,
+                accessibility,
+                cx,
+            ))
         })
         .when(screen_context::active(status.phase), |panel| {
-            panel.child(screen_context::render(live, style, cx))
+            panel.child(screen_context::render(live, style, accessibility, cx))
         })
         .when_some(cloud_status, |panel, label| {
             panel.child(style.muted(label).when_some(accessibility, |row, frame| {
@@ -3334,6 +3668,9 @@ fn render_meeting(
             )
         })
         .child(render_answer(live, accessibility, style, cx))
+        .when(view.can_open_meeting_actions(), |panel| {
+            panel.child(style.actions_button(cx))
+        })
         .when_some(view.next_answer_language(), |panel, (session, saved)| {
             panel.child(render_answer_language(
                 AnswerLanguageOwner::Meeting(session),
@@ -3366,10 +3703,21 @@ fn render_meeting(
                 .gap_3()
                 .children(AudioSource::ALL.into_iter().map(|source| {
                     let (activity, action) = style.source_activity(status, source);
+                    let label = format!("{} · {activity}", style.source_name(source));
+                    let target = match source {
+                        AudioSource::LocalUser => AccessibilityTarget::CompactMicrophone,
+                        AudioSource::SystemAudio => AccessibilityTarget::CompactComputerAudio,
+                    };
                     div()
                         .flex()
                         .flex_col()
-                        .child(style.muted(format!("{} · {activity}", style.source_name(source))))
+                        .child(
+                            style
+                                .muted(label.clone())
+                                .when_some(accessibility, |row, frame| {
+                                    row.relative().child(frame.marker(target, label, None))
+                                }),
+                        )
                         .when_some(action, |status, action| status.child(style.muted(action)))
                 })),
         )
@@ -3381,42 +3729,69 @@ fn render_meeting(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .when_some(live.pause_control_phase(), |actions, phase| {
-                    let (target, label) = if phase == SessionPhase::Paused {
-                        (
-                            AccessibilityTarget::ResumeMeeting,
-                            style.t("Resume", "Продолжить"),
+                .when_some(
+                    status.session_id.zip(live.pause_control_phase()),
+                    |actions, (session, phase)| {
+                        let (target, label) = if phase == SessionPhase::Paused {
+                            (
+                                AccessibilityTarget::ResumeMeeting,
+                                style.t("Resume", "Продолжить"),
+                            )
+                        } else {
+                            (AccessibilityTarget::PauseMeeting, style.t("Pause", "Пауза"))
+                        };
+                        let revision = status.interruption_revision;
+                        actions.child(
+                            style
+                                .window_control(
+                                    cx,
+                                    "pause",
+                                    label,
+                                    false,
+                                    move |view, window, _| {
+                                        view.invoke_meeting_audio(session, phase, revision, window);
+                                    },
+                                )
+                                .when_some(accessibility, |button, frame| {
+                                    button.relative().child(frame.marker(
+                                        target,
+                                        label.into(),
+                                        None,
+                                    ))
+                                }),
                         )
-                    } else {
-                        (AccessibilityTarget::PauseMeeting, style.t("Pause", "Пауза"))
-                    };
-                    actions.child(style.meeting_panel_button(
-                        cx,
-                        accessibility,
-                        target,
-                        "pause",
-                        label,
-                        false,
-                    ))
-                })
+                    },
+                )
                 .children(AudioSource::ALL.into_iter().filter_map(|source| {
-                    let session_id = live.failed_source_session(source)?;
-                    let (id, label, target) = match source {
-                        AudioSource::LocalUser => (
+                    let session_id = live.status.session_id?;
+                    let revision = live.status.interruption_revision;
+                    let action = live.source_action(source)?;
+                    let (id, label, target) = match (source, action) {
+                        (AudioSource::LocalUser, SourceAction::Pause) => (
+                            "pause-microphone",
+                            style.t("Pause microphone", "Приостановить микрофон"),
+                            AccessibilityTarget::MicrophoneControl,
+                        ),
+                        (AudioSource::SystemAudio, SourceAction::Pause) => (
+                            "pause-system-audio",
+                            style.t("Pause computer audio", "Приостановить звук компьютера"),
+                            AccessibilityTarget::ComputerAudioControl,
+                        ),
+                        (AudioSource::LocalUser, SourceAction::Resume | SourceAction::Retry) => (
                             "resume-microphone",
                             style.t("Resume microphone", "Возобновить микрофон"),
-                            AccessibilityTarget::ResumeMicrophone,
+                            AccessibilityTarget::MicrophoneControl,
                         ),
-                        AudioSource::SystemAudio => (
+                        (AudioSource::SystemAudio, SourceAction::Resume | SourceAction::Retry) => (
                             "resume-system-audio",
                             style.t("Resume computer audio", "Возобновить звук компьютера"),
-                            AccessibilityTarget::ResumeSystemAudio,
+                            AccessibilityTarget::ComputerAudioControl,
                         ),
                     };
                     Some(
                         style
                             .control(cx, id, label, false, move |view, _| {
-                                view.resume_failed_source(session_id, source);
+                                view.control_source(session_id, source, action, revision);
                             })
                             .when_some(accessibility, |button, frame| {
                                 button
@@ -3426,19 +3801,15 @@ fn render_meeting(
                     )
                 }))
                 .when(
-                    !live.saving
-                        && live
-                            .transcript
-                            .segments
-                            .iter()
-                            .any(|segment| segment.finality == TranscriptFinality::Final),
+                    !live.saving && live.can_export(super::MeetingFile::Transcript),
                     |actions| {
-                        actions.child(style.control(
+                        actions.child(style.meeting_panel_button(
                             cx,
+                            accessibility,
+                            AccessibilityTarget::SaveTranscript,
                             "save-transcript",
                             style.t("Save transcript", "Сохранить транскрипт"),
                             false,
-                            SetupWindow::save_transcript,
                         ))
                     },
                 )
@@ -3456,29 +3827,107 @@ fn render_meeting(
                 .box_()
                 .child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(style.t("Transcript", "Транскрипт")),
-                )
-                .when(live.transcript.segments.is_empty(), |card| {
-                    card.child(style.muted(style.t("Waiting for speech…", "Ожидаем речь…")))
-                })
-                .children(live.transcript.segments.iter().map(|segment| {
-                    let scene = (!segment.text.is_empty()).then_some(TextScene::Transcript {
-                        segment_id: segment.id.raw_value(),
-                        revision: segment.revision,
-                        final_text: segment.finality == TranscriptFinality::Final,
-                    });
-                    div()
-                        .id(SharedString::from(segment.id.raw_value().to_string()))
-                        .child(style.muted(style.source_name(segment.source)))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
                         .child(
                             div()
-                                .when(segment.finality == TranscriptFinality::Partial, |line| {
-                                    line.text_color(rgb(style.muted))
-                                })
-                                .child(scene_trace::observe(segment.text.clone(), scene)),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(style.t("Transcript", "Транскрипт")),
                         )
-                })),
+                        .when(
+                            live.can_jump_to_latest() && live.transcript_selection.is_none(),
+                            |row| {
+                                row.child(style.meeting_panel_button(
+                                    cx,
+                                    accessibility,
+                                    AccessibilityTarget::SelectTranscript,
+                                    "select-transcript",
+                                    style.t("Select retained text", "Выделить сохранённый текст"),
+                                    false,
+                                ))
+                            },
+                        )
+                        .when(live.can_jump_to_latest(), |row| {
+                            row.child(style.meeting_panel_button(
+                                cx,
+                                accessibility,
+                                AccessibilityTarget::JumpToLatest,
+                                "jump-to-latest",
+                                style.t("Jump to latest", "К последней реплике"),
+                                false,
+                            ))
+                        }),
+                )
+                .when_some(live.transcript_selection.as_ref(), |card, selection| {
+                    let label = style.t(
+                        "Selection · Jump to latest to return to live text",
+                        "Выделение · «К последней реплике» вернёт текущий текст",
+                    );
+                    card.child(style.muted(label)).child(
+                        div()
+                            .id("transcript-selection")
+                            .child(selection.clone())
+                            .when_some(accessibility, |row, frame| {
+                                row.relative().child(frame.marker(
+                                    AccessibilityTarget::Transcript,
+                                    label.into(),
+                                    Some(selection.read(cx).value().into()),
+                                ))
+                            }),
+                    )
+                })
+                .when(live.transcript_selection.is_none(), |card| {
+                    card.when(!live.can_export(super::MeetingFile::Transcript), |card| {
+                        card.child(style.muted(style.t("Waiting for speech…", "Ожидаем речь…")))
+                    })
+                    .when(live.transcript.context_limited, |card| {
+                        card.child(style.muted(style.t(
+                            "Older conversation may have been evicted.",
+                            "Часть предыдущих реплик могла быть удалена.",
+                        )))
+                    })
+                    .children(panel_entries(&live.transcript).map(|entry| {
+                        let label = entry.label(style.language);
+                        let title = style.t("Transcript", "Транскрипт");
+                        let Entry::Speech(segment) = entry else {
+                            return style
+                                .muted(label.clone())
+                                .when_some(accessibility, |row, frame| {
+                                    row.relative().child(frame.marker(
+                                        AccessibilityTarget::Transcript,
+                                        title.into(),
+                                        Some(label),
+                                    ))
+                                })
+                                .into_any_element();
+                        };
+                        let scene = (!segment.text.is_empty()).then_some(TextScene::Transcript {
+                            segment_id: segment.id.raw_value(),
+                            revision: segment.revision,
+                            final_text: segment.finality == TranscriptFinality::Final,
+                        });
+                        div()
+                            .id(SharedString::from(segment.id.raw_value().to_string()))
+                            .child(style.muted(label.clone()))
+                            .child(
+                                div()
+                                    .when(segment.finality == TranscriptFinality::Partial, |line| {
+                                        line.text_color(rgb(style.muted))
+                                    })
+                                    .child(scene_trace::observe(segment.text.clone(), scene)),
+                            )
+                            .when_some(accessibility, |row, frame| {
+                                row.relative().child(frame.marker(
+                                    AccessibilityTarget::Transcript,
+                                    title.into(),
+                                    Some(format!("{label}\n{}", segment.text)),
+                                ))
+                            })
+                            .into_any_element()
+                    }))
+                }),
         )
 }
 
@@ -3587,6 +4036,16 @@ fn render_answer(
             .font_weight(FontWeight::SEMIBOLD)
             .child(style.t("Answer", "Ответ")),
     );
+    if live.transcription_only {
+        return card.child(transcription_status(
+            style.t(
+                "Transcription only for this meeting.",
+                "На этой встрече только расшифровка.",
+            ),
+            accessibility,
+            style,
+        ));
+    }
     if !live.has_answers {
         return card.child(style.muted(style.t(
             "Connect an answer model before the next meeting.",
@@ -3597,12 +4056,13 @@ fn render_answer(
         .when_some(live.hotkey_issue, |card, issue| {
             card.child(style.muted(hint_issue_message(issue, style)))
         })
-        .child(style.window_control(
+        .child(style.setup_control(
             cx,
+            accessibility,
+            AccessibilityTarget::OpenShortcuts,
             "change-live-hint-shortcut",
             style.t("Interface and shortcuts", "Интерфейс и клавиши"),
             false,
-            SetupWindow::open_hint_shortcuts,
         ));
     let can_ask = matches!(
         live.status.phase,
@@ -3676,16 +4136,21 @@ fn render_answer(
                 )
             });
     }
-    let controls = answer_controls(live, style, cx);
+    let controls = answer_controls(live, accessibility, style, cx);
     let Some(answer) = live.answer.presentation.displayed() else {
         return card.when_some(controls, |card, controls| card.child(controls));
     };
-    let can_present_answer = completed_answer(&live.answer).is_some()
-        && live
-            .presentation
-            .status(cx)
-            .is_some_and(|output| output.ready && !output.shows_answer);
+    let presentation_output = completed_answer(&live.answer)
+        .and_then(|_| live.presentation.status(cx))
+        .filter(|output| output.ready && !output.shows_answer)
+        .map(|output| output.id);
     let answer_identity = answer.identity;
+    let frozen = live.answer.presentation.is_pinned().then(|| {
+        let (en, ru) = freely_desktop::answer_actions::frozen_status(
+            live.answer.controls.new_answer_available,
+        );
+        style.t(en, ru)
+    });
     let state = match answer.lifecycle {
         AnswerLifecycle::Waiting => style.t("Waiting…", "Ожидание…"),
         AnswerLifecycle::Streaming => style.t("Generating…", "Генерируем…"),
@@ -3694,7 +4159,7 @@ fn render_answer(
         AnswerLifecycle::Cancelled => style.t("Stopped", "Остановлено"),
         AnswerLifecycle::Failed => style.t("Connection failed", "Ошибка подключения"),
     };
-    card.child(style.muted(state))
+    card.child(style.muted(frozen.unwrap_or(state)))
         .when_some(
             live.answer_text
                 .as_ref()
@@ -3710,7 +4175,7 @@ fn render_answer(
                 if let (Some(frame), Some(value)) = (accessibility, readable_answer_text(answer)) {
                     card.child(div().relative().child(text).child(frame.marker(
                         AccessibilityTarget::Answer,
-                        style.t("Answer", "Ответ").into(),
+                        frozen.unwrap_or_else(|| style.t("Answer", "Ответ")).into(),
                         Some(value.to_owned()),
                     )))
                 } else {
@@ -3726,47 +4191,56 @@ fn render_answer(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .when(!answer.text.is_empty(), |element| {
-                    element.child(style.control(
+                .children(AnswerAction::ALL.into_iter().filter_map(|action| {
+                    let generation = live.answer_action(action)?;
+                    let (english, russian) = action.name();
+                    let label = style.t(english, russian);
+                    let target = match action {
+                        AnswerAction::Copy => AccessibilityTarget::CopyAnswer,
+                        AnswerAction::Freeze => AccessibilityTarget::FreezeAnswer,
+                        AnswerAction::Unfreeze => AccessibilityTarget::ThawAnswer,
+                        AnswerAction::Detailed => AccessibilityTarget::DetailedAnswer,
+                        AnswerAction::Clear => AccessibilityTarget::ClearAnswer,
+                    };
+                    Some(
+                        style
+                            .control(cx, action.id(), label, false, move |view, cx| {
+                                view.perform_answer_action(action, generation, cx)
+                            })
+                            .when_some(accessibility, |button, frame| {
+                                button
+                                    .relative()
+                                    .child(frame.marker(target, label.into(), None))
+                            }),
+                    )
+                }))
+                .when_some(presentation_output, |element, output_id| {
+                    element.child(style.choice_control(
                         cx,
-                        "answer-copy",
-                        style.t("Copy answer", "Копировать ответ"),
-                        false,
-                        SetupWindow::copy_answer,
-                    ))
-                })
-                .when(can_present_answer, |element| {
-                    element.child(style.control(
-                        cx,
+                        accessibility,
                         "approve-presentation-answer",
                         style.t(
                             "Show this answer in the presentation",
                             "Показать этот ответ",
                         ),
                         false,
-                        move |view, cx| view.approve_presentation_answer(answer_identity, cx),
+                        AccessibilityChoice::Presentation(presentation::Action::Approve(
+                            output_id,
+                            answer_identity,
+                        )),
                     ))
                 }),
         )
         .when_some(controls, |card, controls| card.child(controls))
 }
 
-fn answer_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Option<Div> {
-    if !live.can_control_answer() {
-        return None;
-    }
-    let stop = live.answer.controls.stop;
-    let retry = live.answer.controls.retry.filter(|retry| {
-        screen_context::active(live.status.phase)
-            && match retry {
-                AnswerRetry::Text(_) => true,
-                AnswerRetry::Screen(generation) => {
-                    live.meeting.screen.recipient().is_some()
-                        && (!live.meeting.is_isolated()
-                            || live.meeting.can_retry_screen(*generation))
-                }
-            }
-    });
+fn answer_controls(
+    live: &LiveMeeting,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Option<Div> {
+    let freely_app::AnswerControls { stop, retry, .. } = live.answer_controls();
     if stop.is_none() && retry.is_none() {
         return None;
     }
@@ -3776,13 +4250,20 @@ fn answer_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) 
             .flex_wrap()
             .gap_2()
             .when_some(stop, |controls, generation| {
-                controls.child(style.control(
-                    cx,
-                    "answer-stop",
-                    style.t("Stop answer", "Остановить ответ"),
-                    false,
-                    move |view, cx| view.stop_answer(generation, cx),
-                ))
+                let label = style.t("Stop answer", "Остановить ответ");
+                controls.child(
+                    style
+                        .control(cx, "answer-stop", label, false, move |view, cx| {
+                            view.stop_answer(generation, cx)
+                        })
+                        .when_some(accessibility, |button, frame| {
+                            button.relative().child(frame.marker(
+                                AccessibilityTarget::StopAnswer,
+                                label.into(),
+                                None,
+                            ))
+                        }),
+                )
             })
             .when_some(retry, |controls, retry| {
                 let label = match retry {
@@ -3791,13 +4272,23 @@ fn answer_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) 
                         style.t("Retry with a new frame", "Повторить с новым кадром")
                     }
                 };
-                controls.child(style.window_control(
-                    cx,
-                    "answer-retry",
-                    label,
-                    false,
-                    move |view, window, cx| view.repeat_answer(retry, window, cx),
-                ))
+                controls.child(
+                    style
+                        .window_control(
+                            cx,
+                            "answer-retry",
+                            label,
+                            false,
+                            move |view, window, cx| view.repeat_answer(retry, window, cx),
+                        )
+                        .when_some(accessibility, |button, frame| {
+                            button.relative().child(frame.marker(
+                                AccessibilityTarget::RetryAnswer,
+                                label.into(),
+                                None,
+                            ))
+                        }),
+                )
             }),
     )
 }

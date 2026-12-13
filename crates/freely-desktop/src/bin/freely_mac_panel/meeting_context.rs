@@ -8,16 +8,20 @@ use crate::native::meeting_context_editor::{
 use crate::native::InstructionsHost;
 use crate::preparation::{option, text};
 use crate::Message;
+use freely_desktop::profiles::{self, Action as ProfileAction};
 use freely_mac_host::protocol::{
     MeetingContextSave, MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage,
     MeetingStartContext, MeetingStartId, PanelEvent,
 };
-use freely_storage::MeetingContextPreset as Preset;
-use gpui::{div, prelude::*, px, rgba, Context, Div, KeyDownEvent, Stateful, WindowId};
+use freely_storage::{DesktopSettingsStore, MeetingContextPreset as Preset, PreferencesError};
+use gpui::{div, prelude::*, px, rgba, Context, Div, Stateful, WindowId};
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub enum Action {
     Open,
+    OpenProfiles,
+    Profile(Uuid, ProfileAction),
     OpenNotes,
     Close,
     Select(Preset),
@@ -104,6 +108,7 @@ enum Status {
 
 pub(crate) struct MeetingContextPanel {
     saved: Option<MeetingContextSettings>,
+    profiles: Option<profiles::Editor>,
     draft: Option<MeetingContextSettings>,
     status: Status,
     notes: MeetingStartContext,
@@ -115,6 +120,7 @@ impl MeetingContextPanel {
     pub(super) fn new(saved: Option<MeetingContextSettings>) -> Self {
         Self {
             saved,
+            profiles: None,
             draft: None,
             status: Status::Editing,
             notes: MeetingStartContext::default(),
@@ -131,14 +137,24 @@ impl MeetingContextPanel {
         self.saved.as_ref().and_then(|settings| settings.selected)
     }
 
+    pub(super) fn custom_profile_selected(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|settings| settings.custom_profile_id.is_some())
+    }
+
     pub(crate) fn finish_composition_before_editing(&mut self) {
+        if let Some(editor) = &mut self.profiles {
+            editor.notice = Some(profiles::Notice::Composing);
+            return;
+        }
         if self.is_open() && !matches!(self.status, Status::Saving(_) | Status::Reload) {
             self.status = Status::FinishComposition;
         }
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.draft.is_some() || self.notes_draft.is_some()
+        self.draft.is_some() || self.notes_draft.is_some() || self.profiles.is_some()
     }
 
     pub(crate) fn blocks_start(&self) -> bool {
@@ -151,6 +167,7 @@ impl MeetingContextPanel {
 
     pub(crate) fn close(&mut self, panel: &dyn InstructionsHost) {
         self.draft = None;
+        self.profiles = None;
         self.notes_draft = None;
         panel.hide_meeting_instructions();
         if !matches!(self.status, Status::Saving(_) | Status::Reload) {
@@ -183,6 +200,12 @@ impl MeetingContextPanel {
         panel: &dyn InstructionsHost,
         language: MeetingLanguage,
     ) -> Option<PanelEvent> {
+        if self.profiles.is_some() {
+            if matches!(action, Action::FocusInstructions) {
+                panel.focus_meeting_instructions();
+            }
+            return None;
+        }
         if let Some(draft) = &mut self.notes_draft {
             match action {
                 Action::Close => self.close(panel),
@@ -219,6 +242,7 @@ impl MeetingContextPanel {
                 if self.capture_draft(panel, language) {
                     if let Some(draft) = &mut self.draft {
                         draft.selected = Some(preset);
+                        draft.custom_profile_id = None;
                     }
                     self.status = Status::Editing;
                     self.show_draft(panel, language);
@@ -277,6 +301,86 @@ impl MeetingContextPanel {
 
     fn selection(&self) -> Option<Preset> {
         self.draft.as_ref().and_then(|settings| settings.selected)
+    }
+
+    pub(crate) fn profile_action(
+        &mut self,
+        action: Action,
+        panel: &dyn InstructionsHost,
+        language: MeetingLanguage,
+    ) -> Option<Uuid> {
+        let store =
+            || freely_mac_host::local::application_directory().map(DesktopSettingsStore::new);
+        match action {
+            Action::OpenProfiles if self.available() && !self.blocks_start() => {
+                match store().and_then(|store| store.read_existing()) {
+                    Ok(settings) => {
+                        self.saved = Some(MeetingContextSettings::from_preferences(
+                            &settings.preferences,
+                        ));
+                        self.profiles = Some(profiles::Editor::new(&settings.preferences));
+                        self.status = Status::Editing;
+                    }
+                    Err(_) => {
+                        self.status = Status::Reload;
+                        self.draft = self.saved.clone();
+                    }
+                }
+            }
+            Action::Profile(revision, action) => {
+                let editor = self.profiles.as_mut()?;
+                match editor.act(revision, action, panel.meeting_instructions()) {
+                    profiles::Effect::Keep => return None,
+                    profiles::Effect::Refresh => {}
+                    profiles::Effect::Import(id) => {
+                        panel.hide_meeting_instructions();
+                        return Some(id);
+                    }
+                    profiles::Effect::Close => self.close(panel),
+                    profiles::Effect::Save => {
+                        if let Some(saved) = store().ok().and_then(|store| editor.save(&store)) {
+                            self.saved =
+                                Some(MeetingContextSettings::from_preferences(&saved.preferences));
+                            self.close(panel);
+                        } else if editor.notice.is_none() {
+                            editor.notice = Some(profiles::Notice::SaveFailed);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        self.show_profile_field(panel, language);
+        None
+    }
+
+    pub(crate) fn profile_imported(
+        &mut self,
+        id: Uuid,
+        result: Result<Option<String>, PreferencesError>,
+        panel: &dyn InstructionsHost,
+        language: MeetingLanguage,
+    ) {
+        if self
+            .profiles
+            .as_mut()
+            .is_some_and(|editor| editor.imported(id, result))
+        {
+            self.show_profile_field(panel, language);
+        }
+    }
+
+    fn show_profile_field(&mut self, panel: &dyn InstructionsHost, language: MeetingLanguage) {
+        if let Some(editor) = self.profiles.as_mut() {
+            if let Some(field) = editor.field() {
+                panel.show_meeting_instructions(
+                    editor.value().unwrap_or_default(),
+                    field.label(language == MeetingLanguage::Russian),
+                );
+                return;
+            }
+        }
+        panel.hide_meeting_instructions();
     }
 
     fn capture_draft(&mut self, panel: &dyn InstructionsHost, language: MeetingLanguage) -> bool {
@@ -396,20 +500,6 @@ pub(super) fn context_control(
         .on_click(cx.listener(move |view, _, _, _| {
             let _ = view.send.send(message());
         }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            let key = &event.keystroke;
-            if matches!(key.key.as_str(), "enter" | "space")
-                && !key.modifiers.platform
-                && !key.modifiers.alt
-                && !key.modifiers.control
-                && !key.modifiers.shift
-            {
-                cx.stop_propagation();
-                if !event.is_held {
-                    let _ = view.send.send(message());
-                }
-            }
-        }))
         .relative()
         .when_some(surface, |button, surface| {
             button.when_some(surface.accessibility, |button, frame| {
@@ -426,6 +516,9 @@ pub(super) fn render(
 ) -> Div {
     if let Some(draft) = &view.notes_draft {
         return render_notes(draft, language, cx);
+    }
+    if let (Some(editor), Some(surface)) = (&view.profiles, surface) {
+        return render_profiles(editor, language, surface, cx);
     }
     let tr = |english, russian| text(language, english, russian);
     let selected = view.selection();
@@ -601,6 +694,66 @@ pub(super) fn render(
                     ))
                 }),
         )
+}
+
+fn render_profiles(
+    editor: &profiles::Editor,
+    language: MeetingLanguage,
+    surface: ContextSurface<'_>,
+    cx: &Context<PanelView>,
+) -> Div {
+    let russian = language == MeetingLanguage::Russian;
+    let title = editor.title(russian);
+    let message = editor.message(russian);
+    let field = editor.field().map(|field| field.label(russian));
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .flex_none()
+        .child(div().truncate().child(title.clone()))
+        .child(div().text_sm().relative().child(message).when_some(
+            surface.accessibility,
+            |line, frame| {
+                let notice = format!("{title}. {message}");
+                line.child(frame.marker(Target::ContextStatus, notice.clone(), Some(notice)))
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(editor.actions().map(|action| {
+                    context_control(
+                        action.label(false),
+                        action.label(russian),
+                        action == ProfileAction::Save,
+                        Action::Profile(editor.revision(), action),
+                        Some(surface),
+                        cx,
+                    )
+                })),
+        )
+        .when_some(field, |body, label| {
+            body.child(div().flex().child(context_control(
+                "profile-field",
+                label,
+                false,
+                Action::FocusInstructions,
+                Some(surface),
+                cx,
+            )))
+            .child(
+                div()
+                    .h(px(INSTRUCTIONS_HEIGHT))
+                    .flex_none()
+                    .rounded(px(5.0))
+                    .bg(rgba(0x7a90a623))
+                    .relative()
+                    .child(surface.slot.marker()),
+            )
+        })
 }
 
 fn render_notes(draft: &NotesDraft, language: MeetingLanguage, cx: &Context<PanelView>) -> Div {

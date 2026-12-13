@@ -246,6 +246,25 @@ async fn anthropic_sends_an_exact_model_id_and_api_key_request_and_streams_usage
 }
 
 #[tokio::test]
+async fn anthropic_does_not_publish_reflected_credentials() {
+    within(async {
+        let (listener, provider) = setup().await;
+        let server = tokio::spawn(async move {
+            let mut exchange = Exchange::accept(&listener, "POST", "/v1/messages").await;
+            let body = [prefix().replace(ANSWER, KEY), suffix()].concat();
+            exchange.stream(&body, body.len()).await;
+        });
+        first_error(
+            provider.stream(request()).await,
+            AnthropicError::MalformedStream,
+        )
+        .await;
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn anthropic_rejects_unconfirmed_images_and_missing_keys_before_dialling() {
     within(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

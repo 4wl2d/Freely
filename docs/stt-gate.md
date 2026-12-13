@@ -1,4 +1,6 @@
-# Local speech benchmark gate
+# Local speech benchmark gate for the Swift preview
+
+This ledger records the original backend comparison. Rust Desktop runs Parakeet directly through Core ML on Mac and ONNX Runtime on Windows. See [current Desktop measurements](benchmarks.md#rust-core-ml-memory-measurement) and [the migration ledger](freely-1.0.0-parity.md).
 
 Historical logs are preserved in the [release evidence archive](evidence-archive.md); original snapshot IDs are explained in [history](history.md).
 

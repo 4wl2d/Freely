@@ -456,6 +456,15 @@ session and its Job have emptied. Repeat with the selected application
 closed to verify that its source fails independently. The session does not
 switch to all-system capture when application capture fails.
 
+With a saved answer model, select **Transcription only** for one meeting.
+Repeat with a disconnected plan and an unavailable API key. Verify the
+private session opens without reading answer credentials, contacting an
+answer service or enabling Hint, Summary, Ask or screen input. Local speech
+and transcript export should still work. With cloud speech selected, cancel
+the audio approval and confirm the transcription-only choice remains set.
+Start again and approve the exact speech route. After capture starts and the
+meeting ends, check that the saved answer settings are available again.
+
 On a disposable interactive Windows desktop with an active default render
 endpoint, run the explicit application-audio component test from a prepared
 native checkout. It plays two synthetic tones, checks capture isolation for
@@ -516,7 +525,13 @@ provider reports a credential error when asked for an answer. After repairing
 the key, start a new meeting to use it. Custom connections still check their
 credential before capture and send answers only on explicit request.
 
-For the owned session's verified OpenAI Responses image route, approve one frame
+Run these image checks separately for OpenAI Responses and xAI Responses using
+authorized API credentials. Verify that **Test image input** sends only the
+synthetic test image and prompt to the displayed provider and exact model.
+Changing provider, key or model must require a new image test. A saved test
+result alone must never authorize screen capture or upload.
+
+For each verified route in the owned session, approve one frame
 with an explicit question. Compare the panel preview with the PNG and recipient
 seen by the fixture. Repeat with a different selection, mixed DPI, a resized
 source, and a request delayed past the preview deadline. Close the source or
@@ -532,7 +547,7 @@ same verified recipient. Supersede a retry while reviewing the new frame and
 check that approval for the old generation sends no request. Stop the retried
 answer and verify that new image upload chunks stop.
 
-In the owned session with the verified OpenAI image route, preview a source or
+In the owned session with each verified image route, preview a source or
 region and separately choose **Enable automatic screen context**. Before that
 action, check that the preview stays local and no question can trigger an
 automatic frame. After approval, verify that a question unrelated to the screen sends no
@@ -575,7 +590,26 @@ Queue Begin or Resume before stopping cloud audio or ending the meeting and
 verify the separate revocation signal blocks earlier queued commands. Check that
 microphone retry does not reopen the revoked route.
 
-### Sleep and wake
+### Sleep, screen lock and session changes
+
+Windows watches the current sign-in session from a message-only window in
+the process that owns capture. It starts watching before the separate
+meeting process prepares its providers. Start and Resume check that Windows
+reports an active, unlocked session. Unlocking or reconnecting leaves audio
+paused until the user chooses Resume.
+[Windows session notifications](https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change) ·
+[Windows session state](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w)
+
+On an interactive Windows 11 client, lock and unlock the screen, switch
+users and disconnect and reconnect a Remote Desktop session. Repeat each
+check with the panel hidden. Confirm that a pending Start during provider
+preparation cannot start capture after the interruption. In an active
+meeting, verify capture stops and a Resume queued before the interruption
+cannot reopen either source. Repeat with a UI Automation Resume queued
+while already paused, then lock and unlock a second time before delivery.
+Pause the microphone separately and repeat.
+After explicit meeting Resume, only computer audio should return. Repeat
+with the source roles reversed.
 
 On a Windows 11 QA machine, record the available sleep states and exercise
 sleep and wake during capture with an answer in flight. Run this once with

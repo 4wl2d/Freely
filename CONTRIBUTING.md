@@ -16,7 +16,9 @@ cargo clippy --workspace --all-targets --locked --features freely-desktop/whispe
 
 Use `./script/build_and_run.sh --release --verify` to check the new host and visible panel. The packaging command writes an ad hoc signed ARM64 DMG and its inventory to a fresh destination. Mount the image and open the app in a test profile. The signed candidate procedure also verifies notarization and Gatekeeper. [Release procedure](docs/freely-1.0.0-release.md)
 
-The historical Swift workflows use `--legacy-swift` as the first argument to these three commands. [Swift verification](docs/verification.md)
+Run `./script/benchmark.sh --core` for the accelerated four-hour Rust conversation replay. On Apple Silicon, prepare the synthetic PCM files with `./script/prepare_redesign_soak.sh` and install the verified Desktop Parakeet model. Use `./script/benchmark.sh --soak 120` for a short diagnostic or `./script/benchmark.sh --soak` for the full 14,490-second memory gate. Pass `--corpus-dir DIR` to use existing PCM fixtures. Reports go to a new directory under `Benchmarks/results/local/`. These headless replays exclude the native meeting UI and live capture.
+
+The standalone speech comparison package in `Benchmarks/STT` and the macOS QA utilities still use Swift. The desktop app and its test and packaging commands use Rust. See the [earlier Swift preview verification](docs/verification.md) for historical results.
 
 ## Build and test on Windows
 

@@ -32,6 +32,7 @@ HELPERS = Path("Contents/Helpers")
 DRAFT = "draft"
 DRAFT_KEYS = (2, 15, 0, 3, 17)
 PREVIEW_EVIDENCE_ID = "FREELY_PREVIEW_EVIDENCE_ID"
+RESPONDING = ("Waiting for response", "Waiting for Grok", "Streaming")
 PREVIEW_EVIDENCE_MODELS = "FREELY_PREVIEW_EVIDENCE_MODELS"
 CAPTURE_HELPER = ROOT / "script/capture_macos_ci_window.swift"
 TIMED_WINDOW_HELPER = ROOT / "script/record_macos_compositor.swift"
@@ -621,7 +622,7 @@ def verify_session(preview, evidence, receiver_pid):
         finally:
             preview.set_input(previous_input)
 
-    in_progress = ("Waiting for Grok", "Streaming")
+    in_progress = RESPONDING
     evidence["generation_before_hide"] = wait_for(
         preview.status, lambda s: s["generation_status"] in in_progress, 3, "fixture generation in progress"
     )["generation_status"]
@@ -1072,7 +1073,7 @@ def verify_display_share(preview, evidence, receiver_pid, enable_hotkeys):
         4,
         "visible panel and session menu-item baseline",
     )
-    progress = ("Waiting for Grok", "Streaming")
+    progress = RESPONDING
     preview.cli("ask", DRAFT)
     wait_for(preview.status, lambda s: s["generation_status"] in progress, 3, "privacy fixture generation")
     unlocked = False

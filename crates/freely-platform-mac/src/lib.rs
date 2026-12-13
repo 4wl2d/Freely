@@ -25,3 +25,11 @@ pub use coreml_process::{run_whisper_worker, MacSpeechProcessEngine, WHISPER_WOR
 pub use coreml_tdt::CoreMlTdtEngine;
 #[cfg(target_os = "macos")]
 pub use memory::{current_process_memory, ProcessMemorySnapshot};
+
+/// Desktop and Preview each run the launcher, panel, host and session separately.
+#[cfg(target_os = "macos")]
+fn is_freely_bundle(bundle: &str) -> bool {
+    matches!(bundle, "local.freely.app" | "local.freely.rust-preview")
+        || bundle.starts_with("local.freely.app.")
+        || bundle.starts_with("local.freely.rust-preview.")
+}

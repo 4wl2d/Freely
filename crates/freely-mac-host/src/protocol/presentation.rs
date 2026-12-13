@@ -4,6 +4,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresentationStatus {
     pub session_id: String,
+    pub output_revision: u64,
     pub phase: PresentationPhase,
     pub source: Option<PresentationSource>,
     pub current_answer_id: Option<String>,
@@ -52,6 +53,7 @@ pub enum PresentationAction {
     },
     Stop,
     ApproveAnswer {
+        output_revision: u64,
         answer_id: String,
     },
     ClearAnswer,

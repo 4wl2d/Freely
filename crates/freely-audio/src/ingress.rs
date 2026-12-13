@@ -426,16 +426,19 @@ impl AudioIngress {
         }
     }
 
-    pub fn snapshot(&self) -> AudioIngressSnapshot {
+    pub(crate) fn queued_seconds(&self) -> f64 {
         let consumed = self.consumed_ns.load(Ordering::Acquire);
         let published = self.published_ns.load(Ordering::Acquire);
-        let queued = if self.is_accepting() {
+        if self.is_accepting() {
             (published.wrapping_sub(consumed) as f64 / 1_000_000_000.0).min(self.maximum_duration)
         } else {
             0.0
-        };
+        }
+    }
+
+    pub fn snapshot(&self) -> AudioIngressSnapshot {
         AudioIngressSnapshot {
-            queued_seconds: queued,
+            queued_seconds: self.queued_seconds(),
             dropped_seconds: self.losses.total_duration(),
             received_frames: self.received_frames.load(Ordering::Relaxed),
             peak: f32::from_bits(self.peak_bits.load(Ordering::Relaxed)),

@@ -15,6 +15,7 @@ use crate::Message;
 use anyhow::{bail, ensure, Context as _};
 use freely_mac_host::protocol::PanelEvent;
 use freely_platform_mac::panel::{frontmost_app_pid, restore_frontmost_app};
+use freely_storage::{PreferencesError, ProfileTextImporter};
 use gpui::{
     px, size, AnyWindowHandle, AsyncApp, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowKind, WindowOptions,
@@ -24,6 +25,7 @@ use objc2_app_kit::{NSColor, NSFont, NSView, NSWindow, NSWindowAnimationBehavior
 use objc2_foundation::{MainThreadMarker, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -108,6 +110,7 @@ pub(super) enum SettingsControl {
     ConfigureCloudSpeech(WindowId),
     ChooseSpeechLanguage(WindowId, freely_mac_host::protocol::WhisperLanguage),
     OpenAnswerEditor(WindowId, AnswerSettingsEditor),
+    EditAnswerOption(WindowId, Uuid, freely_desktop::answer_preferences::Action),
     ChooseAnswerLanguage(AnswerLanguageControl),
     ChooseNextWhisperLanguage(WhisperLanguageControl),
 }
@@ -125,6 +128,9 @@ impl SettingsControl {
                 Message::ChooseSettingsSpeechLanguage(id, language)
             }
             Self::OpenAnswerEditor(id, editor) => Message::OpenAnswerEditorFromSettings(id, editor),
+            Self::EditAnswerOption(id, revision, action) => {
+                Message::EditAnswerOption(id, revision, action)
+            }
             Self::ChooseAnswerLanguage(control) => Message::ChooseAnswerLanguage(control),
             Self::ChooseNextWhisperLanguage(control) => Message::ChooseNextWhisperLanguage(control),
         }
@@ -137,6 +143,7 @@ pub(super) struct SettingsWindow {
     scope: SettingsScope,
     accessibility: Retained<MeetingAccessibility>,
     instructions: MeetingContextEditor,
+    profile_dialog: crate::export_dialog::ExportDialog,
     _instructions_keys: InstructionsKeyMonitor,
     previous_frontmost: Option<i32>,
 }
@@ -190,6 +197,7 @@ impl SettingsWindow {
                         view.hint_shortcut.open = true;
                         view.settings = Some(SettingsSurface {
                             id,
+                            answer_options: None,
                             accessibility: None,
                             instructions_slot: None,
                             scope,
@@ -262,6 +270,7 @@ impl SettingsWindow {
             scope,
             accessibility,
             instructions,
+            profile_dialog: Default::default(),
             _instructions_keys: instructions_keys,
             previous_frontmost: None,
         };
@@ -278,7 +287,9 @@ impl SettingsWindow {
         {
             self.previous_frontmost = Some(previous);
         }
-        cx.update(|cx| cx.activate(false))?;
+        // Settings opens only on an explicit request, including an AX press
+        // from the passive panel. Its first control must accept that interaction.
+        cx.update(|cx| cx.activate(true))?;
         self.native.makeKeyAndOrderFront(None);
         ensure!(
             self.native.isVisible(),
@@ -341,16 +352,93 @@ impl SettingsWindow {
                 return None;
             }
             if self.context_composing()
-                && matches!(action, ContextAction::Close | ContextAction::RestoreDefault)
+                && matches!(
+                    action,
+                    ContextAction::Close
+                        | ContextAction::RestoreDefault
+                        | ContextAction::Profile(..)
+                )
             {
                 view.meeting_context.finish_composition_before_editing();
                 cx.notify();
                 return None;
             }
             let language = view.settings_language();
+            if matches!(
+                action,
+                ContextAction::OpenProfiles | ContextAction::Profile(..)
+            ) {
+                if let Some(revision) = view.meeting_context.profile_action(action, self, language)
+                {
+                    let send = view.send.clone();
+                    let opened = self.profile_dialog.import_profile(
+                        &self.native,
+                        MainThreadMarker::new().expect("settings use the main thread"),
+                        language,
+                        move |path| {
+                            let sender = send.clone();
+                            if std::thread::Builder::new()
+                                .name("profile-import".into())
+                                .spawn(move || {
+                                    let result = path
+                                        .map_err(|_| PreferencesError::StorageUnavailable)
+                                        .and_then(|path| {
+                                            path.map(|path| {
+                                                ProfileTextImporter::read(std::path::Path::new(
+                                                    &path,
+                                                ))
+                                            })
+                                            .transpose()
+                                        });
+                                    let _ =
+                                        sender.send(Message::ProfileImported(id, revision, result));
+                                })
+                                .is_err()
+                            {
+                                let _ = send.send(Message::ProfileImported(
+                                    id,
+                                    revision,
+                                    Err(PreferencesError::StorageUnavailable),
+                                ));
+                            }
+                        },
+                    );
+                    if !opened {
+                        view.meeting_context.profile_imported(
+                            revision,
+                            Err(PreferencesError::StorageUnavailable),
+                            self,
+                            language,
+                        );
+                    }
+                }
+                cx.notify();
+                return None;
+            }
             let event = view.meeting_context.action(action, self, language);
             cx.notify();
             event
+        })
+    }
+
+    pub(super) fn profile_imported(
+        &self,
+        cx: &mut AsyncApp,
+        revision: Uuid,
+        result: Result<Option<String>, PreferencesError>,
+    ) -> anyhow::Result<()> {
+        self.handle.update(cx, |view, _, cx| {
+            if self.is_visible()
+                && view.settings.as_ref().is_some_and(|settings| {
+                    settings.id == self.id()
+                        && settings.section == SettingsSection::ContextAndInstructions
+                })
+            {
+                let language = view.settings_language();
+                view.meeting_context
+                    .profile_imported(revision, result, self, language);
+                cx.notify();
+            }
         })
     }
 
@@ -374,6 +462,10 @@ impl SettingsWindow {
         let own_pid = std::process::id() as i32;
         let was_key = self.native.isKeyWindow();
         let id = self.id();
+        ensure!(
+            self.profile_dialog.cancel(),
+            "profile import remained visible"
+        );
         ensure!(
             !self
                 .native

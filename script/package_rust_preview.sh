@@ -33,7 +33,7 @@ cleanup() {
 trap cleanup EXIT
 
 stage_rust_macos_bundle "$staged_app" "$BIN_DIR" 'Freely Rust Preview' FreelyRustPreview \
-  local.freely.rust-preview 0.3.0 1 "$PROJECT_ROOT/Freely/Resources/model-manifest.json"
+  local.freely.rust-preview 0.3.0 1 "$freely_macos_model_manifest"
 sign_rust_macos_bundle "$staged_app" --sign "$IDENTITY"
 
 if [[ -e "$APP_BUNDLE" ]]; then

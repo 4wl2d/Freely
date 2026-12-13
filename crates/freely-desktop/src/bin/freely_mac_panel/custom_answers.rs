@@ -1,8 +1,9 @@
 use super::PanelView;
 use crate::appearance::{scaled_length, PANEL_GAP};
 use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_ROW_HEIGHT};
+use crate::native::provider_fields::{Field, ProviderFields};
 use crate::native::NativePanel;
-use crate::preparation::{activates_model_control, option, text};
+use crate::preparation::{option, text};
 use crate::Message;
 use freely_llm::macos_keychain::KeychainInteraction;
 use freely_llm::{
@@ -14,7 +15,7 @@ use freely_mac_host::protocol::{
     CustomAnswerSettingsUpdate, MeetingLanguage, PanelEvent,
 };
 use freely_storage::{CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings};
-use gpui::{div, prelude::*, px, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful};
+use gpui::{div, prelude::*, px, Context, Div, ElementId, SharedString, Stateful};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
@@ -497,7 +498,7 @@ impl CustomAnswers {
                     && update
                         .retired_custom_answer
                         .as_ref()
-                        .is_some_and(|retired| !delete_key(&retired.endpoint));
+                        .is_some_and(|retired| !retire_key(&retired.endpoint));
                 self.status = if update.durability_warning {
                     Status::Reload
                 } else if retired_key_remains || prior_api_cleanup_failed {
@@ -537,7 +538,7 @@ impl CustomAnswers {
     ) -> bool {
         self.saved = None;
         let failed =
-            !durability_warning && retired.is_some_and(|retired| !delete_key(&retired.endpoint));
+            !durability_warning && retired.is_some_and(|retired| !retire_key(&retired.endpoint));
         if failed && !self.open && !self.busy() {
             self.status = Status::CleanupWarning;
         }
@@ -619,6 +620,15 @@ fn vault(endpoint: &CustomAnswerEndpoint) -> Result<Option<CustomAnswerCredentia
         .ok_or(Failure::Vault)
 }
 
+fn retire_key(endpoint: &CustomAnswerEndpoint) -> bool {
+    crate::api_answers::with_current_routes(|settings| {
+        settings
+            .custom_answer
+            .is_some_and(|active| active.endpoint == *endpoint)
+            || delete_key(endpoint)
+    })
+}
+
 fn delete_key(endpoint: &CustomAnswerEndpoint) -> bool {
     vault(endpoint).is_ok_and(|vault| vault.is_none_or(|vault| vault.delete().is_ok()))
 }
@@ -688,18 +698,9 @@ pub(crate) fn control(
     action: Action,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
-    option(id, label, selected)
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::CustomAnswer(action));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            if activates_model_control(event) {
-                cx.stop_propagation();
-                if !event.is_held {
-                    let _ = view.send.send(Message::CustomAnswer(action));
-                }
-            }
-        }))
+    option(id, label, selected).on_click(cx.listener(move |view, _, _, _| {
+        let _ = view.send.send(Message::CustomAnswer(action));
+    }))
 }
 
 fn field_row(
@@ -723,6 +724,7 @@ fn field_row(
 pub(super) fn render(
     panel: &CustomAnswers,
     language: MeetingLanguage,
+    fields: &ProviderFields,
     cx: &Context<PanelView>,
 ) -> Div {
     if let Status::Reviewing(review) = &panel.status {
@@ -735,14 +737,15 @@ pub(super) fn render(
         .child(div().flex().flex_none().items_center().h(scaled_length(PROFILE_ROW_HEIGHT)).gap_2()
             .child(control("custom-answer-api-key", tr("API key", "Ключ API"), panel.authentication == Some(Authentication::ApiKey), Action::SetAuthentication(Authentication::ApiKey), cx))
             .child(control("custom-answer-no-key", tr("No key", "Без ключа"), panel.authentication == Some(Authentication::NoKey), Action::SetAuthentication(Authentication::NoKey), cx)))
-        .child(field_row(tr("Exact model ID", "Точный ID модели"), "custom-answer-model-field", Action::FocusModel, cx))
+        .child(fields.body("custom-answer-details")
+        .child(fields.row(Field::Model, field_row(tr("Exact model ID", "Точный ID модели"), "custom-answer-model-field", Action::FocusModel, cx)))
         .child(if panel.authentication == Some(Authentication::ApiKey) {
-            field_row(tr("API key", "Ключ API"), "custom-answer-key-field", Action::SetAuthentication(Authentication::ApiKey), cx)
+            fields.row(Field::Key, field_row(tr("API key", "Ключ API"), "custom-answer-key-field", Action::SetAuthentication(Authentication::ApiKey), cx))
         } else {
-            div().flex_none().h(scaled_length(ENDPOINT_FIELD_HEIGHT))
+            fields.row(Field::Key, div().flex_none().h(scaled_length(ENDPOINT_FIELD_HEIGHT)))
         })
-        .child(field_row(tr("Server address", "Адрес сервера"), "custom-answer-address-field", Action::FocusAddress, cx))
-        .child(div().id("custom-answer-details").flex().flex_col().flex_1().min_h_0().gap_2().overflow_y_scroll()
+        .child(fields.row(Field::Route, field_row(tr("Server address", "Адрес сервера"), "custom-answer-address-field", Action::FocusAddress, cx)))
+        .child(div().flex().flex_col().flex_none().gap_2()
             .child(div().text_sm().child(tr(
                 "Use the server’s API base address. Load models to see the exact IDs available at that address.",
                 "Укажите базовый адрес API сервера. Загрузите модели, чтобы увидеть доступные по этому адресу точные ID.",
@@ -769,7 +772,7 @@ pub(super) fn render(
             })
             .when(!matches!(panel.status, Status::Saving { .. }), |actions| {
                 actions.child(control("custom-answer-back", tr("Back", "Назад"), false, Action::Close, cx))
-            }))
+            })))
 }
 
 fn render_review(

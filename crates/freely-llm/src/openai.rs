@@ -1,4 +1,5 @@
 use crate::credentials::CredentialStoring;
+use crate::image_probe;
 use crate::request::{valid_inline_image, InputMessage};
 use crate::responses_http::{
     http_error, load_api_key, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
@@ -13,8 +14,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-
-pub(crate) mod image_probe;
 
 const RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const MAX_REQUEST_BYTES: usize = 8 * 1_024 * 1_024;
@@ -137,13 +136,34 @@ impl OpenAiResponsesProvider {
         credentials: Arc<dyn CredentialStoring>,
         exact_model: &str,
     ) -> Result<(), LlmError> {
-        image_probe::verify(
+        Self::verify_image_at(
             credentials,
             exact_model,
             RESPONSES_ENDPOINT,
             std::array::from_fn(|_| rand::random_range(0..10)),
         )
         .await
+    }
+
+    pub(crate) async fn verify_image_at(
+        credentials: Arc<dyn CredentialStoring>,
+        exact_model: &str,
+        endpoint: &str,
+        digits: [u8; image_probe::DIGIT_COUNT],
+    ) -> Result<(), LlmError> {
+        let mut provider = Self::with_endpoint(
+            credentials,
+            OpenAiConfiguration {
+                vision_supported: true,
+                normal_output_tokens: image_probe::PROBE_OUTPUT_TOKENS,
+                detailed_output_tokens: image_probe::PROBE_OUTPUT_TOKENS,
+                ..OpenAiConfiguration::new(exact_model)
+            },
+            Arc::new(SharedRequestBudget::new(1)),
+            endpoint.to_owned(),
+        );
+        provider.transport.reject_refusals();
+        image_probe::verify(&provider, "openai-image-input-test", digits).await
     }
 
     /// Lists the exact model identifiers advertised to the credential for this connection.

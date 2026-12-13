@@ -108,6 +108,11 @@ impl ApiAnswerProvider {
         Self::OpenRouter,
     ];
 
+    /// An available probe does not imply that the selected model accepts images.
+    pub const fn supports_image_probe(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Xai)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
@@ -136,8 +141,15 @@ pub struct ApiAnswerSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApiImageVerification {
+    #[serde(default = "legacy_image_provider")]
+    provider: ApiAnswerProvider,
     credential_id: Uuid,
     model: String,
+}
+
+// Only the direct OpenAI route could produce a proof without a provider field.
+fn legacy_image_provider() -> ApiAnswerProvider {
+    ApiAnswerProvider::OpenAi
 }
 
 impl ApiAnswerSettings {
@@ -157,13 +169,21 @@ impl ApiAnswerSettings {
         self.model = model;
     }
 
-    /// Records the result of the synthetic image probe on the direct OpenAI route.
+    fn valid(&self) -> bool {
+        !self.credential_id.is_nil()
+            && !self.model.trim().is_empty()
+            && self.model.len() <= 256
+            && !self.model.chars().any(char::is_control)
+    }
+
+    /// Records the result of the selected provider's synthetic image probe.
     /// A meeting still has to acquire consent separately for each screen use.
     pub fn record_image_input_verification(&mut self) -> bool {
-        if self.provider != ApiAnswerProvider::OpenAi {
+        if !self.provider.supports_image_probe() || !self.valid() {
             return false;
         }
         self.image_verification = Some(ApiImageVerification {
+            provider: self.provider,
             credential_id: self.credential_id,
             model: self.model.clone(),
         });
@@ -171,9 +191,12 @@ impl ApiAnswerSettings {
     }
 
     pub fn image_input_verified(&self) -> bool {
-        self.provider == ApiAnswerProvider::OpenAi
+        self.provider.supports_image_probe()
+            && self.valid()
             && self.image_verification.as_ref().is_some_and(|record| {
-                record.credential_id == self.credential_id && record.model == self.model
+                record.provider == self.provider
+                    && record.credential_id == self.credential_id
+                    && record.model == self.model
             })
     }
 }
@@ -240,6 +263,10 @@ pub struct DesktopSettings {
     pub cloud_speech: Option<CloudSpeechSettings>,
     #[serde(default, skip_serializing_if = "DesktopAppearanceSettings::is_default")]
     pub appearance: DesktopAppearanceSettings,
+    /// Scope the automatic-answer opt-in to the approved model, recipient,
+    /// credential/account and microphone trigger permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_answer_approval: Option<[u8; 32]>,
     #[serde(with = "DesktopPreferencesV1")]
     pub preferences: AppPreferences,
 }
@@ -251,6 +278,8 @@ impl Default for DesktopSettings {
         preferences.ai.automatic_answers = false;
         preferences.overlay.width = 520.0;
         preferences.overlay.height = 360.0;
+        // New Desktop panels can be dragged before customizing the layout.
+        preferences.panel.position_locked = false;
         Self {
             format: DESKTOP_SETTINGS_FORMAT.to_owned(),
             schema_version: DESKTOP_SETTINGS_SCHEMA_VERSION,
@@ -264,12 +293,125 @@ impl Default for DesktopSettings {
             grok_build_answer: None,
             cloud_speech: None,
             appearance: DesktopAppearanceSettings::default(),
+            automatic_answer_approval: None,
             preferences,
         }
     }
 }
 
 impl DesktopSettings {
+    /// Includes the exact connection, but not independent image capability
+    /// checks, refreshed tokens or unrelated account registrations.
+    pub fn answer_recipient_id(&self) -> Option<[u8; 32]> {
+        let registration = if let Some(plan) = &self.chatgpt_answer {
+            let metadata = self.chatgpt.as_ref()?;
+            Some((metadata.host_id(), metadata.account(plan.account_id)?))
+        } else {
+            None
+        };
+        let api = self
+            .api_answer
+            .as_ref()
+            .map(|api| (api.provider, api.credential_id, &api.model));
+        if registration.is_none()
+            && api.is_none()
+            && self.local_answer.is_none()
+            && self.custom_answer.is_none()
+            && self.grok_build_answer.is_none()
+        {
+            return None;
+        }
+        let identity = serde_json::to_vec(&(
+            &self.local_answer,
+            api,
+            &self.custom_answer,
+            &self.chatgpt_answer,
+            registration,
+            &self.grok_build_answer,
+        ))
+        .ok()?;
+        Some(Sha256::digest(identity).into())
+    }
+
+    pub fn can_automate_answers(&self) -> bool {
+        // Grok Build exposes a model list but no stable login identity for
+        // persistent approval. Windows custom servers are manual-only.
+        self.grok_build_answer.is_none()
+            && !(cfg!(target_os = "windows") && self.custom_answer.is_some())
+            && (self.local_answer.is_some()
+                || self.api_answer.is_some()
+                || self.chatgpt_answer.is_some()
+                || self.custom_answer.is_some())
+    }
+
+    pub fn approve_automatic_answers(&mut self, microphone: bool) -> Result<(), PreferencesError> {
+        self.record_automatic_scope(microphone, false)
+    }
+
+    pub fn set_speculative_answers(&mut self, enabled: bool) -> Result<(), PreferencesError> {
+        if !self.preferences.ai.automatic_answers || self.needs_automatic_reset() {
+            return Err(PreferencesError::InvalidConfiguration);
+        }
+        self.record_automatic_scope(self.preferences.ai.local_speech_triggers_answers, enabled)
+    }
+
+    fn record_automatic_scope(
+        &mut self,
+        microphone: bool,
+        speculative: bool,
+    ) -> Result<(), PreferencesError> {
+        let Some(proof) = self.automatic_scope(microphone, speculative) else {
+            return Err(PreferencesError::InvalidConfiguration);
+        };
+        self.automatic_answer_approval = Some(proof);
+        self.preferences.ai.automatic_answers = true;
+        self.preferences.ai.local_speech_triggers_answers = microphone;
+        self.preferences.ai.experimental_speculation = speculative;
+        Ok(())
+    }
+
+    pub fn disable_automatic_answers(&mut self) {
+        self.automatic_answer_approval = None;
+        self.preferences.ai.automatic_answers = false;
+        self.preferences.ai.local_speech_triggers_answers = false;
+        self.preferences.ai.experimental_speculation = false;
+    }
+
+    fn automatic_scope(&self, microphone: bool, speculative: bool) -> Option<[u8; 32]> {
+        if !self.can_automate_answers() {
+            return None;
+        }
+        Some(
+            Sha256::new()
+                .chain_update(b"desktop-auto-answers-v1")
+                .chain_update(self.answer_recipient_id()?)
+                .chain_update([u8::from(microphone), u8::from(speculative)])
+                .finalize()
+                .into(),
+        )
+    }
+
+    fn needs_automatic_reset(&self) -> bool {
+        let ai = &self.preferences.ai;
+        if !ai.automatic_answers {
+            return self.automatic_answer_approval.is_some()
+                || ai.local_speech_triggers_answers
+                || ai.experimental_speculation;
+        }
+        self.automatic_answer_approval.is_none()
+            || self.automatic_answer_approval
+                != self.automatic_scope(
+                    ai.local_speech_triggers_answers,
+                    ai.experimental_speculation,
+                )
+    }
+
+    fn reset_unapproved_automation(&mut self) {
+        if self.needs_automatic_reset() {
+            self.disable_automatic_answers();
+        }
+    }
+
     /// Explicitly selects an account's ChatGPT plan route after verification.
     /// A missing or stale registration leaves the previously selected route intact.
     pub fn select_chatgpt_answer(
@@ -284,6 +426,7 @@ impl DesktopSettings {
             self.custom_answer = None;
         }
         self.chatgpt_answer = choice;
+        self.reset_unapproved_automation();
         Ok(())
     }
 
@@ -303,6 +446,7 @@ impl DesktopSettings {
             self.custom_answer = None;
         }
         self.grok_build_answer = choice;
+        self.reset_unapproved_automation();
         Ok(())
     }
 
@@ -320,6 +464,7 @@ impl DesktopSettings {
             self.grok_build_answer = None;
         }
         self.custom_answer = choice;
+        self.reset_unapproved_automation();
         Ok(())
     }
 
@@ -385,12 +530,11 @@ impl DesktopSettings {
         {
             return Err(PreferencesError::InvalidConfiguration);
         }
-        if self.api_answer.as_ref().is_some_and(|connection| {
-            connection.credential_id.is_nil()
-                || connection.model.trim().is_empty()
-                || connection.model.len() > 256
-                || connection.model.chars().any(char::is_control)
-        }) {
+        if self
+            .api_answer
+            .as_ref()
+            .is_some_and(|answer| !answer.valid())
+        {
             return Err(PreferencesError::InvalidConfiguration);
         }
         if self
@@ -479,6 +623,17 @@ impl DesktopSettingsStore {
         &self.file_path
     }
 
+    /// Save only the requested lock, retaining concurrent changes to other controls.
+    pub fn save_panel_position_lock(&self, locked: bool) -> Result<(), PreferencesError> {
+        let mut writer = self.open_writer()?;
+        let mut settings = self.read_existing()?;
+        if settings.preferences.panel.position_locked != locked {
+            settings.preferences.panel.position_locked = locked;
+            writer.save(&settings)?;
+        }
+        Ok(())
+    }
+
     pub fn read_windows_panel_position(
         &self,
     ) -> Result<Option<WindowsPanelPosition>, PreferencesError> {
@@ -536,9 +691,10 @@ impl DesktopSettingsStore {
         let header: Header =
             serde_json::from_slice(data).map_err(|_| PreferencesError::CorruptConfiguration)?;
         validate_header(&header.format, header.schema_version)?;
-        let settings: DesktopSettings =
+        let mut settings: DesktopSettings =
             serde_json::from_slice(data).map_err(|_| PreferencesError::CorruptConfiguration)?;
         settings.validate()?;
+        settings.reset_unapproved_automation();
         Ok(settings)
     }
 
@@ -589,6 +745,16 @@ impl DesktopSettingsWriter<'_> {
         // Check the current document before replacing it so a future version
         // or a damaged configuration stays recoverable.
         self.store.read_existing()?;
+        // Some settings writers assign route fields directly. Drop approval
+        // before publishing so switching back cannot resurrect a prior grant.
+        let mut normalized;
+        let settings = if settings.needs_automatic_reset() {
+            normalized = settings.clone();
+            normalized.disable_automatic_answers();
+            &normalized
+        } else {
+            settings
+        };
         let data = serde_json::to_vec_pretty(settings)
             .map_err(|_| PreferencesError::InvalidConfiguration)?;
         if data.len() > MAXIMUM_CONFIG_BYTES {

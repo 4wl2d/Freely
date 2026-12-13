@@ -1,4 +1,4 @@
-use crate::generation::{GenerationCoordinator, ScreenCapturing, ScreenSelection};
+use crate::generation::{AnswerEdit, GenerationCoordinator, ScreenCapturing, ScreenSelection};
 use crate::input_meter::{AudioInputLevel, InputMeter};
 use crate::slices::{
     AnswerSlice, AppStateSlices, SessionStatusSlice, SourceMetricsSlice, TranscriptSlice,
@@ -181,11 +181,12 @@ struct CoordinatorInner {
     lifecycle: SessionLifecycle,
     capture_started: bool,
     system_paused: bool,
+    interruption_revision: u64,
     preferences: AppPreferences,
     speech: SessionSpeech,
-    transcription_only: bool,
     source_epochs: HashMap<AudioSource, u64>,
     desired_running: HashMap<AudioSource, bool>,
+    paused_together: Vec<AudioSource>,
     ingresses: HashMap<AudioSource, Arc<AudioIngress>>,
     pipelines: HashMap<AudioSource, Arc<SourcePipeline>>,
     input_meters: HashMap<AudioSource, InputMeter>,
@@ -260,11 +261,12 @@ impl SessionCoordinator {
                 lifecycle: SessionLifecycle::new(),
                 capture_started: false,
                 system_paused: false,
+                interruption_revision: 0,
                 preferences: AppPreferences::default(),
                 speech: SessionSpeech::Local,
-                transcription_only: false,
                 source_epochs,
                 desired_running: HashMap::new(),
+                paused_together: Vec::new(),
                 ingresses: HashMap::new(),
                 pipelines: HashMap::new(),
                 input_meters: HashMap::new(),
@@ -399,7 +401,6 @@ impl SessionCoordinator {
         st.speech = grant.map_or(SessionSpeech::Local, |grant| {
             SessionSpeech::Cloud(grant.route)
         });
-        st.transcription_only = transcription_only;
         st.session_origin = monotonic_uptime_seconds();
         st.input_meters.clear();
         st.last_question = None;
@@ -412,33 +413,41 @@ impl SessionCoordinator {
             epoch,
             st.preferences.ai.local_speech_triggers_answers,
         );
-        self.rate_budget
-            .configure(st.preferences.ai.requests_per_minute);
-        let provider = (self.make_provider)(
-            &st.preferences.ai,
-            Arc::clone(&self.rate_budget),
-            use_grok_build,
-        );
-        let generator = GenerationCoordinator::new(
-            Arc::clone(&self.conversation),
-            Arc::clone(&self.screen),
-            provider,
-            Arc::clone(&self.rate_budget),
-            Arc::clone(&self.slices),
-            epoch,
-            session_id,
-            st.session_origin,
-            st.preferences.ai.clone(),
-            st.selected_screen.clone(),
-        );
-        generator.configure_context(
-            st.preferences.selected_profile().cloned(),
-            session_notes,
-            pinned_facts,
-            st.preferences.ai.answer_style,
-            st.preferences.ai.answer_language.clone(),
-        );
-        st.generation = Some(generator);
+        // This meeting's choice is independent of the saved answer connection
+        // and of the exact audio grant checked above. The factory can acquire
+        // credentials, so transcription-only meetings skip construction.
+        if transcription_only {
+            st.selected_screen = None;
+            st.generation = None;
+        } else {
+            self.rate_budget
+                .configure(st.preferences.ai.requests_per_minute);
+            let provider = (self.make_provider)(
+                &st.preferences.ai,
+                Arc::clone(&self.rate_budget),
+                use_grok_build,
+            );
+            let generator = GenerationCoordinator::new(
+                Arc::clone(&self.conversation),
+                Arc::clone(&self.screen),
+                provider,
+                Arc::clone(&self.rate_budget),
+                Arc::clone(&self.slices),
+                epoch,
+                session_id,
+                st.session_origin,
+                st.preferences.ai.clone(),
+                st.selected_screen.clone(),
+            );
+            generator.configure_context(
+                st.preferences.selected_profile().cloned(),
+                session_notes,
+                pinned_facts,
+                st.preferences.ai.answer_style,
+                st.preferences.ai.answer_language.clone(),
+            );
+            st.generation = Some(generator);
+        }
         self.slices.settings.send_modify(|settings| {
             settings.preferences = st.preferences.clone();
         });
@@ -538,14 +547,20 @@ impl SessionCoordinator {
             .get_mut(&source)
             .expect("all sources have an epoch");
         *raw = raw.wrapping_add(1);
-        self.conversation
-            .lock()
-            .set_source_epoch(SourceEpoch::new(*raw), source, epoch);
         if let Some(ingress) = st.ingresses.get(&source) {
             ingress.close();
         }
         if let Some(pipeline) = st.pipelines.get(&source) {
             pipeline.cancel_token().store(true, Ordering::Release);
+        }
+        let update =
+            self.conversation
+                .lock()
+                .set_source_epoch(SourceEpoch::new(*raw), source, epoch);
+        if update.result == ReconciliationResult::Accepted {
+            // Publish retirements even while paused, without triggering new
+            // automatic requests while a capture source is being torn down.
+            self.apply_conversation_update_locked(st, update, None);
         }
     }
 
@@ -949,7 +964,7 @@ impl SessionCoordinator {
         if update.result == ReconciliationResult::Accepted
             || update.invalidated_context_id.is_some()
         {
-            self.apply_conversation_update_locked(st, update, now);
+            self.apply_conversation_update_locked(st, update, Some(now));
         }
     }
 
@@ -957,7 +972,7 @@ impl SessionCoordinator {
         &self,
         st: &mut CoordinatorInner,
         update: ConversationUpdate,
-        now: f64,
+        observation_time: Option<f64>,
     ) {
         if st
             .last_question
@@ -977,7 +992,7 @@ impl SessionCoordinator {
             for id in &update.invalidated_question_ids {
                 generator.question_invalidated(*id);
             }
-            if !st.transcription_only {
+            if let Some(now) = observation_time {
                 generator.observe_transcript(&update, now);
                 if let Some(question) = &update.new_question {
                     if st.preferences.ai.automatic_answers {
@@ -1053,12 +1068,12 @@ impl SessionCoordinator {
                     continue;
                 }
                 let update = me.conversation.lock().tick(now, Some(epoch));
-                me.apply_conversation_update_locked(&mut st, update, now);
+                me.apply_conversation_update_locked(&mut st, update, Some(now));
                 if now - last_summary_check < 1.0 {
                     continue;
                 }
                 last_summary_check = now;
-                if let Some(generator) = st.generation.as_ref().filter(|_| !st.transcription_only) {
+                if let Some(generator) = &st.generation {
                     generator.compact_if_needed(now);
                 }
                 let summary_coverage = me
@@ -1263,7 +1278,7 @@ impl SessionCoordinator {
             st.lifecycle.phase(),
             SessionPhase::Running | SessionPhase::Recovering
         ) {
-            return true;
+            return st.generation.is_some();
         }
         self.slices.session_status.send_modify(|status| {
             status.error = Some(
@@ -1327,7 +1342,8 @@ impl SessionCoordinator {
     }
 
     fn matches_screen_session(st: &CoordinatorInner, session: SessionId) -> bool {
-        st.lifecycle.session_id() == Some(session)
+        st.generation.is_some()
+            && st.lifecycle.session_id() == Some(session)
             && matches!(
                 st.lifecycle.phase(),
                 SessionPhase::Running | SessionPhase::Recovering
@@ -1376,7 +1392,9 @@ impl SessionCoordinator {
         selection: Option<ScreenSelection>,
     ) -> ScreenIntentToken {
         let mut st = self.inner.lock();
-        st.selected_screen = selection.clone();
+        if st.generation.is_some() || st.lifecycle.phase() == SessionPhase::Idle {
+            st.selected_screen = selection.clone();
+        }
         ScreenIntentToken {
             session_epoch: st.lifecycle.epoch(),
             revision: st
@@ -1423,8 +1441,47 @@ impl SessionCoordinator {
         }
     }
 
+    pub fn edit_displayed_answer(&self, generation: GenerationId, edit: AnswerEdit) -> bool {
+        let st = self.inner.lock();
+        if !matches!(
+            st.lifecycle.phase(),
+            SessionPhase::Running | SessionPhase::Recovering
+        ) {
+            return false;
+        }
+        st.generation
+            .as_ref()
+            .is_some_and(|generator| generator.edit_displayed_answer(generation, edit))
+    }
+
     pub fn toggle_source(self: &Arc<Self>, source: AudioSource) {
+        self.toggle_source_checked(source, None, None);
+    }
+
+    /// Commit only the individual transition shown by the meeting controls.
+    pub fn toggle_source_if(self: &Arc<Self>, source: AudioSource, was_paused: bool) {
+        self.toggle_source_checked(source, Some(was_paused), None);
+    }
+
+    pub fn toggle_source_if_current(
+        self: &Arc<Self>,
+        source: AudioSource,
+        was_paused: bool,
+        interruption_revision: u64,
+    ) {
+        self.toggle_source_checked(source, Some(was_paused), Some(interruption_revision));
+    }
+
+    fn toggle_source_checked(
+        self: &Arc<Self>,
+        source: AudioSource,
+        was_paused: Option<bool>,
+        interruption_revision: Option<u64>,
+    ) {
         let mut st = self.inner.lock();
+        if interruption_revision.is_some_and(|revision| revision != st.interruption_revision) {
+            return;
+        }
         let phase = st.lifecycle.phase();
         if !matches!(
             phase,
@@ -1432,13 +1489,25 @@ impl SessionCoordinator {
         ) {
             return;
         }
-        let running = match st.lifecycle.sources().get(&source) {
+        let status = st.lifecycle.sources().get(&source);
+        if let Some(was_paused) = was_paused {
+            if st.system_paused
+                || !matches!(
+                    (was_paused, status),
+                    (true, Some(SourceStatus::Paused)) | (false, Some(SourceStatus::Running))
+                )
+            {
+                return;
+            }
+        }
+        let running = match status {
             Some(SourceStatus::Running | SourceStatus::Preparing) => false,
             _ => {
                 if !Self::source_enabled(&st, source) {
                     return;
                 }
                 st.system_paused = false;
+                st.paused_together.clear();
                 st.lifecycle.resume();
                 true
             }
@@ -1455,7 +1524,26 @@ impl SessionCoordinator {
 
     /// Retry only a failed, admitted source, preserving the other source's capture and consent.
     pub fn resume_failed_source(self: &Arc<Self>, source: AudioSource) {
+        self.resume_failed_source_checked(source, None);
+    }
+
+    pub fn resume_failed_source_if_current(
+        self: &Arc<Self>,
+        source: AudioSource,
+        interruption_revision: u64,
+    ) {
+        self.resume_failed_source_checked(source, Some(interruption_revision));
+    }
+
+    fn resume_failed_source_checked(
+        self: &Arc<Self>,
+        source: AudioSource,
+        interruption_revision: Option<u64>,
+    ) {
         let mut st = self.inner.lock();
+        if interruption_revision.is_some_and(|revision| revision != st.interruption_revision) {
+            return;
+        }
         if !matches!(
             st.lifecycle.phase(),
             SessionPhase::Running | SessionPhase::Recovering
@@ -1471,16 +1559,32 @@ impl SessionCoordinator {
     }
 
     pub fn pause_or_resume(self: &Arc<Self>) {
-        self.toggle_pause(None);
+        self.toggle_pause(None, None);
     }
 
     /// Apply a pause control only to the phase the user saw.
     pub fn pause_or_resume_if(self: &Arc<Self>, was_paused: bool) {
-        self.toggle_pause(Some(was_paused));
+        self.toggle_pause(Some(was_paused), None);
     }
 
-    fn toggle_pause(self: &Arc<Self>, was_paused: Option<bool>) {
+    /// A queued Resume must not acknowledge a newer interruption.
+    pub fn pause_or_resume_if_current(
+        self: &Arc<Self>,
+        was_paused: bool,
+        interruption_revision: u64,
+    ) {
+        self.toggle_pause(Some(was_paused), Some(interruption_revision));
+    }
+
+    fn toggle_pause(
+        self: &Arc<Self>,
+        was_paused: Option<bool>,
+        interruption_revision: Option<u64>,
+    ) {
         let mut st = self.inner.lock();
+        if interruption_revision.is_some_and(|revision| revision != st.interruption_revision) {
+            return;
+        }
         let paused = st.lifecycle.phase() == SessionPhase::Paused;
         if was_paused.is_some_and(|expected| expected != paused) {
             return;
@@ -1492,16 +1596,28 @@ impl SessionCoordinator {
             return;
         }
         if paused {
-            if AudioSource::ALL
-                .iter()
-                .any(|&source| Self::source_enabled(&st, source))
-            {
+            // A failed source can be the only recovery route. Never unmute an
+            // individually paused input to recover a different failed input.
+            let mut sources = st.paused_together.clone();
+            if sources.is_empty() {
+                sources.extend(AudioSource::ALL.into_iter().filter(|source| {
+                    matches!(
+                        st.lifecycle.sources().get(source),
+                        Some(SourceStatus::Failed(_))
+                    )
+                }));
+                if sources.is_empty() {
+                    // The user paused every source individually.
+                    sources.extend(AudioSource::ALL);
+                }
+            }
+            sources.retain(|&source| Self::source_enabled(&st, source));
+            if !sources.is_empty() {
                 st.system_paused = false;
+                st.paused_together.clear();
                 st.lifecycle.resume();
-                for source in AudioSource::ALL {
-                    if Self::source_enabled(&st, source) {
-                        self.request_source_locked(&mut st, source, true);
-                    }
+                for source in sources {
+                    self.request_source_locked(&mut st, source, true);
                 }
             }
         } else {
@@ -1515,20 +1631,27 @@ impl SessionCoordinator {
             let epoch = st.lifecycle.epoch();
             st.lifecycle.ready(epoch);
         }
+        // Snapshot before lifecycle.pause changes Running to Paused. Repeated
+        // sleep/lock events must retain the first pause's source selection.
+        let active: Vec<_> = AudioSource::ALL
+            .into_iter()
+            .filter(|source| {
+                matches!(
+                    st.lifecycle.sources().get(source),
+                    Some(SourceStatus::Running | SourceStatus::Preparing)
+                )
+            })
+            .collect();
         if !st.lifecycle.pause() {
             return;
         }
         if let Some(generator) = &st.generation {
             generator.cancel_foreground();
         }
-        for source in AudioSource::ALL {
-            if !matches!(
-                st.lifecycle.sources().get(&source),
-                None | Some(SourceStatus::Stopped)
-            ) {
-                self.request_source_locked(st, source, false);
-            }
+        for &source in &active {
+            self.request_source_locked(st, source, false);
         }
+        st.paused_together = active;
     }
 
     pub async fn pause_for_system_event(self: &Arc<Self>) {
@@ -1541,6 +1664,7 @@ impl SessionCoordinator {
             ) {
                 return;
             }
+            st.interruption_revision = st.interruption_revision.wrapping_add(1);
             st.system_paused = true;
             self.pause_all_locked(&mut st);
             if st.lifecycle.phase() != SessionPhase::Paused {
@@ -1616,6 +1740,7 @@ impl SessionCoordinator {
                     self.advance_source_locked(&mut st, source, epoch);
                 }
                 st.desired_running.clear();
+                st.paused_together.clear();
                 let microphone = st.source_operations.remove(&AudioSource::LocalUser);
                 let system = st.source_operations.remove(&AudioSource::SystemAudio);
                 let monitor = st.monitor_task.take();
@@ -1657,6 +1782,7 @@ impl SessionCoordinator {
                     st.lifecycle.did_stop(epoch);
                     st.paused_at.clear();
                     st.last_question = None;
+                    st.selected_screen = None;
                     let stop_clock = monotonic_uptime_seconds();
                     let teardown = (stop_clock - stop_start).max(0.0);
                     me.slices.session_status.send_replace(SessionStatusSlice {
@@ -1808,6 +1934,7 @@ impl SessionCoordinator {
             phase: st.lifecycle.phase(),
             capture_started: st.capture_started,
             system_paused: st.system_paused,
+            interruption_revision: st.interruption_revision,
             // Source operations stay registered until capture and streaming workers quiesce.
             cloud_speech_revoked: matches!(st.speech, SessionSpeech::Revoked)
                 && st.source_operations.is_empty(),

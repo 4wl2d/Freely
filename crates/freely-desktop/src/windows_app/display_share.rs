@@ -19,9 +19,9 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
     MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowPos, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE,
-    PM_REMOVE, QS_POSTMESSAGE, SC_MAXIMIZE, SC_RESTORE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    WINDOWPOS, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND,
+    PM_REMOVE, QS_POSTMESSAGE, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SET_WINDOW_POS_FLAGS,
+    SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WINDOWPOS, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND,
     WM_WINDOWPOSCHANGING,
 };
 
@@ -191,6 +191,7 @@ pub(super) fn verify_hidden() -> Result<(), DisplayShareError> {
 
 struct RevealState {
     blocked: Cell<bool>,
+    position_locked: Cell<bool>,
     installed: Cell<bool>,
     position_events: Option<compact_position::NativeEvents>,
     tray: OnceCell<Rc<Tray>>,
@@ -218,6 +219,7 @@ impl RevealGuard {
 
         let state = Rc::new(RevealState {
             blocked: Cell::new(blocked),
+            position_locked: Cell::new(false),
             installed: Cell::new(true),
             position_events: position_events.map(compact_position::NativeEvents::new),
             tray: OnceCell::new(),
@@ -238,6 +240,15 @@ impl RevealGuard {
             state,
             detach_on_drop: true,
         })
+    }
+
+    pub(super) fn set_position_locked(&self, locked: bool) {
+        self.state.position_locked.set(locked);
+        if locked {
+            if let Some(events) = &self.state.position_events {
+                events.cancel_drag();
+            }
+        }
     }
 
     pub(super) fn set_blocked(&self, blocked: bool) {
@@ -343,6 +354,13 @@ fn forward_passive_display_change(
     result
 }
 
+// Only block interactive geometry commands. Programmatic layout and monitor
+// recovery still need to resize the compact panel and keep it on-screen.
+fn changes_position(message: u32, wparam: WPARAM) -> bool {
+    message == WM_SYSCOMMAND
+        && matches!((wparam.0 & 0xfff0) as u32, SC_MOVE | SC_SIZE | SC_MAXIMIZE)
+}
+
 unsafe extern "system" fn guard_reveal(
     hwnd: HWND,
     message: u32,
@@ -375,6 +393,9 @@ unsafe extern "system" fn guard_reveal(
         .get()
         .is_some_and(|tray| tray.on_message(message, wparam, lparam))
     {
+        return LRESULT(0);
+    }
+    if state.position_locked.get() && changes_position(message, wparam) {
         return LRESULT(0);
     }
     if state.blocked.get() {
@@ -560,6 +581,20 @@ fn recovery_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_lock_allows_monitor_recovery_and_minimized_window_restore() {
+        let command = |value: u32| changes_position(WM_SYSCOMMAND, WPARAM(value as usize));
+        assert!(command(SC_MOVE | 2));
+        assert!(command(SC_SIZE | 7));
+        assert!(command(SC_MAXIMIZE));
+        assert!(!command(SC_RESTORE));
+        assert!(!changes_position(
+            WM_DISPLAYCHANGE,
+            WPARAM(SC_MOVE as usize)
+        ));
+        assert!(!changes_position(WM_WINDOWPOSCHANGING, WPARAM(0)));
+    }
 
     #[test]
     fn reveal_guard_preserves_hide_and_disallows_activation() {

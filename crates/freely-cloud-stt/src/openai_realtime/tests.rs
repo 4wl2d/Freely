@@ -486,6 +486,150 @@ async fn capture_gap_retracts_old_partial_and_rebases_new_audio_before_typed_ser
 }
 
 #[tokio::test]
+async fn expiry_retires_incomplete_commits_before_publishing_later_completed_items() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = Client::start(listener.local_addr().unwrap(), false);
+    let start = client.origin + CAPTURE_OFFSET;
+    let offer = |index: i32| {
+        client.audio.offer(
+            &[0.25; FRAME_SAMPLES],
+            RATE,
+            start + f64::from(index) * FRAME_DURATION,
+        );
+    };
+    offer(0);
+    let mut socket = accept_session(&listener).await;
+    let config = read_session_update(&mut socket, "sess_delayed").await;
+    acknowledge_session(&mut socket, config).await;
+    for (index, id, previous) in [(0, "a", None), (2, "b", Some("a"))] {
+        if index > 0 {
+            offer(index);
+        }
+        expect_pcm(&mut socket, 8192).await;
+        offer(index + 1);
+        expect_pcm(&mut socket, 8192).await;
+        assert!(client.pipeline.finalize_utterance());
+        assert_eq!(
+            read_event(&mut socket).await["type"],
+            "input_audio_buffer.commit"
+        );
+        send_event(
+            &mut socket,
+            json!({
+                "type": "input_audio_buffer.committed",
+                "item_id": id,
+                "previous_item_id": previous
+            }),
+        )
+        .await;
+    }
+    send_event(
+        &mut socket,
+        json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "b",
+            "content_index": 0,
+            "transcript": "Second turn."
+        }),
+    )
+    .await;
+    send_event(
+        &mut socket,
+        json!({
+            "type": "error", "error": {"code": "session_expired"}
+        }),
+    )
+    .await;
+    expect_disconnected(&mut socket).await;
+    let Some(TranscriptEvent::Gap(gap)) = within(client.events.recv()).await else {
+        panic!("expected a gap for the unfinished first turn");
+    };
+    assert!((gap.start_time - CAPTURE_OFFSET).abs() < CLOCK_TOLERANCE);
+    assert!((gap.end_time - CAPTURE_OFFSET - 2.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
+    let Some(TranscriptEvent::Finalize(done)) = within(client.events.recv()).await else {
+        panic!("expected the second turn to survive session expiry");
+    };
+    assert_eq!(done.text, "Second turn.");
+    assert_eq!(done.start_time, gap.end_time);
+    assert!((done.end_time - CAPTURE_OFFSET - 4.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
+    client.pipeline.stop();
+    within(client.worker).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_session_recovers_only_on_new_authorized_audio_and_limits_redials() {
+    for revoke in [false, true] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let Client {
+            pipeline,
+            audio,
+            origin,
+            mut events,
+            worker,
+        } = Client::start(listener.local_addr().unwrap(), false);
+        let expired = json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "code": "session_expired"}
+        });
+        audio.offer(&[0.25; FRAME_SAMPLES], RATE, origin + CAPTURE_OFFSET);
+        let mut first = accept_session(&listener).await;
+        let config = read_session_update(&mut first, "sess_first").await;
+        acknowledge_session(&mut first, config).await;
+        expect_pcm(&mut first, 8192).await;
+        send_delta(&mut first, "item_old", "First").await;
+        let Some(TranscriptEvent::Upsert(old)) = within(events.recv()).await else {
+            panic!("expected a provisional transcript before expiry");
+        };
+        send_event(&mut first, expired.clone()).await;
+        expect_disconnected(&mut first).await;
+        assert!(matches!(
+            within(events.recv()).await,
+            Some(TranscriptEvent::Retract { id, revision, .. })
+                if id == old.id && revision > old.revision
+        ));
+        let Some(TranscriptEvent::Gap(gap)) = within(events.recv()).await else {
+            panic!("expected unfinished audio to be marked as lost");
+        };
+        assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
+        assert!((gap.start_time - CAPTURE_OFFSET).abs() < CLOCK_TOLERANCE);
+        let next_time = CAPTURE_OFFSET + FRAME_DURATION;
+        assert!((gap.end_time - next_time).abs() < CLOCK_TOLERANCE);
+        assert!(audio.is_accepting());
+        if revoke {
+            pipeline.cancel_token().store(true, Ordering::Release);
+        }
+        audio.offer(&[-0.5; FRAME_SAMPLES], RATE, origin + next_time);
+        if !revoke {
+            let mut second = accept_session(&listener).await;
+            let config = read_session_update(&mut second, "sess_second").await;
+            acknowledge_session(&mut second, config).await;
+            expect_pcm(&mut second, -16384).await;
+            send_delta(&mut second, "item_new", "Second").await;
+            let Some(TranscriptEvent::Upsert(new)) = within(events.recv()).await else {
+                panic!("expected a new interim transcript after expiry");
+            };
+            assert_eq!(new.text, "Second");
+            assert_ne!(new.id, old.id);
+            assert!(new.sequence > old.sequence);
+            assert!((new.start_time - next_time).abs() < CLOCK_TOLERANCE);
+            send_event(&mut second, expired).await;
+            expect_disconnected(&mut second).await;
+        }
+        within(worker).await.unwrap();
+        assert!(!audio.is_accepting());
+        assert_eq!(
+            pipeline.snapshot().cloud_failure,
+            (!revoke).then_some(CloudSpeechError::Disconnected)
+        );
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected additional session"),
+            () = std::future::ready(()) => {}
+        }
+    }
+}
+
+#[tokio::test]
 async fn upgrade_redirect_cannot_reach_another_recipient() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

@@ -1,8 +1,8 @@
 use super::{Event, EventSender};
 use freely_mac_host::local::{HotkeyStatus, HotkeyTapStatus};
 use freely_mac_host::protocol::{
-    HintShortcutAvailability, HintShortcutState, ShellAction, DISPLAY_SHARE_SHOW_SHORTCUT,
-    DISPLAY_SHARE_UNLOCK_SHORTCUT,
+    HintShortcutAvailability, HintShortcutState, MeetingShortcut, ShellAction,
+    DISPLAY_SHARE_SHOW_SHORTCUT, DISPLAY_SHARE_UNLOCK_SHORTCUT,
 };
 use freely_storage::{HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutModifiers};
 use objc2_core_foundation::{
@@ -79,6 +79,7 @@ impl Keyboard {
             .filter_map(|binding| {
                 let chord = binding.chord?;
                 if binding.action != HotkeyAction::AnswerNow
+                    && meeting_shortcut(binding.action).is_none()
                     && shell_action(binding.action).is_none()
                 {
                     return None;
@@ -170,6 +171,7 @@ struct Context {
     events: EventSender,
     keyboard: Keyboard,
     hint_available: Cell<bool>,
+    visible_meeting: Cell<Option<(u64, u32)>>,
     recovery: Cell<RecoveryMode>,
     disabled: Cell<Option<CGEventType>>,
 }
@@ -255,6 +257,14 @@ unsafe extern "C-unwind" fn input(
                 context
                     .keyboard
                     .key_down(key_code, modifiers, repeat, |action| {
+                        if let Some(shortcut) = meeting_shortcut(action) {
+                            return context.visible_meeting.get().is_some_and(|target| {
+                                context
+                                    .events
+                                    .send(Event::MeetingShortcut(target, shortcut))
+                                    .is_ok()
+                            });
+                        }
                         (action != HotkeyAction::AnswerNow || context.hint_available.get())
                             && context.events.send(Event::Hotkey(action)).is_ok()
                     })
@@ -300,6 +310,7 @@ impl Hotkeys {
                 events,
                 keyboard: Keyboard::new(bindings),
                 hint_available: Cell::new(!freely_mac_host::local::DESKTOP_RELEASE),
+                visible_meeting: Cell::new(None),
                 recovery: Cell::new(RecoveryMode::Inactive),
                 disabled: Cell::new(None),
             }),
@@ -391,6 +402,10 @@ impl Hotkeys {
 
     pub fn set_hint_available(&self, available: bool) {
         self.context.hint_available.set(available);
+    }
+
+    pub fn set_visible_meeting(&self, target: Option<(u64, u32)>) {
+        self.context.visible_meeting.set(target);
     }
 
     pub(super) fn set_recovery_mode(&mut self, mode: RecoveryMode) {
@@ -503,6 +518,15 @@ impl Hotkeys {
     }
 }
 
+fn meeting_shortcut(action: HotkeyAction) -> Option<MeetingShortcut> {
+    Some(match action {
+        HotkeyAction::ExpandCollapse => MeetingShortcut::ToggleCompact,
+        HotkeyAction::CaptureAnalyze => MeetingShortcut::ScreenContext,
+        HotkeyAction::TogglePresentationUI => MeetingShortcut::Presentation,
+        _ => return None,
+    })
+}
+
 pub fn shell_action(action: HotkeyAction) -> Option<ShellAction> {
     Some(match action {
         HotkeyAction::ToggleOverlay => ShellAction::Toggle,
@@ -592,6 +616,23 @@ mod tests {
         assert!(!keyboard.key_down(0, modifiers, false, |_| panic!("wrong key matched")));
         assert!(!keyboard.key_down(CODE, modifiers, false, |_| false));
         assert!(!keyboard.key_up(CODE));
+    }
+
+    #[test]
+    fn meeting_shortcuts_deliver_one_navigation_request_for_a_held_key() {
+        for action in [
+            HotkeyAction::ExpandCollapse,
+            HotkeyAction::CaptureAnalyze,
+            HotkeyAction::TogglePresentationUI,
+        ] {
+            let keyboard = Keyboard::new(&[binding(action)]);
+            let modifiers = shortcut_modifiers(FLAGS);
+            assert!(!keyboard.key_down(CODE, modifiers, false, |_| false));
+            assert!(!keyboard.key_up(CODE));
+            assert!(keyboard.key_down(CODE, modifiers, false, |received| received == action));
+            assert!(keyboard.key_down(CODE, modifiers, true, |_| panic!("key repeated")));
+            assert!(keyboard.key_up(CODE));
+        }
     }
 
     #[test]

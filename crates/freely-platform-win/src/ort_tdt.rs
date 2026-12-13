@@ -1,6 +1,7 @@
 use freely_stt::tdt::{
-    transcribe_window_tdt, EncodedFrames, JointDecision, TdtConfig, TdtLstmState, TdtRunner,
-    TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE, MAX_MODEL_SAMPLES,
+    transcribe_window_tdt_with_intent, EncodedFrames, JointDecision, TdtConfig, TdtLstmState,
+    TdtRunner, TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE,
+    MAX_MODEL_SAMPLES,
 };
 use freely_stt::{
     ModelInstallError, ModelInstaller, ModelManifest, SpeechDecodeIntent, SpeechEngine,
@@ -290,7 +291,14 @@ impl SpeechEngine for OrtInt8TdtEngine {
             models,
             crop_actual_mel: self.mel_crop.applies_to(intent),
         };
-        transcribe_window_tdt(&runner, &models.vocab, &self.config, samples, cancel)
+        transcribe_window_tdt_with_intent(
+            &runner,
+            &models.vocab,
+            &self.config,
+            samples,
+            cancel,
+            intent,
+        )
     }
 }
 

@@ -51,6 +51,7 @@ pub(super) enum HintShortcutIssue {
 }
 
 pub(super) struct HintShortcutEditor {
+    pub(super) id: uuid::Uuid,
     pub(super) choice: Option<ShortcutChord>,
     pub(super) issue: Option<HintShortcutIssue>,
     expected: Option<ShortcutChord>,
@@ -301,6 +302,7 @@ impl SetupWindow {
             ),
         };
         self.hint_shortcut_editor = Some(HintShortcutEditor {
+            id: uuid::Uuid::new_v4(),
             choice: expected,
             expected,
             issue,
@@ -398,6 +400,10 @@ impl SetupWindow {
                             return false;
                         }
                         let blocked = this.display_ui_hidden()
+                            || this.actions.is_some()
+                            || this.native_dialog_open()
+                            || active.status.system_paused
+                            || active.cloud_speech_revocation_pending
                             || this
                                 .display_share
                                 .as_ref()

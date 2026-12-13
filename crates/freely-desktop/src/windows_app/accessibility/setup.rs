@@ -18,6 +18,12 @@ pub(super) struct Scope {
 
 #[derive(Clone, PartialEq)]
 enum Page {
+    Shortcuts {
+        window: WindowId,
+        editor: Uuid,
+        choice: Option<freely_storage::ShortcutChord>,
+        in_settings: bool,
+    },
     Welcome(InterfaceLanguage),
     SpeechConsent {
         id: Uuid,
@@ -30,6 +36,7 @@ enum Page {
         in_settings: bool,
     },
     Preparation {
+        transcription_only: Option<bool>,
         model_action: Option<Target>,
         job: Option<Download>,
         can_start: bool,
@@ -45,10 +52,12 @@ enum Page {
     Settings {
         window: WindowId,
         section: Section,
+        source_chooser: Option<SourceChooser>,
         can_navigate: bool,
         can_save_diagnostic_report: bool,
         can_edit_answer_language: bool,
         answers_editor: Option<(EntityId, u64)>,
+        profile_revision: Option<Uuid>,
         model_action: Option<Target>,
         model_job: Option<Download>,
     },
@@ -100,6 +109,10 @@ impl Scope {
         matches!(
             self.page,
             Page::Settings { .. }
+                | Page::Shortcuts {
+                    in_settings: true,
+                    ..
+                }
                 | Page::SavingDiagnosticReport { .. }
                 | Page::DisplayPrivacy {
                     in_settings: true,
@@ -109,6 +122,35 @@ impl Scope {
         .then_some(match self.settings.interface_language {
             InterfaceLanguage::English => "Freely Settings",
             InterfaceLanguage::Russian => "Настройки Freely",
+        })
+    }
+
+    pub(super) fn shortcuts(
+        view: &SetupWindow,
+        window: &Window,
+        editor: &crate::windows_app::hotkey::HintShortcutEditor,
+    ) -> Option<Self> {
+        if view.native_dialog_open() || view.actions.is_some() {
+            return None;
+        }
+        let desktop = view.desktop.as_ref()?;
+        if desktop.stopping
+            || desktop
+                .meeting
+                .as_ref()
+                .is_some_and(|meeting| meeting.confirm_end)
+        {
+            return None;
+        }
+        Some(Self {
+            settings: desktop.settings.clone(),
+            page: Page::Shortcuts {
+                window: Window::window_handle(window).window_id(),
+                editor: editor.id,
+                choice: editor.choice,
+                in_settings: !view.primary_window(window),
+            },
+            prepare_display_privacy: false,
         })
     }
 
@@ -149,9 +191,14 @@ impl Scope {
             page: Page::Settings {
                 window,
                 section: settings.section,
+                source_chooser: desktop.chooser.filter(|_| audio),
                 can_navigate: view.settings_chrome_visible(),
                 can_save_diagnostic_report: diagnostics && view.can_save_diagnostic_report(),
                 can_edit_answer_language: view.settings_answer_language(settings).is_some(),
+                profile_revision: view
+                    .context_settings
+                    .as_ref()
+                    .and_then(|settings| settings.profile_revision()),
                 answers_editor: view
                     .answer_setup
                     .as_ref()
@@ -217,6 +264,9 @@ impl Scope {
                 hash.finalize().into()
             });
             Page::Preparation {
+                transcription_only: desktop
+                    .has_answer_provider()
+                    .then_some(view.transcription_only),
                 model_action: model_action(desktop),
                 job: desktop.local_model.cancel.as_ref().cloned().map(Download),
                 can_start: desktop.can_start(),
@@ -247,6 +297,18 @@ impl Scope {
         }
     }
 
+    pub(super) fn allows_audio_choices(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Preparation { .. }
+                | Page::Settings {
+                    section: Section::Audio,
+                    can_navigate: true,
+                    ..
+                }
+        )
+    }
+
     pub(super) fn allows(&self, target: Target) -> bool {
         if target == Target::PrepareDisplayPrivacy {
             return self.prepare_display_privacy;
@@ -255,6 +317,15 @@ impl Scope {
             return self.answer_language().is_some();
         }
         match (&self.page, target) {
+            (Page::Shortcuts { in_settings, .. }, target) => {
+                target.shortcut_index().is_some()
+                    || target.opacity().is_some()
+                    || matches!(
+                        target,
+                        Target::SaveShortcut | Target::CloseShortcuts | Target::DisableShortcut
+                    )
+                    || (*in_settings && target == Target::CloseSettings)
+            }
             (
                 Page::Welcome(_),
                 Target::WelcomeLanguage | Target::WelcomeLocal | Target::WelcomeConnectAnswers,
@@ -267,8 +338,23 @@ impl Scope {
             (Page::DisplayPrivacy { .. }, Target::CancelDisplayPrivacy) => true,
             (
                 Page::Preparation { .. },
-                Target::Language | Target::ConnectAnswers | Target::OpenSettings,
+                Target::Language
+                | Target::ConnectAnswers
+                | Target::OpenSettings
+                | Target::OpenShortcuts,
             ) => true,
+            (
+                Page::Preparation {
+                    transcription_only, ..
+                },
+                Target::UseTranscriptionOnly,
+            ) => *transcription_only == Some(false),
+            (
+                Page::Preparation {
+                    transcription_only, ..
+                },
+                Target::UseSavedAnswerModel,
+            ) => *transcription_only == Some(true),
             (Page::Preparation { .. }, Target::ChooseLocalParakeet) => {
                 self.settings.cloud_speech.is_none()
             }
@@ -286,7 +372,26 @@ impl Scope {
             ) => *can_start && *context_committed,
             (Page::Preparation { model_action, .. }, target) => *model_action == Some(target),
             (Page::Answers { .. }, Target::BackFromAnswers) => true,
+            (
+                Page::Answers { .. }
+                | Page::Settings {
+                    section: Section::Answers,
+                    answers_editor: Some(_),
+                    ..
+                },
+                Target::TestImage,
+            ) => self.settings.api_answer.as_ref().is_some_and(|saved| {
+                saved.provider.supports_image_probe() && !saved.image_input_verified()
+            }),
             (Page::Settings { .. }, Target::CloseSettings) => true,
+            (
+                Page::Settings {
+                    section: Section::Context,
+                    profile_revision: Some(_),
+                    ..
+                },
+                target,
+            ) if target.profile_action().is_some() => true,
             (Page::Settings { answers_editor, .. }, Target::BackFromAnswers) => {
                 answers_editor.is_some()
             }
@@ -303,13 +408,20 @@ impl Scope {
                 *can_navigate
                     && (target.settings_section().is_some()
                         || (target == Target::SaveDiagnosticReport && *can_save_diagnostic_report)
+                        || (*section == Section::Interface && target.opacity().is_some())
+                        || (*section == Section::Answers
+                            && target.answer_option().is_some_and(|action| {
+                                freely_desktop::answer_preferences::Options::new(&self.settings)
+                                    .allows(action)
+                            }))
                         || (*section == Section::Audio
                             && (*model_action == Some(target)
                                 || (target.whisper_language().is_some()
                                     && can_choose_whisper_language(&self.settings))))
                         || matches!(
                             (*section, target),
-                            (Section::Interface, Target::Language)
+                            (Section::Interface, Target::Language | Target::OpenShortcuts)
+                                | (Section::Context, Target::ProfilesOpen)
                                 | (Section::Answers, Target::ConnectAnswers)
                         ))
             }
@@ -343,6 +455,11 @@ pub(in crate::windows_app) fn invoke(
         Target::BeginDisplayPrivacy => view.begin_display_privacy(cx),
         Target::CancelDisplayPrivacy => view.cancel_display_privacy(cx),
         Target::OpenSettings => view.open_settings(cx),
+        Target::OpenShortcuts => view.open_hint_shortcuts(window, cx),
+        Target::DisableShortcut => view.choose_hint_shortcut(None, cx),
+        Target::SaveShortcut => view.save_hint_shortcut(cx),
+        Target::CloseShortcuts => view.close_hint_shortcuts(cx),
+        Target::ProfilesOpen => view.open_profiles(window, cx),
         Target::CloseSettings => view.close_settings(cx),
         Target::SaveDiagnosticReport => view.save_diagnostic_report(window, cx),
         Target::Language => {
@@ -383,10 +500,40 @@ pub(in crate::windows_app) fn invoke(
             }
         }
         Target::ConnectAnswers => view.open_answers(cx),
+        Target::TestImage => {
+            // The bridge verified the editor revision and the exact settings snapshot.
+            if let Some(shown) = view
+                .desktop
+                .as_ref()
+                .and_then(|desktop| desktop.settings.api_answer.clone())
+            {
+                view.verify_saved_answer_image(&shown, cx);
+            }
+        }
         Target::BackFromAnswers => view.close_answers(cx),
+        Target::UseTranscriptionOnly | Target::UseSavedAnswerModel
+            if view.transcription_only == (target == Target::UseSavedAnswerModel) =>
+        {
+            view.toggle_transcription_only(window, cx);
+        }
         Target::StartMeeting => view.start_meeting(window, cx),
         _ => {
-            if let Some(section) = target.settings_section() {
+            if let Some(percent) = target.opacity() {
+                view.set_backdrop_opacity(percent, window, cx);
+            } else if let Some(index) = target.shortcut_index() {
+                if let Some(chord) = crate::windows_app::hotkey::choices().nth(index) {
+                    view.choose_hint_shortcut(Some(chord), cx);
+                }
+            } else if let Some(action) = target.profile_action() {
+                view.profile_action(action, window, cx);
+            } else if let Some(action) = target.answer_option() {
+                if let Some(desktop) = &view.desktop {
+                    // The accessibility bridge already checked the full settings snapshot.
+                    let expected =
+                        freely_desktop::answer_preferences::Options::new(&desktop.settings);
+                    view.edit_answer_option(&expected, action, window, cx);
+                }
+            } else if let Some(section) = target.settings_section() {
                 view.choose_settings_section(section, cx);
             } else if let Some(language) = target.whisper_language() {
                 view.choose_whisper_language(language, window, cx);
@@ -397,8 +544,31 @@ pub(in crate::windows_app) fn invoke(
 
 #[cfg(test)]
 impl Scope {
+    pub(super) fn answers_fixture(saved: freely_storage::ApiAnswerSettings, revision: u64) -> Self {
+        let mut settings = DesktopSettings::default();
+        settings.api_answer = Some(saved);
+        Self {
+            settings,
+            page: Page::Answers {
+                editor: EntityId::from(0x100000001u64),
+                revision,
+            },
+            prepare_display_privacy: false,
+        }
+    }
+
     pub(super) fn with_saved_settings(mut self, settings: DesktopSettings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    pub(super) fn with_profile_revision(mut self, revision: Uuid) -> Self {
+        if let Page::Settings {
+            profile_revision, ..
+        } = &mut self.page
+        {
+            *profile_revision = Some(revision);
+        }
         self
     }
 
@@ -427,10 +597,12 @@ impl Scope {
             page: Page::Settings {
                 window,
                 section,
+                source_chooser: None,
                 can_navigate,
                 can_save_diagnostic_report: section == Section::Diagnostics && can_navigate,
                 can_edit_answer_language: section == Section::Answers && can_navigate,
                 answers_editor: None,
+                profile_revision: None,
                 model_action: download.as_ref().map(|_| Target::CancelModel),
                 model_job: download.map(Download),
             },
@@ -453,11 +625,22 @@ impl Scope {
         }
     }
 
+    pub(super) fn with_answer_mode(mut self, enabled: bool) -> Self {
+        if let Page::Preparation {
+            transcription_only, ..
+        } = &mut self.page
+        {
+            *transcription_only = Some(enabled);
+        }
+        self
+    }
+
     pub(super) fn fixture(download: Option<Arc<AtomicBool>>, can_start: bool) -> Self {
         Self {
             settings: DesktopSettings::default(),
             prepare_display_privacy: false,
             page: Page::Preparation {
+                transcription_only: None,
                 model_action: download.as_ref().map(|_| Target::CancelModel),
                 job: download.map(Download),
                 can_start,

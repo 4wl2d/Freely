@@ -63,8 +63,16 @@ impl SpeechEngine for WhisperProcessEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
-        self.0
-            .transcribe(samples, cancel, SpeechDecodeIntent::Final)
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
+        self.0.transcribe(samples, cancel, intent)
     }
 }
 
@@ -84,7 +92,6 @@ pub fn run_whisper_worker(
         io::stdout().lock(),
         &engine,
         WHISPER_MAX_MODEL_SAMPLES,
-        false,
     )
 }
 

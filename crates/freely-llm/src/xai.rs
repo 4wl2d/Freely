@@ -2,6 +2,7 @@
 mod tests;
 
 use crate::credentials::CredentialStoring;
+use crate::image_probe;
 use crate::oauth::OAuthError;
 use crate::request::ResponsesRequest;
 use crate::responses_http::{
@@ -43,6 +44,7 @@ pub struct XaiResponsesProvider {
     credentials: CredentialSource,
     configuration: XaiConfiguration,
     transport: ResponsesHttp,
+    vision_supported: bool,
 }
 
 enum CredentialSource {
@@ -81,6 +83,33 @@ impl XaiResponsesProvider {
         Self::with_source(CredentialSource::ApiKey(credentials), configuration, budget)
     }
 
+    pub(crate) fn with_image_capability(mut self, verified: bool) -> Self {
+        self.vision_supported = verified;
+        self
+    }
+
+    pub(crate) async fn verify_image_at(
+        credentials: Arc<dyn CredentialStoring>,
+        exact_model: &str,
+        endpoint: &str,
+        digits: [u8; image_probe::DIGIT_COUNT],
+    ) -> Result<(), LlmError> {
+        let mut provider = Self::new(
+            credentials,
+            XaiConfiguration {
+                model: exact_model.to_owned(),
+                endpoint_url: endpoint.to_owned(),
+                normal_output_tokens: image_probe::PROBE_OUTPUT_TOKENS,
+                detailed_output_tokens: image_probe::PROBE_OUTPUT_TOKENS,
+                max_retries: 0,
+                ..XaiConfiguration::default()
+            },
+            Arc::new(SharedRequestBudget::new(1)),
+        );
+        provider.transport.reject_refusals();
+        image_probe::verify(&provider, "xai-image-input-test", digits).await
+    }
+
     /// Explicit native OAuth connection. It never reads the optional API-key item.
     pub fn with_subscription(
         subscription: Arc<OAuthTokenClient>,
@@ -116,6 +145,9 @@ impl XaiResponsesProvider {
             credentials,
             configuration,
             transport,
+            // The low-level transport also serves the original direct xAI route.
+            // Desktop narrows this to the saved credential and exact model.
+            vision_supported: true,
         }
     }
 
@@ -276,6 +308,9 @@ impl LlmProviding for XaiResponsesProvider {
     ) -> Pin<Box<dyn Future<Output = Result<LlmEventStream, LlmError>> + Send + '_>> {
         Box::pin(async move {
             let epoch = self.transport.admission_epoch()?;
+            if request.image.is_some() && !self.vision_supported {
+                return Err(XaiError::InvalidImage.into());
+            }
             Self::validate_endpoint(&self.configuration.endpoint_url)?;
             let payload = ResponsesRequest::build(&request, &self.configuration)?;
             let body = serde_json::to_vec(&payload).map_err(|_| XaiError::InvalidConfiguration)?;

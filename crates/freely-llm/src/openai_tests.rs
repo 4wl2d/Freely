@@ -1,10 +1,12 @@
-use crate::openai::image_probe;
+use crate::image_probe;
 use crate::{
-    CredentialStoreError, CredentialStoring, InMemoryCredentialStore, LlmError, LlmEvent,
-    LlmEventStream, LlmImage, LlmImageFormat, LlmProviding, LlmRequest, LlmUsage,
-    OpenAiConfiguration, OpenAiError, OpenAiResponsesProvider, SharedRequestBudget,
+    CredentialStoreError, CredentialStoring, DesktopApiAnswerConnection, InMemoryCredentialStore,
+    LlmError, LlmEvent, LlmEventStream, LlmImage, LlmImageFormat, LlmProviding, LlmRequest,
+    LlmUsage, OpenAiConfiguration, OpenAiError, OpenAiResponsesProvider, SharedRequestBudget,
+    XaiError, XaiResponsesProvider,
 };
 use base64::Engine as _;
+use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::io::ErrorKind;
@@ -205,6 +207,33 @@ async fn openai_sends_the_exact_model_id_and_api_key_payload_and_streams_text() 
 }
 
 #[tokio::test]
+async fn responses_do_not_publish_reflected_credentials_across_deltas() {
+    within(async {
+        let listener = listen().await;
+        let provider = provider(&listener);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = accept_request(&listener).await;
+            let (prefix, suffix) = API_KEY.split_at(10);
+            let body = [prefix, suffix]
+                .map(|delta| {
+                    let frame = json!({"type": "response.output_text.delta", "delta": delta});
+                    format!("data: {frame}\n\n")
+                })
+                .concat();
+            respond_sse(&mut socket, body.as_bytes(), body.len()).await;
+        });
+        let mut events = stream(&provider).await;
+        assert_eq!(
+            events.recv().await,
+            Some(Err(LlmError::OpenAi(OpenAiError::MalformedStream)))
+        );
+        assert!(events.recv().await.is_none());
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn openai_accepts_a_valid_reply_after_its_image_upload_deadline() {
     within(async {
         let listener = listen().await;
@@ -292,6 +321,103 @@ async fn openai_requires_vision_before_reading_credentials_and_needs_an_api_key(
 }
 
 #[tokio::test]
+async fn xai_image_probe_sends_a_synthetic_png_and_rejects_wrong_codes_and_refusals() {
+    const DIGITS: [u8; image_probe::DIGIT_COUNT] = [0, 7, 5, 8, 2, 4, 3, 1];
+    within(async {
+        for (kind, answer, expected) in [
+            ("response.output_text.delta", "07582431", Ok(())),
+            (
+                "response.output_text.delta",
+                "07582430",
+                Err(LlmError::AnswerVerificationFailed),
+            ),
+            (
+                "response.refusal.delta",
+                "07582431",
+                Err(LlmError::Xai(XaiError::ProviderFailure)),
+            ),
+        ] {
+            let listener = listen().await;
+            let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, body) = accept_request(&listener).await;
+                assert_eq!(body["model"], MODEL);
+                assert_eq!(body["store"], false);
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["max_output_tokens"], 128);
+                assert_eq!(body["input"][0]["role"], "system");
+                assert_eq!(body["input"][1]["role"], "user");
+                let image = &body["input"][1]["content"][1];
+                assert_eq!(image["type"], "input_image");
+                assert_eq!(image["detail"], "high");
+                let encoded = image["image_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:image/png;base64,")
+                    .unwrap();
+                let png = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap();
+                assert_eq!(png, image_probe::challenge_png(DIGITS).unwrap());
+                let delta = json!({"type": kind, "sequence_number": 1, "delta": answer});
+                let mut events = format!("event: {kind}\ndata: {delta}\n\n").into_bytes();
+                events.extend_from_slice(COMPLETED);
+                respond_sse(&mut socket, &events, events.len()).await;
+            });
+            let credentials = Arc::new(InMemoryCredentialStore::new(Some(API_KEY.into())));
+            assert_eq!(
+                XaiResponsesProvider::verify_image_at(credentials, MODEL, &endpoint, DIGITS).await,
+                expected
+            );
+            server.await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desktop_xai_only_accepts_images_for_the_verified_credential_and_exact_model() {
+    let store = Arc::new(CountingEmptyStore::default());
+    let mut settings = ApiAnswerSettings::new(ApiAnswerProvider::Xai, MODEL.into());
+    let mut image_request = request();
+    image_request.image = Some(LlmImage::new(
+        image_probe::challenge_png([7; image_probe::DIGIT_COUNT]).unwrap(),
+        LlmImageFormat::Png,
+    ));
+    let provider = |settings: &ApiAnswerSettings, model: &str| {
+        DesktopApiAnswerConnection::for_saved(settings, store.clone())
+            .answer_provider(model, Arc::default())
+    };
+    assert!(matches!(
+        provider(&settings, MODEL)
+            .stream(image_request.clone())
+            .await,
+        Err(LlmError::Xai(XaiError::InvalidImage))
+    ));
+    assert!(settings.record_image_input_verification());
+    assert!(matches!(
+        provider(&settings, "different-model")
+            .stream(image_request.clone())
+            .await,
+        Err(LlmError::Xai(XaiError::InvalidImage))
+    ));
+    let mut replaced_key = settings.clone();
+    replaced_key.credential_id = uuid::Uuid::new_v4();
+    assert!(matches!(
+        provider(&replaced_key, MODEL)
+            .stream(image_request.clone())
+            .await,
+        Err(LlmError::Xai(XaiError::InvalidImage))
+    ));
+    assert_eq!(store.0.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        provider(&settings, MODEL).stream(image_request).await,
+        Err(LlmError::Xai(XaiError::MissingCredential))
+    ));
+    assert_eq!(store.0.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn openai_image_check_requires_the_pixel_code_and_a_completed_response() {
     const DIGITS: [u8; image_probe::DIGIT_COUNT] = [0, 7, 5, 8, 2, 4, 3, 1];
     const INCOMPLETE: &[u8] = b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"sequence_number\":2,\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
@@ -331,7 +457,7 @@ async fn openai_image_check_requires_the_pixel_code_and_a_completed_response() {
                 respond_sse(&mut socket, &events, events.len()).await;
             });
             let credentials = Arc::new(InMemoryCredentialStore::new(Some(API_KEY.into())));
-            assert_eq!(image_probe::verify(credentials, MODEL, &endpoint, DIGITS).await, expected);
+            assert_eq!(OpenAiResponsesProvider::verify_image_at(credentials, MODEL, &endpoint, DIGITS).await, expected);
             server.await.unwrap();
         }
     }).await;

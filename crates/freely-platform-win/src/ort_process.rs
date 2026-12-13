@@ -258,13 +258,13 @@ fn is_worker_deadline(error: &io::Error) -> bool {
 fn decode_transport_error(
     error: io::Error,
     cancelled_or_stopping: bool,
-    recover_onnx_deadline: bool,
+    worker_reaped: bool,
 ) -> SttError {
     if cancelled_or_stopping {
         SttError::Cancelled
     } else if is_pipe_disconnect(&error) {
         SttError::WorkerDisconnected
-    } else if recover_onnx_deadline && is_worker_deadline(&error) {
+    } else if worker_reaped && is_worker_deadline(&error) {
         SttError::WorkerTimedOut
     } else {
         SttError::InferenceFailed(error.to_string())
@@ -579,16 +579,8 @@ impl ProcessEngine {
             self.ensure_worker(&mut worker, || cancelled() || stopping())?;
         }
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
-        let worker_intent = if matches!(
-            &self.backend,
-            WorkerBackend::Ort(OrtMode::CropPartialActualMel)
-        ) {
-            intent
-        } else {
-            SpeechDecodeIntent::Final
-        };
         let started = self.decode_timing.as_ref().map(|_| Instant::now());
-        let decoded = active.decode(samples, worker_intent, cancelled, stopping);
+        let decoded = active.decode(samples, intent, cancelled, stopping);
         if let Some((observer, started)) = self.decode_timing.as_ref().zip(started) {
             let elapsed = started.elapsed();
             let native_ms = decoded
@@ -616,12 +608,10 @@ impl ProcessEngine {
                     self.record_incident(active, WorkerPhase::Decode, transport_reason(&error));
                 }
                 let stopped = self.remove_worker(&mut worker);
-                let recover_onnx_deadline =
-                    stopped && matches!(&self.backend, WorkerBackend::Ort(_));
                 Err(decode_transport_error(
                     error,
                     cancelled() || stopping(),
-                    recover_onnx_deadline,
+                    stopped,
                 ))
             }
         }
@@ -824,13 +814,7 @@ fn run_configured_ort_worker(model_root: &Path, mode: OrtMode) -> Result<(), Stt
         OrtMode::CropActualMel => engine.with_cropped_actual_mel(),
         OrtMode::CropPartialActualMel => engine.with_cropped_partial_actual_mel(),
     };
-    serve(
-        io::stdin(),
-        io::stdout().lock(),
-        &engine,
-        MAX_MODEL_SAMPLES,
-        matches!(mode, OrtMode::CropPartialActualMel),
-    )
+    serve(io::stdin(), io::stdout().lock(), &engine, MAX_MODEL_SAMPLES)
 }
 
 #[cfg(test)]

@@ -176,14 +176,23 @@ impl CustomAnswerConnection {
         saved: &CustomAnswerSettings,
         budget: Arc<SharedRequestBudget>,
     ) -> Result<Arc<dyn LlmProviding>, LlmError> {
+        self.meeting_provider(saved, budget, &freely_storage::AiPreferences::default())
+    }
+
+    pub fn meeting_provider(
+        &self,
+        saved: &CustomAnswerSettings,
+        budget: Arc<SharedRequestBudget>,
+        ai: &freely_storage::AiPreferences,
+    ) -> Result<Arc<dyn LlmProviding>, LlmError> {
         if saved.endpoint != self.endpoint || !saved.valid() {
             return Err(invalid_endpoint());
         }
-        Ok(Arc::new(self.connection.provider(
-            &saved.model,
-            budget,
-            None,
-        )))
+        Ok(Arc::new(
+            self.connection
+                .provider(&saved.model, budget, None)
+                .with_output_caps(ai),
+        ))
     }
 }
 

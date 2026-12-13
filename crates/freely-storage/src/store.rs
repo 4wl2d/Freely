@@ -9,7 +9,7 @@ use uuid::Uuid;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 pub(crate) const MAXIMUM_CONFIG_BYTES: usize = 4 * 1_024 * 1_024;
-const MAXIMUM_IMPORT_BYTES: usize = 131_072;
+pub const MAXIMUM_IMPORT_BYTES: usize = 131_072;
 
 pub struct LegacyDataMigration;
 
@@ -178,7 +178,18 @@ impl ProfileTextImporter {
         if !matches!(ext.as_deref(), Some("txt" | "md" | "markdown")) {
             return Err(PreferencesError::UnsupportedImport);
         }
+        let metadata =
+            fs::symlink_metadata(path).map_err(|_| PreferencesError::StorageUnavailable)?;
+        if !metadata.is_file() {
+            return Err(PreferencesError::UnsupportedImport);
+        }
+        if metadata.len() > MAXIMUM_IMPORT_BYTES as u64 {
+            return Err(PreferencesError::ImportTooLarge);
+        }
         let mut file = File::open(path).map_err(|_| PreferencesError::StorageUnavailable)?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(PreferencesError::UnsupportedImport);
+        }
         let mut data = Vec::new();
         Read::by_ref(&mut file)
             .take((MAXIMUM_IMPORT_BYTES + 1) as u64)

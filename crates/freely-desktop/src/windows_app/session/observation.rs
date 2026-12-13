@@ -68,6 +68,7 @@ pub(super) struct StatusObservation {
     capture_started: bool,
     cloud_speech_revoked: bool,
     system_paused: bool,
+    interruption_revision: u64,
     preparation_stage: Option<String>,
     sources: HashMap<AudioSource, WireSource>,
     input_levels: HashMap<AudioSource, WireLevel>,
@@ -121,6 +122,7 @@ impl From<&SessionStatusSlice> for StatusObservation {
             capture_started: status.capture_started,
             cloud_speech_revoked: status.cloud_speech_revoked,
             system_paused: status.system_paused,
+            interruption_revision: status.interruption_revision,
             preparation_stage: status.preparation_stage.clone(),
             sources: status
                 .sources
@@ -178,6 +180,7 @@ impl StatusObservation {
             capture_started: self.capture_started,
             cloud_speech_revoked: self.cloud_speech_revoked,
             system_paused: self.system_paused,
+            interruption_revision: self.interruption_revision,
             preparation_stage: self.preparation_stage,
             sources: self
                 .sources
@@ -259,10 +262,21 @@ impl TranscriptObservation {
 #[derive(Serialize, Deserialize)]
 pub(super) struct AnswerObservation {
     displayed: Option<DisplayedAnswer>,
+    #[serde(default)]
+    frozen: bool,
+    #[serde(default)]
+    new_answer_available: bool,
+    #[serde(default)]
+    replacement_stop: Option<StopIdentity>,
+    #[serde(default)]
+    can_detail: bool,
     stop: Option<GenerationId>,
     retry: Option<AnswerRetryObservation>,
     summary_period: Option<(Duration, Duration)>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct StopIdentity(#[serde(with = "WireGenerationIdentity")] GenerationIdentity);
 
 #[derive(Serialize, Deserialize)]
 struct AnswerRetryObservation(#[serde(with = "WireAnswerRetry")] AnswerRetry);
@@ -310,8 +324,28 @@ impl From<&AnswerSlice> for AnswerObservation {
             });
         Self {
             displayed,
+            frozen: slice.presentation.is_pinned(),
+            new_answer_available: slice.controls.new_answer_available,
+            // Stop may target a different generation behind a frozen answer.
+            // The panel needs its identity for review revocation, never its text.
+            replacement_stop: slice
+                .presentation
+                .latest_replacement()
+                .filter(|next| {
+                    slice.controls.stop == Some(next.id())
+                        && slice
+                            .presentation
+                            .displayed()
+                            .is_some_and(|old| old.id() != next.id())
+                })
+                .map(|next| StopIdentity(next.identity)),
+            can_detail: slice.can_detail(),
             stop: slice.controls.stop,
-            retry: slice.controls.retry.map(AnswerRetryObservation),
+            retry: slice
+                .controls
+                .retry
+                .filter(|_| !slice.presentation.is_pinned())
+                .map(AnswerRetryObservation),
             summary_period: slice.completed_summary().map(|(period, _)| period.bounds()),
         }
     }
@@ -320,7 +354,20 @@ impl From<&AnswerSlice> for AnswerObservation {
 impl AnswerObservation {
     pub(super) fn apply(self, slices: &AppStateSlices) -> io::Result<()> {
         let retry = self.retry.map(|retry| retry.0);
-        if self.stop.is_some_and(|id| {
+        if self.new_answer_available && !self.frozen {
+            return Err(invalid_observation());
+        }
+        if let Some(StopIdentity(replacement)) = &self.replacement_stop {
+            if !self.frozen
+                || self.stop != Some(replacement.generation_id)
+                || self.displayed.as_ref().is_none_or(|old| {
+                    old.identity.generation_id == replacement.generation_id
+                        || old.identity.session_epoch != replacement.session_epoch
+                })
+            {
+                return Err(invalid_observation());
+            }
+        } else if self.stop.is_some_and(|id| {
             !self.displayed.as_ref().is_some_and(|answer| {
                 answer.identity.generation_id == id
                     && matches!(
@@ -328,19 +375,23 @@ impl AnswerObservation {
                         AnswerLifecycle::Waiting | AnswerLifecycle::Streaming
                     )
             })
-        }) || retry.is_some_and(|retry| {
+        }) {
+            return Err(invalid_observation());
+        }
+        if retry.is_some_and(|retry| {
             let generation = match retry {
                 AnswerRetry::Text(id) | AnswerRetry::Screen(id) => id,
             };
-            !self.displayed.as_ref().is_some_and(|answer| {
-                answer.identity.generation_id == generation
-                    && matches!(
-                        answer.lifecycle,
-                        AnswerLifecycle::Interrupted
-                            | AnswerLifecycle::Failed
-                            | AnswerLifecycle::Cancelled
-                    )
-            })
+            self.frozen
+                || !self.displayed.as_ref().is_some_and(|answer| {
+                    answer.identity.generation_id == generation
+                        && matches!(
+                            answer.lifecycle,
+                            AnswerLifecycle::Interrupted
+                                | AnswerLifecycle::Failed
+                                | AnswerLifecycle::Cancelled
+                        )
+                })
         }) {
             return Err(invalid_observation());
         }
@@ -357,17 +408,9 @@ impl AnswerObservation {
             }
             let identity = answer.identity;
             // The panel needs the displayed identity, without the service's question context.
-            let question = QuestionState {
-                id: identity.question_id,
-                revision: identity.question_revision,
-                supporting_turn_ids: Vec::new(),
-                text: String::new(),
-                trigger_reason: QuestionTrigger::Manual,
-                related_prior_question: None,
-                antecedent: None,
-                source: None,
-            };
-            slice.presentation.begin(identity, question);
+            slice
+                .presentation
+                .begin(identity, redacted_question(identity));
             if !slice.presentation.append(&answer.text, identity) {
                 return Err(invalid_observation());
             }
@@ -401,12 +444,41 @@ impl AnswerObservation {
                 .with_completed_summary_period(MeetingPeriod::trailing(end, lookback))
                 .ok_or_else(invalid_observation)?;
         }
+        if self.frozen {
+            if slice.presentation.displayed().is_none() {
+                return Err(invalid_observation());
+            }
+            slice.presentation.pin();
+            if let Some(StopIdentity(identity)) = self.replacement_stop {
+                slice
+                    .presentation
+                    .begin(identity, redacted_question(identity));
+            }
+        }
         slice.controls = AnswerControls {
             stop: self.stop,
             retry,
+            can_detail: self.can_detail,
+            new_answer_available: self.new_answer_available,
         };
+        if self.can_detail && (!slice.can_detail() || self.summary_period.is_some()) {
+            return Err(invalid_observation());
+        }
         slices.answer.send_replace(slice);
         Ok(())
+    }
+}
+
+fn redacted_question(identity: GenerationIdentity) -> QuestionState {
+    QuestionState {
+        id: identity.question_id,
+        revision: identity.question_revision,
+        supporting_turn_ids: Vec::new(),
+        text: String::new(),
+        trigger_reason: QuestionTrigger::Manual,
+        related_prior_question: None,
+        antecedent: None,
+        source: None,
     }
 }
 
@@ -545,6 +617,7 @@ mod tests {
         let suspended = SessionStatusSlice {
             phase: SessionPhase::Paused,
             system_paused: true,
+            interruption_revision: 2,
             ..SessionStatusSlice::default()
         };
         let encoded = serde_json::to_vec(&StatusObservation::from(&suspended)).unwrap();
@@ -553,6 +626,7 @@ mod tests {
             .apply(&slices)
             .unwrap();
         assert!(slices.session_status.borrow().system_paused);
+        assert_eq!(slices.session_status.borrow().interruption_revision, 2);
     }
 
     #[test]
@@ -604,6 +678,7 @@ mod tests {
         answer.controls = AnswerControls {
             stop: None,
             retry: Some(AnswerRetry::Screen(identity.generation_id)),
+            ..Default::default()
         };
         assert_eq!(
             restore(&encode(&answer)).unwrap_err().kind(),
@@ -615,6 +690,7 @@ mod tests {
         answer.controls = AnswerControls {
             stop: None,
             retry: Some(AnswerRetry::Text(identity.generation_id)),
+            ..Default::default()
         };
         restore(&encode(&answer)).unwrap();
         assert_eq!(
@@ -641,6 +717,65 @@ mod tests {
         restore(&encode(&answer)).unwrap();
         mark_disconnected(&slices);
         assert_eq!(slices.answer.borrow().controls, AnswerControls::default());
+    }
+
+    #[test]
+    fn frozen_answer_and_detail_authority_survive_without_exposing_the_question_or_replacement() {
+        let mut answer = AnswerSlice::default();
+        let question = QuestionState::manual("Private question");
+        let identity =
+            GenerationIdentity::new(SessionEpoch::new(3), question.id, question.revision);
+        answer.presentation.begin(identity, question);
+        assert!(answer.presentation.append("Visible", identity));
+        assert!(answer
+            .presentation
+            .finish(identity, AnswerLifecycle::Completed, None, None));
+        answer.controls.can_detail = true;
+        let slices = AppStateSlices::new();
+        AnswerObservation::from(&answer).apply(&slices).unwrap();
+        assert!(slices.answer.borrow().can_detail());
+
+        answer.presentation.pin();
+        let next = QuestionState::manual("New private question");
+        let id = GenerationIdentity::new(SessionEpoch::new(3), next.id, next.revision);
+        answer.presentation.begin(id, next);
+        assert!(answer.presentation.append("Hidden", id));
+        answer.controls.stop = Some(id.generation_id);
+        answer.controls.new_answer_available = answer.presentation.new_answer_available();
+        let encoded = serde_json::to_string(&AnswerObservation::from(&answer)).unwrap();
+        assert!(!encoded.contains("Private question"));
+        assert!(!encoded.contains("Hidden"));
+        let observation: AnswerObservation = serde_json::from_str(&encoded).unwrap();
+        observation.apply(&slices).unwrap();
+        assert!(slices.answer.borrow().presentation.is_pinned());
+        assert!(slices.answer.borrow().controls.new_answer_available);
+        assert!(!slices.answer.borrow().can_detail());
+        assert_eq!(slices.answer.borrow().controls.stop, Some(id.generation_id));
+        assert_eq!(
+            slices.answer.borrow().presentation.active_identity(),
+            Some(id)
+        );
+        let mut wrong_session = AnswerObservation::from(&answer);
+        wrong_session
+            .replacement_stop
+            .as_mut()
+            .unwrap()
+            .0
+            .session_epoch = SessionEpoch::new(4);
+        assert!(wrong_session.apply(&slices).is_err());
+        let mut invalid = AnswerObservation::from(&answer);
+        invalid.can_detail = true;
+        assert!(invalid.apply(&slices).is_err());
+        assert_eq!(
+            slices
+                .answer
+                .borrow()
+                .presentation
+                .displayed()
+                .unwrap()
+                .id(),
+            identity.generation_id
+        );
     }
 
     #[test]

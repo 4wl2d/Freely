@@ -74,6 +74,8 @@ pub enum WasapiLoopbackError {
     InvalidScope,
     #[error("Windows did not finish activating the selected process loopback")]
     ActivationTimedOut,
+    #[error("Process loopback was stopped during startup")]
+    ActivationCancelled,
     #[error("WASAPI loopback is only available on Windows")]
     UnsupportedPlatform,
 }
@@ -203,6 +205,31 @@ impl ProcessIdentity {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn wait_for_activation(
+    completed: std::sync::mpsc::Receiver<()>,
+    admitted: impl Fn() -> bool,
+) -> Result<(), WasapiLoopbackError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    // COM keeps the completion handler alive. Stop waiting when the source
+    // closes instead of making End wait longer than its two-second deadline.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while admitted() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WasapiLoopbackError::ActivationTimedOut);
+        }
+        match completed.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(()) if admitted() => return Ok(()),
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Err(WasapiLoopbackError::ActivationCancelled)
+}
+
 #[cfg(target_os = "windows")]
 pub use native::ParentProcessExclusion;
 
@@ -213,7 +240,6 @@ pub mod native {
     use std::os::windows::io::{AsRawHandle, OwnedHandle};
     use std::sync::mpsc::{sync_channel, SyncSender};
     use std::sync::Arc;
-    use std::time::Duration;
     use windows::core::{implement, Interface, Ref};
     use windows::Win32::Foundation::{CloseHandle, E_UNEXPECTED, FILETIME, HANDLE, WAIT_TIMEOUT};
     use windows::Win32::Media::Audio::{
@@ -333,7 +359,11 @@ pub mod native {
     pub(crate) unsafe fn activate_process_loopback(
         cfg: &LoopbackActivationConfig,
         parent: Option<&ParentProcessExclusion>,
+        admitted: impl Fn() -> bool,
     ) -> Result<IAudioClient, WasapiLoopbackError> {
+        if !admitted() {
+            return Err(WasapiLoopbackError::ActivationCancelled);
+        }
         if let Some(parent) = parent {
             if *cfg != parent.activation_config() {
                 return Err(WasapiLoopbackError::InvalidScope);
@@ -371,9 +401,7 @@ pub mod native {
             &callback,
         )
         .map_err(hresult)?;
-        completed
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| WasapiLoopbackError::ActivationTimedOut)?;
+        wait_for_activation(completed, admitted)?;
         let mut status = E_UNEXPECTED;
         let mut interface = None;
         operation
@@ -452,6 +480,49 @@ pub mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_capture_cancels_pending_activation_before_the_owner_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::sync_channel;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (complete, pending) = sync_channel(1);
+        let admitted = Arc::new(AtomicBool::new(true));
+        let capture = Arc::clone(&admitted);
+        let (waiting, started) = sync_channel(1);
+        let (done, result) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done.send(wait_for_activation(pending, || {
+                let open = capture.load(Ordering::Acquire);
+                let _ = waiting.try_send(());
+                open
+            }))
+            .unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        admitted.store(false, Ordering::Release);
+        let outcome = result.recv_timeout(Duration::from_secs(1));
+        let late_callback = complete.try_send(());
+        worker.join().unwrap();
+        assert!(matches!(
+            outcome,
+            Ok(Err(WasapiLoopbackError::ActivationCancelled))
+        ));
+        assert!(late_callback.is_err());
+    }
+
+    #[test]
+    fn revoked_audio_cannot_consume_an_already_buffered_activation() {
+        for still_admitted in [true, false] {
+            let (complete, pending) = std::sync::mpsc::sync_channel(1);
+            complete.send(()).unwrap();
+            let admitted = std::cell::Cell::new(true);
+            let result = wait_for_activation(pending, || admitted.replace(still_admitted));
+            assert_eq!(result.is_ok(), still_admitted);
+        }
+    }
 
     #[test]
     fn picks_chromium_browser_root_and_refuses_silent_widening() {

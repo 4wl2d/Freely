@@ -1,3 +1,5 @@
+#[path = "actions.rs"]
+mod actions;
 #[path = "answer_models_settings.rs"]
 pub(super) mod answer_models_settings;
 #[path = "chatgpt_settings.rs"]
@@ -14,6 +16,8 @@ mod hint_shortcut;
 pub(super) mod meeting_context;
 #[path = "presentation.rs"]
 pub(super) mod presentation;
+#[path = "reading_selection.rs"]
+mod reading_selection;
 #[path = "screen_context.rs"]
 pub(super) mod screen_context;
 #[path = "whisper_language.rs"]
@@ -23,7 +27,7 @@ use super::api_answers::{self, ApiAnswers};
 use super::local_answers::{self, LocalAnswers};
 use super::model::{ModelControl, ModelControlOrigin};
 use super::native::meeting_accessibility::{
-    AnswerControl, Frame as AccessibilityFrame, MeetingAccessibility, MeetingAudioControl,
+    AnswerControl, Choice, Frame as AccessibilityFrame, MeetingAccessibility, MeetingAudioControl,
     MeetingAudioRetryControl, MeetingPanelControl, Target,
 };
 use super::preparation::{self, text, Preparation};
@@ -37,15 +41,17 @@ use answer_models_settings::{AnswerLanguageControl, AnswerLanguageSettings};
 use chatgpt_settings::ChatGptSettingsPanel;
 use cloud_speech_ui::CloudSpeechPanel;
 use custom_answers::CustomAnswers;
+use freely_desktop::answer_actions::AnswerAction;
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
-use freely_desktop::scene_trace::{self, TextScene};
+use freely_desktop::scene_trace::TextScene;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{
     AnswerGenerationId, AnswerRetry, AnswerRouteSelection, AudioSourceActivity, ExportDocument,
     HintShortcutAvailability, HintShortcutState, MeetingAudioAction, MeetingContextSettings,
     MeetingLanguage, MeetingQuickAction, PanelOpacityError, PanelSnapshot, PresentationPhase,
     PresentationStatus, Route, ScreenContextRoute, SessionSnapshot, ShellAction, TextSizeError,
-    TranscriptExport, TranscriptExportError, TranscriptExportFormat, WhisperLanguage,
+    TranscriptDetail, TranscriptExport, TranscriptExportError, TranscriptExportFormat,
+    TranscriptLine, WhisperLanguage,
 };
 use freely_mac_host::protocol::{
     DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, DisplayShareRecovery,
@@ -69,6 +75,47 @@ use screen_context::ScreenPicker;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use whisper_language::WhisperLanguageControl;
+
+fn sharing_control(
+    cx: &Context<PanelView>,
+    accessibility: Option<&AccessibilityFrame>,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    action: impl Into<Choice>,
+) -> Stateful<Div> {
+    let id = id.into();
+    let label = label.into();
+    let choice = action.into();
+    // GPUI also invokes this click on Enter/Space release. VoiceOver sends
+    // the same scoped action and cannot replace an already reviewed frame.
+    preparation::option(id.clone(), label.clone(), selected)
+        .relative()
+        .when_some(accessibility, |button, frame| {
+            button.child(frame.choice_marker(
+                format!("freely-{id}"),
+                label.to_string(),
+                choice.clone(),
+            ))
+        })
+        .on_click(cx.listener(move |view, _, _, _| {
+            let _ = view.send.send(choice.clone().message());
+        }))
+}
+
+fn sharing_text(
+    accessibility: Option<&AccessibilityFrame>,
+    target: Target,
+    label: &'static str,
+    value: String,
+) -> Div {
+    div()
+        .relative()
+        .when_some(accessibility, |row, frame| {
+            row.child(frame.marker(target, label.into(), Some(value.clone())))
+        })
+        .child(value)
+}
 
 enum EndConfirmation {
     Confirm {
@@ -145,6 +192,12 @@ impl Default for TextSizeSettings {
 }
 
 pub struct PanelView {
+    actions: Option<actions::Actions>,
+    selection: Option<reading_selection::Selection>,
+    pub(super) provider_fields: crate::native::provider_fields::ProviderFields,
+    pub(super) position_locked: bool,
+    pub(super) position_saving: bool,
+    pub(super) position_error: bool,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub(super) settings: Option<SettingsSurface>,
     pub(super) settings_error: bool,
@@ -181,6 +234,7 @@ pub struct PanelView {
 
 pub(super) struct SettingsSurface {
     pub(super) id: WindowId,
+    pub(super) answer_options: Option<answer_models_settings::SavedOptions>,
     pub(super) accessibility: Option<Weak<MeetingAccessibility>>,
     pub(super) instructions_slot: Option<InstructionsSlot>,
     pub(super) scope: SettingsScope,
@@ -204,7 +258,7 @@ impl PanelView {
         snapshot: &PanelSnapshot,
         session: SessionSnapshot,
         session_running: bool,
-        preparation: Option<Preparation>,
+        mut preparation: Option<Preparation>,
         connections: SavedConnections,
         hint_shortcut: Option<HintShortcutState>,
         meeting_context: Option<MeetingContextSettings>,
@@ -212,12 +266,25 @@ impl PanelView {
     ) -> Self {
         let scroll = ScrollHandle::new();
         scroll.set_offset(point(px(0.0), px(snapshot.scroll.min(0.0))));
+        if let Some(prep) = &mut preparation {
+            prep.transcription_only = snapshot.transcription_only && !session.capture_ready;
+        }
         Self {
+            actions: None,
+            selection: None,
+            provider_fields: Default::default(),
+            position_locked: false,
+            position_saving: false,
+            position_error: false,
             accessibility: None,
             settings: None,
             settings_error: false,
             display_share_recovery: DisplayShareRecovery::default(),
-            route: snapshot.route,
+            route: if session_running && session.transcription_only {
+                Route::Transcript
+            } else {
+                snapshot.route
+            },
             session,
             session_running,
             compact_meeting: snapshot.compact && session_running && preparation.is_some(),
@@ -299,15 +366,14 @@ impl PanelView {
         self.can_open_meeting_privacy() && self.session.active_session_id().is_some()
     }
 
-    pub(super) fn model_control(&self, origin: ModelControlOrigin) -> Option<ModelControl> {
-        if self.session_running
-            || self.cloud_speech.saved.is_some()
-            || self.diagnostics_in_progress()
-        {
-            return None;
+    pub(super) fn setup_choices_active(&self, origin: ModelControlOrigin) -> bool {
+        let Some(prep) = self.preparation.as_ref() else {
+            return false;
+        };
+        if self.session_running || self.diagnostics_in_progress() || prep.submitting {
+            return false;
         }
-        let prep = self.preparation.as_ref().filter(|prep| !prep.submitting)?;
-        let current = match (origin, self.settings.as_ref()) {
+        match (origin, self.settings.as_ref()) {
             (ModelControlOrigin::Preparation, None) => {
                 prep.is_preparing()
                     && !self.plan_settings_open()
@@ -324,10 +390,14 @@ impl PanelView {
                     && settings.section == SettingsSection::SoundAndSpeech
             }
             _ => false,
-        };
-        if !current {
+        }
+    }
+
+    pub(super) fn model_control(&self, origin: ModelControlOrigin) -> Option<ModelControl> {
+        if self.cloud_speech.saved.is_some() || !self.setup_choices_active(origin) {
             return None;
         }
+        let prep = self.preparation.as_ref()?;
         prep.model
             .as_ref()?
             .control(origin, prep.local_speech_busy())
@@ -484,9 +554,25 @@ impl PanelView {
     pub fn select_route(&mut self, route: Route) {
         if std::mem::discriminant(&self.route) != std::mem::discriminant(&route) {
             self.route = route;
+            self.selection = None;
             self.audio_retry_revision = self.audio_retry_revision.wrapping_add(1);
-            self.reset_scroll();
+            // A queued scroll-to-bottom targets the old route's next layout.
+            self.scroll = ScrollHandle::new();
+            self.jump_to_latest();
         }
+    }
+
+    pub(super) fn jump_to_latest(&mut self) -> bool {
+        if matches!(self.route, Route::Transcript)
+            && !self.compact_meeting
+            && !self.screen_picker.is_open()
+            && self.end_confirmation.is_none()
+        {
+            self.selection = None;
+            self.scroll.scroll_to_bottom();
+            return true;
+        }
+        false
     }
 
     pub(super) fn reset_scroll(&self) {
@@ -494,7 +580,10 @@ impl PanelView {
     }
 
     pub(super) fn screen_context_route(&self) -> Option<&ScreenContextRoute> {
-        if self.session_running && self.end_confirmation.is_none() {
+        if self.session_running
+            && !self.session.transcription_only
+            && self.end_confirmation.is_none()
+        {
             self.session.screen_context.as_ref()
         } else {
             None
@@ -503,9 +592,28 @@ impl PanelView {
 
     pub(super) fn can_quick_actions(&self) -> bool {
         self.session_running
+            && !self.session.transcription_only
             && self.preparation.is_some()
+            && matches!(self.session.status.as_str(), "Running" | "Recovering")
             && self.end_confirmation.is_none()
             && !self.screen_picker.blocks_questions()
+    }
+
+    pub(super) fn question_session(&self) -> Option<Uuid> {
+        self.session
+            .active_session_id()
+            .and_then(|id| id.parse().ok())
+    }
+
+    pub(super) fn can_submit_draft(&self, session: Option<Uuid>) -> bool {
+        self.session_running
+            && !self.session.transcription_only
+            && !self.compact_meeting
+            && self.end_confirmation.is_none()
+            && !self.screen_picker.blocks_questions()
+            && (self.preparation.is_none() || session.is_some())
+            && matches!(self.session.status.as_str(), "Running" | "Recovering")
+            && session == self.question_session()
     }
 
     pub(super) fn can_collapse_meeting(&self) -> bool {
@@ -532,6 +640,11 @@ impl PanelView {
             session: action.session_id(&self.session)?.parse().ok()?,
             action,
             revision: self.meeting_audio_revision,
+            power_revision: if action == MeetingAudioAction::RevokeCloudSpeech {
+                0
+            } else {
+                self.session.power_revision
+            },
             compact: self.compact_meeting,
         })
     }
@@ -564,6 +677,7 @@ impl PanelView {
 
     fn can_control_answer(&self) -> bool {
         self.session_running
+            && !self.session.transcription_only
             && matches!(self.route, Route::Answer)
             && self.end_confirmation.is_none()
             && !self.presentation_picker.is_open()
@@ -574,8 +688,31 @@ impl PanelView {
         self.can_control_answer() && self.session.answer_controls.stop == Some(generation)
     }
 
+    pub(super) fn answer_control(&self, action: AnswerAction) -> Option<AnswerControl> {
+        if !self.can_control_answer()
+            || self.compact_meeting
+            || self.session.system_paused
+            || self.diagnostics_pending.is_some()
+            || self.screen_picker.is_open()
+            || (action == AnswerAction::Clear && self.session.answer_controls.stop.is_some())
+            || (action != AnswerAction::Copy && self.session.status == "Paused")
+            || !matches!(
+                self.session.status.as_str(),
+                "Running" | "Paused" | "Recovering"
+            )
+        {
+            return None;
+        }
+        let controls = self.session.answer_controls;
+        let generation = controls.displayed?;
+        action
+            .available(&self.session.answer, controls.frozen, controls.can_detail)
+            .then_some(AnswerControl::Displayed(action, generation))
+    }
+
     pub(super) fn can_retry_answer(&self, retry: AnswerRetry) -> bool {
         self.can_control_answer()
+            && !self.session.answer_controls.frozen
             && matches!(self.session.status.as_str(), "Running" | "Recovering")
             && self.session.answer_controls.retry == Some(retry)
             && (!matches!(retry, AnswerRetry::Screen(_)) || self.screen_context_route().is_some())
@@ -625,12 +762,6 @@ impl PanelView {
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(action.message());
             }))
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                if !event.is_held && preparation::activates_model_control(event) {
-                    cx.stop_propagation();
-                    let _ = view.send.send(action.message());
-                }
-            }))
             .relative()
             .when_some(accessibility, |button, accessibility| {
                 button.child(accessibility.answer_marker(label, action))
@@ -653,7 +784,21 @@ impl PanelView {
             .answer_controls
             .retry
             .filter(|retry| self.can_retry_answer(*retry));
-        if stop.is_none() && retry.is_none() {
+        let mut displayed = AnswerAction::ALL
+            .into_iter()
+            .filter_map(|action| {
+                let control = self.answer_control(action)?;
+                let (english, russian) = action.name();
+                Some(self.answer_action(
+                    action.id(),
+                    text(language, english, russian),
+                    control,
+                    accessibility,
+                    cx,
+                ))
+            })
+            .peekable();
+        if stop.is_none() && retry.is_none() && displayed.peek().is_none() {
             return None;
         }
         let tr = |english, russian| text(language, english, russian);
@@ -686,7 +831,8 @@ impl PanelView {
                         accessibility,
                         cx,
                     ))
-                }),
+                })
+                .children(displayed),
         )
     }
 
@@ -731,17 +877,37 @@ impl PanelView {
                 prep.submitting = false;
             }
         }
-        if !running && self.session_running && self.preparation.is_some() {
+        if running
+            && snapshot.transcription_only
+            && (!self.session_running || !self.session.transcription_only)
+        {
+            self.select_route(Route::Transcript);
+        } else if !running && self.session_running && self.preparation.is_some() {
             self.select_route(Route::Answer);
         }
         if self.session.diagnostics_session_id != snapshot.diagnostics_session_id
             || self.session.status != snapshot.status
             || self.session.cloud_speech_active != snapshot.cloud_speech_active
+            || [
+                MeetingAudioSource::Microphone,
+                MeetingAudioSource::SystemAudio,
+            ]
+            .into_iter()
+            .any(|source| self.session.source_action(source) != snapshot.source_action(source))
         {
             self.meeting_audio_revision = self.meeting_audio_revision.wrapping_add(1);
         }
         if self.session.audio_source_retries != snapshot.audio_source_retries {
             self.audio_retry_revision = self.audio_retry_revision.wrapping_add(1);
+        }
+        self.reconcile_selection(running, &snapshot);
+        if running
+            && self.selection.is_none()
+            && self.session.transcript != snapshot.transcript
+            && self.scroll.offset().y + self.scroll.max_offset().height <= px(1.0)
+        {
+            // Follow new words only when the reader was already at the bottom.
+            self.jump_to_latest();
         }
         self.session = snapshot;
         self.session_running = running;
@@ -943,12 +1109,6 @@ impl PanelView {
                         .on_click(cx.listener(move |view, _, _, _| {
                             let _ = view.send.send(Message::ChooseDiagnostics(origin));
                         }))
-                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                            if !event.is_held && preparation::activates_model_control(event) {
-                                cx.stop_propagation();
-                                let _ = view.send.send(Message::ChooseDiagnostics(origin));
-                            }
-                        }))
                         .relative()
                         .when_some(accessibility, |button, frame| {
                             button.child(frame.diagnostics_marker(
@@ -1084,12 +1244,6 @@ impl PanelView {
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(Message::EndChoice(revision, choice));
             }))
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                if !event.is_held && preparation::activates_model_control(event) {
-                    cx.stop_propagation();
-                    let _ = view.send.send(Message::EndChoice(revision, choice));
-                }
-            }))
             .relative()
             .when_some(accessibility, |button, frame| {
                 button.child(frame.end_choice_marker(label, revision, choice))
@@ -1222,10 +1376,12 @@ impl PanelView {
 }
 
 fn button(id: &'static str, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    // GPUI synthesizes a click on unmodified Enter or Space key-up for focused
+    // controls. A second key-down handler can run the new action on a toggle.
     let control = div()
         .id(id)
         .tab_index(0)
-        .h(px(28.0))
+        .h(scaled_length(28.0))
         .flex()
         .items_center()
         .px_3()
@@ -1266,16 +1422,9 @@ fn settings_control(
     let Some(action) = action else {
         return control.tab_stop(false).cursor_default();
     };
-    control
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(action.message());
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            if !event.is_held && preparation::activates_model_control(event) {
-                cx.stop_propagation();
-                let _ = view.send.send(action.message());
-            }
-        }))
+    control.on_click(cx.listener(move |view, _, _, _| {
+        let _ = view.send.send(action.message());
+    }))
 }
 
 fn panel_surface() -> Div {
@@ -1318,9 +1467,11 @@ impl Render for PanelView {
         let panel = if self.compact_meeting {
             self.render_compact_meeting(cx)
         } else {
-            self.render_panel(cx)
+            let size = window.viewport_size();
+            let small_panel = size.width < px(720.0) || size.height < px(600.0);
+            self.render_panel(small_panel, cx)
         };
-        if colors.needs_content_surface() {
+        let root = if colors.needs_content_surface() {
             // Two eight-point insets retain the total sixteen-point inset
             // used by the native inputs above the GPUI content.
             div()
@@ -1336,7 +1487,8 @@ impl Render for PanelView {
                 )
         } else {
             panel.bg(colors.panel_fill())
-        }
+        };
+        root.relative().children(self.render_actions(window))
     }
 }
 
@@ -1470,12 +1622,26 @@ impl PanelView {
                                     meeting_context::preset_label(preset, language)
                                 ))
                             })
+                            .when(self.meeting_context.custom_profile_selected(), |pane| {
+                                pane.child(tr(
+                                    "A custom profile is selected for the next meeting.",
+                                    "Для следующей встречи выбран свой профиль.",
+                                ))
+                            })
                             .when(self.meeting_context.available(), |pane| {
                                 pane.child(div().flex().child(meeting_context::context_control(
                                     "settings-edit-instructions",
                                     tr("Edit instructions", "Редактировать инструкции"),
                                     false,
                                     meeting_context::Action::Open,
+                                    Some(surface),
+                                    cx,
+                                )))
+                                .child(div().flex().child(meeting_context::context_control(
+                                    "settings-edit-profiles",
+                                    tr("Custom profiles", "Свои профили"),
+                                    false,
+                                    meeting_context::Action::OpenProfiles,
                                     Some(surface),
                                     cx,
                                 )))
@@ -1723,16 +1889,18 @@ impl PanelView {
         accessibility: Option<&AccessibilityFrame>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        button(id, label, false)
-            .h(scaled_length(28.0))
+        let selected = match control {
+            MeetingPanelControl::SelectRoute(Route::Answer) => {
+                matches!(self.route, Route::Answer) && !self.presentation_picker.is_open()
+            }
+            MeetingPanelControl::SelectRoute(Route::Transcript) => {
+                matches!(self.route, Route::Transcript)
+            }
+            _ => false,
+        };
+        button(id, label, selected)
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(control.message());
-            }))
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                if !event.is_held && preparation::activates_model_control(event) {
-                    cx.stop_propagation();
-                    let _ = view.send.send(control.message());
-                }
             }))
             .relative()
             .when_some(accessibility, |button, accessibility| {
@@ -1880,18 +2048,20 @@ impl PanelView {
                     .h(px(COMPACT_DRAG_HEIGHT))
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .w(px(30.0))
-                            .h(px(3.0))
-                            .rounded_full()
-                            .bg(rgb(colors().muted)),
-                    ),
+                    .when(!self.position_locked, |strip| {
+                        strip.child(
+                            div()
+                                .w(px(30.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(colors().muted)),
+                        )
+                    }),
             )
             .child(strip)
     }
 
-    fn render_panel(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_panel(&mut self, small_panel: bool, cx: &mut Context<Self>) -> Div {
         let language = self
             .preparation
             .as_ref()
@@ -1899,8 +2069,14 @@ impl PanelView {
                 prep.choices.interface_language
             });
         let tr = |english, russian| text(language, english, russian);
-        let large_text = self.uses_large_text();
-        let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
+        // When controls wrap they can consume the entire meeting height.
+        // Keep the answer and transcript reachable in the same scroll area.
+        let scroll_controls = self.uses_large_text() || (small_panel && self.preparation.is_some());
+        let accessibility = self
+            .accessibility
+            .clone()
+            .filter(|_| self.actions.is_none())
+            .map(AccessibilityFrame::new);
         let screen_open = self.screen_picker.is_open();
         let presentation_status = self.presentation_status();
         let presentation_open = self.presentation_picker.is_open();
@@ -1916,7 +2092,13 @@ impl PanelView {
                 && !self.meeting_context.is_open()
                 && !self.custom_answers.open
         });
-        let status = if let Some(update) = update {
+        let status = if self.position_error {
+            tr(
+                "Could not save the position lock. Try again.",
+                "Не удалось сохранить блокировку положения. Повторите попытку.",
+            )
+            .to_string()
+        } else if let Some(update) = update {
             match update {
                 UpdateNotice::Checking => {
                     tr("Checking for updates…", "Проверяем обновления…").into()
@@ -2034,7 +2216,19 @@ impl PanelView {
                 },
             )
             .when(self.session_running, |header| {
-                header.child(meeting_timer(self.session.elapsed_seconds))
+                let timer = meeting_timer(self.session.elapsed_seconds);
+                header.child(
+                    div()
+                        .relative()
+                        .when_some(accessibility.as_ref(), |row, frame| {
+                            row.child(frame.marker(
+                                Target::MeetingTimer,
+                                tr("Elapsed time", "Время встречи").into(),
+                                Some(timer.clone()),
+                            ))
+                        })
+                        .child(timer),
+                )
             })
             .when(self.can_collapse_meeting(), |header| {
                 header.child(self.meeting_panel_control(
@@ -2063,10 +2257,12 @@ impl PanelView {
                     && !self.plan_settings_open()
                     && !self.meeting_context.is_open(),
                 |header| {
-                    header.child(self.action(
+                    header.child(self.meeting_panel_control(
                         "enable-shortcuts",
                         tr("Enable shortcuts", "Включить клавиши"),
-                        ShellAction::EnableShortcuts,
+                        MeetingPanelControl::EnableShortcuts,
+                        accessibility.as_ref(),
+                        cx,
                     ))
                 },
             )
@@ -2082,7 +2278,13 @@ impl PanelView {
                     ))
                 },
             )
-            .child(self.action("hide", tr("Hide", "Скрыть"), ShellAction::Hide));
+            .child(self.meeting_panel_control(
+                "hide",
+                tr("Hide", "Скрыть"),
+                MeetingPanelControl::Hide,
+                accessibility.as_ref(),
+                cx,
+            ));
 
         let panel = panel_surface()
             .child(header)
@@ -2127,7 +2329,12 @@ impl PanelView {
                 ));
             }
             if self.cloud_speech.open {
-                return panel.child(cloud_speech_ui::render(&self.cloud_speech, language, cx));
+                return panel.child(cloud_speech_ui::render(
+                    &self.cloud_speech,
+                    language,
+                    &self.provider_fields,
+                    cx,
+                ));
             }
             if self.meeting_context.is_open() {
                 return panel.child(meeting_context::render(
@@ -2138,16 +2345,32 @@ impl PanelView {
                 ));
             }
             if self.custom_answers.open {
-                return panel.child(custom_answers::render(&self.custom_answers, language, cx));
+                return panel.child(custom_answers::render(
+                    &self.custom_answers,
+                    language,
+                    &self.provider_fields,
+                    cx,
+                ));
             }
             if let Some(api) = api_settings {
-                return panel.child(api_answers::render(api, language, cx));
+                return panel.child(api_answers::render(
+                    api,
+                    language,
+                    accessibility.as_ref(),
+                    cx,
+                ));
             }
             if let Some(local) = answer_settings {
                 return panel.child(local_answers::render(local, language, cx));
             }
             if prep.is_preparing() {
-                return panel.child(preparation::render(prep, self, accessibility.as_ref(), cx));
+                return panel.child(preparation::render(
+                    prep,
+                    self,
+                    scroll_controls,
+                    accessibility.as_ref(),
+                    cx,
+                ));
             }
             return panel.child(welcome::render(
                 prep,
@@ -2184,11 +2407,15 @@ impl PanelView {
                 } else {
                     self.action("start", "Start", ShellAction::Start)
                 })
-                .child(self.action(
-                    "focus-question",
-                    tr("Focus question", "Поле вопроса"),
-                    ShellAction::FocusQuestion,
-                ))
+                .when(!self.session.transcription_only, |controls| {
+                    controls.child(self.meeting_panel_control(
+                        "focus-question",
+                        tr("Focus question", "Поле вопроса"),
+                        MeetingPanelControl::FocusQuestion,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                })
                 .when(self.can_open_meeting_privacy(), |controls| {
                     controls.child(self.meeting_panel_control(
                         "meeting-sharing-privacy",
@@ -2239,8 +2466,9 @@ impl PanelView {
                                 screen_context::Action::Open,
                             )
                         };
-                        controls.child(screen_context::control(
+                        controls.child(sharing_control(
                             cx,
+                            accessibility.as_ref(),
                             "screen-context",
                             label,
                             self.screen_picker.has_automatic(),
@@ -2249,7 +2477,7 @@ impl PanelView {
                     },
                 )
                 .when(self.session_running, |controls| {
-                    let send = self.send.clone();
+                    let session = self.question_session();
                     let (action, label) = if self.session.status == "Paused" {
                         (MeetingAudioAction::Resume, tr("Resume", "Продолжить"))
                     } else {
@@ -2268,11 +2496,13 @@ impl PanelView {
                         .when(self.preparation.is_none(), |controls| {
                             controls.child(self.action("pause", label, ShellAction::TogglePause))
                         })
-                        .when(!self.screen_picker.blocks_questions(), |controls| {
-                            controls.child(button("ask", tr("Ask", "Спросить"), false).on_click(
-                                move |_, _, _| {
-                                    let _ = send.send(Message::SubmitDraft);
-                                },
+                        .when(self.can_submit_draft(session), |controls| {
+                            controls.child(self.meeting_panel_control(
+                                "ask",
+                                tr("Ask", "Спросить"),
+                                MeetingPanelControl::SubmitDraft(session),
+                                accessibility.as_ref(),
+                                cx,
                             ))
                         })
                 })
@@ -2280,28 +2510,49 @@ impl PanelView {
 
         let tabs = div()
             .flex()
+            .flex_wrap()
             .flex_none()
             .gap_2()
-            .child(
-                button(
+            .when(!self.session.transcription_only, |tabs| {
+                tabs.child(self.meeting_panel_control(
                     "answer-tab",
                     tr("Answer", "Ответ"),
-                    matches!(self.route, Route::Answer) && !presentation_open,
-                )
-                .on_click(cx.listener(|view, _, _, _| {
-                    let _ = view.send.send(Message::SelectRoute(Route::Answer));
-                })),
+                    MeetingPanelControl::SelectRoute(Route::Answer),
+                    accessibility.as_ref(),
+                    cx,
+                ))
+            })
+            .child(self.meeting_panel_control(
+                "transcript-tab",
+                tr("Transcript", "Транскрипт"),
+                MeetingPanelControl::SelectRoute(Route::Transcript),
+                accessibility.as_ref(),
+                cx,
+            ))
+            .when(
+                matches!(self.route, Route::Transcript) && !screen_open,
+                |tabs| {
+                    tabs.child(self.meeting_panel_control(
+                        "jump-to-latest",
+                        tr("Jump to latest", "К последней реплике"),
+                        MeetingPanelControl::JumpToLatest,
+                        accessibility.as_ref(),
+                        cx,
+                    ))
+                },
             )
-            .child(
-                button(
-                    "transcript-tab",
-                    tr("Transcript", "Транскрипт"),
-                    matches!(self.route, Route::Transcript),
-                )
-                .on_click(cx.listener(|view, _, _, _| {
-                    let _ = view.send.send(Message::SelectRoute(Route::Transcript));
-                })),
-            )
+            .when_some(self.copy_selection_id(), |tabs, id| {
+                tabs.child(self.meeting_panel_control(
+                    "copy-selection",
+                    tr("Copy selection", "Копировать выделенное"),
+                    MeetingPanelControl::CopySelection(id),
+                    accessibility.as_ref(),
+                    cx,
+                ))
+            })
+            .when(self.can_show_actions(), |tabs| {
+                tabs.child(self.actions_button(cx))
+            })
             .when_some(presentation_status, |tabs, status| {
                 let label = match status.phase {
                     PresentationPhase::Idle => tr("Presentation", "Презентация"),
@@ -2311,8 +2562,9 @@ impl PanelView {
                         tr("Presentation without source", "Показ без источника")
                     }
                 };
-                tabs.child(presentation::control(
+                tabs.child(sharing_control(
                     cx,
+                    accessibility.as_ref(),
                     "presentation",
                     label,
                     presentation_open,
@@ -2363,15 +2615,20 @@ impl PanelView {
             .flex_col()
             .gap_2()
             .p_2()
-            .when(large_text, |body| body.flex_none())
-            .when(!large_text, |body| {
+            .when(scroll_controls, |body| body.flex_none())
+            .when(!scroll_controls, |body| {
                 body.flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(scroll)
             });
         let body = if screen_open {
-            body.child(screen_context::render(&self.screen_picker, language, cx))
+            body.child(screen_context::render(
+                &self.screen_picker,
+                language,
+                accessibility.as_ref(),
+                cx,
+            ))
         } else {
             match self.route {
                 Route::Answer => {
@@ -2380,11 +2637,9 @@ impl PanelView {
                     } else {
                         self.session.answer.clone()
                     };
-                    let accessible_answer = accessibility.as_ref().filter(|_| {
-                        self.session_running
-                            && self.session.generation_status == "Completed"
-                            && !self.session.answer.is_empty()
-                    });
+                    let accessible_answer = accessibility
+                        .as_ref()
+                        .filter(|_| self.session_running && !self.session.answer.is_empty());
                     let answer_scene = self
                         .session
                         .answer_scene
@@ -2396,6 +2651,14 @@ impl PanelView {
                                 completed: sample.completed,
                             })
                         });
+                    let status = if self.session.answer_controls.frozen {
+                        let (en, ru) = freely_desktop::answer_actions::frozen_status(
+                            self.session.answer_controls.new_answer_available,
+                        );
+                        Some(tr(en, ru))
+                    } else {
+                        answer_status(&self.session)
+                    };
                     body.when_some(
                         presentation_status.filter(|_| presentation_open),
                         |body, status| {
@@ -2403,15 +2666,24 @@ impl PanelView {
                                 &self.presentation_picker,
                                 status,
                                 language,
+                                accessibility.as_ref(),
                                 cx,
                             ))
                         },
                     )
-                    .when_some(answer_status(&self.session), |body, status| {
+                    .when_some(status, |body, status| {
                         body.child(
                             div()
                                 .flex_none()
                                 .text_color(rgb(colors().muted))
+                                .relative()
+                                .when_some(accessibility.as_ref(), |row, frame| {
+                                    row.child(frame.marker(
+                                        Target::AnswerStatus,
+                                        tr("Answer status", "Статус ответа").into(),
+                                        Some(status.to_owned()),
+                                    ))
+                                })
                                 .child(status.to_owned()),
                         )
                     })
@@ -2425,26 +2697,61 @@ impl PanelView {
                                     Some(answer.clone()),
                                 ))
                             })
-                            .child(scene_trace::observe(answer, answer_scene)),
+                            .child(if self.session.answer.is_empty() {
+                                div().child(answer)
+                            } else {
+                                self.selectable_text(answer, 0, answer_scene, cx)
+                            }),
                     )
                     .when_some(
                         presentation::answer_control(
                             &self.presentation_picker,
+                            self.presentation_status(),
                             self.presentation_answer_id(),
                             language,
+                            accessibility.as_ref(),
                             cx,
                         ),
                         |body, approve| body.child(approve),
                     )
                 }
                 Route::Transcript => {
-                    if self.session.transcript.is_empty() {
-                        body.child(tr(
-                            "Transcript appears as people speak.",
-                            "Здесь появятся реплики участников.",
-                        ))
+                    let lines = &self.session.transcript;
+                    let empty = tr(
+                        "Transcript appears as people speak.",
+                        "Здесь появятся реплики участников.",
+                    );
+                    let excerpt = div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap_2()
+                        .relative()
+                        .when_some(
+                            accessibility.as_ref().filter(|_| self.session_running),
+                            |body, frame| {
+                                let excerpt = if lines.is_empty() {
+                                    empty.to_string()
+                                } else {
+                                    transcript_text(lines, language)
+                                };
+                                body.child(frame.marker(
+                                    Target::Transcript,
+                                    tr("Transcript", "Транскрипт").into(),
+                                    Some(excerpt),
+                                ))
+                            },
+                        );
+                    if lines.is_empty() {
+                        body.child(excerpt.child(empty))
                     } else {
-                        body.children(self.session.transcript.iter().map(|line| {
+                        let mut offset = 0;
+                        body.child(excerpt.children(lines.iter().map(|line| {
+                            let heading = transcript_heading(line, language);
+                            let heading_start = offset;
+                            let speech_start =
+                                heading_start + heading.len() + usize::from(!line.text.is_empty());
+                            offset = speech_start + line.text.len() + 2;
                             let scene = line
                                 .scene
                                 .as_ref()
@@ -2459,12 +2766,19 @@ impl PanelView {
                             div()
                                 .flex_none()
                                 .child(
-                                    div()
-                                        .text_color(rgb(colors().muted))
-                                        .child(line.source.clone()),
+                                    div().text_color(rgb(colors().muted)).child(
+                                        self.selectable_text(heading, heading_start, None, cx),
+                                    ),
                                 )
-                                .child(scene_trace::observe(line.text.clone(), scene))
-                        }))
+                                .when(!line.text.is_empty(), |row| {
+                                    row.child(self.selectable_text(
+                                        line.text.clone(),
+                                        speech_start,
+                                        scene,
+                                        cx,
+                                    ))
+                                })
+                        })))
                     }
                 }
             }
@@ -2472,12 +2786,20 @@ impl PanelView {
 
         let session_content = div()
             .id("meeting-controls-and-content")
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.finish_selection(cx)),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.finish_selection(cx)),
+            )
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap(px(PANEL_GAP))
-            .when(large_text, |content| {
+            .when(scroll_controls, |content| {
                 content.overflow_y_scroll().track_scroll(scroll)
             })
             .when(
@@ -2517,20 +2839,74 @@ impl PanelView {
                     div()
                         .flex_none()
                         .text_color(rgb(colors().danger))
+                        .relative()
+                        .when_some(accessibility.as_ref(), |row, frame| {
+                            row.child(frame.marker(
+                                Target::MeetingError,
+                                tr("Meeting error", "Ошибка встречи").into(),
+                                Some(error.to_owned()),
+                            ))
+                        })
                         .child(error.to_string()),
                 )
             })
             .child(body);
         panel
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(EDITOR_HEIGHT as f32))
-                    .rounded(px(8.0))
-                    .bg(rgb(colors().editor)),
-            )
+            .when(!self.session.transcription_only, |panel| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .h(px(EDITOR_HEIGHT as f32))
+                        .rounded(px(8.0))
+                        .bg(rgb(colors().editor)),
+                )
+            })
             .child(session_content)
     }
+}
+
+fn transcript_heading(line: &TranscriptLine, language: MeetingLanguage) -> String {
+    let Some(timing) = line.timing else {
+        return line.source.clone();
+    };
+    let tr = |english, russian| text(language, english, russian);
+    let source = match timing.source {
+        MeetingAudioSource::Microphone => tr("Microphone", "Микрофон"),
+        MeetingAudioSource::SystemAudio => tr("Meeting audio", "Звук встречи"),
+    };
+    let start = meeting_timer(timing.start_seconds);
+    match timing.detail {
+        TranscriptDetail::Interim => {
+            format!("{source} · {start} · {}", tr("Interim", "Промежуточно"))
+        }
+        TranscriptDetail::Final => format!("{source} · {start}"),
+        TranscriptDetail::Gap {
+            end_seconds,
+            lost_tenths,
+        } => format!(
+            "{source} · {start}–{} · {} ({}.{:01} {})",
+            meeting_timer(end_seconds),
+            tr("Audio gap", "Пропуск аудио"),
+            lost_tenths / 10,
+            lost_tenths % 10,
+            tr("s", "с"),
+        ),
+    }
+}
+
+fn transcript_text(lines: &[TranscriptLine], language: MeetingLanguage) -> String {
+    let mut excerpt = String::new();
+    for line in lines {
+        if !excerpt.is_empty() {
+            excerpt.push_str("\n\n");
+        }
+        excerpt.push_str(&transcript_heading(line, language));
+        if !line.text.is_empty() {
+            excerpt.push('\n');
+            excerpt.push_str(&line.text);
+        }
+    }
+    excerpt
 }
 
 fn audio_activity(activity: AudioSourceActivity, language: MeetingLanguage) -> &'static str {
@@ -2565,12 +2941,43 @@ fn audio_sources(
     };
     let source_row =
         |id: &'static str, source, name: &'static str, retry_label: &'static str, activity| {
+            let toggle = session
+                .source_action(source)
+                .and_then(|action| view.meeting_audio_control(action));
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(format!("{name} · {}", audio_activity(activity, language)))
+                .when_some(toggle, |row, control| {
+                    let (id, label) = match control.action {
+                        MeetingAudioAction::PauseSource(MeetingAudioSource::Microphone) => (
+                            "pause-microphone",
+                            tr("Pause microphone", "Приостановить микрофон"),
+                        ),
+                        MeetingAudioAction::ResumeSource(MeetingAudioSource::Microphone) => (
+                            "resume-microphone",
+                            tr("Resume microphone", "Возобновить микрофон"),
+                        ),
+                        MeetingAudioAction::PauseSource(MeetingAudioSource::SystemAudio) => (
+                            "pause-system-audio",
+                            tr("Pause meeting audio", "Приостановить звук встречи"),
+                        ),
+                        MeetingAudioAction::ResumeSource(MeetingAudioSource::SystemAudio) => (
+                            "resume-system-audio",
+                            tr("Resume meeting audio", "Возобновить звук встречи"),
+                        ),
+                        _ => return row,
+                    };
+                    row.child(view.meeting_panel_control(
+                        id,
+                        label,
+                        MeetingPanelControl::Audio(control),
+                        accessibility,
+                        cx,
+                    ))
+                })
                 .when_some(view.meeting_audio_retry_control(source), |row, retry| {
                     row.child(view.meeting_panel_control(
                         id,
@@ -2587,6 +2994,21 @@ fn audio_sources(
         .flex_none()
         .text_sm()
         .text_color(rgb(colors().muted))
+        .relative()
+        .when_some(accessibility, |row, frame| {
+            let sources = format!(
+                "{} · {}. {} · {}",
+                tr("Microphone", "Микрофон"),
+                audio_activity(session.microphone_activity, language),
+                tr("Meeting audio", "Звук встречи"),
+                audio_activity(session.system_audio_activity, language),
+            );
+            row.child(frame.marker(
+                Target::MeetingSources,
+                tr("Audio sources", "Источники звука").into(),
+                Some(sources),
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -2630,7 +3052,12 @@ fn meeting_status(session: &SessionSnapshot, language: MeetingLanguage) -> Strin
     match session.status.as_str() {
         "Idle" | "Stopped" => tr("Idle", "Ожидание"),
         "Preparing" => tr("Preparing…", "Подготовка…"),
+        "Running" | "Recovering" | "Paused" if session.cloud_speech_revoked => tr(
+            "Cloud audio permission withdrawn. Start a new meeting to resume.",
+            "Разрешение на отправку аудио отозвано. Чтобы продолжить, начните новую встречу.",
+        ),
         "Running" if !session.capture_ready => tr("Waiting for audio…", "Ожидание звука…"),
+        "Running" if session.transcription_only => tr("Transcription only", "Только расшифровка"),
         "Running" => tr("Listening", "Слушаю"),
         "Paused" => tr("Paused", "Пауза"),
         "Recovering" => tr("Recovering…", "Восстановление…"),
@@ -2654,28 +3081,57 @@ fn answer_status(session: &SessionSnapshot) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
-    fn meeting_audio_retry_expires_after_route_or_source_change() {
+    fn answer_actions_expire_after_freeze_replacement_pause_or_route_change() {
+        let first = [1; 16];
+        let second = [2; 16];
+        let mut view = active_panel(SessionSnapshot {
+            status: "Running".into(),
+            answer: "Visible".into(),
+            answer_controls: freely_mac_host::protocol::AnswerControls {
+                displayed: Some(first),
+                can_detail: true,
+                ..Default::default()
+            },
+            ..SessionSnapshot::default()
+        });
+        let first_request = view.answer_control(AnswerAction::Detailed).unwrap();
+        assert!(matches!(
+            first_request.message(),
+            Message::DisplayedAnswer(AnswerAction::Detailed, id) if id == first
+        ));
+        view.session.answer_controls.frozen = true;
+        assert!(view.answer_control(AnswerAction::Detailed).is_none());
+        assert!(view.answer_control(AnswerAction::Unfreeze).is_some());
+        view.session.answer_controls.frozen = false;
+        view.session.answer_controls.displayed = Some(second);
+        assert_ne!(
+            view.answer_control(AnswerAction::Detailed),
+            Some(first_request)
+        );
+        view.session.answer_controls.stop = Some(second);
+        assert!(view.answer_control(AnswerAction::Clear).is_none());
+        view.session.status = "Paused".into();
+        assert!(view.answer_control(AnswerAction::Detailed).is_none());
+        assert!(view.answer_control(AnswerAction::Copy).is_some());
+        view.session.system_paused = true;
+        assert!(view.answer_control(AnswerAction::Copy).is_none());
+        view.session.system_paused = false;
+        view.select_route(Route::Transcript);
+        assert!(view.answer_control(AnswerAction::Copy).is_none());
+    }
+
+    pub(crate) fn active_panel(snapshot: SessionSnapshot) -> PanelView {
         use freely_mac_host::protocol::{
-            AudioSourceRetry, MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
+            MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
         };
 
-        let microphone = AudioSourceRetry {
-            session_id: Uuid::new_v4().to_string(),
-            source: MeetingAudioSource::Microphone,
-        };
-        let failed = SessionSnapshot {
-            status: "Running".into(),
-            diagnostics_session_id: Some(microphone.session_id.clone()),
-            audio_source_retries: vec![microphone.clone()],
-            ..SessionSnapshot::default()
-        };
-        let mut view = PanelView::new(
+        PanelView::new(
             &PanelSnapshot::default(),
-            failed.clone(),
+            snapshot,
             true,
             Some(Preparation::new(
                 MeetingPreparation {
@@ -2700,7 +3156,111 @@ mod tests {
             None,
             None,
             tokio::sync::mpsc::unbounded_channel().0,
-        );
+        )
+    }
+
+    #[test]
+    fn transcription_only_does_not_offer_ask_quick_actions_or_image_input() {
+        let id = Uuid::new_v4();
+        let mut session = SessionSnapshot {
+            status: "Running".into(),
+            diagnostics_session_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        let mut view = active_panel(session.clone());
+        assert!(view.can_submit_draft(Some(id)));
+        session.transcription_only = true;
+        view.update_session(true, session.clone());
+        assert!(matches!(view.route, Route::Transcript));
+        assert!(!view.can_submit_draft(Some(id)));
+        assert!(!view.can_quick_actions());
+        assert!(view.screen_context_route().is_none());
+        let restored = active_panel(session);
+        assert!(matches!(restored.route, Route::Transcript));
+        assert!(!restored.can_control_answer());
+        assert!(restored
+            .meeting_audio_control(MeetingAudioAction::Pause)
+            .is_some());
+    }
+
+    #[test]
+    fn draft_and_per_source_controls_expire_without_churning_on_level_changes() {
+        let session_id = Uuid::new_v4();
+        let mut running = SessionSnapshot {
+            status: "Running".into(),
+            diagnostics_session_id: Some(session_id.to_string()),
+            microphone_activity: AudioSourceActivity::Low,
+            ..Default::default()
+        };
+        let mut view = active_panel(running.clone());
+        let action = MeetingAudioAction::PauseSource(MeetingAudioSource::Microphone);
+        let initial = view.meeting_audio_control(action).unwrap();
+        assert!(view.can_submit_draft(Some(session_id)));
+        assert!(!view.can_submit_draft(None));
+        running.microphone_activity = AudioSourceActivity::Medium;
+        view.update_session(true, running.clone());
+        assert!(view.meeting_audio_control(action) == Some(initial));
+        running.microphone_activity = AudioSourceActivity::Paused;
+        view.update_session(true, running.clone());
+        assert!(view.meeting_audio_control(action).is_none());
+        running.microphone_activity = AudioSourceActivity::Waiting;
+        view.update_session(true, running.clone());
+        assert!(view.meeting_audio_control(action).unwrap() != initial);
+        running.diagnostics_session_id = Some(Uuid::new_v4().to_string());
+        view.update_session(true, running);
+        assert!(!view.can_submit_draft(Some(session_id)));
+    }
+
+    #[test]
+    fn transcript_exposes_interim_speech_and_real_gap_duration_in_both_languages() {
+        use freely_mac_host::protocol::TranscriptTiming;
+        let speech = TranscriptLine {
+            source: "Local microphone".into(),
+            text: "Ready".into(),
+            timing: Some(TranscriptTiming {
+                source: MeetingAudioSource::Microphone,
+                start_seconds: 65,
+                detail: TranscriptDetail::Interim,
+            }),
+            scene: None,
+        };
+        let gap = TranscriptLine {
+            source: "Meeting audio".into(),
+            text: String::new(),
+            timing: Some(TranscriptTiming {
+                source: MeetingAudioSource::SystemAudio,
+                start_seconds: 67,
+                detail: TranscriptDetail::Gap {
+                    end_seconds: 69,
+                    lost_tenths: 4,
+                },
+            }),
+            scene: None,
+        };
+        let lines = [speech, gap];
+        for language in [MeetingLanguage::English, MeetingLanguage::Russian] {
+            let excerpt = transcript_text(&lines, language);
+            assert!(excerpt.contains("01:05"));
+            assert!(excerpt.contains("01:07–01:09"));
+            assert!(excerpt.contains("0.4"));
+            assert!(excerpt.contains("Ready"));
+        }
+    }
+
+    #[test]
+    fn meeting_audio_retry_expires_after_route_or_source_change() {
+        use freely_mac_host::protocol::AudioSourceRetry;
+        let microphone = AudioSourceRetry {
+            session_id: Uuid::new_v4().to_string(),
+            source: MeetingAudioSource::Microphone,
+        };
+        let failed = SessionSnapshot {
+            status: "Running".into(),
+            diagnostics_session_id: Some(microphone.session_id.clone()),
+            audio_source_retries: vec![microphone.clone()],
+            ..SessionSnapshot::default()
+        };
+        let mut view = active_panel(failed.clone());
         let retry = |view: &PanelView| view.meeting_audio_retry_control(microphone.source);
         let initial = retry(&view).unwrap();
         assert_eq!(initial.request(), microphone);
@@ -2745,6 +3305,13 @@ mod tests {
         );
         session.status = "Paused".into();
         assert_eq!(meeting_status(&session, MeetingLanguage::Russian), "Пауза");
+        session.cloud_speech_revoked = true;
+        for phase in ["Running", "Recovering", "Paused"] {
+            session.status = phase.into();
+            assert!(
+                meeting_status(&session, MeetingLanguage::English).contains("permission withdrawn")
+            );
+        }
     }
 
     #[test]

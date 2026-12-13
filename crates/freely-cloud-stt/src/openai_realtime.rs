@@ -1,4 +1,5 @@
 use crate::deepgram::{classify_socket_error, close_probe, system_tls};
+use crate::ConnectionEnd;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
@@ -24,7 +25,7 @@ use tokio_tungstenite::{
 mod results;
 #[cfg(test)]
 mod tests;
-use results::{server_error, AudioClock, Results, MAX_PENDING_ITEMS};
+use results::{server_error, AudioClock, Response, Results, MAX_PENDING_ITEMS};
 
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";
 pub const DEFAULT_MODEL_ID: &str = "gpt-live-transcribe";
@@ -216,6 +217,7 @@ impl OpenAiRealtimeRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
+        let mut last_rollover = None;
         while let Some(frame) = first_audio(&mut input).await {
             let origin = frame.timestamp;
             if !origin.is_finite() || origin < 0.0 {
@@ -227,14 +229,18 @@ impl OpenAiRealtimeRecognizer {
             let outcome = connection
                 .drive(frame, &mut input, &output, &mut results, &mut next_sequence)
                 .await;
+            let events = match outcome {
+                Ok(ConnectionEnd::SessionExpired) => results.expire(&connection.clock),
+                _ => results.retract(),
+            };
             drop(connection);
             // Clear visible intermediates while the source is still active.
             if !output.is_cancelled() {
-                for event in results.retract() {
+                for event in events {
                     output.publish(event).await?;
                 }
             }
-            if !outcome? {
+            if !outcome?.should_reopen(&mut last_rollover)? {
                 return Ok(());
             }
         }
@@ -364,7 +370,7 @@ impl Connection {
         output: &StreamingSpeechOutput,
         results: &mut Results,
         next_sequence: &mut u64,
-    ) -> Result<bool, SttError> {
+    ) -> Result<ConnectionEnd, SttError> {
         self.send_audio(first_frame, output).await?;
         let mut ping = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -375,7 +381,10 @@ impl Connection {
             tokio::select! {
                 message = self.socket.next() => match message.transpose().map_err(classify_socket_error)? {
                     Some(Message::Text(text)) => {
-                        for event in results.receive(&text, &mut self.clock, next_sequence)? {
+                        let Response::Events(events) = results.receive(&text, &mut self.clock, next_sequence)? else {
+                            return Ok(ConnectionEnd::SessionExpired);
+                        };
+                        for event in events {
                             output.publish(event).await?;
                         }
                         let pending_count = self.clock.awaiting_ack.len() + results.pending_commits();
@@ -403,8 +412,8 @@ impl Connection {
                     }
                     // Drop the old transport at a capture boundary. Never replay audio or accept
                     // results from it after a new timeline starts.
-                    Some(StreamingSpeechInput::Discontinuity(_)) => return Ok(true),
-                    None => return Ok(false),
+                    Some(StreamingSpeechInput::Discontinuity(_)) => return Ok(ConnectionEnd::CaptureBoundary),
+                    None => return Ok(ConnectionEnd::InputClosed),
                 },
                 () = wait_deadline(oldest_deadline) => {
                     return Err(CloudSpeechError::TimedOut.into());

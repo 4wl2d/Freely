@@ -295,9 +295,17 @@ async fn xai_provider_streams_local_sse_and_respects_cancel() {
     assert!(events.contains(&LlmEvent::ProviderPrivacy {
         zero_data_retention: Some(true)
     }));
-    assert!(events.contains(&LlmEvent::TextDelta("Hello ".into())));
-    assert!(events.contains(&LlmEvent::TextDelta("Rust".into())));
-    assert!(events.contains(&LlmEvent::Completed));
+    // A possible key prefix at the end of a delta stays buffered until the
+    // next delta or completion. The displayed answer must remain byte exact.
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            LlmEvent::TextDelta(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello Rust");
+    assert_eq!(events.last(), Some(&LlmEvent::Completed));
     provider.cancel_all().await;
 }
 
@@ -732,6 +740,40 @@ async fn xai_rejects_redirect_to_other_http_origin() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn xai_bounds_total_answer_text_even_when_the_consumer_keeps_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = local_provider(&listener, XaiConfiguration::default(), Arc::default());
+    let server = tokio::spawn(async move {
+        let mut socket = accept_responses_request(&listener).await;
+        let body = DELTA.replace("Answer", &"x".repeat(64 * 1024)).repeat(3);
+        write_http(
+            &mut socket,
+            200,
+            "Content-Type: text/event-stream\r\n",
+            &body,
+            body.len(),
+        )
+        .await;
+    });
+    let mut stream = local_stream(&provider).await;
+    let mut bytes = 0;
+    while let Some(event) = stream.recv().await {
+        match event {
+            Ok(LlmEvent::ProviderPrivacy { .. }) => (),
+            Ok(LlmEvent::TextDelta(delta)) => bytes += delta.len(),
+            Err(LlmError::Xai(XaiError::OutputBufferOverflow)) => {
+                assert_eq!(bytes, 128 * 1024);
+                assert!(stream.recv().await.is_none());
+                server.await.unwrap();
+                return;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    panic!("oversize answer lacked a terminal error");
 }
 
 #[tokio::test]

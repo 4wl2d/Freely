@@ -36,6 +36,8 @@ pub enum Route {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PanelSnapshot {
     pub route: Route,
+    #[serde(default)]
+    pub transcription_only: bool,
     pub draft: String,
     pub selection: [usize; 2],
     pub scroll: f32,
@@ -81,7 +83,13 @@ pub struct AudioSourceRetry {
 pub struct SessionSnapshot {
     pub status: String,
     #[serde(default)]
+    pub transcription_only: bool,
+    #[serde(default)]
     pub capture_ready: bool,
+    #[serde(default)]
+    pub system_paused: bool,
+    #[serde(default)]
+    pub power_revision: u64,
     #[serde(default)]
     pub microphone_activity: AudioSourceActivity,
     #[serde(default)]
@@ -112,6 +120,8 @@ pub struct SessionSnapshot {
     pub presentation: Option<PresentationStatus>,
     #[serde(default)]
     pub cloud_speech_active: bool,
+    #[serde(default)]
+    pub cloud_speech_revoked: bool,
 }
 
 pub type AnswerGenerationId = [u8; 16];
@@ -120,12 +130,29 @@ pub type AnswerGenerationId = [u8; 16];
 pub struct AnswerControls {
     pub stop: Option<AnswerGenerationId>,
     pub retry: Option<AnswerRetry>,
+    #[serde(default)]
+    pub displayed: Option<AnswerGenerationId>,
+    #[serde(default)]
+    pub frozen: bool,
+    #[serde(default)]
+    pub new_answer_available: bool,
+    #[serde(default)]
+    pub can_detail: bool,
 }
 
 impl AnswerControls {
     fn is_empty(&self) -> bool {
-        self.stop.is_none() && self.retry.is_none()
+        self.stop.is_none() && self.retry.is_none() && self.displayed.is_none()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerEdit {
+    Freeze,
+    Unfreeze,
+    Clear,
+    Detailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +163,24 @@ pub enum AnswerRetry {
 }
 
 impl SessionSnapshot {
+    pub fn source_action(&self, source: MeetingAudioSource) -> Option<MeetingAudioAction> {
+        if self.system_paused || self.cloud_speech_revoked || self.active_session_id().is_none() {
+            return None;
+        }
+        let activity = match source {
+            MeetingAudioSource::Microphone => self.microphone_activity,
+            MeetingAudioSource::SystemAudio => self.system_audio_activity,
+        };
+        match activity {
+            AudioSourceActivity::Off
+            | AudioSourceActivity::Starting
+            | AudioSourceActivity::Unavailable => None,
+            AudioSourceActivity::Paused => Some(MeetingAudioAction::ResumeSource(source)),
+            _ if self.status == "Paused" => None,
+            _ => Some(MeetingAudioAction::PauseSource(source)),
+        }
+    }
+
     pub fn active_session_id(&self) -> Option<&str> {
         self.diagnostics_session_id
             .as_deref()
@@ -159,6 +204,8 @@ impl SessionSnapshot {
 pub enum MeetingAudioAction {
     Pause,
     Resume,
+    PauseSource(MeetingAudioSource),
+    ResumeSource(MeetingAudioSource),
     RevokeCloudSpeech,
 }
 
@@ -169,7 +216,10 @@ impl MeetingAudioAction {
                 snapshot.status.as_str(),
                 "Preparing" | "Running" | "Recovering"
             ),
-            Self::Resume => snapshot.status == "Paused",
+            Self::Resume => snapshot.status == "Paused" && !snapshot.cloud_speech_revoked,
+            Self::PauseSource(source) | Self::ResumeSource(source) => {
+                snapshot.source_action(source) == Some(self)
+            }
             Self::RevokeCloudSpeech => {
                 snapshot.cloud_speech_active
                     && matches!(
@@ -197,7 +247,24 @@ pub struct TranscriptLine {
     pub source: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TranscriptTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<TranscriptSceneIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptTiming {
+    pub source: MeetingAudioSource,
+    pub start_seconds: u64,
+    pub detail: TranscriptDetail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptDetail {
+    Interim,
+    Final,
+    Gap { end_seconds: u64, lost_tenths: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +398,7 @@ impl std::fmt::Debug for MeetingStartContext {
 pub struct MeetingStart {
     pub request_id: MeetingStartId,
     pub preparation: MeetingPreparation,
+    pub transcription_only: bool,
     #[serde(default)]
     pub context: MeetingStartContext,
 }
@@ -434,9 +502,23 @@ impl DisplayShareRecovery {
     }
 }
 
+/// A navigation request never approves a frame or publishes an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingShortcut {
+    ToggleCompact,
+    ScreenContext,
+    Presentation,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelCommand {
+    MeetingShortcut {
+        revision: u64,
+        session_id: String,
+        shortcut: MeetingShortcut,
+    },
     Show {
         revision: u64,
         snapshot: PanelSnapshot,
@@ -451,6 +533,10 @@ pub enum PanelCommand {
         text_size_percent: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compact_placement: Option<PanelGeometry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expanded_placement: Option<PanelGeometry>,
+        #[serde(default)]
+        position_locked: bool,
         probe_passive: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preparation: Option<MeetingPreparation>,
@@ -502,6 +588,7 @@ pub enum PanelCommand {
     HintShortcutStatus(HintShortcutState),
     HintShortcutResult(Result<(), HintShortcutError>),
     PanelOpacityResult(Result<f64, PanelOpacityError>),
+    PositionLockResult(Result<bool, ()>),
     TextSizeResult(Result<u8, TextSizeError>),
     AnswerLanguageResult {
         request_id: u64,
@@ -542,8 +629,15 @@ pub enum PanelEvent {
         snapshot: PanelSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_compact_drag: Option<PanelGeometry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed_expanded_drag: Option<PanelGeometry>,
     },
     MovedCompactPanel(PanelGeometry),
+    MovedExpandedPanel(PanelGeometry),
+    SetPositionLock {
+        revision: u64,
+        locked: bool,
+    },
     PrepareDisplayShare {
         revision: u64,
     },
@@ -591,10 +685,16 @@ pub enum PanelEvent {
         selected: WhisperLanguage,
     },
     SaveMeetingContext(MeetingContextSave),
+    EditAnswer {
+        revision: u64,
+        generation: AnswerGenerationId,
+        edit: AnswerEdit,
+    },
     MeetingAudio {
         revision: u64,
         session_id: String,
         action: MeetingAudioAction,
+        power_revision: u64,
     },
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
@@ -685,6 +785,9 @@ pub enum SessionCommand {
     Initialize {
         revision: u64,
         display_share_active: bool,
+        transcription_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_revision: Option<[u8; 32]>,
         cloud_speech: Option<CloudSpeechStart>,
         #[serde(default)]
         context: MeetingStartContext,
@@ -726,15 +829,29 @@ pub enum SessionCommand {
     RetryAnswer {
         generation: AnswerGenerationId,
     },
-    TogglePause,
+    EditAnswer {
+        generation: AnswerGenerationId,
+        edit: AnswerEdit,
+    },
+    TogglePause {
+        power_revision: u64,
+    },
     TogglePauseIf {
         was_paused: bool,
+        power_revision: u64,
     },
-    ToggleMicrophone,
-    ToggleSystemAudio,
+    ToggleSourceIf {
+        source: MeetingAudioSource,
+        was_paused: bool,
+        power_revision: u64,
+    },
+    ToggleMicrophone {
+        power_revision: u64,
+    },
+    ToggleSystemAudio {
+        power_revision: u64,
+    },
     RetryAudioSource(AudioSourceRetry),
-    ClearAnswer,
-    TogglePin,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -801,6 +918,49 @@ pub fn write_message(writer: &mut impl Write, value: &impl Serialize) -> io::Res
 mod tests {
     use super::*;
     use freely_storage::ApiAnswerProvider;
+
+    #[test]
+    fn source_actions_follow_capture_state_and_refuse_stale_approvals() {
+        use MeetingAudioSource::{Microphone, SystemAudio};
+        let mut session = SessionSnapshot {
+            status: "Running".into(),
+            diagnostics_session_id: Some("meeting".into()),
+            microphone_activity: AudioSourceActivity::Waiting,
+            system_audio_activity: AudioSourceActivity::Paused,
+            ..Default::default()
+        };
+        let pause = session.source_action(Microphone).unwrap();
+        let resume = session.source_action(SystemAudio).unwrap();
+        assert_eq!(pause, MeetingAudioAction::PauseSource(Microphone));
+        assert_eq!(resume, MeetingAudioAction::ResumeSource(SystemAudio));
+        session.microphone_activity = AudioSourceActivity::High;
+        assert_eq!(pause.session_id(&session), Some("meeting"));
+        session.microphone_activity = AudioSourceActivity::Paused;
+        session.status = "Paused".into();
+        assert!(pause.session_id(&session).is_none());
+        assert_eq!(resume.session_id(&session), Some("meeting"));
+        session.system_paused = true;
+        assert!(resume.session_id(&session).is_none());
+        assert!(session.source_action(Microphone).is_none());
+        session.system_paused = false;
+        session.cloud_speech_revoked = true;
+        assert!(MeetingAudioAction::Resume.session_id(&session).is_none());
+        assert!(resume.session_id(&session).is_none());
+        assert!(session.source_action(Microphone).is_none());
+        session.cloud_speech_revoked = false;
+        session.status = "Recovering".into();
+        for activity in [
+            AudioSourceActivity::Starting,
+            AudioSourceActivity::Unavailable,
+            AudioSourceActivity::Off,
+        ] {
+            session.system_audio_activity = activity;
+            assert!(session.source_action(SystemAudio).is_none());
+            assert!(resume.session_id(&session).is_none());
+        }
+        session.status = "Stopping".into();
+        assert!(session.source_action(Microphone).is_none());
+    }
 
     #[test]
     fn malformed_message_does_not_report_received_text() {
@@ -893,6 +1053,7 @@ mod tests {
         let start = MeetingStart {
             request_id: [1; 16],
             preparation: selection,
+            transcription_only: true,
             context: MeetingStartContext {
                 notes: "Личные заметки\nдля встречи".into(),
                 pinned_facts: "Meeting-local marker".into(),
@@ -914,6 +1075,8 @@ mod tests {
             &SessionCommand::Initialize {
                 revision: 7,
                 display_share_active: false,
+                settings_revision: Some([8; 32]),
+                transcription_only: start.transcription_only,
                 cloud_speech: None,
                 context: start.context.clone(),
                 plan: None,
@@ -922,7 +1085,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             read_message::<SessionCommand>(&mut wire.as_slice()).unwrap(),
-            Some(SessionCommand::Initialize { context, plan: None, .. }) if context == start.context
+            Some(SessionCommand::Initialize { context, settings_revision, transcription_only: true, plan: None, .. })
+                if context == start.context && settings_revision == Some([8; 32])
         ));
     }
 
@@ -942,6 +1106,8 @@ mod tests {
             &SessionCommand::Initialize {
                 revision: 7,
                 display_share_active: false,
+                settings_revision: Some(scope.revision),
+                transcription_only: false,
                 cloud_speech: None,
                 context: MeetingStartContext::default(),
                 plan: Some(scope.clone()),

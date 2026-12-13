@@ -193,9 +193,11 @@ impl LocalAnswerConnection {
         };
         let mut seen = HashSet::with_capacity(ids.len().min(MAX_MODELS));
         if ids.len() > MAX_MODELS
-            || ids
-                .iter()
-                .any(|id| !valid_local_model_id(id) || !seen.insert(id))
+            || ids.iter().any(|id| {
+                !valid_local_model_id(id)
+                    || credential.as_deref().is_some_and(|key| id.contains(key))
+                    || !seen.insert(id)
+            })
         {
             return Err(LocalAnswerError::MalformedResponse);
         }
@@ -358,6 +360,16 @@ impl LocalAnswerProvider {
 }
 
 impl LlmProviding for LocalAnswerProvider {
+    fn input_token_limit(&self, detailed: bool) -> usize {
+        let config = &self.configuration;
+        let output = if detailed {
+            config.detailed_output_tokens
+        } else {
+            config.normal_output_tokens
+        };
+        chat_completions::input_token_limit(config.context_limit, output)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -400,7 +412,7 @@ async fn generate(
         ChatWire::Loopback,
         http,
         output,
-        None,
+        credential.as_deref(),
         None,
         cold_start_window,
     )

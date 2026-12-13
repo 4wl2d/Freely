@@ -2,7 +2,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::credentials::CredentialStoring;
+use crate::credentials::{CredentialFilter, CredentialStoring};
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::responses_http::{load_api_key, parse_retry_after};
 use crate::sse::SseParser;
@@ -327,11 +327,13 @@ impl Connection {
         output.check_cancelled()?;
         budget.acquire()?;
         let http = self
-            .request(Method::POST, url, key)
+            .request(Method::POST, url, key.clone())
             .header(header::ACCEPT, "text/event-stream")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body);
-        let result = receive_events(http, output).await;
+        let key =
+            std::str::from_utf8(key.as_bytes()).map_err(|_| GeminiError::MissingCredential)?;
+        let result = receive_events(http, output, key).await;
         if let Err(LlmError::Gemini(GeminiError::RateLimited { retry_after })) = &result {
             budget.backoff(retry_after.unwrap_or(2.0));
         }
@@ -349,7 +351,11 @@ fn model_id(name: &str) -> Option<&str> {
     .then_some(id)
 }
 
-async fn receive_events(http: RequestBuilder, output: &RequestOutput) -> Result<(), LlmError> {
+async fn receive_events(
+    http: RequestBuilder,
+    output: &RequestOutput,
+    key: &str,
+) -> Result<(), LlmError> {
     let first_deadline = Instant::now() + FIRST_OUTPUT_TIMEOUT;
     let mut response = timeout_at(first_deadline, http.send())
         .await
@@ -361,6 +367,7 @@ async fn receive_events(http: RequestBuilder, output: &RequestOutput) -> Result<
     }
     let mut framer = SseParser::default();
     let mut decoder = stream::GeminiStream::default();
+    let mut secret = CredentialFilter::new(key);
     let mut visible = false;
     let mut remaining = MAX_WIRE_BYTES;
     loop {
@@ -386,7 +393,10 @@ async fn receive_events(http: RequestBuilder, output: &RequestOutput) -> Result<
                 .append_byte(byte)
                 .map_err(|_| GeminiError::MalformedStream)?
             {
-                for event in decoder.decode(frame)? {
+                for event in secret
+                    .filter(decoder.decode(frame)?)
+                    .map_err(|_| GeminiError::MalformedStream)?
+                {
                     if let LlmEvent::TextDelta(text) = &event {
                         visible |= !text.trim().is_empty();
                     }
@@ -397,7 +407,10 @@ async fn receive_events(http: RequestBuilder, output: &RequestOutput) -> Result<
     }
     output.check_cancelled()?;
     framer.finish().map_err(|_| GeminiError::MalformedStream)?;
-    for event in decoder.finish()? {
+    for event in secret
+        .filter(decoder.finish()?)
+        .map_err(|_| GeminiError::MalformedStream)?
+    {
         output.emit(event)?;
     }
     Ok(())

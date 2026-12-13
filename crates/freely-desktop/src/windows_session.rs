@@ -2,6 +2,8 @@
 
 mod power;
 
+pub use power::CaptureAdmission;
+
 use crate::chatgpt_plan::DesktopChatGptSession;
 use crate::scene_trace;
 use crate::windows_screen_context::automatic::OwnedAutomaticCapture;
@@ -93,7 +95,10 @@ impl MeetingAnswers {
         }
     }
 
-    pub fn custom(settings: &CustomAnswerSettings) -> Result<Self> {
+    pub fn custom(
+        settings: &CustomAnswerSettings,
+        ai: &freely_storage::AiPreferences,
+    ) -> Result<Self> {
         let credential = desktop_custom_answer_credential_store(&settings.endpoint);
         let connection = if settings.endpoint.auth.credential_id().is_some() {
             let key = credential
@@ -107,7 +112,7 @@ impl MeetingAnswers {
             CustomAnswerConnection::new(&settings.endpoint, None)?
         };
         let budget = Arc::default();
-        let provider = connection.answer_provider(settings, Arc::clone(&budget))?;
+        let provider = connection.meeting_provider(settings, Arc::clone(&budget), ai)?;
         Ok(Self::Custom { provider, budget })
     }
 
@@ -154,6 +159,10 @@ struct LocalSpeech {
 }
 
 impl Meeting {
+    pub fn prepare_capture() -> Result<CaptureAdmission> {
+        power::prepare()
+    }
+
     pub fn start(
         capture: Arc<dyn AudioCaptureBackend>,
         engine: Arc<dyn SpeechEngine>,
@@ -162,7 +171,26 @@ impl Meeting {
         context: MeetingContext,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
-        let power_epoch = power::prepare()?;
+        Self::start_prepared(
+            Self::prepare_capture()?,
+            capture,
+            engine,
+            preferences,
+            answers,
+            context,
+            runtime,
+        )
+    }
+
+    pub fn start_prepared(
+        admission: CaptureAdmission,
+        capture: Arc<dyn AudioCaptureBackend>,
+        engine: Arc<dyn SpeechEngine>,
+        preferences: AppPreferences,
+        answers: MeetingAnswers,
+        context: MeetingContext,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<Arc<Self>> {
         let worker = Arc::new(SingleModelWorker::new(engine.clone()));
         let cancel_startup = Arc::<AtomicBool>::default();
         let warmup = Arc::new(OnceCell::new());
@@ -199,6 +227,7 @@ impl Meeting {
         let (coordinator, screen, transcription_only) =
             Self::make_coordinator(capture, transcriber, answers);
         let _runtime = runtime.enter();
+        admission.check()?;
         coordinator.start(
             preferences,
             context.notes,
@@ -206,7 +235,7 @@ impl Meeting {
             transcription_only,
             false,
         );
-        let observer = power::Observer::start(power_epoch, Arc::clone(&coordinator), runtime);
+        let observer = power::Observer::start(admission, Arc::clone(&coordinator), runtime);
         Ok(Arc::new(Self {
             coordinator,
             screen,
@@ -226,13 +255,33 @@ impl Meeting {
         context: MeetingContext,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
-        let power_epoch = power::prepare()?;
+        Self::start_cloud_prepared(
+            Self::prepare_capture()?,
+            capture,
+            preferences,
+            answers,
+            grant,
+            context,
+            runtime,
+        )
+    }
+
+    pub fn start_cloud_prepared(
+        admission: CaptureAdmission,
+        capture: Arc<dyn AudioCaptureBackend>,
+        preferences: AppPreferences,
+        answers: MeetingAnswers,
+        grant: CloudSpeechGrant,
+        context: MeetingContext,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<Arc<Self>> {
         let transcriber: TranscriberFactory = Arc::new(|_, _, _| {
             Box::pin(async { Err("Local speech is unavailable in this cloud meeting.".into()) })
         });
         let (coordinator, screen, transcription_only) =
             Self::make_coordinator(capture, transcriber, answers);
         let _runtime = runtime.enter();
+        admission.check()?;
         anyhow::ensure!(
             coordinator.start_with_cloud_speech(
                 preferences,
@@ -244,7 +293,7 @@ impl Meeting {
             ),
             "Cloud audio approval is no longer active."
         );
-        let observer = power::Observer::start(power_epoch, Arc::clone(&coordinator), runtime);
+        let observer = power::Observer::start(admission, Arc::clone(&coordinator), runtime);
         Ok(Arc::new(Self {
             coordinator,
             screen,
@@ -523,20 +572,44 @@ impl Meeting {
         runtime: &tokio::runtime::Handle,
         was_paused: bool,
         requested_at: Option<u64>,
+        interruption_revision: u64,
     ) {
         if was_paused && !requested_at.is_some_and(|stamp| self.power.resume_allowed(stamp)) {
             return;
         }
         let _runtime = runtime.enter();
-        self.coordinator.pause_or_resume_if(was_paused);
+        self.coordinator
+            .pause_or_resume_if_current(was_paused, interruption_revision);
     }
 
-    pub fn resume_failed_source(&self, source: AudioSource, runtime: &tokio::runtime::Handle) {
+    pub fn pause_or_resume_source(
+        &self,
+        source: AudioSource,
+        was_paused: bool,
+        requested_at: Option<u64>,
+        interruption_revision: u64,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        if was_paused && !requested_at.is_some_and(|stamp| self.power.resume_allowed(stamp)) {
+            return;
+        }
+        let _runtime = runtime.enter();
+        self.coordinator
+            .toggle_source_if_current(source, was_paused, interruption_revision);
+    }
+
+    pub fn resume_failed_source(
+        &self,
+        source: AudioSource,
+        interruption_revision: u64,
+        runtime: &tokio::runtime::Handle,
+    ) {
         if !self.power.ready() {
             return;
         }
         let _runtime = runtime.enter();
-        self.coordinator.resume_failed_source(source);
+        self.coordinator
+            .resume_failed_source_if_current(source, interruption_revision);
     }
 
     pub fn revoke_cloud_speech(&self, runtime: &tokio::runtime::Handle) -> bool {
@@ -579,8 +652,20 @@ impl Meeting {
         self.coordinator.stop_answer(generation);
     }
 
+    pub fn edit_answer(
+        &self,
+        generation: GenerationId,
+        edit: freely_app::AnswerEdit,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        if !self.power.ready() {
+            return;
+        }
+        let _runtime = runtime.enter();
+        self.coordinator.edit_displayed_answer(generation, edit);
+    }
+
     pub async fn stop(self: Arc<Self>) -> Result<()> {
-        self.power.stop();
         let benchmark_session = scene_trace::enabled()
             .then(|| self.coordinator.slices.session_status.borrow().session_id)
             .flatten();
@@ -589,6 +674,8 @@ impl Meeting {
             speech.worker.clone()
         });
         self.coordinator.stop().await;
+        // Revoke audio and close native sources before joining the WTS watcher.
+        self.power.stop();
         if let Some(worker) = worker {
             tokio::task::spawn_blocking(move || worker.shutdown())
                 .await

@@ -1237,6 +1237,90 @@ fn repeated_long_session_compaction_stays_bounded_without_retriggering_history()
 }
 
 #[test]
+fn selected_partial_survives_confirmation_but_not_retraction_or_material_revision() {
+    for change in ["extend", "confirm", "retract", "correct"] {
+        let epoch = SessionEpoch::new(1);
+        let mut engine = ConversationEngine::default();
+        engine.begin(SessionId::new(), epoch, false);
+        let mut partial = seg("The deadline is Wednesday");
+        partial.finality = TranscriptFinality::Partial;
+        engine.apply(TranscriptEvent::Insert(partial.clone()), epoch, 2.0);
+        let (context, id) = engine
+            .context_for_generation(
+                QuestionState::manual("What is the deadline?"),
+                &ContextConfiguration::default(),
+            )
+            .unwrap();
+        assert!(context.user_context.contains("Wednesday"));
+        partial.revision += 1;
+        let event = match change {
+            "extend" => {
+                partial.text.push_str(" at noon");
+                TranscriptEvent::Update(partial)
+            }
+            "confirm" => {
+                partial.finality = TranscriptFinality::Final;
+                partial.text.push('.');
+                TranscriptEvent::Finalize(partial)
+            }
+            "correct" => {
+                partial.text = "The deadline is Thursday".into();
+                TranscriptEvent::Update(partial)
+            }
+            _ => TranscriptEvent::Retract {
+                id: partial.id,
+                source: partial.source,
+                stream_epoch: partial.stream_epoch,
+                sequence: Some(partial.sequence),
+                revision: partial.revision,
+            },
+        };
+        let update = engine.apply(event, epoch, 2.3);
+        let current = matches!(change, "extend" | "confirm");
+        assert_eq!(update.invalidated_context_id, (!current).then_some(id));
+        assert_eq!(engine.generation_context_is_current(id), current);
+    }
+}
+
+#[test]
+fn background_summary_skips_unchanged_speech_and_an_oversized_first_segment() {
+    for first in ["Brief opening".to_string(), "x".repeat(8_001)] {
+        let mut engine =
+            ConversationEngine::new(TranscriptLimits::new(600.0, 5, 2 * 1024 * 1024, 128));
+        let epoch = SessionEpoch::new(1);
+        engine.begin(SessionId::new(), epoch, false);
+        engine.apply(TranscriptEvent::Insert(seg(&first)), epoch, 2.5);
+        for index in 2..=4 {
+            let mut statement = seg(&format!("Decision {index}"));
+            statement.sequence = index;
+            statement.start_time = (index * 3) as f64;
+            statement.end_time = statement.start_time + 1.0;
+            engine.apply(
+                TranscriptEvent::Insert(statement),
+                epoch,
+                (index * 3 + 2) as f64,
+            );
+        }
+        let request = engine.prepare_summary(45.0).expect("eligible decisions");
+        assert!(request.text.contains("Decision 4"));
+        assert!(request.text.len() <= 8_000);
+        assert_eq!(
+            request.references.len(),
+            if first.len() > 8_000 { 3 } else { 4 }
+        );
+        assert!(engine.commit_summary(&request, "Decisions recorded", vec![], vec![], 46.0));
+        assert!(engine.prepare_summary(347.0).is_none());
+        let mut next = seg("Additional decision");
+        next.sequence = 5;
+        next.start_time = 350.0;
+        next.end_time = 351.0;
+        engine.apply(TranscriptEvent::Insert(next), epoch, 352.0);
+        let latest = engine.prepare_summary(382.0).expect("new speech");
+        assert!(latest.text.contains("Additional decision"));
+    }
+}
+
+#[test]
 fn summary_commit_fences_revision_race_and_stop() {
     let mut engine = ConversationEngine::new(TranscriptLimits::new(600.0, 8, 2 * 1024 * 1024, 128));
     let epoch = SessionEpoch::new(1);

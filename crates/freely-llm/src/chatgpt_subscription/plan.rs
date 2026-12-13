@@ -153,7 +153,14 @@ struct PlanOutput {
 
 impl ResponsesOutputGate for PlanOutput {
     fn upload_admission(&self) -> Option<UploadAdmission> {
-        self.upload.clone()
+        // The HTTP client may poll the body after the generation future has
+        // stopped polling. Check both owners again for every outgoing chunk.
+        let approval = self.approval.clone();
+        let upload = self.upload.clone();
+        Some(Arc::new(move || {
+            upload.as_ref().is_none_or(|admitted| admitted())
+                && approval.active(&mut approval.grant.lock()).is_ok()
+        }))
     }
 
     fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError> {
@@ -338,6 +345,30 @@ mod tests {
             original.remount_approval(&other, grant("exact-model")),
             Err(ChatGptPlanError::Account(ChatGptAuthError::InvalidIdentity))
         ));
+    }
+
+    #[test]
+    fn plan_withdrawal_stops_pending_upload_even_if_the_relay_is_still_active() {
+        let approval = Arc::new(PlanApproval::new(
+            "fixture-token".into(),
+            Instant::now() + Duration::from_secs(60),
+        ));
+        let check_upload = |upload| {
+            PlanOutput {
+                approval: approval.clone(),
+                upload,
+            }
+            .upload_admission()
+            .unwrap()
+        };
+        let relayed = check_upload(Some(Arc::new(|| true)));
+        assert!(relayed());
+        assert!(!check_upload(Some(Arc::new(|| false)))());
+        let direct = check_upload(None);
+        assert!(direct());
+        approval.withdraw();
+        assert!(!relayed());
+        assert!(!direct());
     }
 
     #[tokio::test]

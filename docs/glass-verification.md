@@ -1,5 +1,7 @@
 # Graphite glass and Actions verification — 2026-09-09
 
+These results cover the Swift preview preserved at `5e324d2`. The [GPUI implementation](freely-1.0.0-parity.md) has separate acceptance checks.
+
 This ledger covers the graphite glass / Raycast-style Actions update on top of the existing unified-panel working tree. The [earlier redesign ledger](redesign-verification.md) retains its own results. Receiver acceptance remains separate.
 
 ## Implementation

@@ -1,8 +1,5 @@
 use freely_audio::StreamingSpeechSource;
-use freely_core::{
-    AudioDiscontinuity, DiscontinuityCause, SegmentId, TranscriptEvent, TranscriptFinality,
-    TranscriptSegment,
-};
+use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::Deserialize;
 use std::{
@@ -186,6 +183,11 @@ pub(super) struct Results {
     acknowledged: VecDeque<String>,
 }
 
+pub(super) enum Response {
+    Events(Vec<TranscriptEvent>),
+    SessionExpired,
+}
+
 impl Results {
     pub(super) fn new(source: StreamingSpeechSource, origin: f64) -> Self {
         Self {
@@ -204,9 +206,23 @@ impl Results {
         text: &str,
         clock: &mut AudioClock,
         next_sequence: &mut u64,
-    ) -> Result<Vec<TranscriptEvent>, CloudSpeechError> {
+    ) -> Result<Response, CloudSpeechError> {
         let event: ServerEvent =
             serde_json::from_str(text).map_err(|_| CloudSpeechError::Protocol)?;
+        if matches!(&event, ServerEvent::Error { error } if error.code.as_deref() == Some("session_expired"))
+        {
+            return Ok(Response::SessionExpired);
+        }
+        self.apply(event, clock, next_sequence)
+            .map(Response::Events)
+    }
+
+    fn apply(
+        &mut self,
+        event: ServerEvent,
+        clock: &mut AudioClock,
+        next_sequence: &mut u64,
+    ) -> Result<Vec<TranscriptEvent>, CloudSpeechError> {
         match event {
             ServerEvent::Committed {
                 event_id,
@@ -264,6 +280,31 @@ impl Results {
 
     pub(super) fn pending_commits(&self) -> usize {
         self.acknowledged.len()
+    }
+
+    pub(super) fn expire(&mut self, clock: &AudioClock) -> Vec<TranscriptEvent> {
+        // A later acknowledged item may already be complete, waiting only
+        // for a preceding item that can no longer finish on this socket.
+        let mut events = Vec::new();
+        while let Some(id) = self.acknowledged.pop_front() {
+            events.extend(self.finish(&id));
+        }
+        events.extend(self.retract());
+        // Unacknowledged items have no trusted audio assignment. Mark those
+        // commits and the current open turn as one unfinished tail.
+        let start = clock
+            .awaiting_ack
+            .front()
+            .map(|range| range.start)
+            .unwrap_or(clock.turn_start);
+        if start < clock.sent_samples {
+            events.push(crate::decoding_gap(
+                self.source,
+                capture_time(self.origin, start),
+                capture_time(self.origin, clock.sent_samples),
+            ));
+        }
+        events
     }
 
     #[cfg(test)]
@@ -491,17 +532,14 @@ impl Results {
                 .map(TranscriptEvent::Finalize)
                 .into_iter()
                 .collect(),
-            Some(Terminal::Unintelligible) => item
+            Some(Terminal::Unintelligible) | None => item
                 .retraction(self.source)
                 .into_iter()
-                .chain(std::iter::once(TranscriptEvent::Gap(AudioDiscontinuity {
-                    source: self.source.source,
-                    stream_epoch: self.source.stream_epoch,
-                    start_time: capture_time(self.origin, start),
-                    end_time: capture_time(self.origin, end),
-                    cause: DiscontinuityCause::DecodingFailure,
-                    lost_duration: None,
-                })))
+                .chain(std::iter::once(crate::decoding_gap(
+                    self.source,
+                    capture_time(self.origin, start),
+                    capture_time(self.origin, end),
+                )))
                 .collect(),
             _ => item.retraction(self.source).into_iter().collect(),
         }
@@ -555,7 +593,7 @@ fn emit_partial(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freely_core::{AudioSource, SourceEpoch};
+    use freely_core::{AudioSource, DiscontinuityCause, SourceEpoch};
     use serde_json::{json, Value};
 
     const ORIGIN: f64 = 2.0;
@@ -584,8 +622,13 @@ mod tests {
         }
 
         fn receive(&mut self, event: Value) -> Result<Vec<TranscriptEvent>, CloudSpeechError> {
-            self.results
-                .receive(&event.to_string(), &mut self.clock, &mut self.sequence)
+            match self
+                .results
+                .receive(&event.to_string(), &mut self.clock, &mut self.sequence)?
+            {
+                Response::Events(events) => Ok(events),
+                Response::SessionExpired => panic!("unexpected session expiry"),
+            }
         }
 
         fn commit(&mut self, end: u64) {
@@ -607,6 +650,28 @@ mod tests {
 
     fn ack(item: &str, previous: Option<&str>) -> Value {
         json!({"type": "input_audio_buffer.committed", "item_id": item, "previous_item_id": previous})
+    }
+
+    #[test]
+    fn expired_audio_excludes_published_finals_but_includes_pending_turns() {
+        let mut fixture = Fixture::new();
+        fixture.commit(24_000);
+        fixture.receive(ack("a", None)).unwrap();
+        fixture.receive(final_text("a", "Finished.")).unwrap();
+        assert!(fixture.results.expire(&fixture.clock).is_empty());
+        fixture.commit(48_000);
+        fixture.commit(72_000);
+        fixture.clock.sent_samples = 84_000;
+        fixture.receive(ack("b", Some("a"))).unwrap();
+        let events = fixture.results.expire(&fixture.clock);
+        let [TranscriptEvent::Gap(acknowledged), TranscriptEvent::Gap(tail)] = events.as_slice()
+        else {
+            panic!("expected gaps for the unfinished commit and unacknowledged tail");
+        };
+        assert_eq!(acknowledged.start_time, ORIGIN + 1.0);
+        assert_eq!(acknowledged.end_time, ORIGIN + 2.0);
+        assert_eq!(tail.start_time, acknowledged.end_time);
+        assert_eq!(tail.end_time, ORIGIN + 3.5);
     }
 
     #[test]

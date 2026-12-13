@@ -5,9 +5,11 @@ use crate::local_answers::{Action as LocalAnswerAction, Finished as LocalAnswerF
 use crate::model::{
     ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelPreparation, ModelState,
 };
-use crate::native::meeting_accessibility::{MeetingAudioControl, MeetingAudioRetryControl};
+use crate::native::meeting_accessibility::{
+    AnswerControl, MeetingAudioControl, MeetingAudioRetryControl,
+};
 use crate::native::{InstructionsHost, NativePanel};
-use crate::placement::{CompactPlacement, ScreenChangeWatch};
+use crate::placement::{PanelPlacement, ScreenChangeWatch};
 use crate::preparation::Preparation;
 use crate::settings_window::{
     AnswerSettingsEditor, SettingsScope, SettingsSection, SettingsWindow, SharingPreparation,
@@ -30,16 +32,19 @@ use crate::view::{
 };
 use crate::welcome::{self, SetupPage};
 use anyhow::{bail, ensure, Context as _};
+use freely_desktop::answer_actions::AnswerAction;
 use freely_desktop::macos_diagnostics;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
 use freely_diag::DiagnosticValue;
-use freely_mac_host::protocol::DiagnosticsReply;
 use freely_mac_host::protocol::{
     read_message, write_message, AnswerRetry, HintShortcutState, MeetingContextSettings,
     MeetingLanguage, MeetingPreparation, MeetingStart, PanelCommand, PanelEvent, PanelSnapshot,
     PassiveFocusReport, Route, ScreenContextRequest, SessionSnapshot, ShellAction,
     TranscriptExport, TranscriptExportError,
+};
+use freely_mac_host::protocol::{
+    AnswerEdit, AnswerGenerationId, DiagnosticsReply, MeetingShortcut,
 };
 use freely_platform_mac::panel::{
     frontmost_app_pid, is_current_app_active, set_accessory_activation_policy, PassiveFocusWatch,
@@ -99,24 +104,40 @@ const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
 ];
 
 pub enum Message {
+    Actions(freely_desktop::action_menu::Input),
+    CopyDisplayedAnswer,
+    FocusReading,
+    SelectAllReading,
+    CopySelection(Option<Uuid>),
+    SetPositionLock(bool),
+    OpenSettingsSection(SettingsSection),
     Command(PanelCommand),
     RefreshAppearance,
     Action(ShellAction),
+    DisplayedAnswer(AnswerAction, AnswerGenerationId),
     SelectRoute(Route),
+    FocusPanelControl {
+        backwards: bool,
+    },
+    FocusProviderField(crate::native::provider_fields::Field),
+    JumpToLatest,
     SetCompactMeeting(bool),
-    CompactDragStarted([f64; 2]),
-    PollCompactDrag(u64),
+    PanelDragStarted {
+        origin: [f64; 2],
+        compact: bool,
+    },
+    PollPanelDrag(u64),
     DisplaysChanged,
     ConfirmEnd,
     MeetingAudio(MeetingAudioControl),
     RetryMeetingAudio(MeetingAudioRetryControl),
     ScreenContext(ScreenPickerAction),
     Presentation(PresentationPickerAction),
-    SubmitDraft,
+    SubmitDraft(Option<Uuid>, Option<String>),
     Welcome(welcome::Action),
     RequestStartPrepared,
     StartPrepared(MeetingStart),
-    ChooseLocalSpeech(DesktopLocalSpeechModel),
+    SetupChoice(crate::preparation::SetupChoice),
     SetHintShortcut {
         expected: Option<ShortcutChord>,
         selected: Option<ShortcutChord>,
@@ -134,6 +155,7 @@ pub enum Message {
     ConfigureSpeechFromSettings(WindowId),
     ChooseSettingsSpeechLanguage(WindowId, freely_mac_host::protocol::WhisperLanguage),
     OpenAnswerEditorFromSettings(WindowId, AnswerSettingsEditor),
+    EditAnswerOption(WindowId, Uuid, freely_desktop::answer_preferences::Action),
     ChooseAnswerLanguage(AnswerLanguageControl),
     ChooseNextWhisperLanguage(WhisperLanguageControl),
     PrepareDisplayShare(WindowId),
@@ -142,6 +164,11 @@ pub enum Message {
     ChooseTextSize(u8),
     MeetingContext(MeetingContextAction),
     SettingsMeetingContext(WindowId, MeetingContextAction),
+    ProfileImported(
+        WindowId,
+        Uuid,
+        Result<Option<String>, freely_storage::PreferencesError>,
+    ),
     ModelControl(ModelControl),
     ModelProgress(Arc<()>, ModelInstallProgress),
     ModelFinished(Arc<()>, ModelState),
@@ -187,6 +214,8 @@ struct InitialPanel {
     panel_opacity: Option<f64>,
     text_size_percent: u8,
     compact_placement: Option<PanelGeometry>,
+    expanded_placement: Option<PanelGeometry>,
+    position_locked: bool,
     passive_probe: Option<PassiveProbe>,
 }
 
@@ -202,6 +231,8 @@ pub fn run() -> anyhow::Result<()> {
         panel_opacity,
         text_size_percent,
         compact_placement,
+        expanded_placement,
+        position_locked,
         probe_passive,
         preparation,
         answer_language,
@@ -240,6 +271,8 @@ pub fn run() -> anyhow::Result<()> {
         panel_opacity,
         text_size_percent,
         compact_placement,
+        expanded_placement,
+        position_locked,
         passive_probe: probe_passive.then(PassiveProbe::start),
     };
     let (send, messages) = mpsc::unbounded_channel();
@@ -311,7 +344,8 @@ async fn serve(
         .map(|(choices, page)| Preparation::new(choices, initial.local_speech, page, model_view));
     let _display_options = DisplayOptionsWatch::start(send.clone());
     let _display_changes = desktop.then(|| ScreenChangeWatch::start(send.clone()));
-    let mut placement = CompactPlacement::new(mtm, initial.compact_placement);
+    let mut placement =
+        PanelPlacement::new(mtm, initial.compact_placement, initial.expanded_placement);
     let (window, panel, _window_appearance) = autoreleasepool(|_| -> anyhow::Result<_> {
         let window = cx.update(|cx| {
             let mut normal_size = size(px(WIDTH), px(HEIGHT));
@@ -373,7 +407,11 @@ async fn serve(
         let watch_send = send.clone();
         let window_appearance = window.update(cx, |view, window, cx| {
             view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
+            view.provider_fields = panel.provider_fields.clone();
+            panel.set_question_session(view.question_session(), view.session.transcription_only);
             view.panel_opacity.saved = initial.panel_opacity;
+            view.position_locked = initial.position_locked;
+            panel.set_position_locked(initial.position_locked);
             view.text_size.saved = initial.text_size_percent;
             apply_text_size(window, &panel, initial.text_size_percent);
             panel.question.restore(
@@ -390,9 +428,11 @@ async fn serve(
         let compact = window.update(cx, |view, _, _| view.compact_meeting)?;
         if compact {
             panel.resize_meeting(true, initial.text_size_percent);
-            placement.restore(&panel.window);
         } else {
             panel.set_editor_visible(!desktop || initial.session_running);
+        }
+        if desktop {
+            placement.restore(&panel.window, compact);
         }
         panel.show()?;
         Ok((window, panel, window_appearance))
@@ -427,7 +467,147 @@ async fn serve(
         {
             continue;
         }
+        let message = match message {
+            Message::Command(PanelCommand::MeetingShortcut {
+                revision,
+                session_id,
+                shortcut,
+            }) => {
+                if !desktop
+                    || revision != initial.revision
+                    || !session_running
+                    || !panel.window.isVisible()
+                    || settings.is_some()
+                    || panel.actions_open()
+                    || panel.question.editor.hasMarkedText()
+                {
+                    continue;
+                }
+                let Some(compact) = window.update(cx, |view, _, _| {
+                    (view.session.active_session_id() == Some(session_id.as_str())
+                        && view.can_collapse_meeting()
+                        && match shortcut {
+                            MeetingShortcut::ToggleCompact => true,
+                            MeetingShortcut::ScreenContext => {
+                                view.screen_context_route().is_some()
+                                    && !view.screen_picker.has_automatic()
+                            }
+                            MeetingShortcut::Presentation => view.presentation_status().is_some(),
+                        })
+                    .then_some(view.compact_meeting)
+                })?
+                else {
+                    continue;
+                };
+                if shortcut == MeetingShortcut::ToggleCompact {
+                    Message::SetCompactMeeting(!compact)
+                } else {
+                    // Navigate through the same approval UI as the Actions menu.
+                    set_meeting_compact(cx, window, &panel, &mut placement, false)?;
+                    if shortcut == MeetingShortcut::ScreenContext {
+                        Message::ScreenContext(ScreenPickerAction::Open)
+                    } else {
+                        Message::Presentation(PresentationPickerAction::Open)
+                    }
+                }
+            }
+            other => other,
+        };
+        if panel.actions_open()
+            && !matches!(
+                &message,
+                Message::Actions(_)
+                    | Message::ModelProgress(_, _)
+                    | Message::ModelFinished(_, _)
+                    | Message::UpdateChecked(_, _)
+                    | Message::RefreshAppearance
+                    | Message::DisplaysChanged
+                    | Message::Command(PanelCommand::Session { .. })
+                    | Message::Command(PanelCommand::HintShortcutStatus(_))
+                    | Message::PollPanelDrag(_)
+            )
+        {
+            window.update(cx, |view, _, cx| {
+                view.dismiss_actions(&panel, false);
+                cx.notify();
+            })?;
+        }
         match message {
+            Message::Actions(input) => {
+                if desktop && panel.window.isVisible() && settings.is_none() {
+                    if matches!(input, freely_desktop::action_menu::Input::Toggle)
+                        && session_running
+                    {
+                        set_meeting_compact(cx, window, &panel, &mut placement, false)?;
+                    }
+                    window.update(cx, |view, _, cx| {
+                        view.handle_actions(input, &panel);
+                        cx.notify();
+                    })?;
+                }
+            }
+            Message::SetPositionLock(locked) => {
+                if desktop
+                    && panel.window.isVisible()
+                    && settings.is_none()
+                    && window.update(cx, |view, _, cx| {
+                        if !view.can_show_actions()
+                            || view.position_saving
+                            || view.position_locked == locked
+                        {
+                            return false;
+                        }
+                        view.position_saving = true;
+                        view.position_error = false;
+                        cx.notify();
+                        true
+                    })?
+                {
+                    if locked {
+                        publish_placement(placement.finish_placement(&panel.window))?;
+                    }
+                    publish(&PanelEvent::SetPositionLock {
+                        revision: initial.revision,
+                        locked,
+                    })?;
+                }
+            }
+            Message::Command(PanelCommand::PositionLockResult(result)) => {
+                window.update(cx, |view, _, cx| {
+                    view.position_saving = false;
+                    view.position_error = result.is_err();
+                    if let Ok(locked) = result {
+                        view.position_locked = locked;
+                        panel.set_position_locked(locked);
+                    }
+                    cx.notify();
+                })?;
+            }
+            Message::FocusReading => {
+                if session_running && panel.window.isVisible() && settings.is_none() {
+                    panel.focus_reading();
+                }
+            }
+            Message::SelectAllReading => {
+                window.update(cx, |view, _, cx| {
+                    view.select_all_reading();
+                    cx.notify();
+                })?;
+            }
+            Message::CopySelection(expected) => {
+                if session_running && panel.window.isVisible() && settings.is_none() {
+                    window.update(cx, |view, _, cx| view.copy_selection(expected, cx))?;
+                }
+            }
+            Message::CopyDisplayedAnswer => {
+                if session_running && panel.window.isVisible() && settings.is_none() {
+                    if let Some(control) =
+                        window.update(cx, |view, _, _| view.answer_control(AnswerAction::Copy))?
+                    {
+                        let _ = send.send(control.message());
+                    }
+                }
+            }
             Message::RefreshAppearance => {
                 window.update(cx, |view, _, cx| {
                     if appearance::refresh(&panel.window, mtm, view.panel_opacity.saved) {
@@ -463,6 +643,7 @@ async fn serve(
                 })?;
             }
             message @ (Message::SetAppearanceSettingsOpen(true)
+            | Message::OpenSettingsSection(_)
             | Message::OpenMeetingPrivacy
             | Message::OpenNextMeetingAnswerLanguage)
                 if desktop
@@ -496,6 +677,10 @@ async fn serve(
                         Ok(Some(opened)) => {
                             // A floating panel would cover a normal Settings window.
                             panel.window.orderOut(None);
+                            if let Message::OpenSettingsSection(section) = message {
+                                let _ =
+                                    send.send(Message::SelectSettingsSection(opened.id(), section));
+                            }
                             settings = Some(opened);
                         }
                         Ok(None) => {}
@@ -528,6 +713,7 @@ async fn serve(
                 }
             }
             Message::SetAppearanceSettingsOpen(_)
+            | Message::OpenSettingsSection(_)
             | Message::OpenMeetingPrivacy
             | Message::OpenNextMeetingAnswerLanguage => {}
             Message::SelectSettingsSection(id, section)
@@ -543,6 +729,14 @@ async fn serve(
                     {
                         return (false, false);
                     }
+                    let answer_options = (section == SettingsSection::AnswerModels
+                        && !session_running)
+                        .then(|| {
+                            crate::view::answer_models_settings::SavedOptions::load(
+                                &view.answer_route_selection(),
+                            )
+                        })
+                        .flatten();
                     if let Some(settings) = &mut view.settings {
                         if settings.id == id
                             && settings.scope.allows(section)
@@ -552,6 +746,7 @@ async fn serve(
                                 && section != SettingsSection::Privacy;
                             let section_changed = settings.section != section;
                             settings.section = section;
+                            settings.answer_options = answer_options;
                             if section_changed {
                                 view.renew_model_controls();
                                 view.answer_language.renew_controls();
@@ -643,6 +838,26 @@ async fn serve(
                 }
             }
             Message::OpenAnswerEditorFromSettings(_, _) => {}
+            Message::EditAnswerOption(id, revision, action) => {
+                if !session_running
+                    && settings
+                        .as_ref()
+                        .is_some_and(|settings| settings.id() == id && settings.is_visible())
+                {
+                    window.update(cx, |view, _, cx| {
+                        if view.can_edit_answer_models(id) {
+                            if let Some(settings) = &mut view.settings {
+                                if let Some(saved) = &settings.answer_options {
+                                    if saved.revision == revision {
+                                        settings.answer_options = saved.edit(action);
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                    })?;
+                }
+            }
             Message::ChooseAnswerLanguage(control)
                 if settings.as_ref().is_some_and(|settings| {
                     settings.id() == control.window && settings.is_visible()
@@ -886,7 +1101,7 @@ async fn serve(
             }
             Message::Command(PanelCommand::Hide { revision }) if revision >= initial.revision => {
                 close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
-                let completed_compact_drag = placement.finish_drag(&panel.window);
+                let completed_drag = placement.finish_placement(&panel.window);
                 ensure!(
                     export_dialog.cancel(),
                     "the save sheet remained visible during Hide"
@@ -914,6 +1129,10 @@ async fn serve(
                         }
                         let snapshot = PanelSnapshot {
                             route: view.route,
+                            transcription_only: view
+                                .preparation
+                                .as_ref()
+                                .is_some_and(|prep| prep.transcription_only),
                             scroll: view.scroll_offset(),
                             draft: panel.question.editor.string().to_string(),
                             selection: panel.question.selection(),
@@ -935,16 +1154,9 @@ async fn serve(
                 drop(status_item.take());
                 if awaiting_receipt {
                     // The exact receipt determines which credential can be removed.
-                    hidden_pending_receipt = Some((revision, snapshot, completed_compact_drag));
+                    hidden_pending_receipt = Some((revision, snapshot, completed_drag));
                 } else {
-                    return finish_hide(
-                        window,
-                        cx,
-                        panel,
-                        revision,
-                        snapshot,
-                        completed_compact_drag,
-                    );
+                    return finish_hide(window, cx, panel, revision, snapshot, completed_drag);
                 }
             }
             Message::Command(PanelCommand::FocusQuestion) if !desktop || session_running => {
@@ -984,28 +1196,55 @@ async fn serve(
                 change_route(cx, window, Route::Answer)?;
             }
             Message::SelectRoute(route) => change_route(cx, window, route)?,
+            Message::FocusProviderField(row) => {
+                if !session_running && panel.window.isKeyWindow() && settings.is_none() {
+                    window.update(cx, |view, _, cx| {
+                        if view.cloud_speech.open || view.custom_answers.open {
+                            view.provider_fields.focus(row);
+                            cx.notify();
+                        }
+                    })?;
+                }
+            }
+            Message::FocusPanelControl { backwards } => {
+                if panel.window.isVisible() && panel.window.isKeyWindow() && settings.is_none() {
+                    window.update(cx, |_, window, _| {
+                        if backwards {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    })?;
+                }
+            }
+            Message::JumpToLatest => {
+                window.update(cx, |view, _, cx| {
+                    if view.jump_to_latest() {
+                        cx.notify();
+                    }
+                })?;
+            }
             Message::SetCompactMeeting(compact)
                 if desktop && session_running && panel.window.isVisible() =>
             {
                 set_meeting_compact(cx, window, &panel, &mut placement, compact)?;
             }
             Message::SetCompactMeeting(_) => {}
-            Message::CompactDragStarted(origin) => {
-                if panel.window.isVisible()
-                    && window.update(cx, |view, _, _| view.compact_meeting)?
+            Message::PanelDragStarted { origin, compact } => {
+                if desktop
+                    && panel.window.isVisible()
+                    && window.update(cx, |view, _, _| {
+                        view.compact_meeting == compact && !view.position_locked
+                    })?
                 {
                     placement.drag_started(origin, cx, &send);
                 }
             }
-            Message::PollCompactDrag(revision) => {
-                if let Some(geometry) = placement.poll_drag(revision, &panel.window, cx, &send) {
-                    publish(&PanelEvent::MovedCompactPanel(geometry))?;
-                }
+            Message::PollPanelDrag(revision) => {
+                publish_placement(placement.poll_drag(revision, &panel.window, cx, &send))?;
             }
             Message::DisplaysChanged => {
-                let compact = panel.window.isVisible()
-                    && window.update(cx, |view, _, _| view.compact_meeting)?;
-                placement.displays_changed(compact.then_some(&*panel.window));
+                placement.displays_changed(panel.window.isVisible().then_some(&*panel.window));
             }
             request @ (Message::Command(PanelCommand::ConfirmEnd) | Message::ConfirmEnd) => {
                 if matches!(request, Message::ConfirmEnd)
@@ -1056,6 +1295,9 @@ async fn serve(
             Message::Command(PanelCommand::MeetingStarted(request_id)) => {
                 window.update(cx, |view, _, cx| {
                     view.meeting_context.capture_ready(request_id);
+                    if let Some(preparation) = view.preparation.as_mut() {
+                        preparation.capture_ready(request_id);
+                    }
                     cx.notify();
                 })?;
             }
@@ -1069,9 +1311,19 @@ async fn serve(
                 let meeting_ended = desktop && !running && session_running;
                 let mut language = None;
                 let (revoke, close_plans) = window.update(cx, |view, window, cx| {
-                    let route = snapshot.screen_context.as_ref().filter(|_| running);
+                    let route = snapshot
+                        .screen_context
+                        .as_ref()
+                        .filter(|_| running && !snapshot.transcription_only);
                     let revoke = view.screen_picker.update_route(route, window);
                     let transcript_expired = view.update_session(running, snapshot);
+                    panel.set_question_session(
+                        view.question_session(),
+                        running && view.session.transcription_only,
+                    );
+                    if panel.actions_open() && !view.actions_current() {
+                        view.dismiss_actions(&panel, false);
+                    }
                     if view.cancel_stale_diagnostics()
                         || (transcript_expired && !view.diagnostics_in_progress())
                     {
@@ -1187,8 +1439,12 @@ async fn serve(
                     if let Some(api) = view.api_answers.as_mut() {
                         if api.saved(result, &panel, language) {
                             if let Some((retired, durability_warning)) = retired {
-                                view.custom_answers
-                                    .replaced(retired.as_ref(), durability_warning);
+                                if view
+                                    .custom_answers
+                                    .replaced(retired.as_ref(), durability_warning)
+                                {
+                                    api.warn_about_retired_key();
+                                }
                             }
                             view.chatgpt_settings.clear_selected();
                             view.grok_build_settings.clear_selected();
@@ -1227,17 +1483,8 @@ async fn serve(
                     }
                     cx.notify();
                 })?;
-                if let Some((revision, snapshot, completed_compact_drag)) =
-                    hidden_pending_receipt.take()
-                {
-                    return finish_hide(
-                        window,
-                        cx,
-                        panel,
-                        revision,
-                        snapshot,
-                        completed_compact_drag,
-                    );
+                if let Some((revision, snapshot, completed_drag)) = hidden_pending_receipt.take() {
+                    return finish_hide(window, cx, panel, revision, snapshot, completed_drag);
                 }
             }
             Message::Command(PanelCommand::CloudSpeechSettingsResult(result)) => {
@@ -1287,8 +1534,12 @@ async fn serve(
                             retired_custom_answer,
                         } => {
                             view.grok_build_settings.clear_selected();
-                            view.custom_answers
-                                .replaced(retired_custom_answer.as_ref(), false);
+                            if view
+                                .custom_answers
+                                .replaced(retired_custom_answer.as_ref(), false)
+                            {
+                                view.chatgpt_settings.warn_about_retired_key();
+                            }
                             if let Some(local) = &mut view.local_answers {
                                 local.saved = None;
                             }
@@ -1415,11 +1666,7 @@ async fn serve(
                 })?;
             }
             Message::UpdateChecked(_, _) => {}
-            Message::Action(ShellAction::Ask { question }) if session_running => {
-                if !window.update(cx, |view, _, _| view.screen_picker.blocks_questions())? {
-                    ask(question)?;
-                }
-            }
+            // Question submissions must carry the session that owned the editor.
             Message::Action(ShellAction::Ask { .. }) => {}
             Message::Action(action @ ShellAction::QuickAction { .. }) => {
                 if window.update(cx, |view, _, _| view.can_quick_actions())? {
@@ -1431,6 +1678,43 @@ async fn serve(
                     publish(&PanelEvent::Action(action))?;
                 }
             }
+            Message::DisplayedAnswer(action, generation)
+                if session_running
+                    && settings.is_none()
+                    && panel.window.isVisible()
+                    && !panel
+                        .window
+                        .attachedSheet()
+                        .is_some_and(|sheet| sheet.isVisible()) =>
+            {
+                let edit = window.update(cx, |view, _, cx| {
+                    if view.answer_control(action)
+                        != Some(AnswerControl::Displayed(action, generation))
+                    {
+                        return None;
+                    }
+                    Some(match action {
+                        AnswerAction::Copy => {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                view.session.answer.clone(),
+                            ));
+                            return None;
+                        }
+                        AnswerAction::Freeze => AnswerEdit::Freeze,
+                        AnswerAction::Unfreeze => AnswerEdit::Unfreeze,
+                        AnswerAction::Clear => AnswerEdit::Clear,
+                        AnswerAction::Detailed => AnswerEdit::Detailed,
+                    })
+                })?;
+                if let Some(edit) = edit {
+                    publish(&PanelEvent::EditAnswer {
+                        revision: initial.revision,
+                        generation,
+                        edit,
+                    })?;
+                }
+            }
+            Message::DisplayedAnswer(_, _) => {}
             Message::Action(action @ ShellAction::RetryAnswer { generation }) => {
                 if window.update(cx, |view, _, _| {
                     view.can_retry_answer(AnswerRetry::Text(generation))
@@ -1485,7 +1769,7 @@ async fn serve(
                 let event = window.update(cx, |view, _, cx| {
                     if view.hint_shortcut.open
                         || view.plan_settings_open()
-                        || view.answer_settings_require_reload()
+                        || (!start.transcription_only && view.answer_settings_require_reload())
                         || view.meeting_context.blocks_start()
                         || view.custom_answers.open
                     {
@@ -1497,7 +1781,9 @@ async fn serve(
                     }
                     if prep.local_speech_busy()
                         || prep.choices != start.preparation
-                        || view.meeting_context.start_context() != &start.context
+                        || prep.transcription_only != start.transcription_only
+                        || (!start.transcription_only
+                            && view.meeting_context.start_context() != &start.context)
                     {
                         prep.submitting = false;
                         cx.notify();
@@ -1531,6 +1817,14 @@ async fn serve(
                 }
             }
             Message::SettingsMeetingContext(_, _) => {}
+            Message::ProfileImported(id, revision, result) => {
+                if let Some(settings) = settings
+                    .as_ref()
+                    .filter(|settings| !session_running && settings.id() == id)
+                {
+                    settings.profile_imported(cx, revision, result)?;
+                }
+            }
             Message::MeetingContext(action) if !session_running && settings.is_none() => {
                 let event = window.update(cx, |view, window, cx| {
                     if matches!(
@@ -1592,28 +1886,25 @@ async fn serve(
                     publish(&event)?;
                 }
             }
-            Message::ChooseLocalSpeech(selection) if !session_running => {
-                let accepted = window.update(cx, |view, _, cx| {
-                    if view.cloud_speech.saved.is_some()
-                        || view.cloud_speech.blocks_start()
-                        || view.plan_settings_open()
-                    {
-                        return false;
-                    }
-                    let accepted = view
-                        .preparation
-                        .as_mut()
-                        .is_some_and(|prep| prep.choose_local_speech(selection.clone()));
-                    if accepted {
-                        cx.notify();
-                    }
-                    accepted
+            Message::SetupChoice(choice)
+                if !session_running
+                    && match choice.origin {
+                        ModelControlOrigin::Preparation => panel.window.isVisible(),
+                        ModelControlOrigin::Settings(id) => settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.id() == id && settings.is_visible()),
+                    } =>
+            {
+                let selection = window.update(cx, |view, _, cx| {
+                    let selection = view.apply_setup_choice(choice);
+                    cx.notify();
+                    selection
                 })?;
-                if accepted {
+                if let Some(selection) = selection {
                     publish(&PanelEvent::SetLocalSpeechModel(selection))?;
                 }
             }
-            Message::ChooseLocalSpeech(_) => {}
+            Message::SetupChoice(_) => {}
             Message::ModelControl(control)
                 if !session_running
                     && match control.origin {
@@ -1859,6 +2150,7 @@ async fn serve(
                         revision: initial.revision,
                         session_id: control.session.to_string(),
                         action: control.action,
+                        power_revision: control.power_revision,
                     })?;
                 }
             }
@@ -1895,9 +2187,17 @@ async fn serve(
                     let language = prep.choices.interface_language;
                     let event = match action {
                         CloudSpeechAction::ConfirmStart => {
-                            let result = view
-                                .cloud_speech
-                                .confirm_start(&prep.choices, view.meeting_context.start_context());
+                            let empty = Default::default();
+                            let context = if prep.transcription_only {
+                                &empty
+                            } else {
+                                view.meeting_context.start_context()
+                            };
+                            let result = view.cloud_speech.confirm_start(
+                                &prep.choices,
+                                context,
+                                prep.transcription_only,
+                            );
                             prep.submitting = result.is_some();
                             if let Some(PanelEvent::StartWithCloudSpeech { start, .. }) = &result {
                                 view.meeting_context.notes_submitted(start.request_id);
@@ -2132,16 +2432,16 @@ async fn serve(
                     publish(&PanelEvent::Presentation(request))?;
                 }
             }
-            Message::SubmitDraft if session_running => {
+            Message::SubmitDraft(session, submitted)
+                if session_running && panel.window.isVisible() =>
+            {
                 if !panel.question.editor.hasMarkedText()
-                    && !window.update(cx, |view, _, _| {
-                        view.compact_meeting || view.screen_picker.blocks_questions()
-                    })?
+                    && window.update(cx, |view, _, _| view.can_submit_draft(session))?
                 {
-                    ask(panel.question.editor.string().to_string())?;
+                    ask(submitted.unwrap_or_else(|| panel.question.editor.string().to_string()))?;
                 }
             }
-            Message::SubmitDraft => {}
+            Message::SubmitDraft(..) => {}
             Message::ProbeFinished => probing = false,
             Message::ParentClosed => {
                 close_settings(&mut settings, cx, &export_dialog, initial.revision)?;
@@ -2250,20 +2550,38 @@ fn close_settings(
     Ok(false)
 }
 
+fn publish_placement(placement: Option<PanelGeometry>) -> anyhow::Result<()> {
+    if let Some(geometry) = placement {
+        let event = if geometry.expanded {
+            PanelEvent::MovedExpandedPanel(geometry)
+        } else {
+            PanelEvent::MovedCompactPanel(geometry)
+        };
+        publish(&event)?;
+    }
+    Ok(())
+}
+
 fn finish_hide(
     window: WindowHandle<PanelView>,
     cx: &mut AsyncApp,
     panel: NativePanel,
     revision: u64,
     snapshot: PanelSnapshot,
-    completed_compact_drag: Option<PanelGeometry>,
+    completed_drag: Option<PanelGeometry>,
 ) -> anyhow::Result<()> {
     drop(panel);
     window.update(cx, |_, window, _| window.remove_window())?;
+    let (completed_compact_drag, completed_expanded_drag) = if snapshot.compact {
+        (completed_drag, None)
+    } else {
+        (None, completed_drag)
+    };
     publish(&PanelEvent::Hidden {
         revision,
         snapshot,
         completed_compact_drag,
+        completed_expanded_drag,
     })?;
     Ok(())
 }
@@ -2279,7 +2597,7 @@ fn set_meeting_compact(
     cx: &mut AsyncApp,
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
-    placement: &mut CompactPlacement,
+    placement: &mut PanelPlacement,
     compact: bool,
 ) -> anyhow::Result<()> {
     if compact && panel.question.editor.hasMarkedText() {
@@ -2294,15 +2612,9 @@ fn set_meeting_compact(
         Some((view.text_size.saved, view.session_running && !compact))
     })?;
     if let Some((percent, editor_visible)) = resize {
-        if !compact {
-            if let Some(geometry) = placement.finish_drag(&panel.window) {
-                publish(&PanelEvent::MovedCompactPanel(geometry))?;
-            }
-        }
+        publish_placement(placement.finish_placement(&panel.window))?;
         panel.resize_meeting(compact, percent);
-        if compact {
-            placement.restore(&panel.window);
-        }
+        placement.restore(&panel.window, compact);
         panel.set_editor_visible(editor_visible);
     }
     Ok(())
@@ -2442,7 +2754,11 @@ fn change_route(
     let revoke = window.update(cx, |view, window, cx| {
         view.presentation_picker.close();
         let revoke = view.screen_picker.close_picker(window);
-        view.select_route(route);
+        view.select_route(if view.session.transcription_only {
+            Route::Transcript
+        } else {
+            route
+        });
         cx.notify();
         revoke
     })?;
@@ -2461,8 +2777,11 @@ fn focus_question(
     cx: &mut AsyncApp,
     window: WindowHandle<PanelView>,
     panel: &NativePanel,
-    placement: &mut CompactPlacement,
+    placement: &mut PanelPlacement,
 ) -> anyhow::Result<()> {
+    if window.update(cx, |view, _, _| view.session.transcription_only)? {
+        return Ok(());
+    }
     set_meeting_compact(cx, window, panel, placement, false)?;
     let revoke = window.update(cx, |view, window, cx| {
         let revoke = if matches!(view.route, Route::Transcript) {

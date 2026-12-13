@@ -4,7 +4,7 @@ use freely_stt::tdt::MAX_MODEL_SAMPLES;
 use freely_stt::whisper_cpp::{normalize_whisper_language, WhisperCppEngine};
 #[cfg(feature = "whisper-local")]
 use freely_stt::whisper_models::{whisper_models, WhisperModel};
-use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
 use parking_lot::Mutex;
 use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
@@ -26,6 +26,9 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const PCM_CHUNK_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(4);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+// A full PCM request crosses the socket in many chunks. Give it up to
+// half the two-second capture queue, charged against the decode deadline.
+const PCM_TRANSFER_TIMEOUT: Duration = Duration::from_secs(1);
 const CANCEL_GRACE: Duration = Duration::from_millis(32);
 
 struct WorkerLimits {
@@ -98,6 +101,7 @@ const CANCEL: u8 = 3;
 const TRANSCRIPT: u8 = 4;
 const CANCELLED: u8 = 5;
 const FAILED: u8 = 6;
+const DECODE_PARTIAL: u8 = 7;
 const HEADER_LEN: usize = 13;
 
 struct Frame {
@@ -119,11 +123,15 @@ fn invalid_protocol() -> io::Error {
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("local speech worker deadline elapsed")]
+struct WorkerDeadlineElapsed;
+
 fn check_deadline(deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "local speech worker deadline elapsed",
+            WorkerDeadlineElapsed,
         ));
     }
     Ok(())
@@ -240,10 +248,15 @@ fn send_pcm(
     stream: &mut UnixStream,
     id: u64,
     samples: &[f32],
+    intent: SpeechDecodeIntent,
     deadline: Instant,
     aborted: &impl Fn() -> bool,
 ) -> io::Result<()> {
-    let header = make_header(DECODE, id, size_of_val(samples))?;
+    let kind = match intent {
+        SpeechDecodeIntent::Partial => DECODE_PARTIAL,
+        SpeechDecodeIntent::Final => DECODE,
+    };
+    let header = make_header(kind, id, size_of_val(samples))?;
     write_checked(stream, &header, deadline, aborted)?;
     let mut bytes = [0; PCM_CHUNK_BYTES];
     for chunk in samples.chunks(PCM_CHUNK_BYTES / size_of::<f32>()) {
@@ -280,6 +293,7 @@ struct WorkerProcess {
     limits: &'static WorkerLimits,
 }
 
+#[derive(Debug)]
 enum DecodeIpcError {
     WriteRequest(io::Error),
     ReadResponse(io::Error),
@@ -303,9 +317,16 @@ impl DecodeIpcError {
         )
     }
 
-    fn into_stt_error(self) -> SttError {
+    fn into_stt_error(self, worker_reaped: bool) -> SttError {
         if self.is_disconnected() {
             SttError::WorkerDisconnected
+        } else if worker_reaped
+            && self
+                .error()
+                .get_ref()
+                .is_some_and(|cause| cause.is::<WorkerDeadlineElapsed>())
+        {
+            SttError::WorkerTimedOut
         } else {
             SttError::InferenceFailed(self.error().to_string())
         }
@@ -383,22 +404,25 @@ impl WorkerProcess {
     fn decode(
         &mut self,
         samples: &[f32],
+        intent: SpeechDecodeIntent,
         cancelled: impl Fn() -> bool,
     ) -> Result<Result<SpeechHypothesis, SttError>, DecodeIpcError> {
         let id = self.next_id;
         self.next_id = id
             .checked_add(1)
             .ok_or_else(|| DecodeIpcError::WriteRequest(invalid_protocol()))?;
+        let started = Instant::now();
         send_pcm(
             &mut self.stream,
             id,
             samples,
-            Instant::now() + WRITE_TIMEOUT,
+            intent,
+            started + PCM_TRANSFER_TIMEOUT,
             &cancelled,
         )
         .map_err(DecodeIpcError::WriteRequest)?;
 
-        let decode_deadline = Instant::now() + self.limits.decode_timeout;
+        let decode_deadline = started + self.limits.decode_timeout;
         let mut cancel_deadline = None;
         let reply = receive_frame(&mut self.stream, MAX_RESPONSE_BYTES, |stream| {
             if cancelled() && cancel_deadline.is_none() {
@@ -433,16 +457,21 @@ impl WorkerProcess {
             Ok(result)
         })
     }
+
+    fn stop(&mut self) -> bool {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.child.kill();
+        // A new decoder may only recover from a deadline after the old child is reaped.
+        self.child.wait().is_ok()
+    }
 }
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            // Reap our own child after SIGKILL before acknowledging unload.
-            let _ = self.child.wait();
-        }
+        self.stop();
     }
 }
 
@@ -578,9 +607,10 @@ impl MacSpeechProcessEngine {
         self.unloads.load(Ordering::Acquire) != 0
     }
 
-    fn remove_worker(&self, worker: &mut Option<WorkerProcess>) {
-        drop(worker.take());
+    fn remove_worker(&self, worker: &mut Option<WorkerProcess>) -> bool {
+        let reaped = worker.take().is_some_and(|mut worker| worker.stop());
         self.pid.store(0, Ordering::Release);
+        reaped
     }
 
     fn ensure_worker(
@@ -668,6 +698,15 @@ impl SpeechEngine for MacSpeechProcessEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         let cancelled = || cancel.load(Ordering::Acquire) || self.unloading();
         if cancelled() {
             return Err(SttError::Cancelled);
@@ -688,18 +727,18 @@ impl SpeechEngine for MacSpeechProcessEngine {
             ));
         }
         let mut worker = self.worker.lock();
-        self.ensure_worker(&mut worker, &cancelled)?;
+        self.ensure_worker(&mut worker, cancelled)?;
         if cancelled() {
             return Err(SttError::Cancelled);
         }
         let active = worker.as_mut().ok_or(SttError::NotLoaded)?;
-        match active.decode(samples, cancelled) {
+        match active.decode(samples, intent, cancelled) {
             Ok(_) if cancelled() => Err(SttError::Cancelled),
             Ok(result) => result,
             Err(error) => {
-                // Sample the child before Drop can send its own termination signal.
+                // Sample the child before cleanup can send its own termination signal.
                 let observed_status = active.child.try_wait();
-                self.remove_worker(&mut worker);
+                let reaped = self.remove_worker(&mut worker);
                 if cancelled() {
                     self.incidents.lock().cancelled_ipc += 1;
                     Err(SttError::Cancelled)
@@ -707,7 +746,7 @@ impl SpeechEngine for MacSpeechProcessEngine {
                     let mut incidents = self.incidents.lock();
                     incidents.record_decode_ipc(&error);
                     incidents.record_worker_status(observed_status);
-                    Err(error.into_stt_error())
+                    Err(error.into_stt_error(reaped))
                 }
             }
         }
@@ -717,6 +756,7 @@ impl SpeechEngine for MacSpeechProcessEngine {
 struct Job {
     id: u64,
     samples: Vec<f32>,
+    intent: SpeechDecodeIntent,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -732,7 +772,9 @@ fn read_requests(
     loop {
         let header = receive_header(&mut stream, max_samples * size_of::<f32>(), &mut |_| Ok(()))?;
         match header.kind {
-            DECODE if header.id > last_id && header.length != 0 && header.length % 4 == 0 => {
+            DECODE | DECODE_PARTIAL
+                if header.id > last_id && header.length != 0 && header.length % 4 == 0 =>
+            {
                 if active.lock().is_some() {
                     return Err(invalid_protocol());
                 }
@@ -744,6 +786,11 @@ fn read_requests(
                     .try_send(Job {
                         id: header.id,
                         samples,
+                        intent: if header.kind == DECODE_PARTIAL {
+                            SpeechDecodeIntent::Partial
+                        } else {
+                            SpeechDecodeIntent::Final
+                        },
                         cancelled,
                     })
                     .map_err(|_| invalid_protocol())?;
@@ -800,7 +847,7 @@ fn serve(
             let inference = if job.cancelled.load(Ordering::Acquire) {
                 Err(SttError::Cancelled)
             } else {
-                engine.transcribe(&job.samples, &job.cancelled)
+                engine.transcribe_with_intent(&job.samples, &job.cancelled, job.intent)
             };
             let cancelled = job.cancelled.load(Ordering::Acquire);
             *active.lock() = None;
@@ -936,19 +983,32 @@ mod tests {
     #[test]
     fn ipc_disconnects_are_typed_separately_from_deadline_and_corrupt_frames() {
         assert!(matches!(
-            DecodeIpcError::WriteRequest(io::ErrorKind::BrokenPipe.into()).into_stt_error(),
+            DecodeIpcError::WriteRequest(io::ErrorKind::BrokenPipe.into()).into_stt_error(false),
             SttError::WorkerDisconnected
         ));
         assert!(matches!(
-            DecodeIpcError::ReadResponse(io::ErrorKind::UnexpectedEof.into()).into_stt_error(),
+            DecodeIpcError::ReadResponse(io::ErrorKind::UnexpectedEof.into()).into_stt_error(false),
             SttError::WorkerDisconnected
         ));
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
             assert!(matches!(
-                DecodeIpcError::ReadResponse(kind.into()).into_stt_error(),
+                DecodeIpcError::ReadResponse(kind.into()).into_stt_error(true),
                 SttError::InferenceFailed(_)
             ));
         }
+        let deadline = || check_deadline(Instant::now()).unwrap_err();
+        assert!(matches!(
+            DecodeIpcError::ReadResponse(deadline()).into_stt_error(false),
+            SttError::InferenceFailed(_)
+        ));
+        assert!(matches!(
+            DecodeIpcError::WriteRequest(deadline()).into_stt_error(true),
+            SttError::WorkerTimedOut
+        ));
+        assert!(matches!(
+            DecodeIpcError::WriteRequest(deadline()).into_stt_error(false),
+            SttError::InferenceFailed(_)
+        ));
     }
 
     enum TestEngine {
@@ -969,6 +1029,19 @@ mod tests {
 
         fn backend_name(&self) -> &'static str {
             "test"
+        }
+
+        fn transcribe_with_intent(
+            &self,
+            samples: &[f32],
+            cancel: &AtomicBool,
+            intent: SpeechDecodeIntent,
+        ) -> Result<SpeechHypothesis, SttError> {
+            let mut result = self.transcribe(samples, cancel)?;
+            if intent == SpeechDecodeIntent::Partial {
+                result.text = "draft".into();
+            }
+            Ok(result)
         }
 
         fn transcribe(
@@ -1082,6 +1155,7 @@ mod tests {
             &mut parent,
             1,
             &vec![0.0; 30 * 16_000],
+            SpeechDecodeIntent::Final,
             Instant::now() + Duration::from_secs(2),
             &|| false,
         )
@@ -1118,6 +1192,12 @@ mod tests {
         engine.ensure_loaded().unwrap();
         let original_pid = engine.worker_pid().unwrap();
         let cancel = AtomicBool::new(false);
+        let draft = engine
+            .transcribe_with_intent(&[2.0], &cancel, SpeechDecodeIntent::Partial)
+            .unwrap();
+        assert_eq!(draft.text, "draft");
+        assert_eq!(engine.transcribe(&[2.0], &cancel).unwrap().text, "ready");
+        assert_eq!(engine.worker_pid(), Some(original_pid));
         assert!(matches!(
             engine.transcribe(&[1.0], &cancel),
             Err(SttError::WorkerDisconnected)
@@ -1135,6 +1215,92 @@ mod tests {
         engine.unload();
         assert_eq!(engine.worker_pid(), None);
         assert_worker_reaped(replacement_pid);
+    }
+
+    #[test]
+    fn brief_scheduling_stall_during_a_long_window_preserves_the_worker() {
+        let engine =
+            CoreMlProcessEngine::new(WORKER_FIXTURE_TEST, std::env::current_exe().unwrap());
+        engine.ensure_loaded().unwrap();
+        let pid = engine.worker_pid().unwrap();
+        let writes = AtomicUsize::new(0);
+        let reply = engine.worker.lock().as_mut().unwrap().decode(
+            &vec![0.25; MAX_MODEL_SAMPLES],
+            SpeechDecodeIntent::Partial,
+            || {
+                // Simulate descheduling between accepted PCM chunks. The peer
+                // is healthy and has already consumed the request header.
+                if writes.fetch_add(1, Ordering::Relaxed) == 2 {
+                    thread::sleep(Duration::from_millis(320));
+                }
+                false
+            },
+        );
+        assert_eq!(reply.unwrap().unwrap().text, "draft");
+        assert_eq!(engine.worker_pid(), Some(pid));
+        assert_eq!(
+            engine
+                .transcribe(&[2.0], &AtomicBool::new(false))
+                .unwrap()
+                .text,
+            "ready"
+        );
+        engine.unload();
+        assert_worker_reaped(pid);
+    }
+
+    #[test]
+    fn blocked_pcm_transfer_reaps_the_worker_and_allows_only_fresh_audio() {
+        let engine =
+            CoreMlProcessEngine::new(WORKER_FIXTURE_TEST, std::env::current_exe().unwrap());
+        engine.ensure_loaded().unwrap();
+        let original = engine.worker_pid().unwrap();
+        // Keep an unread socket open. The owned worker must still be retired
+        // before the pipeline can request a new one for the next window.
+        let (writer, _blocked_reader) = pair();
+        let _original_stream =
+            std::mem::replace(&mut engine.worker.lock().as_mut().unwrap().stream, writer);
+        let cancel = AtomicBool::new(false);
+        let result = engine.transcribe(&vec![0.5; MAX_MODEL_SAMPLES], &cancel);
+        assert!(
+            matches!(result, Err(SttError::WorkerTimedOut)),
+            "{result:?}"
+        );
+        assert_eq!(engine.incidents().request_write_timeouts, 1);
+        assert_worker_reaped(original);
+        assert_eq!(engine.worker_pid(), None);
+        assert_eq!(engine.transcribe(&[3.0], &cancel).unwrap().text, "ready");
+        let replacement = engine.worker_pid().unwrap();
+        assert_ne!(replacement, original);
+        engine.unload();
+        assert_worker_reaped(replacement);
+    }
+
+    #[test]
+    fn decode_deadline_reaps_the_child_before_recovering_on_fresh_audio() {
+        const EXPIRED: WorkerLimits = WorkerLimits {
+            decode_timeout: Duration::ZERO,
+            ..COREML_LIMITS
+        };
+        let engine =
+            CoreMlProcessEngine::new(WORKER_FIXTURE_TEST, std::env::current_exe().unwrap());
+        engine.ensure_loaded().unwrap();
+        let original = engine.worker_pid().unwrap();
+        engine.worker.lock().as_mut().unwrap().limits = &EXPIRED;
+        let cancel = AtomicBool::new(false);
+        let result = engine.transcribe(&[2.0], &cancel);
+        assert!(
+            matches!(result, Err(SttError::WorkerTimedOut)),
+            "{result:?}"
+        );
+        assert_eq!(engine.incidents().response_read_timeouts, 1);
+        assert_eq!(engine.worker_pid(), None);
+        assert_worker_reaped(original);
+        assert_eq!(engine.transcribe(&[3.0], &cancel).unwrap().text, "ready");
+        let replacement = engine.worker_pid().unwrap();
+        assert_ne!(replacement, original);
+        engine.unload();
+        assert_worker_reaped(replacement);
     }
 
     #[test]
@@ -1191,6 +1357,7 @@ mod tests {
                 &mut parent,
                 7,
                 &sending,
+                SpeechDecodeIntent::Final,
                 Instant::now() + Duration::from_secs(2),
                 &|| false,
             )

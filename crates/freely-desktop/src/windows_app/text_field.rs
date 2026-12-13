@@ -22,6 +22,7 @@ enum FieldKind {
     SpeechEndpoint,
     Question,
     Instructions,
+    Profile,
     MeetingNotes,
     PinnedFacts,
     Secret,
@@ -40,6 +41,7 @@ impl FieldKind {
             Self::SpeechEndpoint => 2048,
             Self::Question => MAX_QUESTION_BYTES,
             Self::Instructions => MeetingContextPreset::MAX_INSTRUCTIONS_BYTES,
+            Self::Profile => freely_storage::MAXIMUM_IMPORT_BYTES,
             Self::MeetingNotes | Self::PinnedFacts => MAX_CONTEXT_FIELD_BYTES,
             Self::Secret => MAX_SECRET_BYTES,
             Self::AwsIamCredentials => AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
@@ -64,6 +66,7 @@ impl FieldKind {
             self,
             Self::Question
                 | Self::Instructions
+                | Self::Profile
                 | Self::MeetingNotes
                 | Self::PinnedFacts
                 | Self::Answer
@@ -163,6 +166,12 @@ impl TextField {
         // so even a longer value from another client can be reviewed or reset.
         let mut field = Self::new(FieldKind::Instructions, String::new(), cx);
         field.value = value;
+        field
+    }
+
+    pub(super) fn profile(value: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self::new(FieldKind::Profile, String::new(), cx);
+        field.value = value.to_owned();
         field
     }
 
@@ -412,7 +421,14 @@ impl TextField {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         // Let the platform input handler own keys while it is composing text.
-        if self.composing() || modifiers.alt {
+        if self.composing() {
+            // Bubble handlers must not leave the editor while the IME owns these keys.
+            if matches!(key.key.as_str(), "escape" | "tab" | "[" | "х") {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if modifiers.alt {
             return;
         }
         if self.kind.is_secret()
@@ -725,6 +741,7 @@ impl Render for TextField {
                 FieldKind::SpeechEndpoint => "cloud-speech-endpoint",
                 FieldKind::Question => "meeting-question",
                 FieldKind::Instructions => "meeting-context-instructions",
+                FieldKind::Profile => "custom-profile-field",
                 FieldKind::MeetingNotes => "meeting-context-notes",
                 FieldKind::PinnedFacts => "meeting-context-pinned-facts",
                 FieldKind::Secret => "cloud-answer-key",
@@ -968,7 +985,7 @@ impl Element for FieldText {
         let rows = match self.0.read(cx).kind {
             FieldKind::Question => 4usize,
             FieldKind::MeetingNotes | FieldKind::PinnedFacts => 3,
-            FieldKind::Instructions | FieldKind::Answer => 6,
+            FieldKind::Instructions | FieldKind::Profile | FieldKind::Answer => 6,
             _ => 1,
         };
         style.size.height = (window.line_height() * rows).into();

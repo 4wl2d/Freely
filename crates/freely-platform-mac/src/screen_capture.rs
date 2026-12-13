@@ -23,7 +23,9 @@ use tokio::sync::oneshot;
 const NATIVE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_FRAME_EDGE: usize = 2_048;
 const MAX_FRAME_BYTES: usize = 4 * 1_024 * 1_024;
-const MIN_RESIZED_FRAME_EDGE: usize = 512;
+// Even a square, uncompressible RGBA preview fits the 256 KiB panel budget
+// at this size, including PNG and color profile overhead.
+const MIN_RESIZED_FRAME_EDGE: usize = 240;
 const MIN_CAPTURE_EDGE: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -83,14 +85,37 @@ pub struct ShareableScreenSource {
     pub height_points: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenCaptureSelection {
     pub id: ScreenSourceId,
     /// [x, y, width, height] in points from the top-left of the selected display.
     pub display_crop: Option<[i32; 4]>,
+    /// Required for stills after review, including when the crop still fits.
+    pub reviewed_geometry: Option<ScreenGeometry>,
+}
+
+/// Full native source before cropping, scaling or encoding the preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenGeometry {
+    pub width_points: f64,
+    pub height_points: f64,
+    pub point_pixel_scale: f64,
+}
+
+impl ScreenCaptureSelection {
+    fn check_geometry(&self, current: ScreenGeometry) -> Result<(), ScreenCaptureError> {
+        if self
+            .reviewed_geometry
+            .is_some_and(|reviewed| reviewed != current)
+        {
+            return Err(ScreenCaptureError::SourceUnavailable);
+        }
+        Ok(())
+    }
 }
 
 pub struct ScreenFrame {
+    pub source_geometry: ScreenGeometry,
     pub width: usize,
     pub height: usize,
     pub png: Vec<u8>,
@@ -161,7 +186,7 @@ pub async fn verify_screen_selection(
 pub async fn capture_still(
     selection: ScreenCaptureSelection,
 ) -> Result<ScreenFrame, ScreenCaptureError> {
-    capture_still_with_limit(selection, None).await
+    capture_still_bounded(selection, MAX_FRAME_BYTES).await
 }
 
 /// Keeps the selected pixels and crop, resizing that same image only if its PNG
@@ -170,13 +195,7 @@ pub async fn capture_still_bounded(
     selection: ScreenCaptureSelection,
     max_png_bytes: usize,
 ) -> Result<ScreenFrame, ScreenCaptureError> {
-    capture_still_with_limit(selection, Some(max_png_bytes.min(MAX_FRAME_BYTES))).await
-}
-
-async fn capture_still_with_limit(
-    selection: ScreenCaptureSelection,
-    resize_limit: Option<usize>,
-) -> Result<ScreenFrame, ScreenCaptureError> {
+    let resize_limit = max_png_bytes.min(MAX_FRAME_BYTES);
     let (send, receive) = oneshot::channel();
     let guard = CaptureAdmission::default();
     let retired = guard.retired.clone();
@@ -186,13 +205,13 @@ async fn capture_still_with_limit(
         }
         let configured = content.and_then(|content| prepare_capture(content, selection));
         match configured {
-            Ok((filter, configuration)) => {
+            Ok(prepared) => {
                 // Serialize the final native call with retirement of this request.
                 // No native object crosses back into the caller's async future.
                 let retired = retired.lock();
                 if !*retired && !send.is_closed() {
                     if screen_capture_authorized() {
-                        start_screenshot(&filter, &configuration, resize_limit, send);
+                        start_screenshot(&prepared, resize_limit, send);
                     } else {
                         let _ = send.send(Err(ScreenCaptureError::PermissionRequired));
                     }
@@ -257,12 +276,12 @@ pub(crate) fn request_shareable_content(
 }
 
 fn start_screenshot(
-    filter: &SCContentFilter,
-    configuration: &SCStreamConfiguration,
-    resize_limit: Option<usize>,
+    prepared: &PreparedCapture,
+    resize_limit: usize,
     send: oneshot::Sender<Result<ScreenFrame, ScreenCaptureError>>,
 ) {
     let send = Mutex::new(Some(send));
+    let geometry = prepared.geometry;
     let callback = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         let Some(send) = send.lock().take().filter(|send| !send.is_closed()) else {
             return;
@@ -273,14 +292,14 @@ fn start_screenshot(
             if !screen_capture_authorized() {
                 return Err(ScreenCaptureError::PermissionRequired);
             }
-            encode_frame(image, resize_limit)
+            encode_frame(image, resize_limit, geometry)
         });
         let _ = send.send(frame);
     });
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            filter,
-            configuration,
+            &prepared.filter,
+            &prepared.configuration,
             Some(&callback),
         );
     }
@@ -370,19 +389,20 @@ pub(crate) fn belongs_to_freely(owner: &SCRunningApplication) -> bool {
         if owner.processID() == std::process::id() as i32 {
             return true;
         }
-        let bundle = owner.bundleIdentifier().to_string();
-        matches!(
-            bundle.as_str(),
-            "local.freely.app" | "local.freely.rust-preview"
-        ) || bundle.starts_with("local.freely.app.")
-            || bundle.starts_with("local.freely.rust-preview.")
+        crate::is_freely_bundle(&owner.bundleIdentifier().to_string())
     }
+}
+
+pub(crate) struct PreparedCapture {
+    pub filter: Retained<SCContentFilter>,
+    pub configuration: Retained<SCStreamConfiguration>,
+    geometry: ScreenGeometry,
 }
 
 pub(crate) fn prepare_capture(
     content: &SCShareableContent,
     selection: ScreenCaptureSelection,
-) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), ScreenCaptureError> {
+) -> Result<PreparedCapture, ScreenCaptureError> {
     // All native objects are local to the callback. A window is matched by its
     // window number and owner, never replaced with another window or display.
     unsafe {
@@ -431,10 +451,16 @@ pub(crate) fn prepare_capture(
                 (filter, window.frame().size)
             }
         };
+        let geometry = ScreenGeometry {
+            width_points: source_size.width,
+            height_points: source_size.height,
+            point_pixel_scale: f64::from(filter.pointPixelScale()),
+        };
+        selection.check_geometry(geometry)?;
         let (region, width, height) = render_geometry(
             source_size,
             selection.display_crop,
-            f64::from(filter.pointPixelScale()),
+            geometry.point_pixel_scale,
         )?;
         let configuration = SCStreamConfiguration::new();
         if let Some(region) = region {
@@ -449,7 +475,11 @@ pub(crate) fn prepare_capture(
         configuration.setColorSpaceName(kCGColorSpaceSRGB);
         configuration.setIgnoreShadowsSingleWindow(true);
         configuration.setIncludeChildWindows(false);
-        Ok((filter, configuration))
+        Ok(PreparedCapture {
+            filter,
+            configuration,
+            geometry,
+        })
     }
 }
 
@@ -492,7 +522,8 @@ fn render_geometry(
 
 fn encode_frame(
     image: &CGImage,
-    resize_limit: Option<usize>,
+    byte_limit: usize,
+    geometry: ScreenGeometry,
 ) -> Result<ScreenFrame, ScreenCaptureError> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
@@ -500,23 +531,33 @@ fn encode_frame(
     if width == 0 || height == 0 || edge > MAX_FRAME_EDGE {
         return Err(ScreenCaptureError::FrameTooLarge);
     }
-    let byte_limit = resize_limit.unwrap_or(MAX_FRAME_BYTES);
-    if let Some(frame) = encode_png(image, width, height, byte_limit)? {
-        return Ok(frame);
-    }
-    if resize_limit.is_some() {
-        let mut target_edge = edge;
-        while target_edge > MIN_RESIZED_FRAME_EDGE {
-            target_edge = (target_edge * 3 / 4).max(MIN_RESIZED_FRAME_EDGE);
-            let target_width = (width * target_edge).div_ceil(edge);
-            let target_height = (height * target_edge).div_ceil(edge);
-            let resized = resize_image(image, target_width, target_height)?;
-            if let Some(frame) = encode_png(&resized, target_width, target_height, byte_limit)? {
-                return Ok(frame);
-            }
+    let opaque = matches!(
+        CGImage::alpha_info(Some(image)),
+        CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast
+    );
+    let mut target_edge = edge;
+    loop {
+        let target_width = (width * target_edge).div_ceil(edge);
+        let target_height = (height * target_edge).div_ceil(edge);
+        // Do not retain previous attempts' autoreleased bitmap or PNG data.
+        let encoded = autoreleasepool(|_| {
+            let rendered;
+            let input = if target_edge == edge && opaque {
+                image
+            } else {
+                rendered = opaque_image(image, target_width, target_height)?;
+                &rendered
+            };
+            encode_png(input, target_width, target_height, byte_limit, geometry)
+        })?;
+        if let Some(frame) = encoded {
+            return Ok(frame);
         }
+        if target_edge <= MIN_RESIZED_FRAME_EDGE {
+            return Err(ScreenCaptureError::FrameTooLarge);
+        }
+        target_edge = (target_edge * 3 / 4).max(MIN_RESIZED_FRAME_EDGE);
     }
-    Err(ScreenCaptureError::FrameTooLarge)
 }
 
 fn encode_png(
@@ -524,6 +565,7 @@ fn encode_png(
     width: usize,
     height: usize,
     byte_limit: usize,
+    source_geometry: ScreenGeometry,
 ) -> Result<Option<ScreenFrame>, ScreenCaptureError> {
     let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
     let data = unsafe {
@@ -537,13 +579,14 @@ fn encode_png(
         return Err(ScreenCaptureError::Encoding);
     }
     Ok(Some(ScreenFrame {
+        source_geometry,
         width,
         height,
         png: data.to_vec(),
     }))
 }
 
-fn resize_image(
+fn opaque_image(
     image: &CGImage,
     width: usize,
     height: usize,
@@ -559,22 +602,84 @@ fn resize_image(
             8,
             0,
             Some(&color_space),
-            CGImageAlphaInfo::PremultipliedLast.0,
+            CGImageAlphaInfo::NoneSkipLast.0,
         )
     }
     .ok_or(ScreenCaptureError::Encoding)?;
     CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
-    CGContext::draw_image(
-        Some(&context),
-        CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64)),
-        Some(image),
-    );
+    // Match Windows. Hidden RGB in transparent pixels must never reach the recipient.
+    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+    CGContext::set_rgb_fill_color(Some(&context), 0., 0., 0., 1.);
+    CGContext::fill_rect(Some(&context), bounds);
+    CGContext::draw_image(Some(&context), bounds, Some(image));
     CGBitmapContextCreateImage(Some(&context)).ok_or(ScreenCaptureError::Encoding)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGDataProvider};
+
+    fn rgba_image(width: usize, height: usize, rgba: &[u8]) -> CFRetained<CGImage> {
+        assert_eq!(rgba.len(), width * height * 4);
+        let data = CFData::from_bytes(rgba);
+        let provider = CGDataProvider::with_cf_data(Some(&data)).unwrap();
+        // The provider retains the complete, tightly packed RGBA rows.
+        unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).unwrap();
+            CGImage::new(
+                width,
+                height,
+                8,
+                32,
+                width * 4,
+                Some(&space),
+                CGBitmapInfo(CGImageAlphaInfo::Last.0),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn transparent_pixel_has_no_hidden_rgb_in_the_image_to_encode() {
+        let source = rgba_image(2, 1, &[255, 0, 0, 0, 255, 0, 0, 255]);
+        let opaque = opaque_image(&source, 2, 1).unwrap();
+        let provider = CGImage::data_provider(Some(&opaque)).unwrap();
+        let bytes = CGDataProvider::data(Some(&provider)).unwrap().to_vec();
+        assert_eq!(&bytes[..3], &[0, 0, 0]);
+        assert_eq!(&bytes[4..7], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn a_busy_square_source_fits_the_preview_budget_without_a_second_capture() {
+        // Opaque noise is deliberately difficult to compress.
+        let mut rgba = vec![255_u8; 512 * 512 * 4];
+        let mut seed = 7_u32;
+        for pixel in rgba.chunks_exact_mut(4) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            pixel[..3].copy_from_slice(&seed.to_le_bytes()[..3]);
+        }
+        let source = rgba_image(512, 512, &rgba);
+        let original = ScreenGeometry {
+            width_points: 256.,
+            height_points: 256.,
+            point_pixel_scale: 2.,
+        };
+        let limit = 256 * 1024;
+        let preview = encode_frame(&source, limit, original).unwrap();
+        assert_eq!(preview.source_geometry, original);
+        assert_eq!(preview.width, preview.height);
+        assert!(preview.width > 0 && preview.width < 512);
+        assert!(preview.png.len() <= limit);
+        assert_eq!(&preview.png[16..20], &(preview.width as u32).to_be_bytes());
+    }
 
     #[test]
     fn source_ids_round_trip_without_allowing_window_aliases() {
@@ -623,6 +728,40 @@ mod tests {
             assert_eq!(
                 render_geometry(display, Some(crop), 2.0),
                 Err(ScreenCaptureError::InvalidRegion)
+            );
+        }
+    }
+
+    #[test]
+    fn reviewed_crop_expires_on_source_resize_or_scale_change_even_if_it_still_fits() {
+        let original = ScreenGeometry {
+            width_points: 1280.,
+            height_points: 720.,
+            point_pixel_scale: 2.,
+        };
+        let selection = ScreenCaptureSelection {
+            id: ScreenSourceId::Display { display_id: 1 },
+            display_crop: Some([10, 20, 400, 300]),
+            reviewed_geometry: Some(original),
+        };
+        assert_eq!(selection.check_geometry(original), Ok(()));
+        for changed in [
+            ScreenGeometry {
+                width_points: 1920.,
+                ..original
+            },
+            ScreenGeometry {
+                height_points: 600.,
+                ..original
+            },
+            ScreenGeometry {
+                point_pixel_scale: 1.,
+                ..original
+            },
+        ] {
+            assert_eq!(
+                selection.check_geometry(changed),
+                Err(ScreenCaptureError::SourceUnavailable)
             );
         }
     }

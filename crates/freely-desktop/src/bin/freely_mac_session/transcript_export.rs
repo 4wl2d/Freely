@@ -1,14 +1,13 @@
 use freely_app::{AnswerSlice, AppStateSlices, TranscriptSlice};
-use freely_core::{
-    AudioDiscontinuity, AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality,
-    TranscriptSegment,
-};
+use freely_core::{AudioSource, GenerationId, MeetingPeriod, SessionPhase, TranscriptFinality};
 use freely_desktop::macos_export::ExportDestination;
+use freely_desktop::meeting_export::{format_summary, format_transcript, panel_entries, Entry};
 use freely_mac_host::protocol::{
-    ExportDocument, MeetingLanguage, SummaryExport, TranscriptExport, TranscriptExportError,
-    TranscriptExportFormat,
+    ExportDocument, MeetingAudioSource, MeetingLanguage, SummaryExport, TranscriptDetail,
+    TranscriptExport, TranscriptExportError, TranscriptExportFormat, TranscriptLine,
+    TranscriptSceneIdentity, TranscriptTiming,
 };
-use std::fmt::Write as _;
+use freely_storage::InterfaceLanguage;
 
 pub fn save(
     slices: &AppStateSlices,
@@ -27,20 +26,25 @@ pub fn save(
         return Err(TranscriptExportError::Unavailable);
     }
     let destination = ExportDestination::new(&export.destination, export.format.extension())?;
+    let language = match export.language {
+        MeetingLanguage::English => InterfaceLanguage::English,
+        MeetingLanguage::Russian => InterfaceLanguage::Russian,
+    };
+    let markdown = export.format == TranscriptExportFormat::Markdown;
     let text = match &export.document {
         ExportDocument::Transcript => {
             let transcript = slices.transcript.borrow().clone();
             if transcript.segments.is_empty() && transcript.gaps.is_empty() {
                 return Err(TranscriptExportError::Unavailable);
             }
-            format_transcript(&transcript, export.format, export.language)
+            format_transcript(&transcript, markdown, language)
         }
         ExportDocument::Summary { answer_id } => {
             let answer = slices.answer.borrow();
             let (period, text, _) = completed_summary(&answer)
                 .filter(|(_, _, id)| id.raw_value().to_string() == *answer_id)
                 .ok_or(TranscriptExportError::Unavailable)?;
-            format_summary(period, text, export.format, export.language)
+            format_summary(period, text, markdown, language)
         }
     };
     destination.write_utf8(&text)
@@ -61,147 +65,62 @@ pub(super) fn summary_target(answer: &AnswerSlice, session_id: &str) -> Option<S
     })
 }
 
-enum Entry<'a> {
-    Speech(&'a TranscriptSegment),
-    Gap(&'a AudioDiscontinuity),
-}
-
-impl Entry<'_> {
-    fn start(&self) -> f64 {
-        match self {
-            Self::Speech(segment) => segment.start_time,
-            Self::Gap(gap) => gap.start_time,
-        }
-    }
-}
-
-fn format_transcript(
+pub(super) fn panel_excerpt(
     transcript: &TranscriptSlice,
-    format: TranscriptExportFormat,
-    language: MeetingLanguage,
-) -> String {
-    let text = |english, russian| match language {
-        MeetingLanguage::English => english,
-        MeetingLanguage::Russian => russian,
-    };
-    let title = text("Retained meeting excerpt", "Сохранённый фрагмент встречи");
-    let note = if transcript.context_limited {
-        text(
-            "Older conversation may have been evicted.",
-            "Часть предыдущих реплик могла быть удалена.",
-        )
-    } else {
-        text(
-            "Excerpt from the currently retained transcript.",
-            "Фрагмент доступного транскрипта встречи.",
-        )
-    };
-    let prefix = match format {
-        TranscriptExportFormat::Text => "",
-        TranscriptExportFormat::Markdown => "    ",
-    };
-    let mut output = match format {
-        TranscriptExportFormat::Text => format!("{title}\n{note}\n\n"),
-        TranscriptExportFormat::Markdown => format!("# {title}\n\n{note}\n\n"),
-    };
-    let source_label = |source| match source {
-        AudioSource::LocalUser => text("Microphone", "Микрофон"),
-        AudioSource::SystemAudio => text("Meeting audio", "Звук встречи"),
-    };
-    let mut entries = transcript
-        .segments
-        .iter()
-        .map(Entry::Speech)
-        .chain(transcript.gaps.iter().map(Entry::Gap))
-        .collect::<Vec<_>>();
-    entries.sort_by(|a, b| a.start().total_cmp(&b.start()));
-    for entry in entries {
-        match entry {
-            Entry::Speech(segment) => {
-                let interim = if segment.finality == TranscriptFinality::Partial {
-                    text(" · Interim", " · Промежуточно")
-                } else {
-                    ""
-                };
-                writeln!(
-                    output,
-                    "{prefix}[{}] {}{interim}",
-                    time(segment.start_time),
-                    source_label(segment.source)
-                )
-                .unwrap();
-                append_literal_text(&mut output, &segment.text, format);
+    trace_scene: bool,
+) -> Vec<TranscriptLine> {
+    panel_entries(transcript)
+        .map(|entry| {
+            let start_seconds = entry.start() as u64;
+            let (source, text, detail, scene) = match entry {
+                Entry::Speech(segment) => (
+                    segment.source,
+                    super::limited(&segment.text, 1024).to_owned(),
+                    if segment.finality == TranscriptFinality::Partial {
+                        TranscriptDetail::Interim
+                    } else {
+                        TranscriptDetail::Final
+                    },
+                    trace_scene.then(|| TranscriptSceneIdentity {
+                        segment_id: segment.id.raw_value().to_string(),
+                        revision: segment.revision,
+                        final_text: segment.finality == TranscriptFinality::Final,
+                    }),
+                ),
+                Entry::Gap(gap) => (
+                    gap.source,
+                    String::new(),
+                    TranscriptDetail::Gap {
+                        end_seconds: gap.end_time as u64,
+                        lost_tenths: (gap.dropped_duration() * 10.0).round() as u64,
+                    },
+                    None,
+                ),
+            };
+            TranscriptLine {
+                source: source.label().into(),
+                text,
+                timing: Some(TranscriptTiming {
+                    source: match source {
+                        AudioSource::LocalUser => MeetingAudioSource::Microphone,
+                        AudioSource::SystemAudio => MeetingAudioSource::SystemAudio,
+                    },
+                    start_seconds,
+                    detail,
+                }),
+                scene,
             }
-            Entry::Gap(gap) => {
-                let label = text("Audio gap", "Пропуск аудио");
-                let seconds = text("s", "с");
-                writeln!(
-                    output,
-                    "{prefix}[{}–{}] {} · {label} ({:.1} {seconds})",
-                    time(gap.start_time),
-                    time(gap.end_time),
-                    source_label(gap.source),
-                    gap.dropped_duration()
-                )
-                .unwrap();
-            }
-        }
-        output.push('\n');
-    }
-    output
-}
-
-fn format_summary(
-    period: MeetingPeriod,
-    content: &str,
-    format: TranscriptExportFormat,
-    language: MeetingLanguage,
-) -> String {
-    let (title, period_label) = match language {
-        MeetingLanguage::English => ("Generated meeting summary", "Period"),
-        MeetingLanguage::Russian => ("Сгенерированные итоги встречи", "Период"),
-    };
-    let heading = if format == TranscriptExportFormat::Markdown {
-        "# "
-    } else {
-        ""
-    };
-    let mut output = format!(
-        "{heading}{title}\n\n{period_label} · {}\n\n",
-        period.label()
-    );
-    append_literal_text(&mut output, content, format);
-    output
-}
-
-fn append_literal_text(output: &mut String, content: &str, format: TranscriptExportFormat) {
-    if format == TranscriptExportFormat::Markdown {
-        // Indent every Markdown line, including lines with bare CR endings.
-        for line in content
-            .split('\n')
-            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
-        {
-            writeln!(output, "    {line}").unwrap();
-        }
-    } else {
-        writeln!(output, "{content}").unwrap();
-    }
-}
-
-fn time(seconds: f64) -> String {
-    let seconds = seconds as u64;
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freely_core::{DiscontinuityCause, SegmentId, SessionId, SourceEpoch};
+    use freely_core::{
+        AudioDiscontinuity, DiscontinuityCause, SegmentId, SessionId, SourceEpoch,
+        TranscriptSegment,
+    };
     use std::time::Duration;
 
     fn segment(index: u64, text: String) -> TranscriptSegment {
@@ -228,6 +147,48 @@ mod tests {
     }
 
     #[test]
+    fn panel_orders_gaps_and_interim_speech_without_exceeding_its_bound() {
+        let mut transcript = TranscriptSlice {
+            segments: vec![segment(0, "я".repeat(800)), segment(1, "next".into())].into(),
+            gaps: vec![AudioDiscontinuity {
+                source: AudioSource::SystemAudio,
+                stream_epoch: SourceEpoch::new(1),
+                start_time: 1.0,
+                end_time: 2.0,
+                cause: DiscontinuityCause::Overflow,
+                lost_duration: Some(0.4),
+            }],
+            ..Default::default()
+        };
+        let rows = panel_excerpt(&transcript, false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text.len(), 1024);
+        assert_eq!(rows[0].timing.unwrap().detail, TranscriptDetail::Interim);
+        assert_eq!(
+            rows[1].timing.unwrap().detail,
+            TranscriptDetail::Gap {
+                end_seconds: 2,
+                lost_tenths: 4,
+            }
+        );
+        assert_eq!(rows[2].text, "next");
+        assert!(rows.iter().all(|line| line.scene.is_none()));
+        let traced = panel_excerpt(&transcript, true);
+        assert!(!traced[0].scene.as_ref().unwrap().final_text);
+        assert!(traced[1].scene.is_none());
+        assert!(traced[2].scene.as_ref().unwrap().final_text);
+
+        transcript.segments = (0..100)
+            .map(|i| segment(i, i.to_string()))
+            .collect::<Vec<_>>()
+            .into();
+        let rows = panel_excerpt(&transcript, false);
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0].text, "76");
+        assert_eq!(rows[23].text, "99");
+    }
+
+    #[test]
     fn exports_all_retained_text_and_gaps_with_literal_markdown() {
         const SPOKEN_MARKDOWN: &str = "[Слова](https://example.com)\r<img src=\"x\">\r\n<iframe>";
         let first = format!("{}\n{SPOKEN_MARKDOWN}", "слова ".repeat(200));
@@ -246,11 +207,7 @@ mod tests {
             context_limited: true,
             ..Default::default()
         };
-        let plain = format_transcript(
-            &transcript,
-            TranscriptExportFormat::Text,
-            MeetingLanguage::English,
-        );
+        let plain = format_transcript(&transcript, false, InterfaceLanguage::English);
         assert!(plain.contains(&first) && plain.contains("Speech 25"));
         assert!(plain.contains("[00:00:00] Microphone · Interim"));
         let gap = plain
@@ -259,11 +216,7 @@ mod tests {
         assert!(gap > plain.find(SPOKEN_MARKDOWN).unwrap());
         assert!(gap < plain.find("Speech 1").unwrap());
 
-        let markdown = format_transcript(
-            &transcript,
-            TranscriptExportFormat::Markdown,
-            MeetingLanguage::Russian,
-        );
+        let markdown = format_transcript(&transcript, true, InterfaceLanguage::Russian);
         assert!(markdown.starts_with("# Сохранённый фрагмент встречи\n"));
         assert!(markdown.contains("Часть предыдущих реплик могла быть удалена."));
         for line in SPOKEN_MARKDOWN
@@ -342,22 +295,12 @@ mod tests {
     fn summary_marks_the_period_and_preserves_literal_utf8() {
         let period = MeetingPeriod::trailing(Duration::from_secs(90), Duration::from_secs(60));
         let summary = "Решение принято.\r![remote](https://example.com/fixture)\r\n<iframe>";
-        let plain = format_summary(
-            period,
-            summary,
-            TranscriptExportFormat::Text,
-            MeetingLanguage::English,
-        );
+        let plain = format_summary(period, summary, false, InterfaceLanguage::English);
         assert_eq!(
             plain,
             format!("Generated meeting summary\n\nPeriod · 00:30–01:30\n\n{summary}\n")
         );
-        let markdown = format_summary(
-            period,
-            summary,
-            TranscriptExportFormat::Markdown,
-            MeetingLanguage::Russian,
-        );
+        let markdown = format_summary(period, summary, true, InterfaceLanguage::Russian);
         assert_eq!(markdown, "# Сгенерированные итоги встречи\n\nПериод · 00:30–01:30\n\n    Решение принято.\n    ![remote](https://example.com/fixture)\n    <iframe>\n");
     }
 }

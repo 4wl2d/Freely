@@ -17,10 +17,11 @@ pub(super) fn configure(
     mtm: MainThreadMarker,
 ) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>), ScreenCaptureError> {
     // Validate the requested crop before intersecting it with the visible work area.
-    let (mut filter, mut configuration) = prepare_capture(content, selection)?;
+    let prepared = prepare_capture(content, selection)?;
+    let (mut filter, mut configuration) = (prepared.filter, prepared.configuration);
     if let ScreenSourceId::Display { display_id } = selection.id {
         selection.display_crop = Some(visible_crop(mtm, display_id, selection.display_crop)?);
-        (_, configuration) = prepare_capture(content, selection)?;
+        configuration = prepare_capture(content, selection)?.configuration;
         unsafe {
             let display = content
                 .displays()

@@ -247,7 +247,8 @@ impl CompatibleChatConnection {
             connection: self.clone(),
             model: model.to_owned(),
             budget,
-            output_override,
+            normal_output_tokens: output_override.unwrap_or(256),
+            detailed_output_tokens: output_override.unwrap_or(1_024),
             jobs: RequestJobs::default(),
         }
     }
@@ -269,11 +270,18 @@ pub(crate) struct CompatibleChatProvider {
     connection: CompatibleChatConnection,
     model: String,
     budget: Arc<SharedRequestBudget>,
-    output_override: Option<usize>,
+    normal_output_tokens: usize,
+    detailed_output_tokens: usize,
     jobs: RequestJobs,
 }
 
 impl CompatibleChatProvider {
+    pub(crate) fn with_output_caps(mut self, ai: &freely_storage::AiPreferences) -> Self {
+        self.normal_output_tokens = self.normal_output_tokens.min(ai.normal_output_tokens);
+        self.detailed_output_tokens = self.detailed_output_tokens.min(ai.detailed_output_tokens);
+        self
+    }
+
     pub(crate) fn new(
         profile: NamedChatProfile,
         credentials: Arc<dyn CredentialStoring>,
@@ -376,9 +384,11 @@ impl CompatibleChatProvider {
             .map_err(|error| map_job_error(profile, error))?;
         let wire = profile.map_or(ChatWire::Custom, ChatWire::Named);
         let expected_model = (wire == ChatWire::Custom).then(|| self.model.clone());
-        let output_limit =
-            self.output_override
-                .unwrap_or(if request.detailed { 1_024 } else { 256 });
+        let output_limit = if request.detailed {
+            self.detailed_output_tokens
+        } else {
+            self.normal_output_tokens
+        };
         let body = chat_completions::encode(wire, &self.model, &request, output_limit, MAX_CONTEXT)
             .map_err(|error| map_chat_error(profile, error))?;
         let deadline = Duration::from_secs(if request.detailed { 120 } else { 60 });

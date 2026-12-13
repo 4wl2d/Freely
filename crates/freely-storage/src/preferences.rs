@@ -6,7 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
-const MAXIMUM_CUSTOM_PROFILES: usize = 20;
+pub const MAXIMUM_CUSTOM_PROFILES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConnectionMethod {
@@ -629,7 +629,7 @@ impl UserProfile {
             || self.answer_preferences.len() > 4_096
             || self.vocabulary.len() > 8_192
             || self.custom_instructions.len() > instruction_limit
-            || self.imported_context.len() > 131_072
+            || self.imported_context.len() > crate::store::MAXIMUM_IMPORT_BYTES
         {
             return Err(PreferencesError::ProfileTooLarge);
         }

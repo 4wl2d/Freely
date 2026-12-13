@@ -155,6 +155,58 @@ fn a_new_writer_preserves_pending_registration_and_rejects_stale_callbacks() {
 }
 
 #[test]
+fn verified_plan_retires_only_the_credential_scope_it_replaced() {
+    use freely_storage::{
+        ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, CustomAnswerEndpoint,
+        CustomAnswerSettings,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let settings = settings(temp.path());
+    let host_id = settings.installation().unwrap().host_id();
+    let account = attach(&settings, host_id, "oaiapp_fixture");
+    let api = ApiAnswerSettings::new(ApiAnswerProvider::Xai, "fixture".into());
+    edit_saved(temp.path(), |current| {
+        current.api_answer = Some(api.clone())
+    });
+    let reviewed = settings.snapshot().unwrap();
+    assert!(settings
+        .select_verified(&reviewed, host_id, &account, String::new())
+        .is_err());
+    assert_eq!(settings.snapshot().unwrap().api_answer, Some(api.clone()));
+
+    let committed = settings
+        .select_verified(&reviewed, host_id, &account, MODEL.into())
+        .unwrap();
+    assert_eq!(committed.retired_api, Some(api));
+    assert!(committed.retired_custom.is_none());
+    let saved = settings.snapshot().unwrap();
+    assert!(saved.api_answer.is_none());
+    assert_eq!(saved.chatgpt_answer.unwrap().model_slug, MODEL);
+
+    for auth in [CustomAnswerAuth::new_api_key(), CustomAnswerAuth::None] {
+        let custom = CustomAnswerSettings::new(
+            CustomAnswerEndpoint::new("https://example.invalid/v1", auth).unwrap(),
+            "fixture".into(),
+        )
+        .unwrap();
+        edit_saved(temp.path(), |current| {
+            current.select_custom_answer(Some(custom.clone())).unwrap()
+        });
+        let reviewed = settings.snapshot().unwrap();
+        let committed = settings
+            .select_verified(&reviewed, host_id, &account, MODEL.into())
+            .unwrap();
+        assert!(committed.retired_api.is_none());
+        assert_eq!(
+            committed.retired_custom,
+            custom.endpoint.auth.credential_id().map(|_| custom)
+        );
+        assert!(settings.snapshot().unwrap().custom_answer.is_none());
+    }
+}
+
+#[test]
 fn verified_plan_selection_compares_the_route_and_preserves_unrelated_edits() {
     let temp = TempDir::new().unwrap();
     let settings = settings(temp.path());

@@ -7,7 +7,6 @@ Usage: script/build_and_run.sh [--release] [--build-only | --verify] [--output-d
 Build the Rust Desktop app for Apple Silicon macOS and open its new bundle.
 Use --build-only to leave the desktop and any running app undisturbed.
 Use --verify to wait for the new host and visible panel and print their status.
-Add --legacy-swift before the old Swift preview arguments to use that preview.
 EOF
 }
 

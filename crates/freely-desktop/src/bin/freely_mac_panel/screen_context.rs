@@ -1,7 +1,6 @@
-use super::PanelView;
+use super::{sharing_control as control, sharing_text, AccessibilityFrame, PanelView, Target};
 use crate::appearance::colors;
-use crate::preparation::{option, text};
-use crate::Message;
+use crate::preparation::text;
 use freely_mac_host::protocol::{
     AnswerGenerationId, MeetingLanguage, ScreenContextAction, ScreenContextData,
     ScreenContextFailure, ScreenContextPreview, ScreenContextReply, ScreenContextRequest,
@@ -9,15 +8,15 @@ use freely_mac_host::protocol::{
 };
 use gpui::{
     canvas, div, img, outline, point, prelude::*, px, rgb, size, App, BorderStyle, Bounds, Context,
-    DispatchPhase, Div, ElementId, HitboxBehavior, Image, ImageFormat, KeyDownEvent, MouseButton,
+    DispatchPhase, Div, HitboxBehavior, Image, ImageFormat, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage,
-    ScrollHandle, SharedString, Stateful, WeakEntity, Window,
+    ScrollHandle, WeakEntity, Window,
 };
 use objc2::AnyThread;
 use objc2_foundation::{NSData, NSDataBase64DecodingOptions, NSString};
 use std::sync::Arc;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Open,
     OpenForRetry(AnswerGenerationId),
@@ -630,32 +629,6 @@ fn check_png_header(png: &[u8], width: u32, height: u32) -> Result<(), ScreenCon
     Ok(())
 }
 
-pub(super) fn control(
-    cx: &Context<PanelView>,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    action: Action,
-) -> Stateful<Div> {
-    let key_action = action.clone();
-    option(id, label, selected)
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::ScreenContext(action.clone()));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            let modifiers = event.keystroke.modifiers;
-            if !modifiers.control
-                && !modifiers.alt
-                && !modifiers.platform
-                && !modifiers.shift
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                let _ = view.send.send(Message::ScreenContext(key_action.clone()));
-            }
-        }))
-}
-
 fn fitted_image(viewport: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
     let aspect = width as f32 / height as f32;
     let width = viewport.size.width.min(viewport.size.height * aspect);
@@ -811,6 +784,7 @@ fn region_editor(preview: &Preview, region: &Region, cx: &Context<PanelView>) ->
 pub(super) fn render(
     state: &ScreenPicker,
     language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Div {
     let content = div().flex().flex_col().gap_2();
@@ -828,9 +802,11 @@ pub(super) fn render(
                 .text_color(rgb(colors().muted))
                 .child(tr("Recipient of the image", "Получатель кадра")),
         )
-        .child(format!(
-            "{} · {}",
-            picker.route.provider, picker.route.model
+        .child(sharing_text(
+            accessibility,
+            Target::ScreenRecipient,
+            tr("Recipient of the image", "Получатель кадра"),
+            format!("{} · {}", picker.route.provider, picker.route.model),
         ))
         .child(if picker.retry.is_some() {
             tr(
@@ -851,6 +827,7 @@ pub(super) fn render(
                 .when(pending.is_none() && picker.preview.is_none(), |actions| {
                     actions.child(control(
                         cx,
+                        accessibility,
                         "screen-refresh",
                         tr("Refresh sources", "Обновить источники"),
                         false,
@@ -863,6 +840,7 @@ pub(super) fn render(
                     |actions| {
                         actions.child(control(
                             cx,
+                            accessibility,
                             "screen-permission",
                             tr("Request screen access", "Запросить доступ к экрану"),
                             false,
@@ -872,6 +850,7 @@ pub(super) fn render(
                 )
                 .child(control(
                     cx,
+                    accessibility,
                     "screen-close",
                     tr("Close and revoke", "Закрыть и отозвать"),
                     false,
@@ -879,20 +858,20 @@ pub(super) fn render(
                 )),
         )
         .when_some(pending, |content, pending| {
-            content.child(match pending {
+            let message = match pending {
                 Expected::Sources => tr("Looking for sources…", "Ищем источники…"),
                 Expected::Permission => tr("Waiting for screen access…", "Ожидаем разрешение…"),
                 Expected::Preview { .. } => tr("Preparing preview…", "Готовим предпросмотр…"),
                 Expected::Sent => tr("Sending one frame…", "Отправляем один кадр…"),
                 Expected::Automatic => tr("Enabling automatic screen context…", "Включаем автоматический контекст экрана…"),
-            })
+            };
+            content.child(sharing_text(accessibility, Target::ScreenNotice,
+                tr("Screen context", "Контекст экрана"), message.to_owned()))
         })
         .when_some(picker.error, |content, error| {
-            content.child(
-                div()
-                    .text_color(rgb(colors().danger))
-                    .child(error_label(error, language)),
-            )
+            content.child(sharing_text(accessibility, Target::ScreenNotice,
+                tr("Screen context", "Контекст экрана"), error_label(error, language).to_owned())
+                .text_color(rgb(colors().danger)))
         })
         .when_some(picker.preview.as_ref(), |content, preview| {
             content
@@ -902,29 +881,29 @@ pub(super) fn render(
                         .iter()
                         .find(|source| source.id == preview.source),
                     |content, source| {
-                        content.child(format!(
-                            "{} · {}",
-                            tr("Selected source", "Выбранный источник"),
-                            source.label
-                        ))
+                        let mut selection = format!(
+                            "{} · {}", tr("Selected source", "Выбранный источник"), source.label
+                        );
+                        if let Some([x, y, width, height]) = preview.crop.or_else(|| picker.region.as_ref().map(Region::rect)) {
+                            selection.push_str(&format!(" · {} · {width} × {height} · {x}, {y}",
+                                tr("Display region", "Область дисплея")));
+                        }
+                        content.child(sharing_text(accessibility, Target::ScreenSelection,
+                            tr("Screen context", "Контекст экрана"), selection))
                     },
                 )
-                .when_some(preview.crop, |content, [x, y, width, height]| {
-                    content.child(format!(
-                        "{} · {width} × {height} · {x}, {y}",
-                        tr("Display region", "Область дисплея")
-                    ))
-                })
                 .when_some(picker.region.as_ref(), |content, region| {
                     content
-                        .child(tr(
+                        .child(sharing_text(accessibility, Target::ScreenNotice,
+                            tr("Display region", "Область дисплея"), tr(
                             "Drag on the preview. Arrow keys move the region. Shift and arrows resize it.",
                             "Выделите область на кадре. Стрелки перемещают область. Shift и стрелки меняют размер.",
-                        ))
+                        ).to_owned()))
                         .child(region_editor(preview, region, cx))
                         .when_some(region.accepted_crop(), |content, crop| {
                             content.child(control(
                                 cx,
+                                accessibility,
                                 "screen-preview-region",
                                 tr("Preview region", "Предпросмотр области"),
                                 true,
@@ -933,6 +912,7 @@ pub(super) fn render(
                         })
                         .child(control(
                             cx,
+                            accessibility,
                             "screen-cancel-region",
                             tr("Cancel region", "Отменить выбор области"),
                             false,
@@ -959,27 +939,28 @@ pub(super) fn render(
                     };
                     content
                         .when(display && preview.crop.is_none(), |content| {
-                            content.child(control(cx, "screen-choose-region",
+                            content.child(control(cx, accessibility, "screen-choose-region",
                                 tr("Choose region", "Выбрать область"),
                                 false, Action::ChooseRegion(preview.id.clone())))
                         })
-                        .child(control(cx, "screen-send-once", label, true, send))
+                        .child(control(cx, accessibility, "screen-send-once", label, true, send))
                         .when(picker.retry.is_none(), |content| {
-                            content.child(control(cx, "screen-review-automatic",
+                            content.child(control(cx, accessibility, "screen-review-automatic",
                                 tr("Automatic screen context", "Автоматический контекст экрана"),
                                 false, Action::ReviewAutomatic(preview.id.clone())))
                         })
                 })
                 .when(picker.review_automatic, |content| {
                     content
-                        .child(tr(
+                        .child(sharing_text(accessibility, Target::ScreenNotice,
+                            tr("Automatic screen context", "Автоматический контекст экрана"), tr(
                             "Questions referring to the screen can send a fresh frame of this source to the model above. This also applies when automatic answers are enabled.",
                             "Для вопросов об экране эта модель может получать новый кадр выбранного источника. Это относится и к автоматическим ответам, если они включены.",
-                        ))
-                        .child(control(cx, "screen-enable-automatic",
+                        ).to_owned()))
+                        .child(control(cx, accessibility, "screen-enable-automatic",
                             tr("Enable automatic screen context", "Включить автоматический контекст экрана"),
                             true, Action::EnableAutomatic(preview.id.clone())))
-                        .child(control(cx, "screen-cancel-automatic",
+                        .child(control(cx, accessibility, "screen-cancel-automatic",
                             tr("Back to preview", "Назад к предпросмотру"),
                             false, Action::CancelAutomaticReview))
                 })
@@ -993,7 +974,8 @@ pub(super) fn render(
                 .when(
                     picker.sources.is_empty() && picker.error.is_none(),
                     |content| {
-                        content.child(tr("No sources available.", "Нет доступных источников."))
+                        content.child(sharing_text(accessibility, Target::ScreenNotice,
+                            tr("Screen context", "Контекст экрана"), tr("No sources available.", "Нет доступных источников.").to_owned()))
                     },
                 )
                 .children(picker.sources.iter().enumerate().map(|(index, source)| {
@@ -1009,7 +991,8 @@ pub(super) fn render(
                         || matches!(pending, Some(Expected::Preview { source: id, .. }) if id == &source.id);
                     control(
                         cx,
-                        ("screen-source", index),
+                        accessibility,
+                        format!("screen-source-{index}"),
                         format!("{kind} · {}", source.label),
                         selected,
                         Action::Preview(source.id.clone()),

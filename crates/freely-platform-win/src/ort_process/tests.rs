@@ -78,13 +78,12 @@ impl SpeechEngine for TestState {
 }
 
 fn start_serving(engine: TestEngine) -> (PipeBridge, JoinHandle<Result<(), SttError>>) {
-    start_serving_with_limit(engine, MAX_MODEL_SAMPLES, false)
+    start_serving_with_limit(engine, MAX_MODEL_SAMPLES)
 }
 
 fn start_serving_with_limit(
     engine: TestEngine,
     max_samples: usize,
-    accept_partial: bool,
 ) -> (PipeBridge, JoinHandle<Result<(), SttError>>) {
     let (reply_read, reply_write) = pipe().unwrap();
     let (request_read, request_write) = pipe().unwrap();
@@ -94,7 +93,6 @@ fn start_serving_with_limit(
             reply_write,
             &TestState(parking_lot::Mutex::new(engine)),
             max_samples,
-            accept_partial,
         )
     });
     (
@@ -168,7 +166,7 @@ fn unconfirmed_deadline_and_corrupt_reply_are_fatal() {
 }
 
 #[test]
-fn an_elapsed_onnx_decode_is_recoverable_after_confirmed_worker_cleanup() {
+fn an_elapsed_local_decode_is_recoverable_after_confirmed_worker_cleanup() {
     let (reply_read, reply_write) = pipe().unwrap();
     let (_request_read, request_write) = pipe().unwrap();
     let bridge = PipeBridge::start(reply_read, request_write).unwrap();
@@ -214,19 +212,19 @@ fn startup_is_gated_and_can_be_cancelled_while_model_loads() {
 
 #[test]
 fn cooperative_cancel_reuses_worker_without_a_stale_transcript() {
-    assert_cooperative_cancel(SpeechDecodeIntent::Final, false);
+    assert_cooperative_cancel(SpeechDecodeIntent::Final);
 }
 
 #[test]
 fn partial_and_final_share_the_worker_pcm_and_cancellation_contract() {
-    assert_cooperative_cancel(SpeechDecodeIntent::Partial, true);
+    assert_cooperative_cancel(SpeechDecodeIntent::Partial);
 }
 
-fn assert_cooperative_cancel(intent: SpeechDecodeIntent, accept_partial: bool) {
+fn assert_cooperative_cancel(intent: SpeechDecodeIntent) {
     let engine = engine();
     let decoding = Arc::clone(&engine.decoding);
     let intents = Arc::clone(&engine.intents);
-    let (mut bridge, server) = start_serving_with_limit(engine, MAX_MODEL_SAMPLES, accept_partial);
+    let (mut bridge, server) = start_serving(engine);
     wait_ready(&bridge, Duration::from_secs(2), || false).unwrap();
 
     let result = decode(
@@ -267,7 +265,7 @@ fn assert_cooperative_cancel(intent: SpeechDecodeIntent, accept_partial: bool) {
 
 #[test]
 fn the_shared_pipe_preserves_a_full_whisper_window() {
-    let (mut bridge, server) = start_serving_with_limit(engine(), WHISPER_MAX_MODEL_SAMPLES, false);
+    let (mut bridge, server) = start_serving_with_limit(engine(), WHISPER_MAX_MODEL_SAMPLES);
     wait_ready(&bridge, Duration::from_secs(2), || false).unwrap();
 
     let mut samples = vec![0.0; WHISPER_MAX_MODEL_SAMPLES];

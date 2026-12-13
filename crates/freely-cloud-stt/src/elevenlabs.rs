@@ -1,6 +1,7 @@
 //! API-key speech transcription over the explicitly selected ElevenLabs Scribe region.
 
 use crate::deepgram::{classify_socket_error, close_probe, system_tls};
+use crate::ConnectionEnd;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
@@ -206,6 +207,9 @@ impl ElevenLabsRecognizer {
                             return Ok(socket);
                         }
                         Event::SessionStarted { .. } => return Err(CloudSpeechError::Protocol),
+                        Event::SessionTimeLimitExceeded => {
+                            return Err(CloudSpeechError::Disconnected)
+                        }
                         Event::Ignored => {}
                         _ => return Err(CloudSpeechError::Protocol),
                     },
@@ -227,6 +231,7 @@ impl ElevenLabsRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
+        let mut last_rollover = None;
         while let Some(frame) = first_audio(&mut input).await {
             if !frame.timestamp.is_finite() || frame.timestamp < 0.0 {
                 return Err(CloudSpeechError::InvalidAudio.into());
@@ -247,11 +252,13 @@ impl ElevenLabsRecognizer {
                 .await;
             drop(socket);
             if !output.is_cancelled() {
-                for event in results.finish() {
+                let expired_at = matches!(outcome, Ok(ConnectionEnd::SessionExpired))
+                    .then_some(connection.sent_samples);
+                for event in results.finish(expired_at) {
                     output.publish(event).await?;
                 }
             }
-            if !outcome? {
+            if !outcome?.should_reopen(&mut last_rollover)? {
                 return Ok(());
             }
         }
@@ -269,6 +276,7 @@ impl StreamingSpeechTranscribing for ElevenLabsRecognizer {
 struct Connection {
     normalizer: AudioNormalizer,
     sent_samples: u64,
+    // Used only for commit throttling. The server may be reporting an earlier turn.
     last_commit_cursor: u64,
     commit_deadline: Option<time::Instant>,
 }
@@ -282,7 +290,7 @@ impl Connection {
         output: &StreamingSpeechOutput,
         results: &mut Results,
         next_sequence: &mut u64,
-    ) -> Result<bool, SttError> {
+    ) -> Result<ConnectionEnd, SttError> {
         self.send_audio(socket, first_frame, output).await?;
         let mut ping = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -295,6 +303,9 @@ impl Connection {
                 message = socket.next() => match message.transpose().map_err(classify_socket_error)? {
                     Some(Message::Text(text)) => {
                         let event = Event::parse(&text)?;
+                        if matches!(event, Event::SessionTimeLimitExceeded) {
+                            return Ok(ConnectionEnd::SessionExpired);
+                        }
                         if matches!(&event, Event::CommittedTranscript { .. }) {
                             self.last_commit_cursor = self.sent_samples;
                             self.commit_deadline = None;
@@ -325,8 +336,8 @@ impl Connection {
                         }
                     }
                     // Retire the old socket before rebasing from a new native capture frame.
-                    Some(StreamingSpeechInput::Discontinuity(_)) => return Ok(true),
-                    None => return Ok(false),
+                    Some(StreamingSpeechInput::Discontinuity(_)) => return Ok(ConnectionEnd::CaptureBoundary),
+                    None => return Ok(ConnectionEnd::InputClosed),
                 },
                 () = wait_for(timestamp_deadline) => {
                     for update in results.expire_timestamps() {

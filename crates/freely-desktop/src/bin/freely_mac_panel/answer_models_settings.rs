@@ -4,9 +4,123 @@ use crate::local_answers::profile_name;
 use crate::native::meeting_accessibility::{Frame, Target};
 use crate::preparation::text;
 use crate::settings_window::{AnswerSettingsEditor, SettingsControl};
+use freely_desktop::answer_preferences::{Action, Options};
 use freely_mac_host::protocol::{AnswerRouteSelection, LanguageSaveError, MeetingLanguage};
-use freely_storage::local_answer_origin;
+use freely_storage::{local_answer_origin, DesktopSettingsStore};
 use gpui::{div, prelude::*, rgb, Context, Div, Stateful, WindowId};
+use uuid::Uuid;
+
+pub(crate) struct SavedOptions {
+    pub(crate) revision: Uuid,
+    value: Options,
+}
+
+impl SavedOptions {
+    fn store() -> Option<DesktopSettingsStore> {
+        if !freely_mac_host::local::DESKTOP_RELEASE {
+            return None;
+        }
+        freely_mac_host::local::application_directory()
+            .ok()
+            .map(DesktopSettingsStore::new)
+    }
+
+    pub(crate) fn load(route: &AnswerRouteSelection) -> Option<Self> {
+        let saved = Self::store()?.read_existing().ok()?;
+        (AnswerRouteSelection::from_settings(&saved) == *route).then(|| Self {
+            revision: Uuid::new_v4(),
+            value: Options::new(&saved),
+        })
+    }
+
+    pub(crate) fn edit(&self, action: Action) -> Option<Self> {
+        let store = Self::store()?;
+        let mut writer = store.open_writer().ok()?;
+        let mut saved = store.read_existing().ok()?;
+        self.value.apply(action, &mut saved).ok()?;
+        writer.save(&saved).ok()?;
+        Some(Self {
+            revision: Uuid::new_v4(),
+            value: Options::new(&saved),
+        })
+    }
+}
+
+fn option_target(action: Action) -> Target {
+    match action {
+        Action::Style => Target::AnswerOptionStyle,
+        Action::LowerRate => Target::AnswerOptionLowerRate,
+        Action::RaiseRate => Target::AnswerOptionRaiseRate,
+        Action::EnableAutomatic => Target::AnswerOptionEnableAutomatic,
+        Action::DisableAutomatic => Target::AnswerOptionDisableAutomatic,
+        Action::EnableMicrophone => Target::AnswerOptionEnableMicrophone,
+        Action::DisableMicrophone => Target::AnswerOptionDisableMicrophone,
+        Action::EnableSpeculation => Target::AnswerOptionEnableSpeculation,
+        Action::DisableSpeculation => Target::AnswerOptionDisableSpeculation,
+        Action::LowerNormal => Target::AnswerOptionLowerNormal,
+        Action::RaiseNormal => Target::AnswerOptionRaiseNormal,
+        Action::LowerDetailed => Target::AnswerOptionLowerDetailed,
+        Action::RaiseDetailed => Target::AnswerOptionRaiseDetailed,
+        Action::Reasoning => Target::AnswerOptionReasoning,
+    }
+}
+
+fn render_options(
+    view: &PanelView,
+    id: WindowId,
+    accessibility: Option<&Frame>,
+    cx: &Context<PanelView>,
+) -> Div {
+    let language = view.settings_language();
+    let russian = language == MeetingLanguage::Russian;
+    let saved = view
+        .settings
+        .as_ref()
+        .and_then(|surface| surface.answer_options.as_ref());
+    let status = saved.map_or_else(
+        || {
+            text(
+                language,
+                "Check the saved answer settings by reopening Settings.",
+                "Откройте настройки заново, чтобы проверить параметры ответов.",
+            )
+            .to_owned()
+        },
+        |saved| saved.value.summary(russian),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .child(div().relative().text_sm().child(status.clone()).when_some(
+            accessibility,
+            |line, frame| {
+                line.child(frame.marker(Target::AnswerOptionsStatus, status.clone(), Some(status)))
+            },
+        ))
+        .when_some(saved, |body, saved| {
+            body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(saved.value.actions().map(|action| {
+                        settings_control(
+                            action.label(false),
+                            action.label(russian),
+                            false,
+                            view.can_edit_answer_models(id).then_some(
+                                SettingsControl::EditAnswerOption(id, saved.revision, action),
+                            ),
+                            option_target(action),
+                            accessibility,
+                            cx,
+                        )
+                    })),
+            )
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AnswerLanguageControl {
@@ -177,6 +291,7 @@ pub(super) fn render(
         .gap_4()
         .overflow_y_scroll()
         .child(render_answer_language(view, id, false, accessibility, cx))
+        .child(render_options(view, id, accessibility, cx))
         .when_some(status, |pane, status| {
             pane.child(div().relative().child(status).when_some(accessibility, |row, frame| {
                 row.child(frame.marker(Target::SettingsAnswerStatus, status.into(), None))

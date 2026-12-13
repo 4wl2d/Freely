@@ -14,13 +14,14 @@ Test builds and acceptance evidence are tracked in the [1.0.0 pull request](http
 
 1. Choose your microphone and meeting application. Choose **All system audio** explicitly if you want that broader scope.
 2. Download the recommended local Parakeet model or select a multilingual Whisper profile. Once the files are verified, local recognition works offline.
-3. Choose **Start meeting** when you are ready to capture. Connect a local answer server or a supported provider if you want AI answers. Choose **Hint** or press **Cmd+Enter** during a meeting.
+3. Choose **Start meeting** when you are ready to capture. **Transcription only** lets you skip a saved answer connection for this meeting. For AI help, choose **Hint** or use **Cmd+Enter** on Mac or **Ctrl+Enter** on Windows. Search Actions with **Cmd+K** or **Ctrl+K**.
 4. Choose **End** to stop capture and requests. You can explicitly save a transcript or completed summary as TXT or Markdown before ending.
 
 ## Choose what you share
 
 - **Speech stays local by default.** If you select cloud speech, setup shows the destination, region or service profile, model, and selected sources. Freely asks for separate consent before it sends meeting audio. You can revoke it during the meeting.
 - **Answers use the connection you choose.** A local server supports offline answers. A remote answer provider receives the selected conversation context needed for the request, including relevant text produced by local transcription.
+- **Automatic answers are optional.** Enabling them also allows background summaries. You can separately allow microphone triggers and early requests on partial speech. Each request can consume quota or incur charges.
 - **Screen context starts off.** Preview a source and the destination before granting one-frame or automatic image access. **Freely Presentation** has separate controls for the window you share with participants and for adding an approved answer.
 - **Meeting content is temporary by default.** End clears the retained session data in Freely. An explicitly saved export remains at the chosen location.
 
@@ -28,7 +29,11 @@ See the [Desktop privacy and permission details](docs/privacy-and-permissions.md
 
 ## Development and evidence
 
+The Rust workspace also builds Windows x64 and ARM64 clients. The Windows installers are for testing. The macOS release process is separate.
+
 - [Build and test the Rust workspace](CONTRIBUTING.md)
+- [Desktop processes, audio and session ownership](docs/architecture.md)
+- [Windows build and native verification](docs/freely-1.0-windows-release.md)
 - [Build, sign and verify the macOS package](docs/freely-1.0.0-release.md)
 - [Migration parity and open acceptance checks](docs/freely-1.0.0-parity.md)
 - [Benchmarks and their limits](docs/benchmarks.md)

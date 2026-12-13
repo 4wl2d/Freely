@@ -1,4 +1,6 @@
-# Freely verification
+# Freely Swift preview verification
+
+The commands below apply to the Swift tree preserved at `5e324d2`. See [Desktop verification](freely-1.0.0-parity.md) for Rust and GPUI evidence.
 
 The graphite glass and Actions update has a separate [verification ledger](glass-verification.md), including native keyboard/compositor tests and the outstanding receiver matrix. The preceding unified-panel results remain in the [earlier ledger](redesign-verification.md).
 

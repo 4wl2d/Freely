@@ -548,6 +548,9 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
         let r_chunk = remote_pcm.next_frame().context("read remote PCM")?;
         local_ingress.offer(&l_chunk, 16_000.0, ts);
         remote_ingress.offer(&r_chunk, 16_000.0, ts);
+        // Short bursts of backpressure can fit entirely between RSS samples.
+        max_local_q = max_local_q.max(local_ingress.snapshot().queued_seconds);
+        max_remote_q = max_remote_q.max(remote_ingress.snapshot().queued_seconds);
 
         if frame_idx % (FRAMES_PER_SECOND * memory_gate::SAMPLE_INTERVAL_SECONDS as usize) == 0 {
             let audio_seconds = (frame_idx / FRAMES_PER_SECOND) as u64;
@@ -580,8 +583,6 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
                     trace.flush()?;
                 }
             }
-            max_local_q = max_local_q.max(local_ingress.snapshot().queued_seconds);
-            max_remote_q = max_remote_q.max(remote_ingress.snapshot().queued_seconds);
             if warm_rss.is_none() && (frame_idx as f64) * 0.02 >= (duration_secs * 0.5).min(30.0) {
                 warm_rss = Some(rss);
             }
@@ -688,6 +689,10 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
         ),
         ("queue_drained", queue_drained),
         (
+            "sampled_queues_within_ingress_caps",
+            max_local_q <= INPUT_QUEUE_SECONDS && max_remote_q <= INPUT_QUEUE_SECONDS,
+        ),
+        (
             "worker_memory_sampled",
             !isolated || memory_peaks.worker_samples > 0,
         ),
@@ -710,10 +715,6 @@ pub(crate) async fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> R
         (
             "active_and_post_stop_working_sets_sampled",
             memory_peaks.rss > 0.0 && mem_after_stop.resident_mib > 0.0,
-        ),
-        (
-            "sampled_queues_within_ingress_caps",
-            max_local_q <= INPUT_QUEUE_SECONDS && max_remote_q <= INPUT_QUEUE_SECONDS,
         ),
         ("teardown_le_2000_ms", teardown_ms <= 2_000.0),
     ]);

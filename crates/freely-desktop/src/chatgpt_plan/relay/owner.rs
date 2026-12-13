@@ -1,4 +1,4 @@
-use super::frames::{Event, Failure, Reply, Request, TextRequest, REQUEST_BYTES, RESPONSE_BYTES};
+use super::frames::{Event, Failure, Reply, Request, REQUEST_BYTES, RESPONSE_BYTES};
 use super::WRITE_TIMEOUT;
 use crate::chatgpt_plan::DesktopChatGptSession;
 use crate::session_wire::{read_frame, write_frame};

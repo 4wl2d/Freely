@@ -1,10 +1,11 @@
 #![allow(deprecated)]
 
 use freely_stt::tdt::{
-    transcribe_window_tdt, EncodedFrames, JointDecision, TdtConfig, TdtLstmState, TdtRunner,
-    TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE, MAX_MODEL_SAMPLES,
+    transcribe_window_tdt_with_intent, EncodedFrames, JointDecision, TdtConfig, TdtLstmState,
+    TdtRunner, TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE,
+    MAX_MODEL_SAMPLES, SAMPLES_PER_ENCODER_FRAME,
 };
-use freely_stt::{SpeechEngine, SpeechHypothesis, SttError};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::AnyThread;
@@ -245,6 +246,15 @@ impl SpeechEngine for CoreMlTdtEngine {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<SpeechHypothesis, SttError> {
+        self.transcribe_with_intent(samples, cancel, SpeechDecodeIntent::Final)
+    }
+
+    fn transcribe_with_intent(
+        &self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        intent: SpeechDecodeIntent,
+    ) -> Result<SpeechHypothesis, SttError> {
         let mut guard = self.loaded.lock();
         if guard.is_none() {
             *guard = Some(self.load_inner()?);
@@ -252,7 +262,14 @@ impl SpeechEngine for CoreMlTdtEngine {
         let models = guard.as_ref().ok_or(SttError::NotLoaded)?;
         autoreleasepool(|_| {
             let runner = CoreMlRunner { models };
-            transcribe_window_tdt(&runner, &models.vocab, &self.config, samples, cancel)
+            transcribe_window_tdt_with_intent(
+                &runner,
+                &models.vocab,
+                &self.config,
+                samples,
+                cancel,
+                intent,
+            )
         })
     }
 }
@@ -466,6 +483,11 @@ fn write_f32_strided(arr: &MLMultiArray, src: &[f32]) -> Result<(), SttError> {
 }
 
 impl TdtRunner for CoreMlRunner<'_> {
+    fn draft_padding_samples(&self) -> usize {
+        // Two silent encoder frames (160 ms) give the last word a right context.
+        2 * SAMPLES_PER_ENCODER_FRAME
+    }
+
     fn run_encoder(
         &self,
         padded_audio: &[f32],

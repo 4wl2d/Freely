@@ -1,3 +1,5 @@
+mod desktop;
+
 use crate::scene_trace::clock_ns;
 use anyhow::{ensure, Context as _, Result};
 use freely_app::SessionCoordinator;
@@ -36,7 +38,26 @@ static DESCRIPTOR: Descriptor = Descriptor(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
     Context: std::ptr::null_mut(),
 });
 
-pub(super) fn prepare() -> Result<u64> {
+/// Start watching before a separate meeting process prepares its providers.
+pub struct CaptureAdmission {
+    initial: u64,
+    desktop: desktop::Watch,
+}
+
+impl CaptureAdmission {
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.initial & SUSPENDED == 0
+                && self.desktop.running()
+                && desktop::active()?
+                && self.initial == EVENTS.snapshot(),
+            "Unlock Windows and start the meeting again."
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn prepare() -> Result<CaptureAdmission> {
     clock_ns().context("Could not read the Windows meeting clock.")?;
     {
         let mut registered = REGISTRATION.lock();
@@ -61,12 +82,12 @@ pub(super) fn prepare() -> Result<u64> {
             *registered = Some(registration as usize);
         }
     }
-    let initial = EVENTS.snapshot();
-    ensure!(
-        initial & SUSPENDED == 0,
-        "Wait for Windows to finish waking before starting a meeting."
-    );
-    Ok(initial)
+    let admission = CaptureAdmission {
+        initial: EVENTS.snapshot(),
+        desktop: desktop::Watch::start()?,
+    };
+    admission.check()?;
+    Ok(admission)
 }
 
 unsafe extern "system" fn on_power_event(_: *const c_void, event: u32, _: *const c_void) -> u32 {
@@ -88,6 +109,17 @@ struct PowerEvents {
 impl PowerEvents {
     fn snapshot(&self) -> u64 {
         self.state.load(Ordering::Acquire)
+    }
+
+    // Session changes invalidate pending actions even if a lock and unlock
+    // coalesce. They must never clear the independent system sleep flag.
+    fn session_changed(&self) {
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(state.saturating_add(2))
+            });
+        self.changed.notify_waiters();
     }
 
     fn record(&self, suspended: bool, stamp: Option<u64>) {
@@ -141,14 +173,16 @@ impl Progress {
 pub(super) struct Observer {
     progress: Arc<Progress>,
     task: JoinHandle<()>,
+    desktop: Mutex<Option<desktop::Watch>>,
 }
 
 impl Observer {
     pub(super) fn start(
-        initial: u64,
+        admission: CaptureAdmission,
         coordinator: Arc<SessionCoordinator>,
         runtime: &Handle,
     ) -> Self {
+        let CaptureAdmission { initial, desktop } = admission;
         let progress = Arc::new(Progress {
             applied: AtomicU64::new(initial),
             ready_after: AtomicU64::new(initial >> 1),
@@ -166,20 +200,32 @@ impl Observer {
                 completed.applied.store(current, Ordering::Release);
             }
         });
-        Self { progress, task }
+        Self {
+            progress,
+            task,
+            desktop: Mutex::new(Some(desktop)),
+        }
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.progress.ready(EVENTS.snapshot())
+        self.desktop
+            .lock()
+            .as_ref()
+            .is_some_and(desktop::Watch::running)
+            && self.progress.ready(EVENTS.snapshot())
     }
 
     pub(super) fn resume_allowed(&self, requested_at: u64) -> bool {
-        self.progress
-            .resume_allowed(EVENTS.snapshot(), requested_at)
+        self.ready()
+            && desktop::active().unwrap_or(false)
+            && self
+                .progress
+                .resume_allowed(EVENTS.snapshot(), requested_at)
     }
 
     pub(super) fn stop(&self) {
         self.task.abort();
+        drop(self.desktop.lock().take());
     }
 }
 
@@ -208,6 +254,29 @@ mod tests {
         assert_eq!(events.changed_after(asleep).await, 240);
         // A reader first scheduled after wake still observes the interruption.
         assert_eq!(events.changed_after(0).await, 240);
+    }
+
+    #[test]
+    fn session_changes_invalidate_actions_without_unlocking_a_sleeping_machine() {
+        let events = PowerEvents {
+            state: AtomicU64::new(0),
+            changed: Notify::new(),
+        };
+        let progress = Progress {
+            applied: AtomicU64::new(0),
+            ready_after: AtomicU64::new(0),
+        };
+        events.session_changed();
+        events.session_changed();
+        assert!(!progress.resume_allowed(events.snapshot(), 1_000));
+        events.record(true, Some(100));
+        events.session_changed();
+        progress.applied.store(events.snapshot(), Ordering::Release);
+        assert!(!progress.ready(events.snapshot()));
+        events.record(false, Some(200));
+        assert!(!progress.ready(events.snapshot()));
+        progress.applied.store(events.snapshot(), Ordering::Release);
+        assert!(progress.ready(events.snapshot()));
     }
 
     #[test]

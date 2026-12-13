@@ -207,6 +207,7 @@ pub struct HostStatus {
 pub struct PreviewEvidenceStatus {
     pub run_id: String,
     pub capture_ready: bool,
+    pub interim_segments: usize,
 }
 
 pub fn runtime_directory() -> io::Result<PathBuf> {

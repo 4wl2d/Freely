@@ -383,16 +383,7 @@ impl SourcePipeline {
                 }
                 if let Some(failure) = ingress_state.failure {
                     self.inner.lock().metrics.failure = Some(failure);
-                    let end = self.elapsed();
-                    on_event(TranscriptEvent::Gap(AudioDiscontinuity {
-                        source: self.source,
-                        stream_epoch: self.stream_epoch,
-                        start_time: last_frame_end.unwrap_or(end).min(end),
-                        end_time: end,
-                        cause: DiscontinuityCause::SourceUnavailable,
-                        lost_duration: None,
-                    }));
-                    break;
+                    return Err(PipelineError::SourceUnavailable);
                 }
 
                 self.ingress.drain_batch_into(&mut batch);
@@ -587,7 +578,14 @@ impl SourcePipeline {
                     });
                 }
 
-                if window.can_decode() && window.represented_end() - last_decode_end >= 0.32 {
+                // A final earlier in this batch may have occupied the shared
+                // worker for a whole update interval. Consume that audio first
+                // so its endpoint can replace a now-obsolete partial decode.
+                const PARTIAL_INTERVAL: f64 = 0.32;
+                if window.can_decode()
+                    && window.represented_end() - last_decode_end >= PARTIAL_INTERVAL
+                    && self.ingress.queued_seconds() < PARTIAL_INTERVAL
+                {
                     let outcome = self
                         .decode_window(
                             false,
@@ -613,38 +611,68 @@ impl SourcePipeline {
                     }
                 }
 
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                // A slow decode can leave a full batch waiting. Drain it before
+                // waiting for another capture tick, yielding to the other source.
+                if self.ingress.queued_seconds() > 0.0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             }
             Ok(())
         }
         .await;
 
-        if let Err(err) = loop_res {
-            if !matches!(err, PipelineError::Cancelled) {
-                self.inner.lock().metrics.failure = Some(
-                    "Local transcription failed. Resume this source to reload its decoder."
-                        .to_string(),
+        let cause = match loop_res {
+            Ok(()) | Err(PipelineError::Cancelled) => None,
+            Err(PipelineError::SourceUnavailable) => Some(DiscontinuityCause::SourceUnavailable),
+            Err(PipelineError::Capture(error)) => {
+                self.inner.lock().metrics.failure = Some(error.to_string());
+                self.record_decode_failure(
+                    DiagnosticLevel::Error,
+                    ClassifiedFailure::AudioConfiguration,
                 );
-                let failure = match err {
-                    PipelineError::Stt(SttError::WorkerDisconnected) => {
-                        ClassifiedFailure::SpeechWorkerDisconnected
-                    }
-                    PipelineError::Stt(SttError::WorkerTimedOut) => {
-                        ClassifiedFailure::SpeechWorkerTimedOut
-                    }
+                Some(DiscontinuityCause::SourceUnavailable)
+            }
+            Err(PipelineError::Stt(error)) => {
+                self.inner.lock().metrics.failure = Some(
+                    "Local transcription failed. Resume this source to reload its decoder.".into(),
+                );
+                let failure = match error {
+                    SttError::WorkerDisconnected => ClassifiedFailure::SpeechWorkerDisconnected,
+                    SttError::WorkerTimedOut => ClassifiedFailure::SpeechWorkerTimedOut,
                     _ => ClassifiedFailure::AudioConfiguration,
                 };
                 self.record_decode_failure(DiagnosticLevel::Error, failure);
-                let end = self.elapsed();
-                on_event(TranscriptEvent::Gap(AudioDiscontinuity {
+                Some(DiscontinuityCause::DecodingFailure)
+            }
+        };
+        if let Some(cause) = cause {
+            // No final will arrive for this segment. Invalidate its use in
+            // answers before publishing the gap covering the discarded audio.
+            if revision > 0 {
+                on_event(TranscriptEvent::Retract {
+                    id: segment_id,
                     source: self.source,
                     stream_epoch: self.stream_epoch,
-                    start_time: last_frame_end.unwrap_or(end).min(end),
-                    end_time: end,
-                    cause: DiscontinuityCause::DecodingFailure,
-                    lost_duration: None,
-                }));
+                    revision: revision + 1,
+                    sequence: Some(segment_sequence),
+                });
             }
+            let now = self.elapsed();
+            let start = if window.active() {
+                window.start_time()
+            } else {
+                last_frame_end.unwrap_or(now)
+            };
+            on_event(TranscriptEvent::Gap(AudioDiscontinuity {
+                source: self.source,
+                stream_epoch: self.stream_epoch,
+                start_time: start.clamp(0.0, now.max(0.0)),
+                end_time: now.max(window.represented_end()),
+                cause,
+                lost_duration: None,
+            }));
         }
 
         self.stop();
@@ -932,9 +960,9 @@ impl SourcePipeline {
     }
 }
 
-#[allow(dead_code)]
 enum PipelineError {
     Cancelled,
+    SourceUnavailable,
     Capture(AudioCaptureError),
     Stt(SttError),
 }

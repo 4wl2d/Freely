@@ -184,7 +184,7 @@ mod native {
     const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-    const MICROPHONE_HEALTH_INTERVAL: Duration = Duration::from_millis(500);
+    const CLIENT_HEALTH_INTERVAL: Duration = Duration::from_millis(500);
 
     pub(super) type CaptureReady = Option<SyncSender<Result<(), AudioCaptureError>>>;
 
@@ -252,16 +252,16 @@ mod native {
                 .map(ParentProcessExclusion::handle)
                 .or(application.as_ref());
             check_target(target)?;
-            let client =
-                activate_process_loopback(&config, parent.as_ref()).map_err(
-                    |error| match error {
-                        WasapiLoopbackError::InvalidScope => AudioCaptureError::NoApplication,
-                        WasapiLoopbackError::HResult(code) if code == E_ACCESSDENIED.0 as u32 => {
-                            AudioCaptureError::Denied
-                        }
-                        _ => AudioCaptureError::Configuration(error.to_string()),
-                    },
-                )?;
+            let client = activate_process_loopback(&config, parent.as_ref(), || {
+                !stop.load(Ordering::Acquire) && ingress.is_accepting()
+            })
+            .map_err(|error| match error {
+                WasapiLoopbackError::InvalidScope => AudioCaptureError::NoApplication,
+                WasapiLoopbackError::HResult(code) if code == E_ACCESSDENIED.0 as u32 => {
+                    AudioCaptureError::Denied
+                }
+                _ => AudioCaptureError::Configuration(error.to_string()),
+            })?;
             check_target(target)?;
             // The process loopback endpoint has no physical device mix format. Windows converts
             // to the PCM format requested by the application.
@@ -331,7 +331,7 @@ mod native {
         if let Some(microphone) = microphone {
             microphone.check()?;
         }
-        if !ingress.is_accepting() {
+        if stop.load(Ordering::Acquire) || !ingress.is_accepting() {
             return Err(AudioCaptureError::Configuration(
                 "Audio capture was stopped during startup".into(),
             ));
@@ -343,6 +343,11 @@ mod native {
         check_target(target)?;
         if let Some(microphone) = microphone {
             microphone.check()?;
+        }
+        if stop.load(Ordering::Acquire) || !ingress.is_accepting() {
+            return Err(AudioCaptureError::Configuration(
+                "Audio capture was stopped during startup".into(),
+            ));
         }
         if let Some(sender) = ready.take() {
             if sender.send(Ok(())).is_err() {
@@ -356,14 +361,9 @@ mod native {
                 microphone.check()?;
             }
             match WaitForSingleObject(event, 20) {
-                WAIT_TIMEOUT
-                    if microphone.is_none()
-                        || last_packet_poll.elapsed() < MICROPHONE_HEALTH_INTERVAL =>
-                {
-                    continue;
-                }
-                // Invalidated clients can stop signalling the capture event. Check WASAPI
-                // periodically even when a microphone goes quiet.
+                WAIT_TIMEOUT if last_packet_poll.elapsed() < CLIENT_HEALTH_INTERVAL => continue,
+                // When the audio service goes away both loopback and microphone
+                // clients can stop signalling. A quiet valid client reports zero.
                 WAIT_TIMEOUT | WAIT_OBJECT_0 => {}
                 _ => return Err(capture_error("event wait", Error::from_thread())),
             }

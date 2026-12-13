@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 #[path = "paced.rs"]
 mod paced;
 
-const MODEL_MANIFEST: &[u8] = include_bytes!("../../../../../Freely/Resources/model-manifest.json");
+const MODEL_MANIFEST: &[u8] =
+    include_bytes!("../../../../../Resources/Models/macos-parakeet-v3.json");
 const FRAME_SAMPLES: usize = SAMPLE_RATE / 50;
 const DECODE_STEP: usize = SAMPLE_RATE * 32 / 100;
 const DENSE_SECONDS: usize = 1_200;

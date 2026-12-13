@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-12",
+  "platform": {
+    "macOS": "26.6.2",
+    "architecture": "arm64"
+  },
+  "build": {
+    "bundle": "local.freely.app",
+    "signature": "ad hoc",
+    "workerSha256": "24c3afe012e48cd8c4a8237fe094c18a5da281bbf80dafde9035a19f433f9237"
+  },
+  "scope": "Unpaced offline final decodes through the packaged Desktop worker. No live capture, visual timing or recognition of assistance triggers.",
+  "network": "Sandbox network denial verified using a TCP control before each run.",
+  "russian": {
+    "cohort": "ru-common-voice-21-scripted-questions-v1",
+    "license": "CC0-1.0",
+    "attribution": "Mozilla Common Voice",
+    "archiveSha256": "5865b7163a3706bedf362dc5e9d784a7ac4ef664bca2903fd09eba1ce5752cbc",
+    "referenceSha256": "bbcfa2548d870da644632a9662a58c734ebdd4dccd9afa8635628b90da9a43bb",
+    "clipChecksumListSha256": "dfd73121af71b67e64eeb968440936648c73014106163627d73bb9db116fde8b",
+    "conditions": "Scripted questions, acoustic conditions unknown. One 16 kHz mono f32 window per clip.",
+    "clips": 539,
+    "speakers": 437,
+    "audioSeconds": 2294.970125,
+    "referenceWords": 3302,
+    "scorer": "Benchmarks/STT/analyze.py --word-profile unicode",
+    "driverSha256": "05cfe00259e617013f3238b3d4f1faf06ad223c9723de638b7807c0b2a29f9a3",
+    "results": [
+      {
+        "model": "parakeet-tdt-v3-int8",
+        "languageHint": null,
+        "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+        "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+        "wordErrors": 262,
+        "wer": 0.07934585099939431,
+        "emptyClips": 0,
+        "failedClips": 0,
+        "workerExitCode": 0,
+        "priorRevision": "6f5cc49357e3157789125ade0500d5ccd642f9da",
+        "priorWordErrors": 262,
+        "identicalHypotheses": 539,
+        "replaySha256": "6fd806943dc4f19e943f4e2b7291ff70299b855962cf36806852558371d087da",
+        "scoreSha256": "2298962518d0de8b75f4dbb95d75f1b8a44ef21177f9b09b28dc8b2a2d59d23f"
+      },
+      {
+        "model": "whisper-base-q5_1",
+        "languageHint": "ru",
+        "modelRevision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+        "manifestSha256": "e95fdbdfa252dc1ffa78820a8615084156bde6d450a20c4727365b555cb1400e",
+        "wordErrors": 1005,
+        "wer": 0.30436099333737127,
+        "emptyClips": 0,
+        "failedClips": 0,
+        "workerExitCode": 0,
+        "priorRevision": "cdd5ff61c80770776d29864477f22b26a103f89a",
+        "priorWordErrors": 1005,
+        "identicalHypotheses": 539,
+        "replaySha256": "f1dd05e4a10ef359d7ff2aa9b8f7e211c1181708e45362a4b649cba669978c73",
+        "scoreSha256": "51244b67829839daced424ee8671186b735531f50597f98b86598ed000afa176"
+      },
+      {
+        "model": "whisper-small-q5_1",
+        "languageHint": "ru",
+        "modelRevision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+        "manifestSha256": "e95fdbdfa252dc1ffa78820a8615084156bde6d450a20c4727365b555cb1400e",
+        "wordErrors": 526,
+        "wer": 0.15929739551786795,
+        "emptyClips": 0,
+        "failedClips": 0,
+        "workerExitCode": 0,
+        "priorRevision": "cdd5ff61c80770776d29864477f22b26a103f89a",
+        "priorWordErrors": 526,
+        "identicalHypotheses": 539,
+        "replaySha256": "7aef9fcd0c8e4b63d529d61f53685dbdfb2191429c66951d8cf9c25a427b315b",
+        "scoreSha256": "b21221b153480fb04c4c5049d72c0eaa279e91d06ec4b49fefc287ff6ec31049"
+      }
+    ]
+  },
+  "mixed": {
+    "corpus": "RUEG 1.0",
+    "doi": "10.5281/zenodo.11234583",
+    "license": "CC0-1.0",
+    "pcmSha256": "326508febd1f280370340b39551751ec00d3b16a0837f620579a5329b5a9785c",
+    "durationSeconds": 8.1,
+    "scope": "One elicited Russian retelling with an English insertion. No conversational accuracy or word timing claim.",
+    "results": [
+      {
+        "model": "parakeet-tdt-v3-int8",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "matchesPrior": true
+      },
+      {
+        "model": "whisper-base-q5_1",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "matchesPrior": true
+      },
+      {
+        "model": "whisper-base-q5_1",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "matchesPrior": true
+      },
+      {
+        "model": "whisper-small-q5_1",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "matchesPrior": true
+      },
+      {
+        "model": "whisper-small-q5_1",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "matchesPrior": true
+      },
+      {
+        "model": "whisper-medium-q5_0",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false
+      },
+      {
+        "model": "whisper-medium-q5_0",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false
+      },
+      {
+        "model": "whisper-large-v3-turbo-q5_0",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false
+      },
+      {
+        "model": "whisper-large-v3-turbo-q5_0",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false
+      }
+    ]
+  }
+}

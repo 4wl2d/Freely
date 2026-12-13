@@ -275,7 +275,7 @@ impl Drop for InstructionsKeyMonitor {
     }
 }
 
-fn native_frame(bounds: Bounds<Pixels>, view: NSRect, flipped: bool) -> NSRect {
+pub(super) fn native_frame(bounds: Bounds<Pixels>, view: NSRect, flipped: bool) -> NSRect {
     let x = f64::from(f32::from(bounds.origin.x));
     let y = f64::from(f32::from(bounds.origin.y));
     let width = f64::from(f32::from(bounds.size.width));

@@ -6,9 +6,7 @@ use freely_mac_host::protocol::{
     ChatGptSettingsSelection, MeetingLanguage, PanelEvent, CHATGPT_PLAN_FINISHING,
 };
 use freely_storage::ChatGptPlanAnswerSettings;
-use gpui::{
-    div, prelude::*, px, rgb, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful,
-};
+use gpui::{div, prelude::*, rgb, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful};
 use reqwest::Url;
 
 const PAGE_SIZE: usize = 8;
@@ -92,6 +90,7 @@ enum Notice {
     BrowserUnavailable,
     Cancelled,
     Selected,
+    CleanupWarning,
     Disconnected(bool),
     Failed(Failure),
 }
@@ -125,6 +124,10 @@ impl ChatGptSettingsPanel {
 
     pub(crate) fn clear_selected(&mut self) {
         self.selected = None;
+    }
+
+    pub(crate) fn warn_about_retired_key(&mut self) {
+        self.notice = Some(Notice::CleanupWarning);
     }
 
     pub(crate) fn close(&mut self) -> bool {
@@ -430,12 +433,17 @@ impl ChatGptSettingsPanel {
             (
                 Event::Selected {
                     saved: selected,
+                    cleanup_failed,
                     retired_custom_answer,
                 },
                 Operation::Verify { account_id, slug },
             ) if &selected.account_id == account_id && &selected.model_slug == slug => {
                 self.selected = Some(selected);
-                self.notice = Some(Notice::Selected);
+                self.notice = Some(if cleanup_failed {
+                    Notice::CleanupWarning
+                } else {
+                    Notice::Selected
+                });
                 Received::Selected {
                     retired_custom_answer,
                 }
@@ -566,6 +574,10 @@ fn notice_label(notice: Notice, language: MeetingLanguage) -> &'static str {
         Notice::Selected => tr(
             "The verified ChatGPT model is selected.",
             "Выбрана проверенная модель ChatGPT.",
+        ),
+        Notice::CleanupWarning => tr(
+            "ChatGPT is selected. The previous answer API key may still be stored in Keychain.",
+            "Выбрана модель ChatGPT. Прежний ключ API ответов может оставаться в Связке ключей.",
         ),
         Notice::Disconnected(true) => tr(
             "Disconnected and revoked in ChatGPT.",
@@ -979,6 +991,7 @@ mod tests {
                         account_id,
                         model_slug: "other-model".into(),
                     },
+                    cleanup_failed: true,
                     retired_custom_answer: None,
                 },
                 true
@@ -994,6 +1007,7 @@ mod tests {
                         account_id: id.into(),
                         model_slug,
                     },
+                    cleanup_failed: true,
                     retired_custom_answer: None,
                 },
                 true
@@ -1001,5 +1015,6 @@ mod tests {
             Received::Selected { .. }
         ));
         assert_eq!(panel.selected().unwrap().model_slug, slug);
+        assert!(matches!(panel.notice, Some(Notice::CleanupWarning)));
     }
 }

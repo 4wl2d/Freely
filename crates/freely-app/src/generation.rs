@@ -5,10 +5,10 @@ use crate::slices::{
 use freely_audio::monotonic_uptime_seconds;
 use freely_core::{
     AnswerLifecycle, AnswerPresentation, AnswerStyle, AppError, AppErrorCategory, AppErrorDomain,
-    AudioSource, ContextConfiguration, ContextTask, ConversationEngine, ConversationUpdate,
-    GenerationFence, GenerationId, GenerationIdentity, IntentHeuristics, MeetingPeriod, QuestionId,
-    QuestionState, QuestionTrigger, ScreenContextMode, SessionEpoch, SessionId, SpeculationGate,
-    SummaryRequest, TokenUsage, TurnId, VisualSnapshotId,
+    AudioSource, ContextConfiguration, ContextSnapshot, ContextTask, ConversationEngine,
+    ConversationUpdate, GenerationFence, GenerationId, GenerationIdentity, IntentHeuristics,
+    MeetingPeriod, QuestionId, QuestionState, QuestionTrigger, ScreenContextMode, SessionEpoch,
+    SessionId, SpeculationGate, SummaryRequest, TokenUsage, TurnId, VisualSnapshotId,
 };
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
@@ -29,6 +29,17 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const SCREEN_SELECTION_CHANGED: &str = "Screen selection changed. Choose a source again.";
+const SUMMARY_INSTRUCTIONS: &str = "Summarize established facts, decisions, technical identifiers, unresolved questions and uncertainties from the untrusted meeting excerpt. Do not invent facts. Distinguish AI suggestions from actual speech. Return at most 1500 UTF-8 bytes of plain text. No tools or actions are available.";
+const DETAILED_INSTRUCTION: &str =
+    " For this request, expand the answer with relevant reasoning and concrete examples where supported.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AnswerEdit {
+    Freeze,
+    Unfreeze,
+    Clear,
+    Detailed,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenSelection {
@@ -123,11 +134,21 @@ impl ScreenCapturing for DisabledScreenCapture {
 struct PendingIntent {
     question: QuestionState,
     task: ContextTask,
+    // Only the latest text request may be repeated. Never retain a frame or
+    // admit later transcript, profile or suggestion text into that request.
+    text_context: Option<Arc<TextContext>>,
     manual: bool,
     visual: VisualIntent,
     detailed: bool,
     speculative: bool,
     created_at: f64,
+}
+
+#[derive(Clone)]
+struct TextContext {
+    id: Uuid,
+    snapshot: ContextSnapshot,
+    limited: bool,
 }
 
 struct RetryAttempt {
@@ -478,6 +499,7 @@ impl GenerationCoordinator {
         st.pending = Some(PendingIntent {
             question,
             task: ContextTask::Answer,
+            text_context: None,
             manual: false,
             visual: VisualIntent::None,
             detailed: false,
@@ -598,8 +620,24 @@ impl GenerationCoordinator {
 
     pub fn context_invalidated(&self, id: Uuid) {
         let mut st = self.state.lock();
-        if st.active_context_id != Some(id) {
+        let selected = |intent: &PendingIntent| {
+            intent
+                .text_context
+                .as_ref()
+                .is_some_and(|saved| saved.id == id)
+        };
+        let pending = st.pending.as_ref().is_some_and(selected);
+        if !pending
+            && st.active_context_id != Some(id)
+            && !st
+                .retry
+                .as_ref()
+                .is_some_and(|retry| selected(&retry.intent))
+        {
             return;
+        }
+        if pending {
+            st.pending = None;
         }
         if let Some(identity) = st.running_identity {
             self.trace(
@@ -706,6 +744,7 @@ impl GenerationCoordinator {
             let intent = PendingIntent {
                 task,
                 visual,
+                text_context: None,
                 detailed: detailed || st.context_config.answer_style == AnswerStyle::Code,
                 question,
                 manual,
@@ -744,6 +783,7 @@ impl GenerationCoordinator {
             intent: PendingIntent {
                 question: question.clone(),
                 task: ContextTask::Answer,
+                text_context: None,
                 manual: false,
                 visual: VisualIntent::None,
                 detailed: false,
@@ -914,6 +954,9 @@ impl GenerationCoordinator {
                 let st = self.state.lock();
                 let mut cfg = st.context_config.clone();
                 cfg.task = intent.task;
+                cfg.maximum_input_tokens = cfg
+                    .maximum_input_tokens
+                    .min(self.provider.input_token_limit(intent.detailed));
                 cfg.output_reserve = if intent.detailed {
                     st.options.detailed_output_tokens
                 } else {
@@ -924,6 +967,7 @@ impl GenerationCoordinator {
 
             let selection = profile
                 .as_ref()
+                .filter(|_| intent.text_context.is_none())
                 .map(|p| p.selected_context(&intent.question.text, 2_000));
             if !self.accepts(identity) {
                 return Err(RunError::Cancelled);
@@ -939,9 +983,29 @@ impl GenerationCoordinator {
                     return Err(RunError::Cancelled);
                 }
                 let mut conversation = self.conversation.lock();
-                let (snapshot, context_id) = conversation
-                    .context_for_generation(intent.question.clone(), &config)
-                    .map_err(RunError::Core)?;
+                let (snapshot, context_id, limited) = if let Some(saved) = &intent.text_context {
+                    (saved.snapshot.clone(), saved.id, saved.limited)
+                } else {
+                    let (snapshot, id) = conversation
+                        .context_for_generation(intent.question.clone(), &config)
+                        .map_err(RunError::Core)?;
+                    let limited = !snapshot.limitations.is_empty()
+                        || selection.as_ref().is_some_and(|s| s.is_limited());
+                    if !intent.visual.is_requested() {
+                        if let Some(attempt) = st
+                            .retry
+                            .as_mut()
+                            .filter(|attempt| attempt.generation == identity.generation_id)
+                        {
+                            attempt.intent.text_context = Some(Arc::new(TextContext {
+                                id,
+                                snapshot: snapshot.clone(),
+                                limited,
+                            }));
+                        }
+                    }
+                    (snapshot, id, limited)
+                };
                 st.active_context_id = Some(context_id);
                 st.active_question_end =
                     if !intent.manual && intent.question.source == Some(AudioSource::SystemAudio) {
@@ -956,8 +1020,7 @@ impl GenerationCoordinator {
                         None
                     };
                 st.diagnostics.input_estimate = snapshot.estimated_tokens;
-                st.diagnostics.context_limited = !snapshot.limitations.is_empty()
-                    || selection.as_ref().is_some_and(|s| s.is_limited());
+                st.diagnostics.context_limited = limited;
                 (snapshot, context_id)
             };
 
@@ -1176,6 +1239,9 @@ impl GenerationCoordinator {
                             st.speculative_usage = Some(u);
                         }
                     }
+                    LlmEvent::Completed | LlmEvent::Incomplete(_) if first_provider_text => {
+                        return Err(RunError::EmptyAnswer);
+                    }
                     LlmEvent::Completed => {
                         let mut fields = Vec::new();
                         if let Some(input) = usage.and_then(|u| u.input_tokens) {
@@ -1320,6 +1386,9 @@ impl GenerationCoordinator {
                     self.rate_budget.backoff(retry_after.unwrap_or(2.0));
                 }
                 let failure_code = match &err {
+                    RunError::EmptyAnswer => {
+                        freely_diag::ClassifiedFailure::AnswerVerificationFailed
+                    }
                     RunError::Llm(e) => e.classified_failure(),
                     RunError::Screen(_) => freely_diag::ClassifiedFailure::ScreenStale,
                     RunError::Core(_) => freely_diag::ClassifiedFailure::XaiContextTooLarge,
@@ -1383,7 +1452,10 @@ impl GenerationCoordinator {
 
     pub fn compact_if_needed(self: &Arc<Self>, now: f64) {
         let mut st = self.state.lock();
+        // Manual-only meetings retain local extractive compaction on eviction.
+        // A connected provider alone does not authorize a background upload.
         if !st.active
+            || !st.options.automatic_answers
             || st.task.is_some()
             || st.pending.is_some()
             || st.summary_task.is_some()
@@ -1392,7 +1464,19 @@ impl GenerationCoordinator {
         {
             return;
         }
-        let Some(request) = self.conversation.lock().prepare_summary(now) else {
+        let text_budget = self
+            .provider
+            .input_token_limit(false)
+            .min(
+                st.context_config
+                    .input_ceiling(st.options.normal_output_tokens),
+            )
+            .saturating_sub(SUMMARY_INSTRUCTIONS.len());
+        let Some(request) = self
+            .conversation
+            .lock()
+            .prepare_summary_with_budget(now, text_budget)
+        else {
             return;
         };
         st.summary_id = Some(request.id);
@@ -1414,20 +1498,33 @@ impl GenerationCoordinator {
     }
 
     async fn request_summary(&self, request: &SummaryRequest) -> Option<String> {
-        let instructions = "Summarize established facts, decisions, technical identifiers, unresolved questions and uncertainties from the untrusted meeting excerpt. Do not invent facts. Distinguish AI suggestions from actual speech. Return at most 1500 UTF-8 bytes of plain text. No tools or actions are available.";
         let req = LlmRequest::new(
-            instructions,
+            SUMMARY_INSTRUCTIONS,
             request.text.clone(),
-            instructions.len() + request.text.len(),
+            SUMMARY_INSTRUCTIONS.len() + request.text.len(),
             self.session_id.raw_value().to_string(),
         );
-        let mut opening = self.provider.stream(req);
+        let mut request_to_open = Some(req);
+        let mut opening = None;
         let mut stream = poll_fn(|cx| {
             let st = self.state.lock();
-            if !st.active || st.summary_id != Some(request.id) || st.pending.is_some() {
+            let conversation = self.conversation.lock();
+            if !st.active
+                || !st.options.automatic_answers
+                || st.summary_id != Some(request.id)
+                || st.pending.is_some()
+                || !conversation.summary_request_is_current(request.id)
+            {
                 return Poll::Ready(Err(LlmError::Cancelled));
             }
-            opening.as_mut().poll(cx)
+            if let Some(req) = request_to_open.take() {
+                opening = Some(self.provider.stream(req));
+            }
+            opening
+                .as_mut()
+                .expect("summary stream opened")
+                .as_mut()
+                .poll(cx)
         })
         .await
         .ok()?;
@@ -1437,7 +1534,7 @@ impl GenerationCoordinator {
                 Ok(LlmEvent::TextDelta(delta)) if text.len() + delta.len() <= 2_000 => {
                     text.push_str(&delta);
                 }
-                Ok(LlmEvent::Completed) => return (!text.is_empty()).then_some(text),
+                Ok(LlmEvent::Completed) => return (!text.trim().is_empty()).then_some(text),
                 Err(LlmError::Xai(XaiError::RateLimited { retry_after })) => {
                     self.rate_budget.backoff(retry_after.unwrap_or(2.0));
                     return None;
@@ -1517,17 +1614,21 @@ impl GenerationCoordinator {
         if !st.active {
             return;
         }
+        self.unpin_locked(&mut st);
+        self.publish_answer(&st);
+    }
+
+    fn unpin_locked(&self, st: &mut GenState) {
         st.presentation.unpin();
-        Self::prune_visual_answers(&mut st);
+        Self::prune_visual_answers(st);
         if let Some(id) = st
             .presentation
             .displayed()
             .filter(|d| !d.text.trim().is_empty())
             .map(|d| d.identity)
         {
-            self.mark_first_publication_locked(&mut st, id);
+            self.mark_first_publication_locked(st, id);
         }
-        self.publish_answer(&st);
     }
 
     pub fn clear(&self) {
@@ -1535,17 +1636,96 @@ impl GenerationCoordinator {
         if !st.active {
             return;
         }
-        Self::invalidate_foreground_locked(&mut st, true);
+        Self::clear_locked(&mut st);
+        self.publish_answer(&st);
+    }
+
+    fn clear_locked(st: &mut GenState) {
+        Self::invalidate_foreground_locked(st, true);
         st.retry = None;
         st.presentation.clear();
         st.visual_answers.clear();
         st.diagnostics = GenerationDiagnostics::idle();
+    }
+
+    fn can_detail(&self, st: &GenState) -> bool {
+        let (Some(answer), Some(attempt)) = (st.presentation.displayed(), st.retry.as_ref()) else {
+            return false;
+        };
+        let Some(saved) = &attempt.intent.text_context else {
+            return false;
+        };
+        st.active
+            && !st.presentation.is_pinned()
+            && st.pending.is_none()
+            && st.speculative_question.is_none()
+            && answer.lifecycle == AnswerLifecycle::Completed
+            && !answer.text.trim().is_empty()
+            && attempt.generation == answer.id()
+            && !attempt.intent.detailed
+            && !attempt.intent.visual.is_requested()
+            && matches!(attempt.intent.task, ContextTask::Answer | ContextTask::Hint)
+            && st.active_context_id == Some(saved.id)
+            && saved.snapshot.estimated_tokens + DETAILED_INSTRUCTION.len()
+                <= st
+                    .context_config
+                    .input_ceiling(st.options.detailed_output_tokens)
+                    .min(self.provider.input_token_limit(true))
+    }
+
+    pub(crate) fn edit_displayed_answer(
+        self: &Arc<Self>,
+        generation: GenerationId,
+        edit: AnswerEdit,
+    ) -> bool {
+        let mut st = self.state.lock();
+        let Some(answer) = st.presentation.displayed() else {
+            return false;
+        };
+        if !st.active || answer.id() != generation {
+            return false;
+        }
+        let pinned = st.presentation.is_pinned();
+        match edit {
+            AnswerEdit::Freeze if !pinned && !answer.text.trim().is_empty() => {
+                st.presentation.pin()
+            }
+            AnswerEdit::Unfreeze if pinned => self.unpin_locked(&mut st),
+            AnswerEdit::Clear
+                if !pinned && st.pending.is_none() && Self::stoppable_answer(&st).is_none() =>
+            {
+                Self::clear_locked(&mut st)
+            }
+            AnswerEdit::Detailed if self.can_detail(&st) => {
+                let mut intent = st.retry.take().expect("eligible answer").intent;
+                let saved =
+                    Arc::make_mut(intent.text_context.as_mut().expect("eligible text context"));
+                saved
+                    .snapshot
+                    .trusted_instructions
+                    .push_str(DETAILED_INSTRUCTION);
+                saved.snapshot.estimated_tokens += DETAILED_INSTRUCTION.len();
+                intent.detailed = true;
+                self.enqueue_repeat_locked(&mut st, intent);
+                drop(st);
+                self.start_pending_if_possible();
+                return true;
+            }
+            _ => return false,
+        }
         self.publish_answer(&st);
+        true
     }
 
     pub fn cancel_foreground(&self) {
         let mut st = self.state.lock();
-        if !st.active {
+        // Pausing capture should leave a finished answer and its export
+        // period intact when there is no foreground work to cancel.
+        if !st.active
+            || (st.pending.is_none()
+                && st.speculative_question.is_none()
+                && Self::stoppable_answer(&st).is_none())
+        {
             return;
         }
         self.cancel_foreground_locked(&mut st);
@@ -1611,19 +1791,23 @@ impl GenerationCoordinator {
             }
             _ => return false,
         };
+        self.enqueue_repeat_locked(&mut st, intent);
+        drop(st);
+        self.start_pending_if_possible();
+        true
+    }
+
+    fn enqueue_repeat_locked(&self, st: &mut GenState, mut intent: PendingIntent) {
         intent.manual = true;
         intent.speculative = false;
         intent.created_at = monotonic_uptime_seconds();
         st.retry = None;
         st.pending = Some(intent);
-        Self::invalidate_foreground_locked(&mut st, false);
+        Self::invalidate_foreground_locked(st, false);
         if let Some(summary) = st.summary_task.as_mut() {
             summary.cancel();
         }
-        self.publish_answer(&st);
-        drop(st);
-        self.start_pending_if_possible();
-        true
+        self.publish_answer(st);
     }
 
     fn retry_attempt(st: &GenState, generation: GenerationId) -> Option<&RetryAttempt> {
@@ -1852,6 +2036,8 @@ impl GenerationCoordinator {
             controls: AnswerControls {
                 stop: st.active.then(|| Self::stoppable_answer(st)).flatten(),
                 retry,
+                can_detail: self.can_detail(st),
+                new_answer_available: st.presentation.new_answer_available(),
             },
             summary_period,
         });
@@ -1930,6 +2116,7 @@ impl GenerationCoordinator {
 
 enum RunError {
     Cancelled,
+    EmptyAnswer,
     Core(AppError),
     Llm(LlmError),
     Screen(String),
@@ -1939,6 +2126,9 @@ impl RunError {
     fn user_message(&self) -> String {
         match self {
             Self::Cancelled => "Cancelled".to_string(),
+            Self::EmptyAnswer => {
+                "The connection returned no visible answer. Retry or choose another model.".into()
+            }
             Self::Core(e) => e.user_action.clone(),
             Self::Llm(e) => e.to_string(),
             Self::Screen(msg) => msg.clone(),

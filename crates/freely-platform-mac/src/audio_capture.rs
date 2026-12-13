@@ -74,9 +74,13 @@ pub fn list_audio_applications() -> Vec<AudioApplication> {
                 {
                     return None;
                 }
+                let bundle_id = app.bundleIdentifier()?.to_string();
+                if crate::is_freely_bundle(&bundle_id) {
+                    return None;
+                }
                 Some(AudioApplication {
                     pid,
-                    bundle_id: app.bundleIdentifier()?.to_string(),
+                    bundle_id,
                     name: app.localizedName()?.to_string(),
                 })
             })
@@ -339,7 +343,28 @@ struct IoProcContext {
     active: AtomicBool,
 }
 
+fn require_open_ingress(ingress: &AudioIngress) -> Result<(), AudioCaptureError> {
+    if ingress.is_accepting() {
+        Ok(())
+    } else {
+        Err(AudioCaptureError::Configuration(
+            "Capture was stopped.".into(),
+        ))
+    }
+}
+
 impl IoProcContext {
+    fn check_start(&self) -> Result<(), AudioCaptureError> {
+        require_open_ingress(&self.ingress)?;
+        if !self.active.load(Ordering::Acquire) {
+            return Err(AudioCaptureError::Configuration(
+                "The selected audio source changed while starting. Select it again to resume."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn fail(&self, message: &'static str) {
         self.active.store(false, Ordering::Release);
         self.ingress.fail(message);
@@ -587,6 +612,7 @@ impl CoreAudioInputStream {
         device_uid: Option<&str>,
         ingress: Arc<AudioIngress>,
     ) -> Result<Self, AudioCaptureError> {
+        require_open_ingress(&ingress)?;
         if microphone_authorization_status() != AVAuthorizationStatus::Authorized {
             return Err(AudioCaptureError::Denied);
         }
@@ -637,6 +663,7 @@ impl CoreAudioInputStream {
         scope: CaptureScope,
         ingress: Arc<AudioIngress>,
     ) -> Result<Self, AudioCaptureError> {
+        require_open_ingress(&ingress)?;
         let tap = CoreAudioProcessTap::create(scope).map_err(tap_capture_error)?;
         Self::process_tap(tap, ingress, None)
     }
@@ -663,6 +690,8 @@ impl CoreAudioInputStream {
         ingress: Arc<AudioIngress>,
         clock: Option<HostClock>,
     ) -> Result<Self, AudioCaptureError> {
+        // Creating the tap can wait on a permission prompt past Pause or End.
+        require_open_ingress(&ingress)?;
         let tap = Arc::new(tap);
         let tap_id = tap.tap_id();
         let format = read_format(tap_id, kAudioTapPropertyFormat)?;
@@ -781,15 +810,12 @@ impl CoreAudioInputStream {
                 "Core Audio did not return an input callback identifier.".into(),
             ));
         }
+        // Permission, route or consent can change while HAL sets up the callback.
+        // Drop tears down the device if the request is retired during Start.
+        self.context.check_start()?;
         let status = unsafe { AudioDeviceStart(self.device, self.io_proc_id) };
         check_status(status, "could not start the selected audio input")?;
-        if !self.context.active.load(Ordering::Acquire) {
-            return Err(AudioCaptureError::Configuration(
-                "The selected audio source changed while starting. Select it again to resume."
-                    .into(),
-            ));
-        }
-        Ok(())
+        self.context.check_start()
     }
 
     pub fn stop(self) {
@@ -909,6 +935,46 @@ fn create_tap_aggregate_device(tap_uid: &str) -> Result<AudioObjectID, AudioCapt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_start_skips_both_input_selection_and_tap_creation() {
+        let ingress = Arc::new(AudioIngress::default());
+        ingress.close();
+        // Neither source exists, so even a regression cannot start capture.
+        let scope = CaptureScope::Application {
+            pid: std::process::id() as i32,
+            bundle_id: "local.freely.nonexistent".into(),
+        };
+        for result in [
+            CoreAudioInputStream::start_process_tap(scope, ingress.clone()),
+            CoreAudioInputStream::start_microphone(Some(""), ingress),
+        ] {
+            assert!(matches!(result, Err(AudioCaptureError::Configuration(_))));
+        }
+    }
+
+    #[test]
+    fn a_grant_revoked_during_setup_cannot_start_even_if_reauthorized_later() {
+        let approved = Arc::new(AtomicBool::new(true));
+        let grant = approved.clone();
+        let context = IoProcContext {
+            ingress: Arc::new(AudioIngress::with_admission(Arc::new(move || {
+                grant.load(Ordering::Acquire)
+            }))),
+            format: PcmFormat {
+                sample_rate: 48_000.0,
+                encoding: SampleEncoding::Float32,
+            },
+            scratch_mono: Mutex::new(Box::default()),
+            clock: HostClock::new().unwrap(),
+            active: AtomicBool::new(true),
+        };
+        assert!(context.check_start().is_ok());
+        approved.store(false, Ordering::Release);
+        assert!(context.check_start().is_err());
+        approved.store(true, Ordering::Release);
+        assert!(context.check_start().is_err());
+    }
 
     #[test]
     fn enumerates_local_sources_without_mutating_default_device() {

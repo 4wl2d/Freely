@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 import time
 
 import verify
@@ -39,11 +41,14 @@ def lock_panel(preview, session, panel):
 
 def check_active(preview, evidence, panel):
     preview.cli("start")
+    # A correction to selected interim speech rightly cancels an answer.
+    # Exercise the sharing lock with a finalized excerpt on both tracks.
     running = verify.wait_for(
         preview.status,
         lambda status: status["session_status"] == "Running" and status["session_pid"]
-        and status["preview_evidence"]["capture_ready"] and status["transcript_segments"] >= 2,
-        70, "active fixture session and transcript",
+        and status["preview_evidence"]["capture_ready"] and status["transcript_segments"] >= 2
+        and status["preview_evidence"]["interim_segments"] == 0,
+        70, "active fixture session and finalized transcript",
     )
     session = running["session_pid"]
     verify.require(preview.owned_helper(session, preview.session_exe), "Expected the owned native session helper")
@@ -55,7 +60,7 @@ def check_active(preview, evidence, panel):
         ).split()
     ]
     verify.require(len(workers) == 1, "Expected one owned Core ML worker")
-    responding = ("Waiting for response", "Waiting for Grok", "Streaming")
+    responding = verify.RESPONDING
     preview.cli("ask", verify.DRAFT)
     verify.wait_for(preview.status, lambda status: status["generation_status"] in responding,
                     3, "response in progress")
@@ -134,28 +139,40 @@ def main():
     output = verify.local_fixture_output(args.output)
     verify.outside_freely_profiles(verify.fixture_login_home(), app, fixture, model_cache, output)
     verify.verify_local_fixture_model(app, model_cache)
-    input_hashes = {}
-    for name in ("local.f32", "remote.f32"):
-        clip = (fixture / name).resolve(strict=True)
-        verify.outside_freely_profiles(verify.fixture_login_home(), clip)
-        size = clip.stat().st_size
-        verify.require(clip.is_file() and size > 0 and size % 4 == 0, f"Expected 32-bit floating-point fixture {name}")
-        with clip.open("rb") as stream:
-            input_hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    preview = verify.Preview(app, None, fixture, model_cache)
     nonce = secrets.token_hex(16)
+    runtime = Path("/tmp") / f"freely-qa-{os.geteuid()}-{nonce}"
+    pcm = runtime / "pcm"
+    preview = verify.Preview(app, None, pcm, model_cache)
     report = {
         "schemaVersion": 1,
         "startedAtUtc": datetime.now(timezone.utc).isoformat(),
         "scope": "Native packaged Preview, synthetic PCM and fixture provider, display lock through IPC.",
         "bundleExecutableSha256": verify.package_evidence(app),
-        "inputPcmSha256": input_hashes,
+        "inputPcmSha256": {},
         "activeSession": {},
         "restart": {},
         "passed": False,
     }
     os.umask(0o077)
+    runtime.mkdir(mode=0o700)
+    identity = verify.private_directory_identity(runtime)
     try:
+        (runtime / "profile").mkdir(mode=0o700)
+        # LaunchServices starts a separate helper. It must only open the two
+        # QA clips, without needing access to the source folder or its markers.
+        pcm.mkdir(mode=0o700)
+        limit = 32 * 1024 * 1024
+        for name in ("local.f32", "remote.f32"):
+            clip = (fixture / name).resolve(strict=True)
+            verify.outside_freely_profiles(verify.fixture_login_home(), clip)
+            verify.require(clip.is_file(), f"Expected regular file {name}")
+            with clip.open("rb") as stream:
+                data = stream.read(limit + 1)
+            verify.require(0 < len(data) <= limit and len(data) % 4 == 0,
+                           f"Expected 32-bit floating-point fixture up to 32 MiB for {name}")
+            with (pcm / name).open("xb") as staged:
+                staged.write(data)
+            report["inputPcmSha256"][name] = hashlib.sha256(data).hexdigest()
         preview.launch(nonce)
         initial_panel = preview.visible()["panel_pid"]
         verify.require(preview.owned_panel(initial_panel), "Expected an owned initial panel")
@@ -171,6 +188,9 @@ def main():
                 preview.host = preview.fixture_host(status)
                 preview.cleanup()
             verify.require(not verify.process_snapshot(app), "An owned Preview process survived cleanup")
+            verify.require(verify.private_directory_identity(runtime) == identity,
+                           "The isolated Preview directory changed ownership")
+            shutil.rmtree(runtime)
             report["cleanup"] = "passed"
         except (verify.CheckError, OSError, ValueError, subprocess.TimeoutExpired) as error:
             report["cleanup"] = str(error)

@@ -21,6 +21,11 @@ pub type LlmEventStream = mpsc::Receiver<Result<LlmEvent, LlmError>>;
 pub(crate) const RESPONSES_ENDPOINT: &str = "https://api.x.ai/v1/responses";
 
 pub trait LlmProviding: Send + Sync {
+    /// Maximum estimated input after reserving space for framing and the answer.
+    fn input_token_limit(&self, _detailed: bool) -> usize {
+        16_000
+    }
+
     fn stream(
         &self,
         request: LlmRequest,

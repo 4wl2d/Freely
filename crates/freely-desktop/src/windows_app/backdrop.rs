@@ -41,11 +41,22 @@ impl Backdrop {
 }
 
 impl SetupWindow {
-    pub(super) fn set_backdrop_opacity(&mut self, percent: u8, cx: &mut Context<Self>) {
+    pub(super) fn set_backdrop_opacity(
+        &mut self,
+        percent: u8,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let interface_visible = self.settings_chrome_visible()
+            && self.settings_for_window(window).is_some_and(|settings| {
+                settings.section == super::settings_window::Section::Interface
+            });
         if !OPACITIES.contains(&percent)
             || !self.translucent_backdrop
             || self.display_ui_hidden()
-            || self.hint_shortcut_editor.is_none()
+            || !self.settings_accepts_control(window)
+            || self.native_dialog_open()
+            || (!interface_visible && self.hint_shortcut_editor.is_none())
             || self
                 .display_share
                 .as_ref()

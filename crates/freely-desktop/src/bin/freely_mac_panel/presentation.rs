@@ -1,13 +1,12 @@
-use super::PanelView;
-use crate::preparation::{option, text};
-use crate::Message;
+use super::{sharing_control as control, sharing_text, AccessibilityFrame, PanelView, Target};
+use crate::preparation::text;
 use freely_mac_host::protocol::{
     MeetingLanguage, PresentationAction, PresentationData, PresentationFailure, PresentationPhase,
     PresentationReply, PresentationRequest, PresentationSource, PresentationStatus,
 };
-use gpui::{div, prelude::*, rgb, Context, Div, ElementId, KeyDownEvent, SharedString, Stateful};
+use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Open,
     Close,
@@ -16,7 +15,10 @@ pub enum Action {
     Select(String),
     Start(String),
     Stop,
-    ApproveAnswer(String),
+    ApproveAnswer {
+        output_revision: u64,
+        answer_id: String,
+    },
     ClearAnswer,
 }
 
@@ -172,14 +174,20 @@ impl PresentationPicker {
             Action::Stop if picker.can_stop(status) => {
                 self.request(PresentationAction::Stop, Pending::Stop)
             }
-            Action::ApproveAnswer(answer_id)
-                if ready
-                    && status.phase == PresentationPhase::Live
-                    && status.current_answer_id.as_ref() == Some(&answer_id)
-                    && visible_answer_id == Some(answer_id.as_str()) =>
+            Action::ApproveAnswer {
+                output_revision,
+                answer_id,
+            } if ready
+                && status.phase == PresentationPhase::Live
+                && status.output_revision == output_revision
+                && status.current_answer_id.as_ref() == Some(&answer_id)
+                && visible_answer_id == Some(answer_id.as_str()) =>
             {
                 self.request(
-                    PresentationAction::ApproveAnswer { answer_id },
+                    PresentationAction::ApproveAnswer {
+                        output_revision,
+                        answer_id,
+                    },
                     Pending::Approve,
                 )
             }
@@ -231,36 +239,11 @@ impl PresentationPicker {
     }
 }
 
-pub(super) fn control(
-    cx: &Context<PanelView>,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    action: Action,
-) -> Stateful<Div> {
-    let key_action = action.clone();
-    option(id, label, selected)
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::Presentation(action.clone()));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            let modifiers = event.keystroke.modifiers;
-            if !modifiers.control
-                && !modifiers.alt
-                && !modifiers.platform
-                && !modifiers.shift
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                cx.stop_propagation();
-                let _ = view.send.send(Message::Presentation(key_action.clone()));
-            }
-        }))
-}
-
 pub(super) fn render(
     presentation: &PresentationPicker,
     status: &PresentationStatus,
     language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Div {
     let content = div().flex().flex_col().gap_2();
@@ -270,64 +253,83 @@ pub(super) fn render(
     let tr = |english, russian| text(language, english, russian);
     let pending = picker.pending();
     let ready = pending.is_none();
+    let phase = match status.phase {
+        PresentationPhase::Idle => tr("Presentation is off", "Показ выключен"),
+        PresentationPhase::Starting => tr("Starting Presentation…", "Запускаем показ…"),
+        PresentationPhase::Live => tr("Presentation is live", "Показ работает"),
+        PresentationPhase::Neutral => tr(
+            "Source unavailable · neutral screen",
+            "Источник недоступен · нейтральный экран",
+        ),
+    };
+    let selected = status.source.as_ref().or_else(|| {
+        picker
+            .sources
+            .iter()
+            .find(|source| Some(&source.id) == picker.selected.as_ref())
+    });
+    let mut source = selected.map_or_else(
+        || phase.to_owned(),
+        |source| format!("{phase} · {} · {}", tr("Source", "Источник"), source.label),
+    );
+    if status.shows_answer {
+        source.push_str(tr(" · Answer layer is visible", " · Слой ответа виден"));
+    }
     content
-        .child(match status.phase {
-            PresentationPhase::Idle => tr("Presentation is off", "Показ выключен"),
-            PresentationPhase::Starting => tr("Starting Presentation…", "Запускаем показ…"),
-            PresentationPhase::Live => tr("Presentation is live", "Показ работает"),
-            PresentationPhase::Neutral => tr("Source unavailable · neutral screen", "Источник недоступен · нейтральный экран"),
-        })
-        .when_some(status.source.as_ref(), |content, source| {
-            content.child(format!("{} · {}", tr("Source", "Источник"), source.label))
-        })
-        .child(tr(
+        .child(sharing_text(accessibility, Target::PresentationState, "Freely Presentation", source))
+        .child(sharing_text(accessibility, Target::PresentationInstructions,
+            tr("Sharing instructions", "Как поделиться окном"), tr(
             "Share the Freely Presentation window in your meeting app. Your draft and settings stay in your private Freely panel.",
             "В приложении для встречи выберите для показа окно Freely Presentation. Черновик и настройки остаются в личной панели Freely.",
-        ))
+        ).to_owned()))
         .child(
             div().flex().flex_wrap().gap_2()
                 .when(picker.can_stop(status), |actions| actions.child(control(
-                    cx, "presentation-stop", tr("Stop Presentation", "Остановить показ"), true, Action::Stop,
+                    cx, accessibility, "presentation-stop", tr("Stop Presentation", "Остановить показ"), true, Action::Stop,
                 )))
                 .when(picker.can_clear(status), |actions| actions.child(control(
-                    cx, "presentation-clear-answer", tr("Remove answer layer", "Убрать слой ответа"), false, Action::ClearAnswer,
+                    cx, accessibility, "presentation-clear-answer", tr("Remove answer layer", "Убрать слой ответа"), false, Action::ClearAnswer,
                 )))
                 .when(ready && picker.error == Some(PresentationFailure::PermissionRequired), |actions| actions.child(control(
-                    cx, "presentation-permission", tr("Request screen access", "Запросить доступ к экрану"), false, Action::RequestPermission,
+                    cx, accessibility, "presentation-permission", tr("Request screen access", "Запросить доступ к экрану"), false, Action::RequestPermission,
                 )))
                 .when(ready && can_pick_source(status), |actions| actions.child(control(
-                    cx, "presentation-refresh", tr("Refresh windows", "Обновить список окон"), false, Action::Refresh,
+                    cx, accessibility, "presentation-refresh", tr("Refresh windows", "Обновить список окон"), false, Action::Refresh,
                 )))
-                .child(control(cx, "presentation-close", tr("Close controls", "Закрыть настройки показа"), false, Action::Close)),
+                .child(control(cx, accessibility, "presentation-close", tr("Close controls", "Закрыть настройки показа"), false, Action::Close)),
         )
         .when_some(pending, |content, pending| {
-            content.child(match pending {
+            let message = match pending {
                 Pending::Sources => tr("Looking for windows…", "Ищем окна…"),
                 Pending::Permission => tr("Waiting for screen access…", "Ожидаем разрешение…"),
                 Pending::Start => tr("Starting…", "Запускаем…"),
                 Pending::Stop => tr("Stopping…", "Останавливаем…"),
                 Pending::Approve => tr("Adding the answer layer…", "Добавляем слой ответа…"),
                 Pending::Clear => tr("Removing the answer layer…", "Убираем слой ответа…"),
-            })
+            };
+            content.child(sharing_text(accessibility, Target::PresentationNotice,
+                "Freely Presentation", message.to_owned()))
         })
         .when_some(picker.error, |content, error| {
-            content.child(div().text_color(rgb(crate::appearance::colors().danger)).child(error_label(error, language)))
+            content.child(sharing_text(accessibility, Target::PresentationNotice,
+                "Freely Presentation", error_label(error, language).to_owned())
+                .text_color(rgb(crate::appearance::colors().danger)))
         })
-        .when(status.shows_answer, |content| content.child(tr("Answer layer is visible", "Слой ответа виден")))
         .when(ready && can_pick_source(status), |content| {
             content
                 .child(tr("Choose an external window", "Выберите окно другого приложения"))
                 .when(picker.sources.is_empty() && picker.error.is_none(), |content| {
-                    content.child(tr("No external windows available.", "Нет доступных окон других приложений."))
+                    content.child(sharing_text(accessibility, Target::PresentationNotice,
+                        "Freely Presentation", tr("No external windows available.", "Нет доступных окон других приложений.").to_owned()))
                 })
                 .children(picker.sources.iter().enumerate().map(|(index, source)| {
                     let selected = picker.selected.as_ref() == Some(&source.id);
                     div().flex().gap_2().child(control(
-                        cx, ("presentation-source", index), source.label.clone(), selected,
+                        cx, accessibility, format!("presentation-source-{index}"), source.label.clone(), selected,
                         Action::Select(source.id.clone()),
                     ).flex_1().min_w_0())
                     .when(selected, |row| row.child(control(
-                        cx, "presentation-start", tr("Start Presentation", "Начать показ"), true,
+                        cx, accessibility, "presentation-start", tr("Start Presentation", "Начать показ"), true,
                         Action::Start(source.id.clone()),
                     ).flex_none()))
                 }))
@@ -336,14 +338,17 @@ pub(super) fn render(
 
 pub(super) fn answer_control(
     presentation: &PresentationPicker,
+    status: Option<&PresentationStatus>,
     visible_answer_id: Option<&str>,
     language: MeetingLanguage,
+    accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Option<Stateful<Div>> {
     let picker = presentation.state.as_ref()?;
     let id = visible_answer_id.filter(|_| picker.pending.is_none())?;
     Some(control(
         cx,
+        accessibility,
         "presentation-approve-answer",
         text(
             language,
@@ -351,7 +356,10 @@ pub(super) fn answer_control(
             "Показать этот ответ в окне презентации",
         ),
         true,
-        Action::ApproveAnswer(id.to_owned()),
+        Action::ApproveAnswer {
+            output_revision: status?.output_revision,
+            answer_id: id.to_owned(),
+        },
     ))
 }
 
@@ -385,6 +393,7 @@ mod tests {
     fn status(phase: PresentationPhase) -> PresentationStatus {
         PresentationStatus {
             session_id: "meeting-1".into(),
+            output_revision: 1,
             phase,
             source: None,
             current_answer_id: Some("reviewed".into()),
@@ -451,19 +460,44 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_approval_cannot_expose_the_answer_on_a_replacement_output() {
+        let mut live = status(PresentationPhase::Live);
+        let mut picker = PresentationPicker::default();
+        let request = picker.action(Action::Open, Some(&live), None).unwrap();
+        picker.received(source_reply(&request), Some(&live));
+        let reviewed = Action::ApproveAnswer {
+            output_revision: live.output_revision,
+            answer_id: "reviewed".into(),
+        };
+        let crate::Message::Presentation(delayed) = super::super::Choice::from(reviewed).message()
+        else {
+            panic!("the accessibility button must use the same Presentation action");
+        };
+        // Even restarting the same window requires a fresh approval.
+        live.output_revision += 1;
+        assert!(picker
+            .action(delayed, Some(&live), Some("reviewed"))
+            .is_none());
+    }
+
+    #[test]
     fn approval_requires_the_visible_answer_and_close_sends_no_stop() {
         let status = status(PresentationPhase::Live);
         let mut picker = PresentationPicker::default();
         let request = picker.action(Action::Open, Some(&status), None).unwrap();
         picker.received(source_reply(&request), Some(&status));
-        let action = Action::ApproveAnswer("reviewed".into());
+        let action = Action::ApproveAnswer {
+            output_revision: status.output_revision,
+            answer_id: "reviewed".into(),
+        };
         assert!(picker
             .action(action.clone(), Some(&status), Some("older"))
             .is_none());
         assert!(picker.action(action.clone(), Some(&status), None).is_none());
         assert!(matches!(
             picker.action(action, Some(&status), Some("reviewed")).unwrap().action,
-            PresentationAction::ApproveAnswer { answer_id } if answer_id == "reviewed"
+            PresentationAction::ApproveAnswer { output_revision, answer_id }
+                if output_revision == status.output_revision && answer_id == "reviewed"
         ));
         assert!(matches!(
             picker

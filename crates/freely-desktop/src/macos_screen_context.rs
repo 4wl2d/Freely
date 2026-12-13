@@ -5,7 +5,7 @@ use freely_app::{CapturedVisualFrame, ScreenCapturing, ScreenSelection};
 use freely_core::{ScreenContextMode, VisualSnapshotId};
 use freely_platform_mac::screen_capture::{
     capture_still, capture_still_bounded, verify_screen_selection, ScreenCaptureError,
-    ScreenCaptureSelection, ScreenFrame,
+    ScreenCaptureSelection, ScreenFrame, ScreenGeometry,
 };
 use parking_lot::Mutex;
 use std::{
@@ -96,19 +96,20 @@ impl From<ScreenCaptureError> for ScreenContextError {
 
 struct StagedPreview {
     frame: ScreenPreview,
+    geometry: ScreenGeometry,
     expires_at: Instant,
 }
 
 enum Approval {
     OneFrame(StagedPreview),
-    Automatic,
+    Automatic(ScreenGeometry),
 }
 
 impl Approval {
     fn mode(&self) -> ScreenContextMode {
         match self {
             Self::OneFrame(_) => ScreenContextMode::Manual,
-            Self::Automatic => ScreenContextMode::Automatic,
+            Self::Automatic(_) => ScreenContextMode::Automatic,
         }
     }
 }
@@ -124,6 +125,16 @@ struct State {
 }
 
 impl State {
+    fn reviewed_selection(&self) -> Result<ScreenCaptureSelection, ScreenContextError> {
+        let mut native = native_selection(self.selection()?)?;
+        native.reviewed_geometry = match &self.approval {
+            Some(Approval::OneFrame(preview)) => Some(preview.geometry),
+            Some(Approval::Automatic(geometry)) => Some(*geometry),
+            None => self.preview.as_ref().map(|preview| preview.geometry),
+        };
+        Ok(native)
+    }
+
     fn selection(&self) -> Result<&ScreenSelection, ScreenContextError> {
         self.selection
             .as_ref()
@@ -228,6 +239,7 @@ impl MacScreenContext {
             }
             state.preview = Some(StagedPreview {
                 frame: preview.clone(),
+                geometry: frame.source_geometry,
                 expires_at: Instant::now() + PREVIEW_LIFETIME,
             });
         }
@@ -260,7 +272,9 @@ impl MacScreenContext {
         id: VisualSnapshotId,
         recipient: &ScreenContextRecipient,
     ) -> Result<(), ScreenContextError> {
-        self.confirm_preview(id, recipient, |_| Approval::Automatic)
+        self.confirm_preview(id, recipient, |preview| {
+            Approval::Automatic(preview.geometry)
+        })
     }
 
     fn confirm_preview(
@@ -317,7 +331,7 @@ impl MacScreenContext {
             {
                 return Ok(());
             }
-            (native_selection(state.selection()?)?, state.revision)
+            (state.reviewed_selection()?, state.revision)
         };
         self.await_current(revision, verify_screen_selection(native))
             .await
@@ -335,8 +349,11 @@ impl MacScreenContext {
     {
         let (native, revision, preview) = {
             let mut state = self.state.lock();
+            if state.mode == ScreenContextMode::Off {
+                return Err(ScreenContextError::ContextOff);
+            }
+            let native = state.reviewed_selection()?;
             let preview = match state.mode {
-                ScreenContextMode::Off => return Err(ScreenContextError::ContextOff),
                 ScreenContextMode::Manual if manual => match state.approval.take() {
                     Some(Approval::OneFrame(preview)) if Instant::now() < preview.expires_at => {
                         Some(preview)
@@ -344,17 +361,13 @@ impl MacScreenContext {
                     _ => return Err(ScreenContextError::ConfirmationRequired),
                 },
                 ScreenContextMode::Automatic
-                    if matches!(state.approval, Some(Approval::Automatic)) =>
+                    if matches!(state.approval, Some(Approval::Automatic(_))) =>
                 {
                     None
                 }
                 _ => return Err(ScreenContextError::ConfirmationRequired),
             };
-            (
-                native_selection(state.selection()?)?,
-                state.revision,
-                preview,
-            )
+            (native, state.revision, preview)
         };
         let frame = if let Some(preview) = preview {
             self.await_current(revision, verify(native)).await?;
@@ -362,6 +375,7 @@ impl MacScreenContext {
                 return Err(ScreenContextError::ConfirmationRequired);
             }
             ScreenFrame {
+                source_geometry: preview.geometry,
                 png: preview.frame.png.to_vec(),
                 width: preview.frame.width,
                 height: preview.frame.height,
@@ -506,6 +520,7 @@ fn native_selection(
     Ok(ScreenCaptureSelection {
         id: selection.source_id.parse()?,
         display_crop: selection.display_crop,
+        reviewed_geometry: None,
     })
 }
 
@@ -531,6 +546,11 @@ mod tests {
 
     fn frame(marker: u8) -> ScreenFrame {
         ScreenFrame {
+            source_geometry: ScreenGeometry {
+                width_points: 1440.,
+                height_points: 900.,
+                point_pixel_scale: 2.,
+            },
             width: 1,
             height: 1,
             png: vec![marker],
@@ -572,7 +592,10 @@ mod tests {
         );
         context.configure(ScreenContextMode::Manual, selection);
         let captured = context
-            .capture_with(true, no_native_capture, |_| future::ready(Ok(())))
+            .capture_with(true, no_native_capture, |selection| {
+                assert_eq!(selection.reviewed_geometry, Some(frame(10).source_geometry));
+                future::ready(Ok(()))
+            })
             .await
             .unwrap();
         assert_eq!(captured.png, &*preview.png);
@@ -619,6 +642,40 @@ mod tests {
             .unwrap();
         assert_eq!(captured.png, vec![20]);
         assert!(context.is_current(&captured));
+    }
+
+    #[tokio::test]
+    async fn automatic_capture_retires_a_changed_source_until_a_new_review() {
+        let recipient = recipient();
+        let context = MacScreenContext::new(Some(recipient.clone()));
+        let source = selection("window:31:95");
+        context.configure(ScreenContextMode::Off, source.clone());
+        let preview = fixture_preview(&context).await;
+        context.confirm_automatic(preview.id, &recipient).unwrap();
+        context.configure(ScreenContextMode::Automatic, source);
+        let lost = context
+            .capture_with(
+                false,
+                |selection| {
+                    // The user's 1x1 encoded preview came from a much larger native source.
+                    assert_eq!(selection.reviewed_geometry, Some(frame(10).source_geometry));
+                    future::ready(Err(ScreenCaptureError::SourceUnavailable))
+                },
+                |_| future::ready(Ok(())),
+            )
+            .await;
+        assert!(matches!(
+            lost,
+            Err(ScreenContextError::Native(
+                ScreenCaptureError::SourceUnavailable
+            ))
+        ));
+        assert!(matches!(
+            context
+                .capture_with(false, no_native_capture, |_| future::ready(Ok(())))
+                .await,
+            Err(ScreenContextError::ContextOff)
+        ));
     }
 
     #[tokio::test]

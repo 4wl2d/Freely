@@ -1,5 +1,7 @@
 # Swift preview background test harness
 
+This harness is preserved at `5e324d2`. Use the [Rust workspace checks](../CONTRIBUTING.md) for current builds.
+
 Use the short background checks while continuing to work on the Mac:
 
 ```sh

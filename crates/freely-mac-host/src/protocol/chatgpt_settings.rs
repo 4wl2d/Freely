@@ -57,6 +57,9 @@ pub enum ChatGptSettingsEvent {
     },
     Selected {
         saved: ChatGptSettingsSelection,
+        #[serde(default)]
+        cleanup_failed: bool,
+        // Older helpers delegated custom credential cleanup to the panel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retired_custom_answer: Option<CustomAnswerSettings>,
     },

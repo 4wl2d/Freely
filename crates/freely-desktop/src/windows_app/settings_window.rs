@@ -23,6 +23,7 @@ pub(super) enum Section {
 
 pub(super) struct SettingsWindow {
     pub(super) handle: AnyWindowHandle,
+    pub(super) focus: gpui::FocusHandle,
     pub(super) section: Section,
     pub(super) accessibility: Rc<accessibility::Bridge>,
     hwnd: HWND,
@@ -272,8 +273,11 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
                         .detach();
                     false
                 });
+                let focus = cx.focus_handle().tab_stop(false);
+                window.focus(&focus);
                 view.settings_window = Some(SettingsWindow {
                     handle,
+                    focus,
                     section: Section::Audio,
                     accessibility,
                     hwnd,

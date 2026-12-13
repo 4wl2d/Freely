@@ -247,7 +247,7 @@ impl SetupWindow {
         }
     }
 
-    fn close_chatgpt_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_chatgpt_settings(&mut self, cx: &mut Context<Self>) {
         self.discard_chatgpt_settings(cx);
         if !self.display_ui_hidden() {
             self.open_answers(cx);
@@ -450,9 +450,12 @@ async fn execute(
             let retired = plan
                 .verify_and_select_model_with_retirement(account, &slug)
                 .await?;
-            let cleanup_failed =
-                retire_displaced_credentials(&DesktopSettingsStore::new(&directory), None, retired)
-                    .is_err();
+            let cleanup_failed = retire_displaced_credentials(
+                &DesktopSettingsStore::new(&directory),
+                retired.retired_api,
+                retired.retired_custom,
+            )
+            .is_err();
             Effect::Selected { cleanup_failed }
         }
         Command::Disconnect(account) => Effect::Disconnected(plan.disconnect(account).await?),
@@ -776,8 +779,8 @@ impl Notice {
                 "Согласие на использование плана отозвано.",
             ),
             Self::Selected { cleanup_failed: true } => style.t(
-                "ChatGPT plan is selected. Windows could not remove the previous custom server key.",
-                "Выбрана подписка ChatGPT. Windows не удалось удалить прежний ключ своего сервера.",
+                "ChatGPT plan is selected. Windows could not remove the previous answer API key.",
+                "Выбрана подписка ChatGPT. Windows не удалось удалить прежний ключ API для ответов.",
             ),
             Self::Selected { cleanup_failed: false } => style.t(
                 "Verified ChatGPT plan model saved for the next meeting.",

@@ -4,7 +4,7 @@ use freely_desktop::custom_answer::VerifiedCustomAnswer;
 use freely_llm::{
     desktop_api_credential_store, CredentialStoreError, CredentialStoring,
     DesktopApiAnswerConnection, InMemoryCredentialStore, LlmError, LocalAnswerConfiguration,
-    LocalAnswerConnection, OpenAiResponsesProvider,
+    LocalAnswerConnection,
 };
 use freely_storage::{
     ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, DesktopSettings, DesktopSettingsStore,
@@ -17,7 +17,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 
 mod custom;
-pub(super) use custom::retire_displaced_credentials;
+pub(super) use freely_desktop::custom_answer::retire_displaced_credentials;
 
 pub(super) const PROFILES: [(LocalAnswerProfile, &str); 3] = [
     (LocalAnswerProfile::Ollama, "Ollama"),
@@ -114,8 +114,8 @@ impl AnswerSetup {
     }
 
     pub(super) fn can_verify_saved_image(&self, saved: &ApiAnswerSettings, cx: &App) -> bool {
-        self.source == AnswerSource::Api(ApiAnswerProvider::OpenAi)
-            && saved.provider == ApiAnswerProvider::OpenAi
+        self.source == AnswerSource::Api(saved.provider)
+            && saved.provider.supports_image_probe()
             && !saved.image_input_verified()
             && self.probing.is_none()
             && !matches!(&self.api_credentials, Some(ApiCredentials::Fresh(_)))
@@ -442,7 +442,11 @@ impl SetupWindow {
         }
     }
 
-    pub(super) fn verify_saved_answer_image(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn verify_saved_answer_image(
+        &mut self,
+        shown: &ApiAnswerSettings,
+        cx: &mut Context<Self>,
+    ) {
         if self.display_ui_hidden() {
             return;
         }
@@ -456,12 +460,9 @@ impl SetupWindow {
         else {
             return;
         };
-        let Some(expected) = desktop
-            .settings
-            .api_answer
-            .as_ref()
-            .filter(|saved| editor.can_verify_saved_image(saved, cx))
-        else {
+        let Some(expected) = desktop.settings.api_answer.as_ref().filter(|saved| {
+            same_api_model(saved, shown) && editor.can_verify_saved_image(saved, cx)
+        }) else {
             return;
         };
         let committed = match desktop.settings_store.read_existing() {
@@ -491,7 +492,9 @@ impl SetupWindow {
             Some(committed),
             async move {
                 let store = desktop_api_credential_store(&saved);
-                OpenAiResponsesProvider::verify_image_input(store, &saved.model).await?;
+                DesktopApiAnswerConnection::new(saved.provider, store)
+                    .verify_image_input(&saved.model)
+                    .await?;
                 Ok::<_, LlmError>(ResultValue::Verified(AnswerSelection::VerifiedImage(saved)))
             },
             cx,
@@ -744,13 +747,12 @@ fn publish_answer_selection(
             None
         }
         AnswerSelection::VerifiedImage(scope) => {
-            let Some(selected) = next.api_answer.as_mut().filter(|selected| {
-                selected.provider == ApiAnswerProvider::OpenAi && same_api_model(selected, &scope)
-            }) else {
+            if !next.api_answer.as_mut().is_some_and(|selected| {
+                same_api_model(selected, &scope) && selected.record_image_input_verification()
+            }) {
                 *current = next;
-                anyhow::bail!("The saved OpenAI model changed. Review it before testing images.");
-            };
-            selected.record_image_input_verification();
+                anyhow::bail!("Review the saved connection before testing images.");
+            }
             None
         }
     };
@@ -786,9 +788,9 @@ fn publish_answer_selection(
                 .is_some_and(|selected| same_api_scope(selected, previous))
         })
         .and_then(|previous| vault(&previous).delete().err());
-    let custom_cleanup = previous_custom
-        .as_ref()
-        .and_then(|previous| custom::retire_unreferenced_custom(current, previous).err());
+    let custom_cleanup = previous_custom.as_ref().and_then(|previous| {
+        freely_desktop::custom_answer::retire_unreferenced_custom(current, previous).err()
+    });
     Ok(cleanup_error.or(custom_cleanup))
 }
 
@@ -1021,15 +1023,25 @@ mod tests {
     }
 
     #[test]
-    fn image_proof_updates_only_the_exact_saved_openai_model() {
-        let saved = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "Exact/Model".into());
+    fn image_proof_updates_only_the_exact_saved_responses_model() {
+        for provider in [ApiAnswerProvider::OpenAi, ApiAnswerProvider::Xai] {
+            check_image_proof_update(provider);
+        }
+    }
+
+    fn check_image_proof_update(provider: ApiAnswerProvider) {
+        let saved = ApiAnswerSettings::new(provider, "Exact/Model".into());
         let test = TestSettings::with_api(&saved);
         let mut current = test.store.read_existing().unwrap();
 
         let mut wrong_case = saved.clone();
         wrong_case.set_model("exact/model".into());
         let mut wrong_provider = saved.clone();
-        wrong_provider.provider = ApiAnswerProvider::Anthropic;
+        wrong_provider.provider = if provider == ApiAnswerProvider::OpenAi {
+            ApiAnswerProvider::Xai
+        } else {
+            ApiAnswerProvider::OpenAi
+        };
         let replaced_key = ApiAnswerSettings::new(saved.provider, saved.model.clone());
         for stale in [wrong_case, wrong_provider, replaced_key] {
             assert!(publish_answer_selection(

@@ -3,6 +3,9 @@ use super::{Message, EDITOR_HEIGHT};
 pub(super) mod meeting_accessibility;
 #[path = "meeting_context_editor.rs"]
 pub(super) mod meeting_context_editor;
+#[path = "provider_fields.rs"]
+pub(super) mod provider_fields;
+use provider_fields::{Field, ProviderFields};
 
 use crate::api_key_field::ApiKeyField;
 use crate::appearance::{HEADER_HEIGHT, PANEL_GAP, PANEL_INSET};
@@ -10,6 +13,7 @@ use crate::local_answers::{ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, PROFILE_
 use crate::preparation::text;
 use anyhow::{bail, ensure, Context as _};
 use block2::RcBlock;
+use freely_desktop::action_menu::Input;
 use freely_desktop::macos_question_input::QuestionInput;
 use freely_mac_host::protocol::{MeetingLanguage, ShellAction};
 use freely_platform_mac::panel::{
@@ -59,12 +63,18 @@ pub(crate) trait InstructionsHost {
 
 struct PanelInputState {
     editor_visible: Cell<bool>,
+    transcription_only: Cell<bool>,
     compact: Cell<bool>,
+    actions: Cell<bool>,
+    position_locked: Cell<bool>,
+    resizable: bool,
 }
 
 pub struct NativePanel {
     pub window: Retained<NSWindow>,
+    gpui_view: Weak<NSView>,
     pub question: QuestionInput,
+    question_session: Rc<Cell<Option<uuid::Uuid>>>,
     pub(super) accessibility: Option<Retained<MeetingAccessibility>>,
     local_answer_endpoint: Option<Retained<NSTextField>>,
     api_key: Option<ApiKeyField>,
@@ -72,6 +82,7 @@ pub struct NativePanel {
     speech_key: Option<ApiKeyField>,
     speech_route_detail: Option<Retained<NSTextField>>,
     speech_project: Option<Retained<NSTextField>>,
+    pub(super) provider_fields: ProviderFields,
     meeting_context_editor: Option<MeetingContextEditor>,
     expanded_size: Cell<NSSize>,
     input_state: Rc<PanelInputState>,
@@ -102,6 +113,8 @@ impl NativePanel {
         window.setMinSize(NSSize::new(MIN_WIDTH, MIN_EXPANDED_HEIGHT));
         let expanded_size = Cell::new(window.frame().size);
         let submit = send.clone();
+        let question_session = Rc::new(Cell::new(None));
+        let owner = question_session.clone();
         let question = QuestionInput::install(
             &content,
             view,
@@ -109,7 +122,7 @@ impl NativePanel {
             NSSize::new(MARGIN, EDITOR_TOP),
             EDITOR_HEIGHT,
             move |question| {
-                let _ = submit.send(Message::Action(ShellAction::Ask { question }));
+                let _ = submit.send(Message::SubmitDraft(owner.get(), Some(question)));
             },
         );
         let text_color = NSColor::labelColor();
@@ -154,6 +167,17 @@ impl NativePanel {
             field.setUsesSingleLineMode(true);
             field
         });
+        let provider_fields = ProviderFields::install(
+            &content,
+            view,
+            [
+                speech_model.as_deref(),
+                speech_key.as_ref().map(ApiKeyField::control),
+                speech_route_detail.as_deref(),
+                speech_project.as_deref(),
+            ],
+            mtm,
+        );
         let meeting_context_editor = desktop.then(|| {
             MeetingContextEditor::install(
                 &content,
@@ -166,7 +190,13 @@ impl NativePanel {
         let previous_frontmost = Rc::new(Cell::new(None));
         let input_state = Rc::new(PanelInputState {
             editor_visible: Cell::new(true),
+            transcription_only: Cell::new(false),
             compact: Cell::new(false),
+            actions: Cell::new(false),
+            position_locked: Cell::new(false),
+            resizable: window
+                .styleMask()
+                .contains(objc2_app_kit::NSWindowStyleMask::Resizable),
         });
         remember_frontmost(&previous_frontmost);
         let local_monitor = install_local_monitor(
@@ -189,7 +219,9 @@ impl NativePanel {
         .context("could not install panel input monitor")?;
         Ok(Self {
             window,
+            gpui_view: Weak::new(view),
             question,
+            question_session,
             accessibility,
             local_answer_endpoint,
             api_key,
@@ -197,6 +229,7 @@ impl NativePanel {
             speech_key,
             speech_route_detail,
             speech_project,
+            provider_fields,
             meeting_context_editor,
             expanded_size,
             input_state,
@@ -238,31 +271,63 @@ impl NativePanel {
 
         let field_font = NSFont::systemFontOfSize(NSFont::systemFontSize() * scale);
         let field_height = f64::from(ENDPOINT_FIELD_HEIGHT) * scale;
-        let field_step = field_height + GAP;
         let left = MARGIN + f64::from(ENDPOINT_LABEL_WIDTH) * scale;
-        let fields = [
-            (self.local_answer_endpoint.as_deref(), 0.0),
-            (self.api_key.as_ref().map(ApiKeyField::control), 0.0),
-            (self.speech_model.as_deref(), 0.0),
-            (self.speech_key.as_ref().map(ApiKeyField::control), 1.0),
-            (self.speech_route_detail.as_deref(), 2.0),
-            (self.speech_project.as_deref(), 3.0),
-        ];
-        for (field, row) in fields {
-            if let Some(field) = field {
-                place_control(
-                    field,
-                    bounds,
-                    left,
-                    endpoint_top + row * field_step,
-                    field_height,
-                );
-                field.setFont(Some(&field_font));
+        for field in [
+            self.local_answer_endpoint.as_deref(),
+            self.api_key.as_ref().map(ApiKeyField::control),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            place_control(field, bounds, left, endpoint_top, field_height);
+            field.setFont(Some(&field_font));
+        }
+        for field in [
+            self.speech_model.as_deref(),
+            self.speech_key.as_ref().map(ApiKeyField::control),
+            self.speech_route_detail.as_deref(),
+            self.speech_project.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            field.setFont(Some(&field_font));
+        }
+    }
+
+    pub(super) fn set_question_session(
+        &self,
+        session: Option<uuid::Uuid>,
+        transcription_only: bool,
+    ) {
+        self.question_session.set(session);
+        if self
+            .input_state
+            .transcription_only
+            .replace(transcription_only)
+            != transcription_only
+            && transcription_only
+        {
+            self.set_editor_visible(false);
+        }
+    }
+
+    pub(super) fn focus_reading(&self) {
+        if (self.input_state.editor_visible.get() || self.input_state.transcription_only.get())
+            && !self.question.editor.hasMarkedText()
+        {
+            if let Some(view) = self.gpui_view.load() {
+                remember_frontmost(&self.previous_frontmost);
+                self.window.makeKeyWindow();
+                self.window.makeFirstResponder(Some(&view));
             }
         }
     }
 
     pub fn focus_question(&self) {
+        if self.input_state.transcription_only.get() {
+            return;
+        }
         remember_frontmost(&self.previous_frontmost);
         self.window.makeKeyWindow();
         self.window.makeFirstResponder(Some(&self.question.editor));
@@ -276,7 +341,49 @@ impl NativePanel {
         self.window.makeKeyWindow();
     }
 
+    pub(super) fn actions_open(&self) -> bool {
+        self.input_state.actions.get()
+    }
+
+    pub(super) fn set_position_locked(&self, locked: bool) {
+        if self.input_state.position_locked.replace(locked) != locked {
+            self.window.setMovable(!locked);
+            if self.input_state.resizable {
+                let mut style = self.window.styleMask();
+                style.set(objc2_app_kit::NSWindowStyleMask::Resizable, !locked);
+                self.window.setStyleMask(style);
+            }
+        }
+    }
+
+    pub(super) fn begin_actions(&self) -> bool {
+        let question: &objc2_app_kit::NSResponder = &self.question.editor;
+        let restore = self
+            .window
+            .firstResponder()
+            .as_deref()
+            .is_some_and(|responder| std::ptr::eq(responder, question));
+        self.window.makeKeyWindow();
+        self.input_state.actions.set(true);
+        self.window.makeFirstResponder(None);
+        self.set_editor_visible(false);
+        restore
+    }
+
+    pub(super) fn end_actions(&self, editor_visible: bool, restore: bool) {
+        self.input_state.actions.set(false);
+        self.set_editor_visible(editor_visible);
+        if self.window.isVisible() && self.window.isKeyWindow() {
+            if restore && editor_visible {
+                self.window.makeFirstResponder(Some(&self.question.editor));
+            } else if let Some(view) = self.gpui_view.load() {
+                self.window.makeFirstResponder(Some(&view));
+            }
+        }
+    }
+
     pub fn set_editor_visible(&self, visible: bool) {
+        let visible = visible && !self.input_state.transcription_only.get();
         self.input_state.editor_visible.set(visible);
         if let Some(scroll) = self.question.editor.enclosingScrollView() {
             scroll.setHidden(!visible);
@@ -384,6 +491,10 @@ impl NativePanel {
         }
     }
 
+    pub fn has_api_key_input(&self) -> bool {
+        self.api_key.as_ref().is_some_and(ApiKeyField::has_input)
+    }
+
     pub fn read_and_clear_api_key(&self) -> String {
         self.api_key
             .as_ref()
@@ -407,17 +518,14 @@ impl NativePanel {
     }
 
     pub fn focus_speech_model(&self) {
-        self.focus_speech_field(self.speech_model.as_deref());
+        self.focus_speech_field(self.speech_model.as_deref(), Field::Model);
     }
 
     pub fn focus_speech_key(&self) {
-        if let Some(field) = self
-            .speech_key
-            .as_ref()
-            .filter(|field| !field.control().isHidden() && field.control().isEditable())
-        {
-            field.focus();
-        }
+        self.focus_speech_field(
+            self.speech_key.as_ref().map(ApiKeyField::control),
+            Field::Key,
+        );
     }
 
     pub fn set_speech_key_label(&self, label: &str, placeholder: &str) {
@@ -434,14 +542,7 @@ impl NativePanel {
     }
 
     pub fn has_speech_key_input(&self) -> bool {
-        self.speech_key.as_ref().is_some_and(|key| {
-            let field = key.control();
-            !field.isHidden()
-                && field.currentEditor().map_or_else(
-                    || field.stringValue().length() > 0,
-                    |editor| editor.string().length() > 0,
-                )
-        })
+        self.speech_key.as_ref().is_some_and(ApiKeyField::has_input)
     }
 
     pub fn clear_speech_key(&self) {
@@ -451,6 +552,9 @@ impl NativePanel {
     }
 
     pub fn show_speech_fields(&self, show_model: bool, show_key: bool, editable: bool) {
+        if !show_model && !show_key {
+            self.provider_fields.reset();
+        }
         if let Some(field) = &self.speech_model {
             show_text_field(field, show_model, editable);
         }
@@ -470,7 +574,7 @@ impl NativePanel {
     }
 
     pub fn focus_speech_route_detail(&self) {
-        self.focus_speech_field(self.speech_route_detail.as_deref());
+        self.focus_speech_field(self.speech_route_detail.as_deref(), Field::Route);
     }
 
     pub fn show_speech_route_detail(&self, visible: bool, editable: bool) {
@@ -490,7 +594,7 @@ impl NativePanel {
     }
 
     pub fn focus_speech_project(&self) {
-        self.focus_speech_field(self.speech_project.as_deref());
+        self.focus_speech_field(self.speech_project.as_deref(), Field::Project);
     }
 
     pub fn show_speech_project(&self, visible: bool, editable: bool) {
@@ -499,10 +603,10 @@ impl NativePanel {
         }
     }
 
-    fn focus_speech_field(&self, field: Option<&NSTextField>) {
-        if let Some(field) = field.filter(|field| !field.isHidden() && field.isEditable()) {
+    fn focus_speech_field(&self, field: Option<&NSTextField>, row: Field) {
+        if field.is_some_and(|field| !field.isHidden() && field.isEditable()) {
             self.window.makeKeyWindow();
-            self.window.makeFirstResponder(Some(field));
+            self.provider_fields.focus(row);
         }
     }
 
@@ -673,12 +777,33 @@ fn install_text_field(
     endpoint
 }
 
-fn compact_drag_hit(bounds: NSRect, point: NSPoint, flipped: bool) -> bool {
+fn panel_drag_hit(bounds: NSRect, point: NSPoint, flipped: bool, compact: bool) -> bool {
     let x = point.x - bounds.origin.x;
     let y = point.y - bounds.origin.y;
     let top = if flipped { y } else { bounds.size.height - y };
-    (MARGIN..bounds.size.width - MARGIN).contains(&x)
-        && (MARGIN..MARGIN + f64::from(COMPACT_DRAG_HEIGHT)).contains(&top)
+    let strip = if compact {
+        MARGIN..MARGIN + f64::from(COMPACT_DRAG_HEIGHT)
+    } else {
+        // Preserve the native resize edge and never intercept a header button.
+        6.0..MARGIN
+    };
+    (MARGIN..bounds.size.width - MARGIN).contains(&x) && strip.contains(&top)
+}
+
+fn field_tab_direction(
+    key_code: u16,
+    modifiers: NSEventModifierFlags,
+    composing: bool,
+) -> Option<bool> {
+    if composing || key_code != TAB_KEY {
+        None
+    } else if modifiers.is_empty() {
+        Some(false)
+    } else if modifiers == NSEventModifierFlags::Shift {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 fn install_local_monitor(
@@ -694,6 +819,7 @@ fn install_local_monitor(
     let window = Weak::new(window);
     let gpui_view = Weak::new(gpui_view);
     let fields = fields.map(|(field, secure)| (field.map(Weak::new), secure));
+    let menu_key_up = Cell::new(None);
     let meeting_context_editor =
         meeting_context_editor.map(|editor| (Weak::new(&*editor.scroll), Weak::new(&*editor.text)));
     let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
@@ -706,20 +832,33 @@ fn install_local_monitor(
         }) else {
             return event.as_ptr();
         };
+        if native.r#type() == NSEventType::KeyUp {
+            if menu_key_up.get() == Some(native.keyCode()) {
+                menu_key_up.set(None);
+                return std::ptr::null_mut();
+            }
+            return event.as_ptr();
+        }
         if native.r#type() == NSEventType::LeftMouseDown {
-            if input_state.compact.get()
+            let compact = input_state.compact.get();
+            if !input_state.actions.get()
+                && !input_state.position_locked.get()
                 && window.isVisible()
                 && window.contentView().is_some_and(|content| {
-                    compact_drag_hit(
+                    panel_drag_hit(
                         content.bounds(),
                         content.convertPoint_fromView(native.locationInWindow(), None),
                         content.isFlipped(),
+                        compact,
                     )
                 })
             {
                 // WindowServer handles the drag after the original mouse-down.
                 let origin = window.frame().origin;
-                let _ = send.send(Message::CompactDragStarted([origin.x, origin.y]));
+                let _ = send.send(Message::PanelDragStarted {
+                    origin: [origin.x, origin.y],
+                    compact,
+                });
                 window.performWindowDragWithEvent(native);
                 return std::ptr::null_mut();
             }
@@ -729,15 +868,15 @@ fn install_local_monitor(
                     .iter()
                     .filter_map(|(field, _)| field.as_ref().and_then(Weak::load))
                     .find(|field| {
-                        if field.isHidden() || !field.isEditable() {
+                        if field.isHiddenOrHasHiddenAncestor() || !field.isEditable() {
                             return false;
                         }
                         let point = field.convertPoint_fromView(native.locationInWindow(), None);
-                        let size = field.bounds().size;
-                        point.x >= 0.0
-                            && point.x < size.width
-                            && point.y >= 0.0
-                            && point.y < size.height
+                        let visible = field.visibleRect();
+                        point.x >= visible.origin.x
+                            && point.x < visible.origin.x + visible.size.width
+                            && point.y >= visible.origin.y
+                            && point.y < visible.origin.y + visible.size.height
                     });
                 window.makeKeyWindow();
                 if let Some(field) = field {
@@ -775,24 +914,142 @@ fn install_local_monitor(
             .firstResponder()
             .and_then(|responder| responder.downcast::<NSTextView>().ok());
         let composing = editor.as_ref().is_some_and(|editor| editor.hasMarkedText());
+        if composing && input_state.actions.get() {
+            return event.as_ptr();
+        }
+        if !composing && modifiers == NSEventModifierFlags::Command && key == Some(PhysicalKey::K) {
+            if !native.isARepeat() {
+                let _ = send.send(Message::Actions(Input::Toggle));
+            }
+            return std::ptr::null_mut();
+        }
+        if input_state.actions.get() {
+            if !native.isARepeat()
+                && modifiers == NSEventModifierFlags::Command
+                && key == Some(PhysicalKey::W)
+            {
+                let _ = send.send(Message::Action(ShellAction::Hide));
+            } else if !native.isARepeat()
+                && modifiers == NSEventModifierFlags::Command
+                && key == Some(PhysicalKey::LeftBracket)
+            {
+                let _ = send.send(Message::Actions(Input::Dismiss));
+            } else if modifiers.is_empty() || modifiers == NSEventModifierFlags::Shift {
+                if matches!(native.keyCode(), 36 | 49 | 76) {
+                    menu_key_up.set(Some(native.keyCode()));
+                }
+                let input = match native.keyCode() {
+                    53 => Some(Input::Dismiss),
+                    126 => Some(Input::Previous),
+                    125 => Some(Input::Next),
+                    TAB_KEY if modifiers.is_empty() => Some(Input::Next),
+                    TAB_KEY => Some(Input::Previous),
+                    51 => Some(Input::Backspace),
+                    36 | 76 => {
+                        (!native.isARepeat() && modifiers.is_empty()).then_some(Input::Enter)
+                    }
+                    _ => native
+                        .characters()
+                        .map(|s| s.to_string())
+                        .filter(|s| s.chars().all(|c| !('\u{f700}'..='\u{f8ff}').contains(&c)))
+                        .map(Input::Type),
+                };
+                if let Some(input) = input {
+                    let _ = send.send(Message::Actions(input));
+                }
+            }
+            return std::ptr::null_mut();
+        }
         if !composing
-            && native.keyCode() == TAB_KEY
-            && (modifiers.is_empty() || modifiers == NSEventModifierFlags::Shift)
-            && editor.as_ref().is_some_and(|editor| {
-                meeting_context_editor
-                    .as_ref()
-                    .and_then(|(_, text)| text.load())
-                    .is_some_and(|text| Retained::as_ptr(&text) == Retained::as_ptr(editor))
-            })
+            && modifiers == (NSEventModifierFlags::Command | NSEventModifierFlags::Shift)
+            && key == Some(PhysicalKey::C)
         {
-            if let Some(gpui_view) = gpui_view.load() {
-                window.makeFirstResponder(Some(&gpui_view));
+            if !native.isARepeat() {
+                let _ = send.send(Message::CopyDisplayedAnswer);
+            }
+            return std::ptr::null_mut();
+        }
+        if !composing
+            && modifiers == NSEventModifierFlags::Command
+            && key == Some(PhysicalKey::Comma)
+        {
+            if !native.isARepeat() {
+                let _ = send.send(Message::SetAppearanceSettingsOpen(true));
+            }
+            return std::ptr::null_mut();
+        }
+        if editor.is_none()
+            && (input_state.editor_visible.get() || input_state.transcription_only.get())
+            && modifiers == NSEventModifierFlags::Command
+        {
+            let selection = match key {
+                Some(PhysicalKey::C) => Some(Message::CopySelection(None)),
+                Some(PhysicalKey::A) => Some(Message::SelectAllReading),
+                _ => None,
+            };
+            if let Some(message) = selection {
                 if !native.isARepeat() {
-                    let _ = send.send(Message::MeetingContext(
-                        crate::view::meeting_context::Action::EditorTab {
-                            backwards: modifiers == NSEventModifierFlags::Shift,
-                        },
-                    ));
+                    let _ = send.send(message);
+                }
+                return std::ptr::null_mut();
+            }
+        }
+        if let (Some(backwards), Some(editor)) = (
+            field_tab_direction(native.keyCode(), modifiers, composing),
+            editor.as_ref(),
+        ) {
+            let context = meeting_context_editor
+                .as_ref()
+                .and_then(|(_, text)| text.load())
+                .is_some_and(|text| Retained::as_ptr(&text) == Retained::as_ptr(editor));
+            // A field editor is shared by AppKit. Resolve the exact visible
+            // owner before tabbing between rows, then hand off to GPUI.
+            let visible = fields
+                .iter()
+                .zip([
+                    None,
+                    None,
+                    Some(Field::Model),
+                    Some(Field::Key),
+                    Some(Field::Route),
+                    Some(Field::Project),
+                ])
+                .filter_map(|((field, _), row)| Some((field.as_ref()?.load()?, row)))
+                .filter(|(field, _)| !field.isHidden() && field.isEditable())
+                .collect::<Vec<_>>();
+            let field = visible.iter().position(|(field, _)| {
+                field.currentEditor().is_some_and(|current| {
+                    Retained::as_ptr(&current).cast::<()>() == Retained::as_ptr(editor).cast::<()>()
+                })
+            });
+            if context || field.is_some() || input_state.editor_visible.get() {
+                if native.isARepeat() {
+                    return std::ptr::null_mut();
+                }
+                let next = field.and_then(|index| {
+                    if backwards {
+                        index.checked_sub(1)
+                    } else {
+                        index.checked_add(1)
+                    }
+                });
+                if let Some((next, row)) = next.and_then(|index| visible.get(index)) {
+                    if let Some(row) = row {
+                        let _ = send.send(Message::FocusProviderField(*row));
+                    } else {
+                        window.makeFirstResponder(Some(next));
+                    }
+                } else if gpui_view
+                    .load()
+                    .is_some_and(|view| window.makeFirstResponder(Some(&view)))
+                {
+                    let _ = send.send(if context {
+                        Message::MeetingContext(crate::view::meeting_context::Action::EditorTab {
+                            backwards,
+                        })
+                    } else {
+                        Message::FocusPanelControl { backwards }
+                    });
                 }
                 return std::ptr::null_mut();
             }
@@ -831,7 +1088,7 @@ fn install_local_monitor(
     // Return the same live pointer to continue delivery, or null to consume it.
     unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::KeyDown | NSEventMask::LeftMouseDown,
+            NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::LeftMouseDown,
             &callback,
         )
     }
@@ -857,12 +1114,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_handoff_leaves_ime_and_modified_keys_to_the_native_responder() {
+        let plain = NSEventModifierFlags::empty();
+        let shift = NSEventModifierFlags::Shift;
+        assert_eq!(field_tab_direction(TAB_KEY, plain, false), Some(false));
+        assert_eq!(field_tab_direction(TAB_KEY, shift, false), Some(true));
+        for flags in [plain, shift] {
+            assert_eq!(field_tab_direction(TAB_KEY, flags, true), None);
+            assert_eq!(field_tab_direction(36, flags, false), None);
+            assert_eq!(
+                field_tab_direction(TAB_KEY, flags | NSEventModifierFlags::Command, false),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn compact_drag_region_stays_within_the_top_grip_for_both_view_coordinates() {
         let bounds = NSRect::new(NSPoint::new(4.0, 7.0), NSSize::new(520.0, 128.0));
-        assert!(compact_drag_hit(bounds, NSPoint::new(200.0, 29.0), true));
-        assert!(compact_drag_hit(bounds, NSPoint::new(200.0, 113.0), false));
-        assert!(!compact_drag_hit(bounds, NSPoint::new(200.0, 53.0), true));
-        assert!(!compact_drag_hit(bounds, NSPoint::new(200.0, 89.0), false));
-        assert!(!compact_drag_hit(bounds, NSPoint::new(9.0, 29.0), true));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 29.0),
+            true,
+            true
+        ));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 113.0),
+            false,
+            true
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 53.0),
+            true,
+            true
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 89.0),
+            false,
+            true
+        ));
+        assert!(!panel_drag_hit(bounds, NSPoint::new(9.0, 29.0), true, true));
+    }
+
+    #[test]
+    fn expanded_drag_strip_excludes_the_resize_edge_and_header_buttons() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(720.0, 520.0));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 10.0),
+            true,
+            false
+        ));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 510.0),
+            false,
+            false
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 2.0),
+            true,
+            false
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 20.0),
+            true,
+            false
+        ));
     }
 }

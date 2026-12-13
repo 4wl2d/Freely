@@ -7,7 +7,7 @@ use freely_mac_host::protocol::{
     PanelOpacityError, TextSizeError, HINT_SHORTCUT_CHOICES, PANEL_OPACITY_CHOICES,
 };
 use freely_storage::{ShortcutChord, TEXT_SIZE_PERCENT_CHOICES};
-use gpui::{div, prelude::*, rgb, Context, Div, KeyDownEvent, Stateful};
+use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
 
 pub(crate) struct HintShortcutPanel {
     pub(crate) state: Option<HintShortcutState>,
@@ -78,12 +78,6 @@ pub(super) fn appearance_button(
     preparation::option(id, label, false)
         .on_click(cx.listener(move |view, _, _, _| {
             let _ = view.send.send(Message::SetAppearanceSettingsOpen(open));
-        }))
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-            if !event.is_held && preparation::activates_model_control(event) {
-                cx.stop_propagation();
-                let _ = view.send.send(Message::SetAppearanceSettingsOpen(open));
-            }
         }))
         .relative()
         .when_some(accessibility, |button, accessibility| {
@@ -189,15 +183,6 @@ pub(super) fn render(
                                     selected: choice,
                                 });
                             }))
-                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                                if !event.is_held && preparation::activates_model_control(event) {
-                                    cx.stop_propagation();
-                                    let _ = view.send.send(Message::SetHintShortcut {
-                                        expected: state.chord,
-                                        selected: choice,
-                                    });
-                                }
-                            }))
                             .relative()
                             .when_some(accessibility, |button, frame| {
                                 button.child(frame.hint_shortcut_marker(
@@ -300,12 +285,6 @@ fn render_text_size(
                             .on_click(cx.listener(move |view, _, _, _| {
                                 let _ = view.send.send(Message::ChooseTextSize(choice));
                             }))
-                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                                if !event.is_held && preparation::activates_model_control(event) {
-                                    cx.stop_propagation();
-                                    let _ = view.send.send(Message::ChooseTextSize(choice));
-                                }
-                            }))
                             .relative()
                             .when_some(accessibility, |button, accessibility| {
                                 button.child(accessibility.text_size_marker(
@@ -382,15 +361,6 @@ fn render_opacity(
                                     expected: saved,
                                     selected,
                                 });
-                            }))
-                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                                if !event.is_held && preparation::activates_model_control(event) {
-                                    cx.stop_propagation();
-                                    let _ = view.send.send(Message::SetPanelOpacity {
-                                        expected: saved,
-                                        selected,
-                                    });
-                                }
                             }))
                             .relative()
                             .when_some(accessibility, |button, frame| {

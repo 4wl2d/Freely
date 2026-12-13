@@ -9,6 +9,7 @@ mod custom_answer;
 mod desktop_api_answer;
 pub mod gemini;
 pub mod grok_build;
+mod image_probe;
 mod jobs;
 pub mod local_answer;
 #[cfg(test)]

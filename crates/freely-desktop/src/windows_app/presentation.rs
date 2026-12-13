@@ -1,3 +1,4 @@
+use super::accessibility::{Choice, Frame};
 use super::{session::isolated::UnconfirmedRetirement, view::Style, LiveMeeting, SetupWindow};
 use freely_app::{AnswerSlice, SessionStatusSlice};
 use freely_core::{AnswerLifecycle, AnswerState, GenerationIdentity, SessionPhase};
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
+use uuid::Uuid;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
@@ -30,13 +32,12 @@ const OUTPUT_HEIGHT: f32 = 540.;
 pub(super) struct Presentation {
     pub(super) picker: Option<SourcePicker>,
     pub(super) error: Option<PresentationError>,
-    revision: u64,
     output: Option<WindowHandle<Output>>,
     workers: Vec<JoinHandle<()>>,
 }
 
 pub(super) struct SourcePicker {
-    pub(super) revision: u64,
+    pub(super) revision: Uuid,
     pub(super) sources: Vec<PresentationWindow>,
     pub(super) selected: Option<usize>,
 }
@@ -49,6 +50,7 @@ pub(super) enum PresentationError {
 }
 
 pub(super) struct OutputStatus<'a> {
+    pub(super) id: WindowId,
     pub(super) title: &'a str,
     pub(super) ready: bool,
     pub(super) shows_answer: bool,
@@ -56,8 +58,10 @@ pub(super) struct OutputStatus<'a> {
 
 impl Presentation {
     pub(super) fn status<'a>(&self, cx: &'a App) -> Option<OutputStatus<'a>> {
-        let output = self.output?.read(cx).ok()?;
+        let handle = self.output?;
+        let output = handle.read(cx).ok()?;
         Some(OutputStatus {
+            id: handle.window_id(),
             title: &output.title,
             ready: output.image.is_some(),
             shows_answer: output.approved_answer.is_some(),
@@ -120,6 +124,13 @@ pub(super) fn can_present(status: &SessionStatusSlice) -> bool {
         )
 }
 
+fn current_meeting_allows_presentation(live: &LiveMeeting) -> bool {
+    let current = live.meeting.slices().session_status.borrow();
+    can_present(&current)
+        && current.session_id.is_some()
+        && current.session_id == live.status.session_id
+}
+
 impl SetupWindow {
     fn presentation_meeting(&mut self) -> Option<&mut LiveMeeting> {
         if self.display_ui_hidden() {
@@ -135,14 +146,14 @@ impl SetupWindow {
             return;
         };
         let state = &mut live.presentation;
-        state.revision = state.revision.wrapping_add(1);
         let (sources, error) = match presentation_windows() {
             Ok(sources) => (sources, None),
             Err(_) => (Vec::new(), Some(PresentationError::CannotList)),
         };
         state.error = error;
         state.picker = Some(SourcePicker {
-            revision: state.revision,
+            // Reopening the picker, including in a new meeting, retires all old controls.
+            revision: Uuid::new_v4(),
             sources,
             selected: None,
         });
@@ -158,7 +169,7 @@ impl SetupWindow {
 
     pub(super) fn select_presentation_source(
         &mut self,
-        revision: u64,
+        revision: Uuid,
         index: usize,
         cx: &mut Context<Self>,
     ) {
@@ -172,7 +183,7 @@ impl SetupWindow {
         }
     }
 
-    pub(super) fn start_presentation(&mut self, revision: u64, cx: &mut Context<Self>) {
+    fn start_presentation(&mut self, revision: Uuid, index: usize, cx: &mut Context<Self>) {
         let Some(desktop) = self.desktop.as_ref() else {
             return;
         };
@@ -180,20 +191,15 @@ impl SetupWindow {
         let Some(live) = self.presentation_meeting() else {
             return;
         };
-        let current = live.meeting.slices().session_status.borrow();
-        if !can_present(&current)
-            || current.session_id.is_none()
-            || current.session_id != live.status.session_id
-        {
+        if !current_meeting_allows_presentation(live) {
             return;
         }
-        drop(current);
         let Some(source) = live
             .presentation
             .picker
             .as_ref()
-            .filter(|picker| picker.revision == revision)
-            .and_then(|picker| picker.selected.and_then(|index| picker.sources.get(index)))
+            .filter(|picker| picker.revision == revision && picker.selected == Some(index))
+            .and_then(|picker| picker.sources.get(index))
             .cloned()
         else {
             return;
@@ -317,15 +323,23 @@ impl SetupWindow {
 
     pub(super) fn approve_presentation_answer(
         &mut self,
+        output_id: WindowId,
         identity: GenerationIdentity,
         cx: &mut Context<Self>,
     ) {
         let Some(live) = self.presentation_meeting() else {
             return;
         };
-        let Some(handle) = live.presentation.output else {
+        let Some(handle) = live
+            .presentation
+            .output
+            .filter(|window| window.window_id() == output_id)
+        else {
             return;
         };
+        if !current_meeting_allows_presentation(live) {
+            return;
+        }
         let Some(displayed) =
             completed_answer(&live.answer).filter(|answer| answer.identity == identity)
         else {
@@ -588,7 +602,50 @@ impl Output {
     }
 }
 
-pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<SetupWindow>) -> Div {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Open,
+    Close,
+    Select(Uuid, usize),
+    Start(Uuid, usize),
+    Approve(WindowId, GenerationIdentity),
+    Clear(WindowId),
+    Stop(WindowId),
+}
+
+impl Action {
+    pub(super) fn invoke(self, view: &mut SetupWindow, cx: &mut Context<SetupWindow>) {
+        match self {
+            Self::Open => view.open_presentation_picker(cx),
+            Self::Close => view.close_presentation_picker(cx),
+            Self::Select(revision, index) => view.select_presentation_source(revision, index, cx),
+            Self::Start(revision, index) => view.start_presentation(revision, index, cx),
+            Self::Approve(output, identity) => {
+                view.approve_presentation_answer(output, identity, cx)
+            }
+            Self::Clear(output) | Self::Stop(output) => {
+                if view
+                    .presentation_meeting()
+                    .and_then(|live| live.presentation.output)
+                    .is_some_and(|handle| handle.window_id() == output)
+                {
+                    if matches!(self, Self::Clear(_)) {
+                        view.clear_presentation_answer(cx);
+                    } else {
+                        view.stop_presentation(cx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn render_controls(
+    live: &LiveMeeting,
+    style: Style,
+    accessibility: Option<&Frame>,
+    cx: &Context<SetupWindow>,
+) -> Div {
     let presentation = &live.presentation;
     let output = presentation.status(cx);
     let mut card = style.box_().child(
@@ -598,35 +655,44 @@ pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<Set
     );
     if let Some(output) = &output {
         card = card
-            .child(style.muted(format!(
-                "{} {}",
-                if output.ready {
-                    style.t("Presenting", "Показываем")
-                } else {
-                    style.t("Opening", "Подключаем")
-                },
-                output.title
-            )))
-            .child(style.muted(style.t(
-                "Select the Freely Presentation window in your meeting app.",
-                "Выберите окно Freely Presentation в приложении для встречи.",
-            )));
+            .child(style.choice_label(
+                accessibility,
+                format!(
+                    "{} {}",
+                    if output.ready {
+                        style.t("Presenting", "Показываем")
+                    } else {
+                        style.t("Opening", "Подключаем")
+                    },
+                    output.title
+                ),
+            ))
+            .child(style.choice_label(
+                accessibility,
+                style.t(
+                    "Select the Freely Presentation window in your meeting app.",
+                    "Выберите окно Freely Presentation в приложении для встречи.",
+                ),
+            ));
     }
     if let Some(error) = presentation.error {
-        card = card.child(style.muted(match error {
-            PresentationError::CannotList => style.t(
-                "Windows could not list windows for presentation.",
-                "Не удалось получить список окон для показа.",
-            ),
-            PresentationError::CannotStart => style.t(
-                "Could not start presenting this window. Choose a source again.",
-                "Не удалось начать показ окна. Выберите источник ещё раз.",
-            ),
-            PresentationError::SourceLost => style.t(
-                "The source became unavailable. Freely closed the presentation.",
-                "Источник стал недоступен. Freely завершил показ.",
-            ),
-        }));
+        card = card.child(style.choice_label(
+            accessibility,
+            match error {
+                PresentationError::CannotList => style.t(
+                    "Windows could not list windows for presentation.",
+                    "Не удалось получить список окон для показа.",
+                ),
+                PresentationError::CannotStart => style.t(
+                    "Could not start presenting this window. Choose a source again.",
+                    "Не удалось начать показ окна. Выберите источник ещё раз.",
+                ),
+                PresentationError::SourceLost => style.t(
+                    "The source became unavailable. Freely closed the presentation.",
+                    "Источник стал недоступен. Freely завершил показ.",
+                ),
+            },
+        ));
     }
     if let Some(picker) = &presentation.picker {
         let revision = picker.revision;
@@ -634,10 +700,13 @@ pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<Set
             .when(
                 picker.sources.is_empty() && presentation.error.is_none(),
                 |card| {
-                    card.child(style.muted(style.t(
-                        "Open a window you want to present, then refresh the list.",
-                        "Откройте окно для показа и обновите список.",
-                    )))
+                    card.child(style.choice_label(
+                        accessibility,
+                        style.t(
+                            "Open a window you want to present, then refresh the list.",
+                            "Откройте окно для показа и обновите список.",
+                        ),
+                    ))
                 },
             )
             .child(
@@ -649,12 +718,13 @@ pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<Set
                     .flex_col()
                     .gap_1()
                     .children(picker.sources.iter().enumerate().map(|(index, source)| {
-                        style.control(
+                        style.choice_control(
                             cx,
+                            accessibility,
                             ("presentation-source", index),
                             source.title().to_owned(),
                             picker.selected == Some(index),
-                            move |view, cx| view.select_presentation_source(revision, index, cx),
+                            Choice::Presentation(Action::Select(revision, index)),
                         )
                     })),
             )
@@ -663,37 +733,41 @@ pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<Set
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .when(picker.selected.is_some(), |actions| {
-                        actions.child(style.control(
+                    .when_some(picker.selected, |actions, index| {
+                        actions.child(style.choice_control(
                             cx,
+                            accessibility,
                             "presentation-start",
                             style.t("Present selected window", "Показать выбранное окно"),
                             true,
-                            move |view, cx| view.start_presentation(revision, cx),
+                            Choice::Presentation(Action::Start(revision, index)),
                         ))
                     })
-                    .child(style.control(
+                    .child(style.choice_control(
                         cx,
+                        accessibility,
                         "presentation-refresh",
                         style.t("Refresh windows", "Обновить окна"),
                         false,
-                        SetupWindow::open_presentation_picker,
+                        Choice::Presentation(Action::Open),
                     ))
-                    .child(style.control(
+                    .child(style.choice_control(
                         cx,
+                        accessibility,
                         "presentation-picker-close",
                         style.t("Close picker", "Закрыть выбор"),
                         false,
-                        SetupWindow::close_presentation_picker,
+                        Choice::Presentation(Action::Close),
                     )),
             );
     } else {
-        card = card.child(style.control(
+        card = card.child(style.choice_control(
             cx,
+            accessibility,
             "presentation-picker",
             style.t("Choose a window", "Выбрать окно"),
             false,
-            SetupWindow::open_presentation_picker,
+            Choice::Presentation(Action::Open),
         ));
     }
     card.when_some(output, |card, output| {
@@ -703,23 +777,25 @@ pub(super) fn render_controls(live: &LiveMeeting, style: Style, cx: &Context<Set
                 .flex_wrap()
                 .gap_2()
                 .when(output.shows_answer, |actions| {
-                    actions.child(style.control(
+                    actions.child(style.choice_control(
                         cx,
+                        accessibility,
                         "presentation-clear-answer",
                         style.t(
                             "Remove answer from the presentation",
                             "Убрать ответ из показа",
                         ),
                         false,
-                        SetupWindow::clear_presentation_answer,
+                        Choice::Presentation(Action::Clear(output.id)),
                     ))
                 })
-                .child(style.control(
+                .child(style.choice_control(
                     cx,
+                    accessibility,
                     "presentation-stop",
                     style.t("Stop presenting", "Завершить показ"),
                     false,
-                    SetupWindow::stop_presentation,
+                    Choice::Presentation(Action::Stop(output.id)),
                 )),
         )
     })

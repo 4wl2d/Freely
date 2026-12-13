@@ -2,7 +2,15 @@
 
 ## Freely 1.0.0 Desktop
 
+Choose **Transcription only** to keep a saved answer provider disconnected for this meeting. This leaves the chosen speech route in place. Cloud transcription still requires separate approval.
+
+Automatic answers are off by default. When you allow them, the displayed recipient can receive relevant conversation text and context for answers and background summaries. Microphone triggers require another choice. The experimental early-request option can send partial meeting questions before the speaker finishes. Cancelled requests may still be billed. Changing the answer destination, model or credential scope requires fresh approval.
+
+On Windows, locking or disconnecting the session pauses capture. Returning to an active, unlocked session enables manual recovery. On either platform, resuming a meeting leaves individually paused sources paused when another source was running before the interruption.
+
 Freely begins capture when you choose **Start meeting**. The microphone and application-audio selections are independent. Choose **All system audio** explicitly to widen capture. Selecting a browser for audio covers the application and may include other tabs. Losing the selected application stops that source. macOS uses its native microphone and screen or system-audio permissions. Windows uses native microphone and app-audio capture and the Windows Graphics Capture picker for eligible screen sources.
+
+On macOS, system sleep, display sleep, switching away from the login session and a reported screen lock pause capture and revoke screen context and Presentation. After all reported interruptions clear, choose **Resume**. Unlocking alone never restarts capture. The lock-only signals use undocumented distributed notifications, so delivery still needs [signed-client verification](freely-1.0.0-release.md#verify-macos-capture-interruptions). If an unlock signal is missed, end the meeting and start a new one. [AppKit workspace notifications](https://developer.apple.com/documentation/appkit/nsworkspace?language=objc)
 
 | Data | Destination and controls |
 | --- | --- |
@@ -82,8 +90,6 @@ The app excludes its own windows from its own display screenshots and rejects it
 | Grok sign-in | Official Grok Build browser sign-in, or its existing grok.com session. | Connect verifies a short text request. Optional image reasoning needs its own session check. |
 
 Only the inputs enabled for a session are started. An explicit microphone UID never changes the system-wide default device. When following the default input, a device/default-route change can stop the affected source and ask the user to resume against the new route. Permission denial and source failure remain independent, so a working source can continue.
-
-The Rust session pauses capture and revokes active screen context and Presentation when macOS reports system sleep, display sleep or a switch out of the login session. Capture requires an explicit resume after every active interruption clears. The legacy Swift app also observes the undocumented `com.apple.screenIsLocked` notification. Verify lock-only behavior separately on the signed candidate. [AppKit workspace notifications](https://developer.apple.com/documentation/appkit/nsworkspace?language=objc) · [Native acceptance procedure](freely-1.0.0-release.md#verify-macos-capture-interruptions)
 
 Capture errors now retain an allowlisted native error domain and numeric code. ScreenCaptureKit `-3801` is identified as denied authorization. Other failures are not automatically attributed to permission. Raw localized error bodies, unknown domain strings and private window titles are excluded from this diagnostic.
 

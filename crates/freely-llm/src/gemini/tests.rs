@@ -225,6 +225,26 @@ async fn gemini_sends_exact_header_authenticated_stream_requests_and_cumulative_
 }
 
 #[tokio::test]
+async fn gemini_does_not_publish_reflected_credentials() {
+    within(async {
+        let listener = listen().await;
+        let provider = provider(&listener, MODEL_NAME, Some(KEY));
+        let server = tokio::spawn(async move {
+            let mut exchange = Exchange::accept(&listener, "POST", STREAM).await;
+            let body = [text_frame().replace(ANSWER, KEY), terminal_frame()].concat();
+            exchange.stream(&body, body.len()).await;
+        });
+        first_error(
+            provider.stream(request()).await,
+            GeminiError::MalformedStream,
+        )
+        .await;
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn gemini_rejects_invalid_model_paths_unconfirmed_images_and_missing_keys_without_dialling() {
     within(async {
         let listener = listen().await;
