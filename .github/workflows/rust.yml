@@ -409,12 +409,14 @@ jobs:
           path: dist/install-smoke/
           if-no-files-found: warn
 
-      - name: Capture Windows synthetic product surfaces
+      - name: Build Windows synthetic surface fixture
         if: >-
           ${{ !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted' &&
               (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure') }}
-        id: windows-surface-fixture
-        timeout-minutes: 5
+        id: windows-surface-build
+        # The release test binary has its own ThinLTO link. On slower runners
+        # that alone can consume the entire five-minute capture budget.
+        timeout-minutes: 15
         continue-on-error: true
         shell: pwsh
         run: |
@@ -432,8 +434,19 @@ jobs:
             }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($fixture.Count -ne 1) { throw 'Expected the exact Cargo test executable for freely-desktop.' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "executable=$($fixture[0])"
+
+      - name: Capture Windows synthetic product surfaces
+        if: ${{ !cancelled() && steps.windows-surface-build.outcome == 'success' }}
+        id: windows-surface-fixture
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FIXTURE_EXECUTABLE: ${{ steps.windows-surface-build.outputs.executable }}
+        run: |
           ./script/windows/Capture-HostedSurfaces.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
-              -FixtureExecutable $fixture[0] -OutputDirectory (Join-Path $env:RUNNER_TEMP 'freely-synthetic-surfaces')
+              -FixtureExecutable $env:FIXTURE_EXECUTABLE -OutputDirectory (Join-Path $env:RUNNER_TEMP 'freely-synthetic-surfaces')
 
       - name: Store Windows synthetic product surface evidence
         if: >-

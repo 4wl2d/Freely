@@ -30,17 +30,15 @@ tests from the root with `python3 -m unittest discover -s script -p 'test_*.py'`
 
 ## Required status configuration
 
-In the repository's [Protected branches ruleset](https://github.com/4wl2d/Freely/rules/22571376),
-select **Rust desktop required** from **GitHub Actions** under required status
-checks. Remove **Swift · debug** and **Swift · release** in the same edit.
-Keep the up-to-date requirement and the existing review, history and deletion
-rules. This ruleset also covers `release/**/*`. A branch that still builds the
-Swift preview would need its own matching rule.
+The [Protected branches ruleset](https://github.com/4wl2d/Freely/rules/22571376)
+requires **Rust desktop required** from **GitHub Actions** on the default
+branch and `release/**/*`. Pull requests must be up to date with the base
+branch. Keep the aggregate job name stable when changing the platform matrix.
 
 The [former workflow](https://github.com/4wl2d/Freely/blob/4f79b8f/.github/workflows/ci.yml)
 tested the root Swift app and `Packages/FreelyCore`. Both manifests and
-`script/ci_tests.py` were removed. Requiring their old job names leaves GitHub
-waiting for a report no workflow can produce. The remaining Swift sources are
+`script/ci_tests.py` were removed. The retired **Swift · debug** and
+**Swift · release** jobs no longer report statuses. The remaining Swift sources are
 [speech comparisons](../Benchmarks/STT/Package.swift), a [capture fixture](../Tests/Fixtures/CaptureFixture.swift),
 [an AppKit probe](../Benchmarks/MacPreview/DesktopProbe.swift) and macOS
 utilities under `script/`. Their checks run within the Mac jobs. Keep the
@@ -65,7 +63,9 @@ describes how to restrict reports to the expected app.
 
 - First-run images and synthetic window recordings are diagnostic artifacts.
   Check the individual step outcome and receipt. Some captures can fail or be
-  skipped while the package smoke test passes.
+  skipped while the package smoke test passes. On Windows, check the separate
+  release fixture build first. Capture runs only if Cargo identified exactly
+  one test executable for the desktop binary.
 - Manual dispatch can run Windows application loopback, text size discovery,
   installed text sizing, ONNX replay or the isolated LM Studio adapter. Pick
   one diagnostic at a time. For installed Windows checks supply the successful
