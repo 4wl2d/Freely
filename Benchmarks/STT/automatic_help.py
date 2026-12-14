@@ -3,35 +3,9 @@
 import argparse
 import hashlib
 import json
-import math
 from pathlib import Path
 
-
-LANGUAGES = ("en", "ru", "mixed")
-
-
-def by_id(rows, description):
-    if not isinstance(rows, list):
-        raise ValueError(f"Expected a list of {description}")
-    indexed = {}
-    for row in rows:
-        key = row.get("id") if isinstance(row, dict) else None
-        if not isinstance(key, str) or not key or key in indexed:
-            raise ValueError(f"Missing or duplicate ID in {description}")
-        indexed[key] = row
-    return indexed
-
-
-def seconds(value, description, maximum=math.inf):
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
-        raise ValueError(f"Invalid timestamp for {description}")
-    return value
-
-
-def read_replays(document, description):
-    if not isinstance(document, dict) or document.get("schemaVersion") != 1:
-        raise ValueError(f"Unsupported schema for {description}")
-    return by_id(document.get("replays"), description)
+from replay_evidence import LANGUAGES, by_id, read_replays, require, seconds
 
 
 def read_labels(replay, maximum_delay):
@@ -52,8 +26,7 @@ def read_labels(replay, maximum_delay):
 
     ambiguous = []
     for interval in replay["ambiguous"]:
-        if not isinstance(interval, dict):
-            raise ValueError("Expected an ambiguous interval")
+        require(isinstance(interval, dict), "Expected an ambiguous interval")
         end = seconds(interval.get("endSeconds"), "ambiguous interval end", duration)
         start = seconds(interval.get("startSeconds"), "ambiguous interval start", end)
         if start == end:
@@ -199,8 +172,7 @@ def read_observed_traces(references, trace_plan, directory):
             if not isinstance(admissions, list):
                 raise ValueError("Complete traces require an automatic-help event list")
             for event in admissions:
-                if not isinstance(event, dict):
-                    raise ValueError("Invalid automatic-help admission")
+                require(isinstance(event, dict), "Invalid automatic-help admission")
                 captured = seconds(event.get("captureClockSeconds"), "admission capture time")
                 elapsed = seconds(captured - fixture_start, "admission within the fixture", duration)
                 events.append({"id": event.get("generationId"), "seconds": elapsed})

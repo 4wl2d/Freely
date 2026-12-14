@@ -5,7 +5,6 @@ import ctypes
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import pwd
 import shutil
@@ -16,7 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
-
+from pathlib import Path
 
 RELEASE = "0.1.2-1-darwin-arm64.full"
 ARCHIVE_SHA512 = (
@@ -148,8 +147,8 @@ def fetch(url, path, size, sha, algorithm):
 def verify_signature(path, sha):
     require(digest(path) == sha, "vendor binary SHA-256 did not match")
     subprocess.run(
-        ["/usr/bin/codesign", "--verify", "--strict", "-R=anchor apple generic and "
-         "certificate leaf[subject.OU] = D65G88RHWN", path],
+        ["/usr/bin/codesign", "--verify", "--strict",
+         "-R=anchor apple generic and certificate leaf[subject.OU] = D65G88RHWN", path],
         check=True, timeout=25,
     )
 
@@ -202,17 +201,26 @@ def terminate_owned(work):
 
 def checked_listeners(work, daemon_pid, port=None):
     processes = owned_processes(work)
-    require(daemon_pid in processes, "daemon is not owned by the disposable proof")
-    process_filter = ",".join(str(pid) for pid in processes)
-    result = subprocess.run(
-        ["/usr/sbin/lsof", "-nP", "-a", "-p", process_filter,
-         "-iTCP", "-sTCP:LISTEN", "-Fn"], capture_output=True, text=True, timeout=15,
-    )
-    listeners = [line[1:] for line in result.stdout.splitlines() if line.startswith("n")]
-    require(result.returncode == 0 and listeners
-            and (port is None or f"127.0.0.1:{port}" in listeners)
-            and all(item.startswith(("127.0.0.1:", "[::1]:")) for item in listeners),
-            "an owned HTTP or runtime listener was missing or not loopback-only")
+    for _ in range(3):
+        require(daemon_pid in processes, "daemon is not owned by the disposable proof")
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(map(str, processes)),
+             "-iTCP", "-sTCP:LISTEN", "-Fn"], capture_output=True, text=True, timeout=15, check=False,
+        )
+        listeners = [line[1:] for line in result.stdout.splitlines() if line.startswith("n")]
+        require(all(item.startswith(("127.0.0.1:", "[::1]:")) for item in listeners),
+                "a runtime listener was not loopback-only")
+        if result.returncode == 0:
+            require(listeners and (port is None or f"127.0.0.1:{port}" in listeners),
+                    "an expected loopback listener was missing")
+            return listeners
+        # A short-lived runtime discovery helper can exit between the PID
+        # snapshot and lsof. Never accept partial output as a successful check.
+        current = owned_processes(work)
+        require(result.returncode == 1 and processes.keys() - current.keys(),
+                "could not inspect all runtime listeners")
+        processes = current
+    raise VerificationError("runtime helper set did not stabilize")
 
 
 def archive_receipt(probe):

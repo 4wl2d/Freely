@@ -1,11 +1,15 @@
 //! Yandex SpeechKit v3 bidirectional recognition for explicitly selected regional endpoints.
 
 mod results;
+#[cfg(test)]
+mod tests;
 mod wire;
 
+use crate::grpc::{classify, stream_requests, AudioUpload, CancelRpc};
+use crate::pcm::{PcmPackets, CHUNK_BYTES, SAMPLE_RATE};
 use freely_audio::{
-    AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
-    StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
+    SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,
+    StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
 use futures_util::{stream, Stream};
@@ -18,19 +22,15 @@ use std::time::Duration;
 use tokio::{sync::mpsc, time};
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
-use tonic::{client::Grpc, CancellationHandle, Code, Request, Streaming};
+use tonic::{client::Grpc, Request, Streaming};
 use tonic_prost::ProstCodec;
 use zeroize::Zeroizing;
 
 use wire::{response::Event, StreamingRequest, StreamingResponse};
 
-const SAMPLE_RATE: u32 = 16_000;
-const CHUNK_BYTES: usize = 2 * SAMPLE_RATE as usize / 10;
-const MAX_FRAME_SAMPLES: usize = SAMPLE_RATE as usize;
 // Leave headroom under SpeechKit's 300-second and 10 MB limits for the final capture frame.
 const ROTATE_BYTES: usize = 285 * 2 * SAMPLE_RATE as usize;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const SEND_TIMEOUT: Duration = Duration::from_secs(4);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -93,10 +93,7 @@ impl YandexSpeechKitRecognizer {
         {
             return Err(CloudSpeechError::Configuration);
         }
-        if api_key.is_empty()
-            || api_key.len() > 4096
-            || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
-        {
+        if !crate::http::valid_identifier(api_key, 4096) {
             return Err(CloudSpeechError::Authentication);
         }
         Ok(Self {
@@ -159,7 +156,7 @@ impl YandexSpeechKitRecognizer {
         request
             .metadata_mut()
             .insert("authorization", self.authorization()?);
-        let cancel = CancelRpc(Some(request.cancellation_handle()));
+        let cancel = CancelRpc::new(request.cancellation_handle());
         let stream = time::timeout(OPEN_TIMEOUT, async {
             let endpoint = Endpoint::from_static(self.endpoint())
                 .connect_timeout(OPEN_TIMEOUT)
@@ -198,13 +195,13 @@ impl YandexSpeechKitRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
-        let mut normalizer = AudioNormalizer::new();
-        while let Some((origin, first_pcm)) = next_audio(&mut input, &mut normalizer).await? {
+        let mut packets = PcmPackets::new(SAMPLE_RATE as usize);
+        while let Some((origin, first_pcm)) = packets.first_packet(&mut input, &output).await? {
             let mut results = Results::new(source, origin);
             let end = self
                 .run_connection(
                     first_pcm,
-                    &mut normalizer,
+                    &mut packets,
                     &mut input,
                     &output,
                     &mut results,
@@ -216,7 +213,7 @@ impl YandexSpeechKitRecognizer {
             }
             match end? {
                 ConnectionEnd::SourceEnded => return Ok(()),
-                ConnectionEnd::Discontinuity => normalizer.reset(),
+                ConnectionEnd::Discontinuity => packets.reset(),
                 ConnectionEnd::Rotate => {}
             }
         }
@@ -226,7 +223,7 @@ impl YandexSpeechKitRecognizer {
     async fn run_connection(
         &self,
         first_pcm: Vec<u8>,
-        normalizer: &mut AudioNormalizer,
+        packets: &mut PcmPackets,
         input: &mut mpsc::Receiver<StreamingSpeechInput>,
         output: &StreamingSpeechOutput,
         results: &mut Results,
@@ -237,10 +234,12 @@ impl YandexSpeechKitRecognizer {
         }
         let (send, receive) = mpsc::channel(2);
         let sent_samples = Arc::new(AtomicU64::new(0));
-        let sender = send_audio(send, first_pcm, normalizer, input, output);
+        let upload = AudioUpload::new(send, output);
+        let sender = send_audio(upload, first_pcm, packets, input);
         let receiver = async {
             let requests = stream_requests(
                 self.session_options(),
+                StreamingRequest::audio,
                 receive,
                 sent_samples.clone(),
                 output.cancellation_check(),
@@ -307,60 +306,6 @@ fn check_status(response: &StreamingResponse) -> Result<(), CloudSpeechError> {
     Ok(())
 }
 
-fn classify(code: Code) -> CloudSpeechError {
-    match code {
-        Code::PermissionDenied | Code::Unauthenticated => CloudSpeechError::Authentication,
-        Code::ResourceExhausted => CloudSpeechError::RateLimited,
-        Code::InvalidArgument | Code::FailedPrecondition | Code::NotFound | Code::OutOfRange => {
-            CloudSpeechError::Rejected
-        }
-        Code::Unavailable | Code::Internal => CloudSpeechError::Unavailable,
-        Code::DeadlineExceeded => CloudSpeechError::TimedOut,
-        Code::Cancelled => CloudSpeechError::Disconnected,
-        _ => CloudSpeechError::Protocol,
-    }
-}
-
-// Tonic wakes its outgoing encoder and resets the HTTP/2 stream when this
-// guard drops, including while the client still waits for response headers.
-struct CancelRpc(Option<CancellationHandle>);
-
-impl Drop for CancelRpc {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.cancel();
-        }
-    }
-}
-
-fn stream_requests(
-    options: StreamingRequest,
-    receive: mpsc::Receiver<Vec<u8>>,
-    sent_samples: Arc<AtomicU64>,
-    cancelled: impl Fn() -> bool + Send + 'static,
-) -> impl Stream<Item = StreamingRequest> + Send + 'static {
-    stream::unfold(
-        (Some(options), receive, sent_samples, cancelled),
-        |(options, mut receive, sent_samples, cancelled)| async move {
-            if cancelled() {
-                return None;
-            }
-            if let Some(options) = options {
-                return Some((options, (None, receive, sent_samples, cancelled)));
-            }
-            let pcm = receive.recv().await?;
-            if cancelled() {
-                return None;
-            }
-            sent_samples.fetch_add((pcm.len() / 2) as u64, Ordering::Release);
-            Some((
-                StreamingRequest::audio(pcm),
-                (None, receive, sent_samples, cancelled),
-            ))
-        },
-    )
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ConnectionEnd {
     SourceEnded,
@@ -368,63 +313,20 @@ enum ConnectionEnd {
     Rotate,
 }
 
-async fn next_audio(
-    input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    normalizer: &mut AudioNormalizer,
-) -> Result<Option<(f64, Vec<u8>)>, CloudSpeechError> {
-    while let Some(event) = input.recv().await {
-        match event {
-            StreamingSpeechInput::Audio(frame) => {
-                let bytes = pcm(normalizer, &frame)?;
-                if !bytes.is_empty() {
-                    return Ok(Some((frame.timestamp, bytes)));
-                }
-            }
-            StreamingSpeechInput::Discontinuity(_) => normalizer.reset(),
-            StreamingSpeechInput::Finalize => {}
-        }
-    }
-    Ok(None)
-}
-
-fn pcm(
-    normalizer: &mut AudioNormalizer,
-    frame: &CapturedAudio,
-) -> Result<Vec<u8>, CloudSpeechError> {
-    if !frame.timestamp.is_finite() {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let samples = normalizer
-        .convert_into_scratch(frame)
-        .map_err(|_| CloudSpeechError::InvalidAudio)?;
-    if samples.len() > MAX_FRAME_SAMPLES {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let mut bytes = Vec::with_capacity(samples.len() * 2);
-    for &sample in samples {
-        let clean = if sample.is_finite() { sample } else { 0.0 };
-        let pcm = (clean.clamp(-1.0, 1.0) * 32_768.0).round() as i16;
-        bytes.extend_from_slice(&pcm.to_le_bytes());
-    }
-    Ok(bytes)
-}
-
 async fn send_audio(
-    send: mpsc::Sender<Vec<u8>>,
-    first_pcm: Vec<u8>,
-    normalizer: &mut AudioNormalizer,
+    mut upload: AudioUpload<'_>,
+    mut bytes: Vec<u8>,
+    packets: &mut PcmPackets,
     input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    output: &StreamingSpeechOutput,
 ) -> Result<ConnectionEnd, SttError> {
-    let mut chunk = Vec::with_capacity(CHUNK_BYTES);
-    let mut total = first_pcm.len();
-    append_audio(&send, output, &mut chunk, &first_pcm).await?;
+    let mut total = bytes.len();
+    upload.append(&bytes).await?;
     let end = loop {
         match time::timeout(IDLE_TIMEOUT, input.recv()).await {
             Ok(Some(StreamingSpeechInput::Audio(frame))) => {
-                let bytes = pcm(normalizer, &frame)?;
+                packets.encode_into(&frame, &mut bytes)?;
                 total += bytes.len();
-                append_audio(&send, output, &mut chunk, &bytes).await?;
+                upload.append(&bytes).await?;
                 if total >= ROTATE_BYTES {
                     break ConnectionEnd::Rotate;
                 }
@@ -432,7 +334,7 @@ async fn send_audio(
             Ok(Some(StreamingSpeechInput::Finalize)) => {
                 // The configured server end-of-utterance detector does not admit forced EOU.
                 // Flush captured PCM immediately so the normal endpoint can finalize it.
-                flush_audio(&send, output, &mut chunk).await?;
+                upload.flush().await?;
             }
             Ok(Some(StreamingSpeechInput::Discontinuity(_))) => {
                 break ConnectionEnd::Discontinuity;
@@ -441,154 +343,6 @@ async fn send_audio(
             Err(_) => break ConnectionEnd::Rotate,
         }
     };
-    flush_audio(&send, output, &mut chunk).await?;
-    // Dropping the sender half-closes gRPC so SpeechKit can emit its last final.
+    upload.flush().await?;
     Ok(end)
-}
-
-async fn append_audio(
-    send: &mpsc::Sender<Vec<u8>>,
-    output: &StreamingSpeechOutput,
-    chunk: &mut Vec<u8>,
-    mut pcm: &[u8],
-) -> Result<(), SttError> {
-    while !pcm.is_empty() {
-        let count = (CHUNK_BYTES - chunk.len()).min(pcm.len());
-        chunk.extend_from_slice(&pcm[..count]);
-        pcm = &pcm[count..];
-        if chunk.len() == CHUNK_BYTES {
-            flush_audio(send, output, chunk).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn flush_audio(
-    send: &mpsc::Sender<Vec<u8>>,
-    output: &StreamingSpeechOutput,
-    chunk: &mut Vec<u8>,
-) -> Result<(), SttError> {
-    if chunk.is_empty() {
-        return Ok(());
-    }
-    if output.is_cancelled() {
-        return Err(SttError::Cancelled);
-    }
-    let permit = time::timeout(SEND_TIMEOUT, send.reserve())
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(|_| CloudSpeechError::Disconnected)?;
-    if output.is_cancelled() {
-        return Err(SttError::Cancelled);
-    }
-    permit.send(std::mem::replace(chunk, Vec::with_capacity(CHUNK_BYTES)));
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures_util::StreamExt;
-    use prost::Message;
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn pins_exact_model_and_region_with_sensitive_service_account_authorization() {
-        let settings = YandexSpeechKitRecognizer::new(
-            YandexSpeechKitRegion::Kazakhstan,
-            "general:rc",
-            "ru-RU",
-            "synthetic-test-key",
-        )
-        .unwrap();
-        assert_eq!(settings.region().id(), "kz1");
-        assert_eq!(settings.endpoint(), "https://stt.api.ml.yandexcloud.kz:443");
-        assert_eq!(settings.model(), "general:rc");
-        assert_eq!(settings.language_code(), "ru-RU");
-        let authorization = settings.authorization().unwrap();
-        assert_eq!(
-            authorization.to_str().unwrap(),
-            "Api-Key synthetic-test-key"
-        );
-        assert!(authorization.is_sensitive());
-        assert!(!format!("{authorization:?}").contains("synthetic-test-key"));
-        assert_eq!(
-            YandexSpeechKitRegion::from_id("ru-central1")
-                .unwrap()
-                .endpoint(),
-            "https://stt.api.cloud.yandex.net:443"
-        );
-        assert_eq!(YandexSpeechKitRegion::from_id("global"), None);
-        assert_eq!(
-            YandexSpeechKitRecognizer::new(
-                YandexSpeechKitRegion::Russia,
-                "general",
-                "auto",
-                "bad\r\nkey",
-            )
-            .err(),
-            Some(CloudSpeechError::Authentication)
-        );
-        assert_eq!(
-            YandexSpeechKitRecognizer::new(
-                YandexSpeechKitRegion::Russia,
-                "general ",
-                "auto",
-                "synthetic-test-key",
-            )
-            .err(),
-            Some(CloudSpeechError::Configuration)
-        );
-    }
-
-    #[tokio::test]
-    async fn options_precede_audio_and_progress_tracks_the_outgoing_stream() {
-        let settings = StreamingRequest::configure("general", "auto");
-        let settings_bytes = settings.encode_to_vec();
-        let sent_samples = Arc::new(AtomicU64::new(0));
-        let (send, receive) = mpsc::channel(2);
-        send.try_send(vec![1, 2, 3, 4]).unwrap();
-        send.try_send(vec![5, 6]).unwrap();
-        let requests = stream_requests(settings, receive, sent_samples.clone(), || false);
-        tokio::pin!(requests);
-        assert_eq!(
-            requests.next().await.unwrap().encode_to_vec(),
-            settings_bytes
-        );
-        assert_eq!(sent_samples.load(Ordering::Acquire), 0);
-        assert_eq!(
-            requests.next().await.unwrap().encode_to_vec(),
-            [0x12, 6, 0x0a, 4, 1, 2, 3, 4]
-        );
-        assert_eq!(sent_samples.load(Ordering::Acquire), 2);
-        drop(send);
-        assert_eq!(
-            requests.next().await.unwrap().encode_to_vec(),
-            [0x12, 4, 0x0a, 2, 5, 6]
-        );
-        assert!(requests.next().await.is_none());
-        assert_eq!(sent_samples.load(Ordering::Acquire), 3);
-    }
-
-    #[tokio::test]
-    async fn revoked_request_body_does_not_yield_buffered_pcm_or_count_it() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let gate = Arc::clone(&cancelled);
-        let sent_samples = Arc::new(AtomicU64::new(0));
-        let (send, receive) = mpsc::channel(2);
-        send.try_send(vec![1, 2]).unwrap();
-        let requests = stream_requests(
-            StreamingRequest::configure("general", "auto"),
-            receive,
-            sent_samples.clone(),
-            move || gate.load(Ordering::Acquire),
-        );
-        tokio::pin!(requests);
-        assert!(requests.next().await.is_some());
-
-        cancelled.store(true, Ordering::Release);
-        assert!(requests.next().await.is_none());
-        assert_eq!(sent_samples.load(Ordering::Acquire), 0);
-        assert!(send.is_closed());
-    }
 }

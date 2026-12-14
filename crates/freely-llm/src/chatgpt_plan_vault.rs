@@ -3,12 +3,12 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(target_os = "windows")]
+use crate::credentials::windows_private;
 #[cfg(target_os = "macos")]
 pub use macos::MacChatGptPlanVault;
 #[cfg(target_os = "windows")]
 pub use windows::WindowsChatGptPlanVault;
-#[cfg(target_os = "windows")]
-pub(crate) use windows::{prepare_private_directory, verify_private_directory};
 
 use crate::{ChatGptPlanVaultError, ChatGptStoredPlan};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -18,6 +18,13 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 const VAULT_DIRECTORY: &str = "ChatGptPlan";
+
+#[cfg(target_os = "windows")]
+impl From<windows_private::PrivateFileError> for ChatGptPlanVaultError {
+    fn from(_: windows_private::PrivateFileError) -> Self {
+        Self
+    }
+}
 
 fn validate_record(bytes: &[u8]) -> Result<(), ChatGptPlanVaultError> {
     if bytes.is_empty() || bytes.len() > ChatGptStoredPlan::MAXIMUM_RECORD_BYTES {
@@ -46,7 +53,7 @@ impl OwnerLease {
         #[cfg(unix)]
         prepare_directory(&directory)?;
         #[cfg(target_os = "windows")]
-        let directory_handle = windows::prepare_private_directory(&directory)?;
+        let directory_handle = windows_private::prepare_private_directory(&directory)?;
         let path = directory.join(format!("{account_id}.lock"));
         let lock = open_owner_file(&path)?;
         lock.try_lock().map_err(|_| ChatGptPlanVaultError)?;
@@ -67,7 +74,7 @@ impl OwnerLease {
 
 fn create_base_directory(path: &Path) -> Result<(), ChatGptPlanVaultError> {
     #[cfg(target_os = "windows")]
-    windows::check_base_before_create(path)?;
+    windows_private::check_base_before_create(path)?;
     let mut options = fs::DirBuilder::new();
     options.recursive(true);
     #[cfg(unix)]
@@ -175,18 +182,10 @@ fn validate_owner_file(file: &File, _: &Metadata) -> Result<(), ChatGptPlanVault
     use ::windows::Win32::Foundation::{
         SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT,
     };
-    use ::windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
     use std::os::windows::io::AsRawHandle;
 
+    windows_private::verify_single_link(file)?;
     let handle = HANDLE(file.as_raw_handle());
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the borrowed native file handle stays valid throughout the call.
-    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|_| ChatGptPlanVaultError)?;
-    if info.nNumberOfLinks != 1 {
-        return Err(ChatGptPlanVaultError);
-    }
     // SAFETY: the borrowed native file handle stays valid throughout the call.
     unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
         .map_err(|_| ChatGptPlanVaultError)

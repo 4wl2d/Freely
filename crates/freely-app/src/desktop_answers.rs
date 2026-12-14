@@ -19,12 +19,7 @@ pub fn desktop_answer_factory(
             let config = LocalAnswerConfiguration::new(settings.model);
             Arc::new(move |ai, budget, _| match &connection {
                 Ok(connection) => {
-                    let mut limits = config.clone();
-                    limits.normal_output_tokens =
-                        limits.normal_output_tokens.min(ai.normal_output_tokens);
-                    limits.detailed_output_tokens =
-                        limits.detailed_output_tokens.min(ai.detailed_output_tokens);
-                    Arc::new(connection.provider(limits, budget))
+                    Arc::new(connection.provider(config.clone().with_output_caps(ai), budget))
                 }
                 Err(error) => Arc::new(UnavailableAnswer(error.clone().into())),
             })

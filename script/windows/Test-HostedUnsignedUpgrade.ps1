@@ -13,6 +13,8 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT 
     throw 'The unsigned installer upgrade requires a matching native GitHub-hosted Windows runner.'
 }
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
+Import-Module (Join-Path $PSScriptRoot 'InstalledSmoke.psm1')
 . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
 
 function Get-HostedUpgradeProfileRoot {
@@ -41,57 +43,22 @@ function Get-HostedUnsignedPackage {
     param([string]$Directory, [string]$Version, [string]$ExpectedExeHash)
 
     $name = "Freely-$Version-windows-$Architecture"
-    $msi = Join-Path $Directory "$name.msi"
-    $hash = Get-FreelyFixtureHash $msi
-    $checksumPath = "$msi.sha256"
-    $inventoryPath = Join-Path $Directory "$name-components.json"
-    Assert-FreelyFixturePath $checksumPath
-    $inventoryHash = Get-FreelyFixtureHash $inventoryPath
-    $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json -AsHashtable
-    $payloadExe = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
-    if ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -cne "$hash  $name.msi" -or
-        $inventory.schemaVersion -ne 1 -or $inventory.package -cne "$name.msi" -or
-        $inventory.architecture -ine $Architecture -or $inventory.Contains('authenticode') -or
-        (Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'NotSigned' -or
-        $payloadExe.Count -ne 1 -or $payloadExe[0].sha256 -cne $ExpectedExeHash) {
+    foreach ($file in "$name.msi", "$name.msi.sha256", "$name-components.json") {
+        Assert-FreelyFixturePath (Join-Path $Directory $file)
+    }
+    $package = Read-FreelyPackage -Directory $Directory -Version $Version -Architecture $Architecture
+    if ($package.hasAuthenticode -or (Get-AuthenticodeSignature -LiteralPath $package.path).Status -ne 'NotSigned' -or
+        $package.executableSha256 -cne $ExpectedExeHash) {
         throw "The unsigned MSI, checksum and component inventory are inconsistent for $name."
     }
-    @{
-        path = $msi; sha256 = $hash; executableSha256 = $ExpectedExeHash
-        componentsSha256 = $inventoryHash; components = $inventory.files
-    }
-}
-
-function Invoke-HostedUpgradeMsi {
-    param([ValidateSet('/i', '/x')][string]$Operation, [string]$Target, [string]$Log)
-
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'))
-    $start.UseShellExecute = $false
-    foreach ($argument in @($Operation, $Target, '/qn', '/norestart', '/L*V', $Log)) {
-        $start.ArgumentList.Add($argument)
-    }
-    $process = [Diagnostics.Process]::Start($start)
-    try {
-        if (!$process.WaitForExit(90000)) {
-            if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(2000) }
-            throw "Hosted msiexec $Operation timed out. See $Log."
-        }
-        if ($process.ExitCode -ne 0) {
-            throw "Hosted msiexec $Operation exited with $($process.ExitCode). See $Log."
-        }
-    }
-    finally { $process.Dispose() }
+    $package
 }
 
 function Assert-HostedInstalledPayload {
     param([string]$Directory, $Package)
 
     Assert-FreelyFixturePath $Directory
-    Assert-FreelyPayload -Directory $Directory -Architecture $Architecture
-    $actual = @(Get-FreelyPayloadInventory -Directory $Directory)
-    if (Compare-Object -ReferenceObject $Package.components -DifferenceObject $actual -Property path, sha256 -CaseSensitive) {
-        throw 'The installed Freely payload differs from the exact tested package inventory.'
-    }
+    Assert-FreelyPayload -Directory $Directory -Architecture $Architecture -ExpectedFiles $Package.components
 }
 
 function Assert-HostedUpgradeFresh {
@@ -173,7 +140,7 @@ try {
     if ((Get-FreelyFixtureHash $previous.path) -cne $previous.sha256) {
         throw 'The prior MSI bytes changed after validation.'
     }
-    Invoke-HostedUpgradeMsi /i $previous.path (Join-Path $evidence 'install-prior.log')
+    Invoke-FreelyHostedMsi /i $previous.path (Join-Path $evidence 'install-prior.log')
     Assert-FreelyUpgradeRegistration $before.productCode
     Assert-HostedInstalledPayload $installed $previous
     if ((Get-HostedUpgradeProfileRoot) -ine $profileRoot -or
@@ -208,14 +175,14 @@ try {
     if ((Get-FreelyFixtureHash $candidate.path) -cne $candidate.sha256) {
         throw 'The candidate MSI bytes changed after validation.'
     }
-    Invoke-HostedUpgradeMsi /i $candidate.path (Join-Path $evidence 'major-upgrade.log')
+    Invoke-FreelyHostedMsi /i $candidate.path (Join-Path $evidence 'major-upgrade.log')
     Assert-FreelyUpgradeRegistration $after.productCode
     Assert-HostedInstalledPayload $installed $candidate
     Assert-FreelyUpgradeFixtures $fixtures
     $receipt.retainedAfterUpgrade = $true
 
     $receipt.stage = 'uninstall'
-    Invoke-HostedUpgradeMsi /x $after.productCode (Join-Path $evidence 'uninstall-candidate.log')
+    Invoke-FreelyHostedMsi /x $after.productCode (Join-Path $evidence 'uninstall-candidate.log')
     Assert-FreelyUpgradeRegistration
     if (Test-Path -LiteralPath $installed) { throw 'Uninstall left the installed Freely path.' }
     Assert-FreelyUpgradeFixtures $fixtures
@@ -227,7 +194,7 @@ finally {
         $registered = @(Get-FreelyUpgradeRegistrations)
         foreach ($code in $ownedProducts) {
             if ($registered -contains $code) {
-                Invoke-HostedUpgradeMsi /x $code (Join-Path $evidence "cleanup-$code.log")
+                Invoke-FreelyHostedMsi /x $code (Join-Path $evidence "cleanup-$code.log")
             }
         }
         Assert-FreelyUpgradeRegistration

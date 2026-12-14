@@ -1,10 +1,9 @@
-//! Wire fields used by google.cloud.speech.v2.Speech/StreamingRecognize.
-//!
-//! Schema: https://github.com/googleapis/googleapis/blob/master/google/cloud/speech/v2/cloud_speech.proto
+//! Wire fields for `google.cloud.speech.v2.Speech/StreamingRecognize` from the
+//! [Google Cloud Speech V2 schema](https://github.com/googleapis/googleapis/blob/master/google/cloud/speech/v2/cloud_speech.proto).
 
+use crate::pcm::SAMPLE_RATE;
 use prost::{Message, Oneof};
 
-pub(super) const SAMPLE_RATE: u32 = 16_000;
 pub(super) const END_OF_SINGLE_UTTERANCE: i32 = 1;
 
 #[derive(Clone, PartialEq, Message)]

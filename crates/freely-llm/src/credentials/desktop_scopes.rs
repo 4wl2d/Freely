@@ -20,14 +20,12 @@ fn answer_namespace(value: &str) -> bool {
 }
 
 fn speech_provider(namespace: &str) -> Option<CloudSpeechProvider> {
-    CloudSpeechProvider::ALL
-        .into_iter()
-        .chain(CloudSpeechProvider::CHUNKED_PROVIDERS)
-        .chain(CloudSpeechProvider::REGIONAL_PROVIDERS)
-        .find(|provider| provider.credential_namespace() == namespace)
+    CloudSpeechProvider::catalog().find(|provider| provider.credential_namespace() == namespace)
 }
 
 fn speech_account(provider: CloudSpeechProvider, account: &str) -> bool {
+    // Match the exact account shape created by freely-desktop's credential_account.
+    // A new provider must opt into one of these shapes before cleanup can touch it.
     match provider {
         CloudSpeechProvider::GoogleCloudSpeech
         | CloudSpeechProvider::AzureFast
@@ -35,7 +33,13 @@ fn speech_account(provider: CloudSpeechProvider, account: &str) -> bool {
         | CloudSpeechProvider::OpenAiCompatibleTranscription => account
             .split_once('/')
             .is_some_and(|(id, recipient)| connection_id(id) && fingerprint(recipient)),
-        _ => connection_id(account),
+        CloudSpeechProvider::Deepgram
+        | CloudSpeechProvider::OpenAiRealtime
+        | CloudSpeechProvider::AssemblyAi
+        | CloudSpeechProvider::ElevenLabs
+        | CloudSpeechProvider::MistralVoxtral
+        | CloudSpeechProvider::AwsTranscribe
+        | CloudSpeechProvider::GroqWhisper => connection_id(account),
     }
 }
 
@@ -88,13 +92,10 @@ pub(super) fn is_windows_desktop_target(target: &str) -> bool {
     };
     if provider == CloudSpeechProvider::AwsTranscribe {
         if let Some((id, page)) = account.split_once("/page-") {
-            // One Credential Manager blob holds 2,560 bytes. AWS pages are
-            // indexed from zero up to the maximum encoded IAM record length.
-            const PAGES: usize = super::AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES.div_ceil(2_560);
             return connection_id(id)
-                && page
-                    .parse::<usize>()
-                    .is_ok_and(|index| index < PAGES && index.to_string() == page);
+                && page.parse::<usize>().is_ok_and(|index| {
+                    index < super::AWS_TRANSCRIBE_MAX_PAGES && index.to_string() == page
+                });
         }
     }
     speech_account(provider, account)
@@ -106,6 +107,24 @@ mod tests {
 
     const ID: &str = "12345678-1234-4321-8765-123456789012";
     const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn both_vaults_recognize_exactly_one_account_shape_per_speech_provider() {
+        for provider in CloudSpeechProvider::catalog() {
+            let namespace = provider.credential_namespace();
+            let service = format!("local.freely.desktop.speech.{namespace}");
+            let accepts = |account: &str| {
+                let mac = is_macos_desktop_item(&service, account);
+                let windows = is_windows_desktop_target(&format!(
+                    "Freely/Desktop/speech/{namespace}/{account}"
+                ));
+                assert_eq!(mac, windows, "{namespace}");
+                mac
+            };
+            assert_ne!(accepts(ID), accepts(&format!("{ID}/{HASH}")), "{namespace}");
+            assert!(!accepts(&format!("{ID}/unexpected")), "{namespace}");
+        }
+    }
 
     #[test]
     fn mac_accepts_named_desktop_services_and_preserves_legacy_or_unrecognized_items() {

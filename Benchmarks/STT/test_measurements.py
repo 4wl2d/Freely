@@ -1,16 +1,165 @@
-import unittest
 import hashlib
 import json
 import tempfile
+import unittest
 from pathlib import Path
-from analyze import edit_distance, words, percentile, summarize
+
 from aligned_latency import measure
+from analyze import edit_distance, percentile, summarize, words
 from answer_latency import measure as measure_answer_latency
-from automatic_help import measure as measure_automatic_help, read_observed_traces
+from automatic_help import measure as measure_automatic_help
+from automatic_help import read_observed_traces
+from corpus_review import listening_windows, write_output
 from endpoint_analyze import score
-from prepare_release_ami import listening_windows, uncovered_audio
-from text_metrics import UNICODE_WORD_PROFILE, technical_tokens, recognizes_tail
+from prepare_release_ami import uncovered_audio
+from text_metrics import UNICODE_WORD_PROFILE, recognizes_tail, technical_tokens
 from visibility_review import make_visibility
+
+
+class AnswerLatencyTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = self.root = Path(directory.name)
+
+        def save(name, data):
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            (root / name).write_bytes(raw)
+            return {'path': name, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+        clock = 'windows_qpc'
+        timing = {
+            'schemaVersion': 1, 'sessionId': 'session', 'traceComplete': True,
+            'sessionStart': {'captureClockSeconds': 99},
+            'sessionStop': {'captureClockSeconds': 102},
+            'captureClockAnchor': {'clock': clock, 'hostBeforeNs': 10_000_000_000,
+                                   'hostAfterNs': 10_000_000_000, 'captureClockSeconds': 100},
+            'answerTiming': [
+                {'generationId': 'answer', 'event': event, 'captureClockSeconds': captured}
+                for event, captured in [('llm.provider_request_admitted', 100.1),
+                                       ('llm.provider_first_text', 100.5),
+                                       ('llm.first_text_published', 100.6)]
+            ],
+        }
+        paint = b'\n'.join(json.dumps({
+            'event': 'scene_painted', 'clock': clock, 'timestamp_ns': ns,
+            'surface': 'answer', 'generation_id': 'answer', 'completed': completed,
+        }).encode() for completed, ns in [(False, 10_700_000_000), (True, 11_000_000_000)]) + b'\n'
+        recording = {
+            'schemaVersion': 1, 'clock': clock, 'method': 'composed_desktop',
+            'capture': save('synthetic-capture.bin', b'fixture recording'),
+            'frames': [{'displayHostNs': ns} for ns in (10_600_000_000, 10_800_000_000, 11_200_000_000)],
+        }
+        review = {
+            'schemaVersion': 1, 'sessionId': 'session', 'generationId': 'answer',
+            'clock': clock, 'outcome': 'completed', 'profile': 'fixture-model',
+            'questionEndHostNs': 10_000_000_000, 'firstVisibleFrameIndex': 1,
+            'completedVisibleFrameIndex': 2, 'outputTokens': 64,
+        }
+        index = save('compositor.json', recording)
+        visibility = make_visibility(recording, review, root / index['path'], index['sha256'])
+        replay = {'id': 'first', 'session': save('session.json', timing),
+                  'scene': save('scene.jsonl', paint), 'visibility': save('visible.json', visibility)}
+        plan = {'schemaVersion': 1, 'fastProfile': 'fixture-model',
+                'replays': [{'id': 'first', 'profile': 'fixture-model'}]}
+        observations = {
+            'schemaVersion': 1, 'candidateSha256': 'a' * 64,
+            'host': {'platform': 'windows', 'architecture': 'arm64', 'osVersion': '25H2',
+                     'cpu': 'fixture', 'memoryBytes': 16 * 1024**3},
+            'replays': [replay],
+        }
+        self.save, self.plan, self.observations = save, plan, observations
+        self.replay, self.visibility = replay, visibility
+        self.timing, self.recording, self.review = timing, recording, review
+        self.index = index
+
+    def measure(self):
+        self.replay['visibility'] = self.save('visible.json', self.visibility)
+        return measure_answer_latency(self.plan, self.observations, self.root)
+
+    def test_latency_is_measured_from_question_end_to_each_stage(self):
+        measured = self.measure()
+        self.assertTrue(measured['passed'])
+        stages = measured['profiles']['fixture-model']['stages']
+        self.assertEqual(stages['gpuiFirstPaint']['p95Seconds'], .7)
+        self.assertEqual(stages['firstVisible']['plannedP95Seconds'], .8)
+        self.assertEqual(stages['completedVisible']['plannedP95Seconds'], 1.2)
+
+    def test_missing_replays_stay_in_the_denominator(self):
+        self.plan['replays'].append({'id': 'absent', 'profile': 'fixture-model'})
+        incomplete = self.measure()
+        self.assertFalse(incomplete['passed'])
+        self.assertEqual(incomplete['profiles']['fixture-model']['outcomes']['missing'], 1)
+
+    def test_long_answer_does_not_qualify_for_fast_completion(self):
+        self.visibility['outputTokens'] = 65
+        self.assertEqual(self.measure()['gates'], {'firstVisible': True, 'completedVisible': False})
+
+    def test_changed_compositor_timestamp_is_rejected(self):
+        self.visibility['firstVisibleHostNs'] = 10_750_000_000
+        with self.assertRaisesRegex(ValueError, 'does not match its compositor index'):
+            self.measure()
+
+    def test_visible_times_need_reviewed_compositor_frames(self):
+        del self.visibility['compositorIndex']
+        with self.assertRaisesRegex(ValueError, 'compositor index'):
+            self.measure()
+
+    def test_unobserved_frames_cannot_pass_the_gate(self):
+        for key in ('firstVisibleHostNs', 'completedVisibleHostNs', 'firstVisibleFrameIndex',
+                    'completedVisibleFrameIndex', 'compositorIndex'):
+            del self.visibility[key]
+        self.visibility['outcome'] = 'notVisible'
+        self.assertFalse(self.measure()['passed'])
+
+    def test_paint_must_follow_publication_within_clock_uncertainty(self):
+        # Move publication after the claimed paint, keeping the compositor frame later still.
+        self.timing['answerTiming'][-1]['captureClockSeconds'] = 100.75
+        self.replay['session'] = self.save('session.json', self.timing)
+        with self.assertRaisesRegex(ValueError, 'publication'):
+            self.measure()
+
+    def test_small_clock_uncertainty_allows_overlapping_publication_and_paint(self):
+        self.timing['captureClockAnchor'].update(hostBeforeNs=9_999_999_900, hostAfterNs=10_000_000_100)
+        self.timing['answerTiming'][-1]['captureClockSeconds'] = 100.70000005
+        self.replay['session'] = self.save('session.json', self.timing)
+        self.assertTrue(self.measure()['passed'])
+
+    def test_window_readback_is_not_composed_desktop_evidence(self):
+        self.visibility['method'] = 'window_readback'
+        with self.assertRaisesRegex(ValueError, 'composed desktop'):
+            self.measure()
+
+    def test_replaced_scene_is_rejected(self):
+        (self.root / 'scene.jsonl').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            self.measure()
+
+    def test_reversed_visible_frames_are_rejected(self):
+        self.review['completedVisibleFrameIndex'] = 0
+        with self.assertRaisesRegex(ValueError, 'completed visible frame'):
+            make_visibility(self.recording, self.review, self.root / self.index['path'], self.index['sha256'])
+
+
+class CorpusOutputTests(unittest.TestCase):
+    def test_rebuilding_a_review_cannot_discard_completed_annotations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index = Path(directory) / "review.json"
+            reviewed = b'{"reviewed": true}'
+            index.write_bytes(reviewed)
+            with self.assertRaises(FileExistsError):
+                write_output(index, b'{"reviewed": false}')
+            self.assertEqual(index.read_bytes(), reviewed)
+
+    def test_rebuilding_an_identical_reference_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "private" / "references.json"
+            write_output(target, b'{"frozen": true}')
+            original = target.stat()
+            write_output(target, b'{"frozen": true}')
+            self.assertEqual(target.stat().st_ino, original.st_ino)
+            self.assertEqual(target.read_bytes(), b'{"frozen": true}')
+
 
 class MeasurementTests(unittest.TestCase):
     def test_ami_review_keeps_uncovered_audio_in_the_listening_plan(self):
@@ -29,95 +178,6 @@ class MeasurementTests(unittest.TestCase):
             {'startSeconds': start, 'endSeconds': end, 'reviewed': False, 'acousticCondition': None}
             for start, end in [(0, 60), (60, 120), (120, duration)]
         ])
-
-    def test_answer_latency_requires_compositor_proof_and_keeps_planned_misses(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-
-            def save(name, data):
-                raw = data if isinstance(data, bytes) else json.dumps(data).encode()
-                (root / name).write_bytes(raw)
-                return {'path': name, 'sha256': hashlib.sha256(raw).hexdigest()}
-
-            clock = 'windows_qpc'
-            timing = {
-                'schemaVersion': 1, 'sessionId': 'session', 'traceComplete': True,
-                'sessionStart': {'captureClockSeconds': 99},
-                'sessionStop': {'captureClockSeconds': 102},
-                'captureClockAnchor': {'clock': clock, 'hostBeforeNs': 10_000_000_000,
-                                       'hostAfterNs': 10_000_000_000, 'captureClockSeconds': 100},
-                'answerTiming': [
-                    {'generationId': 'answer', 'event': event, 'captureClockSeconds': captured}
-                    for event, captured in [('llm.provider_request_admitted', 100.1),
-                                           ('llm.provider_first_text', 100.5),
-                                           ('llm.first_text_published', 100.6)]
-                ],
-            }
-            paint = b'\n'.join(json.dumps({
-                'event': 'scene_painted', 'clock': clock, 'timestamp_ns': ns,
-                'surface': 'answer', 'generation_id': 'answer', 'completed': completed,
-            }).encode() for completed, ns in [(False, 10_700_000_000), (True, 11_000_000_000)]) + b'\n'
-            recording = {
-                'schemaVersion': 1, 'clock': clock, 'method': 'composed_desktop',
-                'capture': save('synthetic-capture.bin', b'fixture recording'),
-                'frames': [{'displayHostNs': ns} for ns in (10_600_000_000, 10_800_000_000, 11_200_000_000)],
-            }
-            review = {
-                'schemaVersion': 1, 'sessionId': 'session', 'generationId': 'answer',
-                'clock': clock, 'outcome': 'completed', 'profile': 'fixture-model',
-                'questionEndHostNs': 10_000_000_000, 'firstVisibleFrameIndex': 1,
-                'completedVisibleFrameIndex': 2, 'outputTokens': 64,
-            }
-            index = save('compositor.json', recording)
-            visibility = make_visibility(recording, review, root / index['path'], index['sha256'])
-            replay = {'id': 'first', 'session': save('session.json', timing),
-                      'scene': save('scene.jsonl', paint), 'visibility': save('visible.json', visibility)}
-            plan = {'schemaVersion': 1, 'fastProfile': 'fixture-model',
-                    'replays': [{'id': 'first', 'profile': 'fixture-model'}]}
-            observations = {
-                'schemaVersion': 1, 'candidateSha256': 'a' * 64,
-                'host': {'platform': 'windows', 'architecture': 'arm64', 'osVersion': '25H2',
-                         'cpu': 'fixture', 'memoryBytes': 16 * 1024**3},
-                'replays': [replay],
-            }
-            measured = measure_answer_latency(plan, observations, root)
-            self.assertTrue(measured['passed'])
-            stages = measured['profiles']['fixture-model']['stages']
-            self.assertEqual(stages['gpuiFirstPaint']['p95Seconds'], .7)
-            self.assertEqual(stages['firstVisible']['plannedP95Seconds'], .8)
-            self.assertEqual(stages['completedVisible']['plannedP95Seconds'], 1.2)
-
-            visibility['firstVisibleHostNs'] = 10_750_000_000
-            replay['visibility'] = save('visible.json', visibility)
-            with self.assertRaisesRegex(ValueError, 'does not match its compositor index'):
-                measure_answer_latency(plan, observations, root)
-            visibility['firstVisibleHostNs'] = 10_800_000_000
-            replay['visibility'] = save('visible.json', visibility)
-
-            plan['replays'].append({'id': 'absent', 'profile': 'fixture-model'})
-            incomplete = measure_answer_latency(plan, observations, root)
-            self.assertFalse(incomplete['passed'])
-            self.assertEqual(incomplete['profiles']['fixture-model']['outcomes']['missing'], 1)
-            plan['replays'].pop()
-
-            visibility['outputTokens'] = 65
-            replay['visibility'] = save('visible.json', visibility)
-            self.assertEqual(measure_answer_latency(plan, observations, root)['gates'],
-                             {'firstVisible': True, 'completedVisible': False})
-
-            visibility['method'] = 'window_readback'
-            replay['visibility'] = save('visible.json', visibility)
-            with self.assertRaisesRegex(ValueError, 'composed desktop'):
-                measure_answer_latency(plan, observations, root)
-
-            visibility['method'] = 'composed_desktop'
-            replay['visibility'] = save('visible.json', visibility)
-            (root / 'scene.jsonl').write_bytes(b'changed')
-            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
-                measure_answer_latency(plan, observations, root)
-            review['completedVisibleFrameIndex'] = 0
-            with self.assertRaisesRegex(ValueError, 'completed visible frame'):
-                make_visibility(recording, review, root / index['path'], index['sha256'])
 
     def test_automatic_help_matches_at_most_once_and_tracks_ambiguous_events(self):
         references = {
@@ -423,6 +483,54 @@ class MeasurementTests(unittest.TestCase):
                     path.write_text('\n'.join(map(json.dumps, rows)))
                     with self.assertRaisesRegex(ValueError, failure):
                         score(path)
+
+    def test_endpoint_timing_requires_each_source_to_finish_its_paced_input(self):
+        marker = {'event': 'clock', 'clock': 'monotonic', 'unit': 'seconds',
+                  'origin': 'before_paced_input', 'sampleRate': 16000}
+
+        def frame(source):
+            return {'event': 'input', 'source': source, 'fixture': source,
+                    'frameIndex': 1, 'endSample': 320, 'fixtureEnd': .02, 'wallElapsed': .021}
+
+        def end(source):
+            return {'event': 'end', 'engine': 'test', 'source': source, 'reference': '',
+                    'paced': True, 'audioSeconds': .02, 'frames20ms': 1, 'vadCPUSeconds': 0,
+                    'annotatedQuestionCount': 0}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'paced.jsonl'
+
+            def scored(*events):
+                path.write_text('\n'.join(map(json.dumps, [marker, *events])), encoding='utf-8')
+                return score(path)
+
+            local = frame('localUser')
+            remote = frame('systemAudio')
+            local_end = end('localUser')
+            remote_end = end('systemAudio')
+            self.assertEqual(len(scored(local, remote, local_end, remote_end)), 2)
+            for events in (
+                (local, remote, local_end),
+                (local, local_end, remote_end),
+                (local, remote, local_end, remote_end, local_end),
+                (local, {**local_end, 'frames20ms': 2, 'audioSeconds': .04}),
+            ):
+                with self.subTest(events=events), self.assertRaisesRegex(ValueError, 'paced input'):
+                    scored(*events)
+
+    def test_technical_term_results_preserve_case_multiplicity_and_fixture_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'technical.jsonl'
+            rows = [
+                {'event': 'final', 'engine': 'test', 'completeFixture': True,
+                 'duration': 1, 'reference': reference, 'text': text}
+                for reference, text in [('X_M_L_ XML API', 'XML xml api'), ('Java', 'API XML Java')]
+            ]
+            path.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+            report = summarize(path)
+            self.assertEqual(report['technicalTermOccurrences'], 4)
+            self.assertEqual(report['caseSensitiveTechnicalTermRecall'], .5)
+            self.assertEqual(report['caseSensitiveTechnicalTermPrecision'], .5)
 
     def test_annotation_acronyms_preserve_case_and_compound_question_tails(self):
         self.assertEqual(technical_tokens('X_M_L_ and X. M. L. and xml'),['XML','and','XML','and','xml'])

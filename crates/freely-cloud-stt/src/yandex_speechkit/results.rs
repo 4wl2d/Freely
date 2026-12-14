@@ -2,12 +2,12 @@ use super::{
     wire::{response::Event, Alternative, AlternativeUpdate, AudioCursors, StreamingResponse},
     SAMPLE_RATE,
 };
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use std::{collections::VecDeque, ops::Range};
 
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const MAX_REFINABLE_FINALS: usize = 16;
 const CLOCK_TOLERANCE_MS: i64 = 50;
 
@@ -169,7 +169,7 @@ impl Results {
         if alternative.text == previous.text {
             return Ok(None);
         }
-        previous.revision = next_revision(previous)?;
+        previous.revision = transcript::next_revision(previous)?;
         previous.text = alternative.text;
         Ok(Some(TranscriptEvent::Revise(previous.clone())))
     }
@@ -221,7 +221,8 @@ impl Results {
         if start_time >= end_time {
             return Ok(None);
         }
-        let (id, sequence, revision) = if let Some((_, previous)) = &self.pending {
+        let previous = self.pending.as_ref().map(|(_, segment)| segment);
+        if let Some(previous) = previous {
             if finality == TranscriptFinality::Partial
                 && previous.text == text
                 && previous.start_time == start_time
@@ -229,35 +230,22 @@ impl Results {
             {
                 return Ok(None);
             }
-            (previous.id, previous.sequence, next_revision(previous)?)
-        } else {
-            let sequence = *next_sequence;
-            *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-            (SegmentId::new(), sequence, 1)
-        };
-        Ok(Some(TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
+        }
+        transcript::segment(
+            self.source,
+            previous,
+            next_sequence,
+            start_time..end_time,
             text,
-            confidence: None,
+            None,
             finality,
-            revision,
-        }))
+        )
+        .map(Some)
     }
 
     pub(super) fn retract(&mut self) -> Option<TranscriptEvent> {
         let (_, segment) = self.pending.take()?;
-        Some(TranscriptEvent::Retract {
-            id: segment.id,
-            source: segment.source,
-            stream_epoch: segment.stream_epoch,
-            revision: segment.revision.saturating_add(1),
-            sequence: Some(segment.sequence),
-        })
+        Some(transcript::retraction(&segment))
     }
 }
 
@@ -290,13 +278,6 @@ fn best_alternative(update: AlternativeUpdate) -> Result<Option<Alternative>, Cl
         return Err(CloudSpeechError::Protocol);
     }
     Ok((!alternative.text.trim().is_empty()).then_some(alternative))
-}
-
-fn next_revision(segment: &TranscriptSegment) -> Result<u64, CloudSpeechError> {
-    segment
-        .revision
-        .checked_add(1)
-        .ok_or(CloudSpeechError::Protocol)
 }
 
 #[cfg(test)]

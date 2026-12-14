@@ -1,3 +1,8 @@
+//! Native capture callbacks push mono frames into [`AudioIngress`]. One
+//! [`SourcePipeline`] per source epoch drains it outside the callback. Local
+//! engines receive bounded speech windows, while streaming adapters receive
+//! only newly captured in-session frames through [`StreamingSpeechIo`].
+
 pub mod ingress;
 pub mod pipeline;
 pub mod resampler;

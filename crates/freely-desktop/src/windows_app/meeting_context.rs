@@ -41,7 +41,7 @@ impl SetupWindow {
             || self
                 .desktop
                 .as_ref()
-                .is_none_or(|desktop| desktop.meeting.is_some() || desktop.stopping)
+                .is_none_or(|desktop| !desktop.is_idle())
         {
             return;
         }
@@ -62,7 +62,7 @@ pub(super) fn render(
     cx: &Context<SetupWindow>,
 ) -> Div {
     let card = style
-        .box_()
+        .card()
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)

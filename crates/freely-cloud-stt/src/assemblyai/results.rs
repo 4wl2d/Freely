@@ -1,10 +1,10 @@
 use super::SESSION_RATE_LIMIT_REASON;
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::{Deserialize, Deserializer};
 
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const CLOCK_TOLERANCE_SECONDS: f64 = 0.050;
 
 #[derive(Deserialize)]
@@ -127,40 +127,30 @@ impl Results {
             }
             return Ok(events);
         }
-        let (id, sequence, revision) = match &self.pending {
-            Some((_, previous)) => {
-                if !complete
-                    && previous.text == turn.transcript
-                    && previous.start_time == start_time
-                    && previous.end_time == end_time
-                    && previous.confidence == confidence
-                {
-                    return Ok(events);
-                }
-                (previous.id, previous.sequence, previous.revision + 1)
+        let previous = self.pending.as_ref().map(|(_, segment)| segment);
+        if let Some(previous) = previous {
+            if !complete
+                && previous.text == turn.transcript
+                && previous.start_time == start_time
+                && previous.end_time == end_time
+                && previous.confidence == confidence
+            {
+                return Ok(events);
             }
-            None => {
-                let sequence = *next_sequence;
-                *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-                (SegmentId::new(), sequence, 1)
-            }
-        };
-        let segment = TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
-            text: turn.transcript,
+        }
+        let segment = transcript::segment(
+            self.source,
+            previous,
+            next_sequence,
+            start_time..end_time,
+            turn.transcript,
             confidence,
-            finality: if complete {
+            if complete {
                 TranscriptFinality::Final
             } else {
                 TranscriptFinality::Partial
             },
-            revision,
-        };
+        )?;
         // The vendor's smaller `utterance` events can occur mid-turn. Preserve the
         // cumulative transcript and commit only the final formatted message.
         if complete {
@@ -175,13 +165,7 @@ impl Results {
 
     pub(super) fn retract(&mut self) -> Option<TranscriptEvent> {
         let (_, segment) = self.pending.take()?;
-        Some(TranscriptEvent::Retract {
-            id: segment.id,
-            source: segment.source,
-            stream_epoch: segment.stream_epoch,
-            revision: segment.revision + 1,
-            sequence: Some(segment.sequence),
-        })
+        Some(transcript::retraction(&segment))
     }
 }
 

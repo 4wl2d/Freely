@@ -1,8 +1,10 @@
+use super::publication::{previous_installation, recover_previous_installation};
 use super::*;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 const CONTENT: &[u8] = b"0123456789abcdef";
 const OFFSET: usize = 6;
@@ -11,19 +13,6 @@ const RANGE_HEADER: &str =
     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-15/16\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
 const REJECTED_RANGE_HEADER: &str =
     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */16\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-#[cfg(unix)]
-#[test]
-fn dropping_a_lock_releases_it_even_when_a_child_inherited_the_descriptor() {
-    let root = tempfile::tempdir().unwrap();
-    let lock = installation_lock(root.path(), true).unwrap();
-    // A concurrent fork inherits the same open-file description until exec
-    // closes its CLOEXEC descriptor. A duplicate models the inheritance until then.
-    let inherited = lock.0.try_clone().unwrap();
-    drop(lock);
-    assert!(installation_lock(root.path(), true).is_ok());
-    drop(inherited);
-}
 
 fn fixture(root: &Path, capacity: u64) -> ModelInstaller {
     let revision = "a".repeat(40);

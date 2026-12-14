@@ -171,34 +171,15 @@ if ($Worker) {
                 Assert-FreelyFixturePath $path
                 $inputs.Add([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
             }
-            if ($env:FREELY_HOSTED_TEXT_SIZE_PROVENANCE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or
-                $env:FREELY_HOSTED_TEXT_SIZE_SOURCE_TREE -cnotmatch '^[0-9a-f]{40}$' -or
-                (Get-FreelyFixtureHash $provenancePath) -cne $env:FREELY_HOSTED_TEXT_SIZE_PROVENANCE_SHA256) {
-                throw 'The live Text size candidate provenance does not match the supplied digest.'
-            }
-            $candidate = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json -AsHashtable
-            if ($candidate.sourceTree -cne $env:FREELY_HOSTED_TEXT_SIZE_SOURCE_TREE -or
-                $candidate.sourceRevision -cnotmatch '^[0-9a-f]{40}$' -or $candidate.target -cne 'aarch64-pc-windows-msvc' -or
-                $candidate.installer.filename -cne "$stem.msi" -or $candidate.inventory.filename -cne "$stem-components.json" -or
-                (Get-FreelyFixtureHash $msiPath) -cne $candidate.installer.sha256 -or
-                (Get-FreelyFixtureHash $inventoryPath) -cne $candidate.inventory.sha256) {
-                throw 'The live Text size MSI and inventory do not match the pinned native candidate.'
-            }
-            $tests.ExpectedMsiSha256 = $candidate.installer.sha256
-            $tests.ExpectedComponentInventorySha256 = $candidate.inventory.sha256
-            $liveProbe = Join-Path $probeDirectory 'HostedTextSizeDiscovery.exe'
+            Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
+            $candidate = Read-FreelyPackage -Directory $dist -Architecture arm64 `
+                -ExpectedSourceTree $env:FREELY_HOSTED_TEXT_SIZE_SOURCE_TREE `
+                -ExpectedProvenanceSha256 $env:FREELY_HOSTED_TEXT_SIZE_PROVENANCE_SHA256
+            $tests.ExpectedMsiSha256 = $candidate.sha256
+            $tests.ExpectedComponentInventorySha256 = $candidate.componentsSha256
             Write-HostedCheckpoint 'liveTextSizeProbeBuild' 'notStarted'
-            Push-Location -LiteralPath $probeDirectory
-            try {
-                $source = Join-Path $PSScriptRoot 'HostedTextSizeDiscovery.cpp'
-                & cl.exe /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /MT "/Fe:$liveProbe" $source ole32.lib oleaut32.lib shell32.lib user32.lib runtimeobject.lib
-                if ($LASTEXITCODE -ne 0) { throw 'Could not build the hosted live Text size probe.' }
-            }
-            finally { Pop-Location }
-            Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
-            if ((Get-PeMachine -File (Get-Item -LiteralPath $liveProbe)) -ne 0xAA64) {
-                throw 'Expected a native ARM64 live Text size probe.'
-            }
+            Import-Module (Join-Path $PSScriptRoot 'BuildTools.psm1')
+            $liveProbe = New-FreelyTextSizeProbe -OutputDirectory $probeDirectory
             $tests.HostedLiveTextSizeProbe = $liveProbe
         }
         & (Join-Path $PSScriptRoot 'Test-Installed.ps1') @tests

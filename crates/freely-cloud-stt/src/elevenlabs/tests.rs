@@ -1,6 +1,6 @@
 use super::{ElevenLabsRecognizer, ElevenLabsRegion};
+use crate::test_support::{within, Fixture};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
@@ -9,15 +9,11 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::JoinHandle,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -33,54 +29,12 @@ use url::Url;
 const PATH: &str = "/v1/speech-to-text/realtime";
 const KEY: &str = "synthetic-scribe-fixture-key";
 const MODEL: &str = "scribe_v2_realtime";
-const RATE: f64 = 16_000.0;
 const FRAME_SAMPLES: usize = 1_600;
 const FRAME_DURATION: f64 = 0.1;
 const OFFSET: f64 = 0.25;
 const SOURCE_EPOCH: SourceEpoch = SourceEpoch::new(13);
-const DEADLINE: Duration = Duration::from_secs(5);
 
 type ServerSocket = WebSocketStream<TcpStream>;
-
-struct Client {
-    pipeline: Arc<SourcePipeline>,
-    audio: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
-}
-
-impl Client {
-    fn start(address: SocketAddr) -> Self {
-        let audio = Arc::new(AudioIngress::default());
-        let origin = monotonic_uptime_seconds() - 0.5;
-        let pipeline = Arc::new(SourcePipeline::new_streaming(
-            AudioSource::SystemAudio,
-            SOURCE_EPOCH,
-            audio.clone(),
-            Arc::new(recognizer_at(address)),
-            origin,
-            None,
-        ));
-        let (send, events) = mpsc::unbounded_channel();
-        let running = pipeline.clone();
-        let worker = tokio::spawn(async move {
-            running.run(|event| send.send(event).unwrap()).await;
-        });
-        Self {
-            pipeline,
-            audio,
-            origin,
-            events,
-            worker,
-        }
-    }
-
-    fn offer(&self, sample: f32, offset: f64) {
-        self.audio
-            .offer(&[sample; FRAME_SAMPLES], RATE, self.origin + offset);
-    }
-}
 
 fn recognizer_at(address: SocketAddr) -> ElevenLabsRecognizer {
     ElevenLabsRecognizer::new(
@@ -91,12 +45,6 @@ fn recognizer_at(address: SocketAddr) -> ElevenLabsRecognizer {
     )
     .unwrap()
     .with_endpoint(Url::parse(&format!("ws://{address}{PATH}")).unwrap())
-}
-
-async fn within<T>(future: impl Future<Output = T>) -> T {
-    timeout(DEADLINE, future)
-        .await
-        .expect("Scribe loopback fixture stalled")
 }
 
 async fn accept_scribe(listener: &TcpListener) -> ServerSocket {
@@ -210,10 +158,32 @@ async fn expect_disconnected(socket: &mut ServerSocket) {
 }
 
 #[tokio::test]
+async fn a_pre_session_frame_cannot_abort_the_first_authorized_utterance() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(-0.5, -FRAME_DURATION);
+    client.offer_100ms(0.25, 0.0);
+    let mut socket = tokio::select! {
+        socket = accept_scribe(&listener) => socket,
+        _ = &mut client.worker => panic!("speech stopped at session start: {:?}", client.pipeline.snapshot().cloud_failure),
+    };
+    start_session(&mut socket, MODEL).await;
+    expect_pcm(&mut socket, 8_192).await;
+    commit(&mut socket, 0.0, 0.08).await;
+    let Some(TranscriptEvent::Finalize(segment)) = within(client.events.recv()).await else {
+        panic!("expected the first in-session utterance");
+    };
+    assert_eq!(segment.start_time, 0.0);
+    client.pipeline.stop();
+    within(client.worker).await.unwrap();
+    assert!(client.pipeline.snapshot().cloud_failure.is_none());
+}
+
+#[tokio::test]
 async fn session_echo_gates_pcm_and_native_word_timing_finalizes_one_revision_per_turn() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap());
-    client.offer(-0.5, OFFSET);
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(-0.5, OFFSET);
 
     let mut socket = accept_scribe(&listener).await;
     assert!(timeout(Duration::from_millis(100), next_data(&mut socket))
@@ -252,7 +222,7 @@ async fn session_echo_gates_pcm_and_native_word_timing_finalizes_one_revision_pe
     assert!((final1.start_time - (OFFSET + 0.02)).abs() < 1e-6);
     assert!((final1.end_time - (OFFSET + 0.08)).abs() < 1e-6);
 
-    client.offer(0.25, OFFSET + FRAME_DURATION);
+    client.offer_100ms(0.25, OFFSET + FRAME_DURATION);
     expect_pcm(&mut socket, 8_192).await;
     commit(&mut socket, 0.12, 0.18).await;
     let Some(TranscriptEvent::Finalize(final2)) = within(client.events.recv()).await else {
@@ -275,8 +245,8 @@ async fn session_echo_gates_pcm_and_native_word_timing_finalizes_one_revision_pe
 #[tokio::test]
 async fn rejects_mismatched_model_before_sending_queued_pcm() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client = Client::start(listener.local_addr().unwrap());
-    client.offer(-0.5, OFFSET);
+    let client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(-0.5, OFFSET);
 
     let mut socket = accept_scribe(&listener).await;
     start_session(&mut socket, "scribe_v3_live").await;
@@ -291,8 +261,8 @@ async fn rejects_mismatched_model_before_sending_queued_pcm() {
 #[tokio::test]
 async fn capture_gap_retires_the_previous_socket_and_sends_only_fresh_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap());
-    client.offer(0.25, OFFSET);
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(0.25, OFFSET);
     let mut first = accept_scribe(&listener).await;
     start_session(&mut first, MODEL).await;
     expect_pcm(&mut first, 8_192).await;
@@ -302,7 +272,7 @@ async fn capture_gap_retires_the_previous_socket_and_sends_only_fresh_audio() {
     };
 
     let after_gap = OFFSET + 0.22;
-    client.offer(-0.5, after_gap);
+    client.offer_100ms(-0.5, after_gap);
     expect_disconnected(&mut first).await;
     let mut second = accept_scribe(&listener).await;
     start_session(&mut second, MODEL).await;
@@ -348,13 +318,13 @@ async fn capture_gap_retires_the_previous_socket_and_sends_only_fresh_audio() {
 #[tokio::test]
 async fn delayed_final_on_expiry_leaves_the_unfinished_tail_visible_as_a_gap() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap());
-    client.offer(0.25, OFFSET);
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(0.25, OFFSET);
     let mut socket = accept_scribe(&listener).await;
     start_session(&mut socket, MODEL).await;
     expect_pcm(&mut socket, 8_192).await;
     for frame in 1..10 {
-        client.offer(0.25, OFFSET + f64::from(frame) * FRAME_DURATION);
+        client.offer_100ms(0.25, OFFSET + f64::from(frame) * FRAME_DURATION);
         expect_pcm(&mut socket, 8_192).await;
     }
 
@@ -392,8 +362,8 @@ async fn delayed_final_on_expiry_leaves_the_unfinished_tail_visible_as_a_gap() {
 #[tokio::test]
 async fn session_time_limit_preserves_completed_text_and_reopens_for_new_pcm_only() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap());
-    client.offer(0.25, OFFSET);
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(0.25, OFFSET);
     let mut first = accept_scribe(&listener).await;
     start_session(&mut first, MODEL).await;
     expect_pcm(&mut first, 8_192).await;
@@ -417,7 +387,7 @@ async fn session_time_limit_preserves_completed_text_and_reopens_for_new_pcm_onl
     assert!(listener.accept().now_or_never().is_none());
 
     let next = OFFSET + FRAME_DURATION;
-    client.offer(-0.5, next);
+    client.offer_100ms(-0.5, next);
     let mut second = accept_scribe(&listener).await;
     start_session(&mut second, MODEL).await;
     expect_pcm(&mut second, -16_384).await;
@@ -445,8 +415,8 @@ async fn session_time_limit_preserves_completed_text_and_reopens_for_new_pcm_onl
 #[tokio::test]
 async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap());
-    client.offer(0.25, OFFSET);
+    let mut client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
+    client.offer_100ms(0.25, OFFSET);
     let mut socket = accept_scribe(&listener).await;
     start_session(&mut socket, MODEL).await;
     expect_pcm(&mut socket, 8_192).await;

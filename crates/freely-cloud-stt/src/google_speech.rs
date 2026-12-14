@@ -1,42 +1,42 @@
 //! Google Cloud Speech-to-Text V2 streaming, pinned to a project and region.
 
+mod catalogue;
 mod protocol;
 mod results;
+#[cfg(test)]
+mod tests;
+
+use crate::grpc::{classify, stream_requests, AudioUpload, CancelRpc};
+use crate::pcm::{PcmPackets, SAMPLE_RATE};
 
 use freely_audio::{
-    AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
-    StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
+    SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,
+    StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
 use futures_util::Stream;
-use protocol::{StreamingRequest, StreamingResponse, END_OF_SINGLE_UTTERANCE, SAMPLE_RATE};
-use reqwest::StatusCode;
+use protocol::{StreamingRequest, StreamingResponse, END_OF_SINGLE_UTTERANCE};
 use results::Results;
-use serde::Deserialize;
 use std::{
-    collections::HashMap,
-    future::{poll_fn, Future},
     str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
-    task::Poll,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{sync::mpsc, sync::Notify, time};
 use tonic::{
     client::Grpc,
     transport::{Channel, ClientTlsConfig, Endpoint},
-    CancellationHandle, Code, Request, Status,
+    Request, Status,
 };
 use tonic_prost::ProstCodec;
 use zeroize::Zeroizing;
 
 const STREAMING_METHOD: &str = "/google.cloud.speech.v2.Speech/StreamingRecognize";
-const CHUNK_BYTES: usize = SAMPLE_RATE as usize / 10 * 2;
-const MAX_INPUT_SAMPLES: usize = SAMPLE_RATE as usize;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
-const MAX_LOCATION_BYTES: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 // V2 has a five-minute stream limit. Half-close before that deadline.
 const STREAM_DURATION: Duration = Duration::from_secs(4 * 60 + 45);
@@ -157,65 +157,8 @@ impl GoogleSpeechRecognizer {
         format!("{}/recognizers/_", self.location())
     }
 
-    /// Verifies regional catalogue access and the exact language/model pair
-    /// without sending audio. Streaming permissions and quota are checked by
-    /// Google when the user opens an audio session.
-    pub async fn verify_connection(&self) -> Result<(), CloudSpeechError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .timeout(OPEN_TIMEOUT)
-            .build()
-            .map_err(|_| CloudSpeechError::Configuration)?;
-        let mut response = client
-            .get(format!("{}/v2/{}", self.endpoint(), self.location()))
-            .bearer_auth(self.access_token.as_str())
-            .header("x-goog-user-project", &self.project)
-            .send()
-            .await
-            .map_err(classify_http_error)?;
-        if !response.status().is_success() {
-            return Err(classify_http_status(response.status()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_LOCATION_BYTES as u64)
-        {
-            return Err(CloudSpeechError::Protocol);
-        }
-        let mut metadata = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(classify_http_error)? {
-            if chunk.len() > MAX_LOCATION_BYTES - metadata.len() {
-                return Err(CloudSpeechError::Protocol);
-            }
-            metadata.extend_from_slice(&chunk);
-        }
-        self.verify_location(&metadata)
-    }
-
-    fn verify_location(&self, metadata: &[u8]) -> Result<(), CloudSpeechError> {
-        let location: Location =
-            serde_json::from_slice(metadata).map_err(|_| CloudSpeechError::Protocol)?;
-        if location.location_id != self.region.as_str() {
-            return Err(CloudSpeechError::Protocol);
-        }
-        let metadata = location.metadata.ok_or(CloudSpeechError::Protocol)?;
-        if metadata.access_metadata.is_some_and(|access| {
-            access.constraint_type == "RESOURCE_LOCATIONS_ORG_POLICY_CREATE_CONSTRAINT"
-        }) {
-            return Err(CloudSpeechError::Rejected);
-        }
-        let has_model = metadata.languages.is_some_and(|catalogue| {
-            catalogue
-                .models
-                .get(self.language())
-                .is_some_and(|language| language.model_features.contains_key(self.model()))
-        });
-        if !has_model {
-            return Err(CloudSpeechError::Rejected);
-        }
-        Ok(())
+    fn session_options(&self) -> StreamingRequest {
+        StreamingRequest::configure(self.recognizer(), self.model.clone(), self.language.clone())
     }
 
     async fn connect(&self) -> Result<Channel, CloudSpeechError> {
@@ -275,21 +218,15 @@ impl GoogleSpeechRecognizer {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
         loop {
-            let mut normalizer = AudioNormalizer::new();
-            let Some((origin, audio)) = next_audio(&mut input, &mut normalizer, &output).await?
-            else {
+            let mut packets = PcmPackets::new(SAMPLE_RATE as usize);
+            let Some((origin, audio)) = packets.first_packet(&mut input, &output).await? else {
                 return Ok(());
             };
-            let channel = self.connect().await?;
-            if output.is_cancelled() {
-                return Err(SttError::Cancelled);
-            }
             let mut results = Results::new(source, origin);
             let outcome = self
                 .drive(
-                    channel,
                     audio,
-                    normalizer,
+                    packets,
                     &mut input,
                     &output,
                     &mut results,
@@ -307,35 +244,37 @@ impl GoogleSpeechRecognizer {
 
     async fn drive(
         &self,
-        channel: Channel,
         first_pcm: Vec<u8>,
-        normalizer: AudioNormalizer,
+        packets: PcmPackets,
         input: &mut mpsc::Receiver<StreamingSpeechInput>,
         output: &StreamingSpeechOutput,
         results: &mut Results,
         next_sequence: &mut u64,
     ) -> Result<bool, SttError> {
+        let channel = self.connect().await?;
+        if output.is_cancelled() {
+            return Err(SttError::Cancelled);
+        }
         let (requests, request_stream) = mpsc::channel(2);
-        requests
-            .try_send(StreamingRequest::configure(
-                self.recognizer(),
-                self.model.clone(),
-                self.language.clone(),
-            ))
-            .map_err(|_| CloudSpeechError::Disconnected)?;
         let progress = RpcProgress::default();
-        let stream = stream_requests(request_stream, output.cancellation_check());
+        let stream = stream_requests(
+            self.session_options(),
+            StreamingRequest::audio,
+            request_stream,
+            progress.sent_samples.clone(),
+            output.cancellation_check(),
+        );
         let mut request = Request::new(stream);
         self.authorize(&mut request)?;
         let cancellation = request.cancellation_handle();
-        let send = send_audio(requests, first_pcm, normalizer, input, output, &progress);
+        let upload = AudioUpload::new(requests, output);
+        let send = send_audio(upload, first_pcm, packets, input, &progress);
         let receive = async {
             let responses = Self::open_responses(channel, request).await?;
             read_results(responses, output, results, next_sequence, &progress).await
         };
         tokio::pin!(send, receive);
-        // Reset any unfinished HTTP/2 stream if the source supervisor drops us.
-        let _stream = CancelRequestStream(Some(cancellation));
+        let _stream = CancelRpc::new(cancellation);
         tokio::select! {
             biased;
             received = &mut receive => {
@@ -356,66 +295,16 @@ impl GoogleSpeechRecognizer {
     }
 }
 
-fn stream_requests(
-    requests: mpsc::Receiver<StreamingRequest>,
-    cancelled: impl Fn() -> bool + Send + 'static,
-) -> impl Stream<Item = StreamingRequest> + Send + 'static {
-    futures_util::stream::unfold(
-        (requests, cancelled),
-        |(mut requests, cancelled)| async move {
-            if cancelled() {
-                return None;
-            }
-            let request = requests.recv().await?;
-            if cancelled() {
-                return None;
-            }
-            Some((request, (requests, cancelled)))
-        },
-    )
-}
-
 impl StreamingSpeechTranscribing for GoogleSpeechRecognizer {
     fn open(&self, source: StreamingSpeechSource, io: StreamingSpeechIo) -> SpeechStreamFuture<'_> {
         Box::pin(self.run(source, io))
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Location {
-    location_id: String,
-    metadata: Option<LocationMetadata>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocationMetadata {
-    access_metadata: Option<AccessMetadata>,
-    languages: Option<LanguageCatalogue>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AccessMetadata {
-    #[serde(default)]
-    constraint_type: String,
-}
-
-#[derive(Deserialize)]
-struct LanguageCatalogue {
-    #[serde(default)]
-    models: HashMap<String, LanguageMetadata>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LanguageMetadata {
-    #[serde(default)]
-    model_features: HashMap<String, serde::de::IgnoredAny>,
-}
-
-fn valid_project(project: &str) -> bool {
+/// Checks the project ID or number used in a recognizer resource and its
+/// billing header. Use the same syntax for the consent preview and connection.
+/// Only the provider can confirm that the project exists and grants access.
+pub fn valid_project(project: &str) -> bool {
     if (6..=20).contains(&project.len()) && project.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
@@ -447,114 +336,22 @@ fn valid_language(language: &str) -> bool {
     })
 }
 
-fn classify_http_error(error: reqwest::Error) -> CloudSpeechError {
-    if error.is_timeout() {
-        CloudSpeechError::TimedOut
-    } else {
-        CloudSpeechError::Unavailable
-    }
-}
-
-fn classify_http_status(status: StatusCode) -> CloudSpeechError {
-    match status.as_u16() {
-        300..=399 => CloudSpeechError::RedirectDenied,
-        401 | 403 => CloudSpeechError::Authentication,
-        408 | 504 => CloudSpeechError::TimedOut,
-        429 => CloudSpeechError::RateLimited,
-        500..=599 => CloudSpeechError::Unavailable,
-        _ => CloudSpeechError::Rejected,
-    }
-}
-
-fn classify_grpc_code(code: Code) -> CloudSpeechError {
-    match code {
-        Code::Unauthenticated | Code::PermissionDenied => CloudSpeechError::Authentication,
-        Code::ResourceExhausted => CloudSpeechError::RateLimited,
-        Code::DeadlineExceeded => CloudSpeechError::TimedOut,
-        Code::Cancelled => CloudSpeechError::Disconnected,
-        Code::Unavailable | Code::Internal | Code::Aborted => CloudSpeechError::Unavailable,
-        Code::InvalidArgument
-        | Code::NotFound
-        | Code::FailedPrecondition
-        | Code::OutOfRange
-        | Code::Unimplemented => CloudSpeechError::Rejected,
-        _ => CloudSpeechError::Protocol,
-    }
-}
-
 #[derive(Default)]
 struct RpcProgress {
-    sent_samples: AtomicU64,
+    sent_samples: Arc<AtomicU64>,
     end_of_utterance: Notify,
 }
 
-struct CancelRequestStream(Option<CancellationHandle>);
-
-impl Drop for CancelRequestStream {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.cancel();
-        }
-    }
-}
-
-fn normalized_pcm(
-    normalizer: &mut AudioNormalizer,
-    frame: &CapturedAudio,
-) -> Result<Vec<u8>, CloudSpeechError> {
-    if !frame.timestamp.is_finite() {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let samples = normalizer
-        .convert_into_scratch(frame)
-        .map_err(|_| CloudSpeechError::InvalidAudio)?;
-    if samples.len() > MAX_INPUT_SAMPLES {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let mut pcm = Vec::with_capacity(samples.len() * 2);
-    for sample in samples {
-        let sample = if sample.is_finite() { *sample } else { 0.0 };
-        let quantized = (sample.clamp(-1.0, 1.0) * 32768.0).round() as i16;
-        pcm.extend_from_slice(&quantized.to_le_bytes());
-    }
-    Ok(pcm)
-}
-
-async fn next_audio(
-    input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    normalizer: &mut AudioNormalizer,
-    output: &StreamingSpeechOutput,
-) -> Result<Option<(f64, Vec<u8>)>, SttError> {
-    while let Some(event) = input.recv().await {
-        if output.is_cancelled() {
-            return Err(SttError::Cancelled);
-        }
-        match event {
-            StreamingSpeechInput::Audio(frame) => {
-                let bytes = normalized_pcm(normalizer, &frame)?;
-                if !bytes.is_empty() {
-                    return Ok(Some((frame.timestamp, bytes)));
-                }
-            }
-            StreamingSpeechInput::Discontinuity(_) => normalizer.reset(),
-            StreamingSpeechInput::Finalize => {}
-        }
-    }
-    Ok(None)
-}
-
 async fn send_audio(
-    requests: mpsc::Sender<StreamingRequest>,
-    first_pcm: Vec<u8>,
-    mut normalizer: AudioNormalizer,
+    mut upload: AudioUpload<'_>,
+    mut bytes: Vec<u8>,
+    mut packets: PcmPackets,
     input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    output: &StreamingSpeechOutput,
     progress: &RpcProgress,
 ) -> Result<bool, SttError> {
-    let mut pcm = Vec::with_capacity(CHUNK_BYTES);
     let rollover = time::sleep(STREAM_DURATION);
     tokio::pin!(rollover);
-    append_audio(&requests, &mut pcm, &first_pcm, output, progress).await?;
+    upload.append(&bytes).await?;
     loop {
         tokio::select! {
             biased;
@@ -564,81 +361,26 @@ async fn send_audio(
                 return Ok(true);
             }
             _ = &mut rollover => {
-                flush_audio(&requests, &mut pcm, output, progress).await?;
+                upload.flush().await?;
                 return Ok(true);
             }
             event = input.recv() => match event {
                 Some(StreamingSpeechInput::Audio(frame)) => {
-                    let bytes = normalized_pcm(&mut normalizer, &frame)?;
-                    append_audio(&requests, &mut pcm, &bytes, output, progress).await?;
+                    packets.encode_into(&frame, &mut bytes)?;
+                    upload.append(&bytes).await?;
                 }
                 Some(StreamingSpeechInput::Finalize) => {
                     // Google segments speech server-side. Flush the last PCM
                     // immediately without inventing an audio control message.
-                    flush_audio(&requests, &mut pcm, output, progress).await?;
+                    upload.flush().await?;
                 }
                 end => {
-                    flush_audio(&requests, &mut pcm, output, progress).await?;
+                    upload.flush().await?;
                     return Ok(matches!(end, Some(StreamingSpeechInput::Discontinuity(_))));
                 }
             }
         }
     }
-}
-
-async fn append_audio(
-    requests: &mpsc::Sender<StreamingRequest>,
-    chunk: &mut Vec<u8>,
-    mut pcm: &[u8],
-    output: &StreamingSpeechOutput,
-    progress: &RpcProgress,
-) -> Result<(), SttError> {
-    while !pcm.is_empty() {
-        let amount = (CHUNK_BYTES - chunk.len()).min(pcm.len());
-        chunk.extend_from_slice(&pcm[..amount]);
-        pcm = &pcm[amount..];
-        if chunk.len() == CHUNK_BYTES {
-            flush_audio(requests, chunk, output, progress).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn flush_audio(
-    requests: &mpsc::Sender<StreamingRequest>,
-    pcm: &mut Vec<u8>,
-    output: &StreamingSpeechOutput,
-    progress: &RpcProgress,
-) -> Result<(), SttError> {
-    if pcm.is_empty() {
-        return Ok(());
-    }
-    let send = requests.reserve();
-    tokio::pin!(send);
-    let permit = time::timeout(
-        WRITE_TIMEOUT,
-        poll_fn(|cx| {
-            if output.is_cancelled() {
-                return Poll::Ready(Err(SttError::Cancelled));
-            }
-            send.as_mut()
-                .poll(cx)
-                .map(|result| result.map_err(|_| CloudSpeechError::Disconnected.into()))
-        }),
-    )
-    .await
-    .map_err(|_| CloudSpeechError::TimedOut)??;
-    if output.is_cancelled() {
-        return Err(SttError::Cancelled);
-    }
-    progress
-        .sent_samples
-        .fetch_add((pcm.len() / 2) as u64, Ordering::Release);
-    permit.send(StreamingRequest::audio(std::mem::replace(
-        pcm,
-        Vec::with_capacity(CHUNK_BYTES),
-    )));
-    Ok(())
 }
 
 async fn read_results(
@@ -663,144 +405,5 @@ async fn read_results(
 }
 
 fn redact_status(status: Status) -> CloudSpeechError {
-    classify_grpc_code(status.code())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures_util::StreamExt;
-    use std::future::Future;
-    use std::sync::{atomic::AtomicBool, Arc};
-
-    #[tokio::test]
-    async fn revoked_request_body_drops_pcm_arriving_during_a_pending_read() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let gate = Arc::clone(&cancelled);
-        let (send, receive) = mpsc::channel(2);
-        let requests = stream_requests(receive, move || gate.load(Ordering::Acquire));
-        tokio::pin!(requests);
-        let next = requests.next();
-        tokio::pin!(next);
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-
-        cancelled.store(true, Ordering::Release);
-        send.try_send(StreamingRequest::audio(vec![1, 2])).unwrap();
-        assert!(next.await.is_none());
-        assert!(send.is_closed());
-    }
-
-    fn recognizer() -> GoogleSpeechRecognizer {
-        GoogleSpeechRecognizer::new(
-            GoogleSpeechRegion::Eu,
-            "fixture-project",
-            "chirp_3",
-            "ru-RU",
-            "fixture-bearer",
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn resource_and_credentials_are_fixed_to_the_selected_project_and_region() {
-        let voice = recognizer();
-        assert_eq!(voice.endpoint(), "https://eu-speech.googleapis.com");
-        assert_eq!(
-            voice.recognizer(),
-            "projects/fixture-project/locations/eu/recognizers/_"
-        );
-        assert_eq!(voice.model(), "chirp_3");
-        assert_eq!(voice.language(), "ru-RU");
-        let mut request = Request::new(());
-        voice.authorize(&mut request).unwrap();
-        assert_eq!(
-            request
-                .metadata()
-                .get("x-goog-user-project")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "fixture-project"
-        );
-        assert!(request
-            .metadata()
-            .get("authorization")
-            .unwrap()
-            .is_sensitive());
-        assert!(!format!("{request:?}").contains("fixture-bearer"));
-        assert_eq!(
-            "us-speech.googleapis.com".parse::<GoogleSpeechRegion>(),
-            Err(CloudSpeechError::Configuration)
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_projects_and_tokens_without_a_connection() {
-        for malformed in ["../other", "project/name", "https://fake.test", "proj-"] {
-            assert_eq!(
-                GoogleSpeechRecognizer::new(
-                    GoogleSpeechRegion::Us,
-                    malformed,
-                    "chirp_3",
-                    "en-US",
-                    "fixture"
-                )
-                .err(),
-                Some(CloudSpeechError::Configuration)
-            );
-        }
-        assert_eq!(
-            GoogleSpeechRecognizer::new(
-                GoogleSpeechRegion::Us,
-                "fixture-project",
-                "chirp_3",
-                "en-US",
-                "bad\r\nauthorization"
-            )
-            .err(),
-            Some(CloudSpeechError::Authentication)
-        );
-    }
-
-    #[test]
-    fn regional_catalogue_must_contain_the_exact_model_and_language() {
-        let voice = recognizer();
-        let mut catalogue = serde_json::json!({
-            "locationId": "eu",
-            "metadata": {
-                "@type": "type.googleapis.com/google.cloud.speech.v2.LocationsMetadata",
-                "languages": { "models": { "ru-RU": { "modelFeatures": { "chirp_3": {} } } } }
-            }
-        });
-        assert!(voice
-            .verify_location(&serde_json::to_vec(&catalogue).unwrap())
-            .is_ok());
-        catalogue["locationId"] = "us".into();
-        assert_eq!(
-            voice.verify_location(&serde_json::to_vec(&catalogue).unwrap()),
-            Err(CloudSpeechError::Protocol)
-        );
-        catalogue["locationId"] = "eu".into();
-        catalogue["metadata"]["languages"]["models"]["ru-RU"]["modelFeatures"] =
-            serde_json::json!({"chirp_2": {}});
-        assert_eq!(
-            voice.verify_location(&serde_json::to_vec(&catalogue).unwrap()),
-            Err(CloudSpeechError::Rejected)
-        );
-    }
-
-    #[test]
-    fn maps_expired_credentials_and_provider_errors_without_remote_details() {
-        let status = Status::unauthenticated("provider response may contain credentials");
-        assert_eq!(redact_status(status), CloudSpeechError::Authentication);
-        assert_eq!(
-            classify_grpc_code(Code::ResourceExhausted),
-            CloudSpeechError::RateLimited
-        );
-        assert_eq!(
-            classify_http_status(StatusCode::TEMPORARY_REDIRECT),
-            CloudSpeechError::RedirectDenied
-        );
-    }
+    classify(status.code())
 }

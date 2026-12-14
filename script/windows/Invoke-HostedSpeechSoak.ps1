@@ -14,22 +14,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($ShortQuality -and ($ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or
-    $OrtCropPartialActualMel -or $OrtCropPair)) {
-    throw 'The five-second ONNX quality run requires its own hosted replay mode.'
-}
-if ($OrtNoIntraSpinning -and !$ShortDiagnostic) {
-    throw 'Disabling ONNX intra-op spinning is available only for the short diagnostic.'
-}
-if ($OrtCropActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning)) {
-    throw 'ONNX actual mel cropping requires the short diagnostic with default intra-op spinning.'
-}
-if ($OrtCropPartialActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or $OrtCropPair)) {
-    throw 'Partial-only ONNX mel cropping requires its own short diagnostic with default intra-op spinning.'
-}
-if ($OrtCropPair -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel)) {
-    throw 'The ONNX crop pair requires the short diagnostic and neither single-variant switch.'
-}
+Import-Module (Join-Path $PSScriptRoot '../ci/SpeechReplayOptions.psm1')
+Assert-SpeechReplayOptions -ShortDiagnostic:$ShortDiagnostic -ShortQuality:$ShortQuality `
+    -OrtNoIntraSpinning:$OrtNoIntraSpinning -OrtCropActualMel:$OrtCropActualMel `
+    -OrtCropPartialActualMel:$OrtCropPartialActualMel -OrtCropPair:$OrtCropPair
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ine $Architecture -or
@@ -44,6 +32,7 @@ if ($os.ProductType -ne $productType -or [int]$os.BuildNumber -lt $minimumBuild)
 }
 
 . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
+Import-Module (Join-Path $PSScriptRoot 'InstalledSmoke.psm1')
 $work = (Resolve-Path -LiteralPath $WorkDirectory).Path
 Assert-FreelyFixturePath $work
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
@@ -55,7 +44,6 @@ $modelRoot = Join-Path $work 'models'
 $amiCache = Join-Path $work 'ami-cache'
 $corpus = Join-Path $work 'corpus'
 $installed = Join-Path $env:ProgramFiles 'Freely'
-$target = if ($Architecture -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
 $stem = "Freely-1.0.0-windows-$Architecture"
 $msi = Join-Path $packageDir "$stem.msi"
 $inventory = Join-Path $packageDir "$stem-components.json"
@@ -67,25 +55,6 @@ function Invoke-SoakPython {
 
     & uv run --no-project --offline --no-python-downloads python @PythonArguments
     if ($LASTEXITCODE -ne 0) { throw "The hosted replay preparation command failed with exit code $LASTEXITCODE." }
-}
-
-function Invoke-SoakMsi {
-    param([ValidateSet('/i', '/x')][string]$Operation, [string]$Log)
-
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32/msiexec.exe'))
-    $start.UseShellExecute = $false
-    foreach ($argument in @($Operation, $msi, '/qn', '/norestart', '/L*V', $Log)) {
-        $start.ArgumentList.Add($argument)
-    }
-    $process = [Diagnostics.Process]::Start($start)
-    try {
-        if (!$process.WaitForExit(180000)) {
-            if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
-            throw "MSI operation $Operation timed out. See $Log."
-        }
-        if ($process.ExitCode -ne 0) { throw "MSI operation $Operation exited with $($process.ExitCode). See $Log." }
-    }
-    finally { $process.Dispose() }
 }
 
 function Assert-SoakReplayExited {
@@ -154,22 +123,9 @@ try {
         Assert-FreelyFixturePath $path
         $inputs.Add([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
     }
-    if ((Get-FreelyFixtureHash $provenance) -cne $ExpectedProvenanceSha256) {
-        throw 'Package provenance SHA-256 did not match the independently supplied digest.'
-    }
-    $candidate = Get-Content -LiteralPath $provenance -Raw | ConvertFrom-Json -AsHashtable
-    if ($candidate.sourceTree -cne $ExpectedSourceTree -or $candidate.sourceRevision -cnotmatch '^[0-9a-f]{40}$' -or
-        $candidate.target -cne $target -or $candidate.installer.filename -cne "$stem.msi" -or
-        $candidate.inventory.filename -cne "$stem-components.json" -or
-        (Get-FreelyFixtureHash $msi) -cne $candidate.installer.sha256 -or
-        (Get-FreelyFixtureHash $inventory) -cne $candidate.inventory.sha256) {
-        throw 'The MSI and component inventory do not match the pinned provenance and dispatch tree.'
-    }
-    $components = Get-Content -LiteralPath $inventory -Raw | ConvertFrom-Json -AsHashtable
-    if ($components.schemaVersion -ne 1 -or $components.architecture -cne $Architecture -or
-        $components.package -cne "$stem.msi") {
-        throw 'The component inventory does not identify the selected hosted MSI.'
-    }
+    Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
+    $null = Read-FreelyPackage -Directory $packageDir -Architecture $Architecture `
+        -ExpectedSourceTree $ExpectedSourceTree -ExpectedProvenanceSha256 $ExpectedProvenanceSha256
     if (Test-Path -LiteralPath $installed) {
         throw 'The disposable runner must start without an installed Freely payload.'
     }
@@ -220,7 +176,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $corpus 'prepared.json') -Destination (Join-Path $evidence 'ami-attribution.json')
     }
 
-    Invoke-SoakMsi '/i' (Join-Path $logDirectory 'msi-install.log')
+    $msiOptions = @{ Target = $msi; TimeoutMs = 180000; StopWaitMs = 5000 }
+    Invoke-FreelyHostedMsi @msiOptions -Operation /i -Log (Join-Path $logDirectory 'msi-install.log')
     $installedByJob = $true
     foreach ($name in $manifestNames) {
         $committed = Get-FreelyFixtureHash (Join-Path $speechManifests $name)
@@ -257,7 +214,7 @@ finally {
     try {
         if ($installedByJob) {
             if ($ShortQuality) { Assert-SoakReplayExited (Join-Path $installed 'freely-desktop.exe') }
-            Invoke-SoakMsi '/x' (Join-Path $logDirectory 'msi-uninstall.log')
+            Invoke-FreelyHostedMsi @msiOptions -Operation /x -Log (Join-Path $logDirectory 'msi-uninstall.log')
         }
     }
     catch {

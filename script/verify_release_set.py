@@ -2,61 +2,25 @@
 """Match Freely 1.0.0 release packages to archived native checks."""
 
 import argparse
-from hashlib import sha256
 import json
-from pathlib import Path
 import re
+from hashlib import sha256
+from pathlib import Path
 
-from release_sbom import PLATFORMS, digest
-
-
-VERSION = "1.0.0"
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def hex_value(value, lengths, description):
-    require(
-        isinstance(value, str) and len(value) in lengths
-        and re.fullmatch(r"[0-9a-fA-F]+", value) is not None,
-        f"Invalid {description}",
-    )
-    return value.lower()
-
-
-def object_from(raw, description):
-    def unique(pairs):
-        result = dict(pairs)
-        require(len(result) == len(pairs), f"Duplicate key in {description}")
-        return result
-
-    value = json.loads(raw, object_pairs_hook=unique)
-    require(isinstance(value, dict), f"Expected an object in {description}")
-    return value
-
-
-def relative_component(path):
-    return (
-        isinstance(path, str)
-        and all(part not in ("", ".", "..") for part in path.split("/"))
-        and not any(char in "\\:" or ord(char) < 32 for char in path)
-    )
+from release_artifacts import (
+    PLATFORMS,
+    VERSION,
+    ReleaseFiles,
+    check_macos_inventory,
+    hex_value,
+    object_from,
+    require,
+    windows_component_hashes,
+)
 
 
 def verify_macos(directory, installer_name, package, raw_inventory, native_receipt, team):
-    components = set()
-    for line in raw_inventory.decode("utf-8").splitlines():
-        component_hash, _, path = line.partition("  ")
-        hex_value(component_hash, (64,), "macOS component SHA-256")
-        require(
-            relative_component(path) and path.startswith("Contents/") and path not in components,
-            "Invalid or duplicate macOS component path",
-        )
-        components.add(path)
-    require("Contents/MacOS/Freely" in components, "Missing macOS executable inventory entry")
+    check_macos_inventory(raw_inventory)
     notary_path = directory / f"{installer_name}.notary.json"
     raw_notary = notary_path.read_bytes()
     notary = object_from(raw_notary, notary_path.name)
@@ -65,7 +29,7 @@ def verify_macos(directory, installer_name, package, raw_inventory, native_recei
     # The notary response is from before stapling. The native audit verifies
     # the final DMG bytes and installed app before recording candidate_verified.
     require(
-        native_receipt.get("schema_version") == 2
+        type(native_receipt.get("schema_version")) is int and native_receipt["schema_version"] == 2
         and native_receipt.get("candidate_verified") is True
         and native_receipt.get("expected_dmg_sha256") == package["installer"]["sha256"]
         and native_receipt.get("developer_team") == team,
@@ -82,20 +46,7 @@ def verify_macos(directory, installer_name, package, raw_inventory, native_recei
 def verify_windows(platform, installer_name, package, raw_inventory, native_receipt, signer):
     inventory = object_from(raw_inventory, "Windows component inventory")
     architecture = platform.removeprefix("windows-")
-    require(
-        inventory.get("schemaVersion") == 1
-        and inventory.get("package") == installer_name
-        and inventory.get("architecture") == architecture,
-        "Windows component inventory does not identify this package and architecture",
-    )
-    components = {}
-    for item in inventory["files"]:
-        path = item["path"]
-        require(relative_component(path), "Invalid Windows component path")
-        key = path.casefold()
-        require(key not in components, "Duplicate Windows component path")
-        components[key] = hex_value(item["sha256"], (64,), "Windows component SHA-256")
-    require("freely-desktop.exe" in components, "Missing Windows executable inventory entry")
+    components = windows_component_hashes(inventory, installer_name, architecture)
 
     os = native_receipt.get("os", {})
     build = str(os.get("build", ""))
@@ -151,23 +102,12 @@ def verify_windows(platform, installer_name, package, raw_inventory, native_rece
 
 def verify_package(directory, target, expected_tree, native_path, signer):
     platform = PLATFORMS[target]
-    stem = f"Freely-{VERSION}-{platform}"
-    macos = platform == "macos-arm64"
-    installer_name = f"{stem}.{'dmg' if macos else 'msi'}"
-    inventory_name = f"{installer_name}.contents.sha256" if macos else f"{stem}-components.json"
-    sbom_name = f"{stem}.spdx.json"
-
-    installer_hash = digest(directory / installer_name)
-    require(
-        (directory / f"{installer_name}.sha256").read_bytes()
-        == f"{installer_hash}  {installer_name}\n".encode("ascii"),
-        "Installer SHA-256 or canonical package receipt differs",
-    )
-    raw_inventory = (directory / inventory_name).read_bytes()
-    raw_sbom = (directory / sbom_name).read_bytes()
-    provenance_name = f"{stem}-provenance.json"
-    raw_provenance = (directory / provenance_name).read_bytes()
-    provenance = object_from(raw_provenance, provenance_name)
+    files = ReleaseFiles.for_target(directory, target)
+    installer_hash = files.verified_installer_hash()
+    raw_inventory = files.inventory.read_bytes()
+    raw_sbom = files.sbom.read_bytes()
+    raw_provenance = files.provenance.read_bytes()
+    provenance = object_from(raw_provenance, files.provenance.name)
     revision = hex_value(provenance.get("sourceRevision"), (len(expected_tree),), "source revision")
     require(
         provenance.get("sourceTree") == expected_tree
@@ -179,30 +119,26 @@ def verify_package(directory, target, expected_tree, native_path, signer):
             for tool in ("rustc", "cargo")),
         "Provenance is missing the Rust toolchain record",
     )
-    artifacts = {
-        "installer": {"filename": installer_name, "sha256": installer_hash},
-        "inventory": {"filename": inventory_name, "sha256": sha256(raw_inventory).hexdigest()},
-        "sbom": {"filename": sbom_name, "sha256": sha256(raw_sbom).hexdigest()},
-    }
+    artifacts = files.artifact_records(installer_hash, raw_inventory, raw_sbom)
     for role, artifact in artifacts.items():
         require(provenance.get(role) == artifact, f"Provenance {role} filename or SHA-256 differs")
-    spdx = object_from(raw_sbom, sbom_name)
+    spdx = object_from(raw_sbom, files.sbom.name)
     require(
         spdx.get("spdxVersion") == "SPDX-2.3"
         and spdx.get("SPDXID") == "SPDXRef-DOCUMENT"
         and spdx.get("dataLicense") == "CC0-1.0"
-        and spdx.get("name") == stem
-        and spdx.get("documentNamespace") == f"https://github.com/4wl2d/Freely/spdx/{revision}/{stem}"
+        and spdx.get("name") == files.name
+        and spdx.get("documentNamespace") == f"https://github.com/4wl2d/Freely/spdx/{revision}/{files.name}"
         and isinstance(spdx.get("packages"), list) and spdx["packages"]
         and isinstance(spdx.get("relationships"), list) and spdx["relationships"],
         "SPDX document does not identify the package and source revision",
     )
     raw_native = native_path.read_bytes()
     native = object_from(raw_native, native_path.name)
-    if macos:
-        artifacts["notary"] = verify_macos(directory, installer_name, artifacts, raw_inventory, native, signer)
+    if platform == "macos-arm64":
+        artifacts["notary"] = verify_macos(directory, files.installer.name, artifacts, raw_inventory, native, signer)
     else:
-        verify_windows(platform, installer_name, artifacts, raw_inventory, native, signer)
+        verify_windows(platform, files.installer.name, artifacts, raw_inventory, native, signer)
     return {
         "target": target,
         "sourceRevision": revision,

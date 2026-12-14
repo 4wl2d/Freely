@@ -1,6 +1,8 @@
 # Benchmarks
 
-Machine: Apple M5 Max, 18-core CPU, 128 GiB; macOS 26.6.2 (25G83), arm64. Stable Xcode 26.6 (17F113), Swift 6.3.3. STT runs use Release builds on AC power with thermal state recorded where available. Other development apps were present; this is not a fully isolated laboratory environment.
+Start with the [measurement guide](../Benchmarks/STT/README.md) to choose a test, see the offline commands and find its implementation. The results below belong to the revisions and machines named in each section.
+
+The original reference machine was an Apple M5 Max, 18-core CPU, 128 GiB; macOS 26.6.2 (25G83), arm64. Stable Xcode 26.6 (17F113), Swift 6.3.3. STT runs use Release builds on AC power with thermal state recorded where available. Other development apps were present; this is not a fully isolated laboratory environment.
 
 ## Domain replay
 
@@ -16,7 +18,7 @@ Run `./script/benchmark.sh --core` to replay four hours of transcript events thr
 
 Maximum retained state: 601 segments, 43,230 transcript bytes, 20 questions, 5,498 estimated context tokens. RSS after 10 min simulated warm-up was 9.406 MiB and final 10.719 MiB (+1.313 MiB). This does not measure resident STT assets, real-time thermals or internet latency.
 
-A retained baseline records context construction around 220/235 ms before the ranking optimization. The old sort comparator repeatedly normalized each turn; the final code scores each turn once. Valid assertions were preserved. See [core evidence](core-evidence.md) for the method and exact commands.
+A retained baseline records context construction around 220/235 ms before the ranking optimization. The old sort comparator repeatedly normalized each turn; the final code scores each turn once. Valid assertions were preserved. See [core evidence](archive/swift-preview/core-evidence.md) for the method and exact commands.
 
 ## Rust Core ML memory measurement
 
@@ -214,6 +216,14 @@ The Windows replay uses the Mac comparison schedule and requires both channels t
 
 ## macOS Preview window fixtures
 
+Build the separate Preview identity in a fresh folder before exercising its
+fixture-only commands. The script prints the bundle path. An explicit output
+directory keeps any existing Preview under `dist` intact.
+
+```sh
+FREELY_SIGN_IDENTITY=- ./script/package_rust_preview.sh --output-dir dist/preview-qa
+```
+
 The separately mounted ad hoc Desktop DMG passed its signature, SHA-256 and 28-file inventory checks. With an isolated home, 100 passive updates kept the same foreground application and left the panel non-key. Explicit Accessibility actions switched the welcome language, navigated answer settings, created a profile draft and saved 200% text size. This used the mounted host and bundled launcher IPC, with no user audio, network or personal profile.
 
 The December 12 ad hoc Preview passed window-specific checks for the meeting, answer, connection error and Presentation. In a separate run, the same session and worker continued while the display lock kept the panel hidden. The answer completed, End retired the worker, and a restarted host kept the lock until an explicit unlock and Show. The first attempt asked while selected speech was being corrected. The revised check waits for finalized speech before asking, so a legitimate cancellation cannot mask the display-lock result. [Window and lock evidence](../Benchmarks/results/macos-migration-fixtures-20261212.json)
@@ -241,6 +251,30 @@ Use captured fixture images as Preview evidence. Signed-package acceptance,
 physical capture and live provider checks have their own scenarios.
 
 The Presentation snapshot adds a single explicit fixture approval after the successful answer. The session helper draws a two-color in-memory source and fixed approved text using the native Freely Presentation window. Readback checks the owned session executable and exact titled window, both source colors and the approved text. Removing approval, activating full-display Hide or ending the session retires the fixture output. Use the result to inspect rendering and retain separate evidence for sender capture, approval UI and receiver visibility.
+
+### Check repeated Preview sessions locally
+
+Use the separate verified model cache above and the two synthetic PCM tracks
+from `script/prepare_redesign_soak.sh`. Create a fresh private output directory.
+These commands use the QA launcher without keyboard automation, screen
+recording or live capture.
+
+```sh
+output="$(mktemp -d)"
+python3 Benchmarks/MacPreview/verify.py "dist/preview-qa/Freely Rust Preview.app" \
+  --suite memory --fixture "$PWD/.cache/redesign-soak-corpus" \
+  --fixture-model-cache /absolute/private/verified-qa-models \
+  --output "$output/preview-memory.json"
+```
+
+With `--fixture-model-cache`, the session and memory suites create a private
+profile and stage only the two PCM inputs. The first session checks that
+transcription and an answer continue through Hide. The memory suite runs
+ten complete Start, End and Hide cycles. It checks that only the same host
+remains at 2 and 30 seconds after each Hide. Without that option, the legacy
+memory suite uses the ordinary Preview profile and repeats only Show and
+Hide after a single meeting. The [installed app procedure](#macos-hidden-idle)
+requires a separate release candidate.
 
 ### Reproduce the Preview display-share lock checks
 
@@ -428,7 +462,7 @@ kb run project-script -- script-benchmarks-stt-run answer-latency \
 
 Both inputs use `schemaVersion: 1`. Freeze the plan's `fastProfile` and `replays`, each with an `id` and exact provider/model `profile`. In observations record `candidateSha256`, `host` with `platform` (`macos` or `windows`), `architecture`, `osVersion`, `cpu` and `memoryBytes`, and the observed replay IDs. Each observed replay references `session`, `scene` and `visibility` files by `path` and `sha256`. Relative paths resolve from the observations file.
 
-The visibility record uses schema version 1 and supplies the matching `sessionId`, `generationId`, `profile`, host `clock`, method `composed_desktop` and independent `questionEndHostNs`, `firstVisibleHostNs` and `completedVisibleHostNs` measurements. Include the raw recording as `capture` with its path and SHA-256. Set `outcome` to `completed`, `cancelled`, `failed`, `empty` or `notVisible`, omit unavailable timestamps, and record `outputTokens` from the exact provider when available. Replays without evidence stay in the denominator. The scorer verifies hashes and timing joins. The observer must verify that the recorded pixels contain the expected answer.
+The visibility record uses schema version 1 and supplies the matching `sessionId`, `generationId`, `profile`, host `clock`, method `composed_desktop` and independent `questionEndHostNs`, `firstVisibleHostNs` and `completedVisibleHostNs` measurements. Include the raw recording as `capture` with its path and SHA-256. Generate the record with `visibility-review`. Visible answer timestamps require a `compositorIndex` reference with its `path` and `sha256`, and matching frame indices. Set `outcome` to `completed`, `cancelled`, `failed`, `empty` or `notVisible`, omit unavailable timestamps, and record `outputTokens` from the exact provider when available. Replays without evidence stay in the denominator. The scorer verifies hashes and timing joins. The observer must verify that the recorded pixels contain the expected answer.
 
 The report gives observed p50 and p95 separately for each stage and profile. The reference path also checks p95 over the complete frozen plan, counting every missing measurement as slower than the observed results. The visible thresholds are 3 seconds to the first fragment and 8 seconds to the completed answer with 1–64 output tokens.
 
@@ -570,7 +604,7 @@ Windows correctness and the release WER threshold require separate evidence.
 
 ## STT gate
 
-[docs/stt-gate.md](stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
+[The Swift speech benchmark ledger](archive/swift-preview/stt-gate.md) is the detailed candidate/source/methodology ledger. All five required candidate families were exercised against the same initial licensed natural AMI audio; TDT and whisper.cpp advanced to longer calibration and shared-process dual tests. The natural corpus has 25 min with 20 min calibration and 5 min held-out. It is one technical meeting, not a representative population.
 
 | Candidate | 20 min calibration WER | Dual processing RTF (two sources / one source timeline) | Aligned first-correct-word p50 / p95 |
 | --- | ---: | ---: | ---: |
@@ -728,7 +762,7 @@ speakers across three meetings. Three responses were empty and 20 did not
 match. Automatic-assistance precision and recall require real start events
 and reviewed negative intervals. [Question-tail result and trace digests](../Benchmarks/results/macos-packaged-ami-question-tails-fc027d4.json)
 
-On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read Russian questions from 437 Common Voice contributors with networking blocked. Each backend received the same 2,294.97 seconds of audio, one 16 kHz window per recording. The Unicode scorer used all 3,302 reference words. Both backends completed every clip and produced no empty output. [Corpus](../Benchmarks/STT/release-corpus.md#rebuild-the-russian-scripted-references) · [Hashes and measurement receipt](../Benchmarks/results/macos-packaged-russian-common-voice.json)
+On December 1, the packaged macOS speech worker from `6f5cc49` decoded 539 read Russian questions from 437 Common Voice contributors with networking blocked. Each backend received the same 2,294.97 seconds of audio, one 16 kHz window per recording. The Unicode scorer used all 3,302 reference words. Both backends completed every clip and produced no empty output. [Corpus](../Benchmarks/STT/release-corpus.md#rebuild-the-russian-scripted-cohort) · [Hashes and measurement receipt](../Benchmarks/results/macos-packaged-russian-common-voice.json)
 
 | Model | Word errors | WER |
 | --- | ---: | ---: |

@@ -27,6 +27,15 @@ pub struct LocalAnswerSettings {
     pub model: String,
 }
 
+impl LocalAnswerSettings {
+    pub(crate) fn valid(&self) -> bool {
+        crate::valid_model_id(&self.model)
+            && self.endpoint.len() <= 1_024
+            && !self.endpoint.chars().any(char::is_control)
+            && local_answer_origin(&self.endpoint).is_some()
+    }
+}
+
 /// Parse a loopback HTTP endpoint without URL credentials or variable request paths.
 pub fn local_answer_origin(endpoint: &str) -> Option<Url> {
     let mut origin = Url::parse(endpoint).ok()?;
@@ -48,8 +57,4 @@ pub fn local_answer_origin(endpoint: &str) -> Option<Url> {
     }
     origin.set_path("/");
     Some(origin)
-}
-
-pub fn valid_local_model_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }

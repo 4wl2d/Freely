@@ -21,6 +21,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$Architecture = $Architecture.ToLowerInvariant()
 if ($ShortQuality -and (!$HostedAmiFixture -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
     $ShortDiagnostic -or $OrtNoIntraSpinning -or $OrtCropActualMel -or $OrtCropPartialActualMel)) {
     throw 'The five-second ONNX quality run requires its own hosted public AMI fixture mode.'
@@ -44,6 +45,7 @@ if ($OrtCropPartialActualMel -and (!$ShortDiagnostic -or $OrtNoIntraSpinning -or
     throw 'Partial-only ONNX mel cropping requires its own short diagnostic with default intra-op spinning.'
 }
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
 . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
 . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
@@ -246,48 +248,27 @@ try {
         Open-FreelySoakInput $verifier $handles
         $receipt.verifierSha256 = Get-FreelySoakHash $verifier
     }
-    $provenancePath = Join-Path $directory "$stem-provenance.json"
-    Open-FreelySoakInput $provenancePath $handles
-    $receipt.provenanceSha256 = Get-FreelySoakHash $provenancePath
-    $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json -AsHashtable
-    if ($receipt.provenanceSha256 -cne $ExpectedProvenanceSha256 -or
-        $provenance.sourceTree -cne $ExpectedSourceTree -or $provenance.sourceRevision -cnotmatch '^[0-9a-f]{40}$' -or
-        $provenance.target -cne "$rustArch-pc-windows-msvc" -or
-        $provenance.installer.filename -cne "$stem.msi" -or
-        $provenance.inventory.filename -cne "$stem-components.json") {
-        throw 'Package provenance did not bind the requested source tree and native Windows target.'
+    foreach ($file in "$stem-provenance.json", "$stem.msi", "$stem-components.json") {
+        Open-FreelySoakInput (Join-Path $directory $file) $handles
     }
-    $receipt.sourceRevision = $provenance.sourceRevision
-    $receipt.sourceTree = $provenance.sourceTree
-    $package = Join-Path $directory "$stem.msi"
-    $inventoryPath = Join-Path $directory "$stem-components.json"
-    Open-FreelySoakInput $package $handles
-    Open-FreelySoakInput $inventoryPath $handles
-    $receipt.msiSha256 = Get-FreelySoakHash $package
-    $receipt.inventorySha256 = Get-FreelySoakHash $inventoryPath
-    if ($receipt.msiSha256 -cne $provenance.installer.sha256 -or
-        $receipt.inventorySha256 -cne $provenance.inventory.sha256) {
-        throw 'MSI or inventory bytes differed from the pinned provenance.'
-    }
-    $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
-    if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -cne $Architecture -or
-        $inventory.package -cne "$stem.msi") {
-        throw 'The inventory does not identify the candidate MSI.'
-    }
+    $candidate = Read-FreelyPackage -Directory $directory -Version $Version -Architecture $Architecture `
+        -ExpectedSourceTree $ExpectedSourceTree -ExpectedProvenanceSha256 $ExpectedProvenanceSha256
+    $receipt.provenanceSha256 = $ExpectedProvenanceSha256
+    $receipt.sourceRevision = $candidate.provenance.sourceRevision
+    $receipt.sourceTree = $candidate.provenance.sourceTree
+    $receipt.msiSha256 = $candidate.sha256
+    $receipt.inventorySha256 = $candidate.componentsSha256
     $installed = Join-Path $env:ProgramFiles 'Freely'
     $exe = Join-Path $installed 'freely-desktop.exe'
     Assert-FreelyFixturePath $installed
     foreach ($file in (Get-ChildItem -LiteralPath $installed -Recurse -File)) {
         Open-FreelySoakInput $file.FullName $handles
     }
-    Assert-FreelyPayload -Directory $installed -Architecture $Architecture
-    if (Compare-Object $inventory.files @(Get-FreelyPayloadInventory -Directory $installed) -Property path, sha256) {
-        throw 'The installed payload differs from the pinned MSI component inventory.'
-    }
+    Assert-FreelyPayload -Directory $installed -Architecture $Architecture -ExpectedFiles $candidate.components
     $receipt.executableSha256 = Get-FreelySoakHash $exe
     if ($ExpectedSigningCertificateThumbprint) {
         $receipt.authenticode = @{
-            installer = Get-FreelyAuthenticodeEvidence -Path $package -ExpectedThumbprint $ExpectedSigningCertificateThumbprint
+            installer = Get-FreelyAuthenticodeEvidence -Path $candidate.path -ExpectedThumbprint $ExpectedSigningCertificateThumbprint
             executable = Get-FreelyAuthenticodeEvidence -Path $exe -ExpectedThumbprint $ExpectedSigningCertificateThumbprint
         }
     }

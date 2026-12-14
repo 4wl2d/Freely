@@ -11,7 +11,6 @@ speech-benchmark = []
 freely-core = { path = "../freely-core" }
 freely-diag = { path = "../freely-diag" }
 freely-stt = { path = "../freely-stt" }
-crossbeam-channel.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 thiserror.workspace = true

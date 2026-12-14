@@ -8,16 +8,46 @@ readonly freely_macos_product_identifier=local.freely.app
 readonly freely_macos_target=aarch64-apple-darwin
 readonly freely_macos_model_manifest="$PROJECT_ROOT/Resources/Models/macos-parakeet-v3.json"
 
+# A developer SDK can supply CMake without adding it to a GUI app's PATH.
+# Avoid choosing between multiple versions on the developer's behalf.
+freely_macos_sdk_cmake() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  [[ -n "$sdk" && -d "$sdk/cmake" ]] || return 1
+  local candidates=("$sdk"/cmake/*/bin/cmake)
+  [[ ${#candidates[@]} -eq 1 && -f "${candidates[0]}" && -x "${candidates[0]}" ]] || return 1
+  printf '%s\n' "${candidates[0]}"
+}
+
+freely_macos_cmake() {
+  local tool
+  if ! tool="$(command -v -- "${CMAKE:-cmake}")"; then
+    # An explicit override must either work or fail visibly.
+    [[ -z "${CMAKE:-}" ]] || return 1
+    tool=/Applications/CMake.app/Contents/bin/cmake
+    if [[ ! -x "$tool" ]]; then
+      tool="$(freely_macos_sdk_cmake)" || return 1
+    fi
+  fi
+  [[ -f "$tool" && -x "$tool" ]] || return 1
+  # Cargo runs dependency build scripts from a different working directory.
+  if [[ "$tool" != /* ]]; then tool="$PWD/$tool"; fi
+  printf '%s\n' "$tool"
+}
+
 configure_rust_macos_whisper() {
   local clang
   clang="$(xcrun --find clang)" || return 1
   LIBCLANG_PATH="$(cd "$(dirname "$clang")/../lib" && pwd)" || return 1
-  if [[ ! -f "$LIBCLANG_PATH/libclang.dylib" ]] || ! command -v cmake >/dev/null; then
-    printf '%s\n' 'Whisper requires the Xcode libclang library and CMake.' >&2
+  if [[ ! -f "$LIBCLANG_PATH/libclang.dylib" ]]; then
+    printf 'Whisper requires Xcode libclang. Check the selected Xcode installation at %s.\n' "$LIBCLANG_PATH" >&2
+    return 1
+  fi
+  if ! CMAKE="$(freely_macos_cmake)"; then
+    printf '%s\n' 'Whisper requires CMake. Set CMAKE to its executable or put cmake on PATH.' >&2
     return 1
   fi
   unset WHISPER_DONT_GENERATE_BINDINGS
-  export LIBCLANG_PATH GGML_NATIVE=OFF
+  export CMAKE LIBCLANG_PATH GGML_NATIVE=OFF
 }
 
 configure_rust_macos_build() {
@@ -128,3 +158,31 @@ sign_rust_macos_bundle() {
   codesign --force --options runtime "$@" "$app"
   codesign --verify --deep --strict "$app"
 }
+
+# Caller holds the output lock and stages on the destination volume. A single
+# multi-source mv can publish the DMG even after a sidecar fails to move.
+publish_rust_macos_artifacts() (
+  local staging="$1" output="$2" image="$3" name moved=0
+  shift 3
+  local artifacts=("$@" "$image")
+
+  # shellcheck disable=SC2329 # Invoked by the subshell's EXIT trap.
+  rollback_partial_publication() {
+    if (( moved < ${#artifacts[@]} )); then
+      while (( moved > 0 )); do
+        moved=$((moved - 1))
+        mv -n "$output/${artifacts[moved]}" "$staging/"
+      done
+    fi
+  }
+  trap 'rollback_partial_publication' EXIT
+  for name in "${artifacts[@]}"; do
+    mv -n "$staging/$name" "$output/" || return 1
+    # BSD mv -n returns success even when it leaves an existing file alone.
+    if [[ -e "$staging/$name" ]]; then
+      printf 'Artifact already exists: %s\n' "$output/$name" >&2
+      return 1
+    fi
+    moved=$((moved + 1))
+  done
+)

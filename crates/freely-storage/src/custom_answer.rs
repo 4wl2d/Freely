@@ -1,4 +1,4 @@
-use crate::{valid_local_model_id, PreferencesError};
+use crate::{valid_model_id, PreferencesError};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -98,9 +98,7 @@ impl CustomAnswerSettings {
     }
 
     pub fn valid(&self) -> bool {
-        self.endpoint.parsed_base().is_some()
-            && !self.model.trim().is_empty()
-            && valid_local_model_id(&self.model)
+        self.endpoint.parsed_base().is_some() && valid_model_id(&self.model)
     }
 }
 

@@ -4,9 +4,9 @@ import argparse
 import hashlib
 import json
 import math
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
-
 
 SAMPLE_SECONDS = 5
 WARMUP_SECONDS = 30
@@ -59,7 +59,7 @@ def measure(report, rows):
     wall = [finite_number(row.get("wall_seconds"), "sample wall time") for row in rows]
     elapsed = finite_number(report.get("actual_wall_seconds"), "report wall time")
     pacing_deviation = max(abs(actual - expected) for actual, expected in zip(wall, ticks))
-    paced = (wall[0] >= 0 and all(next_ > prior for prior, next_ in zip(wall, wall[1:]))
+    paced = (wall[0] >= 0 and all(current > prior for prior, current in pairwise(wall))
              and pacing_deviation < SAMPLE_SECONDS
              and elapsed >= max(wall[-1], DURATION_SECONDS))
 

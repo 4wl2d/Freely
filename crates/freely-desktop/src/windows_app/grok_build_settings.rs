@@ -63,7 +63,7 @@ impl SetupWindow {
             || !self
                 .desktop
                 .as_ref()
-                .is_some_and(|desktop| desktop.meeting.is_none() && !desktop.stopping)
+                .is_some_and(|desktop| desktop.is_idle())
         {
             return;
         }
@@ -140,11 +140,7 @@ impl SetupWindow {
         else {
             return;
         };
-        let Some(desktop) = self
-            .desktop
-            .as_ref()
-            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
-        else {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.is_idle()) else {
             return;
         };
         let Some(directory) = desktop
@@ -207,10 +203,8 @@ impl SetupWindow {
                 match result {
                     Ok(Effect::Catalog(models)) => editor.models = Some(models),
                     Ok(Effect::Verified(client, proof)) => {
-                        let Some(desktop) = this
-                            .desktop
-                            .as_mut()
-                            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
+                        let Some(desktop) =
+                            this.desktop.as_mut().filter(|desktop| desktop.is_idle())
                         else {
                             return;
                         };
@@ -253,11 +247,7 @@ impl SetupWindow {
         else {
             return;
         };
-        let Some(desktop) = self
-            .desktop
-            .as_mut()
-            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
-        else {
+        let Some(desktop) = self.desktop.as_mut().filter(|desktop| desktop.is_idle()) else {
             return;
         };
         let Some(saved) = desktop.settings.grok_build_answer.as_ref() else {
@@ -285,7 +275,7 @@ pub(super) fn render(
     style: Style,
     cx: &Context<SetupWindow>,
 ) -> Div {
-    let card = style.box_()
+    let card = style.card()
         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Grok Build"))
         .child(style.control(cx, "grok-build-back", style.t("Back to preparation", "К подготовке встречи"), false, SetupWindow::close_grok_build_settings))
         .child(style.muted(style.t(

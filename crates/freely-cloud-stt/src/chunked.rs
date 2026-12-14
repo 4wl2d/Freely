@@ -1,22 +1,22 @@
 //! File transcription sent in completed speech windows. This adapter never
 //! publishes a live partial transcript or switches to another recipient.
 
+use crate::http;
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::{
     SpeechStreamFuture, SpeechWindow, StreamingSpeechIo, StreamingSpeechOutput,
     StreamingSpeechSource, StreamingSpeechTranscribing,
 };
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality};
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{stream, Stream};
 use reqwest::{
     header::{HeaderValue, ACCEPT, AUTHORIZATION},
     multipart::{Form, Part},
-    Body, Client, Response,
+    Body, Client,
 };
 use serde::Deserialize;
 use std::{
     future::{poll_fn, Future},
-    io,
     task::Poll,
     time::Duration,
 };
@@ -24,9 +24,11 @@ use tokio::sync::mpsc;
 use url::{Host, Url};
 
 mod azure;
+mod upload;
 pub use azure::{
     azure_fast_endpoint, AZURE_FAST_TRANSCRIPTION_PROFILE_ID, AZURE_FAST_TRANSCRIPTION_REGIONS,
 };
+use upload::wav_chunks;
 
 #[cfg(test)]
 mod tests;
@@ -38,8 +40,6 @@ pub const GROQ_DEFAULT_MODEL_ID: &str = "whisper-large-v3-turbo";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
-const UPLOAD_CHUNK_BYTES: usize = 16 * 1024;
 const TIMESTAMP_ROUNDING_SECS: f64 = 0.050;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +157,9 @@ impl ChunkedSpeechRecognizer {
             ChunkedSpeechProfile::AzureFast => Some(azure::resource_key(
                 api_key.ok_or(CloudSpeechError::Authentication)?,
             )?),
-            _ => api_key.map(bearer).transpose()?,
+            _ => api_key
+                .map(|key| http::api_key_header("Bearer ", key))
+                .transpose()?,
         };
         let client = Client::builder()
             .no_proxy()
@@ -247,7 +249,7 @@ impl ChunkedSpeechRecognizer {
         if !response.status().is_success() {
             return Err(status_error(response.status().as_u16()));
         }
-        let body = bounded_response(response).await?;
+        let body = http::bounded_response(response, MAX_RESPONSE_BYTES, request_error).await?;
         if self.profile == ChunkedSpeechProfile::AzureFast {
             return azure::decode(&body, duration);
         }
@@ -320,19 +322,15 @@ impl ChunkedSpeechRecognizer {
             let Some((text, start, end)) = result else {
                 continue;
             };
-            let segment = TranscriptSegment {
-                id: SegmentId::new(),
-                source: source.source,
-                stream_epoch: source.stream_epoch,
-                sequence,
-                start_time: start_time + start,
-                end_time: start_time + end,
+            let segment = transcript::segment(
+                source,
+                None,
+                &mut sequence,
+                (start_time + start)..(start_time + end),
                 text,
-                confidence: None,
-                finality: TranscriptFinality::Final,
-                revision: 1,
-            };
-            sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
+                None,
+                TranscriptFinality::Final,
+            )?;
             output.publish(TranscriptEvent::Finalize(segment)).await?;
         }
         Ok(())
@@ -352,72 +350,6 @@ impl StreamingSpeechTranscribing for ChunkedSpeechRecognizer {
             )?;
             Ok(())
         })
-    }
-}
-
-fn wav_chunks(
-    audio: Vec<u8>,
-    cancelled: impl Fn() -> bool + Send + 'static,
-) -> impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static {
-    let mut offset = 0;
-    // Reqwest may poll the multipart body independently of the source task.
-    stream::iter(std::iter::from_fn(move || {
-        if offset == audio.len() {
-            return None;
-        }
-        let end = (offset + UPLOAD_CHUNK_BYTES).min(audio.len());
-        let bytes = (!cancelled()).then(|| audio[offset..end].to_vec());
-        if let Some(bytes) = bytes.filter(|_| !cancelled()) {
-            offset = end;
-            return Some(Ok(bytes));
-        }
-        offset = audio.len();
-        Some(Err(io::ErrorKind::Interrupted.into()))
-    }))
-}
-
-#[cfg(test)]
-mod upload_tests {
-    use super::*;
-    use futures_util::StreamExt;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-
-    #[tokio::test]
-    async fn wav_upload_aborts_before_yielding_the_next_chunk_after_revocation() {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let gate = Arc::clone(&stopped);
-        let upload = wav_chunks(vec![7; UPLOAD_CHUNK_BYTES + 1], move || {
-            gate.load(Ordering::Acquire)
-        });
-        tokio::pin!(upload);
-        assert_eq!(
-            upload.next().await.unwrap().unwrap(),
-            vec![7; UPLOAD_CHUNK_BYTES]
-        );
-
-        stopped.store(true, Ordering::Release);
-        let error = upload.next().await.unwrap().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(upload.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn an_admitted_wav_upload_yields_exactly_the_declared_bytes() {
-        let mut audio = vec![7; UPLOAD_CHUNK_BYTES];
-        audio.extend_from_slice(&[8, 9]);
-        let chunks = wav_chunks(audio.clone(), || false);
-        let received: Vec<_> = chunks.collect().await;
-        assert_eq!(
-            received
-                .into_iter()
-                .collect::<io::Result<Vec<_>>>()
-                .unwrap()
-                .concat(),
-            audio
-        );
     }
 }
 
@@ -445,16 +377,6 @@ fn compatible_endpoint(endpoint: &str) -> Option<Url> {
         _ => return None,
     }
     Some(url)
-}
-
-fn bearer(key: &str) -> Result<HeaderValue, CloudSpeechError> {
-    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(CloudSpeechError::Authentication);
-    }
-    let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|_| CloudSpeechError::Authentication)?;
-    value.set_sensitive(true);
-    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -499,23 +421,6 @@ fn provider_bounds(
     Ok((start, end))
 }
 
-async fn bounded_response(mut response: Response) -> Result<Vec<u8>, CloudSpeechError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(CloudSpeechError::Protocol);
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-            return Err(CloudSpeechError::Protocol);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 fn request_error(error: reqwest::Error) -> CloudSpeechError {
     if error.is_timeout() {
         CloudSpeechError::TimedOut
@@ -529,13 +434,9 @@ fn request_error(error: reqwest::Error) -> CloudSpeechError {
 }
 
 fn status_error(status: u16) -> CloudSpeechError {
-    match status {
-        300..=399 => CloudSpeechError::RedirectDenied,
-        401 | 403 => CloudSpeechError::Authentication,
-        408 | 504 => CloudSpeechError::TimedOut,
-        413 => CloudSpeechError::InvalidAudio,
-        429 => CloudSpeechError::RateLimited,
-        500..=599 => CloudSpeechError::Unavailable,
-        _ => CloudSpeechError::Rejected,
+    if status == 413 {
+        CloudSpeechError::InvalidAudio
+    } else {
+        http::status_error(status)
     }
 }

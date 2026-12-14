@@ -1,9 +1,9 @@
 //! Private native owner/child bootstrap used by the hosted panel smoke command.
 
-use super::display_share_control::{
+use super::panel_process::{owned, PanelProcess};
+use super::private_pipe::{
     private_panel_client, private_panel_listener, random_nonce, valid_nonce,
 };
-use super::panel_process::{owned, PanelProcess};
 use anyhow::{ensure, Context, Result};
 use freely_storage::{DesktopSettingsStore, DisplayShareStore};
 use std::ffi::OsString;
@@ -164,13 +164,13 @@ pub(super) fn run_child(args: impl Iterator<Item = OsString>) -> Result<()> {
         .context("waiting for the private Windows panel owner")?
     })?;
     let _smoke_deadline = super::smoke::start_deadline()?;
-    super::run_hosted_smoke(
+    super::window::run_smoke(
         output,
-        HostedSmokeControl {
+        Some(HostedSmokeControl {
             pipe,
             deadline,
             runtime: runtime.handle().clone(),
-        },
+        }),
     )
 }
 
@@ -322,10 +322,8 @@ async fn receive_start(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Re
     );
     let mut bytes = vec![0; len * 2];
     stream.read_exact(&mut bytes).await?;
-    let units: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect();
+    let (units, _) = bytes.as_chunks::<2>();
+    let units: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
     ensure!(!units.contains(&0), "invalid hosted panel report path");
     let path = PathBuf::from(OsString::from_wide(&units));
     ensure!(valid_report_path(&path), "invalid hosted panel report path");

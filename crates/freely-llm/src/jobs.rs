@@ -1,4 +1,4 @@
-use crate::{LlmError, LlmEvent, LlmEventStream, XaiError};
+use crate::{LlmError, LlmEvent, LlmEventStream, UploadAdmission, XaiError};
 use parking_lot::Mutex;
 use std::{collections::HashMap, future::Future, sync::Arc};
 use tokio::{
@@ -139,6 +139,35 @@ pub(crate) struct RequestOutput {
 }
 
 impl RequestOutput {
+    /// Text adapters share one deadline for credential lookup, connection and
+    /// delivery. Prefer cancellation if the network becomes ready at the same time.
+    pub(crate) async fn run_http(
+        &self,
+        detailed: bool,
+        timed_out: LlmError,
+        request: impl Future<Output = Result<(), LlmError>>,
+    ) -> Result<(), LlmError> {
+        let deadline = std::time::Duration::from_secs(if detailed { 120 } else { 60 });
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(LlmError::Cancelled),
+            outcome = tokio::time::timeout(deadline, request) => outcome.unwrap_or(Err(timed_out)),
+        }
+    }
+
+    /// A transport can poll the body independently, even after receiving an
+    /// early reply. The body must neither keep the event queue open nor outlive
+    /// this job's right to upload.
+    pub(crate) fn guard_upload(&self, admission: UploadAdmission) -> UploadAdmission {
+        let events = self.tx.downgrade();
+        let cancellation = self.cancellation.clone();
+        Arc::new(move || {
+            admission()
+                && !*cancellation.borrow()
+                && events.upgrade().is_some_and(|sender| !sender.is_closed())
+        })
+    }
+
     pub(crate) fn report_failure(&self, error: LlmError) {
         // One slot is reserved for a terminal error, including overflow.
         let _ = self.tx.try_send(Err(error));
@@ -168,5 +197,55 @@ impl RequestOutput {
             mpsc::error::TrySendError::Full(_) => XaiError::OutputBufferOverflow.into(),
             mpsc::error::TrySendError::Closed(_) => LlmError::Cancelled,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn detached_upload_cannot_continue_after_its_request_finishes() {
+        let jobs = RequestJobs::default();
+        let (send, retained) = oneshot::channel();
+        let mut events = jobs
+            .spawn(jobs.admission_epoch().unwrap(), move |output| async move {
+                let permit = output.guard_upload(Arc::new(|| true));
+                assert!(permit());
+                assert!(send.send(permit).is_ok());
+                output.emit(LlmEvent::Completed)
+            })
+            .unwrap();
+
+        let permit = retained.await.unwrap();
+        assert_eq!(events.recv().await, Some(Ok(LlmEvent::Completed)));
+        jobs.cancel_all().await;
+        assert!(!permit());
+        assert_eq!(
+            events.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_the_event_consumer_stops_uploads_even_before_the_job_unwinds() {
+        let jobs = RequestJobs::default();
+        let (send, retained) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let events = jobs
+            .spawn(jobs.admission_epoch().unwrap(), move |output| async move {
+                let permit = output.guard_upload(Arc::new(|| true));
+                assert!(send.send(permit).is_ok());
+                released.await.unwrap();
+                output.check_cancelled()
+            })
+            .unwrap();
+        let permit = retained.await.unwrap();
+        assert!(permit());
+        drop(events);
+        assert!(!permit());
+        release.send(()).unwrap();
+        jobs.cancel_all().await;
     }
 }

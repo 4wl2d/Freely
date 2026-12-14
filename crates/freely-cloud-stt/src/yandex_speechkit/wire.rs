@@ -1,5 +1,5 @@
-//! The subset of the public SpeechKit v3 protobuf used by this adapter.
-//! https://github.com/yandex-cloud/cloudapi/tree/f700075d1ceafc18f945b879a9968bb9ecff13cd/yandex/cloud/ai/stt/v3
+//! Wire fields used by this adapter from the
+//! [SpeechKit v3 schema](https://github.com/yandex-cloud/cloudapi/tree/f700075d1ceafc18f945b879a9968bb9ecff13cd/yandex/cloud/ai/stt/v3).
 
 use prost::{Message, Oneof};
 

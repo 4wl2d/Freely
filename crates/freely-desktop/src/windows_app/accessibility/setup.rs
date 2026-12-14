@@ -1,4 +1,4 @@
-use super::{SetupWindow, Target};
+use super::{AnswerLanguageOwner, SetupWindow, Target};
 use crate::windows_app::settings_window::{Section, SettingsWindow};
 use crate::windows_app::{can_choose_whisper_language, Desktop, ModelState, SourceChooser};
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
@@ -173,7 +173,7 @@ impl Scope {
 
     pub(super) fn settings(view: &SetupWindow, settings: &SettingsWindow) -> Option<Self> {
         let desktop = view.desktop.as_ref()?;
-        if desktop.meeting.is_some() || desktop.stopping {
+        if !desktop.is_idle() {
             return None;
         }
         let window = settings.handle.window_id();
@@ -225,8 +225,7 @@ impl Scope {
 
     pub(super) fn current(view: &SetupWindow, cx: &Context<SetupWindow>) -> Option<Self> {
         let desktop = view.desktop.as_ref()?;
-        if desktop.meeting.is_some()
-            || desktop.stopping
+        if !desktop.is_idle()
             || view.pending_plan_start.is_some()
             || view.context_settings.is_some()
             || view.chatgpt_settings.is_some()
@@ -265,6 +264,7 @@ impl Scope {
             });
             Page::Preparation {
                 transcription_only: desktop
+                    .settings
                     .has_answer_provider()
                     .then_some(view.transcription_only),
                 model_action: model_action(desktop),
@@ -283,18 +283,22 @@ impl Scope {
         })
     }
 
-    pub(super) fn answer_language(&self) -> Option<(WindowId, &str)> {
-        match &self.page {
+    pub(super) fn answer_language(&self) -> Option<(AnswerLanguageOwner, &str)> {
+        let owner = match self.page {
+            Page::Answers { editor, revision }
+            | Page::Settings {
+                section: Section::Answers,
+                answers_editor: Some((editor, revision)),
+                ..
+            } => AnswerLanguageOwner::Editor { editor, revision },
             Page::Settings {
                 window,
                 can_edit_answer_language: true,
                 ..
-            } => Some((
-                *window,
-                self.settings.preferences.ai.answer_language.as_str(),
-            )),
-            _ => None,
-        }
+            } => AnswerLanguageOwner::Settings(window),
+            _ => return None,
+        };
+        Some((owner, &self.settings.preferences.ai.answer_language))
     }
 
     pub(super) fn allows_audio_choices(&self) -> bool {

@@ -29,9 +29,18 @@ enum Command {
     End,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Setup,
+    Meeting {
+        session: Uuid,
+        interruption_revision: u64,
+    },
+}
+
 pub(super) struct Actions {
     menu: Menu<Command>,
-    session: Option<Uuid>,
+    scope: Scope,
     restore: Option<FocusHandle>,
     enter_down: bool,
 }
@@ -46,34 +55,19 @@ fn rows(live: Option<&LiveMeeting>) -> Vec<Row<Command>> {
     };
     let mut rows = Vec::new();
     if live.has_answers {
-        if let Some(generation) = live.answer_controls().stop {
-            rows.push(Row::new(
-                "Stop answer",
-                "Остановить ответ",
-                "cancel отмена",
-                Command::Stop(generation),
-            ));
+        let controls = live.answer_controls();
+        if let Some(generation) = controls.stop {
+            rows.push(Row::stop_answer(Command::Stop(generation)));
         }
-        if let Some(retry) = live.answer_controls().retry {
-            rows.push(Row::new(
-                "Retry answer",
-                "Повторить ответ",
-                "error try again ошибка",
-                Command::Retry(retry),
-            ));
+        if let Some(retry) = controls.retry {
+            rows.push(Row::retry_answer(Command::Retry(retry)));
         }
         rows.extend(Row::answer_commands(|action| {
             live.answer_action(action)
                 .map(|id| Command::Answer(action, id))
         }));
-        if screen_context::active(live.status.phase)
-            && live.can_control_answer()
-            && !live.cloud_speech_revocation_pending
-        {
-            use QuickAction::*;
-            rows.extend(Row::quick(
-                [Hint, Say, Clarify, Summary].map(Command::Quick),
-            ));
+        if live.can_request_answer() {
+            rows.extend(Row::quick(Command::Quick));
         }
     }
     if live.can_jump_to_latest() {
@@ -101,8 +95,8 @@ fn rows(live: Option<&LiveMeeting>) -> Vec<Row<Command>> {
         for source in AudioSource::ALL {
             if let Some(action) = live.source_action(source) {
                 rows.push(Row::source(
-                    source == AudioSource::LocalUser,
-                    action == SourceAction::Pause,
+                    source,
+                    action,
                     Command::Source(session, source, action, live.status.interruption_revision),
                 ));
             }
@@ -164,10 +158,10 @@ impl SetupWindow {
     }
 
     pub(super) fn can_open_meeting_actions(&self) -> bool {
-        self.action_scope().is_some_and(|scope| scope.is_some())
+        matches!(self.action_scope(), Some(Scope::Meeting { .. }))
     }
 
-    fn action_scope(&self) -> Option<Option<Uuid>> {
+    fn action_scope(&self) -> Option<Scope> {
         if self.display_ui_hidden()
             || self.native_dialog_open()
             || self.settings_window.is_some()
@@ -185,16 +179,19 @@ impl SetupWindow {
             if !live.expanded || live.confirm_end || live.saving || live.screen_control.picking() {
                 return None;
             }
-            return Some(Some(live.status.session_id?));
+            return Some(Scope::Meeting {
+                session: live.status.session_id?,
+                interruption_revision: live.status.interruption_revision,
+            });
         }
-        self.can_open_settings().then_some(None)
+        self.can_open_settings().then_some(Scope::Setup)
     }
 
     pub(super) fn prepare_actions(&mut self, window: &mut Window, cx: &Context<Self>) {
         if self
             .actions
             .as_ref()
-            .is_some_and(|state| self.action_scope() != Some(state.session))
+            .is_some_and(|state| self.action_scope() != Some(state.scope))
         {
             self.actions = None;
         }
@@ -225,7 +222,7 @@ impl SetupWindow {
         {
             self.expand_meeting(window, cx);
         }
-        let Some(session) = self.action_scope() else {
+        let Some(scope) = self.action_scope() else {
             return;
         };
         let russian = self
@@ -245,7 +242,7 @@ impl SetupWindow {
         }
         self.actions = Some(Actions {
             menu: Menu::new(choices, russian),
-            session,
+            scope,
             restore: window.focused(cx),
             enter_down: false,
         });
@@ -258,7 +255,7 @@ impl SetupWindow {
             return;
         };
         cx.notify();
-        if !self.primary_window(window) || self.action_scope() != Some(state.session) {
+        if !self.primary_window(window) || self.action_scope() != Some(state.scope) {
             return;
         }
         let action = state.menu.input(input);
@@ -276,14 +273,7 @@ impl SetupWindow {
             Command::Answer(action, id) => self.perform_answer_action(action, id, cx),
             Command::Stop(generation) => self.stop_answer(generation, cx),
             Command::Retry(retry) => self.repeat_answer(retry, window, cx),
-            Command::Quick(action) => {
-                if self
-                    .actions_meeting()
-                    .is_some_and(|live| screen_context::active(live.status.phase))
-                {
-                    self.request_quick_action(action, cx);
-                }
-            }
+            Command::Quick(action) => self.request_quick_action(action, cx),
             Command::Audio(phase, revision) => self.pause_or_resume(phase, revision),
             Command::Source(session, source, action, revision) => {
                 self.control_source(session, source, action, revision)
@@ -337,15 +327,19 @@ impl SetupWindow {
         cx: &mut Context<Self>,
     ) {
         let stroke = &event.keystroke;
-        let key = stroke.key.as_str();
         let mods = stroke.modifiers;
         let ctrl = mods.control && !mods.alt && !mods.platform;
-        if ctrl && !mods.shift && matches!(key, "k" | "л") && !self.composing(cx) {
+        let key = if ctrl {
+            super::keyboard::command_key(&stroke.key)
+        } else {
+            stroke.key.as_str()
+        };
+        if ctrl && !mods.shift && key == "k" && !self.composing(cx) {
             if !event.is_held {
                 self.toggle_actions(window, cx);
             }
         } else if let Some(actions) = &mut self.actions {
-            if ctrl && !mods.shift && matches!(key, "[" | "х") {
+            if ctrl && !mods.shift && key == "[" {
                 self.handle_actions(Input::Dismiss, window, cx);
             } else if !mods.alt && !mods.platform && !mods.control {
                 let input = match key {
@@ -369,7 +363,7 @@ impl SetupWindow {
             }
         } else if ctrl
             && mods.shift
-            && matches!(key, "c" | "с")
+            && key == "c"
             && self.can_open_meeting_actions()
             && !self.composing(cx)
         {

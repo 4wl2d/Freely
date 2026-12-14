@@ -1,0 +1,298 @@
+//! Collect clipped controls from a single painted GPUI frame, then publish
+//! that frame as a unit. The native adapter can outlive the root view.
+use super::tree::{empty_samples, record_sample, Published, Sample, NODE_COUNT};
+use super::{Choice, Invocation, Scope, SetupWindow, Target};
+use accesskit::{
+    Action, ActionHandler, ActionRequest, ActivationHandler, NodeId, Rect, TreeId, TreeUpdate,
+};
+use accesskit_windows::SubclassingAdapter;
+use gpui::{canvas, px, Context, IntoElement, Styled, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use tokio::sync::mpsc;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+
+struct Activation {
+    hwnd: HWND,
+    published: Rc<RefCell<Published>>,
+}
+
+impl ActivationHandler for Activation {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        Some(if is_visible(self.hwnd) {
+            self.published.borrow().tree()
+        } else {
+            Published::default().tree()
+        })
+    }
+}
+
+struct Invoke(mpsc::Sender<NodeId>);
+
+impl ActionHandler for Invoke {
+    fn do_action(&mut self, request: ActionRequest) {
+        if request.action == Action::Click && request.target_tree == TreeId::ROOT {
+            // UI Automation may call this off the window thread.
+            let _ = self.0.try_send(request.target_node);
+        }
+    }
+}
+
+pub(in crate::windows_app) struct Bridge {
+    hwnd: HWND,
+    visible: Cell<bool>,
+    adapter: RefCell<SubclassingAdapter>,
+    published: Rc<RefCell<Published>>,
+    frame_revision: Cell<u64>,
+    published_revision: Cell<u64>,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        crate::windows_app::close_trace::mark("accesskit-adapter-dropping");
+    }
+}
+
+impl Bridge {
+    pub(in crate::windows_app) fn attach(
+        window: &Window,
+        cx: &mut Context<SetupWindow>,
+    ) -> Option<Rc<Self>> {
+        let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        let hwnd = HWND(raw.hwnd.get() as *mut _);
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return None;
+        }
+        let published = Rc::new(RefCell::new(Published::default()));
+        let (send, mut requests) = mpsc::channel(8);
+        let adapter = SubclassingAdapter::new(
+            hwnd,
+            Activation {
+                hwnd,
+                published: published.clone(),
+            },
+            Invoke(send),
+        );
+        let bridge = Rc::new(Self {
+            hwnd,
+            visible: Cell::new(false),
+            adapter: RefCell::new(adapter),
+            published,
+            frame_revision: Cell::new(0),
+            published_revision: Cell::new(0),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            while let Some(target) = requests.recv().await {
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        if let Some(action) = view.accessible_action(window, cx, target) {
+                            action.apply(view, window, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(bridge)
+    }
+
+    fn next_frame(&self) -> u64 {
+        let revision = self.frame_revision.get() + 1;
+        self.frame_revision.set(revision);
+        revision
+    }
+
+    pub(in crate::windows_app) fn retire(&self) {
+        self.next_frame();
+        self.publish(None, empty_samples(), Vec::new());
+    }
+
+    pub(in crate::windows_app) fn sync_visibility(&self) -> bool {
+        let visible = is_visible(self.hwnd);
+        let changed = self.visible.replace(visible) != visible;
+        if changed && !visible {
+            self.retire();
+        }
+        changed
+    }
+
+    fn publish(
+        &self,
+        scope: Option<Scope>,
+        samples: [Option<Sample>; NODE_COUNT],
+        choices: Vec<(Option<Choice>, Sample)>,
+    ) {
+        self.published_revision.set(self.frame_revision.get());
+        let (scope, samples) = if scope.is_some() && !is_visible(self.hwnd) {
+            (None, empty_samples())
+        } else {
+            (scope, samples)
+        };
+        let changed = {
+            let mut published = self.published.borrow_mut();
+            let show_choices = matches!(scope, Some(Scope::Meeting(_) | Scope::Setup(_)));
+            let changed = published.update(scope, samples);
+            published.update_choices(if show_choices { choices } else { Vec::new() }) || changed
+        };
+        if changed {
+            // Do not hold either RefCell borrow when raising events.
+            let events = self
+                .adapter
+                .borrow_mut()
+                .update_if_active(|| self.published.borrow().tree());
+            if let Some(events) = events {
+                events.raise();
+            }
+        }
+    }
+}
+
+fn is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+impl SetupWindow {
+    fn accessible_action(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        target: NodeId,
+    ) -> Option<Invocation> {
+        let scope = self.accessibility_scope(window, cx)?;
+        let bridge = self.accessibility_bridge(window)?;
+        if !is_visible(bridge.hwnd) {
+            return None;
+        }
+        let action = bridge.published.borrow().invoke(target, &scope)?;
+        // Existing quick actions may be initiated while the call has focus.
+        // All edits and approvals require the active window's completed frame.
+        if !matches!(action, Invocation::Meeting { .. })
+            && (!window.is_window_active()
+                || bridge.published_revision.get() != bridge.frame_revision.get())
+        {
+            return None;
+        }
+        Some(action)
+    }
+
+    fn accessibility_bridge(&self, window: &Window) -> Option<&Rc<Bridge>> {
+        if self.primary_window(window) {
+            self.accessibility.as_ref()
+        } else {
+            self.settings_for_window(window)
+                .map(|settings| &settings.accessibility)
+        }
+    }
+
+    pub(in crate::windows_app) fn accessibility_frame(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Frame> {
+        let bridge = self.accessibility_bridge(window)?;
+        Some(Frame(Rc::new(FrameState {
+            bridge: Rc::downgrade(bridge),
+            revision: bridge.next_frame(),
+            scope: self.accessibility_scope(window, cx),
+            samples: RefCell::new(empty_samples()),
+            choices: RefCell::default(),
+            scheduled: Cell::new(false),
+        })))
+    }
+}
+
+pub(in crate::windows_app) struct Frame(Rc<FrameState>);
+
+struct FrameState {
+    bridge: Weak<Bridge>,
+    revision: u64,
+    scope: Option<Scope>,
+    samples: RefCell<[Option<Sample>; NODE_COUNT]>,
+    choices: RefCell<Vec<(Option<Choice>, Sample)>>,
+    scheduled: Cell<bool>,
+}
+
+enum Marker {
+    Fixed(Target),
+    Choice(Option<Choice>),
+}
+
+impl Frame {
+    pub(in crate::windows_app) fn marker(
+        &self,
+        target: Target,
+        label: String,
+        value: Option<String>,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some((Marker::Fixed(target), label, value)))
+    }
+
+    pub(in crate::windows_app) fn choice_marker(
+        &self,
+        label: String,
+        choice: Option<Choice>,
+    ) -> impl IntoElement + use<> {
+        self.canvas(Some((Marker::Choice(choice), label, None)))
+    }
+
+    pub(in crate::windows_app) fn flush_marker(&self) -> impl IntoElement + use<> {
+        self.canvas(None)
+    }
+
+    fn canvas(&self, fields: Option<(Marker, String, Option<String>)>) -> impl IntoElement + use<> {
+        let frame = self.0.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if let Some((target, label, value)) = fields.filter(|_| frame.scope.is_some()) {
+                    let bounds = bounds.intersect(&window.content_mask().bounds);
+                    if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
+                        // UIA positions are physical pixels relative to the HWND client origin.
+                        let scale = f64::from(window.scale_factor());
+                        let x = f64::from(f32::from(bounds.origin.x)) * scale;
+                        let y = f64::from(f32::from(bounds.origin.y)) * scale;
+                        let width = f64::from(f32::from(bounds.size.width)) * scale;
+                        let height = f64::from(f32::from(bounds.size.height)) * scale;
+                        let sample = Sample {
+                            bounds: Rect::new(x, y, x + width, y + height),
+                            label,
+                            value,
+                        };
+                        match target {
+                            Marker::Fixed(target) => record_sample(
+                                &mut frame.samples.borrow_mut()[target as usize],
+                                target,
+                                sample,
+                            ),
+                            Marker::Choice(choice) => {
+                                frame.choices.borrow_mut().push((choice, sample))
+                            }
+                        }
+                    }
+                }
+                if !frame.scheduled.replace(true) {
+                    window.defer(cx, move |_, _| {
+                        if let Some(bridge) = frame.bridge.upgrade() {
+                            if bridge.frame_revision.get() == frame.revision {
+                                let samples = frame.samples.replace(empty_samples());
+                                bridge.publish(frame.scope.clone(), samples, frame.choices.take());
+                            }
+                        }
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}

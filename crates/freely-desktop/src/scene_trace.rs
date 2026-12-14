@@ -1,5 +1,6 @@
 //! Opt-in, content-free timing of text elements written to the GPUI scene.
 
+use crate::clock::{now_ns as clock_ns, NAME as CLOCK_NAME};
 use gpui::{
     px, AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, Pixels, Window,
@@ -324,46 +325,6 @@ impl<E: Element> Element for Observed<E> {
             }
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-const CLOCK_NAME: &str = "macos_uptime_raw";
-
-#[cfg(target_os = "macos")]
-fn clock_ns() -> Option<u64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) } != 0 {
-        return None;
-    }
-    u64::try_from(time.tv_sec)
-        .ok()?
-        .checked_mul(1_000_000_000)?
-        .checked_add(u64::try_from(time.tv_nsec).ok()?)
-}
-
-#[cfg(target_os = "windows")]
-const CLOCK_NAME: &str = "windows_qpc";
-
-#[cfg(target_os = "windows")]
-/// Nanoseconds on the system-wide Windows performance counter.
-pub fn clock_ns() -> Option<u64> {
-    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-
-    static FREQUENCY: LazyLock<Option<u64>> = LazyLock::new(|| {
-        let mut frequency = 0;
-        unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
-        u64::try_from(frequency)
-            .ok()
-            .filter(|frequency| *frequency != 0)
-    });
-    let frequency = (*FREQUENCY)?;
-    let mut count = 0;
-    unsafe { QueryPerformanceCounter(&mut count) }.ok()?;
-    let ticks = u128::try_from(count).ok()?;
-    u64::try_from(ticks * 1_000_000_000 / u128::from(frequency)).ok()
 }
 
 #[cfg(all(test, target_os = "windows"))]

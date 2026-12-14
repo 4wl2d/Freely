@@ -2,17 +2,16 @@
 
 use super::{
     copy_frame, create_device, graphics_capture_supported, native_error, screen_size, Apartment,
-    CapturePool, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, CANCEL_POLL,
+    CaptureItem, CapturePool, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, CANCEL_POLL,
     CAPTURE_ADMISSION, FRAME_TIMEOUT,
 };
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use windows::core::{factory, IInspectable, BOOL};
-use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, GraphicsCaptureItem};
-use windows::Win32::Foundation::{E_POINTER, LPARAM, RECT};
+use windows::core::{factory, BOOL};
+use windows::Graphics::Capture::GraphicsCaptureItem;
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -98,25 +97,6 @@ pub fn qa_compositor_displays() -> Result<Vec<String>, ScreenCaptureError> {
         .collect())
 }
 
-struct Source {
-    item: GraphicsCaptureItem,
-    closed: i64,
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        let _ = self.item.RemoveClosed(self.closed);
-    }
-}
-
-struct Frame(Direct3D11CaptureFrame);
-
-impl Drop for Frame {
-    fn drop(&mut self) {
-        let _ = self.0.Close();
-    }
-}
-
 /// Captures the cropped composed pixels of the exact QA display in memory.
 /// The operator supplies its GDI name, physical resolution and capture region.
 pub fn capture_qa_compositor(
@@ -152,15 +132,9 @@ pub fn capture_qa_compositor(
         unsafe { interop.CreateForMonitor(monitor.handle) }.map_err(native_error)?;
     let closed = Arc::new(AtomicBool::new(false));
     let closed_callback = closed.clone();
-    let callback = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+    let source = CaptureItem::observe(item, move || {
         closed_callback.store(true, Ordering::Release);
-        Ok(())
-    });
-    let token = item.Closed(&callback).map_err(native_error)?;
-    let source = Source {
-        item,
-        closed: token,
-    };
+    })?;
     let check_source = || {
         if closed.load(Ordering::Acquire) || !monitor.is_current() {
             Err(ScreenCaptureError::SourceUnavailable)
@@ -191,10 +165,8 @@ pub fn capture_qa_compositor(
         if now >= deadline {
             break;
         }
-        let frame = match pool.pool.TryGetNextFrame() {
-            Ok(frame) => Frame(frame),
-            Err(error) if error.code() == E_POINTER => continue,
-            Err(error) => return Err(native_error(error)),
+        let Some(frame) = pool.try_frame()? else {
+            continue;
         };
         let timestamp_ns =
             timespan_qpc_ns(frame.0.SystemRelativeTime().map_err(native_error)?.Duration)

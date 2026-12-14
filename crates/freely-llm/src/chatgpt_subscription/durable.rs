@@ -1,8 +1,9 @@
 use super::{
-    identity, now_unix, parse_scopes, post_form, receive, token_error, valid_client_id,
-    valid_display, valid_scope, valid_subject, validate_token_response, ChatGptAuthError,
-    ChatGptRegistration, ChatGptSignedInAccount, ChatGptSubscriptionClient, INVOKE_SCOPE,
-    MAX_AUTH_BYTES, PLAN_SCOPE, RESOURCE,
+    identity, now_unix, parse_scopes, plan_allowed,
+    transport::{post_form, receive, token_error},
+    valid_client_id, valid_display, valid_scope, valid_subject, validate_token_response,
+    ChatGptAuthError, ChatGptRegistration, ChatGptSignedInAccount, ChatGptSubscriptionClient,
+    MAX_AUTH_BYTES, RESOURCE,
 };
 use crate::oauth::is_opaque;
 use reqwest::StatusCode;
@@ -11,6 +12,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 const RECORD_VERSION: u32 = 1;
 const MAX_GRANT_AGE: u64 = 86_400;
@@ -114,7 +116,7 @@ impl ChatGptStoredPlan {
         if matches!(self.read()?, Some(RecordState::SigningOut { .. })) {
             return Err(ChatGptPlanStateError::SignOutPending);
         }
-        self.commit_active(StoredGrant::from_account(&account))
+        self.commit_active(Box::new(StoredGrant::from_account(&account)))
     }
 
     /// Records the explicit local decision before permitting account catalog and plan requests.
@@ -208,6 +210,7 @@ impl ChatGptStoredPlan {
                 &previous.identity_binding,
                 now_unix()?,
             )?;
+            previous.id_token.zeroize();
             previous.id_token = id_token;
             if identity.display_name.is_some() {
                 previous.display_name = identity.display_name;
@@ -216,6 +219,8 @@ impl ChatGptStoredPlan {
                 previous.email = identity.email;
             }
         }
+        previous.access_token.zeroize();
+        previous.refresh_token.zeroize();
         previous.access_token = replacement.access_token;
         previous.refresh_token = Some(replacement.refresh_token);
         previous.lifetime = lifetime;
@@ -259,7 +264,7 @@ impl ChatGptStoredPlan {
             Some(RecordState::SigningOut { refresh_token }) => {
                 return Ok(Some(PendingSignOut { refresh_token }));
             }
-            Some(RecordState::Active { grant }) => grant.refresh_token,
+            Some(RecordState::Active { mut grant }) => grant.refresh_token.take(),
             // The old token may have rotated, so there is no confirmed token to revoke.
             Some(RecordState::Refreshing) => None,
         };
@@ -269,7 +274,7 @@ impl ChatGptStoredPlan {
         Ok(Some(PendingSignOut { refresh_token }))
     }
 
-    fn read_active(&self) -> Result<StoredGrant, ChatGptPlanStateError> {
+    fn read_active(&self) -> Result<Box<StoredGrant>, ChatGptPlanStateError> {
         match self.read()? {
             Some(RecordState::Active { grant }) => Ok(grant),
             Some(RecordState::SigningOut { .. }) => Err(ChatGptPlanStateError::SignOutPending),
@@ -285,6 +290,7 @@ impl ChatGptStoredPlan {
         else {
             return Ok(None);
         };
+        let bytes = Zeroizing::new(bytes);
         if bytes.len() > Self::MAXIMUM_RECORD_BYTES {
             return Err(ChatGptPlanStateError::RecordInvalid);
         }
@@ -314,8 +320,9 @@ impl ChatGptStoredPlan {
             registration: self.registration.clone(),
             state,
         };
-        let bytes =
-            serde_json::to_vec(&record).map_err(|_| ChatGptPlanStateError::RecordInvalid)?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&record).map_err(|_| ChatGptPlanStateError::RecordInvalid)?,
+        );
         if bytes.len() > Self::MAXIMUM_RECORD_BYTES {
             return Err(ChatGptPlanStateError::RecordInvalid);
         }
@@ -324,7 +331,7 @@ impl ChatGptStoredPlan {
             .map_err(|_| ChatGptPlanStateError::Vault)
     }
 
-    fn commit_active(&mut self, grant: StoredGrant) -> Result<(), ChatGptPlanStateError> {
+    fn commit_active(&mut self, grant: Box<StoredGrant>) -> Result<(), ChatGptPlanStateError> {
         grant.validate(&self.registration)?;
         let account = grant.account(self.registration.clone())?;
         drop(self.active.take());
@@ -338,6 +345,12 @@ struct PendingSignOut {
     refresh_token: Option<String>,
 }
 
+impl Drop for PendingSignOut {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanRecord {
@@ -349,7 +362,7 @@ struct PlanRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 enum RecordState {
-    Active { grant: StoredGrant },
+    Active { grant: Box<StoredGrant> },
     Refreshing,
     SigningOut { refresh_token: Option<String> },
     SignedOut,
@@ -368,6 +381,15 @@ struct StoredGrant {
     lifetime: GrantTimes,
     scopes: HashSet<String>,
     approved: bool,
+}
+
+impl Drop for StoredGrant {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+        self.id_token.zeroize();
+        self.id_nonce.zeroize();
+    }
 }
 
 impl StoredGrant {
@@ -521,10 +543,6 @@ fn refresh_error(status: StatusCode, bytes: &[u8]) -> ChatGptPlanStateError {
         return ChatGptPlanStateError::ReauthorizationRequired;
     }
     token_error(status, bytes).into()
-}
-
-fn plan_allowed(scopes: &HashSet<String>) -> bool {
-    scopes.contains(PLAN_SCOPE) && scopes.contains(INVOKE_SCOPE)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use super::{AssemblyAiRecognizer, AssemblyAiRegion};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
+use crate::test_support::{within, Fixture};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
@@ -8,16 +8,12 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-    time::timeout,
+    sync::oneshot,
 };
 use tokio_tungstenite::{
     accept_hdr_async,
@@ -40,59 +36,16 @@ const CAPTURE_OFFSET: f64 = 0.15;
 const DECODED_START_MS: u64 = 10;
 const DECODED_END_MS: u64 = 80;
 const SOURCE_EPOCH: SourceEpoch = SourceEpoch::new(7);
-const TEST_DEADLINE: Duration = Duration::from_secs(5);
 
 type ServerSocket = WebSocketStream<TcpStream>;
 
-struct Fixture {
-    pipeline: Arc<SourcePipeline>,
-    ingress: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
-}
-
-impl Fixture {
-    fn new(address: SocketAddr) -> Self {
-        let ingress = Arc::new(AudioIngress::default());
-        let origin = monotonic_uptime_seconds() - 0.5;
-        let pipeline = Arc::new(SourcePipeline::new_streaming(
-            AudioSource::SystemAudio,
-            SOURCE_EPOCH,
-            ingress.clone(),
-            Arc::new(recognizer(address)),
-            origin,
-            None,
-        ));
-        let (send, events) = mpsc::unbounded_channel();
-        let running = pipeline.clone();
-        let worker = tokio::spawn(async move {
-            running.run(|event| send.send(event).unwrap()).await;
-        });
-        Self {
-            pipeline,
-            ingress,
-            origin,
-            events,
-            worker,
-        }
-    }
-
-    fn offer(&self, start: f64, frames: [f32; 5]) {
-        for (index, sample) in frames.into_iter().enumerate() {
-            self.ingress.offer(
-                &[sample; CAPTURE_FRAME_SAMPLES],
-                SAMPLE_RATE,
-                self.origin + start + index as f64 * CAPTURE_FRAME_SECONDS,
-            );
-        }
-    }
-
-    async fn stop(self) {
-        self.pipeline.stop();
-        within(self.worker).await.unwrap();
-        assert!(!self.ingress.is_accepting());
-        assert!(self.pipeline.snapshot().cloud_failure.is_none());
+fn offer_turn(fixture: &Fixture, start: f64, frames: [f32; 5]) {
+    for (index, sample) in frames.into_iter().enumerate() {
+        fixture.audio.offer(
+            &[sample; CAPTURE_FRAME_SAMPLES],
+            SAMPLE_RATE,
+            fixture.origin + start + index as f64 * CAPTURE_FRAME_SECONDS,
+        );
     }
 }
 
@@ -106,12 +59,6 @@ fn recognizer(address: SocketAddr) -> AssemblyAiRecognizer {
     .unwrap();
     recognizer.endpoint_override = Some(Url::parse(&format!("ws://{address}/v3/ws")).unwrap());
     recognizer
-}
-
-async fn within<T>(operation: impl Future<Output = T>) -> T {
-    timeout(TEST_DEADLINE, operation)
-        .await
-        .expect("local AssemblyAI WebSocket fixture stalled")
 }
 
 async fn accept(listener: &TcpListener) -> ServerSocket {
@@ -256,8 +203,8 @@ async fn stream_batches_real_pcm_and_revises_the_same_timed_turn() {
         closed(&mut socket).await;
     });
 
-    let mut fixture = Fixture::new(address);
-    fixture.offer(CAPTURE_OFFSET, [0.25, -0.5, 0.0, 0.125, -0.125]);
+    let mut fixture = Fixture::start(recognizer(address), SOURCE_EPOCH);
+    offer_turn(&fixture, CAPTURE_OFFSET, [0.25, -0.5, 0.0, 0.125, -0.125]);
     let TranscriptEvent::Upsert(partial) = within(fixture.events.recv()).await.unwrap() else {
         panic!("expected a partial turn");
     };
@@ -309,13 +256,13 @@ async fn capture_gap_reopens_with_only_new_audio_and_a_fresh_clock_origin() {
         closed(&mut second).await;
     });
 
-    let mut fixture = Fixture::new(address);
-    fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+    let mut fixture = Fixture::start(recognizer(address), SOURCE_EPOCH);
+    offer_turn(&fixture, CAPTURE_OFFSET, [0.25; 5]);
     let TranscriptEvent::Upsert(old) = within(fixture.events.recv()).await.unwrap() else {
         panic!("expected the previous connection's partial turn");
     };
     let after_gap = CAPTURE_OFFSET + 0.4;
-    fixture.offer(after_gap, [-0.5; 5]);
+    offer_turn(&fixture, after_gap, [-0.5; 5]);
     let mut gap_seen = false;
     let mut previous_retracted = false;
     let new = loop {
@@ -384,8 +331,8 @@ async fn expired_provider_session_reopens_only_on_fresh_authorized_audio() {
             closed(&mut second).await;
         });
 
-        let mut fixture = Fixture::new(address);
-        fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+        let mut fixture = Fixture::start(recognizer(address), SOURCE_EPOCH);
+        offer_turn(&fixture, CAPTURE_OFFSET, [0.25; 5]);
         let Some(TranscriptEvent::Upsert(old)) = within(fixture.events.recv()).await else {
             panic!("expected a visible partial before expiry");
         };
@@ -403,7 +350,7 @@ async fn expired_provider_session_reopens_only_on_fresh_authorized_audio() {
             } else {
                 0.0
             };
-        fixture.offer(after_expiry, [-0.5; 5]);
+        offer_turn(&fixture, after_expiry, [-0.5; 5]);
         let Some(TranscriptEvent::Gap(gap)) = within(fixture.events.recv()).await else {
             panic!("expected an expiry boundary");
         };
@@ -508,13 +455,13 @@ async fn only_the_documented_policy_violation_is_a_session_rate_limit() {
             listener
         });
 
-        let fixture = Fixture::new(address);
-        fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+        let fixture = Fixture::start(recognizer(address), SOURCE_EPOCH);
+        offer_turn(&fixture, CAPTURE_OFFSET, [0.25; 5]);
         within(fixture.worker).await.unwrap();
         let snapshot = fixture.pipeline.snapshot();
         assert_eq!(snapshot.cloud_failure, Some(expected));
         assert_eq!(snapshot.failure, Some(expected.to_string()));
-        assert!(!fixture.ingress.is_accepting());
+        assert!(!fixture.audio.is_accepting());
         let listener = within(server).await.unwrap();
         tokio::select! {
             biased;
@@ -545,8 +492,8 @@ async fn an_unexpected_effective_model_receives_no_audio() {
         }
     });
 
-    let mut fixture = Fixture::new(address);
-    fixture.offer(CAPTURE_OFFSET, [0.25; 5]);
+    let mut fixture = Fixture::start(recognizer(address), SOURCE_EPOCH);
+    offer_turn(&fixture, CAPTURE_OFFSET, [0.25; 5]);
     within(fixture.worker).await.unwrap();
     assert!(fixture.pipeline.snapshot().cloud_failure.is_some());
     let TranscriptEvent::Gap(gap) = fixture.events.try_recv().unwrap() else {

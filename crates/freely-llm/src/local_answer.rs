@@ -1,13 +1,12 @@
 use crate::chat_completions::{self, ChatError, ChatWire, CompatibleModels};
-use crate::credentials::CredentialStoring;
+use crate::credentials::{load_api_key, CredentialStoring, SecretString};
 use crate::jobs::{RequestJobs, RequestOutput};
-use crate::responses_http::load_api_key;
 use crate::types::{
     LlmError, LlmEvent, LlmEventStream, LlmIncompleteReason, LlmProviding, LlmRequest,
     SharedRequestBudget, XaiError,
 };
 pub use freely_storage::LocalAnswerProfile;
-use freely_storage::{local_answer_origin, valid_local_model_id};
+use freely_storage::{local_answer_origin, valid_model_id};
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::HashSet;
@@ -16,7 +15,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::time::timeout;
 use url::Url;
 
 const CHAT: &str = "/v1/chat/completions";
@@ -33,13 +31,29 @@ pub struct LocalAnswerConfiguration {
 }
 
 impl LocalAnswerConfiguration {
+    fn token_budget(&self) -> crate::limits::TokenBudget {
+        crate::limits::TokenBudget::new(
+            self.context_limit,
+            self.normal_output_tokens,
+            self.detailed_output_tokens,
+        )
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
+        let limits = crate::OutputTokenLimits::local();
         Self {
             model: model.into(),
-            normal_output_tokens: 256,
-            detailed_output_tokens: 1_024,
+            normal_output_tokens: limits.normal,
+            detailed_output_tokens: limits.detailed,
             context_limit: 8_192,
         }
+    }
+
+    pub fn with_output_caps(mut self, ai: &freely_storage::AiPreferences) -> Self {
+        let limits = crate::OutputTokenLimits::local().capped_by(ai);
+        self.normal_output_tokens = self.normal_output_tokens.min(limits.normal);
+        self.detailed_output_tokens = self.detailed_output_tokens.min(limits.detailed);
+        self
     }
 }
 
@@ -138,14 +152,8 @@ impl LocalAnswerConnection {
         credentials: Option<Arc<dyn CredentialStoring>>,
     ) -> Result<Self, LocalAnswerError> {
         let origin = local_answer_origin(endpoint).ok_or(LocalAnswerError::InvalidEndpoint)?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .build()
-            .map_err(LocalAnswerError::from_request_error)?;
+        let client =
+            crate::http::direct_client(false).map_err(LocalAnswerError::from_request_error)?;
         Ok(Self {
             profile,
             origin,
@@ -169,9 +177,10 @@ impl LocalAnswerConnection {
 
     pub async fn models(&self) -> Result<Vec<String>, LocalAnswerError> {
         let credential = self.credential().await?;
+        let credential = credential.as_deref().map(String::as_str);
         let ids: Vec<String> = match self.profile {
             LocalAnswerProfile::Ollama => {
-                let tags: OllamaTags = self.get_json("/api/tags", credential.as_deref()).await?;
+                let tags: OllamaTags = self.get_json("/api/tags", credential).await?;
                 if tags.models.len() > MAX_MODELS {
                     return Err(LocalAnswerError::MalformedResponse);
                 }
@@ -186,16 +195,15 @@ impl LocalAnswerConnection {
                     .collect()
             }
             LocalAnswerProfile::LmStudio | LocalAnswerProfile::LlamaServer => {
-                let catalog: CompatibleModels =
-                    self.get_json("/v1/models", credential.as_deref()).await?;
+                let catalog: CompatibleModels = self.get_json("/v1/models", credential).await?;
                 catalog.data.into_iter().map(|entry| entry.id).collect()
             }
         };
         let mut seen = HashSet::with_capacity(ids.len().min(MAX_MODELS));
         if ids.len() > MAX_MODELS
             || ids.iter().any(|id| {
-                !valid_local_model_id(id)
-                    || credential.as_deref().is_some_and(|key| id.contains(key))
+                !valid_model_id(id)
+                    || credential.is_some_and(|key| id.contains(key))
                     || !seen.insert(id)
             })
         {
@@ -204,7 +212,7 @@ impl LocalAnswerConnection {
         Ok(ids)
     }
 
-    async fn credential(&self) -> Result<Option<String>, LocalAnswerError> {
+    async fn credential(&self) -> Result<Option<SecretString>, LocalAnswerError> {
         let Some(store) = self.credentials.clone() else {
             return Ok(None);
         };
@@ -320,16 +328,11 @@ impl LocalAnswerProvider {
             return Err(LocalAnswerError::UnsupportedImage.into());
         }
         let config = &self.configuration;
-        if !(1..=32_768).contains(&config.normal_output_tokens)
-            || !(1..=32_768).contains(&config.detailed_output_tokens)
-        {
+        let tokens = config.token_budget();
+        if !tokens.valid_output(1) {
             return Err(LocalAnswerError::InvalidConfiguration.into());
         }
-        let output_limit = output_override.unwrap_or(if request.detailed {
-            config.detailed_output_tokens
-        } else {
-            config.normal_output_tokens
-        });
+        let output_limit = output_override.unwrap_or(tokens.output(request.detailed));
         let body = chat_completions::encode(
             ChatWire::Loopback,
             &config.model,
@@ -343,17 +346,15 @@ impl LocalAnswerProvider {
         {
             return Err(LocalAnswerError::CloudEnabled.into());
         }
-        let deadline = Duration::from_secs(if request.detailed { 120 } else { 60 });
+        let detailed = request.detailed;
         let connection = self.connection.clone();
         let budget = self.budget.clone();
         self.jobs
             .spawn(epoch, move |output| async move {
-                tokio::select! {
-                    biased;
-                    _ = output.cancelled() => Err(LlmError::Cancelled),
-                    outcome = timeout(deadline, generate(connection, body, budget, &output)) =>
-                        outcome.map_err(|_| LocalAnswerError::TimedOut)?,
-                }
+                let request = generate(connection, body, budget, &output);
+                output
+                    .run_http(detailed, LocalAnswerError::TimedOut.into(), request)
+                    .await
             })
             .map_err(LocalAnswerError::from_job_error)
     }
@@ -361,13 +362,7 @@ impl LocalAnswerProvider {
 
 impl LlmProviding for LocalAnswerProvider {
     fn input_token_limit(&self, detailed: bool) -> usize {
-        let config = &self.configuration;
-        let output = if detailed {
-            config.detailed_output_tokens
-        } else {
-            config.normal_output_tokens
-        };
-        chat_completions::input_token_limit(config.context_limit, output)
+        self.configuration.token_budget().input(detailed, 0)
     }
 
     fn stream(
@@ -389,21 +384,15 @@ async fn generate(
     output: &RequestOutput,
 ) -> Result<(), LlmError> {
     let credential = connection.credential().await?;
-    connection
-        .require_offline_ollama(credential.as_deref())
-        .await?;
+    let credential = credential.as_deref().map(String::as_str);
+    connection.require_offline_ollama(credential).await?;
     output.check_cancelled()?;
     budget
         .acquire()
         .map_err(LlmError::from)
         .map_err(LocalAnswerError::from_job_error)?;
     let http = connection
-        .request(
-            Method::POST,
-            CHAT,
-            credential.as_deref(),
-            "text/event-stream",
-        )
+        .request(Method::POST, CHAT, credential, "text/event-stream")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
     let cold_start_window =
@@ -412,7 +401,7 @@ async fn generate(
         ChatWire::Loopback,
         http,
         output,
-        credential.as_deref(),
+        credential,
         None,
         cold_start_window,
     )

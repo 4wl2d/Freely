@@ -1,11 +1,11 @@
 import hashlib
 import json
-from pathlib import Path
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
 import wave
+from pathlib import Path
+from unittest.mock import patch
 
 import product_ami
 
@@ -118,9 +118,11 @@ class ProductAmiTests(unittest.TestCase):
     def test_rejects_a_revision_accepted_before_the_worker_response(self):
         rows = [*input_rows(4), *revision(2, "one", 0, 1, "hello world"), *end_rows(4)]
         rows[-3]["wallElapsed"] = .043
-        with patch.object(product_ami, "FRAMES_PER_SOURCE", 4):
-            with self.assertRaisesRegex(ValueError, "precedes its decode"):
-                product_ami.derive_observations(rows)
+        with (
+            patch.object(product_ami, "FRAMES_PER_SOURCE", 4),
+            self.assertRaisesRegex(ValueError, "precedes its decode"),
+        ):
+            product_ami.derive_observations(rows)
 
     def test_decode_start_is_optional_and_must_match_a_covered_nonempty_frame_range(self):
         rows = [*input_rows(4), *revision(2, "one", 0, 1, "hello world"), *end_rows(4)]

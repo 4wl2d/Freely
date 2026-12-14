@@ -1,0 +1,412 @@
+//! Lifecycle of one meeting process. The launch transaction in start
+//! transfers its grants exactly once. The helper remains owned until its
+//! event reader drains and the exact child is reaped.
+
+mod events;
+mod plan;
+mod start;
+pub(super) use start::PendingStart;
+
+use super::{DisplayShare, Helper, Host, PlanOwnerProcess};
+use crate::host::child::Delivery;
+use crate::host::panel::preparation_snapshot;
+use freely_mac_host::protocol::{
+    AnswerEdit, MeetingQuickAction, MeetingStartId, PresentationRequest, Route, SessionCommand,
+    SessionInitialization, SessionSnapshot, SessionStatus, GROK_RETIREMENT_UNCONFIRMED,
+};
+use freely_storage::InterfaceLanguage;
+use std::io;
+use std::time::{Duration, Instant};
+
+const END_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The service accepts only Initialize or End as its first command. In
+/// particular, an audio hotkey can fire while the Plan owner is still starting.
+enum Phase {
+    Initializing(Box<SessionInitialization>),
+    Initialized { ui_revision: u64 },
+    Ending(EndRequest),
+}
+
+struct EndRequest {
+    sent: bool,
+    deadline: Instant,
+    timeout_error: Option<&'static str>,
+}
+
+pub(super) struct Session {
+    pub(super) process: Helper<SessionCommand>,
+    phase: Phase,
+    hidden_idle_end_ack: bool,
+    grok_retirement_pending: bool,
+    pub(super) ui_applied: Option<u64>,
+    pub(super) export_panel_revision: Option<u64>,
+    pub(super) screen_owner: Option<u64>,
+    pub(super) screen_revoke_pending: bool,
+    pub(super) presentation_revoke: Option<(u64, PresentationRequest)>,
+    pub(super) revoke_cloud_speech: bool,
+    pub(super) uses_plan: bool,
+    plan_drained: bool,
+    plan_failure: Option<&'static str>,
+    // Keep geometry writes suspended until the first snapshot, even after
+    // handing the initialization message to the background pipe writer.
+    pub(super) awaiting_settings: bool,
+    start_request: Option<MeetingStartId>,
+}
+
+impl Session {
+    pub(super) fn new(process: Helper<SessionCommand>, start: PendingStart) -> Self {
+        Self {
+            process,
+            hidden_idle_end_ack: false,
+            grok_retirement_pending: false,
+            ui_applied: None,
+            export_panel_revision: None,
+            screen_owner: None,
+            screen_revoke_pending: false,
+            presentation_revoke: None,
+            revoke_cloud_speech: false,
+            uses_plan: start.initialization.plan.is_some(),
+            plan_drained: false,
+            plan_failure: None,
+            awaiting_settings: start.initialization.settings_revision.is_some(),
+            start_request: start.request_id,
+            phase: Phase::Initializing(start.initialization),
+        }
+    }
+
+    pub(super) fn ending(&self) -> bool {
+        matches!(self.phase, Phase::Ending(_))
+    }
+
+    fn request_end(&mut self) -> &mut EndRequest {
+        if !self.ending() {
+            self.phase = Phase::Ending(EndRequest {
+                sent: false,
+                deadline: Instant::now() + END_TIMEOUT,
+                timeout_error: None,
+            });
+        }
+        let Phase::Ending(end) = &mut self.phase else {
+            unreachable!()
+        };
+        end
+    }
+
+    pub(super) fn end_deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Ending(end) if end.timeout_error.is_none() => Some(end.deadline),
+            _ => None,
+        }
+    }
+
+    fn timeout_error(&self) -> Option<&'static str> {
+        match &self.phase {
+            Phase::Ending(end) => end.timeout_error,
+            _ => None,
+        }
+    }
+
+    fn annotate_end_timeout(&self, snapshot: &mut SessionSnapshot) {
+        if let Some(message) = self.timeout_error() {
+            snapshot.error = Some(match snapshot.error.take() {
+                Some(error) => format!("{message}\n{error}"),
+                None => message.into(),
+            });
+        }
+    }
+
+    /// Return true only when the first command has been handed to the pipe.
+    fn sync_control(&mut self, revision: u64, active: bool, plan_begun: bool) -> bool {
+        match &mut self.phase {
+            Phase::Initializing(initial) if !self.uses_plan || plan_begun => {
+                initial.revision = revision;
+                initial.display_share_active = active;
+                if self
+                    .process
+                    .try_send(SessionCommand::Initialize(initial.clone()))
+                    == Delivery::Queued
+                {
+                    self.phase = Phase::Initialized {
+                        ui_revision: revision,
+                    };
+                    return true;
+                }
+            }
+            Phase::Initialized { ui_revision } if *ui_revision != revision => {
+                if self
+                    .process
+                    .try_send(SessionCommand::SetDisplayShare { revision, active })
+                    == Delivery::Queued
+                {
+                    *ui_revision = revision;
+                }
+            }
+            Phase::Ending(end) if !end.sent => {
+                end.sent = self.process.try_send(SessionCommand::End) != Delivery::Full;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+impl Host {
+    pub(super) fn end(&mut self) {
+        let cancelled_start = self.start_pending();
+        if let Some(owner) = &mut self.plan_owner {
+            owner.end();
+        }
+        self.pending_start = None;
+        self.plan_startup_until = None;
+        self.panel_actions.show_answer = false;
+        self.panel_actions.confirm_end = false;
+        if let Some(session) = &mut self.session {
+            session.request_end();
+        } else if cancelled_start {
+            // Return the original preparation panel to its idle controls.
+            self.session_snapshot = empty_snapshot(SessionStatus::Idle);
+            self.session_changed = true;
+        }
+    }
+
+    pub(super) fn quick_action(&mut self, action: MeetingQuickAction) {
+        if self.session_snapshot.transcription_only {
+            return;
+        }
+        if self.session.as_ref().is_none_or(|session| session.ending()) || !self.show(false) {
+            return;
+        }
+        self.panel_snapshot.route = Route::Answer;
+        self.panel_snapshot.compact = false;
+        self.panel_actions.show_answer = true;
+        self.session_command(SessionCommand::QuickAction { action });
+    }
+
+    pub(super) fn session_command(&mut self, command: SessionCommand) {
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| matches!(session.phase, Phase::Initialized { .. }))
+        {
+            let asks_for_answer = matches!(
+                &command,
+                SessionCommand::Ask { .. }
+                    | SessionCommand::QuickAction { .. }
+                    | SessionCommand::RetryAnswer { .. }
+                    | SessionCommand::EditAnswer {
+                        edit: AnswerEdit::Detailed,
+                        ..
+                    }
+            );
+            if asks_for_answer && self.session_snapshot.transcription_only {
+                return;
+            }
+            if asks_for_answer
+                && (session.screen_revoke_pending
+                    || session.screen_owner.is_some_and(|owner| {
+                        self.shell.display_share() != DisplayShare::Inactive
+                            || self.panel.as_ref().is_none_or(|panel| {
+                                panel.revision != owner || !panel.visible || panel.is_closing()
+                            })
+                    }))
+            {
+                self.error =
+                    Some("Freely is revoking screen context. Try the question again.".into());
+                return;
+            }
+            match session.process.try_send(command) {
+                Delivery::Queued => {}
+                Delivery::Full => self.error = Some("Freely session is busy".into()),
+                Delivery::Closed => self.error = Some("Freely session IPC: broken pipe".into()),
+            }
+        }
+    }
+
+    pub(super) fn reconcile_session(&mut self) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let active = self.shell.display_share() != DisplayShare::Inactive;
+        let plan_begun = self
+            .plan_owner
+            .as_ref()
+            .is_some_and(PlanOwnerProcess::begun);
+        if session.sync_control(self.ui_revision, active, plan_begun) {
+            self.plan_startup_until = None;
+        }
+        if session.revoke_cloud_speech
+            && (session.ending()
+                || session.process.try_send(SessionCommand::RevokeCloudSpeech) != Delivery::Full)
+        {
+            session.revoke_cloud_speech = false;
+        }
+        if let Some(panel_revision) = session.screen_owner {
+            let still_visible = !session.ending()
+                && self.shell.display_share() == DisplayShare::Inactive
+                && self.panel.as_ref().is_some_and(|panel| {
+                    panel.revision == panel_revision && panel.visible && !panel.is_closing()
+                });
+            if (!still_visible || session.screen_revoke_pending)
+                && session
+                    .process
+                    .try_send(SessionCommand::RevokeScreenContext {
+                        panel_revision,
+                        retire_panel: !still_visible,
+                    })
+                    != Delivery::Full
+            {
+                session.screen_owner = None;
+                session.screen_revoke_pending = false;
+            }
+        }
+        if let Some((panel_revision, request)) = &session.presentation_revoke {
+            let inactive = session.ending() || self.shell.display_share() != DisplayShare::Inactive;
+            if inactive
+                || session.process.try_send(SessionCommand::Presentation {
+                    panel_revision: *panel_revision,
+                    request: request.clone(),
+                }) != Delivery::Full
+            {
+                session.presentation_revoke = None;
+            }
+        }
+    }
+
+    pub(super) fn reap_session(&mut self) -> io::Result<()> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        let process = session.process.try_wait();
+        // Sample after polling so a late exit cannot certify the deadline.
+        let observed_at = Instant::now();
+        if session
+            .end_deadline()
+            .is_some_and(|until| observed_at >= until)
+        {
+            let language = self
+                .desktop_settings
+                .as_ref()
+                .and_then(|store| store.read_existing().ok())
+                .map(|settings| settings.interface_language);
+            session.request_end().timeout_error = Some(match language {
+                Some(InterfaceLanguage::Russian) => "Завершение встречи заняло больше двух секунд.",
+                _ => "Meeting cleanup exceeded two seconds.",
+            });
+            session.annotate_end_timeout(&mut self.session_snapshot);
+            self.session_changed = true;
+        }
+        let Some(process) = process? else {
+            return Ok(());
+        };
+        if session.uses_plan {
+            self.plan_startup_until = None;
+            if let Some(owner) = &mut self.plan_owner {
+                owner.end();
+            }
+            if !session.plan_drained && session.timeout_error().is_none() {
+                session.request_end();
+                return Ok(());
+            }
+            if !session.plan_drained {
+                self.session_snapshot.error.get_or_insert_with(|| {
+                    "Could not confirm that ChatGPT Plan stopped sending requests.".into()
+                });
+            }
+        }
+        // The helper reader drains all owner events before try_wait returns.
+        if session.grok_retirement_pending {
+            // Desktop can verify exact group receipts on a later Grok start.
+            self.preview_grok_retirement_unconfirmed = self.desktop_settings.is_none();
+            self.pending_start = None;
+            if let Some(panel) = &mut self.panel {
+                panel.ended_session_pid = None;
+            }
+            self.hidden_idle_attempt = None;
+            self.session_snapshot.error = Some(GROK_RETIREMENT_UNCONFIRMED.into());
+            session.annotate_end_timeout(&mut self.session_snapshot);
+        }
+        let stopped_cleanly = process.code == Some(0)
+            && !session.grok_retirement_pending
+            && session.plan_failure.is_none()
+            && (!session.uses_plan
+                || (session.plan_drained && session.export_panel_revision.is_none()));
+        if stopped_cleanly
+            && session.hidden_idle_end_ack
+            && session.timeout_error().is_none()
+            && !self.quitting
+            && self.desired_visible
+        {
+            if let Some(panel) = self
+                .panel
+                .as_mut()
+                .filter(|panel| panel.visible && !panel.is_closing())
+            {
+                self.hidden_idle_end_generation += 1;
+                panel.ended_session_pid = Some(process.pid);
+            }
+        }
+        if !stopped_cleanly {
+            self.session_snapshot.status = SessionStatus::Failed;
+            self.session_snapshot
+                .error
+                .get_or_insert_with(|| "Freely session exited unexpectedly".into());
+        }
+        if self.desktop_settings.is_some() {
+            self.panel_snapshot =
+                preparation_snapshot(&self.panel_snapshot, session.start_request.is_none());
+            self.session_snapshot = SessionSnapshot {
+                status: if stopped_cleanly {
+                    SessionStatus::Stopped
+                } else {
+                    SessionStatus::Failed
+                },
+                error: self.session_snapshot.error.take(),
+                ..Default::default()
+            };
+        }
+        self.session_exit = Some(process);
+        self.session = None;
+        self.panel_actions.show_answer = false;
+        self.panel_actions.confirm_end = false;
+        self.session_changed = true;
+        Ok(())
+    }
+}
+
+pub(super) fn empty_snapshot(status: SessionStatus) -> SessionSnapshot {
+    SessionSnapshot {
+        status,
+        ..SessionSnapshot::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::test_support::fixture_host;
+    use freely_mac_host::{plan_owner::Scope, protocol::ShellAction};
+    use freely_storage::ChatGptPlanAnswerSettings;
+
+    #[test]
+    fn early_audio_shortcut_cannot_preempt_plan_session_initialization() {
+        let (mut host, _directory) = fixture_host();
+        let (process, commands) = Helper::fixture();
+        let mut pending = PendingStart::default();
+        pending.initialization.plan = Some(Scope {
+            lease: [1; 16],
+            revision: [2; 32],
+            selected: ChatGptPlanAnswerSettings {
+                account_id: "b4b3a6c7-56e9-4183-aa31-89986826c2d2".parse().unwrap(),
+                model_slug: "fixture".into(),
+            },
+        });
+        host.session = Some(Session::new(process, pending));
+        host.reconcile().unwrap();
+        host.action(ShellAction::ToggleMicrophone);
+        assert!(commands.try_recv().is_err());
+        host.end();
+        host.reconcile().unwrap();
+        assert!(matches!(commands.try_recv(), Ok(SessionCommand::End)));
+    }
+}

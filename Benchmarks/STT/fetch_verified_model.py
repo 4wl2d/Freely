@@ -3,19 +3,72 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
-import shutil
+import re
 import tempfile
 import urllib.request
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 DEFAULT_MANIFEST = BASE / "tdt-model-manifest.json"
 
-def valid(path, entry):
-    if not path.is_file() or path.stat().st_size != entry['size']:
-        return False
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256']
+
+def verified_digest(path, size, sha256, git_oid):
+    if not path.is_file() or path.stat().st_size != size:
+        return None
+    with path.open("rb") as stream:
+        if sha256 is not None:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            return digest if digest == sha256 else None
+
+        # Small non-LFS files use the Git blob ID. The receipt still needs SHA-256.
+        sha = hashlib.sha256()
+        git = hashlib.sha1(f"blob {size}\0".encode())
+        while chunk := stream.read(1024 * 1024):
+            sha.update(chunk)
+            git.update(chunk)
+        return sha.hexdigest() if git.hexdigest() == git_oid else None
+
+
+def fetch_verified(root, relative, url, size, *, sha256=None, git_oid=None):
+    """Reuse a verified file, or stage and validate a private replacement."""
+    relative = Path(relative)
+    path = root / relative
+    if (relative.anchor or not relative.parts or ".." in relative.parts
+            or not path.resolve().is_relative_to(root.resolve())):
+        raise ValueError("Invalid model file path")
+    pin, length = (sha256, 64) if sha256 is not None else (git_oid, 40)
+    if not isinstance(pin, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", pin):
+        raise ValueError(f"Missing or invalid model digest for {relative}")
+    if type(size) is not int or size < 0:
+        raise ValueError(f"Invalid model file size for {relative}")
+
+    digest = verified_digest(path, size, sha256, git_oid)
+    if digest is not None:
+        return digest
+    path.parent.mkdir(parents=True, exist_ok=True)
+    print("Fetching", relative, size, "bytes", flush=True)
+    temporary = None
+    try:
+        with (
+            urllib.request.urlopen(url, timeout=60) as response,
+            tempfile.NamedTemporaryFile(dir=path.parent, suffix=".partial", delete=False) as output,
+        ):
+            temporary = Path(output.name)
+            remaining = size
+            while chunk := response.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise RuntimeError(f"Download exceeds declared size for {relative}")
+                output.write(chunk)
+        digest = verified_digest(temporary, size, sha256, git_oid)
+        if digest is None:
+            raise RuntimeError(f"Checksum or size mismatch: {relative}")
+        temporary.replace(path)
+        return digest
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,25 +79,10 @@ def main():
         parser.error("--output is required with a custom manifest")
     destination = args.output or BASE / ".cache/parakeet-tdt-0.6b-v3"
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    for entry in manifest['files']:
-        relative = Path(entry['path'])
-        if relative.anchor or not relative.parts or ".." in relative.parts:
-            raise RuntimeError("Invalid model file path")
-        path = destination / relative
-        if valid(path, entry):
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        print('Fetching', entry['path'], entry['size'], 'bytes', flush=True)
-        output = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".partial", delete=False)
-        temporary = Path(output.name)
-        try:
-            with output, urllib.request.urlopen(entry['url'], timeout=60) as response:
-                shutil.copyfileobj(response, output)
-            if not valid(temporary, entry):
-                raise RuntimeError('Checksum or size mismatch: ' + entry['path'])
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    for entry in manifest["files"]:
+        fetch_verified(destination, entry["path"], entry["url"], entry["size"], sha256=entry["sha256"])
     print(f"Verified {len(manifest['files'])} files at {manifest['revision']}")
 
-if __name__ == '__main__': main()
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,8 @@
 import hashlib
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from transcript_latency import measure
 
@@ -141,3 +141,7 @@ class TranscriptLatencyTests(unittest.TestCase):
             replay["fixture"]["sha256"] = "f" * 64
             with self.assertRaisesRegex(ValueError, "differs from the frozen"):
                 measure(plan, evidence, directory)
+
+
+if __name__ == "__main__":
+    unittest.main()

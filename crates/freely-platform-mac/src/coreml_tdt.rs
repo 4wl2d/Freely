@@ -1,4 +1,13 @@
-#![allow(deprecated)]
+//! Direct Core ML model owner. The shared TDT decoder chooses the audio
+//! windows and advances token state. This adapter runs the native model steps
+//! with reusable feature providers and serialized scratch tensors.
+
+mod tensor;
+
+use tensor::{
+    read_encoder, read_f32, read_f32_scalar, read_i32_scalar, write_f32, write_i32_scalar,
+    write_padded_f32,
+};
 
 use freely_stt::tdt::{
     transcribe_window_tdt_with_intent, EncodedFrames, JointDecision, TdtConfig, TdtLstmState,
@@ -15,6 +24,7 @@ use objc2_core_ml::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString, NSURL};
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -139,9 +149,7 @@ impl CoreMlTdtEngine {
             let audio_len_array = Self::alloc_multiarray(&[1], MLMultiArrayDataType::Int32)?;
             let target_array = Self::alloc_multiarray(&[1, 1], MLMultiArrayDataType::Int32)?;
             let target_len_array = Self::alloc_multiarray(&[1], MLMultiArrayDataType::Int32)?;
-            unsafe {
-                *(target_len_array.dataPointer().as_ptr() as *mut i32) = 1;
-            }
+            write_i32_scalar(&target_len_array, 1)?;
             let h_in_array = Self::alloc_multiarray(
                 &[DECODER_LAYERS as i64, 1, DECODER_HIDDEN_SIZE as i64],
                 MLMultiArrayDataType::Float32,
@@ -255,7 +263,14 @@ impl SpeechEngine for CoreMlTdtEngine {
         cancel: &AtomicBool,
         intent: SpeechDecodeIntent,
     ) -> Result<SpeechHypothesis, SttError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SttError::Cancelled);
+        }
         let mut guard = self.loaded.lock();
+        // Another request may have held the model while this one was cancelled.
+        if cancel.load(Ordering::Acquire) {
+            return Err(SttError::Cancelled);
+        }
         if guard.is_none() {
             *guard = Some(self.load_inner()?);
         }
@@ -316,7 +331,7 @@ fn output_backings(entries: &[(&str, &MLMultiArray)]) -> Retained<MLPredictionOp
     let key_refs: Vec<_> = keys.iter().map(|key| &**key).collect();
     let values: Vec<&objc2::runtime::AnyObject> = entries
         .iter()
-        .map(|(_, array)| -> &objc2::runtime::AnyObject { *array })
+        .map(|(_, array)| -> &objc2::runtime::AnyObject { array })
         .collect();
     let backing = NSDictionary::from_slices(&key_refs, &values);
     // The options copy the dictionary and retain its multi-arrays.
@@ -338,151 +353,11 @@ fn extract_multiarray(
         .ok_or_else(|| SttError::InferenceFailed(format!("feature '{key}' is not MultiArray")))
 }
 
-fn read_i32_scalar(arr: &MLMultiArray) -> Result<i32, SttError> {
-    unsafe {
-        match arr.dataType() {
-            MLMultiArrayDataType::Int32 => Ok(*(arr.dataPointer().as_ptr() as *const i32)),
-            MLMultiArrayDataType::Float32 => {
-                Ok((*(arr.dataPointer().as_ptr() as *const f32)) as i32)
-            }
-            MLMultiArrayDataType::Float64 => {
-                Ok((*(arr.dataPointer().as_ptr() as *const f64)) as i32)
-            }
-            other => Err(SttError::InferenceFailed(format!(
-                "unsupported scalar i32 dtype: {:?}",
-                other
-            ))),
-        }
-    }
-}
-
-fn read_f32_scalar(arr: &MLMultiArray) -> Result<f32, SttError> {
-    unsafe {
-        match arr.dataType() {
-            MLMultiArrayDataType::Float32 => Ok(*(arr.dataPointer().as_ptr() as *const f32)),
-            MLMultiArrayDataType::Float64 => {
-                Ok((*(arr.dataPointer().as_ptr() as *const f64)) as f32)
-            }
-            other => Err(SttError::InferenceFailed(format!(
-                "unsupported scalar f32 dtype: {:?}",
-                other
-            ))),
-        }
-    }
-}
-
-fn copy_f32_strided_1d(arr: &MLMultiArray, dst: &mut [f32]) -> Result<(), SttError> {
-    unsafe {
-        if arr.dataType() != MLMultiArrayDataType::Float32 {
-            return Err(SttError::InferenceFailed(format!(
-                "expected Float32 array, got {:?}",
-                arr.dataType()
-            )));
-        }
-        let shape = arr.shape();
-        let strides = arr.strides();
-        let dims: Vec<usize> = (0..shape.count())
-            .map(|i| shape.objectAtIndex(i).integerValue() as usize)
-            .collect();
-        let st: Vec<isize> = (0..strides.count())
-            .map(|i| strides.objectAtIndex(i).integerValue() as isize)
-            .collect();
-        let base = arr.dataPointer().as_ptr() as *const f32;
-
-        // Fast path for contiguous layout.
-        let total: usize = dims.iter().product();
-        if total != dst.len() {
-            return Err(SttError::InferenceFailed(format!(
-                "array element count {total} != expected {}",
-                dst.len()
-            )));
-        }
-
-        match dims.as_slice() {
-            [d0, d1, d2] => {
-                let mut out_idx = 0usize;
-                for i0 in 0..*d0 {
-                    for i1 in 0..*d1 {
-                        for i2 in 0..*d2 {
-                            let off = (i0 as isize) * st[0]
-                                + (i1 as isize) * st[1]
-                                + (i2 as isize) * st[2];
-                            dst[out_idx] = *base.offset(off);
-                            out_idx += 1;
-                        }
-                    }
-                }
-            }
-            [d0, d1] => {
-                let mut out_idx = 0usize;
-                for i0 in 0..*d0 {
-                    for i1 in 0..*d1 {
-                        let off = (i0 as isize) * st[0] + (i1 as isize) * st[1];
-                        dst[out_idx] = *base.offset(off);
-                        out_idx += 1;
-                    }
-                }
-            }
-            _ => {
-                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr(), total);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_f32_strided(arr: &MLMultiArray, src: &[f32]) -> Result<(), SttError> {
-    unsafe {
-        let shape = arr.shape();
-        let strides = arr.strides();
-        let dims: Vec<usize> = (0..shape.count())
-            .map(|i| shape.objectAtIndex(i).integerValue() as usize)
-            .collect();
-        let st: Vec<isize> = (0..strides.count())
-            .map(|i| strides.objectAtIndex(i).integerValue() as isize)
-            .collect();
-        let base = arr.dataPointer().as_ptr() as *mut f32;
-        let total: usize = dims.iter().product();
-        if total != src.len() {
-            return Err(SttError::InferenceFailed(format!(
-                "write len {} != array len {total}",
-                src.len()
-            )));
-        }
-        match dims.as_slice() {
-            [d0, d1, d2] => {
-                let mut idx = 0usize;
-                for i0 in 0..*d0 {
-                    for i1 in 0..*d1 {
-                        for i2 in 0..*d2 {
-                            let off = (i0 as isize) * st[0]
-                                + (i1 as isize) * st[1]
-                                + (i2 as isize) * st[2];
-                            *base.offset(off) = src[idx];
-                            idx += 1;
-                        }
-                    }
-                }
-            }
-            [d0, d1] => {
-                let mut idx = 0usize;
-                for i0 in 0..*d0 {
-                    for i1 in 0..*d1 {
-                        let off = (i0 as isize) * st[0] + (i1 as isize) * st[1];
-                        *base.offset(off) = src[idx];
-                        idx += 1;
-                    }
-                }
-            }
-            _ => {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), base, total);
-            }
-        }
-    }
-    Ok(())
-}
-
 impl TdtRunner for CoreMlRunner<'_> {
+    fn prepare_audio<'a>(&self, samples: &'a [f32]) -> Cow<'a, [f32]> {
+        Cow::Borrowed(samples)
+    }
+
     fn draft_padding_samples(&self) -> usize {
         // Two silent encoder frames (160 ms) give the last word a right context.
         2 * SAMPLES_PER_ENCODER_FRAME
@@ -490,7 +365,7 @@ impl TdtRunner for CoreMlRunner<'_> {
 
     fn run_encoder(
         &self,
-        padded_audio: &[f32],
+        samples: &[f32],
         declared_audio_len: usize,
         encoder_full_mel: bool,
         cancel: &AtomicBool,
@@ -499,17 +374,10 @@ impl TdtRunner for CoreMlRunner<'_> {
             return Err(SttError::Cancelled);
         }
 
-        // Write padded audio [1, 240000] and audio_length [1]
-        unsafe {
-            let ptr = self.models.audio_array.dataPointer().as_ptr() as *mut f32;
-            let len = padded_audio.len().min(MAX_MODEL_SAMPLES);
-            std::ptr::copy_nonoverlapping(padded_audio.as_ptr(), ptr, len);
-            if len < MAX_MODEL_SAMPLES {
-                std::ptr::write_bytes(ptr.add(len), 0, MAX_MODEL_SAMPLES - len);
-            }
-            *(self.models.audio_len_array.dataPointer().as_ptr() as *mut i32) =
-                declared_audio_len as i32;
-        }
+        // The native array already has the model's fixed size. Pad there
+        // instead of allocating and copying a second full PCM window.
+        write_padded_f32(&self.models.audio_array, samples, MAX_MODEL_SAMPLES)?;
+        write_i32_scalar(&self.models.audio_len_array, declared_audio_len as i32)?;
 
         let pre_in_proto = ProtocolObject::from_ref(&*self.models.preprocessor_input);
         let pre_out = unsafe {
@@ -535,9 +403,7 @@ impl TdtRunner for CoreMlRunner<'_> {
                 1501
             };
             let arr = CoreMlTdtEngine::alloc_multiarray(&[1], MLMultiArrayDataType::Int32)?;
-            unsafe {
-                *(arr.dataPointer().as_ptr() as *mut i32) = full_frames;
-            }
+            write_i32_scalar(&arr, full_frames)?;
             override_input = make_provider(&[("mel", &mel), ("mel_length", &arr)])?;
             ProtocolObject::from_ref(&*override_input)
         } else {
@@ -557,55 +423,7 @@ impl TdtRunner for CoreMlRunner<'_> {
         let enc_arr = extract_multiarray(&enc_out, "encoder")?;
         let enc_len_arr = extract_multiarray(&enc_out, "encoder_length")?;
         let valid_len = read_i32_scalar(&enc_len_arr)?.max(0) as usize;
-
-        // Extract encoder output into contiguous [valid_frames, 1024] row-major frames.
-        // Encoder shape is [1, 1024, 188] (or [1, 188, 1024]).
-        unsafe {
-            let shape = enc_arr.shape();
-            let strides = enc_arr.strides();
-            if shape.count() != 3
-                || strides.count() != 3
-                || enc_arr.dataType() != MLMultiArrayDataType::Float32
-            {
-                return Err(SttError::InferenceFailed(
-                    "unexpected encoder tensor layout".into(),
-                ));
-            }
-            let s1 = shape.objectAtIndex(1).integerValue() as usize;
-            let s2 = shape.objectAtIndex(2).integerValue() as usize;
-            let st1 = strides.objectAtIndex(1).integerValue() as isize;
-            let st2 = strides.objectAtIndex(2).integerValue() as isize;
-
-            let (time_len, hidden_len, time_stride, hidden_stride) = if s1 == ENCODER_HIDDEN_SIZE {
-                (s2, s1, st2, st1)
-            } else if s2 == ENCODER_HIDDEN_SIZE {
-                (s1, s2, st1, st2)
-            } else {
-                return Err(SttError::InferenceFailed(format!(
-                    "unexpected encoder shape [1, {s1}, {s2}]"
-                )));
-            };
-
-            let frames = valid_len.min(time_len);
-            let mut data = vec![0.0f32; frames * hidden_len];
-            let base = enc_arr.dataPointer().as_ptr() as *const f32;
-            for t in 0..frames {
-                let row = &mut data[t * hidden_len..(t + 1) * hidden_len];
-                let t_off = (t as isize) * time_stride;
-                if hidden_stride == 1 {
-                    std::ptr::copy_nonoverlapping(base.offset(t_off), row.as_mut_ptr(), hidden_len);
-                } else {
-                    for (h, slot) in row.iter_mut().enumerate() {
-                        *slot = *base.offset(t_off + (h as isize) * hidden_stride);
-                    }
-                }
-            }
-            Ok(EncodedFrames {
-                data,
-                valid_frames: frames,
-                hidden_size: hidden_len,
-            })
-        }
+        read_encoder(&enc_arr, valid_len)
     }
 
     fn run_decoder(
@@ -613,11 +431,9 @@ impl TdtRunner for CoreMlRunner<'_> {
         target_token: i32,
         state: &mut TdtLstmState,
     ) -> Result<Vec<f32>, SttError> {
-        unsafe {
-            *(self.models.target_array.dataPointer().as_ptr() as *mut i32) = target_token;
-        }
-        write_f32_strided(&self.models.h_in_array, &state.h)?;
-        write_f32_strided(&self.models.c_in_array, &state.c)?;
+        write_i32_scalar(&self.models.target_array, target_token)?;
+        write_f32(&self.models.h_in_array, &state.h)?;
+        write_f32(&self.models.c_in_array, &state.c)?;
 
         let dec_in_proto = ProtocolObject::from_ref(&*self.models.decoder_input);
         let dec_out = unsafe {
@@ -632,9 +448,9 @@ impl TdtRunner for CoreMlRunner<'_> {
         let c_out_arr = extract_multiarray(&dec_out, "c_out")?;
 
         let mut proj = vec![0.0f32; DECODER_HIDDEN_SIZE];
-        copy_f32_strided_1d(&proj_arr, &mut proj)?;
-        copy_f32_strided_1d(&h_out_arr, &mut state.h)?;
-        copy_f32_strided_1d(&c_out_arr, &mut state.c)?;
+        read_f32(&proj_arr, &mut proj)?;
+        read_f32(&h_out_arr, &mut state.h)?;
+        read_f32(&c_out_arr, &mut state.c)?;
         Ok(proj)
     }
 
@@ -643,8 +459,8 @@ impl TdtRunner for CoreMlRunner<'_> {
         encoder_frame: &[f32],
         decoder_proj: &[f32],
     ) -> Result<JointDecision, SttError> {
-        write_f32_strided(&self.models.encoder_step_array, encoder_frame)?;
-        write_f32_strided(&self.models.decoder_step_array, decoder_proj)?;
+        write_f32(&self.models.encoder_step_array, encoder_frame)?;
+        write_f32(&self.models.decoder_step_array, decoder_proj)?;
 
         let joint_in_proto = ProtocolObject::from_ref(&*self.models.joint_input);
         let joint_out = unsafe {
@@ -663,5 +479,116 @@ impl TdtRunner for CoreMlRunner<'_> {
             token_prob: read_f32_scalar(&prob_arr)?,
             duration_bin: read_i32_scalar(&dur_arr)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_transcription_does_not_load_the_bundle() {
+        let engine = CoreMlTdtEngine::new("/missing-freely-coreml-fixture");
+        let result = engine.transcribe(&[0.5], &AtomicBool::new(true));
+        assert!(matches!(result, Err(SttError::Cancelled)), "{result:?}");
+        assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn padded_vector_respects_the_native_stride_in_both_directions() {
+        let extent = NSNumber::new_i32(2);
+        let shape = NSArray::from_slice(&[&*extent]);
+        // Core ML allocates a one-dimensional vector with a gap between values.
+        let array = unsafe {
+            MLMultiArray::initWithShape_dataType_strides(
+                MLMultiArray::alloc(),
+                &shape,
+                MLMultiArrayDataType::Float32,
+                &shape,
+            )
+        };
+        let index = NSArray::from_slice(&[&*NSNumber::new_i32(1)]);
+        unsafe {
+            array.setObject_forKeyedSubscript(&NSNumber::new_f32(1.25), &index);
+        }
+        let mut values = [0.0; 2];
+        read_f32(&array, &mut values).unwrap();
+        assert_eq!(values[1], 1.25);
+        write_f32(&array, &[0.5, -2.0]).unwrap();
+        assert_eq!(
+            unsafe { array.objectForKeyedSubscript(&index) }.floatValue(),
+            -2.0
+        );
+        write_padded_f32(&array, &[-0.25], 2).unwrap();
+        read_f32(&array, &mut values).unwrap();
+        assert_eq!(values, [-0.25, 0.0]);
+    }
+
+    #[test]
+    fn shorter_audio_clears_the_previous_tensor_without_relaxing_its_shape() {
+        let array =
+            CoreMlTdtEngine::alloc_multiarray(&[1, 8], MLMultiArrayDataType::Float32).unwrap();
+        write_padded_f32(&array, &[1.0; 8], 8).unwrap();
+        write_padded_f32(&array, &[0.25, -0.5, 0.125], 8).unwrap();
+        let mut values = [0.0; 8];
+        read_f32(&array, &mut values).unwrap();
+        assert_eq!(values, [0.25, -0.5, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(write_padded_f32(&array, &[0.5; 9], 8).is_err());
+        assert!(write_padded_f32(&array, &[0.5], 7).is_err());
+    }
+
+    #[test]
+    fn writing_floats_to_a_non_float_tensor_is_rejected() {
+        let array = CoreMlTdtEngine::alloc_multiarray(&[2], MLMultiArrayDataType::Int32).unwrap();
+        assert!(write_f32(&array, &[0.5, 1.5]).is_err());
+    }
+
+    #[test]
+    fn decoder_state_and_scalar_buffers_round_trip_and_reject_wrong_sizes() {
+        let state =
+            CoreMlTdtEngine::alloc_multiarray(&[2, 1, 3], MLMultiArrayDataType::Float32).unwrap();
+        let values = [0.25, 0.0, -0.5, 1.25, -1.75, 2.5];
+        write_f32(&state, &values).unwrap();
+        let mut actual = [0.0; 6];
+        read_f32(&state, &mut actual).unwrap();
+        assert_eq!(actual, values);
+        assert!(write_f32(&state, &[1.0]).is_err());
+        assert!(read_f32(&state, &mut [0.0; 2]).is_err());
+        assert!(read_f32_scalar(&state).is_err());
+        let index =
+            CoreMlTdtEngine::alloc_multiarray(&[1, 1, 1], MLMultiArrayDataType::Int32).unwrap();
+        write_i32_scalar(&index, 42).unwrap();
+        assert_eq!(read_i32_scalar(&index).unwrap(), 42);
+        assert!(read_f32_scalar(&index).is_err());
+        let score = CoreMlTdtEngine::alloc_multiarray(&[1], MLMultiArrayDataType::Float32).unwrap();
+        write_f32(&score, &[0.75]).unwrap();
+        assert_eq!(read_f32_scalar(&score).unwrap(), 0.75);
+    }
+
+    #[test]
+    fn encoder_accepts_both_axis_orders_and_excludes_padding() {
+        let hidden = ENCODER_HIDDEN_SIZE;
+        let expected = (0..hidden * 3).map(|i| i as f32).collect::<Vec<_>>();
+        for transposed in [false, true] {
+            let (shape, input) = if transposed {
+                let mut data = vec![0.0; expected.len()];
+                for t in 0..3 {
+                    for h in 0..hidden {
+                        data[h * 3 + t] = expected[t * hidden + h];
+                    }
+                }
+                ([1, hidden as i64, 3], data)
+            } else {
+                ([1, 3, hidden as i64], expected.clone())
+            };
+            let array =
+                CoreMlTdtEngine::alloc_multiarray(&shape, MLMultiArrayDataType::Float32).unwrap();
+            write_f32(&array, &input).unwrap();
+            let frames = read_encoder(&array, 2).unwrap();
+            assert_eq!(frames.hidden_size, hidden);
+            assert_eq!(frames.valid_frames, 2);
+            assert_eq!(frames.data, expected[..hidden * 2]);
+            assert!(read_encoder(&array, 0).unwrap().data.is_empty());
+        }
     }
 }

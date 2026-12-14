@@ -2,21 +2,22 @@
 """Prepare frozen AMI PCM, or analyze a private product transcript timing trace."""
 
 import argparse
-from array import array
-from bisect import bisect_left, bisect_right
-from collections import defaultdict
-from contextlib import ExitStack
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import struct
 import sys
-from tempfile import TemporaryDirectory
 import wave
 import zipfile
+from array import array
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from contextlib import ExitStack
+from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from aligned_latency import has_paced_replay_clock, measure, observed_input_clocks
 from analyze import percentile
@@ -24,7 +25,6 @@ from prepare_corpus import read_ami_words
 from prepare_questions import read_ami_questions
 from prepare_release_ami import MANIFEST as RELEASE_AMI_MANIFEST
 from text_metrics import words
-
 
 SOURCES = {"localUser": ("local.f32", 28), "systemAudio": ("remote.f32", 893)}
 CUT_START = 1200
@@ -160,7 +160,7 @@ def short_quality_slices(words_by_time, start, seconds, window_seconds):
     stops = [word["end"] for _, word in ending_order]
     index_by_second = [bisect_right(stops, start + offset)
                        for offset in range(0, seconds + 1, window_seconds)]
-    for begin, end in zip(index_by_second, index_by_second[1:]):
+    for begin, end in pairwise(index_by_second):
         yield [word for _, word in sorted(ending_order[begin:end])]
 
 

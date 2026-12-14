@@ -189,6 +189,7 @@ impl DesktopApiAnswerConnection {
         budget: Arc<SharedRequestBudget>,
         ai: &AiPreferences,
     ) -> Arc<dyn LlmProviding> {
+        let limits = crate::OutputTokenLimits::for_api(self.provider).capped_by(ai);
         let named = |profile| -> Arc<dyn LlmProviding> {
             Arc::new(
                 self.named_chat(profile, model, budget.clone())
@@ -199,10 +200,8 @@ impl DesktopApiAnswerConnection {
             ApiAnswerProvider::OpenAi => {
                 let mut config = OpenAiConfiguration::new(model);
                 config.vision_supported = self.verified_image_model.as_deref() == Some(model);
-                config.normal_output_tokens =
-                    config.normal_output_tokens.min(ai.normal_output_tokens);
-                config.detailed_output_tokens =
-                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
+                config.normal_output_tokens = limits.normal;
+                config.detailed_output_tokens = limits.detailed;
                 Arc::new(OpenAiResponsesProvider::new(
                     self.credentials.clone(),
                     config,
@@ -211,10 +210,8 @@ impl DesktopApiAnswerConnection {
             }
             ApiAnswerProvider::Anthropic => {
                 let mut config = AnthropicConfiguration::new(model);
-                config.normal_output_tokens =
-                    config.normal_output_tokens.min(ai.normal_output_tokens);
-                config.detailed_output_tokens =
-                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
+                config.normal_output_tokens = limits.normal;
+                config.detailed_output_tokens = limits.detailed;
                 Arc::new(AnthropicMessagesProvider::new(
                     self.credentials.clone(),
                     config,
@@ -223,10 +220,8 @@ impl DesktopApiAnswerConnection {
             }
             ApiAnswerProvider::Gemini => {
                 let mut config = GeminiConfiguration::new(model);
-                config.normal_output_tokens =
-                    config.normal_output_tokens.min(ai.normal_output_tokens);
-                config.detailed_output_tokens =
-                    config.detailed_output_tokens.min(ai.detailed_output_tokens);
+                config.normal_output_tokens = limits.normal;
+                config.detailed_output_tokens = limits.detailed;
                 Arc::new(GeminiProvider::new(
                     self.credentials.clone(),
                     config,
@@ -303,6 +298,33 @@ mod tests {
     use super::*;
     use crate::ResponsesRequest;
     use freely_storage::XaiReasoningEffort;
+
+    #[tokio::test]
+    async fn blank_models_are_rejected_before_credential_lookup_or_job_start() {
+        for provider in ApiAnswerProvider::ALL {
+            let connection = DesktopApiAnswerConnection::new(
+                provider,
+                Arc::new(crate::InMemoryCredentialStore::default()),
+            );
+            let adapter = connection.answer_provider(" \u{2003} ", Arc::default());
+            let request = LlmRequest::new("fixture", "hello", 10, "fixture");
+            let result = adapter.stream(request).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(LlmError::OpenAi(crate::OpenAiError::InvalidConfiguration)
+                        | LlmError::Xai(crate::XaiError::InvalidConfiguration)
+                        | LlmError::Gemini(crate::GeminiError::InvalidConfiguration)
+                        | LlmError::Anthropic(crate::AnthropicError::InvalidConfiguration)
+                        | LlmError::CompatibleChat {
+                            error: crate::CompatibleChatError::InvalidConfiguration,
+                            ..
+                        })
+                ),
+                "{provider:?}"
+            );
+        }
+    }
 
     #[test]
     fn selected_xai_model_keeps_meeting_reasoning_and_output_limits() {

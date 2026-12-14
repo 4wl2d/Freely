@@ -1,3 +1,5 @@
+mod support;
+
 use freely_audio::{
     monotonic_uptime_seconds, AudioIngress, CapturedAudio, SourcePipeline, SpeechStreamFuture,
     StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechSource, StreamingSpeechTranscribing,
@@ -10,31 +12,11 @@ use freely_stt::SttError;
 use std::future::pending;
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
+use support::{next, spawn_pipeline};
 use tokio::{
     sync::{mpsc, oneshot, Notify},
     time::timeout,
 };
-
-async fn next<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
-    timeout(Duration::from_secs(2), receiver.recv())
-        .await
-        .expect("stream stalled")
-        .expect("stream closed")
-}
-
-fn spawn_pipeline(
-    pipeline: &Arc<SourcePipeline>,
-) -> (
-    tokio::task::JoinHandle<()>,
-    mpsc::UnboundedReceiver<TranscriptEvent>,
-) {
-    let (send, events) = mpsc::unbounded_channel();
-    let pipeline = pipeline.clone();
-    let handle = tokio::spawn(async move {
-        pipeline.run(|event| send.send(event).unwrap()).await;
-    });
-    (handle, events)
-}
 
 struct Script {
     frames: mpsc::UnboundedSender<CapturedAudio>,
@@ -192,6 +174,38 @@ impl StreamingSpeechTranscribing for RecordInputs {
 }
 
 #[tokio::test]
+async fn forwards_only_the_part_of_a_frame_captured_since_session_start() {
+    let origin = monotonic_uptime_seconds();
+    let ingress = Arc::new(AudioIngress::default());
+    let (send, mut observed) = mpsc::unbounded_channel();
+    let pipeline = Arc::new(SourcePipeline::new_streaming(
+        AudioSource::LocalUser,
+        SourceEpoch::new(4),
+        ingress.clone(),
+        Arc::new(RecordInputs(send)),
+        origin,
+        None,
+    ));
+    ingress.offer(&[0.7; 1_600], 16_000.0, origin - 0.2);
+    let mut overlap = vec![0.7; 1_600];
+    overlap.extend_from_slice(&[0.5; 800]);
+    ingress.offer(&overlap, 16_000.0, origin - 0.1);
+    ingress.offer(&[0.25; 320], 16_000.0, origin + 0.05);
+    let (worker, mut events) = spawn_pipeline(&pipeline);
+    let StreamingSpeechInput::Audio(first) = next(&mut observed).await else {
+        panic!("expected the in-session samples");
+    };
+    assert_eq!(first.sequence, 2);
+    assert!(first.timestamp >= 0.0 && first.timestamp < 1e-8);
+    assert_eq!(first.samples, vec![0.5; 800]);
+    assert!(matches!(next(&mut observed).await, StreamingSpeechInput::Audio(f) if f.sequence == 3));
+    pipeline.stop();
+    worker.await.unwrap();
+    assert!(events.try_recv().is_err());
+    assert_eq!(pipeline.snapshot().retained_batch_seconds, 0.0);
+}
+
+#[tokio::test]
 async fn emits_capture_gap_between_retained_and_resumed_audio_and_finalizes_after_the_batch() {
     let origin = monotonic_uptime_seconds() - 0.2;
     let ingress = Arc::new(AudioIngress::new(0.04));
@@ -296,6 +310,44 @@ impl StreamingSpeechTranscribing for PendingOpen {
             Ok(())
         })
     }
+}
+
+#[tokio::test]
+async fn aborting_a_running_pipeline_retires_capture_and_transport() {
+    let (guard, connection_closed) = oneshot::channel();
+    let transport = Arc::new(PendingOpen {
+        entered: Notify::new(),
+        guard: std::sync::Mutex::new(Some(guard)),
+    });
+    let ingress = Arc::new(AudioIngress::default());
+    let pipeline = Arc::new(SourcePipeline::new_streaming(
+        AudioSource::LocalUser,
+        SourceEpoch::new(1),
+        ingress.clone(),
+        transport.clone(),
+        monotonic_uptime_seconds(),
+        None,
+    ));
+    let (worker, mut events) = spawn_pipeline(&pipeline);
+    timeout(Duration::from_secs(2), transport.entered.notified())
+        .await
+        .unwrap();
+    // A second consumer must neither open another connection nor retire
+    // the already running one.
+    timeout(
+        Duration::from_secs(2),
+        pipeline.run(|_| panic!("duplicate event")),
+    )
+    .await
+    .unwrap();
+    assert!(ingress.is_accepting());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    assert!(connection_closed.await.is_err());
+    assert!(!ingress.is_accepting());
+    assert!(!pipeline.finalize_utterance());
+    assert!(pipeline.snapshot().failure.is_none());
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]

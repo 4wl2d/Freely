@@ -1,97 +1,208 @@
 # Freely Desktop architecture
 
-The Cargo workspace builds native GPUI clients for Apple Silicon macOS and Windows x64 and ARM64. The small resident process can retire the panel on Hide while a separate meeting process continues transcription. End retires the meeting and its speech worker. The [migration ledger](freely-1.0.0-parity.md) distinguishes application behavior from installed-client acceptance.
+Start with the **meeting**. Both apps create a
+[SessionCoordinator](../crates/freely-app/src/session.rs) with native capture,
+speech and answer adapters. It owns the meeting until End. The window can hide,
+return or show a different page without starting a new conversation.
 
-## Ownership in the Rust workspace
+For a short executable example of the domain layer, read
+[freely-core/src/lib.rs](../crates/freely-core/src/lib.rs).
+For an end-to-end example without a microphone, follow
+[the coordinator fixtures](../crates/freely-app/tests/coordinator_tests.rs).
 
-| Owner | Responsibilities |
-| --- | --- |
-| [macOS host](../crates/freely-mac-host/src) and [Windows desktop](../crates/freely-desktop/src/windows_app) | Own the application instance, visibility, shortcuts, private child processes and display-sharing lock. Recovery and shortcuts follow the native platform. |
-| [Desktop](../crates/freely-desktop/src) | Renders GPUI panels and Settings. Native editors, accessibility adapters and separate Presentation output follow the window lifecycle. Preparation is separate from permission to capture. |
-| [Application](../crates/freely-app/src) and [domain](../crates/freely-core/src) | Pin meeting settings and context, reconcile transcript revisions, fence actions by meeting and generation, bound retained state, and retire outstanding work. |
-| [Audio](../crates/freely-audio/src) | Each selected source has an independent bounded ingress and processing task. The capture callback copies PCM into a preallocated ring. Lost input produces an explicit gap. |
-| [Local speech](../crates/freely-stt/src), [macOS](../crates/freely-platform-mac/src) and [Windows](../crates/freely-platform-win/src) | Verify pinned model files before use. The sources share one inference worker. Parakeet uses Core ML on macOS and ONNX Runtime on Windows. Whisper is an explicit local CPU option. |
-| [Cloud speech](../crates/freely-cloud-stt/src) and [answers](../crates/freely-llm/src) | Use the selected service and scoped credentials. Audio transmission, text requests and screen input have separate authorization. |
-| [Storage](../crates/freely-storage/src) and [diagnostics](../crates/freely-diag/src) | Keep versioned Desktop preferences separate from secrets and the old preview. Diagnostics retain classified events and measurements. |
+## Startup and process ownership
 
-The macOS build uses system frameworks through native bindings. Windows uses Win32, WASAPI and UI Automation. The app does not require the Swift package manager or the SwiftUI preview. See [privacy and permissions](privacy-and-permissions.md) and [platform checks](ci.md).
+### macOS
 
-## Swift preview reference
+1. Finder starts [the launcher](../crates/freely-mac-host/src/bin/freely_mac_launcher.rs)
+   inside `Freely.app`. It contacts the per-user host over a local socket.
+   An action such as Show can start a missing host. Status is a read-only query.
+2. [The resident host](../crates/freely-mac-host/src/bin/freely_mac_host/host.rs)
+   owns the socket, child handles, shortcuts and display-sharing state.
+   The main thread consumes events and decides which helper to start or retire.
+   [Panel delivery](../crates/freely-mac-host/src/bin/freely_mac_host/host/panel)
+   and [meeting startup](../crates/freely-mac-host/src/bin/freely_mac_host/host/session/start.rs)
+   have different lifetimes.
+3. [The panel](../crates/freely-desktop/src/bin/freely_mac_panel/main.rs)
+   waits for Show before opening GPUI. [PanelView](../crates/freely-desktop/src/bin/freely_mac_panel/view.rs)
+   renders the panel and Settings from one entity. [The dispatcher](../crates/freely-desktop/src/bin/freely_mac_panel/runtime/dispatch.rs)
+   handles host messages, user commands and worker results in order.
+   AppKit owns native text composition, focus and accessibility.
+4. Start creates [a session helper](../crates/freely-desktop/src/bin/freely_mac_session/main.rs).
+   Its [service](../crates/freely-desktop/src/bin/freely_mac_session/service.rs)
+   runs AppKit on the main thread and the meeting on Tokio. Preparation verifies
+   the saved choices and obtains the selected adapters. The [meeting loop](../crates/freely-desktop/src/bin/freely_mac_session/service/meeting.rs)
+   processes commands and interruptions and sends snapshots through the host.
 
-The remainder records the earlier macOS implementation at `4f79b8f`. Its process model, integration choices and limits describe that preview.
+The session executable also supplies isolated worker roles for speech and account
+operations. Keep its stdout available for the [host protocol](../crates/freely-mac-host/src/protocol.rs).
+The launcher, host, panel and session binaries are assembled together by
+[the macOS bundle script](../script/rust_macos_bundle.sh).
 
-The default subscription path uses `GrokBuildConnection` and `GrokBuildProvider`, composed through `SelectedLLMProvider`. The optional API/native-registration route retains `XAILLMProvider`. Both implement `LLMProviding`; the conversation engine and session coordinator retain their cancellation and context ownership. [Connection contract](oauth-evidence.md).
+### Windows
 
-Freely is one Swift 6 macOS application, packaged from a checked-in SwiftPM executable target. `Packages/FreelyCore` contains platform-independent value types, actors, bounded domain algorithms and tests. No bot, cloud backend, meeting SDK, Python inference server, event bus or DI framework is shipped.
+1. [main.rs](../crates/freely-desktop/src/main.rs) enters
+   [startup](../crates/freely-desktop/src/windows_app/startup.rs), which selects
+   a role before GPUI starts. The same executable can run as resident owner,
+   panel, meeting child or speech worker. Commands and workers that do not need
+   a window stay headless.
+2. [The resident owner](../crates/freely-desktop/src/windows_app/resident_panel.rs)
+   retains the display-sharing lock and recovery hotkeys. Its panel child
+   creates [SetupWindow](../crates/freely-desktop/src/windows_app.rs), the
+   GPUI entity for both windows. The [view](../crates/freely-desktop/src/windows_app/view.rs),
+   keyboard handler and UI Automation actions call the same operations.
+3. [Meeting startup](../crates/freely-desktop/src/windows_app/meeting_start.rs)
+   rechecks settings after consent or account preparation. The normal isolated
+   path uses a [supervisor and private pipe](../crates/freely-desktop/src/windows_app/session/isolated.rs)
+   to start and retire the meeting in a Windows Job. The panel owns the picker
+   sources. [The native meeting](../crates/freely-desktop/src/windows/session.rs)
+   builds the shared coordinator. The direct QA path uses that same coordinator.
 
-### Preview ownership and flow
+## From a microphone frame to an answer
 
 ```mermaid
 flowchart LR
-  Mic[AVFoundation microphone] --> M[Bounded owned microphone ingress]
-  Sys[ScreenCaptureKit application audio] --> S[Bounded owned system ingress]
-  M --> MD[Source-owned local decoder]
-  S --> SD[Independent local decoder]
-  MD --> T[ConversationEngine]
-  SD --> T
-  T --> C[Immutable bounded context]
-  Profile[Explicit selected profile and session notes] --> C
-  C --> G[GenerationCoordinator]
-  Screen[Consent + selection-fenced screenshot] --> G
-  G --> X[xAI Responses SSE]
-  X --> UI[MainActor answer state / NSPanel]
+    Inputs["Native audio sources"] --> Ingress["Bounded queue per source"]
+    Ingress --> Pipeline["SourcePipeline"]
+    Pipeline --> Local["Shared local speech worker"]
+    Pipeline --> Cloud["Approved cloud speech route"]
+    Local --> Transcript["Transcript revisions and gaps"]
+    Cloud --> Transcript
+    Transcript --> Engine["ConversationEngine"]
+    Engine --> Generation["GenerationCoordinator"]
+    Panel["GPUI panel"] -->|Commands| Session["SessionCoordinator"]
+    Session --> Generation
+    Generation -->|Bounded context| Provider["Selected answer provider"]
+    Provider -->|Stream| Generation
+    Session --> State["AppStateSlices"]
+    Engine --> State
+    Generation --> State
+    State -->|Native bridge| Panel
 ```
 
-- `SessionCoordinator` invalidates epochs synchronously, owns preparation/monitor/source operation/decoder task sets, and orchestrates pause/resume/stop. Source failures remain independent.
-- Native audio callbacks copy PCM before returning. They never infer, await an actor, perform network/file work or spawn a task per callback. Owned ingress uses a nonblocking bounded buffer; measured overflow is delivered as a discontinuity.
-- `SourcePipeline` owns conversion, VAD/window state, source epoch, stable hypothesis segment ID/revision and its independent transcriber. Core ML work runs off MainActor. A cancelled inference is awaited before decoder cleanup.
-- `LocalSpeechModelCache` holds at most two independently loaded immutable model sets. Session-owned managers/decoder states are not cached. Loading uses only verified local files; SDK automatic model download paths are not used.
-- `ConversationEngine` reconciles timestamp-ordered revisions, constructs turns, detects questions, commits revision-fenced summaries and builds bounded snapshots. Generated suggestions retain separate provenance and are never represented as speech.
-- `GenerationCoordinator` owns one foreground generation and one newest pending intent, summary priority/cooldown, speculation admission and final UI fences. The provider owns native URLSession producers and retry deadlines. Teardown awaits both consumers and transports.
-- `ApplicationModel` composes the existing session/generation owners. `ShellWindowController` owns the only user panel. `ShellState` retains navigation, shared popup selection and focus bookmarks; native retained page hosts preserve text/scroll state. `PanelDialogCoordinator` owns attached file sheets and their invalidation fence. Actions overlays the current retained page and exclusively owns keyboard input while open. The local `PanelBackdrop` and transparent SwiftUI content host are siblings; only the content host is cached for presentation, over an opaque graphite backing. Ordinary output mutations never activate the application.
-- `PresentationCoordinator` independently owns ScreenCaptureKit capture, one newest source-frame slot, synchronous revision-checked composition, a bounded panel bitmap cache and a non-key output window. System UI and source failure neutralize that output before asynchronous cleanup. See [panel architecture and behavior](unified-panel.md).
-- OAuth and API-key credentials are separate Keychain owners. Subscription OAuth is preferred; a router never silently substitutes a stored API key when subscription authentication fails.
+1. A native callback copies PCM into [AudioIngress](../crates/freely-audio/src/ingress.rs)
+   and returns. Each input has a [pipeline](../crates/freely-audio/src/pipeline.rs).
+   It handles capture order, resampling, gaps and speech boundaries off the
+   callback thread. A lost interval is part of the transcript history.
+2. A meeting chooses one speech route. Local sources share
+   [one worker](../crates/freely-stt/src/worker.rs). Parakeet uses Core ML on
+   Mac or ONNX Runtime on Windows. Whisper uses the CPU. Cloud routes require
+   a [meeting-specific grant](../crates/freely-app/src/session/cloud_speech.rs)
+   before they can send audio.
+3. [Transcript handling](../crates/freely-app/src/session/transcript.rs)
+   forwards revisions to the [conversation engine](../crates/freely-core/src/engine.rs).
+   A new revision can replace a partial, retract a turn or invalidate context
+   used for an answer. Clock ticks also advance question detection during silence.
+4. A [manual request or quick action](../crates/freely-app/src/session/answers.rs)
+   and an enabled automatic trigger both reach the
+   [generation coordinator](../crates/freely-app/src/generation.rs).
+   It tracks the active answer, the newest pending request and lower-priority
+   summary work. A transcription-only meeting has no generation coordinator.
+5. [Context selection](../crates/freely-app/src/generation/context.rs) reserves
+   space for the completion and any approved image. A request carries the
+   selected evidence's identity. [Stream handling](../crates/freely-app/src/generation/stream.rs)
+   rechecks it against corrections and cancellation before publishing text.
+   The UI can freeze an answer while its replacement streams separately.
 
-### Preview invariants and limits
+### A slow local decoder
 
-Session, source, question, selection and generation identities fence asynchronous work. Partial hypotheses replace their segment; higher-revision final corrections remain allowed. Retractions and bounded retirement watermarks reject late resurrection. Source timestamps and deterministic tie-breakers determine presentation, not callback arrival.
+The [local pipeline](../crates/freely-audio/src/pipeline/windowed.rs)
+submits at most one decode per source. In the usual case the worker returns
+the buffer in time for the next update. If a partial is still running after
+320 ms, [the decoder](../crates/freely-audio/src/pipeline/windowed/decode.rs)
+keeps that prefix immutable and resumes voice activity detection in the
+bounded utterance window. No second job starts for this source until the
+first result arrives. The source reuses the previous buffer as its spare,
+so repeated delays need at most two live window buffers. The
+[worker reader](../crates/freely-stt/src/worker_protocol.rs) owns a separate
+PCM buffer while reading. It hands that buffer to inference and receives
+it back cleared before the next request.
 
-Initial caps: ingress 2 s/source, analysis window 15 s/source, transcript 10 min / 2,000 segments / 2 MiB, 20 question-answer pairs with a separate 128 KiB cap, one active visual snapshot, one newest pending intent, 30 UI error messages and bounded performance sample reservoirs. Explicit model/transport constants live outside conversation logic.
+The result carries the original audio endpoint. A final or a gap waits for
+the pending prefix, preserving revision order. On a recoverable worker
+failure, only the submitted audio is marked lost. Newer samples begin a
+fresh window. Closing the input cancels the pending work and waits for it
+to exit. See the [blocked-decoder tests](../crates/freely-audio/tests/windowed_backpressure.rs)
+for examples.
 
-Text requests allocate 16,000 estimated input tokens across instructions, selected context, pinned facts, summary, related questions/suggestions, active question/antecedent, recent turns and framing. The estimator uses conservative UTF-8 byte accounting; it is not a tokenizer. Active questions that cannot fit are rejected with an action instead of being cut through a qualification. A visual request adds an 8,000-token conservative image allowance and obeys the combined 24,000 estimated-token ceiling plus actual model reserves.
+## Trace a change to Clarify
 
-Summary construction is asynchronous and lower priority than answers. Commits check source references/revisions/epochs and gaps. Offline/failing summary work uses bounded extractive preservation; incomplete history remains visible. Profile or material context deselection invalidates pending generations and prior suggestions that could carry that context.
+Use **Clarify** as a first example. It asks the selected model for follow-up
+questions. A label change and a change to the model's instructions start in
+different places.
 
-### Preview distribution decisions
+1. [The quick action list](../crates/freely-desktop/src/ui/quick_actions.rs)
+   owns the stable control ID, order, English and Russian labels and search
+   aliases. [Menu rows](../crates/freely-desktop/src/ui/action_menu/row.rs)
+   and the [Mac](../crates/freely-desktop/src/bin/freely_mac_panel/view/meeting.rs)
+   and [Windows](../crates/freely-desktop/src/windows_app/view/meeting_answer.rs)
+   buttons use that list. A copy change belongs here.
+2. The Mac host forwards a [meeting command](../crates/freely-mac-host/src/protocol/meeting.rs)
+   to the [session helper](../crates/freely-desktop/src/bin/freely_mac_session/service/meeting/commands.rs).
+   On Windows, [the control handler](../crates/freely-desktop/src/windows_app/meeting_controls.rs)
+   delegates to the [meeting backend](../crates/freely-desktop/src/windows_app/session.rs).
+   The [pipe adapter](../crates/freely-desktop/src/windows_app/session/wire_types.rs)
+   preserves the command spelling for a child process.
+3. Both paths reach [`SessionCoordinator::quick_action`](../crates/freely-app/src/session/answers.rs).
+   A request needs an answer connection and a finalized, nonempty turn. Clarify
+   supplies its own instruction so the provider generates follow-up questions
+   even when a previous question is still visible. Change that behavior here
+   and exercise [the context tests](../crates/freely-app/tests/answers/context.rs).
+4. Adding an action also means updating the [Mac accessibility targets](../crates/freely-desktop/src/bin/freely_mac_panel/native/meeting_accessibility/targets.rs)
+   and [Windows UI Automation targets](../crates/freely-desktop/src/windows_app/accessibility/target.rs).
+   Check the compact panel, transcription-only mode and a delayed activation
+   after the meeting ends.
 
-- Minimum macOS 15, arm64, Swift 6. Stable Xcode selected per process. Native resources use `Bundle.main` in `Contents/Resources`, avoiding SwiftPM's development resource path fallback.
-- Direct distribution with hardened runtime and audio-input entitlement; App Sandbox is not enabled. No JIT/unsigned-memory/library-validation exceptions are added.
-- AVFoundation selects an explicit microphone UID or follows default without changing the global device. ScreenCaptureKit microphone capture is disabled to avoid duplication.
-- System audio registers an audio output only; the app receives no screen frames for audio-only capture. This does not assert that macOS performs no internal display work.
-- ScreenCaptureKit screenshot APIs are on-demand, SDR/sRGB, source/crop/selection-fenced, maximum 2048-pixel long edge and 4 MiB. Own application windows are excluded. No public image hosting or OCR prerequisite exists.
-- Carbon hotkeys provide twelve configurable actions without blanket keyboard observation or Accessibility permission. The presentation-visibility action has no default global binding.
-- `NSPanel` stays at ordinary floating level and becomes key only after interaction. Hosting views do not determine window size. No `sharingType` guarantee is used; own-process exclusion belongs to the controlled ScreenCaptureKit output. Native selectable text is included through AppKit bitmap caching.
+Run these tests from the root on either desktop platform. They use synthetic
+conversation events and menu input.
 
-### Preview source ledger
+```sh
+cargo test --locked -p freely-desktop --lib bilingual_search
+cargo test --locked -p freely-app --test coordinator_tests quick_actions_require
+```
 
-Accessed 2026-09-07. Documentation evidence is distinct from local runtime tests. Exact dependency source was also inspected under resolved checkouts.
+## State, cancellation and privacy
 
-| Source / API | Decision | Remaining uncertainty |
-| --- | --- | --- |
-| [Apple ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) | Application/display/window filters, audio output, documented usage description | Actual capture by every meeting provider/version is not guaranteed. |
-| [Apple capture sample](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-in-macos) | SCShareableContent/SCContentFilter/SCStream; minimum macOS 15 | Permission/restart behavior varies by signature and OS; manual matrix required. |
-| [SCStreamConfiguration.capturesAudio](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/capturesaudio) | Separate audio output; no microphone duplication | No browser-tab isolation claim. |
-| [Apple NSAudioCaptureUsageDescription](https://developer.apple.com/documentation/bundleresources/information-property-list/nsaudiocaptureusagedescription) | System-audio purpose string; microphone/screen purpose strings also declared | Actual runtime prompt/permission is checked, not inferred from a plist key. |
-| [ASWebAuthenticationSession](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession) | Native external browser authentication | Own provider registration/callback approval still required. |
-| [xAI OAuth discovery](https://auth.x.ai/.well-known/openid-configuration) | Actual issuer/endpoints, public-client PKCE, S256 and refresh grant | No advertised registration endpoint; no custom app entitlement established. |
-| [xAI OpenCode integration](https://x.ai/news/grok-opencode) | Subscription-backed OAuth exists for a named integration | Its identity/token cannot be reused as Freely's registration. |
-| [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636) | External user agent, PKCE, state/callback checks, no embedded secret | Interoperability needs registered-client live verification. |
-| [Grok 4.6](https://docs.x.ai/developers/grok-4-6), [reasoning](https://docs.x.ai/developers/model-capabilities/text/reasoning) | Configurable real model; low effort; Responses text+image capability | Account/model access and latency remain live checks. |
-| [Text generation](https://docs.x.ai/developers/model-capabilities/text/generate-text), [streaming](https://docs.x.ai/developers/model-capabilities/text/streaming) | store:false, bounded client context, typed SSE and terminal states | Provider-specific live terminal/usage traces not replaced by fixtures. |
-| [xAI image understanding](https://docs.x.ai/developers/model-capabilities/images/understanding) | Inline PNG/JPEG image inputs | Image token estimate is conservative, not exact billing. |
-| [FluidAudio 0.15.6](https://github.com/FluidInference/FluidAudio/tree/v0.15.6) | Direct Core ML / AsrModels initialization; independent manager and decoder state | Production selection gated by measured comparison; upstream convenience stream not used. |
-| [Pinned TDT model](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/tree/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe) | Verified 21-file manifest, mono 16 kHz, CC BY 4.0 | English tested; no extra language menu without evidence. |
-| [WhisperKit](https://github.com/argmaxinc/argmax-oss-swift), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Parakeet MLX](https://github.com/senstella/parakeet-mlx) | Real candidate comparison, not production demos/services | See STT gate for classification and rejected/unmet criteria. |
-| [AMI corpus](https://groups.inf.ed.ac.uk/ami/download/) | Licensed natural meeting data and manual annotations | One-meeting population/technical-vocabulary limitations remain explicit. |
+- **Snapshots can coalesce.** [AppStateSlices](../crates/freely-app/src/slices.rs)
+  publishes the latest status, transcript, answer and metrics using Tokio
+  watch channels. Drop each borrow before waiting or calling a coordinator.
+  A command that needs an acknowledgement belongs on the command channel.
+  See the [Mac projection](../crates/freely-desktop/src/bin/freely_mac_session/service/snapshot.rs)
+  and [Windows subscriptions](../crates/freely-desktop/src/windows_app/meeting_updates.rs).
+- **Recheck the owner at delivery.** A meeting epoch identifies a start, a
+  source epoch identifies one capture lifetime and a generation ID identifies
+  an answer. A delayed accessibility action, editor result or worker response
+  must still refer to the item displayed when the user acted.
+- **Each permission has a scope.** [Screen review](../crates/freely-desktop/src/screen_context.rs)
+  binds a source and a verified recipient. A manual approval consumes the
+  reviewed pixels once. Automatic approval permits fresh captures of that
+  scope. The upload checks the revision again. Presentation to other people
+  and sending an image to a model have separate controls.
+- **Hide and End have different effects.** Hide keeps a running meeting alive.
+  End stops new work, revokes capture and requests, then waits for owned
+  workers to finish. A retiring UI may still have a
+  [durable settings write](../crates/freely-desktop/src/pending_settings.rs).
+  Wait for its receipt before retiring the writer. Keep temporary login or
+  provider state out of view snapshots.
 
-Detailed transport, OAuth, native-adapter and STT ledgers are in their focused evidence documents. No documentation row is treated as a completed runtime check.
+## Workspace boundaries
+
+| Layer | Responsibilities |
+| --- | --- |
+| [freely-core](../crates/freely-core/src) | Synchronous transcript, turns, questions, context selection and answer state. No native capture or GPUI. |
+| [freely-app](../crates/freely-app/src) | Meeting lifetime, command validation, recovery, request scheduling and observable state. |
+| [freely-audio](../crates/freely-audio/src) and [freely-stt](../crates/freely-stt/src) | PCM ingress, voice activity and timing, model verification, decoder contracts, queueing and [worker encoding](../crates/freely-stt/src/worker_protocol.rs). |
+| [freely-cloud-stt](../crates/freely-cloud-stt/src) and [freely-llm](../crates/freely-llm/src) | Service-specific transports, model catalogs, streaming and cancellation. Native secret stores belong to the account adapters. |
+| [freely-storage](../crates/freely-storage/src) and [freely-diag](../crates/freely-diag/src) | Validated settings, recovery and cleanup, classified events and bounded measurements. |
+| [freely-platform-mac](../crates/freely-platform-mac/src) and [freely-platform-win](../crates/freely-platform-win/src) | OS handles, callbacks, screen selection, capture, inference backends and process supervision for speech. |
+| [freely-mac-host](../crates/freely-mac-host/src) | Launcher, resident Mac host, local IPC and serialized messages. |
+| [freely-desktop](../crates/freely-desktop/src/lib.rs) | GPUI and application assembly. [UI](../crates/freely-desktop/src/ui) holds shared controls, [connections](../crates/freely-desktop/src/connections) bind settings to providers, and [macOS](../crates/freely-desktop/src/macos) and [Windows](../crates/freely-desktop/src/windows) adapt native behavior. |
+
+The [QA tools](../crates/freely-desktop/src/tools) have explicit Cargo targets
+to preserve their command names. The installed Windows client also uses the
+headless replay for `--speech-soak`. The [standalone Swift comparison package](../Benchmarks/STT/Package.swift)
+is separate from the desktop binaries.
+
+Continue with [build and test instructions](../CONTRIBUTING.md),
+[preferences](integration-settings.md) or [privacy and permissions](privacy-and-permissions.md).
+The [Swift archive](archive/swift-preview/README.md) is available for compatibility research.

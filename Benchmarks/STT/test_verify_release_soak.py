@@ -5,8 +5,8 @@ from verify_release_soak import (
     DURATION_SECONDS,
     FRAMES_PER_SOURCE,
     SAMPLE_SECONDS,
-    WINDOW_SECONDS,
     WARMUP_SECONDS,
+    WINDOW_SECONDS,
     measure,
 )
 
@@ -87,3 +87,7 @@ class ReleaseSoakVerification(unittest.TestCase):
         self.assertFalse(result["checks"]["real_time_playback"])
         self.assertGreater(result["maximumObservedPacingDeviationSeconds"], SAMPLE_SECONDS)
         self.assertFalse(result["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

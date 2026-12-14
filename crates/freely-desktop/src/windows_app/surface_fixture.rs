@@ -1,7 +1,7 @@
 //! Synthetic state for capturing the actual GPUI panel in the native hosted test binary.
 use super::{
-    accessibility, presentation, screen_context, smoke, Desktop, LiveMeeting,
-    LocalModelPreparation, Meeting, ModelState, QuestionComposer, SetupWindow, SubmitQuestion,
+    accessibility, presentation, screen_context, smoke, text_field::SubmitQuestion, Desktop,
+    LiveMeeting, LocalModelPreparation, Meeting, ModelState, QuestionComposer, SetupWindow,
     TextField, UpdateCheck, COMPACT_SIZE,
 };
 use anyhow::{bail, ensure, Context as _, Result};
@@ -203,6 +203,7 @@ async fn verify_answer_names(
         );
         Ok(())
     })??;
+    panel.update(cx, accessibility::verify_shortcut_end_dialog)??;
     wait_for_answer_name(hwnd, PARTIAL_ANSWER, cx)
         .await
         .context("Streaming answer UIA observation failed")?;
@@ -330,9 +331,7 @@ fn fixture_desktop(root: &Path, runtime: Handle) -> Desktop {
         pending_settings: Default::default(),
         model_root: root.join("Models"),
         update_check: UpdateCheck::Idle,
-        microphones: Vec::new(),
-        applications: Vec::new(),
-        sources_busy: false,
+        sources: Default::default(),
         error: None,
         chooser: None,
         meeting: None,
@@ -427,9 +426,7 @@ fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting
         answer_text,
         presentation: presentation::Presentation::default(),
         screen_control: screen_context::ScreenControls::default(),
-        cloud_speech_active: false,
-        cloud_speech_revoked: false,
-        cloud_speech_revocation_pending: false,
+        cloud_audio: super::CloudAudio::Local,
         has_answers: true,
         transcription_only: false,
         hotkey: None,

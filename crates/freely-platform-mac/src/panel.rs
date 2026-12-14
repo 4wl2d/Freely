@@ -1,8 +1,7 @@
 use block2::RcBlock;
-use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, MainThreadOnly};
+use objc2::MainThreadOnly;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidBecomeActiveNotification,
     NSColor, NSPanel, NSRunningApplication, NSScreen, NSUserInterfaceItemIdentification,
@@ -20,6 +19,17 @@ use std::sync::Arc;
 
 pub const FLOATING_WINDOW_LEVEL: isize = 3; // kCGFloatingWindowLevel
 
+pub(crate) fn native_display_id(screen: &NSScreen) -> Option<u32> {
+    Some(
+        screen
+            .deviceDescription()
+            .objectForKey(ns_string!("NSScreenNumber"))?
+            .downcast::<NSNumber>()
+            .ok()?
+            .unsignedIntValue(),
+    )
+}
+
 /// Match a placement across display reconnects and system restarts.
 pub fn panel_display_identity(screen: &NSScreen) -> Option<(u32, Option<String>)> {
     #[link(name = "ColorSync", kind = "framework")]
@@ -27,12 +37,7 @@ pub fn panel_display_identity(screen: &NSScreen) -> Option<(u32, Option<String>)
         fn CGDisplayCreateUUIDFromDisplayID(display_id: u32) -> Option<NonNull<CFUUID>>;
     }
 
-    let display_id = screen
-        .deviceDescription()
-        .objectForKey(ns_string!("NSScreenNumber"))?
-        .downcast::<NSNumber>()
-        .ok()?
-        .unsignedIntValue();
+    let display_id = native_display_id(screen)?;
     // ColorSync creates a retained CFUUID for an active display, or returns null.
     let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(display_id) }
         .map(|uuid| unsafe { CFRetained::from_raw(uuid) })
@@ -44,17 +49,17 @@ pub fn panel_display_identity(screen: &NSScreen) -> Option<(u32, Option<String>)
 /// Physical macOS virtual key codes (ANSI layout positions, invariant across Russian/other layouts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicalKey {
-    K,           // keyCode 40 (⌘K Actions)
-    Comma,       // keyCode 43 (⌘, Settings)
-    LeftBracket, // keyCode 33 (⌘[ Back)
-    W,           // keyCode 13 (⌘W Hide)
-    A,           // keyCode 0  (⌘A Select All)
-    C,           // keyCode 8  (⌘C / ⌘⇧C Copy)
-    V,           // keyCode 9  (⌘V Paste)
-    X,           // keyCode 7  (⌘X Cut)
-    Space,       // keyCode 49
-    Return,      // keyCode 36
-    Escape,      // keyCode 53
+    K,
+    Comma,
+    LeftBracket,
+    W,
+    A,
+    C,
+    V,
+    X,
+    Space,
+    Return,
+    Escape,
 }
 
 impl PhysicalKey {
@@ -72,22 +77,6 @@ impl PhysicalKey {
             36 => Some(Self::Return),
             53 => Some(Self::Escape),
             _ => None,
-        }
-    }
-
-    pub fn macos_keycode(self) -> u16 {
-        match self {
-            Self::K => 40,
-            Self::Comma => 43,
-            Self::LeftBracket => 33,
-            Self::W => 13,
-            Self::A => 0,
-            Self::C => 8,
-            Self::V => 9,
-            Self::X => 7,
-            Self::Space => 49,
-            Self::Return => 36,
-            Self::Escape => 53,
         }
     }
 }
@@ -187,7 +176,6 @@ pub fn restore_frontmost_app(pid: i32) -> bool {
         return false;
     }
     if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        #[allow(deprecated)]
         return app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty());
     }
     false
@@ -221,12 +209,9 @@ pub fn configure_floating_panel(
     // If this NSWindow is actually an NSPanel (as GPUI WindowKind::PopUp creates),
     // enable becomesKeyOnlyIfNeeded and floatingPanel.
     let obj: &AnyObject = window;
-    let is_panel: bool = unsafe { msg_send![obj, isKindOfClass: NSPanel::class()] };
-    if is_panel {
-        unsafe {
-            let _: () = msg_send![obj, setFloatingPanel: true];
-            let _: () = msg_send![obj, setBecomesKeyOnlyIfNeeded: true];
-        }
+    if let Some(panel) = obj.downcast_ref::<NSPanel>() {
+        panel.setFloatingPanel(true);
+        panel.setBecomesKeyOnlyIfNeeded(true);
     }
 
     if prefs.reduce_motion {
@@ -313,18 +298,22 @@ mod tests {
 
     #[test]
     fn physical_keycodes_match_ansi_positions_independent_of_russian_layout() {
-        // In Russian layout, physical key 40 produces 'л', key 13 produces 'ц', key 8 produces 'с'.
-        // Binding by hardware keycode ensures ⌘K / ⌘W / ⌘C / ⌘, / ⌘[ work regardless of active input source.
-        assert_eq!(PhysicalKey::from_macos_keycode(40), Some(PhysicalKey::K));
-        assert_eq!(PhysicalKey::from_macos_keycode(13), Some(PhysicalKey::W));
-        assert_eq!(PhysicalKey::from_macos_keycode(8), Some(PhysicalKey::C));
-        assert_eq!(
-            PhysicalKey::from_macos_keycode(43),
-            Some(PhysicalKey::Comma)
-        );
-        assert_eq!(
-            PhysicalKey::from_macos_keycode(33),
-            Some(PhysicalKey::LeftBracket)
-        );
+        use PhysicalKey::*;
+        for (code, expected) in [
+            (40, K),
+            (43, Comma),
+            (33, LeftBracket),
+            (13, W),
+            (0, A),
+            (8, C),
+            (9, V),
+            (7, X),
+            (49, Space),
+            (36, Return),
+            (53, Escape),
+        ] {
+            assert_eq!(PhysicalKey::from_macos_keycode(code), Some(expected));
+        }
+        assert_eq!(PhysicalKey::from_macos_keycode(u16::MAX), None);
     }
 }

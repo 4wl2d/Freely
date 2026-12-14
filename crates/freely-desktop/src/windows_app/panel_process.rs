@@ -70,7 +70,7 @@ impl PanelProcess {
         environment: Option<&[u16]>,
     ) -> Result<Self> {
         ensure!(
-            super::display_share_control::valid_nonce(nonce.as_bytes()),
+            super::private_pipe::valid_nonce(nonce.as_bytes()),
             "invalid private panel channel"
         );
         let arguments = format!("{flag} {nonce} {parent_pid}");

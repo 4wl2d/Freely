@@ -1,12 +1,12 @@
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::Deserialize;
 use std::ops::Range;
 
 const CURSOR_TOLERANCE_SECS: f64 = 0.050;
 const BOUNDARY_TOLERANCE_SECS: f64 = 0.0001;
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -111,6 +111,12 @@ impl Results {
         if result.duration == 0.0 {
             return Err(CloudSpeechError::Protocol);
         }
+        // Quantized provider timestamps may round past the last packet. Committing
+        // that overhang would incorrectly discard a contiguous following result.
+        let end = end.min(latest_sent_seconds);
+        if result.start >= end {
+            return Err(CloudSpeechError::Protocol);
+        }
 
         let mut events = Vec::new();
         if self.pending.as_ref().is_some_and(|pending| {
@@ -128,8 +134,8 @@ impl Results {
         };
         let start_time = (self.origin + result.start).max(0.0);
         let end_time = (self.origin + end).max(0.0);
-        let (id, sequence, revision) = if let Some(pending) = &self.pending {
-            let previous = &pending.segment;
+        let previous = self.pending.as_ref().map(|pending| &pending.segment);
+        if let Some(previous) = previous {
             if !result.is_final
                 && (end_time < previous.end_time
                     || (previous.start_time == start_time
@@ -139,28 +145,20 @@ impl Results {
             {
                 return Ok(events);
             }
-            (previous.id, previous.sequence, previous.revision + 1)
-        } else {
-            let sequence = *next_sequence;
-            *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-            (SegmentId::new(), sequence, 1)
-        };
-        let segment = TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
-            text: best.transcript,
-            confidence: best.confidence,
-            finality: if result.is_final {
+        }
+        let segment = transcript::segment(
+            self.source,
+            previous,
+            next_sequence,
+            start_time..end_time,
+            best.transcript,
+            best.confidence,
+            if result.is_final {
                 TranscriptFinality::Final
             } else {
                 TranscriptFinality::Partial
             },
-            revision,
-        };
+        )?;
         if result.is_final {
             self.pending = None;
             events.push(TranscriptEvent::Finalize(segment));
@@ -175,14 +173,7 @@ impl Results {
     }
 
     pub(super) fn retract(&mut self) -> Option<TranscriptEvent> {
-        let pending = self.pending.take()?.segment;
-        Some(TranscriptEvent::Retract {
-            id: pending.id,
-            source: pending.source,
-            stream_epoch: pending.stream_epoch,
-            revision: pending.revision + 1,
-            sequence: Some(pending.sequence),
-        })
+        Some(transcript::retraction(&self.pending.take()?.segment))
     }
 }
 
@@ -320,6 +311,26 @@ mod tests {
             matches!(results.retract(), Some(TranscriptEvent::Retract { id, revision: 2, .. }) if id == second.id)
         );
         assert!(results.retract().is_none());
+    }
+
+    #[test]
+    fn timestamp_rounding_cannot_consume_the_next_audio_interval() {
+        let mut results = Results::new(source(), 2.0);
+        let mut sequence = 0;
+        let first = results
+            .receive(&message(0.0, 0.21, "First", true, true), 0.2, &mut sequence)
+            .unwrap();
+        let second = results
+            .receive(&message(0.2, 0.2, "Second", true, true), 0.4, &mut sequence)
+            .unwrap();
+        let ([TranscriptEvent::Finalize(a)], [TranscriptEvent::Finalize(b)]) =
+            (first.as_slice(), second.as_slice())
+        else {
+            panic!("a rounded end must leave the next interval available");
+        };
+        assert_eq!(a.end_time, 2.2);
+        assert_eq!(a.end_time, b.start_time);
+        assert_eq!(sequence, 2);
     }
 
     #[test]

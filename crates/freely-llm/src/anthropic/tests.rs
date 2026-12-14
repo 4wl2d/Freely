@@ -1,4 +1,5 @@
 use super::{AnthropicConfiguration, AnthropicError, AnthropicMessagesProvider, AnthropicModel};
+use crate::http::fixture::{respond, Request};
 use crate::{
     InMemoryCredentialStore, LlmError, LlmEvent, LlmEventStream, LlmImage, LlmImageFormat,
     LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
@@ -6,7 +7,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, future::Future, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
 };
 use url::Url;
@@ -50,46 +51,16 @@ struct Exchange {
 
 impl Exchange {
     async fn accept(listener: &TcpListener, expected_method: &str, expected_path: &str) -> Self {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0; 1024];
-        loop {
-            let count = socket.read(&mut buffer).await.unwrap();
-            assert!(count > 0 && request.len() + count <= 16_384);
-            request.extend_from_slice(&buffer[..count]);
-            let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-                continue;
-            };
-            let mut lines = std::str::from_utf8(&request[..end]).unwrap().lines();
-            let request_line: Vec<_> = lines.next().unwrap().split(' ').collect();
-            assert_eq!(request_line.len(), 3);
-            assert_eq!(request_line[0], expected_method);
-            assert!(request_line[1].starts_with('/'));
-            assert_eq!(request_line[2], "HTTP/1.1");
-            let url = Url::parse(&format!("http://fixture.invalid{}", request_line[1])).unwrap();
-            assert_eq!(url.path(), expected_path);
-            let headers: HashMap<_, _> = lines
-                .map(|line| {
-                    let (key, value) = line.split_once(':').unwrap();
-                    (key.to_ascii_lowercase(), value.trim())
-                })
-                .collect();
-            assert_eq!(headers["authorization"], "Bearer fixture-key");
-            assert!(!headers.contains_key("x-api-key"));
-            assert_eq!(headers["anthropic-version"], "2026-10-21");
-            let length = headers
-                .get("content-length")
-                .map_or(0, |value| value.parse::<usize>().unwrap());
-            let start = end + 4;
-            if request.len() >= start + length {
-                let body = if length == 0 {
-                    Value::Null
-                } else {
-                    assert_eq!(headers["content-type"], "application/json");
-                    serde_json::from_slice(&request[start..start + length]).unwrap()
-                };
-                return Self { socket, url, body };
-            }
+        let request = Request::read(listener, 16_384).await;
+        let url = request.url(expected_method, expected_path);
+        assert_eq!(request.headers["authorization"], "Bearer fixture-key");
+        assert!(!request.headers.contains_key("x-api-key"));
+        assert_eq!(request.headers["anthropic-version"], "2026-10-21");
+        let body = request.json_body();
+        Self {
+            socket: request.socket,
+            url,
+            body,
         }
     }
 
@@ -105,11 +76,7 @@ impl Exchange {
     }
 
     async fn send(&mut self, status: u16, headers: &str, body: &str, length: usize) {
-        let head = format!(
-            "HTTP/1.1 {status} fixture\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n",
-        );
-        self.socket.write_all(head.as_bytes()).await.unwrap();
-        self.socket.write_all(body.as_bytes()).await.unwrap();
+        respond(&mut self.socket, status, headers, body, length).await;
     }
 }
 

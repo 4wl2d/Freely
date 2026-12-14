@@ -1,3 +1,4 @@
+use crate::http::fixture::{accept_json, listen, respond, send_sse as respond_sse};
 use crate::image_probe;
 use crate::{
     CredentialStoreError, CredentialStoring, DesktopApiAnswerConnection, InMemoryCredentialStore,
@@ -15,7 +16,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
 const API_KEY: &str = "fixture-openai-key";
@@ -29,10 +30,6 @@ async fn within(fixture: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(5), fixture)
         .await
         .expect("OpenAI local transport fixture timed out");
-}
-
-async fn listen() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
 fn provider(listener: &TcpListener) -> OpenAiResponsesProvider {
@@ -53,52 +50,12 @@ async fn stream(provider: &OpenAiResponsesProvider) -> LlmEventStream {
 }
 
 async fn accept_request(listener: &TcpListener) -> (TcpStream, Value) {
-    let (mut socket, _) = listener.accept().await.unwrap();
-    let mut request = Vec::new();
-    let mut buffer = [0; 1024];
-    loop {
-        let count = socket.read(&mut buffer).await.unwrap();
-        assert!(count > 0 && request.len() + count <= 8_192);
-        request.extend_from_slice(&buffer[..count]);
-        let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = std::str::from_utf8(&request[..end]).unwrap();
-        assert_eq!(headers.lines().next(), Some("POST /v1/responses HTTP/1.1"));
-        let header = |name: &str| {
-            headers.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case(name).then(|| value.trim())
-            })
-        };
-        assert_eq!(header("authorization"), Some("Bearer fixture-openai-key"));
-        let body_start = end + 4;
-        let body_length = header("content-length").unwrap().parse::<usize>().unwrap();
-        if request.len() >= body_start + body_length {
-            let body = serde_json::from_slice(&request[body_start..body_start + body_length])
-                .expect("OpenAI request body is JSON");
-            return (socket, body);
-        }
-    }
-}
-
-async fn respond(socket: &mut TcpStream, status: u16, extra: &str, body: &[u8], length: usize) {
-    let head = format!(
-        "HTTP/1.1 {status} fixture\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n",
-    );
-    socket.write_all(head.as_bytes()).await.unwrap();
-    socket.write_all(body).await.unwrap();
-}
-
-async fn respond_sse(socket: &mut TcpStream, body: &[u8], length: usize) {
-    respond(
-        socket,
-        200,
-        "Content-Type: text/event-stream\r\n",
-        body,
-        length,
+    accept_json(
+        listener,
+        "POST /v1/responses HTTP/1.1",
+        Some("Bearer fixture-openai-key"),
     )
-    .await;
+    .await
 }
 
 #[tokio::test]
@@ -123,28 +80,14 @@ async fn openai_catalog_uses_the_selected_api_key_and_keeps_order_and_exact_ids(
             let provider = provider(&listener);
             let wire = serde_json::to_vec(&body).unwrap();
             let server = tokio::spawn(async move {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
-                let mut authenticated = false;
-                loop {
-                    line.clear();
-                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("authorization") {
-                            assert_eq!(value.trim(), format!("Bearer {API_KEY}"));
-                            authenticated = true;
-                        }
-                    }
-                }
-                assert!(authenticated);
+                let (mut socket, _) = accept_json(
+                    &listener,
+                    "GET /v1/models HTTP/1.1",
+                    Some("Bearer fixture-openai-key"),
+                )
+                .await;
                 respond(
-                    socket.get_mut(),
+                    &mut socket,
                     200,
                     "Content-Type: application/json; charset=utf-8\r\n",
                     &wire,

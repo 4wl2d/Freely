@@ -48,7 +48,7 @@ pub(super) fn render(
     let options = Options::new(&desktop.settings);
     let status = options.summary(style.russian());
     style
-        .box_()
+        .card()
         .child(style.muted(status.clone()).when_some(frame, |row, frame| {
             row.relative()
                 .child(frame.marker(Target::AnswerOptionsStatus, status, None))
@@ -73,7 +73,7 @@ pub(super) fn render(
                         )
                         .when_some(frame, |button, frame| {
                             button.relative().child(frame.marker(
-                                Target::for_answer_option(action),
+                                Target::from(action),
                                 label.into(),
                                 None,
                             ))

@@ -10,65 +10,24 @@ import pwd
 import shutil
 import subprocess
 import sys
-import time
-from contextlib import contextmanager
 from pathlib import Path
 
+from ci.macos_desktop import (
+    CAPTURE,
+    HOST,
+    LAUNCHER,
+    PANEL,
+    ROOT,
+    SWIFT_PROBE_TIMEOUT_SECONDS,
+    MountedApp,
+    absent,
+    cleanup_preserving_failure,
+    require,
+    run,
+    run_diagnostic,
+)
 
-ROOT = Path(__file__).resolve().parents[1]
-CAPTURE = ROOT / "script/capture_macos_ci_window.swift"
-# A cold Swift invocation also compiles the ScreenCaptureKit and Vision probe.
-SWIFT_PROBE_TIMEOUT_SECONDS = 90
 SEED = ROOT / "crates/freely-storage/tests/fixtures/windows-upgrade-v1.json"
-PANEL = "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel"
-HOST = "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost"
-LAUNCHER = "Contents/MacOS/Freely"
-
-
-class DiagnosticFailure(ValueError):
-    def __init__(self, reason, operation=None):
-        super().__init__(reason)
-        self.operation = operation
-
-
-def require(condition, message, operation=None):
-    if not condition:
-        raise DiagnosticFailure(message, operation)
-
-
-def failure_details(error):
-    if isinstance(error, DiagnosticFailure):
-        details = {"reason": str(error)}
-        if error.operation is not None:
-            details["operation"] = error.operation
-        return details
-    if isinstance(error, subprocess.TimeoutExpired):
-        return {"reason": "diagnostic_command_timed_out"}
-    if isinstance(error, subprocess.CalledProcessError):
-        return {"reason": "diagnostic_command_failed", "exitCode": error.returncode}
-    if isinstance(error, OSError):
-        return {"reason": "diagnostic_system_operation_failed"}
-    if isinstance(error, (KeyError, TypeError, ValueError)):
-        return {"reason": "invalid_diagnostic_data"}
-    return {"reason": "unexpected_diagnostic_failure"}
-
-
-@contextmanager
-def cleanup_preserving_failure(cleanup):
-    try:
-        yield
-    except BaseException as primary:
-        try:
-            cleanup()
-        except Exception as secondary:
-            primary.welcome_cleanup_failure = failure_details(secondary)
-        raise
-    else:
-        cleanup()
-
-
-def run(*args, timeout=20):
-    return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout).stdout
 
 
 def digest(path):
@@ -76,36 +35,9 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def absent(path):
-    return not path.exists() and not path.is_symlink()
-
-
 def identity(path):
     info = path.lstat()
     return info.st_dev, info.st_ino, info.st_uid
-
-
-def wait_for(read, operation):
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        if result := read():
-            return result
-        time.sleep(0.1)
-    raise DiagnosticFailure("diagnostic_wait_timed_out", operation)
-
-
-def process(pid):
-    require(type(pid) is int and pid > 0, "The mounted application returned an invalid PID")
-    result = subprocess.run(
-        ["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=,comm="],
-        capture_output=True, text=True, timeout=4,
-    )
-    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
-        return None
-    result.check_returncode()
-    fields = result.stdout.strip().split(maxsplit=1)
-    require(len(fields) == 2, "Could not read the application process owner")
-    return int(fields[0]), Path(fields[1]).resolve()
 
 
 def settings(percent, language):
@@ -134,69 +66,6 @@ def verify_scale(stages):
             "The measured welcome title changed after reopening the 200% profile")
 
 
-class MountedApp:
-    def __init__(self, app):
-        self.launcher = app / LAUNCHER
-        self.host = app / HOST
-        self.panel = app / PANEL
-        self.host_pid = None
-        self.panel_pid = None
-        self.start_requested = False
-        self.welcome_stage = None
-
-    def status(self, action="--status"):
-        return json.loads(run(self.launcher, action))
-
-    def require_host(self, pid, operation):
-        current = process(pid)
-        require(current is not None, "host_process_missing", operation)
-        uid, executable = current
-        require(uid == os.geteuid(), "host_uid_mismatch", operation)
-        require(executable == self.host, "host_executable_mismatch", operation)
-
-    def owned_status(self, status, operation):
-        require(status is not None, "host_status_missing", operation)
-        require(status["host_pid"] == self.host_pid, "host_status_pid_mismatch", operation)
-        self.require_host(self.host_pid, operation)
-        return status
-
-    def launch(self):
-        require(self.status() is None, "A Freely Desktop host is already running")
-        self.start_requested = True
-        status = self.status("--show")
-        require(status is not None, "host_status_missing", "launch")
-        pid = status["host_pid"]
-        self.require_host(pid, "launch")
-        self.host_pid = pid
-
-        def visible():
-            current = self.owned_status(self.status(), "wait_for_visible_panel")
-            require(current["session_pid"] is None and not current["display_share"]["active"],
-                    "The mounted Desktop must remain in idle setup")
-            if current["visible"] and current["panel_pid"]:
-                return current
-            return None
-
-        current = wait_for(visible, "wait_for_visible_panel")
-        self.panel_pid = current["panel_pid"]
-        require(process(self.panel_pid) == (os.geteuid(), self.panel),
-                "The visible panel does not match the mounted bundle")
-        return current
-
-    def quit(self):
-        if not self.start_requested:
-            return
-        require(self.host_pid is not None, "Could not confirm ownership after the Desktop launch request")
-        self.owned_status(self.status(), "quit")
-        self.status("--quit")
-        wait_for(lambda: self.status() is None and process(self.host_pid) is None
-                 and (self.panel_pid is None or process(self.panel_pid) is None),
-                 "wait_for_owned_exit")
-        self.start_requested = False
-        self.host_pid = None
-        self.panel_pid = None
-
-
 def measure(app, profile, output, owned_settings):
     stages = []
     previous = None
@@ -222,11 +91,7 @@ def measure(app, profile, output, owned_settings):
         pixels = json.loads(run("/usr/bin/swift", CAPTURE, capture_mode,
                                 str(app.panel_pid), app.panel, png,
                                 timeout=SWIFT_PROBE_TIMEOUT_SECONDS))
-        after = app.owned_status(app.status(), "after_window_capture")
-        require(all(before[key] == after[key] for key in ("host_pid", "panel_pid", "revision"))
-                and after["visible"] and after["session_pid"] is None and not after["display_share"]["active"]
-                and process(app.panel_pid) == (os.geteuid(), app.panel),
-                "The mounted Desktop changed during window capture")
+        app.require_same_panel(before)
         require(identity(profile) == owned_settings[profile] and profile.read_bytes() == expected,
                 "Freely modified the synthetic settings")
         stages.append({"stage": stage, "percent": percent, "language": language,
@@ -273,7 +138,7 @@ def main(app_path, output_path):
             "A Freely profile, runtime or evidence path already exists")
     # The existing helper checks Screen Recording without requesting it.
     preflight = subprocess.run(["/usr/bin/swift", CAPTURE, "--local-preview-preflight"],
-                               capture_output=True, text=True,
+                               capture_output=True, text=True, check=False,
                                timeout=SWIFT_PROBE_TIMEOUT_SECONDS)
     if preflight.returncode:
         if "Screen Recording is not already authorized" in preflight.stderr:
@@ -324,13 +189,4 @@ def main(app_path, output_path):
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main(*sys.argv[1:]))
-    except Exception as error:
-        details = failure_details(error)
-        if stage := getattr(error, "welcome_stage", None):
-            details["stage"] = stage
-        if cleanup := getattr(error, "welcome_cleanup_failure", None):
-            details["cleanup"] = cleanup
-        print(json.dumps(details), file=sys.stderr)
-        sys.exit(1)
+    sys.exit(run_diagnostic(main, *sys.argv[1:]))

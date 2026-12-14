@@ -223,16 +223,15 @@ fn directory_name(data: &[u8]) -> io::Result<Option<OsString>> {
         .and_then(|bytes| bytes.try_into().ok())
         .map(u32::from_le_bytes)
         .ok_or_else(invalid_workspace)? as usize;
-    if length == 0 || length % size_of::<u16>() != 0 {
-        return Err(invalid_workspace());
-    }
-    let units: Vec<u16> = data
+    let bytes = data
         .get(NAME..)
         .and_then(|bytes| bytes.get(..length))
-        .ok_or_else(invalid_workspace)?
-        .chunks_exact(size_of::<u16>())
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect();
+        .ok_or_else(invalid_workspace)?;
+    let (pairs, trailing) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !trailing.is_empty() {
+        return Err(invalid_workspace());
+    }
+    let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     if units == [b'.' as u16] || units == [b'.' as u16, b'.' as u16] {
         return Ok(None);
     }

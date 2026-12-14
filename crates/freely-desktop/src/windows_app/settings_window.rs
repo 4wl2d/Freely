@@ -38,9 +38,10 @@ impl SetupWindow {
                 .display_share
                 .as_ref()
                 .is_some_and(|owner| !owner.confirming && owner.has_guard())
-            && self.desktop.as_ref().is_some_and(|desktop| {
-                desktop.welcome_language.is_none() && desktop.meeting.is_none() && !desktop.stopping
-            })
+            && self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| desktop.welcome_language.is_none() && desktop.is_idle())
             && self.answer_setup.is_none()
             && self.chatgpt_settings.is_none()
             && self.grok_build_settings.is_none()
@@ -301,7 +302,7 @@ fn open(owner: &Entity<SetupWindow>, cx: &mut App) -> Option<AnyWindowHandle> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{prepare_models, DesktopLocalSpeechModel, ModelState};
+    use super::super::{session::prepare_models, DesktopLocalSpeechModel, ModelState};
     use super::*;
     use freely_stt::ModelInstallError;
     use std::sync::atomic::AtomicBool;

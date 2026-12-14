@@ -1,4 +1,4 @@
-use crate::preparation::text;
+use crate::view::text;
 use crate::Message;
 use block2::RcBlock;
 use freely_mac_host::protocol::{

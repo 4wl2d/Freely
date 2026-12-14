@@ -1,6 +1,6 @@
-use crate::ingress::{AudioCaptureError, CapturedAudio};
+use crate::ingress::{AudioCaptureError, CapturedAudio, PCM_RING_CAPACITY, VALID_SAMPLE_RATES};
 
-pub const TARGET_SAMPLE_RATE: f64 = 16_000.0;
+pub const TARGET_SAMPLE_RATE: f64 = freely_stt::LOCAL_SAMPLE_RATE as f64;
 const REALTIME_SAMPLE_RATE: f64 = 24_000.0;
 
 struct LowPassSection {
@@ -85,14 +85,24 @@ impl AudioNormalizer {
         &'a mut self,
         frame: &'a CapturedAudio,
     ) -> Result<&'a [f32], AudioCaptureError> {
-        if !(8_000.0..=384_000.0).contains(&frame.sample_rate) || frame.samples.len() > 768_000 {
+        if !VALID_SAMPLE_RATES.contains(&frame.sample_rate)
+            || frame.samples.len() > PCM_RING_CAPACITY
+        {
             return Err(AudioCaptureError::InvalidFormat);
         }
         if (frame.sample_rate - self.output_rate).abs() < 1e-6 {
             if self.input_rate != 0.0 {
                 self.reset();
             }
-            return Ok(&frame.samples);
+            // Keep the native-rate fast path allocation-free for valid PCM.
+            // Invalid device samples must be silent at every input rate.
+            if frame.samples.iter().all(|sample| sample.is_finite()) {
+                return Ok(&frame.samples);
+            }
+            self.scratch.clear();
+            self.scratch
+                .extend(frame.samples.iter().copied().map(sanitize));
+            return Ok(&self.scratch);
         }
 
         if (self.input_rate - frame.sample_rate).abs() > 1e-6 {

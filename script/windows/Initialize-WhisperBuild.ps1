@@ -1,13 +1,17 @@
+# Configure the native desktop build in the current PowerShell session. Whisper
+# and the GPUI shader compiler must use the same pinned Windows SDK as Cargo.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
     [string]$LlvmBinDirectory,
-    [switch]$ExportToGitHub
+    [switch]$ExportToGitHub,
+    [switch]$ForRelease
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'BuildTools.psm1')
 
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne $Architecture -or
@@ -113,6 +117,10 @@ foreach ($relative in "Include/$sdkVersion/um/windows.h", "Include/$sdkVersion/u
     }
 }
 $sdkBin = Join-Path $sdkRoot "bin/$sdkVersion/$Architecture"
+# GPUI 0.2.2 embeds shaders for release builds only. Debug and speech-only
+# tests can run on a development machine with no shader compiler.
+$fxc = Get-FreelyShaderCompiler -SdkBin (Join-Path $sdkRoot "bin/$sdkVersion") -Architecture $Architecture `
+    -Optional:(!$ExportToGitHub -and !$ForRelease)
 if ($Architecture -eq 'arm64' -and (
     !(Test-Path -LiteralPath (Join-Path $sdkBin 'rc.exe') -PathType Leaf) -or
     !(Test-Path -LiteralPath (Join-Path $sdkBin 'mt.exe') -PathType Leaf))) {
@@ -171,6 +179,7 @@ $ninja = Find-NativeTool -Name 'ninja.exe' -Candidates @(
 
 $configured = [ordered]@{}
 foreach ($name in $requiredEnvironment) { $configured[$name] = $developer[$name] }
+if ($fxc) { $configured['GPUI_FXC_PATH'] = $fxc }
 $configured['CMAKE'] = $cmake.FullName
 $configured['CMAKE_GENERATOR'] = 'Ninja'
 $configured['CMAKE_C_COMPILER'] = $compiler.FullName.Replace('\', '/')
@@ -219,3 +228,5 @@ Write-Host "Whisper toolchain: $target, Windows SDK $sdkVersion, $visualStudio"
 Write-Host "C/C++ compiler: $($compiler.FullName)"
 Write-Host "libclang: $($libclang.FullName)"
 Write-Host "CMake: $($cmake.FullName), Ninja: $($ninja.FullName)"
+if ($fxc) { Write-Host "GPUI shader compiler: $fxc" }
+else { Write-Host 'GPUI shader compiler unavailable in this SDK. Use a debug build.' }

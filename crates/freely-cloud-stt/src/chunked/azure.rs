@@ -107,12 +107,10 @@ impl ChunkedSpeechRecognizer {
 }
 
 pub(super) fn resource_key(key: &str) -> Result<HeaderValue, CloudSpeechError> {
-    if key.is_empty() || key.len() > 256 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if key.len() > 256 {
         return Err(CloudSpeechError::Authentication);
     }
-    let mut value = HeaderValue::from_str(key).map_err(|_| CloudSpeechError::Authentication)?;
-    value.set_sensitive(true);
-    Ok(value)
+    crate::http::api_key_header("", key)
 }
 
 pub(super) fn valid_locale(locale: &str) -> bool {

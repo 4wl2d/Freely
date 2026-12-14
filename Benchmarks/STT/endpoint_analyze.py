@@ -3,18 +3,46 @@
 import argparse
 import json
 from pathlib import Path
-from aligned_latency import has_paced_replay_clock, observed_input_clocks
-from analyze import edit_distance, percentile
-from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS, recognizes_tail, technical_tokens, words
 
-TERMS = ['XML', 'API', 'Java', 'database', 'interface', 'specification', 'prototype', 'annotation']
+from aligned_latency import (
+    INPUT_FRAMES_PER_SECOND,
+    has_paced_replay_clock,
+    observed_input_clocks,
+)
+from analyze import edit_distance, percentile
+from text_metrics import (
+    AMI_WORD_PROFILE,
+    TECHNICAL_TERMS,
+    WORD_NORMALIZATIONS,
+    recognizes_tail,
+    technical_term_counts,
+    words,
+)
+
+
+def validate_paced_endings(rows, endings):
+    """Only the native paced trace includes an input clock and exact frame totals."""
+    clocks = observed_input_clocks(rows, enforce_pace=True)
+    frames = {source: len(clock) for (source, _), clock in clocks.items()}
+    if not frames or len(clocks) != len(frames):
+        raise ValueError("Expected one paced input clock per source")
+    for ending in endings:
+        count = frames.pop(ending.get('source'), None)
+        if (count is None or ending.get('paced') is not True
+                or type(ending.get('frames20ms')) is not int or ending['frames20ms'] != count
+                or ending.get('audioSeconds') != count / INPUT_FRAMES_PER_SECOND):
+            raise ValueError("Source completion disagrees with its paced input clock")
+    if frames:
+        raise ValueError("Missing completion for a paced input source")
+
 
 def score(path, *, word_profile=AMI_WORD_PROFILE):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    endings = [row for row in rows if row['event'] == 'end']
     if has_paced_replay_clock(rows):
-        observed_input_clocks(rows, enforce_pace=True)
+        validate_paced_endings(rows, endings)
     result = []
-    for ending in [r for r in rows if r['event'] == 'end']:
+    for ending in endings:
         source = ending['source']
         own = [r for r in rows if r.get('source') == source]
         final = [r for r in own if r['event'] == 'final']
@@ -25,11 +53,7 @@ def score(path, *, word_profile=AMI_WORD_PROFILE):
         reference_words = words(reference, word_profile=word_profile)
         hypothesis_words = words(hypothesis, word_profile=word_profile)
         errors = edit_distance(reference_words, hypothesis_words)
-        reference_terms = technical_tokens(reference, word_profile=word_profile)
-        hypothesis_terms = technical_tokens(hypothesis, word_profile=word_profile)
-        expected = sum(reference_terms.count(t) for t in TERMS)
-        predicted = sum(hypothesis_terms.count(t) for t in TERMS)
-        correct = sum(min(reference_terms.count(t), hypothesis_terms.count(t)) for t in TERMS)
+        expected, predicted, correct = technical_term_counts(reference, hypothesis, word_profile=word_profile)
         # Reconcile the bounded transcript across final windows (including empty
         # VAD windows), rather than assuming a question fits one ASR segment.
         for question in questions:
@@ -51,7 +75,7 @@ def score(path, *, word_profile=AMI_WORD_PROFILE):
             'audioSeconds': ending['audioSeconds'], 'frames20ms': ending['frames20ms'],
             'referenceWords': len(reference_words), 'wordErrors': errors,
             'WER': errors / len(reference_words) if reference_words else None,
-            'technicalTerms': TERMS, 'technicalReferenceOccurrences': expected,
+            'technicalTerms': TECHNICAL_TERMS, 'technicalReferenceOccurrences': expected,
             'technicalRecall': correct / expected if expected else None,
             'technicalPrecision': correct / predicted if predicted else None,
             'technicalF1': 2*correct/(expected+predicted) if expected+predicted else None,
@@ -79,9 +103,14 @@ def main():
                    help='Use unicode for Russian and mixed-language speech (default: %(default)s)')
     p.add_argument('--output', type=Path)
     args = p.parse_args()
-    value = [row for path in args.inputs for row in score(path, word_profile=args.word_profile)]
-    text=json.dumps(value,indent=2)+'\n'
-    if args.output:args.output.write_text(text)
-    else:print(text,end='')
+    try:
+        value = [row for path in args.inputs for row in score(path, word_profile=args.word_profile)]
+        text = json.dumps(value, indent=2) + '\n'
+        if args.output:
+            args.output.write_text(text, encoding='utf-8')
+        else:
+            print(text, end='')
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        p.error(str(error))
 
 if __name__=='__main__':main()

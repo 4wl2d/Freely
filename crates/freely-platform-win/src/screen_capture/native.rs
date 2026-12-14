@@ -1,7 +1,14 @@
-use super::{mapped_layout, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, ScreenSize};
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Weak};
+//! Picker and D3D11 capture resources. A frame is closed before its pool
+//! and a mapped texture is always unmapped, including on cancellation.
+
+use super::lifecycle::{
+    check_capture, ScreenSourceClosedSubscription, SourceClosure, CAPTURE_ADMISSION,
+};
+use super::{
+    copy_mapped_rows, CopyRegion, ScreenCaptureError, ScreenCrop, ScreenFrame, ScreenSize,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::{Error, IInspectable, Interface, HRESULT};
 use windows::Foundation::TypedEventHandler;
@@ -36,70 +43,7 @@ pub use presentation::{presentation_windows, PresentationWindow, WindowsPresenta
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1500);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
-const ROWS_PER_ADMISSION_CHECK: usize = 32;
 const CAPTURE_PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
-
-const CAPTURES_BLOCKED: usize = 1 << (usize::BITS - 1);
-const WORKER_COUNT_MASK: usize = CAPTURES_BLOCKED - 1;
-static CAPTURE_ADMISSION: CaptureAdmission = CaptureAdmission::new();
-
-/// Whether all Presentation and still capture workers have released their
-/// native resources. Close admission before relying on this snapshot for readiness.
-pub fn screen_captures_drained() -> bool {
-    CAPTURE_ADMISSION.is_drained()
-}
-
-/// Prevent new capture workers from starting during display sharing without
-/// releasing any existing worker's reservation.
-pub fn set_screen_captures_blocked(blocked: bool) {
-    CAPTURE_ADMISSION.set_blocked(blocked);
-}
-
-// Count and admission share a word so a reservation cannot race past a closed gate.
-struct CaptureAdmission {
-    state: AtomicUsize,
-}
-
-impl CaptureAdmission {
-    const fn new() -> Self {
-        Self {
-            state: AtomicUsize::new(0),
-        }
-    }
-
-    fn is_drained(&self) -> bool {
-        self.state.load(Ordering::Acquire) & WORKER_COUNT_MASK == 0
-    }
-
-    fn set_blocked(&self, blocked: bool) {
-        if blocked {
-            self.state.fetch_or(CAPTURES_BLOCKED, Ordering::AcqRel);
-        } else {
-            self.state.fetch_and(WORKER_COUNT_MASK, Ordering::AcqRel);
-        }
-    }
-
-    fn reserve(&'static self) -> Result<WorkerLease, ScreenCaptureError> {
-        self.state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                if state < WORKER_COUNT_MASK {
-                    Some(state + 1)
-                } else {
-                    None
-                }
-            })
-            .map_err(|_| ScreenCaptureError::Suspended)?;
-        Ok(WorkerLease(self))
-    }
-}
-
-struct WorkerLease(&'static CaptureAdmission);
-
-impl Drop for WorkerLease {
-    fn drop(&mut self) {
-        self.0.state.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 pub fn graphics_capture_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
@@ -131,17 +75,11 @@ pub async fn pick_screen_source(
     };
     let closed = Arc::new(SourceClosure::default());
     let on_close = closed.clone();
-    let closed_handler =
-        TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-            on_close.close();
-            Ok(())
-        });
-    let closed_token = item.Closed(&closed_handler).map_err(native_error)?;
+    let source = CaptureItem::observe(item, move || on_close.close())?;
     Ok(Some(WindowsScreenSource {
         selection: Arc::new(Selection {
-            item,
+            source,
             closed,
-            closed_token,
             busy: AtomicBool::new(false),
         }),
     }))
@@ -152,66 +90,41 @@ pub struct WindowsScreenSource {
     selection: Arc<Selection>,
 }
 
-type SourceClosedCallback = dyn Fn() + Send + Sync;
-
-/// Keeps a close notification registered with the picker item while retained.
-/// A callback already in flight may complete after this handle is dropped.
-#[must_use = "dropping the subscription detaches the close callback"]
-pub struct ScreenSourceClosedSubscription {
-    _callback: Arc<SourceClosedCallback>,
+/// Own one WinRT Closed registration for exactly the item's lifetime.
+struct CaptureItem {
+    item: GraphicsCaptureItem,
+    closed: i64,
 }
 
-#[derive(Default)]
-struct SourceClosure {
-    closed: AtomicBool,
-    subscribers: Mutex<Vec<Weak<SourceClosedCallback>>>,
+impl CaptureItem {
+    fn observe(
+        item: GraphicsCaptureItem,
+        on_close: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, ScreenCaptureError> {
+        let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+            on_close();
+            Ok(())
+        });
+        let closed = item.Closed(&handler).map_err(native_error)?;
+        Ok(Self { item, closed })
+    }
 }
 
-impl SourceClosure {
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn subscribe(
-        &self,
-        callback: impl Fn() + Send + Sync + 'static,
-    ) -> Result<ScreenSourceClosedSubscription, ScreenCaptureError> {
-        let mut subscribers = self.subscribers.lock();
-        if self.is_closed() {
-            drop(subscribers);
-            callback();
-            return Err(ScreenCaptureError::SourceUnavailable);
-        }
-        let callback: Arc<SourceClosedCallback> = Arc::new(callback);
-        subscribers.retain(|subscriber| subscriber.strong_count() != 0);
-        subscribers.push(Arc::downgrade(&callback));
-        Ok(ScreenSourceClosedSubscription {
-            _callback: callback,
-        })
-    }
-
-    fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let subscribers = std::mem::take(&mut *self.subscribers.lock());
-        for subscriber in subscribers.into_iter().filter_map(|weak| weak.upgrade()) {
-            subscriber();
-        }
+impl Drop for CaptureItem {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed);
     }
 }
 
 struct Selection {
-    item: GraphicsCaptureItem,
+    source: CaptureItem,
     closed: Arc<SourceClosure>,
-    closed_token: i64,
     busy: AtomicBool,
 }
 
 impl Drop for Selection {
     fn drop(&mut self) {
         self.closed.close();
-        let _ = self.item.RemoveClosed(self.closed_token);
     }
 }
 
@@ -234,7 +147,7 @@ impl WindowsScreenSource {
         if !self.is_available() {
             return Err(ScreenCaptureError::SourceUnavailable);
         }
-        let size = screen_size(self.selection.item.Size().map_err(native_error)?)?;
+        let size = screen_size(self.selection.source.item.Size().map_err(native_error)?)?;
         if !self.is_available() {
             return Err(ScreenCaptureError::SourceUnavailable);
         }
@@ -248,6 +161,7 @@ impl WindowsScreenSource {
         }
         Ok(self
             .selection
+            .source
             .item
             .DisplayName()
             .map_err(native_error)?
@@ -297,6 +211,9 @@ impl WindowsScreenSource {
         if !admitted() {
             return Err(ScreenCaptureError::Cancelled);
         }
+        if !self.is_available() {
+            return Err(ScreenCaptureError::SourceUnavailable);
+        }
         Ok(frame)
     }
 }
@@ -330,6 +247,14 @@ impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: captures own this successful initialization on their worker thread.
         unsafe { RoUninitialize() };
+    }
+}
+
+struct Frame(Direct3D11CaptureFrame);
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
     }
 }
 
@@ -388,6 +313,15 @@ impl CapturePool {
         self.capture.as_ref().expect("created capture session")
     }
 
+    fn try_frame(&self) -> Result<Option<Frame>, ScreenCaptureError> {
+        match self.pool.TryGetNextFrame() {
+            Ok(frame) => Ok(Some(Frame(frame))),
+            // A queued notification can outlive its frame, especially after Recreate.
+            Err(error) if error.code() == E_POINTER => Ok(None),
+            Err(error) => Err(native_error(error)),
+        }
+    }
+
     fn recreate(&self, size: SizeInt32) -> Result<(), ScreenCaptureError> {
         self.pool
             .Recreate(&self.graphics, CAPTURE_PIXEL_FORMAT, 1, size)
@@ -418,27 +352,30 @@ fn capture(
     check()?;
     let _apartment = Apartment::initialize()?;
 
-    let initial = selection.item.Size().map_err(native_error)?;
+    let initial = selection.source.item.Size().map_err(native_error)?;
     CopyRegion::for_frame(screen_size(initial)?, crop)?;
     let (device, context) = create_device()?;
-    let (operation, receiver) = CapturePool::new(&device, &selection.item, initial)?;
+    let (operation, receiver) = CapturePool::new(&device, &selection.source.item, initial)?;
     check()?;
     operation.session().StartCapture().map_err(native_error)?;
 
-    loop {
+    let frame = loop {
         check()?;
         match receiver.recv_timeout(CANCEL_POLL) {
-            Ok(()) => break,
+            Ok(()) => {
+                check()?;
+                if let Some(frame) = operation.try_frame()? {
+                    break frame;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(ScreenCaptureError::WorkerStopped)
             }
         }
-    }
-    check()?;
-    let frame = operation.pool.TryGetNextFrame().map_err(native_error)?;
-    let result = copy_frame(&frame, &device, &context, initial, crop, &mut None, &check);
-    let _ = frame.Close();
+    };
+    let result = copy_frame(&frame.0, &device, &context, initial, crop, &mut None, check);
+    drop(frame);
     check()?;
     result
 }
@@ -531,10 +468,35 @@ fn copy_frame(
             Err(error) => return Err(native_error(error)),
         }
     }
-    let copied = copy_mapping(output, &mapping, &check);
-    unsafe { context.Unmap(staging, 0) };
+    let copied = {
+        let _mapped = MappedTexture {
+            context,
+            texture: staging,
+        };
+        // SAFETY: D3D11 has mapped the validated staging texture. The guard
+        // holds it mapped until the last row (or cancellation) is processed.
+        unsafe {
+            copy_mapped_rows(
+                output,
+                mapping.pData.cast(),
+                mapping.RowPitch as usize,
+                &check,
+            )
+        }
+    };
     check()?;
     copied
+}
+
+struct MappedTexture<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+}
+
+impl Drop for MappedTexture<'_> {
+    fn drop(&mut self) {
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
 }
 
 struct StagingTexture {
@@ -567,30 +529,6 @@ impl StagingTexture {
     }
 }
 
-fn copy_mapping(
-    size: ScreenSize,
-    mapped: &D3D11_MAPPED_SUBRESOURCE,
-    check: &impl Fn() -> Result<(), ScreenCaptureError>,
-) -> Result<ScreenFrame, ScreenCaptureError> {
-    if mapped.pData.is_null() {
-        return Err(ScreenCaptureError::InvalidFrame);
-    }
-    let pitch = mapped.RowPitch as usize;
-    let (row_bytes, mapped_bytes) = mapped_layout(size, pitch)?;
-    // SAFETY: Map returned this staging texture and the format/dimensions have been checked.
-    // Each copy stays within the last actual pixel of the mapped 2D subresource.
-    let rows = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped_bytes) };
-    let mut bgra = Vec::with_capacity(size.packed_len()?);
-    for row in 0..size.height as usize {
-        if row.is_multiple_of(ROWS_PER_ADMISSION_CHECK) {
-            check()?;
-        }
-        let start = row * pitch;
-        bgra.extend_from_slice(&rows[start..start + row_bytes]);
-    }
-    Ok(ScreenFrame { size, bgra })
-}
-
 fn screen_size(size: SizeInt32) -> Result<ScreenSize, ScreenCaptureError> {
     Ok(ScreenSize {
         width: u32::try_from(size.Width).map_err(|_| ScreenCaptureError::InvalidFrame)?,
@@ -598,170 +536,10 @@ fn screen_size(size: SizeInt32) -> Result<ScreenSize, ScreenCaptureError> {
     })
 }
 
-fn check_capture(
-    closed: &SourceClosure,
-    cancel: &AtomicBool,
-    deadline: Instant,
-    admitted: &impl Fn() -> bool,
-) -> Result<(), ScreenCaptureError> {
-    if cancel.load(Ordering::Acquire) || !admitted() {
-        return Err(ScreenCaptureError::Cancelled);
-    }
-    if closed.is_closed() {
-        return Err(ScreenCaptureError::SourceUnavailable);
-    }
-    if Instant::now() >= deadline {
-        return Err(ScreenCaptureError::TimedOut);
-    }
-    Ok(())
-}
-
 fn native_error(error: Error) -> ScreenCaptureError {
     if error.code() == E_ACCESSDENIED {
         ScreenCaptureError::AccessDenied
     } else {
         ScreenCaptureError::Native(error.code().0 as u32)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn worker_rechecks_admission_without_waiter_cancellation() {
-        let closed = SourceClosure::default();
-        let cancelled = AtomicBool::new(false);
-        let current = AtomicBool::new(true);
-        let admitted = || current.load(Ordering::Acquire);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        assert_eq!(
-            check_capture(&closed, &cancelled, deadline, &admitted),
-            Ok(())
-        );
-        current.store(false, Ordering::Release);
-        assert_eq!(
-            check_capture(&closed, &cancelled, deadline, &admitted),
-            Err(ScreenCaptureError::Cancelled)
-        );
-        assert!(!cancelled.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn mapped_row_copy_drops_pixels_if_admission_changes_mid_frame() {
-        let size = ScreenSize {
-            width: 1,
-            height: ROWS_PER_ADMISSION_CHECK as u32 + 1,
-        };
-        let mut pixels = vec![1_u8; size.packed_len().unwrap()];
-        let mapping = D3D11_MAPPED_SUBRESOURCE {
-            pData: pixels.as_mut_ptr().cast(),
-            RowPitch: 4,
-            ..Default::default()
-        };
-        let checks = AtomicUsize::new(0);
-        let copied = copy_mapping(size, &mapping, &|| {
-            if checks.fetch_add(1, Ordering::Relaxed) == 0 {
-                Ok(())
-            } else {
-                Err(ScreenCaptureError::Cancelled)
-            }
-        });
-        assert!(matches!(copied, Err(ScreenCaptureError::Cancelled)));
-        assert_eq!(checks.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn picker_close_retires_active_subscriptions_once_and_fails_closed_for_a_late_subscriber() {
-        let closure = SourceClosure::default();
-        let close_count = Arc::new(AtomicUsize::new(0));
-        let active_count = close_count.clone();
-        let _subscription = closure
-            .subscribe(move || {
-                active_count.fetch_add(1, Ordering::Relaxed);
-            })
-            .unwrap();
-        let detached = closure.subscribe(|| panic!("detached callback")).unwrap();
-        drop(detached);
-
-        closure.close();
-        closure.close();
-        assert_eq!(close_count.load(Ordering::Relaxed), 1);
-
-        let late_count = close_count.clone();
-        assert!(matches!(
-            closure.subscribe(move || {
-                late_count.fetch_add(1, Ordering::Relaxed);
-            }),
-            Err(ScreenCaptureError::SourceUnavailable)
-        ));
-        assert_eq!(close_count.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn closing_admission_keeps_running_and_queued_workers_counted() {
-        static ADMISSION: CaptureAdmission = CaptureAdmission::new();
-        let running = ADMISSION.reserve().unwrap();
-        let queued = ADMISSION.reserve().unwrap();
-        let launch = move || drop(queued);
-
-        ADMISSION.set_blocked(true);
-        assert!(matches!(
-            ADMISSION.reserve(),
-            Err(ScreenCaptureError::Suspended)
-        ));
-        assert!(!ADMISSION.is_drained());
-
-        // A failed submission drops the closure while an earlier worker can still run.
-        drop(launch);
-        assert!(!ADMISSION.is_drained());
-        drop(running);
-        assert!(ADMISSION.is_drained());
-        assert!(matches!(
-            ADMISSION.reserve(),
-            Err(ScreenCaptureError::Suspended)
-        ));
-
-        ADMISSION.set_blocked(false);
-        let reopened = ADMISSION.reserve().unwrap();
-        assert!(!ADMISSION.is_drained());
-        drop(reopened);
-        assert!(ADMISSION.is_drained());
-    }
-
-    #[test]
-    fn dropping_a_blocking_waiter_keeps_the_lease_through_resource_cleanup() {
-        const TIMEOUT: Duration = Duration::from_secs(10);
-        static ADMISSION: CaptureAdmission = CaptureAdmission::new();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let (started, running) = mpsc::channel();
-        let (release, finish) = mpsc::channel();
-        let (cleaned, cleanup) = mpsc::channel();
-        struct Cleanup(mpsc::Sender<bool>);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = self.0.send(!ADMISSION.is_drained());
-            }
-        }
-
-        let lease = ADMISSION.reserve().unwrap();
-        let job = runtime.spawn_blocking(move || {
-            let _lease = lease;
-            let _resources = Cleanup(cleaned);
-            started.send(()).unwrap();
-            finish.recv_timeout(TIMEOUT).unwrap();
-        });
-        running.recv_timeout(TIMEOUT).unwrap();
-
-        ADMISSION.set_blocked(true);
-        drop(job);
-        assert!(!ADMISSION.is_drained());
-
-        release.send(()).unwrap();
-        assert!(cleanup.recv_timeout(TIMEOUT).unwrap());
-        runtime.shutdown_timeout(TIMEOUT);
-        assert!(ADMISSION.is_drained());
     }
 }

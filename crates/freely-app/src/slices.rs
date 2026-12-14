@@ -1,3 +1,7 @@
+//! Latest-value snapshots for host and UI subscribers. Intermediate updates can
+//! coalesce. Read the fields needed for one render, then release the watch
+//! borrow before awaiting or sending a command back to a coordinator.
+
 use crate::AudioInputLevel;
 use freely_audio::SourceProcessingMetrics;
 use freely_core::{
@@ -180,8 +184,8 @@ pub struct DiagnosticsSlice {
     pub recent_errors: Vec<String>,
 }
 
-/// Narrow event-driven state slices replacing monolithic `@Observable ApplicationModel`.
-/// Updating `SourceMetricsSlice` NEVER wakes subscribers of `AnswerSlice` or `TranscriptSlice`.
+/// Independent watch channels keep frequent source metrics from waking
+/// subscribers interested only in answers or transcript changes.
 pub struct AppStateSlices {
     pub session_status: watch::Sender<SessionStatusSlice>,
     pub source_metrics: watch::Sender<SourceMetricsSlice>,

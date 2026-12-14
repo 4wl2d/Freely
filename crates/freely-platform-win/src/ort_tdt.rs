@@ -1,16 +1,18 @@
-use freely_stt::tdt::{
-    transcribe_window_tdt_with_intent, EncodedFrames, JointDecision, TdtConfig, TdtLstmState,
-    TdtRunner, TdtVocabulary, DECODER_HIDDEN_SIZE, DECODER_LAYERS, ENCODER_HIDDEN_SIZE,
-    MAX_MODEL_SAMPLES,
-};
+//! Verified model installation, ONNX Runtime initialization and session
+//! ownership. Native tensor operations live in the runner. Window policies
+//! and token decoding are shared with Core ML in freely_stt::tdt.
+
+mod runner;
+
+use freely_stt::tdt::{transcribe_window_tdt_with_intent, TdtConfig, TdtVocabulary};
 use freely_stt::{
     ModelInstallError, ModelInstaller, ModelManifest, SpeechDecodeIntent, SpeechEngine,
     SpeechHypothesis, SttError,
 };
 use ort::environment::Environment;
-use ort::session::{Session, SessionOutputs};
-use ort::value::Tensor;
+use ort::session::Session;
 use parking_lot::Mutex;
+use runner::OrtRunner;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +24,9 @@ const PREPROCESSOR_MANIFEST: &[u8] = include_bytes!("../models/nemo128-onnx.json
 /// validates its own revision and hashes before publishing or returning its files.
 pub struct OrtModelInstallation {
     pub transducer: ModelInstaller,
-    pub preprocessor: ModelInstaller,
+    /// Keep the extra ONNX-only installer off the stack so selecting Parakeet
+    /// and selecting a single-model backend need comparable storage.
+    pub preprocessor: Box<ModelInstaller>,
 }
 
 impl OrtModelInstallation {
@@ -33,10 +37,10 @@ impl OrtModelInstallation {
                 root,
                 ModelManifest::from_json_bytes(TRANSDUCER_MANIFEST)?,
             )?,
-            preprocessor: ModelInstaller::new(
+            preprocessor: Box::new(ModelInstaller::new(
                 root,
                 ModelManifest::from_json_bytes(PREPROCESSOR_MANIFEST)?,
-            )?,
+            )?),
         })
     }
 }
@@ -289,6 +293,7 @@ impl SpeechEngine for OrtInt8TdtEngine {
         let models = guard.as_ref().ok_or(SttError::NotLoaded)?;
         let runner = OrtRunner {
             models,
+            config: &self.config,
             crop_actual_mel: self.mel_crop.applies_to(intent),
         };
         transcribe_window_tdt_with_intent(
@@ -300,327 +305,6 @@ impl SpeechEngine for OrtInt8TdtEngine {
             intent,
         )
     }
-}
-
-struct OrtRunner<'a> {
-    models: &'a LoadedOrtModels,
-    crop_actual_mel: bool,
-}
-
-fn crop_zero_mel_padding(
-    mel: &[f32],
-    frequencies: usize,
-    padded_frames: usize,
-    retained_frames: usize,
-) -> Result<Vec<f32>, SttError> {
-    if retained_frames == 0
-        || retained_frames >= padded_frames
-        || padded_frames.checked_mul(frequencies) != Some(mel.len())
-    {
-        return Err(SttError::InferenceFailed(
-            "invalid ONNX mel crop shape".into(),
-        ));
-    }
-    let mut cropped = Vec::with_capacity(frequencies * retained_frames);
-    for row in mel.chunks_exact(padded_frames) {
-        let (prefix, padding) = row.split_at(retained_frames);
-        if padding.iter().any(|value| *value != 0.0) {
-            return Err(SttError::InferenceFailed("nonzero ONNX mel padding".into()));
-        }
-        cropped.extend_from_slice(prefix);
-    }
-    Ok(cropped)
-}
-
-impl OrtRunner<'_> {
-    fn encode_mel(
-        &self,
-        padded_audio: &[f32],
-        declared_audio_len: usize,
-        encoder_full_mel: bool,
-        crop_actual_mel: bool,
-        cancel: &AtomicBool,
-    ) -> Result<EncodedFrames, SttError> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(SttError::Cancelled);
-        }
-
-        let audio_tensor = Tensor::from_array((
-            [1usize, MAX_MODEL_SAMPLES],
-            padded_audio[..MAX_MODEL_SAMPLES].to_vec(),
-        ))
-        .map_err(|e| SttError::InferenceFailed(format!("audio tensor: {e}")))?;
-        let len_tensor = Tensor::from_array(([1usize], vec![declared_audio_len as i64]))
-            .map_err(|e| SttError::InferenceFailed(format!("len tensor: {e}")))?;
-
-        let (mel_shape, mel_vec, mel_len) = {
-            let mut pre = self.models.preprocessor.lock();
-            let outputs = pre
-                .run(ort::inputs![
-                    "waveforms" => audio_tensor,
-                    "waveforms_lens" => len_tensor,
-                ])
-                .map_err(|e| SttError::InferenceFailed(format!("ort preprocessor: {e}")))?;
-            require_outputs(&outputs, 2, "preprocessor")?;
-            let (ms, md) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| SttError::InferenceFailed(format!("mel extract: {e}")))?;
-            let (_, ml) = outputs[1]
-                .try_extract_tensor::<i64>()
-                .map_err(|e| SttError::InferenceFailed(format!("mel_len extract: {e}")))?;
-            let [1, frequencies, frames] = ms[..] else {
-                return Err(SttError::InferenceFailed("invalid ONNX mel shape".into()));
-            };
-            let [length] = ml else {
-                return Err(SttError::InferenceFailed(
-                    "invalid ONNX mel length tensor".into(),
-                ));
-            };
-            if frequencies != 128 || frames <= 0 || !(0..=frames).contains(length) {
-                return Err(SttError::InferenceFailed(
-                    "invalid ONNX mel dimensions".into(),
-                ));
-            }
-            let effective_ml = if encoder_full_mel { frames } else { *length };
-            let (encoder_frames, mel) = if crop_actual_mel && 0 < *length && *length < frames {
-                (
-                    *length,
-                    crop_zero_mel_padding(
-                        md,
-                        frequencies as usize,
-                        frames as usize,
-                        *length as usize,
-                    )?,
-                )
-            } else {
-                (frames, md.to_vec())
-            };
-            (
-                [1, frequencies as usize, encoder_frames as usize],
-                mel,
-                effective_ml,
-            )
-        };
-
-        if cancel.load(Ordering::Relaxed) {
-            return Err(SttError::Cancelled);
-        }
-
-        let mel_tensor = Tensor::from_array((mel_shape, mel_vec))
-            .map_err(|e| SttError::InferenceFailed(format!("mel tensor: {e}")))?;
-        let mel_len_tensor = Tensor::from_array(([1usize], vec![mel_len]))
-            .map_err(|e| SttError::InferenceFailed(format!("mel_len tensor: {e}")))?;
-
-        let mut enc = self.models.encoder.lock();
-        let enc_out = enc
-            .run(ort::inputs![
-                "audio_signal" => mel_tensor,
-                "length" => mel_len_tensor,
-            ])
-            .map_err(|e| SttError::InferenceFailed(format!("ort encoder: {e}")))?;
-        require_outputs(&enc_out, 2, "encoder")?;
-        let (es, ed) = enc_out[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| SttError::InferenceFailed(format!("enc extract: {e}")))?;
-        let (_, el) = enc_out[1]
-            .try_extract_tensor::<i64>()
-            .map_err(|e| SttError::InferenceFailed(format!("enc_len extract: {e}")))?;
-
-        let [1, s1, s2] = es[..] else {
-            return Err(SttError::InferenceFailed(
-                "invalid ONNX encoder shape".into(),
-            ));
-        };
-        let [valid_len] = el else {
-            return Err(SttError::InferenceFailed(
-                "invalid ONNX encoder length tensor".into(),
-            ));
-        };
-        let s1 = s1 as usize;
-        let s2 = s2 as usize;
-        let valid_len = usize::try_from(*valid_len)
-            .map_err(|_| SttError::InferenceFailed("invalid ONNX encoder length".into()))?;
-
-        let (frames, data) = if s1 == ENCODER_HIDDEN_SIZE {
-            // [1, 1024, T] -> transpose to [T, 1024]
-            let frames = valid_len.min(s2);
-            let mut out = vec![0.0f32; frames * ENCODER_HIDDEN_SIZE];
-            for t in 0..frames {
-                for h in 0..ENCODER_HIDDEN_SIZE {
-                    out[t * ENCODER_HIDDEN_SIZE + h] = ed[h * s2 + t];
-                }
-            }
-            (frames, out)
-        } else if s2 == ENCODER_HIDDEN_SIZE {
-            let frames = valid_len.min(s1);
-            (frames, ed[..frames * ENCODER_HIDDEN_SIZE].to_vec())
-        } else {
-            return Err(SttError::InferenceFailed(format!(
-                "unexpected ort encoder shape [1, {s1}, {s2}]"
-            )));
-        };
-
-        Ok(EncodedFrames {
-            data,
-            valid_frames: frames,
-            hidden_size: ENCODER_HIDDEN_SIZE,
-        })
-    }
-}
-
-impl TdtRunner for OrtRunner<'_> {
-    fn run_actual_encoder(
-        &self,
-        padded_audio: &[f32],
-        declared_audio_len: usize,
-        cancel: &AtomicBool,
-    ) -> Result<EncodedFrames, SttError> {
-        self.encode_mel(
-            padded_audio,
-            declared_audio_len,
-            false,
-            self.crop_actual_mel,
-            cancel,
-        )
-    }
-
-    fn run_encoder(
-        &self,
-        padded_audio: &[f32],
-        declared_audio_len: usize,
-        encoder_full_mel: bool,
-        cancel: &AtomicBool,
-    ) -> Result<EncodedFrames, SttError> {
-        self.encode_mel(
-            padded_audio,
-            declared_audio_len,
-            encoder_full_mel,
-            false,
-            cancel,
-        )
-    }
-
-    fn run_decoder(
-        &self,
-        target_token: i32,
-        state: &mut TdtLstmState,
-    ) -> Result<Vec<f32>, SttError> {
-        let targets = Tensor::from_array(([1usize, 1], vec![target_token]))
-            .map_err(|e| SttError::InferenceFailed(format!("targets: {e}")))?;
-        let target_len = Tensor::from_array(([1usize], vec![1i32]))
-            .map_err(|e| SttError::InferenceFailed(format!("target_len: {e}")))?;
-        let h_in = Tensor::from_array(([DECODER_LAYERS, 1, DECODER_HIDDEN_SIZE], state.h.clone()))
-            .map_err(|e| SttError::InferenceFailed(format!("h_in: {e}")))?;
-        let c_in = Tensor::from_array(([DECODER_LAYERS, 1, DECODER_HIDDEN_SIZE], state.c.clone()))
-            .map_err(|e| SttError::InferenceFailed(format!("c_in: {e}")))?;
-
-        let mut dec = self.models.decoder.lock();
-        let outputs = dec
-            .run(ort::inputs![
-                "targets" => targets,
-                "target_length" => target_len,
-                "states.1" => h_in,
-                "onnx::Slice_3" => c_in,
-            ])
-            .map_err(|e| SttError::InferenceFailed(format!("ort decoder: {e}")))?;
-        require_outputs(&outputs, 4, "decoder")?;
-
-        let (_, proj) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| SttError::InferenceFailed(format!("dec proj: {e}")))?;
-        let (_, h_out) = outputs[2]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| SttError::InferenceFailed(format!("h_out: {e}")))?;
-        let (_, c_out) = outputs[3]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| SttError::InferenceFailed(format!("c_out: {e}")))?;
-
-        if proj.len() != DECODER_HIDDEN_SIZE
-            || h_out.len() != state.h.len()
-            || c_out.len() != state.c.len()
-        {
-            return Err(SttError::InferenceFailed(
-                "invalid ONNX decoder output dimensions".into(),
-            ));
-        }
-        state.h.copy_from_slice(h_out);
-        state.c.copy_from_slice(c_out);
-        Ok(proj.to_vec())
-    }
-
-    fn run_joint(
-        &self,
-        encoder_frame: &[f32],
-        decoder_proj: &[f32],
-    ) -> Result<JointDecision, SttError> {
-        let enc_t = Tensor::from_array(([1usize, ENCODER_HIDDEN_SIZE, 1], encoder_frame.to_vec()))
-            .map_err(|e| SttError::InferenceFailed(format!("enc_step: {e}")))?;
-        let dec_t = Tensor::from_array(([1usize, DECODER_HIDDEN_SIZE, 1], decoder_proj.to_vec()))
-            .map_err(|e| SttError::InferenceFailed(format!("dec_step: {e}")))?;
-
-        let mut joint = self.models.joint.lock();
-        let outputs = joint
-            .run(ort::inputs![
-                "encoder_outputs" => enc_t,
-                "decoder_outputs" => dec_t,
-            ])
-            .map_err(|e| SttError::InferenceFailed(format!("ort joint: {e}")))?;
-        require_outputs(&outputs, 1, "joint")?;
-
-        let (_, logits) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| SttError::InferenceFailed(format!("joint logits: {e}")))?;
-
-        // Standard Parakeet TDT ONNX joint outputs [vocab + blank (8193) + 5 duration logits].
-        let vocab_plus_blank = 8193usize;
-        if logits.len() != vocab_plus_blank + 5 {
-            return Err(SttError::InferenceFailed(format!(
-                "invalid joint logits count: {}",
-                logits.len()
-            )));
-        }
-        let token_logits = &logits[..vocab_plus_blank];
-        let dur_logits = &logits[vocab_plus_blank..vocab_plus_blank + 5];
-
-        let (best_tok, best_tok_logit) = argmax(token_logits);
-        let max_l = best_tok_logit;
-        let sum_exp: f32 = token_logits.iter().map(|&x| (x - max_l).exp()).sum();
-        let prob = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-        let (best_dur, _) = argmax(dur_logits);
-
-        Ok(JointDecision {
-            token_id: best_tok as i32,
-            token_prob: prob,
-            duration_bin: best_dur as i32,
-        })
-    }
-}
-
-fn require_outputs(
-    outputs: &SessionOutputs<'_>,
-    expected: usize,
-    stage: &str,
-) -> Result<(), SttError> {
-    if outputs.len() == expected {
-        Ok(())
-    } else {
-        Err(SttError::InferenceFailed(format!(
-            "ONNX {stage} returned {} outputs, expected {expected}",
-            outputs.len()
-        )))
-    }
-}
-
-fn argmax(slice: &[f32]) -> (usize, f32) {
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &v) in slice.iter().enumerate() {
-        if v > best_val {
-            best_val = v;
-            best_idx = i;
-        }
-    }
-    (best_idx, best_val)
 }
 
 #[cfg(test)]
@@ -639,23 +323,6 @@ mod tests {
         assert!(MelCrop::AllInitialPasses.applies_to(SpeechDecodeIntent::Final));
         assert!(MelCrop::PartialOnly.applies_to(SpeechDecodeIntent::Partial));
         assert!(!MelCrop::PartialOnly.applies_to(SpeechDecodeIntent::Final));
-    }
-
-    #[test]
-    fn mel_crop_preserves_each_row_prefix_without_reordering() {
-        let mel = [1.0, 2.0, -0.0, 0.0, 3.0, -4.0, 0.0, 0.0];
-        assert_eq!(
-            crop_zero_mel_padding(&mel, 2, 4, 2).unwrap(),
-            [1.0, 2.0, 3.0, -4.0]
-        );
-    }
-
-    #[test]
-    fn mel_crop_rejects_inconsistent_shape_or_nonzero_padding() {
-        assert!(crop_zero_mel_padding(&[1.0, 0.0, 2.0], 2, 2, 1).is_err());
-        assert!(crop_zero_mel_padding(&[1.0, 0.0, 2.0, 3.0], 2, 2, 1).is_err());
-        assert!(crop_zero_mel_padding(&[1.0, 0.0], 1, 2, 0).is_err());
-        assert!(crop_zero_mel_padding(&[1.0, 0.0], 1, 2, 2).is_err());
     }
 
     #[test]

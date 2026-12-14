@@ -1,4 +1,4 @@
-use crate::run::Message;
+use crate::Message;
 use freely_desktop::local_speech::{ResolvedLocalSpeech, WHISPER_ENGINE_LINKED};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::{ModelInstallError, ModelInstallProgress, ModelInstaller};

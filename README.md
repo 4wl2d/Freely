@@ -29,14 +29,18 @@ See the [Desktop privacy and permission details](docs/privacy-and-permissions.md
 
 ## Development and evidence
 
-The Rust workspace also builds Windows x64 and ARM64 clients. The Windows installers are for testing. The macOS release process is separate.
+The workspace builds a macOS app bundle and Windows x64 and ARM64 clients.
+The Windows installers are for testing. Start with the [contributor guide](CONTRIBUTING.md)
+or follow [one meeting through the code](docs/architecture.md).
 
-- [Build and test the Rust workspace](CONTRIBUTING.md)
-- [Desktop processes, audio and session ownership](docs/architecture.md)
-- [Windows build and native verification](docs/freely-1.0-windows-release.md)
+- [Run a focused test and choose a module](CONTRIBUTING.md#find-the-right-code)
+- [Build locally on Windows](script/windows/README.md)
+- [Understand CI and troubleshooting](docs/ci.md)
+- [Debug a session](docs/debugging.md)
 - [Build, sign and verify the macOS package](docs/freely-1.0.0-release.md)
+- [Verify a Windows installer](docs/freely-1.0-windows-release.md)
 - [Migration parity and open acceptance checks](docs/freely-1.0.0-parity.md)
-- [Benchmarks and their limits](docs/benchmarks.md)
+- [Run benchmarks and interpret results](Benchmarks/STT/README.md)
 - [Project history and the earlier macOS preview](docs/history.md)
 
 Model weights and corpus audio are downloaded separately. The project code is available under the [Apache License 2.0](LICENSE). Dependencies, model weights and benchmark data keep their own licenses and attribution. [Third-party notices](THIRD_PARTY_NOTICES.md)

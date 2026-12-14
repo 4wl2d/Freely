@@ -239,7 +239,7 @@ fn print_window_pixel(window: HWND) -> Option<u32> {
 fn read_pixel(dc: HDC, point: POINT) -> Option<u32> {
     let color = unsafe { GetPixel(dc, point.x, point.y) }.0;
     (color != CLR_INVALID)
-        .then(|| ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff))
+        .then_some(((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff))
 }
 
 fn color_matches(actual: Option<u32>, expected: u32) -> bool {

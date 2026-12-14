@@ -1,4 +1,5 @@
 use super::{CompatibleChatError, CompatibleChatProvider, NamedChatProfile};
+use crate::http::fixture::{accept_json, listen, respond, send_json, send_sse};
 use crate::{
     CustomAnswerBilling, CustomAnswerConnection, InMemoryCredentialStore, LlmError, LlmEvent,
     LlmEventStream, LlmIncompleteReason, LlmProviding, LlmRequest, LlmUsage, SharedRequestBudget,
@@ -9,7 +10,7 @@ use freely_storage::{
 use serde_json::{json, Value};
 use std::{future::Future, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream},
 };
 
@@ -28,10 +29,6 @@ async fn within(fixture: impl Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(5), fixture)
         .await
         .expect("compatible chat HTTP fixture timed out");
-}
-
-async fn listen() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
 fn connect(listener: &TcpListener, profile: NamedChatProfile) -> CompatibleChatProvider {
@@ -61,69 +58,12 @@ async fn accept_auth(
     path: &str,
     expected_auth: Option<&str>,
 ) -> (TcpStream, Value) {
-    let (mut socket, _) = listener.accept().await.unwrap();
-    let request_line = format!("{method} {path} HTTP/1.1");
-    let mut request = Vec::new();
-    let mut buffer = [0; 1024];
-    loop {
-        let count = socket.read(&mut buffer).await.unwrap();
-        assert!(count > 0 && request.len() + count <= 8192);
-        request.extend_from_slice(&buffer[..count]);
-        let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = std::str::from_utf8(&request[..end]).unwrap();
-        assert_eq!(headers.lines().next(), Some(request_line.as_str()));
-        let header = |name: &str| {
-            headers.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case(name).then(|| value.trim())
-            })
-        };
-        assert_eq!(header("authorization"), expected_auth);
-        let start = end + 4;
-        let length = header("content-length").map_or(0, |value| value.parse::<usize>().unwrap());
-        assert!(length <= 8192);
-        if request.len() >= start + length {
-            let body = if length == 0 {
-                Value::Null
-            } else {
-                serde_json::from_slice(&request[start..start + length]).unwrap()
-            };
-            return (socket, body);
-        }
-    }
-}
-
-async fn respond(socket: &mut TcpStream, status: u16, headers: &str, body: &str, length: usize) {
-    let header = format!(
-        "HTTP/1.1 {status} fixture\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n",
-    );
-    socket.write_all(header.as_bytes()).await.unwrap();
-    socket.write_all(body.as_bytes()).await.unwrap();
-}
-
-async fn send_json(socket: &mut TcpStream, data: Value) {
-    let body = data.to_string();
-    respond(
-        socket,
-        200,
-        "Content-Type: application/json\r\n",
-        &body,
-        body.len(),
+    accept_json(
+        listener,
+        &format!("{method} {path} HTTP/1.1"),
+        expected_auth,
     )
-    .await;
-}
-
-async fn send_sse(socket: &mut TcpStream, body: &str, length: usize) {
-    respond(
-        socket,
-        200,
-        "Content-Type: text/event-stream\r\n",
-        body,
-        length,
-    )
-    .await;
+    .await
 }
 
 fn frame(value: Value) -> String {

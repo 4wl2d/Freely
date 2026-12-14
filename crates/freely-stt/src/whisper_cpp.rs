@@ -1,4 +1,4 @@
-use crate::whisper_models::WhisperModel;
+use crate::whisper_models::{WhisperModel, WHISPER_MAX_MODEL_SAMPLES};
 use crate::{
     ModelInstallError, ModelInstaller, ModelManifest, SpeechDecodeIntent, SpeechEngine,
     SpeechHypothesis, SttError,
@@ -9,8 +9,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
-
-const MAXIMUM_WINDOW_SAMPLES: usize = 30 * 16_000;
 
 /// Windowed CPU inference over one checked, multilingual whisper.cpp model.
 pub struct WhisperCppEngine {
@@ -105,7 +103,7 @@ impl SpeechEngine for WhisperCppEngine {
     ) -> Result<SpeechHypothesis, SttError> {
         check_cancel(cancel)?;
         if samples.is_empty()
-            || samples.len() > MAXIMUM_WINDOW_SAMPLES
+            || samples.len() > WHISPER_MAX_MODEL_SAMPLES
             || samples.iter().any(|sample| !sample.is_finite())
         {
             return Err(SttError::InvalidWindow(

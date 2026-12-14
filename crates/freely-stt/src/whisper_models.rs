@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 
 const BUNDLED_INDEX: &[u8] = include_bytes!("../models/whisper-cpu.json");
 
+/// The worker and the engine admit the same 30-second Whisper window.
+pub const WHISPER_MAX_MODEL_SAMPLES: usize = 30 * crate::LOCAL_SAMPLE_RATE;
+
 /// Native release targets for the same GGML model files.
 pub const WHISPER_RELEASE_TARGETS: [&str; 3] = [
     "aarch64-apple-darwin",

@@ -1,17 +1,25 @@
-use crate::desktop_settings::{WINDOWS_PANEL_POSITION_FILE, WINDOWS_PANEL_POSITION_STAGING};
-use crate::PreferencesError;
-use sha2::{Digest, Sha256};
-use std::ffi::OsString;
-use std::fs;
-#[cfg(not(target_os = "macos"))]
-use std::fs::Metadata;
-use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
-use uuid::Uuid;
+//! Clear only Desktop-owned files while preserving user exports and locks.
+//! Validation and removal use the same plan. The caller holds the process
+//! lease across both steps, including any platform-specific credential cleanup.
 
+mod filesystem;
 #[cfg(target_os = "macos")]
-#[path = "desktop_data_cleanup_macos.rs"]
 mod macos;
+#[cfg(test)]
+mod tests;
+
+use crate::desktop_settings::{
+    SETTINGS_FILE, SETTINGS_STAGING_FILE, WINDOWS_PANEL_POSITION_FILE,
+    WINDOWS_PANEL_POSITION_STAGING,
+};
+use crate::PreferencesError;
+use filesystem::CleanupRoot;
+use sha2::{Digest, Sha256};
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub const GROK_RUN_PROFILE_HEADER: &str = "---\nname: freely\ndescription: Freely meeting answers\npromptMode: full\nagentsMd: false\ndiscoverSkills: false\n---\n\n";
 pub const MAC_GROK_MANAGED_WORKSPACES_DIRECTORY: &str = ".freely-managed-v1";
@@ -26,9 +34,9 @@ const PARAKEET_VOCAB_SHA256: [u8; 32] = [
 ];
 
 const ROOT_FILES: &[&str] = &[
-    "settings.json",
-    ".settings.json.tmp",
-    "display-share.json",
+    SETTINGS_FILE,
+    SETTINGS_STAGING_FILE,
+    crate::display_share::STATE_FILE,
     "display-share-control-v1",
     WINDOWS_PANEL_POSITION_FILE,
     WINDOWS_PANEL_POSITION_STAGING,
@@ -146,154 +154,6 @@ struct Entry {
 }
 
 type CleanupPlan = Vec<(PathBuf, Entry)>;
-
-fn cleanup_parent(root: &Path) -> Result<&Path, PreferencesError> {
-    let parent = root.parent().ok_or(PreferencesError::StorageUnavailable)?;
-    if !root.is_absolute()
-        || root
-            .components()
-            .any(|component| component == Component::ParentDir)
-        || root.file_name().and_then(|name| name.to_str()) != Some("Desktop")
-        || parent.file_name().and_then(|name| name.to_str()) != Some("Freely")
-    {
-        return Err(PreferencesError::StorageUnavailable);
-    }
-    Ok(parent)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn parents_present(root: &Path, path: &Path) -> Result<bool, PreferencesError> {
-    let relative = path
-        .strip_prefix(root)
-        .ok()
-        .and_then(Path::parent)
-        .ok_or(PreferencesError::StorageUnavailable)?;
-    let mut directory = root.to_path_buf();
-    for component in relative.components() {
-        directory.push(component.as_os_str());
-        if !is_directory(path_metadata(&directory)?)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-struct CleanupRoot<'a> {
-    path: &'a Path,
-    #[cfg(target_os = "macos")]
-    anchored: macos::Root,
-}
-
-impl<'a> CleanupRoot<'a> {
-    fn open(path: &'a Path) -> Result<Option<Self>, PreferencesError> {
-        let parent = cleanup_parent(path)?;
-        #[cfg(target_os = "macos")]
-        {
-            Ok(macos::Root::open(parent)
-                .map_err(|_| PreferencesError::StorageUnavailable)?
-                .map(|anchored| Self { path, anchored }))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let present =
-                is_directory(path_metadata(parent)?)? && is_directory(path_metadata(path)?)?;
-            Ok(present.then_some(Self { path }))
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn relative<'p>(&self, path: &'p Path) -> Result<&'p Path, PreferencesError> {
-        path.strip_prefix(self.path)
-            .map_err(|_| PreferencesError::StorageUnavailable)
-    }
-
-    fn metadata(&self, path: &Path) -> Result<Option<Entry>, PreferencesError> {
-        #[cfg(target_os = "macos")]
-        {
-            self.anchored
-                .metadata(self.relative(path)?)
-                .map_err(|_| PreferencesError::StorageUnavailable)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            path_metadata(path)
-        }
-    }
-
-    fn is_directory(&self, path: &Path) -> Result<bool, PreferencesError> {
-        is_directory(self.metadata(path)?)
-    }
-
-    fn read_names(&self, path: &Path) -> Result<Vec<OsString>, PreferencesError> {
-        #[cfg(target_os = "macos")]
-        {
-            self.anchored
-                .read_names(self.relative(path)?)
-                .map_err(|_| PreferencesError::StorageUnavailable)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            fs::read_dir(path)
-                .map_err(|_| PreferencesError::StorageUnavailable)?
-                .map(|entry| {
-                    entry
-                        .map(|entry| entry.file_name())
-                        .map_err(|_| PreferencesError::StorageUnavailable)
-                })
-                .collect()
-        }
-    }
-
-    fn read_prefix(
-        &self,
-        path: &Path,
-        entry: Entry,
-        limit: usize,
-    ) -> Result<Vec<u8>, PreferencesError> {
-        #[cfg(target_os = "macos")]
-        let file = self.anchored.open_file(self.relative(path)?, entry);
-        #[cfg(not(target_os = "macos"))]
-        let file = {
-            let _ = entry;
-            fs::File::open(path)
-        };
-        let mut bytes = Vec::new();
-        file.and_then(|file| file.take(limit as u64).read_to_end(&mut bytes))
-            .map_err(|_| PreferencesError::StorageUnavailable)?;
-        Ok(bytes)
-    }
-
-    fn remove(&self, path: &Path, entry: Entry) -> Result<(), PreferencesError> {
-        #[cfg(target_os = "macos")]
-        let result = self.anchored.remove(self.relative(path)?, entry);
-        #[cfg(not(target_os = "macos"))]
-        let result = {
-            let parent = cleanup_parent(self.path)?;
-            if !is_directory(path_metadata(parent)?)?
-                || !is_directory(path_metadata(self.path)?)?
-                || !parents_present(self.path, path)?
-            {
-                return Ok(());
-            }
-            match entry.kind {
-                EntryKind::File => fs::remove_file(path),
-                EntryKind::Directory => fs::remove_dir(path),
-            }
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error)
-                if entry.kind == EntryKind::Directory
-                    && error.kind() == io::ErrorKind::DirectoryNotEmpty =>
-            {
-                // A child export is kept in place with its original ancestors.
-                Ok(())
-            }
-            Err(_) => Err(PreferencesError::StorageUnavailable),
-        }
-    }
-}
 
 fn cleanup_plan(
     filesystem: &CleanupRoot<'_>,
@@ -420,28 +280,6 @@ fn canonical_uuid(text: &str) -> Option<Uuid> {
         .filter(|id| !id.is_nil() && id.hyphenated().to_string() == text)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn path_metadata(path: &Path) -> Result<Option<Entry>, PreferencesError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(Entry {
-            kind: entry_kind(&metadata)?,
-            len: metadata.len(),
-        })),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(PreferencesError::StorageUnavailable),
-    }
-}
-
-fn is_directory(entry: Option<Entry>) -> Result<bool, PreferencesError> {
-    let Some(entry) = entry else {
-        return Ok(false);
-    };
-    if entry.kind != EntryKind::Directory {
-        return Err(PreferencesError::StorageUnavailable);
-    }
-    Ok(true)
-}
-
 fn add_file(
     filesystem: &CleanupRoot<'_>,
     plan: &mut CleanupPlan,
@@ -454,23 +292,6 @@ fn add_file(
         plan.push((path, entry));
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn entry_kind(metadata: &Metadata) -> Result<EntryKind, PreferencesError> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & REPARSE_POINT != 0 {
-            return Err(PreferencesError::StorageUnavailable);
-        }
-    }
-    match metadata.file_type() {
-        kind if kind.is_file() => Ok(EntryKind::File),
-        kind if kind.is_dir() => Ok(EntryKind::Directory),
-        _ => Err(PreferencesError::StorageUnavailable),
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -548,226 +369,5 @@ fn is_saved_export(
             Ok(digest != PARAKEET_VOCAB_SHA256)
         }
         _ => Ok(true),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_fixture(path: &Path) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"synthetic").unwrap();
-    }
-
-    #[test]
-    fn cleanup_keeps_platform_grok_paths_excluded_after_validation() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("Freely/Desktop");
-        let excluded = Uuid::new_v4();
-        let run = root.join("GrokRuns").join(excluded.to_string());
-        let legacy = root.join("GrokRuns").join(Uuid::new_v4().to_string());
-        let cache = run.join("work/cache");
-        let legacy_cache = legacy.join("work/cache");
-        write_fixture(&cache);
-        write_fixture(&legacy_cache);
-        validate_desktop_cleanup_files_excluding_grok_runs(&root, &[excluded]).unwrap();
-
-        fs::rename(&run, directory.path().join("original")).unwrap();
-        fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        fs::write(&cache, b"replacement").unwrap();
-        clear_desktop_files_excluding_grok_runs(&root, &[excluded]).unwrap();
-        assert_eq!(fs::read(&cache).unwrap(), b"replacement");
-        assert!(!legacy_cache.exists());
-    }
-
-    #[test]
-    fn export_rejects_installer_and_cli_workspaces_but_keeps_other_folders_available() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Freely/Desktop");
-        for managed in [
-            "Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
-            "Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1",
-            "GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work",
-            "GrokRuns/.freely-managed-v1/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work",
-            "GrokGroupReceipts",
-            "GrokGroupReceipts/QuarantineV2/36d93a35-0789-4ce7-aeae-655dd68b6ec6",
-        ] {
-            let managed = root.join(managed);
-            fs::create_dir_all(&managed).unwrap();
-            assert!(export_destination_is_managed(&root, &managed.join("meeting.md")).unwrap());
-        }
-        let other = root.join("Models/User reports");
-        fs::create_dir_all(&other).unwrap();
-        assert!(!export_destination_is_managed(&root, &other.join("meeting.md")).unwrap());
-        assert!(!export_destination_is_managed(&root, &dir.path().join("meeting.txt")).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn export_rejects_a_link_into_a_managed_model_installation() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Freely/Desktop");
-        let model = root.join("Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6");
-        let written = model.join("meeting.txt");
-        write_fixture(&written);
-        let directory_link = dir.path().join("model-folder");
-        let file_link = dir.path().join("meeting.txt");
-        symlink(&model, &directory_link).unwrap();
-        symlink(&written, &file_link).unwrap();
-        assert!(export_destination_is_managed(&root, &directory_link.join("new.txt")).unwrap());
-        assert!(export_destination_is_managed(&root, &file_link).unwrap());
-    }
-
-    #[test]
-    fn clears_owned_files_without_parsing_settings_and_preserves_other_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Freely/Desktop");
-        let owned = [
-            "settings.json",
-            ".settings.json.tmp",
-            "Shell/shell-state.json",
-            "Shell/shell-state.tmp",
-            "Models/active-model",
-            "Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1/model",
-            "Models/.download-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/part",
-            "Models/.install-36d93a35-0789-4ce7-aeae-655dd68b6ec6/part",
-            "Models/.previous-nemo128-onnx-8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce/model",
-            "GrokBuildAccount/auth.json",
-            "GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6/work/cache",
-            "ChatGptPlan/36d93a35-0789-4ce7-aeae-655dd68b6ec6.dpapi",
-            "ChatGptPlan/36d93a35-0789-4ce7-aeae-655dd68b6ec6.staging",
-            "display-share.json",
-            "display-share-control-v1",
-            WINDOWS_PANEL_POSITION_FILE,
-            WINDOWS_PANEL_POSITION_STAGING,
-            ".display-share-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
-            ".display-share-control-v1-0123456789abcdef0123456789abcdef.tmp",
-        ];
-        for path in owned {
-            write_fixture(&root.join(path));
-        }
-        let preserved = [
-            root.join("export.md"),
-            root.join("Shell/export.md"),
-            root.join("GrokBuildAccount/export.md"),
-            root.join("GrokRuns/other/export.md"),
-            root.join("ChatGptPlan/export.dpapi"),
-            root.join("ChatGptPlan/36d93a35-0789-4ce7-aeae-655dd68b6ec6.lock"),
-            root.join("Models/.install.lock"),
-            root.join("Models/export.md"),
-            root.join("Models/unknown/model"),
-            root.join(".settings.lock"),
-            root.join("display-share-owner.lock"),
-            root.join(".display-share-unrelated"),
-            dir.path().join("Freely/preferences.json"),
-            dir.path().join("Freely/Models/legacy"),
-            dir.path().join("MeetingCopilot/preferences.json"),
-            dir.path().join("Downloads/meeting.md"),
-        ];
-        for path in &preserved {
-            write_fixture(path);
-        }
-
-        validate_desktop_cleanup_root(&root).unwrap();
-        validate_desktop_cleanup_files(&root).unwrap();
-        clear_desktop_files(&root).unwrap();
-        clear_desktop_files(&root).unwrap();
-
-        for path in owned {
-            assert!(!root.join(path).exists(), "{path}");
-        }
-        for path in preserved {
-            assert_eq!(fs::read(path).unwrap(), b"synthetic");
-        }
-    }
-
-    #[test]
-    fn keeps_nested_meeting_exports_in_place_and_removes_private_grok_scratch() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Freely/Desktop");
-        let model = root.join("Models/whisper-base-q5_1-5359861c739e955e79d9a303bcbc70fb988958b1");
-        let run = root.join("GrokRuns/36d93a35-0789-4ce7-aeae-655dd68b6ec6");
-        let other_run = root.join("GrokRuns/c9d319eb-e42b-432e-bad9-ffb747f954ba");
-        let owned_request = other_run.join("27cef73a-3635-45b4-85e5-1349b9b84222");
-
-        let exports = [
-            model.join("nested/Transcript.TXT"),
-            model.join("tokens.txt"),
-            run.join("work/summary.MD"),
-            run.join("work/nested/freely.md"),
-            other_run.join("freely.md"),
-            owned_request.join("work/summary.md"),
-        ];
-        for path in &exports {
-            write_fixture(path);
-        }
-        let same_size_token_export = vec![b'x'; PARAKEET_VOCAB_BYTES];
-        fs::write(model.join("tokens.txt"), &same_size_token_export).unwrap();
-
-        let owned = [
-            model.join("model.bin"),
-            model.join("unused/metadata.json"),
-            run.join("home/config.toml"),
-            run.join("prompt.json"),
-            run.join("freely.md"),
-            owned_request.join("freely.md"),
-        ];
-        for path in &owned {
-            write_fixture(path);
-        }
-        for directory in [&run, &owned_request] {
-            fs::write(
-                directory.join("freely.md"),
-                format!("{GROK_RUN_PROFILE_HEADER}private scratch"),
-            )
-            .unwrap();
-        }
-
-        clear_desktop_files(&root).unwrap();
-        clear_desktop_files(&root).unwrap();
-
-        for path in exports {
-            let data = fs::read(&path).unwrap();
-            let expected: &[u8] = if path.ends_with("tokens.txt") {
-                &same_size_token_export
-            } else {
-                b"synthetic"
-            };
-            assert_eq!(data, expected, "{}", path.display());
-        }
-        for path in owned {
-            assert!(!path.exists(), "{}", path.display());
-        }
-        assert!(!model.join("unused").exists());
-        assert!(!run.join("home").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_linked_root_or_owned_tree_without_deleting_any_files() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Freely/Desktop");
-        let external = dir.path().join("external");
-        write_fixture(&external.join("settings.json"));
-        fs::create_dir_all(root.parent().unwrap()).unwrap();
-        symlink(&external, &root).unwrap();
-        assert!(validate_desktop_cleanup_root(&root).is_err());
-        assert!(clear_desktop_files(&root).is_err());
-
-        fs::remove_file(&root).unwrap();
-        write_fixture(&root.join("settings.json"));
-        let model =
-            root.join("Models/parakeet-tdt-v3-int8-7dd20fe6b1797d35f5e3307e8b1732d9a178edfe");
-        fs::create_dir_all(&model).unwrap();
-        symlink(&external, model.join("linked")).unwrap();
-        assert!(validate_desktop_cleanup_files(&root).is_err());
-        assert!(clear_desktop_files(&root).is_err());
-        assert!(root.join("settings.json").exists());
-        assert!(external.join("settings.json").exists());
     }
 }

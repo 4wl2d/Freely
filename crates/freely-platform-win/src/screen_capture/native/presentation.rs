@@ -1,6 +1,6 @@
 use super::{
     copy_frame, create_device, graphics_capture_supported, native_error, screen_size, Apartment,
-    CapturePool, CANCEL_POLL, CAPTURE_ADMISSION, FRAME_TIMEOUT,
+    CaptureItem, CapturePool, CANCEL_POLL, CAPTURE_ADMISSION, FRAME_TIMEOUT,
 };
 use crate::screen_capture::{PresentationUpdate, ScreenCaptureError};
 use parking_lot::Mutex;
@@ -8,10 +8,9 @@ use std::ffi::c_void;
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use windows::core::{factory, IInspectable, BOOL};
-use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, GraphicsCaptureItem};
-use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM};
+use windows::core::{factory, BOOL};
+use windows::Graphics::Capture::GraphicsCaptureItem;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -184,25 +183,6 @@ impl Drop for CaptureWorker {
     }
 }
 
-struct CaptureItem {
-    item: GraphicsCaptureItem,
-    closed: i64,
-}
-
-impl Drop for CaptureItem {
-    fn drop(&mut self) {
-        let _ = self.item.RemoveClosed(self.closed);
-    }
-}
-
-struct Frame(Direct3D11CaptureFrame);
-
-impl Drop for Frame {
-    fn drop(&mut self) {
-        let _ = self.0.Close();
-    }
-}
-
 fn stream(
     identity: WindowIdentity,
     slot: &Arc<Mutex<PresentationUpdate>>,
@@ -217,14 +197,11 @@ fn stream(
     let item: GraphicsCaptureItem =
         unsafe { interop.CreateForWindow(identity.hwnd()) }.map_err(native_error)?;
     let closed_slot = slot.clone();
-    let closed = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+    let source = CaptureItem::observe(item, move || {
         closed_slot
             .lock()
             .lose(ScreenCaptureError::SourceUnavailable);
-        Ok(())
-    });
-    let closed = item.Closed(&closed).map_err(native_error)?;
-    let source = CaptureItem { item, closed };
+    })?;
     check_source(identity, slot)?;
 
     let mut size = source.item.Size().map_err(native_error)?;
@@ -254,11 +231,8 @@ fn stream(
             }
         }
         check_active(slot)?;
-        let frame = match pool.pool.TryGetNextFrame() {
-            Ok(frame) => Frame(frame),
-            // A queued notification can outlive its frame, especially after Recreate.
-            Err(error) if error.code() == E_POINTER => continue,
-            Err(error) => return Err(native_error(error)),
+        let Some(frame) = pool.try_frame()? else {
+            continue;
         };
         let content = frame.0.ContentSize().map_err(native_error)?;
         if content.Width != size.Width || content.Height != size.Height {

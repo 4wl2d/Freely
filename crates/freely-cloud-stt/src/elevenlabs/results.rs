@@ -1,6 +1,7 @@
 use super::SAMPLE_RATE;
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::Deserialize;
 use std::{collections::VecDeque, ops::Range, time::Duration};
@@ -8,7 +9,6 @@ use tokio::time::Instant;
 
 const TIMESTAMP_WAIT: Duration = Duration::from_millis(1_500);
 const MAX_WAITING_COMMITS: usize = 8;
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const CURSOR_TOLERANCE_SECONDS: f64 = 0.25;
 
 #[derive(Deserialize)]
@@ -252,44 +252,29 @@ impl Results {
         if end <= 0.0 || !end_time.is_finite() {
             return Err(CloudSpeechError::Protocol);
         }
-        let (id, sequence, revision, start_time) = if let Some(previous) = self.partial.take() {
-            (
-                previous.id,
-                previous.sequence,
-                previous.revision + 1,
-                previous.start_time,
-            )
-        } else {
-            let sequence = *next_sequence;
-            *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-            let start = self
-                .approximate_start
-                .min((end - 1.0 / f64::from(SAMPLE_RATE)).max(0.0));
-            (SegmentId::new(), sequence, 1, self.origin + start)
-        };
-        Ok(TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
+        let previous = self.partial.take();
+        let start_time = previous.as_ref().map_or_else(
+            || {
+                self.origin
+                    + self
+                        .approximate_start
+                        .min((end - 1.0 / f64::from(SAMPLE_RATE)).max(0.0))
+            },
+            |partial| partial.start_time,
+        );
+        transcript::segment(
+            self.source,
+            previous.as_ref(),
+            next_sequence,
+            start_time..end_time,
             text,
-            confidence: None,
+            None,
             finality,
-            revision,
-        })
+        )
     }
 
     fn retract(&mut self) -> Option<TranscriptEvent> {
-        let segment = self.partial.take()?;
-        Some(TranscriptEvent::Retract {
-            id: segment.id,
-            source: segment.source,
-            stream_epoch: segment.stream_epoch,
-            revision: segment.revision + 1,
-            sequence: Some(segment.sequence),
-        })
+        self.partial.take().as_ref().map(transcript::retraction)
     }
 }
 

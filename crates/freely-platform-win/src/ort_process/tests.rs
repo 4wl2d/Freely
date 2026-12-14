@@ -1,7 +1,16 @@
-use super::*;
+use super::bridge::{decode, wait_ready, PipeBridge};
+use super::protocol::serve;
+use super::{transport_reason, WorkerReason, DECODE_TIMEOUT, WHISPER_MAX_MODEL_SAMPLES};
+use freely_stt::tdt::MAX_MODEL_SAMPLES;
+use freely_stt::worker_protocol::{decode_transport_error, WorkerDeadlineElapsed};
+use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
+use std::io;
 use std::io::pipe;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 struct TestEngine {
     loading: Arc<AtomicBool>,
@@ -129,7 +138,7 @@ fn closed_reply_pipe_is_a_recoverable_worker_disconnect() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     assert!(matches!(
-        decode_transport_error(error, false, false),
+        decode_transport_error(&error, false, false),
         SttError::WorkerDisconnected
     ));
     assert!(bridge.join());
@@ -143,7 +152,7 @@ fn unconfirmed_deadline_and_corrupt_reply_are_fatal() {
     );
     assert!(matches!(
         decode_transport_error(
-            io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
+            &io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
             false,
             false,
         ),
@@ -151,13 +160,13 @@ fn unconfirmed_deadline_and_corrupt_reply_are_fatal() {
     ));
     for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
         assert!(matches!(
-            decode_transport_error(kind.into(), false, true),
+            decode_transport_error(&kind.into(), false, true),
             SttError::InferenceFailed(_)
         ));
     }
     assert!(matches!(
         decode_transport_error(
-            io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
+            &io::Error::new(io::ErrorKind::TimedOut, WorkerDeadlineElapsed),
             true,
             true,
         ),
@@ -185,7 +194,7 @@ fn an_elapsed_local_decode_is_recoverable_after_confirmed_worker_cleanup() {
     drop(reply_write);
     assert!(bridge.join());
     assert!(matches!(
-        decode_transport_error(error, false, true),
+        decode_transport_error(&error, false, true),
         SttError::WorkerTimedOut
     ));
 }

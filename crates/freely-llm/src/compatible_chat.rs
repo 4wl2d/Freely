@@ -1,21 +1,18 @@
 //! Chat Completions connections with a fixed named or explicitly selected base.
 use crate::chat_completions::{self, ChatError, ChatWire, CompatibleModels, NamedChatProfile};
-use crate::credentials::CredentialStoring;
-use crate::jobs::RequestJobs;
-use crate::responses_http::load_api_key;
+use crate::credentials::{load_api_key, CredentialStoring, SecretString};
+use crate::jobs::{RequestJobs, RequestOutput};
 use crate::types::{
     LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
 };
-use freely_storage::{valid_local_model_id, ApiAnswerProvider};
+use freely_storage::{valid_model_id, ApiAnswerProvider};
 use reqwest::Method;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
-use tokio::time::timeout;
 use url::Url;
 
 #[cfg(test)]
@@ -106,14 +103,20 @@ fn connection_failure(profile: Option<NamedChatProfile>, error: CompatibleChatEr
 }
 
 impl NamedChatProfile {
-    fn failure(self, error: CompatibleChatError) -> LlmError {
-        let provider = match self {
+    fn provider(self) -> ApiAnswerProvider {
+        match self {
             Self::DeepSeek => ApiAnswerProvider::DeepSeek,
             Self::Mistral => ApiAnswerProvider::Mistral,
             Self::Groq => ApiAnswerProvider::Groq,
             Self::OpenRouter => ApiAnswerProvider::OpenRouter,
-        };
-        LlmError::CompatibleChat { provider, error }
+        }
+    }
+
+    fn failure(self, error: CompatibleChatError) -> LlmError {
+        LlmError::CompatibleChat {
+            provider: self.provider(),
+            error,
+        }
     }
 
     fn origin(self) -> &'static str {
@@ -178,7 +181,7 @@ impl CompatibleChatConnection {
     }
 
     fn url(&self, method: &Method) -> Result<Url, LlmError> {
-        let fetch_catalogue = method == &Method::GET;
+        let fetch_catalogue = method == Method::GET;
         match &self.destination {
             Destination::Named(profile) => self.named_url(
                 *profile,
@@ -228,7 +231,7 @@ impl CompatibleChatConnection {
         })
     }
 
-    async fn credential(&self) -> Result<Option<String>, LlmError> {
+    async fn credential(&self) -> Result<Option<SecretString>, LlmError> {
         match &self.credentials {
             Some(store) => load_api_key(store.clone()).await.map(Some).map_err(|_| {
                 connection_failure(self.profile(), CompatibleChatError::MissingCredential)
@@ -237,48 +240,69 @@ impl CompatibleChatConnection {
         }
     }
 
+    async fn generate(
+        &self,
+        wire: ChatWire,
+        body: Vec<u8>,
+        expected_model: Option<&str>,
+        budget: &SharedRequestBudget,
+        output: &RequestOutput,
+    ) -> Result<(), LlmError> {
+        let profile = self.profile();
+        let key = self.credential().await?;
+        let key = key.as_deref().map(String::as_str);
+        output.check_cancelled()?;
+        budget
+            .acquire()
+            .map_err(|error| map_job_error(profile, error.into()))?;
+        let http = self
+            .request(Method::POST, key, "text/event-stream")?
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        chat_completions::receive(wire, http, output, key, expected_model, None)
+            .await
+            .map_err(|error| map_chat_error(profile, error))
+    }
+
     pub(crate) fn provider(
         &self,
         model: &str,
         budget: Arc<SharedRequestBudget>,
         output_override: Option<usize>,
     ) -> CompatibleChatProvider {
+        let mut limits = match self.profile() {
+            Some(profile) => crate::OutputTokenLimits::for_api(profile.provider()),
+            None => crate::OutputTokenLimits::custom(),
+        };
+        if let Some(limit) = output_override {
+            limits.normal = limit;
+            limits.detailed = limit;
+        }
         CompatibleChatProvider {
             connection: self.clone(),
             model: model.to_owned(),
             budget,
-            normal_output_tokens: output_override.unwrap_or(256),
-            detailed_output_tokens: output_override.unwrap_or(1_024),
+            limits,
             jobs: RequestJobs::default(),
         }
     }
 }
 
 fn connected_client(https_only: bool) -> Result<reqwest::Client, CompatibleChatError> {
-    reqwest::Client::builder()
-        .https_only(https_only)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(2)
-        .build()
-        .map_err(|_| CompatibleChatError::Network)
+    crate::http::direct_client(https_only).map_err(|_| CompatibleChatError::Network)
 }
 
 pub(crate) struct CompatibleChatProvider {
     connection: CompatibleChatConnection,
     model: String,
     budget: Arc<SharedRequestBudget>,
-    normal_output_tokens: usize,
-    detailed_output_tokens: usize,
+    limits: crate::OutputTokenLimits,
     jobs: RequestJobs,
 }
 
 impl CompatibleChatProvider {
     pub(crate) fn with_output_caps(mut self, ai: &freely_storage::AiPreferences) -> Self {
-        self.normal_output_tokens = self.normal_output_tokens.min(ai.normal_output_tokens);
-        self.detailed_output_tokens = self.detailed_output_tokens.min(ai.detailed_output_tokens);
+        self.limits = self.limits.capped_by(ai);
         self
     }
 
@@ -320,9 +344,10 @@ impl CompatibleChatProvider {
     pub(crate) async fn models(&self) -> Result<Vec<String>, LlmError> {
         let profile = self.connection.profile();
         let key = self.connection.credential().await?;
+        let key = key.as_deref().map(String::as_str);
         let request = self
             .connection
-            .request(Method::GET, key.as_deref(), "application/json")?;
+            .request(Method::GET, key, "application/json")?;
         let catalogue: CompatibleModels<ProfileModel> = chat_completions::bounded_json(request)
             .await
             .map_err(|error| map_chat_error(profile, error))?;
@@ -334,16 +359,13 @@ impl CompatibleChatProvider {
         }
         let mut seen = HashSet::with_capacity(catalogue.data.len());
         for model in &catalogue.data {
-            if key.as_deref().is_some_and(|key| model.id.contains(key)) {
+            if key.is_some_and(|key| model.id.contains(key)) {
                 return Err(connection_failure(
                     profile,
                     CompatibleChatError::ProtectedResponse,
                 ));
             }
-            if model.id.trim().is_empty()
-                || !valid_local_model_id(&model.id)
-                || !seen.insert(model.id.as_str())
-            {
+            if !valid_model_id(&model.id) || !seen.insert(model.id.as_str()) {
                 return Err(connection_failure(
                     profile,
                     CompatibleChatError::MalformedCatalogue,
@@ -372,47 +394,26 @@ impl CompatibleChatProvider {
 
     fn start(&self, request: LlmRequest) -> Result<LlmEventStream, LlmError> {
         let profile = self.connection.profile();
-        if self.model.trim().is_empty() {
-            return Err(connection_failure(
-                profile,
-                CompatibleChatError::InvalidConfiguration,
-            ));
-        }
         let epoch = self
             .jobs
             .admission_epoch()
             .map_err(|error| map_job_error(profile, error))?;
         let wire = profile.map_or(ChatWire::Custom, ChatWire::Named);
         let expected_model = (wire == ChatWire::Custom).then(|| self.model.clone());
-        let output_limit = if request.detailed {
-            self.detailed_output_tokens
-        } else {
-            self.normal_output_tokens
-        };
+        let output_limit = self.limits.select(request.detailed);
         let body = chat_completions::encode(wire, &self.model, &request, output_limit, MAX_CONTEXT)
             .map_err(|error| map_chat_error(profile, error))?;
-        let deadline = Duration::from_secs(if request.detailed { 120 } else { 60 });
+        let detailed = request.detailed;
         let connection = self.connection.clone();
         let budget = self.budget.clone();
-        self.jobs.spawn(epoch, move |output| async move {
-            tokio::select! {
-                biased;
-                _ = output.cancelled() => Err(LlmError::Cancelled),
-                outcome = timeout(deadline, async {
-                    let key = connection.credential().await?;
-                    output.check_cancelled()?;
-                    budget.acquire().map_err(LlmError::from).map_err(|error| map_job_error(profile, error))?;
-                    let http = connection.request(
-                        Method::POST, key.as_deref(), "text/event-stream",
-                    )?
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body);
-                    chat_completions::receive(wire, http, &output, key.as_deref(), expected_model.as_deref(), None)
-                        .await
-                        .map_err(|error| map_chat_error(profile, error))
-                }) => outcome.map_err(|_| connection_failure(profile, CompatibleChatError::TimedOut))?,
-            }
-        }).map_err(|error| map_job_error(profile, error))
+        self.jobs
+            .spawn(epoch, move |output| async move {
+                let timed_out = connection_failure(profile, CompatibleChatError::TimedOut);
+                let request =
+                    connection.generate(wire, body, expected_model.as_deref(), &budget, &output);
+                output.run_http(detailed, timed_out, request).await
+            })
+            .map_err(|error| map_job_error(profile, error))
     }
 }
 

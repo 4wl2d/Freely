@@ -1,9 +1,10 @@
 use super::{XaiCatalogError, XaiResponsesProvider};
+use crate::http::fixture::{accept_json, respond as send};
 use crate::{InMemoryCredentialStore, SharedRequestBudget, XaiConfiguration, XaiError};
 use serde_json::json;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
 };
 use url::Url;
@@ -34,37 +35,17 @@ async fn setup(api_key: Option<&str>) -> (TcpListener, Url, XaiResponsesProvider
 }
 
 async fn accept(server: &TcpListener) -> TcpStream {
-    let (mut stream, _) = server.accept().await.unwrap();
-    let mut request = Vec::new();
-    let mut buffer = [0; 1024];
-    loop {
-        let count = stream.read(&mut buffer).await.unwrap();
-        assert!(count > 0 && request.len() + count <= 8_192);
-        request.extend_from_slice(&buffer[..count]);
-        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-            assert_eq!(request.len(), end + 4);
-            let mut header = std::str::from_utf8(&request[..end]).unwrap().lines();
-            assert_eq!(header.next(), Some("GET /v1/language-models HTTP/1.1"));
-            let authorization: Vec<_> = header
-                .filter_map(|line| {
-                    let (field, value) = line.split_once(':')?;
-                    field
-                        .eq_ignore_ascii_case("authorization")
-                        .then_some(value.trim())
-                })
-                .collect();
-            assert_eq!(authorization, ["Bearer synthetic-key"]);
-            return stream;
-        }
-    }
+    let (stream, _) = accept_json(
+        server,
+        "GET /v1/language-models HTTP/1.1",
+        Some("Bearer synthetic-key"),
+    )
+    .await;
+    stream
 }
 
 async fn respond(mut stream: TcpStream, status: u16, headers: &str, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} fixture\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len(),
-    );
-    stream.write_all(response.as_bytes()).await.unwrap();
+    send(&mut stream, status, headers, body, body.len()).await;
 }
 
 #[tokio::test]
@@ -106,6 +87,41 @@ async fn catalog_preserves_text_model_ids_and_wire_order_without_flattening_alia
             ids.iter().map(|id| id.as_bytes()).collect::<Vec<_>>(),
             [NFD.as_bytes(), NFC.as_bytes()],
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_catalog_is_rejected_from_headers_even_if_the_body_never_arrives() {
+    within(async {
+        let (server, endpoint, provider) = setup(Some(KEY)).await;
+        let fixture = async {
+            let mut socket = accept(&server).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048577\r\n\r\n").await.unwrap();
+            // A client must not wait for this body or classify it as a network error.
+            socket.shutdown().await.unwrap();
+        };
+        let ((), result) = tokio::join!(fixture, provider.models_at(endpoint));
+        assert_eq!(result, Err(XaiCatalogError::MalformedCatalog));
+    }).await;
+}
+
+#[tokio::test]
+async fn catalog_rejects_blank_ids_that_cannot_be_saved() {
+    within(async {
+        let (server, endpoint, provider) = setup(Some(KEY)).await;
+        let fixture = async {
+            let models = json!({"models": [{"id":"   ", "output_modalities":["text"]}]});
+            respond(
+                accept(&server).await,
+                200,
+                "Content-Type: application/json\r\n",
+                &models.to_string(),
+            )
+            .await;
+        };
+        let ((), result) = tokio::join!(fixture, provider.models_at(endpoint));
+        assert_eq!(result, Err(XaiCatalogError::MalformedCatalog));
     })
     .await;
 }

@@ -1,8 +1,9 @@
 //! Private Auto messages for one authenticated owner/child pipe.
 
 use super::vision::{approved_extent, checked_image};
+use super::wire_types::WireGenerationIdentity;
 use freely_app::{CapturedVisualFrame, ScreenSelection};
-use freely_core::{GenerationId, GenerationIdentity, QuestionId, SessionEpoch, VisualSnapshotId};
+use freely_core::{GenerationIdentity, VisualSnapshotId};
 use freely_desktop::windows_screen_context::{
     automatic::AutomaticCaptureRequest, ScreenContextRecipient,
 };
@@ -65,15 +66,6 @@ struct WireAutomaticRequest {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "GenerationIdentity", deny_unknown_fields)]
-struct WireGenerationIdentity {
-    session_epoch: SessionEpoch,
-    generation_id: GenerationId,
-    question_id: QuestionId,
-    question_revision: u64,
-}
-
-#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutomaticResult {
     pub(super) request: AutomaticDemand,
@@ -117,6 +109,7 @@ impl AutomaticFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use freely_core::{QuestionId, SessionEpoch};
 
     #[test]
     fn the_wire_preserves_the_complete_automatic_request_identity() {

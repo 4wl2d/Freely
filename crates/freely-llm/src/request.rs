@@ -2,8 +2,23 @@ use crate::types::{LlmImage, LlmImageFormat, LlmRequest, XaiConfiguration, XaiEr
 use base64::Engine as _;
 use freely_storage::XaiReasoningEffort;
 use serde::Serialize;
+use std::fmt;
 
-#[derive(Debug, Serialize)]
+impl LlmRequest {
+    /// For text APIs, enforce a conservative floor even when the caller
+    /// supplies an underestimate. An empty selection must never be sent.
+    pub(crate) fn fits_text_budget(&self, token_limit: usize) -> bool {
+        let bytes = self
+            .trusted_instructions
+            .len()
+            .saturating_add(self.selected_context.len());
+        self.estimated_input_tokens > 0
+            && !self.selected_context.trim().is_empty()
+            && self.estimated_input_tokens.max(bytes.div_ceil(4)) <= token_limit
+    }
+}
+
+#[derive(Serialize)]
 pub struct ResponsesRequest {
     pub model: String,
     pub stream: bool,
@@ -12,6 +27,17 @@ pub struct ResponsesRequest {
     pub max_output_tokens: usize,
     pub prompt_cache_key: String,
     pub input: Vec<InputMessage>,
+}
+
+impl fmt::Debug for ResponsesRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponsesRequest")
+            .field("stream", &self.stream)
+            .field("store", &self.store)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("input", &self.input)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -25,14 +51,23 @@ pub struct InputMessage {
     pub content: InputContent,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub enum InputContent {
     Text(String),
     Parts(Vec<InputPart>),
 }
 
-#[derive(Debug, Serialize)]
+impl fmt::Debug for InputContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => f.write_str("Text(..)"),
+            Self::Parts(parts) => f.debug_tuple("Parts").field(parts).finish(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct InputPart {
     #[serde(rename = "type")]
     pub kind: &'static str,
@@ -42,6 +77,15 @@ pub struct InputPart {
     pub image_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<&'static str>,
+}
+
+impl fmt::Debug for InputPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputPart")
+            .field("kind", &self.kind)
+            .field("detail", &self.detail)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InputMessage {
@@ -85,12 +129,9 @@ impl ResponsesRequest {
         request: &LlmRequest,
         config: &XaiConfiguration,
     ) -> Result<usize, XaiError> {
-        if config.model.is_empty()
-            || config.model.len() > 128
-            || config.normal_output_tokens == 0
-            || config.detailed_output_tokens == 0
-            || config.normal_output_tokens > 32_768
-            || config.detailed_output_tokens > 32_768
+        let budget = config.token_budget();
+        if !crate::xai::valid_model_id(&config.model)
+            || !budget.valid_output(1)
             || config.max_retries > 2
             || config.request_starts_per_minute == 0
             || config.request_starts_per_minute > 120
@@ -104,19 +145,11 @@ impl ResponsesRequest {
             return Err(XaiError::InvalidConfiguration);
         }
 
-        let output_tokens = if request.detailed {
-            config.detailed_output_tokens
-        } else {
-            config.normal_output_tokens
-        };
         let image_tokens = request.image.as_ref().map_or(0, |img| img.estimated_tokens);
 
         if request.estimated_input_tokens == 0
-            || request.estimated_input_tokens > 16_000
-            || image_tokens > 8_000
-            || request.estimated_input_tokens + image_tokens > 24_000
-            || request.estimated_input_tokens + image_tokens + output_tokens + 1_024
-                > config.model_context_limit
+            || image_tokens > crate::limits::IMAGE_TOKENS
+            || request.estimated_input_tokens > budget.input(request.detailed, image_tokens)
             || request.trusted_instructions.len() + request.selected_context.len() > 131_072
             || request.selected_context.trim().is_empty()
         {
@@ -130,7 +163,7 @@ impl ResponsesRequest {
         {
             return Err(XaiError::InvalidImage);
         }
-        Ok(output_tokens)
+        Ok(budget.output(request.detailed))
     }
 
     pub fn build(request: &LlmRequest, config: &XaiConfiguration) -> Result<Self, XaiError> {

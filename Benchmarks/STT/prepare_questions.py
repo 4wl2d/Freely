@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Add AMI manual question-end annotations without rewriting audio fixtures."""
 import json
-from pathlib import Path
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / '.cache'

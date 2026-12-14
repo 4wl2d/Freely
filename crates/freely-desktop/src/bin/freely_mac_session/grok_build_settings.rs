@@ -11,7 +11,7 @@ use freely_mac_host::protocol::{
 };
 use freely_storage::{DesktopSettingsStore, GrokBuildAnswerSettings};
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
@@ -36,7 +36,7 @@ pub(super) fn run() -> anyhow::Result<()> {
     std::thread::Builder::new()
         .name("freely-grok-build-settings-input".into())
         .spawn(move || {
-            let mut input = BufReader::new(io::stdin().lock());
+            let mut input = io::stdin().lock();
             while let Ok(Some(command)) = read_message(&mut input) {
                 if sender.blocking_send(command).is_err() {
                     return;

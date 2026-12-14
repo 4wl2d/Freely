@@ -1,6 +1,6 @@
 use super::{VoxtralRecognizer, DEFAULT_MODEL_ID, ENDPOINT, SAMPLE_RATE, STREAMING_DELAY_MS};
+use crate::test_support::Fixture;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
     TranscriptSegment,
@@ -11,13 +11,11 @@ use serde_json::{json, Value};
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::JoinHandle,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -42,69 +40,25 @@ const CLOCK_TOLERANCE: f64 = 1e-6;
 const DEADLINE: Duration = Duration::from_secs(6);
 type ServerSocket = WebSocketStream<TcpStream>;
 
-struct Capture {
-    pipeline: Arc<SourcePipeline>,
-    audio: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
+async fn next_partial(capture: &mut Fixture) -> TranscriptSegment {
+    let Some(TranscriptEvent::Upsert(segment)) = within(capture.events.recv()).await else {
+        panic!("expected a live provisional transcript");
+    };
+    assert_eq!(segment.source, SOURCE);
+    assert_eq!(segment.stream_epoch, EPOCH);
+    assert_eq!(segment.finality, TranscriptFinality::Partial);
+    segment
 }
 
-impl Capture {
-    fn start(address: SocketAddr) -> Self {
-        let audio = Arc::new(AudioIngress::default());
-        let origin = monotonic_uptime_seconds() - 0.5;
-        let pipeline = Arc::new(SourcePipeline::new_streaming(
-            SOURCE,
-            EPOCH,
-            audio.clone(),
-            Arc::new(recognizer_at(address)),
-            origin,
-            None,
-        ));
-        let (send, events) = mpsc::unbounded_channel();
-        let running = pipeline.clone();
-        let worker = tokio::spawn(async move {
-            running
-                .run(|event| {
-                    let _ = send.send(event);
-                })
-                .await;
-        });
-        Self {
-            pipeline,
-            audio,
-            origin,
-            events,
-            worker,
-        }
-    }
-
-    fn offer(&self, sample: f32, offset: f64) {
-        self.audio.offer(
-            &[sample; FRAME_SAMPLES],
-            SAMPLE_RATE as f64,
-            self.origin + offset,
-        );
-    }
-
-    async fn next_partial(&mut self) -> TranscriptSegment {
-        let Some(TranscriptEvent::Upsert(segment)) = within(self.events.recv()).await else {
-            panic!("expected a live provisional transcript");
-        };
-        assert_eq!(segment.source, SOURCE);
-        assert_eq!(segment.stream_epoch, EPOCH);
-        assert_eq!(segment.finality, TranscriptFinality::Partial);
-        segment
-    }
-
-    async fn stop(self) {
-        self.pipeline.cancel_token().store(true, Ordering::Release);
-        self.offer(0.75, CAPTURE_START + 1.0);
-        within(self.worker).await.unwrap();
-        assert!(self.pipeline.snapshot().cloud_failure.is_none());
-        assert!(!self.audio.is_accepting());
-    }
+async fn revoke(capture: Fixture) {
+    capture
+        .pipeline
+        .cancel_token()
+        .store(true, Ordering::Release);
+    capture.offer_100ms(0.75, CAPTURE_START + 1.0);
+    within(capture.worker).await.unwrap();
+    assert!(capture.pipeline.snapshot().cloud_failure.is_none());
+    assert!(!capture.audio.is_accepting());
 }
 
 fn recognizer_at(address: SocketAddr) -> VoxtralRecognizer {
@@ -237,7 +191,7 @@ async fn connection_probe_checks_the_pinned_route_and_closes_without_audio() {
 async fn changed_effective_model_or_pcm_format_refuses_buffered_audio() {
     for wrong_model in [true, false] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let capture = Capture::start(listener.local_addr().unwrap());
+        let capture = Fixture::start(recognizer_at(listener.local_addr().unwrap()), EPOCH);
         let server = async {
             let (mut socket, mut session) = accept_update(&listener, "changed-settings").await;
             if wrong_model {
@@ -248,7 +202,7 @@ async fn changed_effective_model_or_pcm_format_refuses_buffered_audio() {
             acknowledge(&mut socket, session).await;
             expect_disconnected(&mut socket).await;
         };
-        capture.offer(0.25, CAPTURE_START);
+        capture.offer_100ms(0.25, CAPTURE_START);
         let (worker, ()) = within(async { tokio::join!(capture.worker, server) }).await;
         worker.unwrap();
         assert_eq!(
@@ -262,7 +216,7 @@ async fn changed_effective_model_or_pcm_format_refuses_buffered_audio() {
 #[tokio::test]
 async fn live_turn_keeps_its_identity_and_late_words_after_the_end_marker() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut capture = Capture::start(listener.local_addr().unwrap());
+    let mut capture = Fixture::start(recognizer_at(listener.local_addr().unwrap()), EPOCH);
     let server = async {
         let (mut socket, session) = accept_update(&listener, "active-source").await;
         acknowledge(&mut socket, session).await;
@@ -299,8 +253,8 @@ async fn live_turn_keeps_its_identity_and_late_words_after_the_end_marker() {
         expect_disconnected(&mut socket).await;
     };
     let client = async {
-        capture.offer(-0.5, CAPTURE_START);
-        let first = capture.next_partial().await;
+        capture.offer_100ms(-0.5, CAPTURE_START);
+        let first = next_partial(&mut capture).await;
         assert_eq!(first.text, "Проверка");
         assert!((first.start_time - (CAPTURE_START + 0.02)).abs() < CLOCK_TOLERANCE);
         assert!(capture.pipeline.finalize_utterance());
@@ -322,12 +276,12 @@ async fn live_turn_keeps_its_identity_and_late_words_after_the_end_marker() {
         assert!((final_segment.start_time - (CAPTURE_START + 0.02)).abs() < CLOCK_TOLERANCE);
         assert!((final_segment.end_time - (CAPTURE_START + 0.08)).abs() < CLOCK_TOLERANCE);
 
-        capture.offer(0.25, CAPTURE_START + FRAME_SECONDS);
-        let second = capture.next_partial().await;
+        capture.offer_100ms(0.25, CAPTURE_START + FRAME_SECONDS);
+        let second = next_partial(&mut capture).await;
         assert_eq!(second.text, "Следующий вопрос");
         assert_ne!(second.id, first.id);
         assert!(second.sequence > first.sequence);
-        capture.stop().await;
+        revoke(capture).await;
     };
     within(async { tokio::join!(server, client) }).await;
 }
@@ -335,8 +289,8 @@ async fn live_turn_keeps_its_identity_and_late_words_after_the_end_marker() {
 #[tokio::test]
 async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut capture = Capture::start(listener.local_addr().unwrap());
-    capture.offer(0.25, CAPTURE_START);
+    let mut capture = Fixture::start(recognizer_at(listener.local_addr().unwrap()), EPOCH);
+    capture.offer_100ms(0.25, CAPTURE_START);
     let (mut socket, session) = accept_update(&listener, "rated-source").await;
     acknowledge(&mut socket, session).await;
     expect_pcm(&mut socket, 8_192).await;
@@ -345,7 +299,7 @@ async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
         json!({"type": "transcription.text.delta", "text": "Незавершённый фрагмент"}),
     )
     .await;
-    let pending = capture.next_partial().await;
+    let pending = next_partial(&mut capture).await;
 
     send_event(
         &mut socket,
@@ -377,7 +331,7 @@ async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
 #[tokio::test]
 async fn capture_gap_retracts_the_old_partial_and_never_replays_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut capture = Capture::start(listener.local_addr().unwrap());
+    let mut capture = Fixture::start(recognizer_at(listener.local_addr().unwrap()), EPOCH);
     let server = async {
         let (mut first, session) = accept_update(&listener, "before-gap").await;
         acknowledge(&mut first, session).await;
@@ -400,10 +354,10 @@ async fn capture_gap_retracts_the_old_partial_and_never_replays_audio() {
         expect_disconnected(&mut second).await;
     };
     let client = async {
-        capture.offer(0.25, CAPTURE_START);
-        let old = capture.next_partial().await;
+        capture.offer_100ms(0.25, CAPTURE_START);
+        let old = next_partial(&mut capture).await;
         let post_gap = CAPTURE_START + 0.45;
-        capture.offer(-0.5, post_gap);
+        capture.offer_100ms(-0.5, post_gap);
         let mut saw_gap = false;
         let mut retracted_old = false;
         let fresh = loop {
@@ -437,7 +391,7 @@ async fn capture_gap_retracts_the_old_partial_and_never_replays_audio() {
         assert_eq!(fresh.stream_epoch, EPOCH);
         assert!((fresh.start_time - post_gap).abs() < CLOCK_TOLERANCE);
         assert!((fresh.end_time - (post_gap + FRAME_SECONDS)).abs() < CLOCK_TOLERANCE);
-        capture.stop().await;
+        revoke(capture).await;
     };
     within(async { tokio::join!(server, client) }).await;
 }

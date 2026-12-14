@@ -1,9 +1,14 @@
+//! Local speech engines and their shared scheduling and model lifecycle.
+//! Platform crates supply native runners. The audio pipeline sends partial or
+//! final windows through [`SingleModelWorker`] with one epoch per source.
+
 pub mod installer;
 pub mod tdt;
 #[cfg(feature = "whisper")]
 pub mod whisper_cpp;
 pub mod whisper_models;
 pub mod worker;
+pub mod worker_protocol;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
@@ -13,6 +18,9 @@ pub use installer::{
 };
 pub use tdt::{EncodedFrames, JointDecision, TdtConfig, TdtLstmState, TdtRunner, TdtVocabulary};
 pub use worker::{SingleModelWorker, WorkerRequestHandle, WorkerStats};
+
+/// Mono PCM input rate shared by the local engines and voice activity detector.
+pub const LOCAL_SAMPLE_RATE: usize = 16_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

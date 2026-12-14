@@ -6,12 +6,14 @@ manual word timings. Coverage is reported because ASR mistakes and ambiguous
 single words cannot establish a reliable represented-speech timestamp.
 """
 import argparse
-from collections import defaultdict
 import difflib
 import json
 import math
+from collections import defaultdict
 from pathlib import Path
-from analyze import words, percentile
+
+from analyze import percentile, words
+from replay_evidence import require
 from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS
 
 INPUT_FRAMES_PER_SECOND = 50
@@ -30,8 +32,7 @@ def planned_replays(manifest, fixtures, groups):
         raise ValueError("Expected a nonempty list of planned replays")
     replays = []
     for item in manifest:
-        if not isinstance(item, dict):
-            raise ValueError("Each planned replay must specify a source and fixture")
+        require(isinstance(item, dict), "Each planned replay must specify a source and fixture")
         source, fixture = item.get('source'), item.get('fixture')
         if source not in ('localUser', 'systemAudio') or not isinstance(fixture, str) or fixture not in fixtures:
             raise ValueError(f"Unknown planned source or fixture: {source!r}, {fixture!r}")
@@ -80,9 +81,9 @@ def observed_input_clocks(rows, *, enforce_pace=False):
             previous_frame = next(reversed(clock))
             if frame <= previous_frame or elapsed <= clock[previous_frame]:
                 raise ValueError(f"Non-monotonic observed input clock for {group!r}")
-            if enforce_pace:
-                if elapsed - clock[previous_frame] < MIN_PACED_INPUT_SPACING_SECONDS - CLOCK_ROUNDING_TOLERANCE_SECONDS:
-                    raise ValueError(f"Paced input contains a catch-up burst at {group!r} frame {frame}")
+            spacing = elapsed - clock[previous_frame]
+            if enforce_pace and spacing < MIN_PACED_INPUT_SPACING_SECONDS - CLOCK_ROUNDING_TOLERANCE_SECONDS:
+                raise ValueError(f"Paced input contains a catch-up burst at {group!r} frame {frame}")
         clock[frame] = elapsed
     return clocks
 

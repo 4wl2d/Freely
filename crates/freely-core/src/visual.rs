@@ -1,7 +1,10 @@
+//! Consent, freshness, and geometry for explicit screen selection.
+
 use crate::domain::{QuestionId, QuestionState, SelectionEpoch, SessionEpoch, VisualSnapshotId};
-use crate::lifecycle::GenerationIdentity;
-use crate::questions::IntentHeuristics;
 use serde::{Deserialize, Serialize};
+
+// Keep the original import path for clients of the conversation API.
+pub use crate::lifecycle::SpeculationGate;
 
 #[derive(Debug, Clone)]
 pub struct VisualSnapshot {
@@ -18,6 +21,16 @@ pub struct VisualSnapshot {
     pub image: Vec<u8>,
     pub mime_type: String,
     pub ocr: Option<String>,
+}
+
+impl VisualSnapshot {
+    fn is_fresh(&self, now: f64) -> bool {
+        (0.0..=30.0).contains(&(now - self.capture_time))
+    }
+
+    fn matches_question(&self, question: &QuestionState) -> bool {
+        self.question_id == Some(question.id) && self.question_revision == Some(question.revision)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -96,16 +109,10 @@ impl VisualContextState {
             || snapshot.image.is_empty()
             || snapshot.content_hash.is_empty()
             || !matches!(snapshot.mime_type.as_str(), "image/png" | "image/jpeg")
-            || now < snapshot.capture_time
-            || now - snapshot.capture_time > 30.0
+            || !snapshot.is_fresh(now)
+            || question.is_some_and(|question| !snapshot.matches_question(question))
         {
             return false;
-        }
-        if let Some(q) = question {
-            if snapshot.question_id != Some(q.id) || snapshot.question_revision != Some(q.revision)
-            {
-                return false;
-            }
         }
         self.active = Some(snapshot);
         true
@@ -123,10 +130,8 @@ impl VisualContextState {
         let active = self.active.as_ref()?;
         if active.selection_epoch != self.selection_epoch
             || active.session_epoch != session_epoch
-            || active.question_id != Some(question.id)
-            || active.question_revision != Some(question.revision)
-            || now < active.capture_time
-            || now - active.capture_time > 30.0
+            || !active.matches_question(question)
+            || !active.is_fresh(now)
         {
             return None;
         }
@@ -192,69 +197,5 @@ impl CropGeometry {
             width: right_px.saturating_sub(px),
             height: bottom_px.saturating_sub(py),
         })
-    }
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct SpeculationGate {
-    pub enabled: bool,
-    active_prefix: Option<String>,
-    identity: Option<GenerationIdentity>,
-}
-
-impl SpeculationGate {
-    pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            active_prefix: None,
-            identity: None,
-        }
-    }
-
-    pub fn active_prefix(&self) -> Option<&str> {
-        self.active_prefix.as_deref()
-    }
-
-    pub fn identity(&self) -> Option<GenerationIdentity> {
-        self.identity
-    }
-
-    pub fn begin(
-        &mut self,
-        question: &QuestionState,
-        session_epoch: SessionEpoch,
-        high_confidence: bool,
-    ) -> Option<GenerationIdentity> {
-        if !self.enabled
-            || !high_confidence
-            || self.identity.is_some()
-            || IntentHeuristics::classify(&question.text, question.antecedent.is_some()).is_none()
-        {
-            return None;
-        }
-        let value = GenerationIdentity::new(session_epoch, question.id, question.revision);
-        self.identity = Some(value);
-        self.active_prefix = Some(IntentHeuristics::material_text(&question.text));
-        Some(value)
-    }
-
-    pub fn update(&mut self, question: &QuestionState, session_epoch: SessionEpoch) -> bool {
-        let matches = self.identity.is_some_and(|id| {
-            id.session_epoch == session_epoch
-                && id.question_id == question.id
-                && id.question_revision == question.revision
-                && self.active_prefix.as_deref()
-                    == Some(IntentHeuristics::material_text(&question.text).as_str())
-        });
-        if !matches {
-            self.cancel();
-            return false;
-        }
-        true
-    }
-
-    pub fn cancel(&mut self) {
-        self.active_prefix = None;
-        self.identity = None;
     }
 }

@@ -1,4 +1,4 @@
-use crate::run::Message;
+use crate::Message;
 use block2::RcBlock;
 use freely_mac_host::protocol::PANEL_OPACITY_CHOICES;
 use freely_platform_mac::panel::{
@@ -20,6 +20,11 @@ const PREVIEW_OPACITY: f64 = 217.0 / 255.0;
 pub(super) const PANEL_INSET: f32 = 16.0;
 pub(super) const PANEL_GAP: f32 = 12.0;
 pub(super) const HEADER_HEIGHT: f32 = 26.0;
+pub(super) const EDITOR_HEIGHT: f64 = 62.0;
+// Native inputs and their GPUI placeholder rows must share these dimensions.
+pub(super) const ENDPOINT_FIELD_HEIGHT: f32 = 30.0;
+pub(super) const ENDPOINT_LABEL_WIDTH: f32 = 142.0;
+pub(super) const PROFILE_ROW_HEIGHT: f32 = 28.0;
 pub(super) const DEFAULT_REM: f32 = 16.0;
 
 pub(super) fn scaled_length(points: f32) -> gpui::Rems {

@@ -26,6 +26,12 @@ pub trait LlmProviding: Send + Sync {
         16_000
     }
 
+    /// Text allowance when the caller will attach a screen image. This never
+    /// grants image capability or replaces authorization to capture or upload.
+    fn visual_input_token_limit(&self, detailed: bool) -> usize {
+        self.input_token_limit(detailed)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -34,7 +40,7 @@ pub trait LlmProviding: Send + Sync {
     fn cancel_all(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LlmRequest {
     pub trusted_instructions: String,
     pub selected_context: String,
@@ -44,6 +50,19 @@ pub struct LlmRequest {
     pub detailed: bool,
     pub diagnostic_session_id: Option<Uuid>,
     pub diagnostic_request_id: Uuid,
+}
+
+// Prompts and cache keys identify a meeting. Debug output must be safe even
+// when a transport error causes a caller to print its entire request.
+impl fmt::Debug for LlmRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmRequest")
+            .field("estimated_input_tokens", &self.estimated_input_tokens)
+            .field("detailed", &self.detailed)
+            .field("image", &self.image)
+            .field("diagnostic_request_id", &self.diagnostic_request_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LlmRequest {
@@ -111,7 +130,7 @@ impl LlmImage {
         Self {
             bytes,
             format,
-            estimated_tokens: 8_000,
+            estimated_tokens: crate::limits::IMAGE_TOKENS,
             admission: None,
         }
     }
@@ -143,7 +162,7 @@ pub enum LlmIncompleteReason {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum LlmEvent {
     TextDelta(String),
     Usage(LlmUsage),
@@ -151,6 +170,34 @@ pub enum LlmEvent {
     Incomplete(LlmIncompleteReason),
     RetryScheduled { attempt: usize, delay_seconds: f64 },
     ProviderPrivacy { zero_data_retention: Option<bool> },
+}
+
+impl fmt::Debug for LlmEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TextDelta(text) => f
+                .debug_struct("TextDelta")
+                .field("bytes", &text.len())
+                .finish_non_exhaustive(),
+            Self::Usage(usage) => f.debug_tuple("Usage").field(usage).finish(),
+            Self::Completed => f.write_str("Completed"),
+            Self::Incomplete(reason) => f.debug_tuple("Incomplete").field(reason).finish(),
+            Self::RetryScheduled {
+                attempt,
+                delay_seconds,
+            } => f
+                .debug_struct("RetryScheduled")
+                .field("attempt", attempt)
+                .field("delay_seconds", delay_seconds)
+                .finish(),
+            Self::ProviderPrivacy {
+                zero_data_retention,
+            } => f
+                .debug_struct("ProviderPrivacy")
+                .field("zero_data_retention", zero_data_retention)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +214,16 @@ pub struct XaiConfiguration {
     pub request_starts_per_minute: usize,
     pub model_context_limit: usize,
     pub endpoint_url: String,
+}
+
+impl XaiConfiguration {
+    pub(crate) fn token_budget(&self) -> crate::limits::TokenBudget {
+        crate::limits::TokenBudget::new(
+            self.model_context_limit,
+            self.normal_output_tokens,
+            self.detailed_output_tokens,
+        )
+    }
 }
 
 impl Default for XaiConfiguration {
@@ -190,11 +247,12 @@ impl Default for XaiConfiguration {
 
 impl From<&freely_storage::AiPreferences> for XaiConfiguration {
     fn from(ai: &freely_storage::AiPreferences) -> Self {
+        let limits = crate::OutputTokenLimits::for_api(ApiAnswerProvider::Xai).capped_by(ai);
         Self {
             model: ai.model.clone(),
             reasoning_effort: ai.reasoning_effort,
-            normal_output_tokens: ai.normal_output_tokens,
-            detailed_output_tokens: ai.detailed_output_tokens,
+            normal_output_tokens: limits.normal,
+            detailed_output_tokens: limits.detailed,
             model_context_limit: ai.model_context_limit,
             request_starts_per_minute: ai.requests_per_minute,
             ..Default::default()

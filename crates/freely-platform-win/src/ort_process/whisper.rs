@@ -1,4 +1,5 @@
-use super::{serve, ProcessEngine, WorkerBackend, WHISPER_MAX_MODEL_SAMPLES};
+use super::protocol::serve;
+use super::{ProcessEngine, WorkerBackend, WHISPER_MAX_MODEL_SAMPLES};
 use freely_stt::whisper_cpp::{normalize_whisper_language, WhisperCppEngine};
 use freely_stt::whisper_models::{whisper_models, WhisperModel};
 use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};

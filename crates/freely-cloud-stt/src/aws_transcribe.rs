@@ -6,35 +6,24 @@ mod signing;
 #[cfg(test)]
 mod tests;
 
-use crate::deepgram::{classify_socket_error, close_probe, system_tls};
+use crate::pcm::{PcmPackets, CHUNK_BYTES, SAMPLE_RATE};
+use crate::websocket::{
+    self, classify_socket_error, close_probe, system_tls, write_message, BinaryStream, Heartbeat,
+    Socket, SocketReader, SocketWriter,
+};
 use freely_audio::{
-    AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
-    StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
+    SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo, StreamingSpeechOutput,
+    StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{stream::SplitSink, stream::SplitStream, SinkExt, StreamExt};
+use futures_util::StreamExt;
 use results::Results;
-use std::future::{poll_fn, Future};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
-use std::task::Poll;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::{net::TcpStream, sync::mpsc, time};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{client::IntoClientRequest, http::Request, protocol::WebSocketConfig, Message},
-    Connector, MaybeTlsStream, WebSocketStream,
-};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::Request, Message};
 use zeroize::Zeroizing;
 
-const SAMPLE_RATE: u32 = 16_000;
-const MAX_INPUT_SAMPLES: usize = SAMPLE_RATE as usize;
-const CHUNK_BYTES: usize = SAMPLE_RATE as usize / 10 * 2;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
 const END_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Standard regional streaming endpoints listed in the AWS General Reference.
@@ -61,13 +50,6 @@ pub const AWS_TRANSCRIBE_REGIONS: &[&str] = &[
     "us-west-2",
 ];
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type SocketWriter = SplitSink<Socket, Message>;
-type SocketReader = SplitStream<Socket>;
-
-// Tungstenite's Debug/Trace output includes the signed request target and audio.
-const _: () = assert!(log::STATIC_MAX_LEVEL as usize <= log::LevelFilter::Info as usize);
-
 /// Caller-supplied IAM credentials. AWS environment/profile fallback is not used.
 pub struct AwsTranscribeCredentials {
     access_key_id: Zeroizing<String>,
@@ -81,18 +63,13 @@ impl AwsTranscribeCredentials {
         secret_access_key: &str,
         session_token: Option<&str>,
     ) -> Result<Self, CloudSpeechError> {
-        let printable = |value: &str, limit| {
-            !value.is_empty()
-                && value.len() <= limit
-                && value.bytes().all(|byte| byte.is_ascii_graphic())
-        };
         if access_key_id.is_empty()
             || access_key_id.len() > 128
             || !access_key_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric())
-            || !printable(secret_access_key, 128)
-            || session_token.is_some_and(|token| !printable(token, 16 * 1024))
+            || !crate::http::valid_identifier(secret_access_key, 128)
+            || session_token.is_some_and(|token| !crate::http::valid_identifier(token, 16 * 1024))
         {
             return Err(CloudSpeechError::Authentication);
         }
@@ -202,23 +179,7 @@ impl AwsTranscribeRecognizer {
     }
 
     async fn connect(&self) -> Result<Socket, CloudSpeechError> {
-        let config = WebSocketConfig::default()
-            .read_buffer_size(16 * 1024)
-            .write_buffer_size(0)
-            .max_write_buffer_size(256 * 1024)
-            .max_frame_size(Some(event_stream::MAX_FRAME_BYTES))
-            .max_message_size(Some(event_stream::MAX_FRAME_BYTES));
-        let request = self.request()?;
-        let connector = Connector::Rustls(self.tls.clone());
-        // This upgrade is single-hop. Errors are mapped before reaching diagnostics.
-        let (socket, _) = time::timeout(
-            OPEN_TIMEOUT,
-            connect_async_tls_with_config(request, Some(config), false, Some(connector)),
-        )
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(classify_socket_error)?;
-        Ok(socket)
+        websocket::connect(self.request()?, &self.tls, event_stream::MAX_FRAME_BYTES).await
     }
 
     async fn run(
@@ -229,30 +190,21 @@ impl AwsTranscribeRecognizer {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
         loop {
-            let mut normalizer = AudioNormalizer::new();
-            let Some((origin, first_pcm)) = wait_for_audio(&mut input, &mut normalizer).await?
-            else {
+            let mut packets = PcmPackets::new(SAMPLE_RATE as usize);
+            let Some((origin, first_pcm)) = packets.first_packet(&mut input, &output).await? else {
                 return Ok(());
             };
-            if output.is_cancelled() {
-                return Err(SttError::Cancelled);
-            }
-            let socket = self.connect().await?;
+            let (writer, reader) = self.connect().await?.split();
+            let progress = BinaryStream::default();
             let mut results = Results::new(source, origin);
-            let outcome = run_connection(
-                socket,
-                first_pcm,
-                normalizer,
-                &mut input,
-                &output,
-                &mut results,
-                &mut next_sequence,
-            )
-            .await;
+            let send = send_audio(writer, first_pcm, packets, &progress, &mut input, &output);
+            let receive =
+                receive_results(reader, &progress, &output, &mut results, &mut next_sequence);
+            let restart = websocket::send_and_drain(send, receive, END_DRAIN_TIMEOUT).await;
             if let Some(retraction) = results.retract() {
                 output.publish(retraction).await?;
             }
-            if !outcome? {
+            if !restart? {
                 return Ok(());
             }
             // A capture discontinuity starts a fresh timeline with a fresh
@@ -278,101 +230,22 @@ fn valid_language_code(language_code: &str) -> bool {
         })
 }
 
-fn pcm(
-    normalizer: &mut AudioNormalizer,
-    frame: &CapturedAudio,
-) -> Result<Vec<u8>, CloudSpeechError> {
-    if !frame.timestamp.is_finite() {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let samples = normalizer
-        .convert_into_scratch(frame)
-        .map_err(|_| CloudSpeechError::InvalidAudio)?;
-    if samples.len() > MAX_INPUT_SAMPLES {
-        return Err(CloudSpeechError::InvalidAudio);
-    }
-    let mut wire = Vec::with_capacity(samples.len() * 2);
-    for &sample in samples {
-        let sample = if sample.is_finite() { sample } else { 0.0 };
-        let value = (sample.clamp(-1.0, 1.0) * 32_768.0).round() as i16;
-        wire.extend_from_slice(&value.to_le_bytes());
-    }
-    Ok(wire)
-}
-
-async fn wait_for_audio(
-    input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    normalizer: &mut AudioNormalizer,
-) -> Result<Option<(f64, Vec<u8>)>, CloudSpeechError> {
-    while let Some(event) = input.recv().await {
-        match event {
-            StreamingSpeechInput::Audio(frame) => {
-                let bytes = pcm(normalizer, &frame)?;
-                if !bytes.is_empty() {
-                    return Ok(Some((frame.timestamp.max(0.0), bytes)));
-                }
-            }
-            StreamingSpeechInput::Discontinuity(_) => normalizer.reset(),
-            StreamingSpeechInput::Finalize => {}
-        }
-    }
-    Ok(None)
-}
-
-#[derive(Default)]
-struct Progress {
-    sent_samples: AtomicU64,
-    pending_ping: AtomicU64,
-    confirmed_ping: AtomicU64,
-}
-
-async fn run_connection(
-    socket: Socket,
-    first_pcm: Vec<u8>,
-    normalizer: AudioNormalizer,
-    input: &mut mpsc::Receiver<StreamingSpeechInput>,
-    output: &StreamingSpeechOutput,
-    results: &mut Results,
-    next_sequence: &mut u64,
-) -> Result<bool, SttError> {
-    let (writer, reader) = socket.split();
-    let progress = Progress::default();
-    let sender = send_audio(writer, first_pcm, normalizer, &progress, input, output);
-    let receiver = receive_results(reader, &progress, output, results, next_sequence);
-    tokio::pin!(sender, receiver);
-    tokio::select! {
-        biased;
-        sent = &mut sender => {
-            let restart = sent?;
-            if let Ok(result) = time::timeout(END_DRAIN_TIMEOUT, &mut receiver).await {
-                result?;
-            }
-            Ok(restart)
-        }
-        received = &mut receiver => {
-            received?;
-            Err(CloudSpeechError::Disconnected.into())
-        }
-    }
-}
-
 async fn send_audio(
     mut writer: SocketWriter,
-    first_pcm: Vec<u8>,
-    mut normalizer: AudioNormalizer,
-    progress: &Progress,
+    mut bytes: Vec<u8>,
+    mut packets: PcmPackets,
+    progress: &BinaryStream,
     input: &mut mpsc::Receiver<StreamingSpeechInput>,
     output: &StreamingSpeechOutput,
 ) -> Result<bool, SttError> {
     let mut chunk = Vec::with_capacity(CHUNK_BYTES);
-    append_audio(&mut writer, &mut chunk, &first_pcm, progress, output).await?;
-    let mut ping = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
-    ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    append_audio(&mut writer, &mut chunk, &bytes, progress, output).await?;
+    let mut ping = Heartbeat::interval();
     loop {
         tokio::select! {
             event = input.recv() => match event {
                 Some(StreamingSpeechInput::Audio(frame)) => {
-                    let bytes = pcm(&mut normalizer, &frame)?;
+                    packets.encode_into(&frame, &mut bytes)?;
                     append_audio(&mut writer, &mut chunk, &bytes, progress, output).await?;
                 }
                 Some(StreamingSpeechInput::Finalize) => {
@@ -387,13 +260,7 @@ async fn send_audio(
                 }
             },
             _ = ping.tick() => {
-                let prior = progress.pending_ping.load(Ordering::Relaxed);
-                if progress.confirmed_ping.load(Ordering::Acquire) != prior {
-                    return Err(CloudSpeechError::TimedOut.into());
-                }
-                let next = prior.wrapping_add(1);
-                progress.pending_ping.store(next, Ordering::Release);
-                write_message(&mut writer, Message::Ping(next.to_be_bytes().to_vec().into()), output).await?;
+                write_message(&mut writer, progress.heartbeat.ping()?, Some(output)).await?;
             }
         }
     }
@@ -403,7 +270,7 @@ async fn append_audio(
     writer: &mut SocketWriter,
     chunk: &mut Vec<u8>,
     mut pcm: &[u8],
-    progress: &Progress,
+    progress: &BinaryStream,
     output: &StreamingSpeechOutput,
 ) -> Result<(), SttError> {
     while !pcm.is_empty() {
@@ -420,7 +287,7 @@ async fn append_audio(
 async fn flush_audio(
     writer: &mut SocketWriter,
     chunk: &mut Vec<u8>,
-    progress: &Progress,
+    progress: &BinaryStream,
     output: &StreamingSpeechOutput,
 ) -> Result<(), SttError> {
     if !chunk.is_empty() {
@@ -433,39 +300,16 @@ async fn flush_audio(
 async fn send_chunk(
     writer: &mut SocketWriter,
     pcm: &[u8],
-    progress: &Progress,
+    progress: &BinaryStream,
     output: &StreamingSpeechOutput,
 ) -> Result<(), SttError> {
     let encoded = event_stream::encode_audio(pcm).map_err(|_| CloudSpeechError::InvalidAudio)?;
-    progress
-        .sent_samples
-        .fetch_add((pcm.len() / 2) as u64, Ordering::Release);
-    write_message(writer, Message::Binary(encoded.into()), output).await
-}
-
-async fn write_message(
-    writer: &mut SocketWriter,
-    message: Message,
-    output: &StreamingSpeechOutput,
-) -> Result<(), SttError> {
-    let send = writer.send(message);
-    tokio::pin!(send);
-    let pending = poll_fn(|cx| {
-        if output.is_cancelled() {
-            return Poll::Ready(Err(SttError::Cancelled));
-        }
-        send.as_mut()
-            .poll(cx)
-            .map(|result| result.map_err(|error| classify_socket_error(error).into()))
-    });
-    time::timeout(WRITE_TIMEOUT, pending)
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
+    progress.write(writer, pcm.len() / 2, encoded, output).await
 }
 
 async fn receive_results(
     mut reader: SocketReader,
-    progress: &Progress,
+    progress: &BinaryStream,
     output: &StreamingSpeechOutput,
     results: &mut Results,
     next_sequence: &mut u64,
@@ -475,9 +319,9 @@ async fn receive_results(
             Message::Binary(frame) => {
                 match event_stream::decode(&frame).map_err(|_| CloudSpeechError::Protocol)? {
                     event_stream::Event::Transcript(payload) => {
-                        let sent = progress.sent_samples.load(Ordering::Acquire) as f64
-                            / SAMPLE_RATE as f64;
-                        for event in results.receive(payload, sent, next_sequence)? {
+                        for event in
+                            results.receive(payload, progress.sent_seconds(), next_sequence)?
+                        {
                             output.publish(event).await?;
                         }
                     }
@@ -493,12 +337,7 @@ async fn receive_results(
                 _ => return Err(CloudSpeechError::Disconnected.into()),
             },
             Message::Close(None) => return Ok(()),
-            Message::Pong(payload) => {
-                let pending = progress.pending_ping.load(Ordering::Acquire);
-                if payload.as_ref() == pending.to_be_bytes() {
-                    progress.confirmed_ping.store(pending, Ordering::Release);
-                }
-            }
+            Message::Pong(payload) => progress.heartbeat.pong(&payload),
             Message::Ping(_) => {}
             Message::Text(_) | Message::Frame(_) => return Err(CloudSpeechError::Protocol.into()),
         }

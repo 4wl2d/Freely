@@ -6,7 +6,7 @@ body:
     id: problem
     attributes:
       label: What would this help you do?
-      description: Describe the meeting workflow and the current limitation.
+      description: Describe the workflow and where it falls short. Mention macOS, Windows or both and omit private meeting content.
     validations:
       required: true
   - type: textarea

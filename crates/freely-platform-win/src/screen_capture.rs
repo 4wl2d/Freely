@@ -1,13 +1,16 @@
 //! Capture stills of picker-granted items and stream explicit external windows.
 //! Frame bytes stay in memory and are not shared by this module.
 
+mod lifecycle;
+pub use lifecycle::{
+    screen_captures_drained, set_screen_captures_blocked, ScreenSourceClosedSubscription,
+};
 #[cfg(target_os = "windows")]
 mod native;
 #[cfg(target_os = "windows")]
 pub use native::{
     capture_qa_compositor, graphics_capture_supported, pick_screen_source, qa_compositor_displays,
-    screen_captures_drained, set_screen_captures_blocked, CompositorSample,
-    ScreenSourceClosedSubscription, WindowsScreenSource,
+    CompositorSample, WindowsScreenSource,
 };
 #[cfg(target_os = "windows")]
 pub use native::{presentation_windows, PresentationWindow, WindowsPresentationCapture};
@@ -133,7 +136,9 @@ struct CopyRegion {
 }
 
 impl ScreenSize {
-    fn check_frame(self) -> Result<(), ScreenCaptureError> {
+    /// Reject zero-sized or oversized frames before allocating pixels or accepting
+    /// an image from another process. Check the buffer's actual length separately.
+    pub fn check_frame(self) -> Result<(), ScreenCaptureError> {
         if self.width == 0 || self.height == 0 {
             return Err(ScreenCaptureError::SourceUnavailable);
         }
@@ -145,7 +150,8 @@ impl ScreenSize {
         Ok(())
     }
 
-    fn packed_len(self) -> Result<usize, ScreenCaptureError> {
+    /// Validate the dimensions and return the byte count for tightly packed BGRA.
+    pub fn packed_len(self) -> Result<usize, ScreenCaptureError> {
         self.check_frame()?;
         Ok(self.width as usize * self.height as usize * BYTES_PER_PIXEL)
     }
@@ -208,9 +214,71 @@ fn mapped_layout(size: ScreenSize, row_pitch: usize) -> Result<(usize, usize), S
     Ok((row_bytes, bytes_through_last_pixel))
 }
 
+const ROWS_PER_ADMISSION_CHECK: usize = 32;
+
+/// Copy just the initialized pixels. GPU row padding need not be initialized.
+///
+/// # Safety
+/// The pointer must remain mapped until return and cover the visible bytes
+/// of every row at the given pitch.
+unsafe fn copy_mapped_rows(
+    size: ScreenSize,
+    data: *const u8,
+    pitch: usize,
+    check: &impl Fn() -> Result<(), ScreenCaptureError>,
+) -> Result<ScreenFrame, ScreenCaptureError> {
+    if data.is_null() {
+        return Err(ScreenCaptureError::InvalidFrame);
+    }
+    let (row_bytes, _) = mapped_layout(size, pitch)?;
+    let mut bgra = Vec::with_capacity(size.packed_len()?);
+    for row in 0..size.height as usize {
+        if row.is_multiple_of(ROWS_PER_ADMISSION_CHECK) {
+            check()?;
+        }
+        // SAFETY: mapped_layout checked the extent through the last pixel.
+        let pixels = unsafe { std::slice::from_raw_parts(data.add(row * pitch), row_bytes) };
+        bgra.extend_from_slice(pixels);
+    }
+    Ok(ScreenFrame { size, bgra })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_row_copy_excludes_padding_and_needs_no_trailing_bytes() {
+        let size = ScreenSize {
+            width: 1,
+            height: 2,
+        };
+        let pixels = [1u8, 2, 3, 4, 0xff, 0xff, 5, 6, 7, 8];
+        let copied = unsafe { copy_mapped_rows(size, pixels.as_ptr(), 6, &|| Ok(())) }.unwrap();
+        assert_eq!(copied.bgra, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn mapped_row_copy_drops_pixels_if_admission_changes_mid_frame() {
+        let size = ScreenSize {
+            width: 1,
+            height: ROWS_PER_ADMISSION_CHECK as u32 + 1,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pixels = vec![1_u8; size.packed_len().unwrap()];
+        let checks = AtomicUsize::new(0);
+        let copied = unsafe {
+            copy_mapped_rows(size, pixels.as_ptr(), 4, &|| {
+                if checks.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Ok(())
+                } else {
+                    Err(ScreenCaptureError::Cancelled)
+                }
+            })
+        };
+        assert!(matches!(copied, Err(ScreenCaptureError::Cancelled)));
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+    }
 
     const DISPLAY: ScreenSize = ScreenSize {
         width: 2560,

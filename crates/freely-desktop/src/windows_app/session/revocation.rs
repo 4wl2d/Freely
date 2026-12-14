@@ -2,8 +2,11 @@ use super::super::panel_process::{handle, owned};
 use super::process::SessionProcess;
 use anyhow::{ensure, Context, Result};
 use std::os::windows::io::OwnedHandle;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::sleep;
+use tokio::time::Instant;
 use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -12,7 +15,7 @@ use windows::Win32::System::Threading::{
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// One unnamed event for this meeting. A child receives wait-only access.
+/// One unnamed cancellation event. A child receives wait-only access.
 pub(super) struct RevocationEvent(OwnedHandle);
 
 impl RevocationEvent {
@@ -20,16 +23,36 @@ impl RevocationEvent {
         // A null security-attributes pointer makes this manual-reset event
         // non-inheritable. The initial state records that no revoke has arrived.
         let event = unsafe { CreateEventW(None, true, false, None) }
-            .context("creating the Windows speech revocation event")?;
+            .context("creating a Windows session cancellation event")?;
         Ok(Self(owned(event)))
     }
 
     pub(super) fn signal(&self) -> Result<()> {
-        unsafe { SetEvent(handle(&self.0)) }.context("signalling Windows speech revocation")
+        unsafe { SetEvent(handle(&self.0)) }.context("signalling Windows session cancellation")
+    }
+
+    pub(super) fn signal_or_end(&self, end: &watch::Sender<Option<Instant>>) {
+        if self.signal().is_err() {
+            // Losing a native cancellation fence requires immediate Job retirement.
+            end.send_replace(Some(Instant::now()));
+        }
+    }
+
+    /// Audio and image uploads require a live owner and a current grant.
+    /// A failed native wait revokes permission just like a signalled event.
+    pub(super) fn admission_while_owned(
+        self: &Arc<Self>,
+        owner: &Arc<OwnedHandle>,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let event = Arc::clone(self);
+        let owner = Arc::clone(owner);
+        Arc::new(move || {
+            !event.is_signalled()
+                && unsafe { WaitForSingleObject(handle(&owner), 0) } == WAIT_TIMEOUT
+        })
     }
 
     pub(super) fn is_signalled(&self) -> bool {
-        // Only a confirmed non-signalled wait allows audio through.
         unsafe { WaitForSingleObject(handle(&self.0), 0) != WAIT_TIMEOUT }
     }
 
@@ -117,6 +140,25 @@ mod tests {
         GetHandleInformation, GetLastError, ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, WAIT_FAILED,
     };
     use windows::Win32::System::Threading::ResetEvent;
+
+    #[test]
+    fn owner_exit_and_consent_revocation_each_close_uploads() {
+        for owner_exits in [false, true] {
+            let grant = Arc::new(RevocationEvent::new().unwrap());
+            // A manual-reset event models the process handle's permanent
+            // transition from unsignalled (alive) to signalled (exited).
+            let RevocationEvent(handle_owner) = RevocationEvent::new().unwrap();
+            let owner = Arc::new(handle_owner);
+            let permitted = grant.admission_while_owned(&owner);
+            assert!(permitted());
+            if owner_exits {
+                unsafe { SetEvent(handle(&owner)) }.unwrap();
+            } else {
+                grant.signal().unwrap();
+            }
+            assert!(!permitted());
+        }
+    }
 
     #[tokio::test]
     async fn subscriber_cannot_clear_revocation_and_new_events_are_independent() {

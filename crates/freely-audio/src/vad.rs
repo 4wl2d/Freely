@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-/// Bounded, time-preserving energy VAD matching Swift's calibrated `SpeechWindow`.
+/// Bounded, time-preserving voice activity detector for normalized mono PCM.
 /// - Microphone floor: `0.004`
 /// - System audio floor: `0.001`
 /// - Preroll: 200 ms (`3,200` samples @ 16 kHz)
@@ -19,8 +19,8 @@ pub struct SpeechWindow {
 }
 
 impl SpeechWindow {
-    pub const SAMPLE_RATE: f64 = 16_000.0;
-    pub const MAXIMUM_SAMPLES: usize = 240_000;
+    pub const SAMPLE_RATE: f64 = crate::resampler::TARGET_SAMPLE_RATE;
+    pub const MAXIMUM_SAMPLES: usize = 15 * freely_stt::LOCAL_SAMPLE_RATE;
     pub const PREROLL_SAMPLES: usize = 3_200;
     pub const ENDING_SILENCE_SAMPLES: usize = 7_200;
 
@@ -32,7 +32,7 @@ impl SpeechWindow {
         };
         Self {
             samples: Vec::with_capacity(Self::MAXIMUM_SAMPLES),
-            preroll: VecDeque::with_capacity(Self::PREROLL_SAMPLES + 320),
+            preroll: VecDeque::with_capacity(Self::PREROLL_SAMPLES),
             start_time: 0.0,
             represented_end: 0.0,
             speech_end: 0.0,
@@ -77,8 +77,10 @@ impl SpeechWindow {
         self.speech_end
     }
 
+    /// Append a normalized block. The pipeline splits native frames at the
+    /// window boundary so the next utterance can consume any remainder.
     pub fn append(&mut self, chunk: &[f32], timestamp: f64) {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.samples.len() >= Self::MAXIMUM_SAMPLES {
             return;
         }
         let sum_sq: f32 = chunk.iter().map(|&x| x * x).sum();
@@ -89,10 +91,11 @@ impl SpeechWindow {
         if !self.active() {
             if !speech {
                 self.noise_rms = self.noise_rms * 0.98 + rms * 0.02;
-                self.preroll.extend(chunk.iter().copied());
-                while self.preroll.len() > Self::PREROLL_SAMPLES {
-                    self.preroll.pop_front();
-                }
+                let tail = &chunk[chunk.len().saturating_sub(Self::PREROLL_SAMPLES)..];
+                let discard =
+                    (self.preroll.len() + tail.len()).saturating_sub(Self::PREROLL_SAMPLES);
+                self.preroll.drain(..discard);
+                self.preroll.extend(tail.iter().copied());
                 return;
             }
             let preroll_len = self.preroll.len();
@@ -107,11 +110,11 @@ impl SpeechWindow {
         self.represented_end = self.start_time + (self.samples.len() as f64) / Self::SAMPLE_RATE;
 
         if speech {
-            self.speech_samples += chunk.len();
+            self.speech_samples += take;
             self.silence_samples = 0;
-            self.speech_end = timestamp + (chunk.len() as f64) / Self::SAMPLE_RATE;
+            self.speech_end = timestamp + (take as f64) / Self::SAMPLE_RATE;
         } else {
-            self.silence_samples += chunk.len();
+            self.silence_samples += take;
         }
     }
 

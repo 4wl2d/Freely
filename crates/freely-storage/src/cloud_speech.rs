@@ -23,7 +23,18 @@ pub enum CloudSpeechProvider {
 }
 
 impl CloudSpeechProvider {
-    /// Providers in the realtime settings and no-audio verification flow.
+    /// Stable display and cleanup order across all setup flows. Region-specific
+    /// providers can use either transport. Filter with [Self::is_chunked] when
+    /// grouping by transport.
+    pub fn catalog() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .chain(Self::CHUNKED_PROVIDERS)
+            .chain(Self::REGIONAL_PROVIDERS)
+    }
+
+    /// Original realtime settings and no-audio verification flow only.
+    /// Use [Self::catalog] to enumerate every supported provider.
     pub const ALL: [Self; 6] = [
         Self::Deepgram,
         Self::OpenAiRealtime,
@@ -290,11 +301,18 @@ impl CloudSpeechSettings {
         }
     }
 
+    /// Only an explicitly anonymous compatible endpoint skips the vault.
+    /// Callers still validate the route before opening or publishing it.
+    pub fn requires_credential(&self) -> bool {
+        self.provider != CloudSpeechProvider::OpenAiCompatibleTranscription
+            || self.compatible_endpoint.as_ref().is_none_or(|endpoint| {
+                endpoint.authentication != CompatibleSpeechAuthentication::NoAuth
+            })
+    }
+
     pub fn valid(&self) -> bool {
         !self.credential_id.is_nil()
-            && !self.model.trim().is_empty()
-            && self.model.len() <= 256
-            && !self.model.chars().any(char::is_control)
+            && crate::valid_model_id(&self.model)
             && (!self.provider.is_chunked() || self.model.trim() == self.model)
             && self.provider.regions().contains(&self.region)
             && self.valid_regional_fields()
@@ -318,6 +336,40 @@ impl CloudSpeechSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_catalog_has_one_credential_namespace_per_provider_and_stable_transport_order() {
+        use CloudSpeechProvider::*;
+        let providers: Vec<_> = CloudSpeechProvider::catalog().collect();
+        assert_eq!(
+            providers,
+            [
+                Deepgram,
+                OpenAiRealtime,
+                AssemblyAi,
+                ElevenLabs,
+                MistralVoxtral,
+                AwsTranscribe,
+                GroqWhisper,
+                OpenAiCompatibleTranscription,
+                GoogleCloudSpeech,
+                AzureFast,
+                YandexSpeechKit
+            ]
+        );
+        let namespaces: std::collections::HashSet<_> = providers
+            .iter()
+            .map(|provider| provider.credential_namespace())
+            .collect();
+        assert_eq!(namespaces.len(), providers.len());
+        assert_eq!(
+            providers
+                .into_iter()
+                .filter(|provider| provider.is_chunked())
+                .collect::<Vec<_>>(),
+            [GroqWhisper, OpenAiCompatibleTranscription, AzureFast]
+        );
+    }
 
     #[test]
     fn aws_settings_require_explicit_locale_and_region_and_roundtrip_legacy() {

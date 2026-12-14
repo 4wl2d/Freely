@@ -1,24 +1,24 @@
+//! A process tap is tied to the selected app instance and its current helpers.
+//! The capture stream owns its aggregate device and releases it before the tap.
+
+use crate::audio_properties::{
+    global_property, read_object_ids, read_process_bundle_id, read_process_pid, read_tap_uid,
+    PERMISSION_ERROR,
+};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::AnyThread;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_audio::{
     kAudioHardwareBadPropertySizeError, kAudioHardwarePropertyProcessObjectList,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    kAudioProcessPropertyBundleID, kAudioProcessPropertyPID, kAudioTapPropertyUID,
-    AudioHardwareCreateProcessTap, AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData,
-    AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress, CATapDescription,
-    CATapMuteBehavior,
+    kAudioObjectSystemObject, AudioHardwareCreateProcessTap, AudioHardwareDestroyProcessTap,
+    AudioObjectID, CATapDescription, CATapMuteBehavior,
 };
-use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{NSArray, NSNumber, NSString};
-use std::ffi::{c_void, CStr, OsStr};
+use std::ffi::{CStr, OsStr};
 use std::mem::{size_of, MaybeUninit};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use thiserror::Error;
-
-pub(crate) const PERMISSION_ERROR: i32 = i32::from_be_bytes(*b"!prm");
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AudioProcessEntry {
@@ -68,112 +68,6 @@ pub fn list_audio_processes() -> Result<Vec<AudioProcessEntry>, AudioTapError> {
             })
         })
         .collect())
-}
-
-pub(crate) fn global_property(selector: u32) -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    }
-}
-
-pub(crate) fn read_object_ids(
-    object_id: AudioObjectID,
-    addr: &AudioObjectPropertyAddress,
-) -> Result<Vec<AudioObjectID>, i32> {
-    let mut byte_size: u32 = 0;
-    let status = unsafe {
-        AudioObjectGetPropertyDataSize(
-            object_id,
-            NonNull::from(addr),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut byte_size),
-        )
-    };
-    if status != 0 {
-        return Err(status);
-    }
-    if byte_size == 0 {
-        return Ok(Vec::new());
-    }
-    let item_size = size_of::<AudioObjectID>();
-    let capacity = byte_size as usize;
-    if capacity % item_size != 0 {
-        return Err(kAudioHardwareBadPropertySizeError);
-    }
-    let mut ids = vec![0; capacity / item_size];
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            object_id,
-            NonNull::from(addr),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut byte_size),
-            NonNull::new(ids.as_mut_ptr().cast::<c_void>()).unwrap(),
-        )
-    };
-    if status != 0 {
-        return Err(status);
-    }
-    let bytes_read = byte_size as usize;
-    if bytes_read > capacity || bytes_read % item_size != 0 {
-        return Err(kAudioHardwareBadPropertySizeError);
-    }
-    ids.truncate(bytes_read / item_size);
-    Ok(ids)
-}
-
-fn read_process_pid(object_id: AudioObjectID) -> Option<i32> {
-    let addr = AudioObjectPropertyAddress {
-        mSelector: kAudioProcessPropertyPID,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut pid: i32 = 0;
-    let mut size = std::mem::size_of::<i32>() as u32;
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            object_id,
-            NonNull::from(&addr),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut size),
-            NonNull::new((&mut pid as *mut i32).cast::<c_void>()).unwrap(),
-        )
-    };
-    if status == 0 {
-        Some(pid)
-    } else {
-        None
-    }
-}
-
-fn read_process_bundle_id(object_id: AudioObjectID) -> Option<String> {
-    let addr = AudioObjectPropertyAddress {
-        mSelector: kAudioProcessPropertyBundleID,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut cf_str_ptr: *const CFString = std::ptr::null();
-    let mut size = std::mem::size_of::<*const CFString>() as u32;
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            object_id,
-            NonNull::from(&addr),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut size),
-            NonNull::new((&mut cf_str_ptr as *mut *const CFString).cast::<c_void>()).unwrap(),
-        )
-    };
-    if status != 0 || cf_str_ptr.is_null() {
-        return None;
-    }
-    let cf_str =
-        unsafe { CFRetained::from_raw(NonNull::new_unchecked(cf_str_ptr as *mut CFString)) };
-    Some(cf_str.to_string())
 }
 
 /// Resolves the selected application instance and its audio helpers. A bundle prefix alone
@@ -542,32 +436,6 @@ impl Drop for CoreAudioProcessTap {
             self.tap_id = 0;
         }
     }
-}
-
-fn read_tap_uid(tap_id: AudioObjectID) -> Option<String> {
-    let addr = AudioObjectPropertyAddress {
-        mSelector: kAudioTapPropertyUID,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
-    let mut cf_str_ptr: *const CFString = std::ptr::null();
-    let mut size = std::mem::size_of::<*const CFString>() as u32;
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            tap_id,
-            NonNull::from(&addr),
-            0,
-            std::ptr::null(),
-            NonNull::from(&mut size),
-            NonNull::new((&mut cf_str_ptr as *mut *const CFString).cast::<c_void>()).unwrap(),
-        )
-    };
-    if status != 0 || size as usize != size_of::<*const CFString>() || cf_str_ptr.is_null() {
-        return None;
-    }
-    let cf_str =
-        unsafe { CFRetained::from_raw(NonNull::new_unchecked(cf_str_ptr as *mut CFString)) };
-    Some(cf_str.to_string())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use super::{MAX_MESSAGE_BYTES, STREAMING_DELAY_MS};
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::Deserialize;
 use std::time::Duration;
@@ -8,7 +9,6 @@ use tokio::time::Instant;
 
 const TURN_TAIL_DELAY: Duration = Duration::from_millis(STREAMING_DELAY_MS);
 const CURSOR_TOLERANCE_SECONDS: f64 = 0.050;
-const MAX_SEGMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -79,14 +79,7 @@ impl Turn {
     }
 
     fn retraction(self) -> Option<TranscriptEvent> {
-        let shown = self.shown?;
-        Some(TranscriptEvent::Retract {
-            id: shown.id,
-            source: shown.source,
-            stream_epoch: shown.stream_epoch,
-            revision: shown.revision + 1,
-            sequence: Some(shown.sequence),
-        })
+        self.shown.as_ref().map(transcript::retraction)
     }
 }
 
@@ -280,31 +273,23 @@ impl Results {
             .as_ref()
             .map_or(sent_secs, |boundary| boundary.end);
         let end_time = self.origin + end.max(turn.start);
-        let (id, sequence, revision) = if let Some(previous) = &turn.shown {
+        if let Some(previous) = &turn.shown {
             if previous.start_time == start_time
                 && previous.end_time == end_time
                 && previous.text.as_str() == text
             {
                 return Ok(None);
             }
-            (previous.id, previous.sequence, previous.revision + 1)
-        } else {
-            let sequence = *next_sequence;
-            *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-            (SegmentId::new(), sequence, 1)
-        };
-        let segment = TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
-            text: text.into(),
-            confidence: None,
+        }
+        let segment = transcript::segment(
+            self.source,
+            turn.shown.as_ref(),
+            next_sequence,
+            start_time..end_time,
+            text.into(),
+            None,
             finality,
-            revision,
-        };
+        )?;
         if finality == TranscriptFinality::Final {
             Ok(Some(TranscriptEvent::Finalize(segment)))
         } else {
@@ -340,7 +325,7 @@ fn validate_text_budget(
     committed_bytes: usize,
     pending_bytes: usize,
 ) -> Result<(), CloudSpeechError> {
-    if pending_bytes > MAX_SEGMENT_BYTES
+    if pending_bytes > MAX_TRANSCRIPT_BYTES
         || committed_bytes.saturating_add(pending_bytes) > MAX_MESSAGE_BYTES
     {
         Err(CloudSpeechError::Protocol)
@@ -508,7 +493,7 @@ mod tests {
         let partial = segment(&partial.events[0]);
         let oversized = json!({
             "type": "transcription.text.delta",
-            "text": "x".repeat(MAX_SEGMENT_BYTES)
+            "text": "x".repeat(MAX_TRANSCRIPT_BYTES)
         });
         assert!(matches!(
             state.receive(&oversized.to_string(), 1.0, &mut sequence),

@@ -1,3 +1,10 @@
+//! Platform-independent audio, transcript, question, and error values.
+//!
+//! IDs denote an object. Epochs distinguish successive owners of callbacks.
+//! A session epoch covers the whole meeting, a source epoch covers a single
+//! recognizer stream, and a selection epoch covers a chosen screen source.
+//! Transcript times are elapsed meeting seconds shared by both audio sources.
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -189,6 +196,19 @@ pub struct AudioDiscontinuity {
 }
 
 impl AudioDiscontinuity {
+    pub(crate) fn overlaps(
+        &self,
+        source: AudioSource,
+        epoch: SourceEpoch,
+        start: f64,
+        end: f64,
+    ) -> bool {
+        self.source == source
+            && self.stream_epoch == epoch
+            && self.start_time < end
+            && self.end_time > start
+    }
+
     pub fn dropped_duration(&self) -> f64 {
         self.lost_duration
             .unwrap_or(self.end_time - self.start_time)
@@ -218,6 +238,9 @@ pub struct TranscriptSegment {
     pub revision: u64,
 }
 
+/// Segment-bearing variants share the same revision checks. Replacement
+/// text keeps its ID, source, stream epoch and sequence. Higher revisions may
+/// correct finalized speech, but a partial cannot replace a final.
 #[derive(Debug, Clone)]
 pub enum TranscriptEvent {
     Upsert(TranscriptSegment),
@@ -230,6 +253,7 @@ pub enum TranscriptEvent {
         source: AudioSource,
         stream_epoch: SourceEpoch,
         revision: u64,
+        /// Required when the retraction arrives before its segment.
         sequence: Option<u64>,
     },
     Gap(AudioDiscontinuity),
@@ -274,6 +298,12 @@ pub struct QuestionState {
 }
 
 impl QuestionState {
+    pub(crate) const MAX_PROMPT_BYTES: usize = 1_500;
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.text.len() + self.antecedent.as_ref().map_or(0, String::len)
+    }
+
     pub fn manual(text: impl Into<String>) -> Self {
         Self {
             id: QuestionId::new(),

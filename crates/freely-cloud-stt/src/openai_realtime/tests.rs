@@ -1,6 +1,6 @@
 use super::{OpenAiRealtimeRecognizer, DEFAULT_MODEL_ID, ENDPOINT};
+use crate::test_support::{within, Fixture};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
@@ -8,16 +8,13 @@ use freely_stt::CloudSpeechError;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
-    future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::JoinHandle,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -37,19 +34,10 @@ const FRAME_DURATION: f64 = 0.06;
 const FRAME_SAMPLES: usize = 1440;
 const CAPTURE_OFFSET: f64 = 0.15;
 const CLOCK_TOLERANCE: f64 = 1e-6;
-const DEADLINE: Duration = Duration::from_secs(5);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const SOURCE_EPOCH: SourceEpoch = SourceEpoch::new(11);
 
 type ServerSocket = WebSocketStream<TcpStream>;
-
-struct Client {
-    pipeline: Arc<SourcePipeline>,
-    audio: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
-}
 
 fn recognizer_at(addr: SocketAddr) -> OpenAiRealtimeRecognizer {
     let mut recognizer =
@@ -58,44 +46,6 @@ fn recognizer_at(addr: SocketAddr) -> OpenAiRealtimeRecognizer {
     recognizer.endpoint_override =
         Some(Url::parse(&format!("ws://{addr}/v1/realtime?intent=transcription")).unwrap());
     recognizer
-}
-
-impl Client {
-    fn start(addr: SocketAddr, cancelled_before_start: bool) -> Self {
-        let recognizer = recognizer_at(addr);
-        let audio = Arc::new(AudioIngress::default());
-        let origin = monotonic_uptime_seconds() - 0.5;
-        let pipeline = Arc::new(SourcePipeline::new_streaming(
-            AudioSource::SystemAudio,
-            SOURCE_EPOCH,
-            audio.clone(),
-            Arc::new(recognizer),
-            origin,
-            None,
-        ));
-        if cancelled_before_start {
-            audio.offer(&[0.25; FRAME_SAMPLES], RATE, origin + CAPTURE_OFFSET);
-            pipeline.cancel_token().store(true, Ordering::Release);
-        }
-        let (send, events) = mpsc::unbounded_channel();
-        let running = pipeline.clone();
-        let worker = tokio::spawn(async move {
-            running.run(|event| send.send(event).unwrap()).await;
-        });
-        Self {
-            pipeline,
-            audio,
-            origin,
-            events,
-            worker,
-        }
-    }
-}
-
-async fn within<T>(future: impl Future<Output = T>) -> T {
-    timeout(DEADLINE, future)
-        .await
-        .expect("loopback transcription fixture stalled")
 }
 
 async fn accept_session(listener: &TcpListener) -> ServerSocket {
@@ -288,13 +238,13 @@ async fn verifies_configuration_before_streaming_pcm_and_fences_transcript_to_co
         expect_disconnected(&mut socket).await;
     });
 
-    let Client {
+    let Fixture {
         pipeline,
         audio,
         origin,
         mut events,
         worker,
-    } = Client::start(addr, false);
+    } = Fixture::start(recognizer_at(addr), SOURCE_EPOCH);
     audio.offer(&[-0.5; FRAME_SAMPLES], RATE, origin + CAPTURE_OFFSET);
     let Some(TranscriptEvent::Upsert(interim)) = within(events.recv()).await else {
         panic!("live delta must be available before another frame or commit");
@@ -349,7 +299,7 @@ async fn verifies_configuration_before_streaming_pcm_and_fences_transcript_to_co
 #[tokio::test]
 async fn effective_model_mismatch_refuses_to_send_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client = Client::start(listener.local_addr().unwrap(), false);
+    let client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
     let server = tokio::spawn(async move {
         let mut socket = accept_session(&listener).await;
         let mut effective = read_session_update(&mut socket, "sess_mismatch").await;
@@ -371,7 +321,14 @@ async fn effective_model_mismatch_refuses_to_send_audio() {
 #[tokio::test]
 async fn previously_revoked_consent_prevents_a_connection_even_with_queued_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client = Client::start(listener.local_addr().unwrap(), true);
+    let client = Fixture::start_prepared(
+        recognizer_at(listener.local_addr().unwrap()),
+        SOURCE_EPOCH,
+        |pipeline, audio, origin| {
+            audio.offer(&[0.25; FRAME_SAMPLES], RATE, origin + CAPTURE_OFFSET);
+            pipeline.cancel_token().store(true, Ordering::Release);
+        },
+    );
     within(async {
         tokio::select! {
             biased;
@@ -400,13 +357,13 @@ async fn reject_upgrade(listener: TcpListener, response: String) {
 #[tokio::test]
 async fn capture_gap_retracts_old_partial_and_rebases_new_audio_before_typed_server_failure() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let Client {
+    let Fixture {
         pipeline,
         audio,
         origin,
         mut events,
         worker,
-    } = Client::start(listener.local_addr().unwrap(), false);
+    } = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
     let (fresh_seen, report_failure) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut first = accept_session(&listener).await;
@@ -485,10 +442,9 @@ async fn capture_gap_retracts_old_partial_and_rebases_new_audio_before_typed_ser
     assert!(!format!("{snapshot:?}").contains("Fixture-private provider details"));
 }
 
-#[tokio::test]
-async fn expiry_retires_incomplete_commits_before_publishing_later_completed_items() {
+async fn two_commits_with_only_the_second_complete() -> (Fixture, ServerSocket) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let mut client = Client::start(listener.local_addr().unwrap(), false);
+    let client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
     let start = client.origin + CAPTURE_OFFSET;
     let offer = |index: i32| {
         client.audio.offer(
@@ -533,6 +489,26 @@ async fn expiry_retires_incomplete_commits_before_publishing_later_completed_ite
         }),
     )
     .await;
+    (client, socket)
+}
+
+async fn assert_retired_turns(client: &mut Fixture) {
+    let Some(TranscriptEvent::Gap(gap)) = within(client.events.recv()).await else {
+        panic!("expected a gap for the unfinished first turn");
+    };
+    assert!((gap.start_time - CAPTURE_OFFSET).abs() < CLOCK_TOLERANCE);
+    assert!((gap.end_time - CAPTURE_OFFSET - 2.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
+    let Some(TranscriptEvent::Finalize(done)) = within(client.events.recv()).await else {
+        panic!("expected the acknowledged second turn to survive connection teardown");
+    };
+    assert_eq!(done.text, "Second turn.");
+    assert_eq!(done.start_time, gap.end_time);
+    assert!((done.end_time - CAPTURE_OFFSET - 4.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
+}
+
+#[tokio::test]
+async fn expiry_retires_incomplete_commits_before_publishing_later_completed_items() {
+    let (mut client, mut socket) = two_commits_with_only_the_second_complete().await;
     send_event(
         &mut socket,
         json!({
@@ -541,32 +517,45 @@ async fn expiry_retires_incomplete_commits_before_publishing_later_completed_ite
     )
     .await;
     expect_disconnected(&mut socket).await;
-    let Some(TranscriptEvent::Gap(gap)) = within(client.events.recv()).await else {
-        panic!("expected a gap for the unfinished first turn");
-    };
-    assert!((gap.start_time - CAPTURE_OFFSET).abs() < CLOCK_TOLERANCE);
-    assert!((gap.end_time - CAPTURE_OFFSET - 2.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
-    let Some(TranscriptEvent::Finalize(done)) = within(client.events.recv()).await else {
-        panic!("expected the second turn to survive session expiry");
-    };
-    assert_eq!(done.text, "Second turn.");
-    assert_eq!(done.start_time, gap.end_time);
-    assert!((done.end_time - CAPTURE_OFFSET - 4.0 * FRAME_DURATION).abs() < CLOCK_TOLERANCE);
+    assert_retired_turns(&mut client).await;
     client.pipeline.stop();
     within(client.worker).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_provider_failure_keeps_earlier_acknowledged_finals_in_audio_order() {
+    let (mut client, mut socket) = two_commits_with_only_the_second_complete().await;
+    send_event(
+        &mut socket,
+        json!({"type": "error", "error": {"code": "rate_limit_exceeded"}}),
+    )
+    .await;
+    expect_disconnected(&mut socket).await;
+    within(&mut client.worker).await.unwrap();
+    assert_eq!(
+        client.pipeline.snapshot().cloud_failure,
+        Some(CloudSpeechError::RateLimited)
+    );
+    assert_retired_turns(&mut client).await;
+    // The source supervisor reports the connection failure after draining finals.
+    assert!(matches!(
+        client.events.try_recv(),
+        Ok(TranscriptEvent::Gap(_))
+    ));
+    assert!(client.events.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn expired_session_recovers_only_on_new_authorized_audio_and_limits_redials() {
     for revoke in [false, true] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let Client {
+        let Fixture {
             pipeline,
             audio,
             origin,
             mut events,
             worker,
-        } = Client::start(listener.local_addr().unwrap(), false);
+        } = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
         let expired = json!({
             "type": "error",
             "error": {"type": "invalid_request_error", "code": "session_expired"}
@@ -633,7 +622,7 @@ async fn expired_session_recovers_only_on_new_authorized_audio_and_limits_redial
 async fn upgrade_redirect_cannot_reach_another_recipient() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client = Client::start(listener.local_addr().unwrap(), false);
+    let client = Fixture::start(recognizer_at(listener.local_addr().unwrap()), SOURCE_EPOCH);
     let addr = redirect.local_addr().unwrap();
     let server = tokio::spawn(reject_upgrade(
         listener,

@@ -1,11 +1,15 @@
 use super::*;
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
+use crate::test_support::{within, Fixture};
+use freely_audio::AudioIngress;
 use freely_core::{AudioSource, SourceEpoch, TranscriptEvent, TranscriptFinality};
+use futures_util::SinkExt;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::handshake::server::{Request as HandshakeRequest, Response},
@@ -31,12 +35,6 @@ fn fixture(address: SocketAddr) -> AwsTranscribeRecognizer {
     recognizer.endpoint_override =
         Some(Url::parse(&format!("ws://{address}{}", signing::PATH)).unwrap());
     recognizer
-}
-
-async fn within<T>(work: impl Future<Output = T>) -> T {
-    time::timeout(Duration::from_secs(5), work)
-        .await
-        .expect("local AWS fixture stalled")
 }
 
 async fn accept(listener: TcpListener) -> WebSocketStream<TcpStream> {
@@ -161,21 +159,13 @@ async fn streams_batched_pcm_and_preserves_segment_identity_until_revocation() {
             None | Some(Err(_)) | Some(Ok(Message::Close(_)))
         ));
     });
-    let audio = Arc::new(AudioIngress::default());
-    let origin = monotonic_uptime_seconds() - 1.0;
-    let pipeline = Arc::new(SourcePipeline::new_streaming(
-        AudioSource::SystemAudio,
-        EPOCH,
-        audio.clone(),
-        Arc::new(fixture(address)),
+    let Fixture {
+        pipeline,
+        audio,
         origin,
-        None,
-    ));
-    let (send, mut events) = mpsc::unbounded_channel();
-    let running = pipeline.clone();
-    let worker = tokio::spawn(async move {
-        running.run(|event| send.send(event).unwrap()).await;
-    });
+        mut events,
+        worker,
+    } = Fixture::start(fixture(address), EPOCH);
 
     offer_chunk(&audio, origin, 0, -0.5);
     let TranscriptEvent::Upsert(partial) = within(events.recv()).await.unwrap() else {

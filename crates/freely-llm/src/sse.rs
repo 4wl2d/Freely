@@ -1,16 +1,27 @@
 use crate::types::{LlmEvent, LlmIncompleteReason, LlmUsage, XaiError};
 use serde::Deserialize;
+use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SseEvent {
     pub name: Option<String>,
     pub data: String,
 }
 
+// Both fields are untrusted provider data, before credential filtering.
+impl fmt::Debug for SseEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SseEvent")
+            .field("named", &self.name.is_some())
+            .field("data_bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Byte-oriented strict UTF-8 SSE parser (256 KiB line/event cap).
 pub struct SseParser {
     line: Vec<u8>,
-    data_lines: Vec<String>,
+    data: Option<String>,
     name: Option<String>,
     skip_lf: bool,
     event_bytes: usize,
@@ -28,7 +39,7 @@ impl SseParser {
     pub fn new(max_event_bytes: usize) -> Self {
         Self {
             line: Vec::with_capacity(512),
-            data_lines: Vec::new(),
+            data: None,
             name: None,
             skip_lf: false,
             event_bytes: 0,
@@ -70,7 +81,7 @@ impl SseParser {
             return Err(XaiError::MalformedStream);
         }
         self.line.clear();
-        self.data_lines.clear();
+        self.data = None;
         self.name = None;
         self.event_bytes = 0;
         Ok(())
@@ -85,36 +96,34 @@ impl SseParser {
                 text = stripped;
             }
         }
-        let owned = text.to_string();
-        self.line.clear();
-
-        if owned.is_empty() {
+        if text.is_empty() {
+            self.line.clear();
             let name = self.name.take();
             self.event_bytes = 0;
-            if self.data_lines.is_empty() {
-                return Ok(None);
-            }
-            let data = self.data_lines.join("\n");
-            self.data_lines.clear();
-            return Ok(Some(SseEvent { name, data }));
+            return Ok(self.data.take().map(|data| SseEvent { name, data }));
         }
 
-        self.event_bytes = self.event_bytes.saturating_add(owned.len() + 1);
+        self.event_bytes = self.event_bytes.saturating_add(text.len() + 1);
         if self.event_bytes > self.max_event_bytes {
             return Err(XaiError::MalformedStream);
         }
-        if owned.starts_with(':') {
-            return Ok(None);
-        }
-        let (field, value) = match owned.split_once(':') {
+        let (field, value) = match text.split_once(':') {
             Some((f, rest)) => (f, rest.strip_prefix(' ').unwrap_or(rest)),
-            None => (owned.as_str(), ""),
+            None => (text, ""),
         };
         match field {
-            "data" => self.data_lines.push(value.to_string()),
-            "event" => self.name = Some(value.to_string()),
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            },
+            // An empty event field resets a previous name to the default.
+            "event" => self.name = (!value.is_empty()).then(|| value.to_string()),
             _ => {}
         }
+        self.line.clear();
         Ok(None)
     }
 }

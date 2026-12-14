@@ -1,381 +1,33 @@
+//! Reconcile recognized questions in turn order. The recent history is bounded
+//! independently from active transcript turns so evicting a history item must
+//! neither trigger it again nor sever its follow-up dependencies.
+
+mod intent;
+mod russian;
+
+pub use intent::IntentHeuristics;
+
 use crate::domain::{
     AudioSource, ConversationTurn, QuestionId, QuestionState, QuestionTrigger, SegmentId, TurnId,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub struct IntentHeuristics;
+pub(crate) const HISTORY_COUNT: usize = 20;
+pub(crate) const HISTORY_BYTES: usize = 128 * 1_024;
 
-impl IntentHeuristics {
-    pub fn material_text(text: &str) -> String {
-        if text.is_ascii() {
-            let bytes = text.as_bytes();
-            let mut out = String::with_capacity(bytes.len());
-            let mut need_space = false;
-            for (i, &b) in bytes.iter().enumerate() {
-                let c = b.to_ascii_lowercase();
-                let keep = c.is_ascii_alphanumeric()
-                    || matches!(
-                        c,
-                        b'=' | b'<' | b'>' | b'+' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~'
-                    )
-                    || (c == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'=')
-                    || (matches!(c, b'.' | b'-' | b'_')
-                        && i > 0
-                        && i + 1 < bytes.len()
-                        && bytes[i - 1].is_ascii_alphanumeric()
-                        && bytes[i + 1].is_ascii_alphanumeric());
-                if keep {
-                    if need_space && !out.is_empty() {
-                        out.push(' ');
-                    }
-                    need_space = false;
-                    out.push(c as char);
-                } else {
-                    need_space = true;
-                }
-            }
-            return out;
-        }
-        let lower = text.to_lowercase();
-        let scalars: Vec<char> = lower.chars().collect();
-        let mut out = String::with_capacity(lower.len());
-        let mut need_space = false;
-        for (i, &c) in scalars.iter().enumerate() {
-            let keep = c.is_alphanumeric()
-                || "=<>+*/%&|^~".contains(c)
-                || (c == '!' && i + 1 < scalars.len() && scalars[i + 1] == '=')
-                || (matches!(c, '.' | '-' | '_')
-                    && i > 0
-                    && i + 1 < scalars.len()
-                    && scalars[i - 1].is_alphanumeric()
-                    && scalars[i + 1].is_alphanumeric());
-            if keep {
-                if need_space && !out.is_empty() {
-                    out.push(' ');
-                }
-                need_space = false;
-                out.push(c);
-            } else {
-                need_space = true;
-            }
-        }
-        out
-    }
-
-    pub fn classify(text: &str, has_antecedent: bool) -> Option<QuestionTrigger> {
-        if !text.is_ascii() {
-            // Russian indirect speech routinely puts a comma before the
-            // question word. Only consider an independent sentence here.
-            let end = text.trim().trim_end_matches(['.', '?', '!', ';']);
-            let sentence = end.rsplit(['?', '!', ';', '\n']).next()?.trim();
-            let sentence = sentence.rsplit(". ").next()?.trim();
-            if matches!(sentence.chars().next(), Some('А'..='я' | 'Ё' | 'ё')) {
-                return Self::classify_russian(
-                    sentence,
-                    has_antecedent,
-                    text.trim_end().ends_with('?'),
-                );
-            }
-        }
-        if let Some(trigger) = Self::classify_leading(text, has_antecedent) {
-            return Some(trigger);
-        }
-        let mut clauses = text
-            .split(|c: char| ",;.!?\n—".contains(c))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        clauses.next()?;
-        let final_clause = clauses.next_back()?;
-        Self::classify_leading(final_clause, has_antecedent)
-    }
-
-    fn classify_russian(
-        sentence: &str,
-        has_antecedent: bool,
-        question_mark: bool,
-    ) -> Option<QuestionTrigger> {
-        let normalized = Self::material_text(sentence);
-        let prompt = normalized
-            .strip_prefix("пожалуйста ")
-            .unwrap_or(&normalized);
-        let continuation = prompt.strip_prefix("а ");
-        let prompt = continuation.unwrap_or(prompt);
-        if matches!(
-            prompt,
-            "почему"
-                | "зачем"
-                | "как так"
-                | "почему нет"
-                | "что дальше"
-                | "что ещё"
-                | "что еще"
-        ) || (continuation.is_some() && prompt.starts_with("если "))
-        {
-            return has_antecedent.then_some(QuestionTrigger::FollowUp);
-        }
-        if has_antecedent
-            && (prompt.starts_with("что если ")
-                || prompt.starts_with("как насчёт ")
-                || prompt.starts_with("как насчет "))
-        {
-            return Some(QuestionTrigger::FollowUp);
-        }
-
-        let mut words = prompt.split_whitespace();
-        let first = words.next()?;
-        let second = words.next()?;
-        let third = words.next();
-        // Frequent discourse markers, subordinate clauses and rhetorical
-        // questions can look like requests even with accurate punctuation.
-        if matches!(
-            (first, second),
-            (
-                "как",
-                "только" | "обычно" | "правило" | "раз" | "минимум" | "известно" | "и"
-            ) | ("что", "касается" | "ж" | "же" | "тут")
-                | ("кто", "бы" | "же")
-                | ("почему", "бы")
-                | ("сколько", "можно")
-        ) || (matches!(first, "как" | "когда") && sentence.contains(',') && !question_mark)
-            || matches!(prompt, "кому это нужно" | "кто знает" | "что поделаешь")
-        {
-            return None;
-        }
-        let imperative = first.strip_suffix("те").unwrap_or(first);
-        if [
-            "объясни",
-            "поясни",
-            "расскажи",
-            "сравни",
-            "опиши",
-            "покажи",
-            "напиши",
-            "предложи",
-            "приведи",
-            "перечисли",
-            "уточни",
-            "подскажи",
-            "скажи",
-        ]
-        .contains(&imperative)
-        {
-            return Some(QuestionTrigger::Imperative);
-        }
-        let interrogative = [
-            "почему",
-            "зачем",
-            "как",
-            "что",
-            "кто",
-            "когда",
-            "где",
-            "куда",
-            "откуда",
-            "сколько",
-            "насколько",
-            "чем",
-            "какой",
-            "какая",
-            "какое",
-            "какие",
-            "какую",
-            "каким",
-            "каких",
-            "какими",
-            "какого",
-            "какому",
-            "чей",
-            "чья",
-            "чьи",
-            "чьё",
-            "кому",
-            "кого",
-        ]
-        .contains(&first);
-        // Word order alone cannot distinguish a Russian yes/no question
-        // from a statement. Require both punctuation and direct address.
-        if question_mark
-            && third.is_some()
-            && !sentence.contains([':', '«', '»', '"'])
-            && !matches!(second, "же" | "ведь" | "разве")
-            && !second.starts_with("спроси")
-            && !second.starts_with("сказа")
-            && matches!(
-                (first, second),
-                ("вы" | "ты" | "вам" | "тебе", _) | ("у", "вас" | "тебя")
-            )
-        {
-            return Some(QuestionTrigger::Interrogative);
-        }
-        let request_verb = match (first, second) {
-            ("вы", "можете") | ("ты", "можешь") => third,
-            ("можешь" | "можете", verb) => Some(verb),
-            _ => None,
-        };
-        let request = matches!(
-            (first, second),
-            ("в", "чём" | "чем" | "каком" | "какой")
-                | ("на", "что" | "каком" | "какой")
-                | ("для", "чего")
-                | ("с", "чем" | "кем" | "какой" | "какими" | "какого")
-                | ("о", "чём" | "чем" | "ком" | "какой" | "каких")
-                | ("по", "какой" | "каким")
-        ) || request_verb.is_some_and(|verb| {
-            verb != "не"
-                && (question_mark
-                    || matches!(
-                        verb,
-                        "объяснить"
-                            | "пояснить"
-                            | "показать"
-                            | "подсказать"
-                            | "рассказать"
-                            | "описать"
-                            | "сравнить"
-                            | "уточнить"
-                            | "привести"
-                    ))
-        }) || (matches!(
-            (first, second, third),
-            ("не", "могли" | "мог" | "могла", Some("бы"))
-        ) && words.next().is_some())
-            || second == "ли";
-        if (interrogative && (third.is_some() || question_mark)) || (request && third.is_some()) {
-            return Some(QuestionTrigger::Interrogative);
-        }
-        None
-    }
-
-    fn classify_leading(text: &str, has_antecedent: bool) -> Option<QuestionTrigger> {
-        let normalized = Self::material_text(text);
-        let mut words = normalized.split_whitespace();
-        let first = words.next()?;
-        let second = words.next();
-        let has_third = words.next().is_some();
-        let has_fourth = words.next().is_some();
-
-        if has_antecedent
-            && matches!(
-                normalized.as_str(),
-                "why" | "why not" | "how so" | "what else" | "what next" | "and then"
-            )
-        {
-            return Some(QuestionTrigger::FollowUp);
-        }
-        if has_third && !has_fourth && matches!(second, Some("vs" | "versus")) {
-            return Some(QuestionTrigger::Imperative);
-        }
-        if normalized.starts_with("difference between ") && has_fourth {
-            return Some(QuestionTrigger::Imperative);
-        }
-        if second.is_some()
-            && matches!(
-                first,
-                "explain"
-                    | "compare"
-                    | "describe"
-                    | "implement"
-                    | "design"
-                    | "write"
-                    | "demonstrate"
-                    | "outline"
-                    | "discuss"
-            )
-        {
-            return Some(QuestionTrigger::Imperative);
-        }
-        if !has_third {
-            return None;
-        }
-        const FOLLOWUPS: [&str; 12] = [
-            "and what",
-            "what about",
-            "how about",
-            "now assume",
-            "now suppose",
-            "and if",
-            "but what",
-            "would your previous",
-            "would that",
-            "does that",
-            "could that",
-            "what if",
-        ];
-        if has_antecedent && FOLLOWUPS.iter().any(|p| normalized.starts_with(p)) {
-            return Some(QuestionTrigger::FollowUp);
-        }
-        if matches!(
-            first,
-            "what" | "why" | "how" | "when" | "where" | "which" | "who"
-        ) {
-            return Some(QuestionTrigger::Interrogative);
-        }
-        if matches!(
-            first,
-            "can"
-                | "could"
-                | "would"
-                | "should"
-                | "will"
-                | "do"
-                | "does"
-                | "did"
-                | "is"
-                | "are"
-                | "have"
-                | "has"
-        ) {
-            if matches!(
-                second,
-                Some(
-                    "you"
-                        | "we"
-                        | "i"
-                        | "it"
-                        | "this"
-                        | "that"
-                        | "there"
-                        | "the"
-                        | "a"
-                        | "an"
-                        | "your"
-                        | "our"
-                        | "these"
-                        | "those"
-                )
-            ) {
-                return Some(QuestionTrigger::Interrogative);
-            }
-        }
-        if matches!(
-            first,
-            "explain"
-                | "compare"
-                | "describe"
-                | "implement"
-                | "design"
-                | "write"
-                | "demonstrate"
-                | "show"
-                | "tell"
-                | "walk"
-                | "outline"
-                | "discuss"
-        ) {
-            return Some(QuestionTrigger::Imperative);
-        }
-        if let Some(rest) = normalized.strip_prefix("please ") {
-            return Self::classify(rest, has_antecedent);
-        }
-        None
-    }
+/// Preserve the actual supporting segment IDs. A late prepend or a split
+/// means the turn ID may not match any one segment's ID.
+#[derive(Debug, Clone)]
+struct TrackedQuestion {
+    question: QuestionState,
+    segments: Vec<SegmentId>,
 }
 
 #[derive(Debug, Clone)]
 pub struct QuestionDetector {
     pub trigger_local_speech: bool,
     questions: Vec<QuestionState>,
-    by_turn: HashMap<TurnId, QuestionState>,
+    by_turn: HashMap<TurnId, TrackedQuestion>,
     question_revisions: HashMap<TurnId, u64>,
     revision_order: VecDeque<TurnId>,
     maximum_questions: usize,
@@ -384,7 +36,7 @@ pub struct QuestionDetector {
 
 impl Default for QuestionDetector {
     fn default() -> Self {
-        Self::new(20, 128 * 1_024)
+        Self::new(HISTORY_COUNT, HISTORY_BYTES)
     }
 }
 
@@ -419,180 +71,217 @@ impl QuestionDetector {
         turn_ids: &HashSet<TurnId>,
     ) -> (Option<QuestionState>, Vec<QuestionId>) {
         let mut invalidated = Vec::new();
-        self.by_turn.retain(|k, _| turn_ids.contains(k));
-        let mut changed: HashSet<QuestionId> = HashSet::new();
-        let mut preceding: Option<QuestionState> = self
+        // A turn can age out of the transcript while its question remains
+        // useful to the first follow-up still in the active window.
+        let mut preceding = self
             .questions
             .iter()
             .rev()
             .find(|q| !q.supporting_turn_ids.iter().any(|id| turn_ids.contains(id)))
             .cloned();
-
-        let trigger_local = self.trigger_local_speech;
+        let mut latest_changed = false;
+        let local = self.trigger_local_speech;
         for turn in turns
             .iter()
-            .filter(|t| t.is_stable && (t.source == AudioSource::SystemAudio || trigger_local))
+            .filter(|t| t.source == AudioSource::SystemAudio || local)
         {
-            if turn.has_audio_gap {
-                let mut single = HashSet::new();
-                single.insert(turn.id);
-                invalidated.extend(self.retract_turns(&single));
-                preceding = None;
+            let old = self.by_turn.get_mut(&turn.id).map(|entry| {
+                if entry.segments != turn.segment_ids {
+                    entry.segments.clone_from(&turn.segment_ids);
+                }
+                &entry.question
+            });
+            if !turn.is_stable {
                 continue;
             }
-            let old = self.by_turn.get(&turn.id).cloned();
-            let has_ant =
-                preceding.is_some() || old.as_ref().and_then(|o| o.antecedent.as_ref()).is_some();
-            let Some(trigger) = IntentHeuristics::classify(&turn.text, has_ant) else {
-                if let Some(old_q) = self.by_turn.remove(&turn.id) {
-                    self.questions.retain(|q| q.id != old_q.id);
-                    invalidated.push(old_q.id);
+            if turn.has_audio_gap {
+                if old.is_some() {
+                    invalidated.extend(self.retract_turns(&[turn.id].into()));
+                }
+                preceding = None;
+                latest_changed = false;
+                continue;
+            }
+            let has_antecedent = preceding.is_some() || old.is_some_and(|q| q.antecedent.is_some());
+            let trigger = IntentHeuristics::classify(&turn.text, has_antecedent);
+            let (related_prior_question, antecedent) = if trigger == Some(QuestionTrigger::FollowUp)
+            {
+                match preceding.as_ref() {
+                    Some(prior) => (Some(prior.id), bounded_antecedent(prior)),
+                    None => (
+                        old.and_then(|q| q.related_prior_question),
+                        old.and_then(|q| q.antecedent.clone()),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+            // Never submit a dependent question without its subject. A
+            // correction to a statement likewise withdraws its dependents.
+            let Some(trigger) =
+                trigger.filter(|kind| *kind != QuestionTrigger::FollowUp || antecedent.is_some())
+            else {
+                if old.is_some() {
+                    invalidated.extend(self.retract_turns(&[turn.id].into()));
                 }
                 continue;
             };
-            let related = if trigger == QuestionTrigger::FollowUp {
-                preceding.as_ref()
-            } else {
-                None
-            };
-            let new_antecedent = if let Some(rel) = related {
-                let mut parts = Vec::new();
-                if let Some(ant) = &rel.antecedent {
-                    parts.push(ant.as_str());
-                }
-                parts.push(rel.text.as_str());
-                Some(parts.join("\n"))
-            } else if trigger == QuestionTrigger::FollowUp {
-                old.as_ref().and_then(|o| o.antecedent.clone())
-            } else {
-                None
-            };
-            let antecedent = Self::bounded_antecedent(new_antecedent);
-            if let Some(ref old_q) = old {
-                if IntentHeuristics::material_text(&old_q.text)
-                    == IntentHeuristics::material_text(&turn.text)
-                    && IntentHeuristics::material_text(old_q.antecedent.as_deref().unwrap_or(""))
-                        == IntentHeuristics::material_text(antecedent.as_deref().unwrap_or(""))
+            if let Some(old) = old {
+                if old.trigger_reason == trigger
+                    && old.related_prior_question == related_prior_question
+                    && equivalent(&old.text, &turn.text)
+                    && equivalent(
+                        old.antecedent.as_deref().unwrap_or_default(),
+                        antecedent.as_deref().unwrap_or_default(),
+                    )
                 {
-                    preceding = Some(old_q.clone());
+                    preceding = Some(old.clone());
+                    latest_changed = false;
                     continue;
                 }
-            }
-
-            let next_revision = self
-                .question_revisions
-                .get(&turn.id)
-                .copied()
-                .or_else(|| old.as_ref().map(|o| o.revision))
-                .unwrap_or(0)
-                + 1;
-            if !self.question_revisions.contains_key(&turn.id) {
-                self.revision_order.push_back(turn.id);
-            }
-            self.question_revisions.insert(turn.id, next_revision);
-            while self.revision_order.len() > 2_000 {
-                if let Some(evicted_turn) = self.revision_order.pop_front() {
-                    self.question_revisions.remove(&evicted_turn);
-                }
+                invalidated.push(old.id);
             }
 
             let value = QuestionState {
-                id: old
-                    .as_ref()
-                    .map(|o| o.id)
-                    .unwrap_or_else(|| QuestionId::from_uuid(turn.id.raw_value())),
-                revision: next_revision,
+                id: QuestionId::from_uuid(turn.id.raw_value()),
+                revision: self.next_revision(turn.id),
                 supporting_turn_ids: vec![turn.id],
                 text: turn.text.clone(),
                 trigger_reason: trigger,
-                related_prior_question: related.map(|r| r.id).or_else(|| {
-                    if trigger == QuestionTrigger::FollowUp {
-                        old.as_ref().and_then(|o| o.related_prior_question)
-                    } else {
-                        None
-                    }
-                }),
+                related_prior_question,
                 antecedent,
                 source: Some(turn.source),
             };
-
-            if let Some(ref old_q) = old {
-                if let Some(pos) = self.questions.iter().position(|q| q.id == old_q.id) {
-                    self.questions[pos] = value.clone();
-                    invalidated.push(old_q.id);
-                } else {
-                    self.questions.push(value.clone());
-                }
+            if let Some(stored) = self.questions.iter_mut().find(|q| q.id == value.id) {
+                *stored = value.clone();
             } else {
                 self.questions.push(value.clone());
             }
-            self.by_turn.insert(turn.id, value.clone());
-            changed.insert(value.id);
+            self.by_turn.insert(
+                turn.id,
+                TrackedQuestion {
+                    question: value.clone(),
+                    segments: turn.segment_ids.clone(),
+                },
+            );
             preceding = Some(value);
+            latest_changed = true;
         }
-
-        while !self.questions.is_empty()
-            && (self.questions.len() > self.maximum_questions
-                || self
-                    .questions
-                    .iter()
-                    .map(|q| q.text.len() + q.antecedent.as_ref().map_or(0, String::len))
-                    .sum::<usize>()
-                    > self.maximum_bytes)
-        {
-            self.questions.remove(0);
-        }
-
-        let new_q = preceding.and_then(|q| {
-            if changed.contains(&q.id) {
-                Some(q)
-            } else {
-                None
-            }
+        self.trim_history();
+        // Keep deduplication for every active turn and provenance for each
+        // recent question whose original speech has already been evicted.
+        self.by_turn.retain(|id, entry| {
+            turn_ids.contains(id) || self.questions.iter().any(|q| q.id == entry.question.id)
         });
-        (new_q, invalidated)
+        // Correcting an older question must not replay a newer unchanged one.
+        (preceding.filter(|_| latest_changed), invalidated)
+    }
+
+    fn next_revision(&mut self, id: TurnId) -> u64 {
+        let next = self
+            .question_revisions
+            .get(&id)
+            .copied()
+            .or_else(|| self.by_turn.get(&id).map(|entry| entry.question.revision))
+            .unwrap_or_default()
+            + 1;
+        if self.question_revisions.insert(id, next).is_none() {
+            self.revision_order.push_back(id);
+        }
+        if self.revision_order.len() > 2_000 {
+            if let Some(expired) = self.revision_order.pop_front() {
+                self.question_revisions.remove(&expired);
+            }
+        }
+        next
+    }
+
+    fn trim_history(&mut self) {
+        let mut bytes = 0;
+        let retained = self
+            .questions
+            .iter()
+            .rev()
+            .take(self.maximum_questions)
+            .take_while(|q| {
+                bytes += q.retained_bytes();
+                bytes <= self.maximum_bytes
+            })
+            .count();
+        self.questions.drain(..self.questions.len() - retained);
     }
 
     pub fn retract_segments(&mut self, segment_ids: &HashSet<SegmentId>) -> Vec<QuestionId> {
-        let turn_ids: HashSet<TurnId> = segment_ids
+        let affected = self
+            .by_turn
             .iter()
-            .map(|id| TurnId::from_uuid(id.raw_value()))
+            .filter(|(_, entry)| entry.segments.iter().any(|id| segment_ids.contains(id)))
+            .map(|(&turn_id, _)| turn_id)
             .collect();
-        self.retract_turns(&turn_ids)
+        self.retract_turns(&affected)
     }
 
     pub fn retract_turns(&mut self, turn_ids: &HashSet<TurnId>) -> Vec<QuestionId> {
-        let mut ids: HashSet<QuestionId> = self
-            .questions
+        if turn_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut ids: HashSet<_> = turn_ids
             .iter()
-            .filter(|q| q.supporting_turn_ids.iter().any(|id| turn_ids.contains(id)))
-            .map(|q| q.id)
+            .filter_map(|id| self.by_turn.get(id).map(|entry| entry.question.id))
             .collect();
-        let mut prior_count = usize::MAX;
-        while prior_count != ids.len() {
-            prior_count = ids.len();
-            for q in &self.questions {
-                if let Some(rel) = q.related_prior_question {
-                    if ids.contains(&rel) {
-                        ids.insert(q.id);
-                    }
-                }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        // Reconstruct the dependency graph only when a question was actually withdrawn.
+        let mut children: HashMap<QuestionId, Vec<QuestionId>> = HashMap::new();
+        for entry in self.by_turn.values() {
+            if let Some(parent) = entry.question.related_prior_question {
+                children.entry(parent).or_default().push(entry.question.id);
+            }
+        }
+        let mut pending: Vec<_> = ids.iter().copied().collect();
+        while let Some(parent) = pending.pop() {
+            if let Some(dependents) = children.remove(&parent) {
+                pending.extend(dependents.into_iter().filter(|id| ids.insert(*id)));
             }
         }
         self.questions.retain(|q| !ids.contains(&q.id));
-        self.by_turn.retain(|_, q| !ids.contains(&q.id));
+        self.by_turn
+            .retain(|_, entry| !ids.contains(&entry.question.id));
         ids.into_iter().collect()
     }
+}
 
-    fn bounded_antecedent(value: Option<String>) -> Option<String> {
-        let value = value?;
-        let mut lines: Vec<&str> = value.split('\n').filter(|s| !s.is_empty()).collect();
-        while lines.len() > 1
-            && (lines.iter().map(|s| s.len()).sum::<usize>() + lines.len().saturating_sub(1))
-                > 1_000
-        {
-            lines.remove(1);
-        }
-        Some(lines.join("\n"))
+fn equivalent(left: &str, right: &str) -> bool {
+    left == right || IntentHeuristics::material_text(left) == IntentHeuristics::material_text(right)
+}
+
+/// Keep the original subject and as many of the most recent constraints as fit.
+/// Preserve whole lines so a cut-off negation cannot change the question.
+fn bounded_antecedent(prior: &QuestionState) -> Option<String> {
+    let mut lines = prior
+        .antecedent
+        .iter()
+        .chain(std::iter::once(&prior.text))
+        .flat_map(|part| part.split('\n'))
+        .filter(|line| !line.is_empty());
+    let subject = lines.next()?;
+    // An unanswerable multi-kilobyte question must not be multiplied by
+    // every subsequent "Why?" in the transcript. Keep the original intact
+    // so its caller still receives the normal capacity error.
+    if subject.len() > QuestionState::MAX_PROMPT_BYTES {
+        return None;
     }
+    let mut bytes = subject.len();
+    let mut recent = Vec::new();
+    for line in lines.rev() {
+        bytes += 1 + line.len();
+        if bytes > 1_000 {
+            break;
+        }
+        recent.push(line);
+    }
+    recent.push(subject);
+    recent.reverse();
+    Some(recent.join("\n"))
 }

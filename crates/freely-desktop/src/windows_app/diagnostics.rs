@@ -244,7 +244,7 @@ pub(super) fn render(
         )),
     };
     style
-        .box_()
+        .card()
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)

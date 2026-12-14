@@ -1,28 +1,25 @@
-use crate::deepgram::{classify_socket_error, close_probe, system_tls};
+//! Mistral Voxtral transcribes an append-only stream with delayed turn boundaries.
+
+use crate::http::valid_identifier;
+use crate::pcm::{self, first_audio};
+use crate::websocket::{
+    self, classify_socket_error, close_probe, ensure_active, flush_pong, system_tls, wait_deadline,
+    write_message, Heartbeat, Socket, OPEN_TIMEOUT,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use freely_audio::{
     AudioNormalizer, CapturedAudio, SpeechStreamFuture, StreamingSpeechInput, StreamingSpeechIo,
     StreamingSpeechOutput, StreamingSpeechSource, StreamingSpeechTranscribing,
 };
 use freely_stt::{CloudSpeechError, SttError};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::{
-    future::{pending, poll_fn, Future},
-    sync::Arc,
-    task::Poll,
-    time::Duration,
-};
-use tokio::{net::TcpStream, sync::mpsc, time};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::{header::AUTHORIZATION, HeaderValue, Request},
-        protocol::WebSocketConfig,
-        Message,
-    },
-    Connector, MaybeTlsStream, WebSocketStream,
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{header::AUTHORIZATION, HeaderValue, Request},
+    Message,
 };
 use url::Url;
 
@@ -34,18 +31,13 @@ use results::Results;
 
 const ENDPOINT: &str = "wss://api.mistral.ai/v1/audio/transcriptions/realtime";
 pub const DEFAULT_MODEL_ID: &str = "voxtral-mini-transcribe-realtime-3-0";
-const SAMPLE_RATE: usize = 16_000;
+const SAMPLE_RATE: usize = pcm::SAMPLE_RATE as usize;
 const PCM_CHUNK_SAMPLES: usize = SAMPLE_RATE / 10;
 const STREAMING_DELAY_MS: u64 = 480;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const FINAL_TIMEOUT: Duration = Duration::from_secs(6);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 const FLUSH_AUDIO: &str = r#"{"type":"input_audio.flush"}"#;
 const END_AUDIO: &str = r#"{"type":"input_audio.end"}"#;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub struct VoxtralRecognizer {
     model: String,
@@ -70,12 +62,7 @@ impl VoxtralRecognizer {
         {
             return Err(CloudSpeechError::Configuration);
         }
-        if !valid_identifier(api_key, 4096) {
-            return Err(CloudSpeechError::Authentication);
-        }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .map_err(|_| CloudSpeechError::Authentication)?;
-        authorization.set_sensitive(true);
+        let authorization = crate::http::api_key_header("Bearer ", api_key)?;
         Ok(Self {
             model,
             language,
@@ -138,20 +125,7 @@ impl VoxtralRecognizer {
 
     async fn connect(&self, output: Option<&StreamingSpeechOutput>) -> Result<Socket, SttError> {
         ensure_active(output)?;
-        let config = WebSocketConfig::default()
-            .read_buffer_size(16 * 1024)
-            .write_buffer_size(0)
-            .max_write_buffer_size(256 * 1024)
-            .max_frame_size(Some(MAX_MESSAGE_BYTES))
-            .max_message_size(Some(MAX_MESSAGE_BYTES));
-        let connector = Connector::Rustls(self.tls.clone());
-        let (mut socket, _) = time::timeout(
-            OPEN_TIMEOUT,
-            connect_async_tls_with_config(self.request()?, Some(config), false, Some(connector)),
-        )
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(classify_socket_error)?;
+        let mut socket = websocket::connect(self.request()?, &self.tls, MAX_MESSAGE_BYTES).await?;
         time::timeout(OPEN_TIMEOUT, async {
             let created = wait_for_session(&mut socket, "session.created", output).await?;
             let id = created["request_id"]
@@ -193,10 +167,7 @@ impl VoxtralRecognizer {
     ) -> Result<(), SttError> {
         let (mut input, output) = io.split();
         let mut sequence = 0;
-        while let Some(frame) = first_audio(&mut input).await {
-            if !frame.timestamp.is_finite() || frame.timestamp < 0.0 {
-                return Err(CloudSpeechError::InvalidAudio.into());
-            }
+        while let Some(frame) = first_audio(&mut input).await? {
             let socket = self.connect(Some(&output)).await?;
             let mut results = Results::new(source, frame.timestamp);
             let mut connection = Connection {
@@ -227,12 +198,6 @@ impl StreamingSpeechTranscribing for VoxtralRecognizer {
     }
 }
 
-fn valid_identifier(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_bytes
-        && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
 fn matches_model(requested: &str, actual: Option<&str>) -> bool {
     actual == Some(requested)
         || (actual == Some(DEFAULT_MODEL_ID)
@@ -240,48 +205,6 @@ fn matches_model(requested: &str, actual: Option<&str>) -> bool {
                 requested,
                 "voxtral-mini-transcribe-realtime-3" | "voxtral-mini-transcribe-realtime-latest"
             ))
-}
-
-fn ensure_active(output: Option<&StreamingSpeechOutput>) -> Result<(), SttError> {
-    if output.is_some_and(StreamingSpeechOutput::is_cancelled) {
-        Err(SttError::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-
-async fn write_message(
-    socket: &mut Socket,
-    message: Message,
-    output: Option<&StreamingSpeechOutput>,
-) -> Result<(), SttError> {
-    let send = socket.send(message);
-    tokio::pin!(send);
-    time::timeout(
-        WRITE_TIMEOUT,
-        poll_fn(|cx| {
-            if let Err(error) = ensure_active(output) {
-                return Poll::Ready(Err(error));
-            }
-            send.as_mut()
-                .poll(cx)
-                .map(|result| result.map_err(|error| classify_socket_error(error).into()))
-        }),
-    )
-    .await
-    .map_err(|_| CloudSpeechError::TimedOut)?
-}
-
-async fn flush_pong(
-    socket: &mut Socket,
-    output: Option<&StreamingSpeechOutput>,
-) -> Result<(), SttError> {
-    ensure_active(output)?;
-    time::timeout(WRITE_TIMEOUT, socket.flush())
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(classify_socket_error)?;
-    Ok(())
 }
 
 async fn wait_for_session(
@@ -314,24 +237,6 @@ async fn wait_for_session(
     Err(CloudSpeechError::Disconnected.into())
 }
 
-async fn first_audio(input: &mut mpsc::Receiver<StreamingSpeechInput>) -> Option<CapturedAudio> {
-    while let Some(command) = input.recv().await {
-        if let StreamingSpeechInput::Audio(frame) = command {
-            if !frame.samples.is_empty() {
-                return Some(frame);
-            }
-        }
-    }
-    None
-}
-
-async fn wait_deadline(deadline: Option<time::Instant>) {
-    match deadline {
-        Some(deadline) => time::sleep_until(deadline).await,
-        None => pending::<()>().await,
-    }
-}
-
 struct Connection {
     socket: Socket,
     normalizer: AudioNormalizer,
@@ -344,21 +249,12 @@ impl Connection {
         frame: CapturedAudio,
         output: &StreamingSpeechOutput,
     ) -> Result<(), SttError> {
-        let samples = self
-            .normalizer
-            .convert_into_scratch(&frame)
-            .map_err(|_| CloudSpeechError::InvalidAudio)?;
+        let samples = pcm::normalize(&mut self.normalizer, &frame)?;
+        let mut pcm = Vec::with_capacity(PCM_CHUNK_SAMPLES * 2);
         for chunk in samples.chunks(PCM_CHUNK_SAMPLES) {
-            let mut pcm = Vec::with_capacity(chunk.len() * 2);
-            for &sample in chunk {
-                let sample = if sample.is_finite() {
-                    f64::from(sample.clamp(-1.0, 1.0))
-                } else {
-                    0.0
-                };
-                pcm.extend_from_slice(&((sample * 32_768.0).round() as i16).to_le_bytes());
-            }
-            let append = json!({"type": "input_audio.append", "audio": STANDARD.encode(pcm)});
+            pcm.clear();
+            pcm::append(&mut pcm, chunk);
+            let append = json!({"type": "input_audio.append", "audio": STANDARD.encode(&pcm)});
             write_message(
                 &mut self.socket,
                 Message::Text(append.to_string().into()),
@@ -382,10 +278,8 @@ impl Connection {
         sequence: &mut u64,
     ) -> Result<bool, SttError> {
         self.send_audio(first, output).await?;
-        let mut ping = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
-        ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        let mut ping_nonce = 0u64;
-        let mut outstanding_ping = None;
+        let mut ping = Heartbeat::interval();
+        let heartbeat = Heartbeat::default();
         let mut final_deadline = None;
         let mut flushed_samples = 0;
         let mut received_done_while_ending = false;
@@ -415,11 +309,7 @@ impl Connection {
                         }
                     }
                     Some(Message::Ping(_)) => flush_pong(&mut self.socket, Some(output)).await?,
-                    Some(Message::Pong(data)) => {
-                        if outstanding_ping.as_ref().is_some_and(|id: &[u8; 8]| data.as_ref() == id) {
-                            outstanding_ping = None;
-                        }
-                    }
+                    Some(Message::Pong(data)) => heartbeat.pong(&data),
                     Some(Message::Close(_)) | None if received_done_while_ending => return Ok(false),
                     Some(Message::Close(_)) | None => return Err(CloudSpeechError::Disconnected.into()),
                     _ => return Err(CloudSpeechError::Protocol.into()),
@@ -459,15 +349,7 @@ impl Connection {
                     };
                 }
                 _ = ping.tick() => {
-                    if outstanding_ping.is_some() {
-                        return Err(CloudSpeechError::TimedOut.into());
-                    }
-                    ping_nonce = ping_nonce.wrapping_add(1);
-                    let marker = ping_nonce.to_le_bytes();
-                    write_message(
-                        &mut self.socket, Message::Ping(marker.to_vec().into()), Some(output),
-                    ).await?;
-                    outstanding_ping = Some(marker);
+                    write_message(&mut self.socket, heartbeat.ping()?, Some(output)).await?;
                 }
             }
         }

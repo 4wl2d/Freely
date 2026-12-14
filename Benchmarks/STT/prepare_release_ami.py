@@ -4,17 +4,17 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
-import tempfile
 import wave
+from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
+
+from corpus_review import encode_json, listening_windows, needs_output, write_output
 
 MANIFEST = Path(__file__).with_name("release-ami-manifest.json")
 NITE = "{http://nite.sourceforge.net/}"
 HREF_IDS = re.compile(r"\bid\(([^)]+)\)")
-LISTENING_WINDOW_SECONDS = 60
 
 
 def verify_asset(path, size, digests):
@@ -146,18 +146,6 @@ def uncovered_audio(spans, duration):
     return gaps
 
 
-def listening_windows(duration):
-    return [
-        {
-            "startSeconds": start,
-            "endSeconds": min(start + LISTENING_WINDOW_SECONDS, duration),
-            "reviewed": False,
-            "acousticCondition": None,
-        }
-        for start in range(0, math.ceil(duration), LISTENING_WINDOW_SECONDS)
-    ]
-
-
 def question_adjacencies(archive, meeting, spans, question_ids, adjacency_types):
     """Provide publisher-linked context across speakers for the pinned questions."""
     by_id = {span["id"]: span for span in spans}
@@ -275,18 +263,6 @@ def build_cohort(manifest, data_dir, include_review):
     return cohort, review
 
 
-def encode_json(value):
-    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-
-def write_output(path, content):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-        temporary = Path(staging) / "output.json"
-        temporary.write_bytes(content)
-        temporary.replace(path)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, type=Path, help="Directory containing the pinned ZIP and WAVs")
@@ -303,9 +279,12 @@ def main():
         content = encode_json(cohort)
         if hashlib.sha256(content).hexdigest() != manifest["referenceSha256"]:
             raise ValueError("Generated reference differs from the pinned AMI cohort")
+        review_data = encode_json(review) if args.review_output is not None else None
+        if review_data is not None:
+            needs_output(args.review_output, review_data)
         write_output(args.output, content)
-        if args.review_output is not None:
-            write_output(args.review_output, encode_json(review))
+        if review_data is not None:
+            write_output(args.review_output, review_data)
     except (KeyError, OSError, ValueError, wave.Error) as error:
         parser.exit(1, f"{error}\n")
     print(f"Prepared {cohort['questionCount']} AMI questions from {cohort['questionSpeakers']} speakers")

@@ -1,6 +1,6 @@
 use freely_desktop::chatgpt_plan::{
     ChatGptPlanVaultFactory, DesktopChatGptAccount, DesktopChatGptPlan, DesktopChatGptPlanError,
-    DesktopChatGptSignInAttempt, DesktopChatGptSignInChoice,
+    DesktopChatGptSignInAttempt, DesktopChatGptSignInChoice, PresentedRegistration,
 };
 use freely_llm::{
     macos_keychain::KeychainInteraction, ChatGptPlanSignOut, ChatGptPlanVault, MacChatGptPlanVault,
@@ -8,27 +8,47 @@ use freely_llm::{
 use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
 use freely_mac_host::protocol::{
     read_message, write_message, ChatGptSettingsCommand as Command, ChatGptSettingsEvent as Event,
-    ChatGptSettingsModel, ChatGptSettingsSelection,
+    ChatGptSettingsFailure as WireFailure, ChatGptSettingsModel, ChatGptSettingsSelection,
 };
 use freely_storage::DesktopSettingsStore;
 use std::future::Future;
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const COMMAND_BUFFER: usize = 8;
 
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error("ChatGPT settings require Freely Desktop.")]
-    DesktopRequired,
-    #[error("Unable to configure protected ChatGPT credential storage.")]
-    VaultInteraction,
-    #[error("Choose a valid ChatGPT account.")]
-    AccountId,
-    #[error(transparent)]
-    Plan(#[from] DesktopChatGptPlanError),
+/// Classify errors while their source types are still available. The
+/// protocol owns backward-compatible spellings and the panel owns UI text.
+struct Failure(WireFailure);
+
+impl From<DesktopChatGptPlanError> for Failure {
+    fn from(error: DesktopChatGptPlanError) -> Self {
+        use freely_llm::{
+            ChatGptAuthError as Auth, ChatGptPlanError as Plan, ChatGptPlanStateError as State,
+        };
+        use DesktopChatGptPlanError as Error;
+
+        let error = error.into_plan_cause();
+        Self(match &error {
+            Error::Authentication(auth) => match auth {
+                Auth::SessionExpired => WireFailure::SessionExpired,
+                Auth::InvalidGrant => WireFailure::InvalidGrant,
+                Auth::PlanPermissionMissing => WireFailure::PermissionMissing,
+                Auth::PlanApprovalRequired => WireFailure::ApprovalRequired,
+                Auth::Connection => WireFailure::Connection,
+                Auth::CallbackUnavailable => WireFailure::CallbackUnavailable,
+                _ => WireFailure::Other(error.to_string()),
+            },
+            Error::SignInRequired => WireFailure::SignInRequired,
+            Error::Stored(State::ReauthorizationRequired) => WireFailure::ReauthorizationRequired,
+            Error::Vault(_) | Error::Stored(State::Vault) => WireFailure::Vault,
+            Error::SelectionChanged => WireFailure::SelectionChanged,
+            Error::Provider(Plan::RateLimited { .. }) => WireFailure::RateLimited,
+            _ => WireFailure::Other(error.to_string()),
+        })
+    }
 }
 
 enum Input {
@@ -37,8 +57,9 @@ enum Input {
 }
 
 enum Reply {
+    Inspect,
     Event(Event),
-    SignIn(DesktopChatGptSignInAttempt),
+    SignIn(Box<DesktopChatGptSignInAttempt>),
     Close,
 }
 
@@ -66,14 +87,14 @@ pub(super) fn run() -> anyhow::Result<()> {
 
 fn open_owner() -> Result<(DesktopSettingsStore, DesktopChatGptPlan), Failure> {
     if !DESKTOP_RELEASE {
-        return Err(Failure::DesktopRequired);
+        return Err(Failure(WireFailure::DesktopRequired));
     }
     let directory = application_directory().map_err(DesktopChatGptPlanError::from)?;
     let interaction = Arc::new(KeychainInteraction::default());
     // The helper has no AppKit loop. A locked or unavailable vault should
     // fail the settings operation without opening a native dialog.
     if !interaction.set_suppressed(true).unwrap_or(false) {
-        return Err(Failure::VaultInteraction);
+        return Err(Failure(WireFailure::VaultInteraction));
     }
     let vault_root = directory.clone();
     let factory: ChatGptPlanVaultFactory = Arc::new(move |account_id| {
@@ -96,7 +117,7 @@ fn finish_channel(result: io::Result<()>) -> anyhow::Result<()> {
 }
 
 fn read_commands(sender: mpsc::Sender<Input>) {
-    let mut input = BufReader::new(io::stdin().lock());
+    let mut input = io::stdin().lock();
     loop {
         match read_message(&mut input) {
             Ok(Some(command)) => {
@@ -120,6 +141,7 @@ async fn serve(
     mut commands: mpsc::Receiver<Input>,
     output: &mut impl Write,
 ) -> io::Result<()> {
+    let mut presented = None;
     while let Some(input) = commands.recv().await {
         let command = match input {
             Input::Command(Command::Close) => return Ok(()),
@@ -130,20 +152,32 @@ async fn serve(
             &command,
             Command::BeginNewAccount | Command::ResumePending | Command::Reauthorize { .. }
         );
+        // Consume an inspection at most once. A delayed cancellation of a
+        // completed sign-in cannot remove a newly issued registration.
+        let expected = if signing_in || matches!(command, Command::CancelPending) {
+            presented.take()
+        } else {
+            None
+        };
         let attempt = match wait_for(
-            execute(&mut owner, store, command),
+            execute(&mut owner, store, command, expected),
             &mut commands,
             store,
+            &mut presented,
             output,
             signing_in,
         )
         .await?
         {
+            Outcome::Complete(Ok(Reply::Inspect)) => {
+                report_result(output, inspect(store, &mut presented))?;
+                continue;
+            }
             Outcome::Complete(Ok(Reply::Event(event))) => {
                 publish(output, event)?;
                 continue;
             }
-            Outcome::Complete(Ok(Reply::SignIn(attempt))) => attempt,
+            Outcome::Complete(Ok(Reply::SignIn(attempt))) => *attempt,
             Outcome::Complete(Ok(Reply::Close)) => return Ok(()),
             Outcome::Complete(Err(error)) => {
                 report_failure(output, error)?;
@@ -162,7 +196,16 @@ async fn serve(
                 url: attempt.authorization_url().as_str().to_owned(),
             },
         )?;
-        match wait_for(owner.complete(attempt), &mut commands, store, output, true).await? {
+        match wait_for(
+            owner.complete(attempt),
+            &mut commands,
+            store,
+            &mut presented,
+            output,
+            true,
+        )
+        .await?
+        {
             Outcome::Complete(Ok(registration)) => {
                 report_result(output, profile(&mut owner, registration.account_id))?;
             }
@@ -180,66 +223,69 @@ async fn wait_for<T>(
     operation: impl Future<Output = T>,
     commands: &mut mpsc::Receiver<Input>,
     store: &DesktopSettingsStore,
+    presented: &mut Option<PresentedRegistration>,
     output: &mut impl Write,
     can_cancel_pending: bool,
 ) -> io::Result<Outcome<T>> {
     tokio::pin!(operation);
-    let started = std::cell::Cell::new(false);
-    let monitored = std::future::poll_fn(|cx| {
-        started.set(true);
-        operation.as_mut().poll(cx)
-    });
-    tokio::pin!(monitored);
-    loop {
-        tokio::select! {
+    let mut started = false;
+    let close = loop {
+        let input = tokio::select! {
             biased;
-            input = commands.recv() => match input {
-                Some(Input::Command(Command::Close)) => {
-                    // An in-flight credential rotation may have durably moved
-                    // the grant to Refreshing. Complete it quietly on UI close.
-                    if started.get() && !can_cancel_pending {
-                        let _ = (&mut monitored).await;
-                    }
-                    return Ok(Outcome::Close);
-                }
-                None => return Ok(Outcome::Close),
-                Some(Input::Command(Command::CancelPending)) if can_cancel_pending => {
-                    return Ok(Outcome::CancelPending);
-                }
-                Some(Input::Command(Command::Inspect)) => report_result(output, inspect(store))?,
-                Some(Input::Command(_)) => publish(output, Event::Failed {
-                    message: "A ChatGPT settings operation is already in progress.".into(),
-                })?,
-                Some(Input::Invalid) => {
-                    report_invalid(output)?;
-                    return Ok(Outcome::Close);
-                }
-            },
-            result = &mut monitored => return Ok(Outcome::Complete(result)),
+            input = commands.recv() => input,
+            result = async {
+                started = true;
+                operation.as_mut().await
+            } => return Ok(Outcome::Complete(result)),
+        };
+        let reply = match input {
+            None | Some(Input::Command(Command::Close)) => break Ok(()),
+            Some(Input::Invalid) => break report_invalid(output),
+            Some(Input::Command(Command::CancelPending)) if can_cancel_pending => {
+                return Ok(Outcome::CancelPending);
+            }
+            Some(Input::Command(Command::Inspect)) => {
+                report_result(output, inspect(store, presented))
+            }
+            Some(Input::Command(_)) => publish(
+                output,
+                Event::Failed {
+                    message: WireFailure::Busy,
+                },
+            ),
+        };
+        if reply.is_err() {
+            break reply;
         }
+    };
+    // A credential rotation may have durably moved the grant to Refreshing.
+    // Drain it on both Close and channel loss, without starting a new operation
+    // or keeping a browser authorization alive after its UI disappears.
+    if started && !can_cancel_pending {
+        let _ = operation.await;
     }
+    close.map(|()| Outcome::Close)
 }
 
 async fn execute(
     owner: &mut DesktopChatGptPlan,
     store: &DesktopSettingsStore,
     command: Command,
+    expected: Option<PresentedRegistration>,
 ) -> Result<Reply, Failure> {
     let event = match command {
-        Command::Inspect => inspect(store)?,
+        Command::Inspect => return Ok(Reply::Inspect),
         Command::BeginNewAccount => {
             let attempt = owner.begin(DesktopChatGptSignInChoice::NewAccount).await?;
-            return Ok(Reply::SignIn(attempt));
+            return Ok(Reply::SignIn(Box::new(attempt)));
         }
         Command::ResumePending => {
-            let attempt = owner
-                .begin(DesktopChatGptSignInChoice::ResumePending)
-                .await?;
-            return Ok(Reply::SignIn(attempt));
+            let shown = expected.ok_or(Failure(WireFailure::SelectionChanged))?;
+            return Ok(Reply::SignIn(Box::new(shown.resume(owner).await?)));
         }
         Command::Reauthorize { account_id } => {
             let choice = DesktopChatGptSignInChoice::ExistingAccount(parse_account(&account_id)?);
-            return Ok(Reply::SignIn(owner.begin(choice).await?));
+            return Ok(Reply::SignIn(Box::new(owner.begin(choice).await?)));
         }
         Command::Profile { account_id } => profile(owner, parse_account(&account_id)?)?,
         Command::ApprovePlanUse { account_id } => {
@@ -296,34 +342,48 @@ async fn execute(
                 remote_revoked: result == ChatGptPlanSignOut::Revoked,
             }
         }
-        Command::CancelPending => cancel_pending(owner)?,
+        Command::CancelPending => {
+            let shown = expected.ok_or(Failure(WireFailure::SelectionChanged))?;
+            // The store compares the exact displayed registration under the
+            // writer lock. Reloading it here would target a replacement.
+            shown.discard(owner).map_err(|error| {
+                if matches!(error, DesktopChatGptPlanError::PendingMissing) {
+                    Failure(WireFailure::SelectionChanged)
+                } else {
+                    Failure::from(error)
+                }
+            })?;
+            Event::Cancelled
+        }
         Command::Close => return Ok(Reply::Close),
     };
     Ok(Reply::Event(event))
 }
 
 fn parse_account(account_id: &str) -> Result<Uuid, Failure> {
-    Uuid::parse_str(account_id).map_err(|_| Failure::AccountId)
+    Uuid::parse_str(account_id).map_err(|_| Failure(WireFailure::InvalidAccount))
 }
 
-fn inspect(store: &DesktopSettingsStore) -> Result<Event, Failure> {
+fn inspect(
+    store: &DesktopSettingsStore,
+    presented: &mut Option<PresentedRegistration>,
+) -> Result<Event, Failure> {
+    *presented = None;
     let settings = store
         .read_existing()
         .map_err(DesktopChatGptPlanError::from)?;
-    let (account_ids, registration_pending) = settings.chatgpt.map_or_else(
-        || (Vec::new(), false),
-        |plan| {
-            let accounts = plan
-                .accounts()
-                .iter()
-                .map(|account| account.account_id.to_string())
-                .collect();
-            (accounts, plan.pending_registration().is_some())
-        },
-    );
+    // Keep the matching installation and issued client inside this helper.
+    // A restarted helper has no inspection to resume or discard.
+    *presented = PresentedRegistration::displayed(&settings);
+    let account_ids = settings.chatgpt.map_or_else(Vec::new, |plan| {
+        plan.accounts()
+            .iter()
+            .map(|account| account.account_id.to_string())
+            .collect()
+    });
     Ok(Event::State {
         account_ids,
-        registration_pending,
+        registration_pending: presented.is_some(),
         selected: settings
             .chatgpt_answer
             .map(|answer| ChatGptSettingsSelection {
@@ -350,15 +410,6 @@ fn profile(owner: &mut DesktopChatGptPlan, account_id: Uuid) -> Result<Event, Fa
     })
 }
 
-fn cancel_pending(owner: &mut DesktopChatGptPlan) -> Result<Event, Failure> {
-    if let Some(registrations) = owner.registrations()? {
-        if let Some(pending) = registrations.pending_registration() {
-            owner.cancel_pending(registrations.host_id(), pending)?;
-        }
-    }
-    Ok(Event::Cancelled)
-}
-
 fn report_result(output: &mut impl Write, result: Result<Event, Failure>) -> io::Result<()> {
     match result {
         Ok(event) => publish(output, event),
@@ -367,19 +418,14 @@ fn report_result(output: &mut impl Write, result: Result<Event, Failure>) -> io:
 }
 
 fn report_failure(output: &mut impl Write, error: Failure) -> io::Result<()> {
-    publish(
-        output,
-        Event::Failed {
-            message: error.to_string(),
-        },
-    )
+    publish(output, Event::Failed { message: error.0 })
 }
 
 fn report_invalid(output: &mut impl Write) -> io::Result<()> {
     publish(
         output,
         Event::Failed {
-            message: "Invalid ChatGPT settings command.".into(),
+            message: WireFailure::InvalidCommand,
         },
     )
 }
@@ -393,7 +439,7 @@ fn publish(output: &mut impl Write, event: Event) -> io::Result<()> {
             write_message(
                 output,
                 &Event::Failed {
-                    message: "The ChatGPT model catalog is too large.".into(),
+                    message: WireFailure::CatalogTooLarge,
                 },
             )
         }
@@ -402,97 +448,4 @@ fn publish(output: &mut impl Write, event: Event) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::pending;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn close_and_cancel_drop_a_started_browser_operation() {
-        struct MarkDrop(Arc<AtomicBool>);
-
-        impl Drop for MarkDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let store = DesktopSettingsStore::new(directory.path());
-        for (command, should_cancel) in [(Command::CancelPending, true), (Command::Close, false)] {
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let mark = MarkDrop(cancelled.clone());
-            let (sender, mut commands) = mpsc::channel(1);
-            let (start, started) = oneshot::channel();
-            let mut output = Vec::new();
-            let operation = async move {
-                let _mark = mark;
-                start.send(()).unwrap();
-                pending::<()>().await
-            };
-            let control = async move {
-                started.await.unwrap();
-                assert!(sender.send(Input::Command(command)).await.is_ok());
-            };
-            let (_, result) = tokio::join!(
-                control,
-                wait_for(operation, &mut commands, &store, &mut output, true)
-            );
-            assert!(matches!(
-                (result.unwrap(), should_cancel),
-                (Outcome::CancelPending, true) | (Outcome::Close, false)
-            ));
-            assert!(cancelled.load(Ordering::Relaxed));
-            assert!(output.is_empty());
-        }
-    }
-
-    #[test]
-    fn oversized_catalog_returns_a_bounded_failure() {
-        let mut output = Vec::new();
-        publish(
-            &mut output,
-            Event::Catalog {
-                account_id: Uuid::new_v4().to_string(),
-                models: vec![ChatGptSettingsModel {
-                    slug: "oversized".into(),
-                    display_name: "x".repeat(1024 * 1024),
-                }],
-            },
-        )
-        .unwrap();
-        let mut frame = io::Cursor::new(output);
-        assert!(matches!(
-            read_message::<Event>(&mut frame).unwrap(),
-            Some(Event::Failed { message }) if message == "The ChatGPT model catalog is too large."
-        ));
-        assert!(read_message::<Event>(&mut frame).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn close_lets_a_started_non_browser_transaction_finish_without_a_reply() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = DesktopSettingsStore::new(directory.path());
-        let (sender, mut commands) = mpsc::channel(1);
-        let (start, started) = oneshot::channel();
-        let (finish, finished) = oneshot::channel();
-        let mut output = Vec::new();
-        let operation = async move {
-            start.send(()).unwrap();
-            finished.await.unwrap();
-        };
-        let control = async move {
-            started.await.unwrap();
-            assert!(sender.send(Input::Command(Command::Close)).await.is_ok());
-            tokio::task::yield_now().await;
-            assert!(finish.send(()).is_ok());
-        };
-        let (_, result) = tokio::join!(
-            control,
-            wait_for(operation, &mut commands, &store, &mut output, false)
-        );
-        assert!(matches!(result.unwrap(), Outcome::Close));
-        assert!(output.is_empty());
-    }
-}
+mod tests;

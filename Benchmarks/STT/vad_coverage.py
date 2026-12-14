@@ -2,8 +2,8 @@
 """Measure calibration speech coverage for candidate energy floors, with no ASR."""
 import ctypes as c
 import json
-from pathlib import Path
 import time
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 

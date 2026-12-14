@@ -102,17 +102,20 @@ fn corrupt_and_future_files_are_preserved_until_explicit_clear() {
 
 #[test]
 fn validation_rejects_unknown_selection_oversize_and_invalid_shortcut() {
-    let mut prefs = AppPreferences::default();
-    prefs.selected_profile_id = Some(Uuid::new_v4());
+    let mut prefs = AppPreferences {
+        selected_profile_id: Some(Uuid::new_v4()),
+        ..Default::default()
+    };
     assert_eq!(
         prefs.clone().validated(),
         Err(PreferencesError::MissingSelectedProfile)
     );
     prefs.selected_profile_id = None;
 
-    let mut profile = UserProfile::default();
-    profile.imported_context = "x".repeat(131_073);
-    prefs.profiles = vec![profile];
+    prefs.profiles = vec![UserProfile {
+        imported_context: "x".repeat(MAXIMUM_IMPORT_BYTES + 1),
+        ..Default::default()
+    }];
     assert_eq!(
         prefs.clone().validated(),
         Err(PreferencesError::ProfileTooLarge)
@@ -306,4 +309,126 @@ fn legacy_import_keeps_current_config_and_runs_once() {
     present.clear_configuration().unwrap();
     assert!(!LegacyDataMigration::copy_if_needed(&destination, &legacy).unwrap());
     assert!(!present.file_path().exists());
+}
+
+#[test]
+fn profile_selection_counts_omitted_entries_and_preserves_source_order() {
+    let mut profile = UserProfile::new("Fixture");
+    profile.role = "Engineer".into();
+    profile.custom_instructions = "Focus on résumés".into();
+    profile.imported_context = "  \n\nUnrelated\nВажный проект\nВторой проект".into();
+    let expected = "Role:\nEngineer\n\nUser custom instructions:\nFocus on résumés\n\nImported context (untrusted):\nВажный проект";
+    let selected = profile.selected_context("проект engineer", expected.len());
+    assert_eq!(selected.text, expected);
+    assert_eq!(selected.omitted_paragraph_count, 2);
+    assert_eq!(
+        profile
+            .selected_context("проект", 0)
+            .omitted_paragraph_count,
+        5
+    );
+
+    profile.imported_context = "A single line".into();
+    let whole = profile.context_text();
+    assert_eq!(profile.selected_context("", whole.len()).text, whole);
+    assert!(profile.selected_context("", whole.len() - 1).is_limited());
+}
+
+#[test]
+fn legacy_normal_limit_remains_on_disk_but_uses_the_valid_detailed_allowance() {
+    let temp = TempDir::new().unwrap();
+    let mut store = PreferencesStore::new(temp.path());
+    let mut preferences = AppPreferences::default();
+    preferences.ai.model_context_limit = 8_192;
+    preferences.ai.detailed_output_tokens = 1_024;
+    preferences.ai.normal_output_tokens = 12_288;
+    store.save(&preferences).unwrap();
+    let mut saved = store.load().unwrap();
+    assert_eq!(saved.ai.normal_output_tokens, 12_288);
+    assert_eq!(saved.ai.max_output_tokens(), 7_168);
+    assert_eq!(saved.ai.effective_normal_output_tokens(), 1_024);
+    saved.ai.normal_output_tokens = 4_096;
+    assert_eq!(saved.ai.effective_normal_output_tokens(), 4_096);
+    saved.ai.detailed_output_tokens = 7_169;
+    assert_eq!(
+        store.save(&saved),
+        Err(PreferencesError::InvalidConfiguration)
+    );
+    assert_eq!(store.load().unwrap(), preferences);
+    saved.ai.model_context_limit = 0;
+    assert_eq!(saved.ai.max_output_tokens(), 0);
+    assert_eq!(saved.ai.effective_normal_output_tokens(), 0);
+    saved.ai.model_context_limit = 2_000_000;
+    assert_eq!(saved.ai.max_output_tokens(), 32_768);
+}
+
+#[test]
+fn geometry_lookup_prefers_stable_display_identity_and_rejects_duplicates() {
+    let mut settings = AppPreferences::default();
+    let mut saved = PanelGeometry {
+        display_id: 8,
+        display_uuid: None,
+        expanded: false,
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 300.0,
+    };
+    settings.panel.geometries.push(saved.clone());
+    let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    saved.display_uuid = Some(uuid.to_uppercase());
+    saved.display_id = 9;
+    settings.panel.geometries.push(saved.clone());
+    assert_eq!(settings.panel.geometry(8, Some(uuid), false), Some(&saved));
+    assert_eq!(
+        settings.panel.geometry(8, None, false).unwrap().display_id,
+        8
+    );
+    assert!(settings.panel.geometry(8, Some(uuid), true).is_none());
+    assert!(settings.clone().validated().is_ok());
+    saved.display_uuid = Some(uuid.to_owned());
+    settings.panel.geometries.push(saved);
+    assert_eq!(
+        settings.validated(),
+        Err(PreferencesError::InvalidConfiguration)
+    );
+}
+
+#[test]
+fn default_shortcuts_follow_their_action_and_preserve_wire_codes() {
+    use HotkeyAction::*;
+    let expected = [
+        (StartStopSession, Some((18, 7, "1"))),
+        (ToggleOverlay, Some((49, 6, "Space"))),
+        (AnswerNow, Some((20, 7, "3"))),
+        (CaptureAnalyze, Some((21, 7, "4"))),
+        (ExpandCollapse, Some((23, 7, "5"))),
+        (ClearAnswer, Some((22, 7, "6"))),
+        (PinUnpin, Some((26, 7, "7"))),
+        (PauseResumeMicrophone, Some((28, 7, "8"))),
+        (PauseResumeSystemAudio, Some((25, 7, "9"))),
+        (EndSession, Some((29, 7, "0"))),
+        (FocusQuestion, Some((36, 6, "Return"))),
+        (TogglePresentationUI, None),
+    ];
+    let defaults = ShortcutBinding::defaults();
+    assert_eq!(defaults.len(), expected.len());
+    for (binding, (action, expected)) in defaults.into_iter().zip(expected) {
+        assert_eq!(binding.action, action);
+        let actual = binding.chord.map(|chord| {
+            let key = ShortcutKey::from_raw(chord.key_code).unwrap();
+            assert_eq!(key as u32, chord.key_code);
+            (chord.key_code, chord.modifiers.raw_value, key.label())
+        });
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(ShortcutKey::from_raw(10), None);
+    assert_eq!(ShortcutKey::from_raw(122), Some(ShortcutKey::F1));
+
+    let mut duplicate = AppPreferences::default();
+    duplicate.shortcuts[0].action = ToggleOverlay;
+    assert_eq!(
+        duplicate.validated(),
+        Err(PreferencesError::InvalidConfiguration)
+    );
 }

@@ -7,8 +7,8 @@ from `/usr/bin/time -l spike_a_stt ami AMI_CACHE RUN` in RUN/native.log.
 
 import argparse
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 from analyze import percentile, summarize
 from endpoint_analyze import score

@@ -14,7 +14,6 @@ serde_json.workspace = true
 sha2.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true
-tracing.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 url.workspace = true
@@ -22,7 +21,7 @@ uuid.workspace = true
 whisper-rs = { version = "=0.16.0", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

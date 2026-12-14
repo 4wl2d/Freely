@@ -1,7 +1,9 @@
 import ctypes as c
 import unittest
 from pathlib import Path
+
 from vad_coverage import library
+
 
 @unittest.skipUnless((Path(__file__).resolve().parent/'.cache/libEndpointVAD.dylib').exists(),'Build optional native VAD library first')
 class VADTests(unittest.TestCase):

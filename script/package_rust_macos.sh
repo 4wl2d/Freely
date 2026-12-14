@@ -3,13 +3,15 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: package_rust_macos.sh {--ci-unsigned|--notarize} [--bin-dir DIR] [--output-dir DIR]
+Usage: script/package.sh [--ci-unsigned|--notarize] [--bin-dir DIR] [--output-dir DIR]
+       script/package_rust_macos.sh {--ci-unsigned|--notarize} [--bin-dir DIR] [--output-dir DIR]
 
-  --ci-unsigned  Create and verify an ad hoc signed CI disk image.
+  --ci-unsigned  Create and verify an ad hoc signed disk image (default in package.sh).
   --notarize     Create a Developer ID signed and notarized disk image. Requires
                  FREELY_SIGN_IDENTITY and an existing FREELY_NOTARY_PROFILE.
   --bin-dir      Stage prebuilt binaries from DIR in CI mode.
-  --output-dir   Write the verified disk image, SHA-256 and file inventory to DIR.
+  --output-dir   Write the disk image, SHA-256 and file inventory to DIR.
+                 Choose a fresh destination. Existing artifacts are preserved.
 
 Without --bin-dir, builds the four binaries for native macOS ARM64.
 EOF
@@ -107,13 +109,8 @@ mount="$staging/mounted"
 mounted=false
 publish_lock="$output_dir/.freely-macos-publish"
 publishing=false
-moving_artifacts=false
 cleanup() {
   if "$publishing"; then
-    # The DMG is moved last. Remove this run's sidecars if publication failed first.
-    if "$moving_artifacts" && [[ -e "$staging/$dmg_name" ]]; then
-      rm -f "$output_dir/$notary_name" "$output_dir/$inventory_name" "$output_dir/$dmg_name.sha256"
-    fi
     rmdir "$publish_lock"
   fi
   if "$mounted" && ! hdiutil detach "$mount" >/dev/null; then
@@ -175,13 +172,13 @@ mounted=false
 mkdir "$publish_lock" || die "Another package run owns $output_dir."
 publishing=true
 verify_output_is_clear
-moving_artifacts=true
+sidecars=("$inventory_name" "$dmg_name.sha256")
 if [[ "$mode" == --notarize ]]; then
   dmg_receipt="$(cat "$staging/$dmg_name.sha256")"
   notary_receipt="$(shasum -a 256 < "$staging/$notary_name")"
-  mv "$staging/$notary_name" "$output_dir/"
+  sidecars+=("$notary_name")
 fi
-mv "$staging/$inventory_name" "$staging/$dmg_name.sha256" "$dmg" "$output_dir/"
+publish_rust_macos_artifacts "$staging" "$output_dir" "$dmg_name" "${sidecars[@]}"
 if [[ "$mode" == --notarize ]]; then
   printf 'Signed candidate SHA-256: DMG=%s AppleResponse=%s\n' "${dmg_receipt%% *}" "${notary_receipt%% *}" >&2
 fi

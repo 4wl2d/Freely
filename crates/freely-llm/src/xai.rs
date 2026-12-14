@@ -1,14 +1,14 @@
+//! xAI Responses with either a saved API key or a registered xAI OAuth account.
+
+mod subscription;
 #[cfg(test)]
 mod tests;
 
-use crate::credentials::CredentialStoring;
+use crate::credentials::{load_api_key, CredentialStoring, SecretString};
 use crate::image_probe;
 use crate::oauth::OAuthError;
 use crate::request::ResponsesRequest;
-use crate::responses_http::{
-    self, load_api_key, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
-};
-use crate::subscription::OAuthTokenClient;
+use crate::responses_http::{self, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol};
 use crate::types::{
     LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiConfiguration,
     XaiError, RESPONSES_ENDPOINT,
@@ -20,6 +20,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+pub use subscription::{OAuthAuthorizationAttempt, OAuthTokenClient};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -53,23 +54,25 @@ enum CredentialSource {
 }
 
 enum RequestCredential {
-    ApiKey(String),
+    ApiKey(SecretString),
     Subscription(Arc<OAuthTokenClient>),
 }
 
 impl RequestCredential {
-    async fn bearer(self) -> Result<String, LlmError> {
+    async fn bearer(self) -> Result<SecretString, LlmError> {
         match self {
             Self::ApiKey(key) => Ok(key),
-            Self::Subscription(subscription) => {
-                subscription.access_token().await.map_err(|error| {
+            Self::Subscription(subscription) => subscription
+                .access_token()
+                .await
+                .map(SecretString::new)
+                .map_err(|error| {
                     if error == OAuthError::Cancelled {
                         LlmError::Cancelled
                     } else {
                         error.into()
                     }
-                })
-            }
+                }),
         }
     }
 }
@@ -162,17 +165,14 @@ impl XaiResponsesProvider {
             return Err(XaiCatalogError::ApiKeyRequired);
         };
         tokio::time::timeout(Duration::from_secs(15), async {
-            let key = load_api_key(credentials.clone()).await?;
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(5))
-                .build()
+            let key = load_api_key(credentials.clone())
+                .await
+                .map_err(|_| XaiError::MissingCredential)?;
+            let client = crate::http::direct_client(endpoint.scheme() == "https")
                 .map_err(catalog_transport_error)?;
             let mut response = client
                 .get(endpoint)
-                .bearer_auth(&key)
+                .bearer_auth(key.as_str())
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CACHE_CONTROL, "no-store")
                 .send()
@@ -187,22 +187,13 @@ impl XaiResponsesProvider {
                     Self::http_error(response.status().as_u16(), retry_after, Utc::now()).into(),
                 );
             }
-            if !response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-            {
-                return Err(XaiCatalogError::MalformedCatalog);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(catalog_transport_error)? {
-                if chunk.len() > MAX_CATALOG_BYTES - body.len() {
-                    return Err(XaiCatalogError::MalformedCatalog);
-                }
-                body.extend_from_slice(&chunk);
-            }
+            let body = crate::http::json_body(
+                &mut response,
+                MAX_CATALOG_BYTES,
+                XaiCatalogError::MalformedCatalog,
+                catalog_transport_error,
+            )
+            .await?;
             let models = decode_catalog(&body)?;
             if models.iter().any(|id| id.contains(key.as_str())) {
                 return Err(XaiCatalogError::MalformedCatalog);
@@ -218,7 +209,7 @@ impl XaiResponsesProvider {
     }
 
     pub fn parse_retry_after(value: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
-        responses_http::parse_retry_after(value, now)
+        crate::http::parse_retry_after(value, now)
     }
 
     pub fn is_retryable(error: &XaiError) -> bool {
@@ -252,6 +243,10 @@ impl XaiResponsesProvider {
     }
 }
 
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    id.len() <= 128 && freely_storage::valid_model_id(id)
+}
+
 fn decode_catalog(body: &[u8]) -> Result<Vec<String>, XaiCatalogError> {
     #[derive(Deserialize)]
     struct Catalog {
@@ -270,12 +265,11 @@ fn decode_catalog(body: &[u8]) -> Result<Vec<String>, XaiCatalogError> {
         return Err(XaiCatalogError::MalformedCatalog);
     }
     let mut seen = HashSet::new();
-    if catalog.models.iter().any(|model| {
-        model.id.is_empty()
-            || model.id.len() > 128
-            || model.id.chars().any(char::is_control)
-            || !seen.insert(model.id.as_bytes())
-    }) {
+    if catalog
+        .models
+        .iter()
+        .any(|model| !valid_model_id(&model.id) || !seen.insert(model.id.as_bytes()))
+    {
         return Err(XaiCatalogError::MalformedCatalog);
     }
     Ok(catalog
@@ -302,6 +296,16 @@ fn catalog_transport_error(error: reqwest::Error) -> XaiCatalogError {
 }
 
 impl LlmProviding for XaiResponsesProvider {
+    fn input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration.token_budget().input(detailed, 0)
+    }
+
+    fn visual_input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration
+            .token_budget()
+            .input(detailed, crate::limits::IMAGE_TOKENS)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -315,9 +319,11 @@ impl LlmProviding for XaiResponsesProvider {
             let payload = ResponsesRequest::build(&request, &self.configuration)?;
             let body = serde_json::to_vec(&payload).map_err(|_| XaiError::InvalidConfiguration)?;
             let credential = match &self.credentials {
-                CredentialSource::ApiKey(store) => {
-                    RequestCredential::ApiKey(load_api_key(store.clone()).await?)
-                }
+                CredentialSource::ApiKey(store) => RequestCredential::ApiKey(
+                    load_api_key(store.clone())
+                        .await
+                        .map_err(|_| XaiError::MissingCredential)?,
+                ),
                 CredentialSource::Subscription(subscription) => {
                     if self.configuration.endpoint_url != RESPONSES_ENDPOINT {
                         return Err(XaiError::InvalidConfiguration.into());

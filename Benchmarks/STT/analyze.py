@@ -4,7 +4,15 @@ import argparse
 import json
 import math
 from pathlib import Path
-from text_metrics import AMI_WORD_PROFILE, WORD_NORMALIZATIONS, technical_tokens, words
+
+from text_metrics import (
+    AMI_WORD_PROFILE,
+    TECHNICAL_TERMS,
+    WORD_NORMALIZATIONS,
+    technical_term_counts,
+    words,
+)
+
 
 def edit_distance(a, b):
     previous = list(range(len(b) + 1))
@@ -26,11 +34,18 @@ def summarize(path, *, word_profile=AMI_WORD_PROFILE):
     loaded_sources = {r.get('source', 'systemAudio') for r in rows if r['event'] == 'load'}
     ended_sources = {r.get('source', 'systemAudio') for r in rows if r['event'] == 'end'}
     total_words = errors = 0
+    expected = predicted = recovered = 0
     for row in finals:
         reference = words(row['reference'], word_profile=word_profile)
         hypothesis = words(row['text'], word_profile=word_profile)
         total_words += len(reference)
         errors += edit_distance(reference, hypothesis)
+        reference_count, predicted_count, matches = technical_term_counts(
+            row['reference'], row['text'], word_profile=word_profile
+        )
+        expected += reference_count
+        predicted += predicted_count
+        recovered += matches
     durations = [r['inferenceSeconds'] for r in partials]
     audio = sum(r['duration'] for r in finals)
     revisions = 0
@@ -45,12 +60,6 @@ def summarize(path, *, word_profile=AMI_WORD_PROFILE):
             prefix += 1
         revisions += len(before) - prefix
         previous[key] = after
-    technical_terms = ['XML', 'API', 'Java', 'database', 'interface', 'specification', 'prototype', 'annotation']
-    def case_words(text):
-        return technical_tokens(text, word_profile=word_profile)
-    expected = sum(case_words(r['reference']).count(t) for r in finals for t in technical_terms)
-    predicted = sum(case_words(r['text']).count(t) for r in finals for t in technical_terms)
-    recovered = sum(min(case_words(r['reference']).count(t), case_words(r['text']).count(t)) for r in finals for t in technical_terms)
     source_durations = {}
     for row in finals:
         source = row.get('source', 'systemAudio')
@@ -66,7 +75,7 @@ def summarize(path, *, word_profile=AMI_WORD_PROFILE):
         'caseSensitiveTechnicalTermRecall': recovered / expected if expected else None,
         'caseSensitiveTechnicalTermPrecision': recovered / predicted if predicted else None,
         'technicalNormalization': 'AMI acronym spellings X_M_L_ and X. M. L. map to XML; identifier case preserved; punctuation removed.',
-        'technicalTermOccurrences': expected, 'technicalTerms': technical_terms,
+        'technicalTermOccurrences': expected, 'technicalTerms': TECHNICAL_TERMS,
         'partialUpdates': len(partials), 'replacedHypothesisWords': revisions,
         'processingRTF': (sum(durations) + sum(r.get('flushSeconds', 0) for r in finals)) / audio if audio else None,
         'sourceAudioSeconds': source_durations,

@@ -2,12 +2,12 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::credentials::{CredentialFilter, CredentialStoring};
+use crate::credentials::{load_api_key, CredentialStoring};
+use crate::http::events::{self, FirstOutput, StreamFailure};
+use crate::http::{has_content_type, parse_retry_after};
 use crate::jobs::{RequestJobs, RequestOutput};
-use crate::responses_http::{load_api_key, parse_retry_after};
-use crate::sse::SseParser;
 use crate::types::{
-    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
+    LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
 };
 use chrono::Utc;
 use reqwest::header::{self, HeaderValue};
@@ -27,9 +27,7 @@ const MODELS_PATH: &str = "/v1beta/models";
 const PAGE_SIZE: usize = 100;
 const MAX_PAGE_BYTES: usize = 512 * 1_024;
 const MAX_PAGES: usize = 20;
-const MAX_WIRE_BYTES: usize = 4 * 1_024 * 1_024;
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct GeminiConfiguration {
@@ -41,11 +39,20 @@ pub struct GeminiConfiguration {
 }
 
 impl GeminiConfiguration {
+    fn token_budget(&self) -> crate::limits::TokenBudget {
+        crate::limits::TokenBudget::new(
+            self.model_context_limit,
+            self.normal_output_tokens,
+            self.detailed_output_tokens,
+        )
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
+        let limits = crate::OutputTokenLimits::for_api(freely_storage::ApiAnswerProvider::Gemini);
         Self {
             model: model.into(),
-            normal_output_tokens: 1_024,
-            detailed_output_tokens: 4_096,
+            normal_output_tokens: limits.normal,
+            detailed_output_tokens: limits.detailed,
             model_context_limit: 24_000,
         }
     }
@@ -149,15 +156,7 @@ impl GeminiProvider {
         origin: &str,
         https_only: bool,
     ) -> Self {
-        let client = Client::builder()
-            .https_only(https_only)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .build()
-            .expect("build rustls http2 client");
+        let client = crate::http::direct_client(https_only).map_err(GeminiError::transport);
         Self {
             connection: Connection {
                 origin: Url::parse(origin).expect("valid fixed Gemini origin"),
@@ -179,6 +178,10 @@ impl GeminiProvider {
 }
 
 impl LlmProviding for GeminiProvider {
+    fn input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration.token_budget().input(detailed, 0)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -191,16 +194,16 @@ impl LlmProviding for GeminiProvider {
             let url = self.connection.generate_url(model);
             let connection = self.connection.clone();
             let budget = self.budget.clone();
-            let deadline = Duration::from_secs(if request.detailed { 120 } else { 60 });
-            self.jobs.spawn(epoch, move |output| async move {
-                let result = tokio::select! {
-                    biased;
-                    _ = output.cancelled() => Err(LlmError::Cancelled),
-                    result = timeout(deadline, connection.generate(url, body, &budget, &output)) =>
-                        result.unwrap_or_else(|_| Err(GeminiError::TimedOut.into())),
-                };
-                result.map_err(GeminiError::shared)
-            }).map_err(GeminiError::shared)
+            let detailed = request.detailed;
+            self.jobs
+                .spawn(epoch, move |output| async move {
+                    let request = connection.generate(url, body, &budget, &output);
+                    output
+                        .run_http(detailed, GeminiError::TimedOut.into(), request)
+                        .await
+                        .map_err(GeminiError::shared)
+                })
+                .map_err(GeminiError::shared)
         })
     }
 
@@ -212,7 +215,7 @@ impl LlmProviding for GeminiProvider {
 #[derive(Clone)]
 struct Connection {
     origin: Url,
-    client: Client,
+    client: Result<Client, GeminiError>,
     credentials: Arc<dyn CredentialStoring>,
 }
 
@@ -226,11 +229,19 @@ impl Connection {
         Ok(header)
     }
 
-    fn request(&self, method: Method, url: Url, key: HeaderValue) -> RequestBuilder {
-        self.client
+    fn request(
+        &self,
+        method: Method,
+        url: Url,
+        key: HeaderValue,
+    ) -> Result<RequestBuilder, GeminiError> {
+        Ok(self
+            .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .request(method, url)
             .header("x-goog-api-key", key)
-            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::CACHE_CONTROL, "no-store"))
     }
 
     fn generate_url(&self, model: &str) -> Url {
@@ -266,7 +277,7 @@ impl Connection {
                 }
             }
             let mut response = self
-                .request(Method::GET, url, key.clone())
+                .request(Method::GET, url, key.clone())?
                 .header(header::ACCEPT, "application/json")
                 .timeout(Duration::from_secs(10))
                 .send()
@@ -327,7 +338,7 @@ impl Connection {
         output.check_cancelled()?;
         budget.acquire()?;
         let http = self
-            .request(Method::POST, url, key.clone())
+            .request(Method::POST, url, key.clone())?
             .header(header::ACCEPT, "text/event-stream")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body);
@@ -362,58 +373,26 @@ async fn receive_events(
         .map_err(|_| GeminiError::TimedOut)?
         .map_err(GeminiError::transport)?;
     check_status(&mut response).await?;
-    if !content_type(&response, "text/event-stream") {
-        return Err(GeminiError::MalformedStream.into());
-    }
-    let mut framer = SseParser::default();
     let mut decoder = stream::GeminiStream::default();
-    let mut secret = CredentialFilter::new(key);
-    let mut visible = false;
-    let mut remaining = MAX_WIRE_BYTES;
-    loop {
-        let idle_limit = Instant::now() + STREAM_IDLE_TIMEOUT;
-        let deadline = if visible {
-            idle_limit
-        } else {
-            idle_limit.min(first_deadline)
-        };
-        let Some(chunk) = timeout_at(deadline, response.chunk())
-            .await
-            .map_err(|_| GeminiError::TimedOut)?
-            .map_err(GeminiError::transport)?
-        else {
-            break;
-        };
-        output.check_cancelled()?;
-        remaining = remaining
-            .checked_sub(chunk.len())
-            .ok_or(GeminiError::MalformedStream)?;
-        for byte in chunk {
-            if let Some(frame) = framer
-                .append_byte(byte)
-                .map_err(|_| GeminiError::MalformedStream)?
-            {
-                for event in secret
-                    .filter(decoder.decode(frame)?)
-                    .map_err(|_| GeminiError::MalformedStream)?
-                {
-                    if let LlmEvent::TextDelta(text) = &event {
-                        visible |= !text.trim().is_empty();
-                    }
-                    output.emit(event)?;
-                }
+    events::receive(
+        response,
+        output,
+        key,
+        FirstOutput::By(first_deadline),
+        |failure| match failure {
+            StreamFailure::Job(error) => error,
+            StreamFailure::TimedOut => GeminiError::TimedOut.into(),
+            StreamFailure::Network => GeminiError::Network.into(),
+            StreamFailure::Malformed | StreamFailure::ReflectedCredential => {
+                GeminiError::MalformedStream.into()
             }
-        }
-    }
-    output.check_cancelled()?;
-    framer.finish().map_err(|_| GeminiError::MalformedStream)?;
-    for event in secret
-        .filter(decoder.finish()?)
-        .map_err(|_| GeminiError::MalformedStream)?
-    {
-        output.emit(event)?;
-    }
-    Ok(())
+        },
+        |frame| match frame {
+            Some(frame) => decoder.decode(frame).map_err(Into::into),
+            None => decoder.finish().map_err(Into::into),
+        },
+    )
+    .await
 }
 
 async fn check_status(response: &mut Response) -> Result<(), GeminiError> {
@@ -436,7 +415,7 @@ async fn check_status(response: &mut Response) -> Result<(), GeminiError> {
             status: status.as_u16(),
         }),
         StatusCode::BAD_REQUEST
-            if content_type(response, "application/json") && key_rejected(response).await =>
+            if has_content_type(response, "application/json") && key_rejected(response).await =>
         {
             Err(GeminiError::Unauthorized {
                 status: status.as_u16(),
@@ -464,7 +443,16 @@ async fn key_rejected(response: &mut Response) -> bool {
         domain: Option<String>,
         reason: Option<String>,
     }
-    let Ok(Ok(bytes)) = timeout(Duration::from_secs(1), limited_body(response, 16 * 1_024)).await
+    let Ok(Ok(bytes)) = timeout(
+        Duration::from_secs(1),
+        crate::http::bounded_body(
+            response,
+            16 * 1_024,
+            GeminiError::MalformedCatalog,
+            GeminiError::transport,
+        ),
+    )
+    .await
     else {
         return false;
     };
@@ -480,31 +468,14 @@ async fn key_rejected(response: &mut Response) -> bool {
     })
 }
 
-fn content_type(response: &Response, expected: &str) -> bool {
-    response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-async fn limited_body(response: &mut Response, max_bytes: usize) -> Result<Vec<u8>, GeminiError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(GeminiError::transport)? {
-        if chunk.len() > max_bytes - bytes.len() {
-            return Err(GeminiError::MalformedCatalog);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
 async fn models_page(response: &mut Response) -> Result<ModelsPage, GeminiError> {
-    if !content_type(response, "application/json") {
-        return Err(GeminiError::MalformedCatalog);
-    }
-    let bytes = limited_body(response, MAX_PAGE_BYTES).await?;
+    let bytes = crate::http::json_body(
+        response,
+        MAX_PAGE_BYTES,
+        GeminiError::MalformedCatalog,
+        GeminiError::transport,
+    )
+    .await?;
     let page: ModelsPage =
         serde_json::from_slice(&bytes).map_err(|_| GeminiError::MalformedCatalog)?;
     if page.models.len() > PAGE_SIZE || page.error.is_some() {
@@ -564,30 +535,14 @@ impl GenerateRequest<'_> {
         request: &LlmRequest,
         configuration: &GeminiConfiguration,
     ) -> Result<Vec<u8>, GeminiError> {
+        let budget = configuration.token_budget();
         if request.image.is_some() {
             return Err(GeminiError::UnsupportedImage);
         }
-        if !(1..=32_768).contains(&configuration.normal_output_tokens)
-            || !(1..=32_768).contains(&configuration.detailed_output_tokens)
-            || configuration.model_context_limit == 0
-        {
+        if !budget.valid_output(1) || configuration.model_context_limit == 0 {
             return Err(GeminiError::InvalidConfiguration);
         }
-        let max_output_tokens = if request.detailed {
-            configuration.detailed_output_tokens
-        } else {
-            configuration.normal_output_tokens
-        };
-        let text_bytes = request
-            .trusted_instructions
-            .len()
-            .saturating_add(request.selected_context.len());
-        let input_tokens = request.estimated_input_tokens.max(text_bytes.div_ceil(4));
-        if request.estimated_input_tokens == 0
-            || request.selected_context.trim().is_empty()
-            || input_tokens > 16_000
-            || input_tokens + max_output_tokens + 1_024 > configuration.model_context_limit
-        {
+        if !request.fits_text_budget(budget.input(request.detailed, 0)) {
             return Err(GeminiError::ContextTooLarge);
         }
         let wire = GenerateRequest {
@@ -607,7 +562,7 @@ impl GenerateRequest<'_> {
             }],
             generation_config: GenerationConfig {
                 candidate_count: 1,
-                max_output_tokens,
+                max_output_tokens: budget.output(request.detailed),
             },
         };
         serde_json::to_vec(&wire).map_err(|_| GeminiError::InvalidConfiguration)

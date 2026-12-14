@@ -1,11 +1,11 @@
-use crate::api_answers;
 use crate::appearance::DEFAULT_REM;
-use crate::local_answers;
 use crate::native::meeting_accessibility::MeetingAccessibility;
 use crate::native::meeting_context_editor::{InstructionsKeyMonitor, MeetingContextEditor};
 use crate::native::InstructionsHost;
-use crate::preparation::text;
 use crate::view::answer_models_settings::AnswerLanguageControl;
+use crate::view::api_answers;
+use crate::view::local_answers;
+use crate::view::text;
 use crate::view::whisper_language::WhisperLanguageControl;
 use crate::view::{
     chatgpt_settings, custom_answers, grok_build_settings,
@@ -21,6 +21,7 @@ use gpui::{
     WindowId, WindowKind, WindowOptions,
 };
 use objc2::rc::{Retained, Weak};
+use objc2::MainThreadOnly;
 use objc2_app_kit::{NSColor, NSFont, NSView, NSWindow, NSWindowAnimationBehavior};
 use objc2_foundation::{MainThreadMarker, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -72,7 +73,7 @@ impl SettingsScope {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum AnswerSettingsEditor {
     Local,
     Api,
@@ -100,7 +101,7 @@ pub(super) enum SharingPreparation {
     Failed,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum SettingsControl {
     Select(WindowId, SettingsSection),
     HideForSharing(WindowId),
@@ -113,26 +114,43 @@ pub(super) enum SettingsControl {
     EditAnswerOption(WindowId, Uuid, freely_desktop::answer_preferences::Action),
     ChooseAnswerLanguage(AnswerLanguageControl),
     ChooseNextWhisperLanguage(WhisperLanguageControl),
+    Interface(WindowId, InterfaceChange),
+    Done(WindowId),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum InterfaceChange {
+    TextSize {
+        expected: u8,
+        selected: u8,
+    },
+    HintShortcut {
+        expected: Option<freely_storage::ShortcutChord>,
+        selected: Option<freely_storage::ShortcutChord>,
+    },
+    Opacity {
+        expected: f64,
+        selected: f64,
+    },
 }
 
 impl SettingsControl {
-    pub(super) fn message(self) -> Message {
+    // Mouse and accessibility callbacks may arrive after a window is replaced.
+    pub(super) fn window_id(self) -> WindowId {
         match self {
-            Self::Select(id, section) => Message::SelectSettingsSection(id, section),
-            Self::HideForSharing(id) => Message::PrepareDisplayShare(id),
-            Self::TestPrivacyRecovery(id) => Message::TestDisplayShareRecovery(id),
-            Self::EnablePrivacyRecovery(id) => Message::EnableDisplayShareRecovery(id),
-            Self::RefreshSpeechSources(id) => Message::RefreshSettingsSpeechSources(id),
-            Self::ConfigureCloudSpeech(id) => Message::ConfigureSpeechFromSettings(id),
-            Self::ChooseSpeechLanguage(id, language) => {
-                Message::ChooseSettingsSpeechLanguage(id, language)
-            }
-            Self::OpenAnswerEditor(id, editor) => Message::OpenAnswerEditorFromSettings(id, editor),
-            Self::EditAnswerOption(id, revision, action) => {
-                Message::EditAnswerOption(id, revision, action)
-            }
-            Self::ChooseAnswerLanguage(control) => Message::ChooseAnswerLanguage(control),
-            Self::ChooseNextWhisperLanguage(control) => Message::ChooseNextWhisperLanguage(control),
+            Self::Select(id, _)
+            | Self::HideForSharing(id)
+            | Self::TestPrivacyRecovery(id)
+            | Self::EnablePrivacyRecovery(id)
+            | Self::RefreshSpeechSources(id)
+            | Self::ConfigureCloudSpeech(id)
+            | Self::ChooseSpeechLanguage(id, _)
+            | Self::OpenAnswerEditor(id, _)
+            | Self::EditAnswerOption(id, _, _)
+            | Self::Interface(id, _)
+            | Self::Done(id) => id,
+            Self::ChooseAnswerLanguage(control) => control.window,
+            Self::ChooseNextWhisperLanguage(control) => control.window,
         }
     }
 }
@@ -194,7 +212,6 @@ impl SettingsWindow {
                     });
                     owner.update(cx, |view, cx| {
                         view.renew_model_controls();
-                        view.hint_shortcut.open = true;
                         view.settings = Some(SettingsSurface {
                             id,
                             answer_options: None,
@@ -373,7 +390,7 @@ impl SettingsWindow {
                     let send = view.send.clone();
                     let opened = self.profile_dialog.import_profile(
                         &self.native,
-                        MainThreadMarker::new().expect("settings use the main thread"),
+                        self.native.mtm(),
                         language,
                         move |path| {
                             let sender = send.clone();
@@ -493,7 +510,6 @@ impl SettingsWindow {
             view.cancel_settings_diagnostics(id);
             view.settings = None;
             view.renew_model_controls();
-            view.hint_shortcut.open = false;
             view.display_share_recovery.checking = false;
             view.display_share_recovery.unlock_tested = false;
             view.display_share_recovery.show_tested = false;

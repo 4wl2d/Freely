@@ -59,21 +59,7 @@ impl PartialEq for Geometry {
     fn eq(&self, other: &Self) -> bool {
         self.visible == other.visible
             && self.scale == other.scale
-            && self.layout.origin == other.layout.origin
-            && self.layout.line_height == other.layout.line_height
-            && self.layout.lines.len() == other.layout.lines.len()
-            && self
-                .layout
-                .lines
-                .iter()
-                .zip(&other.layout.lines)
-                .all(|(left, right)| {
-                    left.start == right.start
-                        && left.top == right.top
-                        && left.text.len() == right.text.len()
-                        && left.text.size(self.layout.line_height)
-                            == right.text.size(other.layout.line_height)
-                })
+            && self.layout.same_geometry(&other.layout)
     }
 }
 

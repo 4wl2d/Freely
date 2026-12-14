@@ -1,8 +1,9 @@
-use crate::credentials::CredentialFilter;
+use crate::http::events::{self, FirstOutput, StreamFailure};
 use crate::jobs::RequestOutput;
-use crate::sse::{SseEvent, SseParser};
+use crate::limits::MAX_ANSWER_BYTES;
+use crate::sse::SseEvent;
 use crate::types::{LlmError, LlmEvent, LlmIncompleteReason, LlmRequest, LlmUsage};
-use freely_storage::valid_local_model_id;
+use freely_storage::valid_model_id;
 use reqwest::Response;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -10,9 +11,6 @@ use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
 
 const MAX_METADATA_BYTES: usize = 1_024 * 1_024;
-const MAX_WIRE_BYTES: usize = 4 * 1_024 * 1_024;
-const MAX_TEXT_BYTES: usize = 128 * 1_024;
-const INACTIVITY: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NamedChatProfile {
@@ -73,35 +71,19 @@ fn check_status(response: &Response) -> Result<(), ChatError> {
     }
 }
 
-fn has_content_type(response: &Response, expected: &str) -> bool {
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
 pub(crate) async fn bounded_json<T: DeserializeOwned>(
     http: reqwest::RequestBuilder,
 ) -> Result<T, ChatError> {
     timeout(Duration::from_secs(10), async {
         let mut response = http.send().await.map_err(ChatError::from_http)?;
         check_status(&response)?;
-        if !has_content_type(&response, "application/json")
-            || response
-                .content_length()
-                .is_some_and(|len| len > MAX_METADATA_BYTES as u64)
-        {
-            return Err(ChatError::MalformedResponse);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(ChatError::from_http)? {
-            if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
-                return Err(ChatError::MalformedResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::http::json_body(
+            &mut response,
+            MAX_METADATA_BYTES,
+            ChatError::MalformedResponse,
+            ChatError::from_http,
+        )
+        .await?;
         serde_json::from_slice(&bytes).map_err(|_| ChatError::MalformedResponse)
     })
     .await
@@ -137,13 +119,6 @@ struct OpenRouterRouting {
     allow_fallbacks: bool,
 }
 
-pub(crate) fn input_token_limit(context: usize, output: usize) -> usize {
-    context
-        .saturating_sub(output)
-        .saturating_sub(1_024)
-        .min(16_000)
-}
-
 pub(crate) fn encode(
     wire: ChatWire,
     model: &str,
@@ -154,19 +129,16 @@ pub(crate) fn encode(
     if request.image.is_some() {
         return Err(ChatError::UnsupportedImage);
     }
-    if !valid_local_model_id(model) || !(1..=32_768).contains(&output_limit) || context_limit == 0 {
+    if !valid_model_id(model)
+        || !(1..=crate::limits::MAX_OUTPUT_TOKENS).contains(&output_limit)
+        || context_limit == 0
+    {
         return Err(ChatError::InvalidConfiguration);
     }
-    let text_bytes = request
-        .trusted_instructions
-        .len()
-        .saturating_add(request.selected_context.len());
-    let input_tokens = request.estimated_input_tokens.max(text_bytes.div_ceil(4));
-    if request.estimated_input_tokens == 0
-        || request.selected_context.trim().is_empty()
-        || text_bytes > MAX_TEXT_BYTES
-        || input_tokens > input_token_limit(context_limit, output_limit)
-    {
+    if !request.fits_text_budget(crate::limits::input_token_limit(
+        context_limit,
+        output_limit,
+    )) {
         return Err(ChatError::ContextTooLarge);
     }
     let completion_limit = matches!(
@@ -212,71 +184,38 @@ pub(crate) async fn receive(
         + cold_start_window.unwrap_or_else(|| {
             Duration::from_secs(if wire == ChatWire::Loopback { 10 } else { 20 })
         });
-    let mut response = timeout_at(first_deadline, http.send())
+    let response = timeout_at(first_deadline, http.send())
         .await
         .map_err(|_| ChatError::TimedOut)?
         .map_err(ChatError::from_http)?;
     check_status(&response)?;
-    if !has_content_type(&response, "text/event-stream") {
-        return Err(ChatError::MalformedStream);
-    }
-    let mut parser = SseParser::default();
+    let first = if cold_start_window.is_some() {
+        FirstOutput::ColdStart(first_deadline)
+    } else {
+        FirstOutput::By(first_deadline)
+    };
     let mut chat = ChatStream::default();
-    let mut secret = CredentialFilter::new(key.unwrap_or_default());
-    let mut total_bytes = 0;
-    let mut first_text = false;
-    loop {
-        let idle_deadline = Instant::now() + INACTIVITY;
-        let deadline = if first_text {
-            idle_deadline
-        } else if cold_start_window.is_some() {
-            // Cold model startup may be silent until the first visible text.
-            first_deadline
-        } else {
-            idle_deadline.min(first_deadline)
-        };
-        let Some(chunk) = timeout_at(deadline, response.chunk())
-            .await
-            .map_err(|_| ChatError::TimedOut)?
-            .map_err(ChatError::from_http)?
-        else {
-            break;
-        };
-        output.check_cancelled().map_err(ChatError::Job)?;
-        if chunk.len() > MAX_WIRE_BYTES - total_bytes {
-            return Err(ChatError::MalformedStream);
-        }
-        total_bytes += chunk.len();
-        for byte in chunk {
-            let event = parser
-                .append_byte(byte)
-                .map_err(|_| ChatError::MalformedStream)?;
-            if let Some(event) = event {
-                let events = chat.decode(wire, event, expected_model)?;
-                for event in secret
-                    .filter(events)
-                    .map_err(|_| ChatError::ReflectedCredential)?
-                {
-                    if let LlmEvent::TextDelta(text) = &event {
-                        first_text |= !text.trim().is_empty();
-                    }
-                    output.emit(event).map_err(ChatError::Job)?;
-                }
-                if chat.done {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    parser.finish().map_err(|_| ChatError::MalformedStream)?;
-    Err(ChatError::Interrupted)
+    events::receive(
+        response,
+        output,
+        key.unwrap_or_default(),
+        first,
+        |failure| match failure {
+            StreamFailure::Job(error) => ChatError::Job(error),
+            StreamFailure::TimedOut => ChatError::TimedOut,
+            StreamFailure::Network => ChatError::Network,
+            StreamFailure::Malformed => ChatError::MalformedStream,
+            StreamFailure::ReflectedCredential => ChatError::ReflectedCredential,
+        },
+        |frame| chat.decode(wire, frame.ok_or(ChatError::Interrupted)?, expected_model),
+    )
+    .await
 }
 
 #[derive(Default)]
 struct ChatStream {
     finish: Option<Finish>,
     openrouter_repeated_finish: bool,
-    done: bool,
     text_bytes: usize,
 }
 
@@ -326,7 +265,6 @@ impl ChatStream {
         }
         if event.data == "[DONE]" {
             let finish = self.finish.ok_or(ChatError::Interrupted)?;
-            self.done = true;
             return Ok(vec![finish.event()]);
         }
         let chunk: Chunk =
@@ -388,7 +326,7 @@ impl ChatStream {
                 self.openrouter_repeated_finish = true;
             }
             if !text.is_empty() {
-                if text.len() > MAX_TEXT_BYTES - self.text_bytes {
+                if text.len() > MAX_ANSWER_BYTES - self.text_bytes {
                     return Err(ChatError::OutputTooLarge);
                 }
                 self.text_bytes += text.len();

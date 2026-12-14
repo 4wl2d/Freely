@@ -138,17 +138,7 @@ namespace Freely.InstalledTests
             BitmapData pixels = image.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
             try
             {
-                int rowSize = Math.Abs(pixels.Stride);
-                if (rowSize < image.Width * 4)
-                {
-                    return false;
-                }
-                var bytes = new byte[rowSize * image.Height];
-                for (int y = 0; y < image.Height; y++)
-                {
-                    Marshal.Copy(IntPtr.Add(pixels.Scan0, y * pixels.Stride), bytes, y * rowSize, rowSize);
-                }
-                return HasInteriorContrast(bytes, image.Width, image.Height, rowSize);
+                return HasInteriorContrast(pixels.Scan0, image.Width, image.Height, pixels.Stride);
             }
             finally
             {
@@ -156,25 +146,28 @@ namespace Freely.InstalledTests
             }
         }
 
-        private static bool HasInteriorContrast(byte[] pixels, int width, int height, int stride)
+        private static bool HasInteriorContrast(IntPtr scan0, int width, int height, int stride)
         {
+            // Read only the sampled rows. Copying every pixel on each paint
+            // retry would allocate up to 64 MiB per frame for this check alone.
+            int rowSize = checked(width * 4);
+            if (Math.Abs(stride) < rowSize) return false;
+            var row = new byte[rowSize];
             // Ignore the window perimeter and slowly changing backgrounds. Look for
             // high-contrast local detail on several interior rows.
             int rowsWithDetail = 0;
             for (int y = 8; y < height - 8; y += 2)
             {
+                Marshal.Copy(IntPtr.Add(scan0, y * stride), row, 0, rowSize);
                 int edges = 0;
                 for (int x = 8; x < width - 10; x += 2)
                 {
-                    int first = y * stride + x * 4;
+                    int first = x * 4;
                     int next = first + 8;
-                    int difference = Math.Abs(pixels[first] - pixels[next]) +
-                        Math.Abs(pixels[first + 1] - pixels[next + 1]) +
-                        Math.Abs(pixels[first + 2] - pixels[next + 2]);
-                    if (difference >= 72)
-                    {
-                        edges++;
-                    }
+                    int difference = Math.Abs(row[first] - row[next]) +
+                        Math.Abs(row[first + 1] - row[next + 1]) +
+                        Math.Abs(row[first + 2] - row[next + 2]);
+                    if (difference >= 72 && ++edges >= 4) break;
                 }
                 if (edges >= 4 && ++rowsWithDetail >= 8)
                 {

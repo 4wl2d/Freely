@@ -5,10 +5,31 @@ cd "$STT_ROOT"
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
+
+usage() {
+  cat <<'EOF'
+Usage: Benchmarks/STT/run.sh COMMAND [arguments]
+  Setup                build | corpus | paired | synthetic | model | models
+  Component tests      test | synthetic-test | initial | dual [seconds] | heldout | cancel
+  Corpus preparation   release-ami | release-russian-scripted | datahive-review
+  Replay scoring       automatic-help | answer-latency | transcript-latency | product-ami
+                       visibility-review | verify-release-soak
+  Recipient frames     recipient-review --plan /absolute/plan.json [--output /absolute/result.json]
+
+Use COMMAND --help for the arguments of a corpus preparation or replay scoring command.
+EOF
+}
+
+build_endpoint_vad() {
+  mkdir -p .cache
+  clang -dynamiclib -O3 -arch arm64 -mmacosx-version-min=15.0 \
+    -I EndpointVAD/include EndpointVAD/EndpointVAD.c -o .cache/libEndpointVAD.dylib
+}
+
 mode="${1:-help}"
 case "$mode" in
   build)
-    swift build -c release
+    swift build --disable-automatic-resolution -c release
     if [[ ! -x .cache/venv/bin/python ]]; then uv venv .cache/venv --python 3.12; fi
     uv pip sync --python .cache/venv/bin/python python-requirements.lock
     if [[ ! -d .cache/whisper.cpp/.git ]]; then git clone --depth 1 --branch v1.9.3 https://github.com/ggml-org/whisper.cpp.git .cache/whisper.cpp; fi
@@ -18,7 +39,7 @@ case "$mode" in
     .cache/venv/bin/cmake --build .cache/whisper-build -j 8
     clang++ -std=c++17 -O3 -arch arm64 -mmacosx-version-min=15.0 -I .cache/whisper.cpp/include -I .cache/whisper.cpp/ggml/include whisper_native.cpp -L .cache/whisper-build/bin -lwhisper -Wl,-rpath,"$STT_ROOT/.cache/whisper-build/bin" -o .cache/whisper-native
     clang -O3 -arch arm64 -mmacosx-version-min=15.0 -I EndpointVAD/include -c EndpointVAD/EndpointVAD.c -o .cache/EndpointVAD.o
-    clang -dynamiclib -O3 -arch arm64 -mmacosx-version-min=15.0 -I EndpointVAD/include EndpointVAD/EndpointVAD.c -o .cache/libEndpointVAD.dylib
+    build_endpoint_vad
     clang++ -std=c++17 -O3 -arch arm64 -mmacosx-version-min=15.0 -I EndpointVAD/include -I .cache/whisper.cpp/include -I .cache/whisper.cpp/ggml/include whisper_endpoint.cpp .cache/EndpointVAD.o -L .cache/whisper-build/bin -lwhisper -Wl,-rpath,"$STT_ROOT/.cache/whisper-build/bin" -o .cache/whisper-endpoint
     clang++ -std=c++17 -O3 -arch arm64 -mmacosx-version-min=15.0 -I .cache/whisper.cpp/include -I .cache/whisper.cpp/ggml/include whisper_cancel.cpp -L .cache/whisper-build/bin -lwhisper -Wl,-rpath,"$STT_ROOT/.cache/whisper-build/bin" -o .cache/whisper-cancel
     ;;
@@ -27,52 +48,28 @@ case "$mode" in
     python3 prepare_dual_corpus.py
     python3 prepare_questions.py
     ;;
-  release-ami)
+  release-ami|release-russian-scripted|datahive-review)
     shift
-    python3 prepare_release_ami.py "$@"
+    exec python3 "prepare_${mode//-/_}.py" "$@"
     ;;
-  automatic-help)
+  automatic-help|answer-latency|transcript-latency|product-ami|verify-release-soak|visibility-review)
     shift
-    python3 automatic_help.py "$@"
-    ;;
-  answer-latency)
-    shift
-    python3 answer_latency.py "$@"
-    ;;
-  transcript-latency)
-    shift
-    python3 transcript_latency.py "$@"
-    ;;
-  product-ami)
-    shift
-    python3 product_ami.py "$@"
-    ;;
-  verify-release-soak)
-    shift
-    python3 verify_release_soak.py "$@"
-    ;;
-  visibility-review)
-    shift
-    python3 visibility_review.py "$@"
+    exec python3 "${mode//-/_}.py" "$@"
     ;;
   recipient-review)
     shift
     /usr/bin/swift "$STT_ROOT/../../script/review_recipient_frames.swift" "$@"
     ;;
-  release-russian-scripted)
-    shift
-    python3 prepare_release_russian_scripted.py "$@"
-    ;;
-  datahive-review)
-    shift
-    python3 prepare_datahive_review.py "$@"
-    ;;
   synthetic) .cache/venv/bin/python prepare_synthetic.py ;;
   synthetic-test)
-    .cache/venv/bin/python prepare_synthetic.py
-    .build/release/stt-gate fluid-tdt .cache/synthetic-speech-v1/corpus.json .cache/models 120 0 .32 > results/fluid-tdt-synthetic-regression.jsonl 2> .cache/fluid-tdt-synthetic-regression.stderr
-    .cache/whisper-native .cache/ggml-base.en.bin .cache/synthetic-speech-v1/corpus.tsv 120 0 .32 > results/whisper-cpp-synthetic-regression.jsonl 2> .cache/whisper-cpp-synthetic-regression.stderr
-    python3 analyze_synthetic.py
+    output="$(.cache/venv/bin/python prepare_synthetic.py)"
+    printf 'Synthetic inputs and decoder output in %s\n' "$output"
+    corpus="$output/synthetic-speech-v1"
+    .build/release/stt-gate fluid-tdt "$corpus/corpus.json" .cache/models 120 0 .32 \
+      > "$output/fluid-tdt-synthetic-regression.jsonl" 2> "$output/fluid-tdt-synthetic-regression.stderr"
+    .cache/whisper-native .cache/ggml-base.en.bin "$corpus/corpus.tsv" 120 0 .32 \
+      > "$output/whisper-cpp-synthetic-regression.jsonl" 2> "$output/whisper-cpp-synthetic-regression.stderr"
+    python3 analyze_synthetic.py --directory "$output"
     ;;
   model) python3 fetch_verified_model.py ;;
   models)
@@ -80,8 +77,7 @@ case "$mode" in
     python3 fetch_candidates.py
     ;;
   test)
-    mkdir -p .cache
-    clang -dynamiclib -O3 -arch arm64 -mmacosx-version-min=15.0 -I EndpointVAD/include EndpointVAD/EndpointVAD.c -o .cache/libEndpointVAD.dylib
+    build_endpoint_vad
     python3 -m unittest discover -s . -p 'test_*.py'
     ;;
   initial)
@@ -106,5 +102,6 @@ case "$mode" in
   cancel)
     .build/release/stt-gate fluid-tdt .cache/corpus-v1/calibration.json .cache/models 15 0 .32 cancel > results/fluid-tdt-cancellation.jsonl
     ;;
-  *) echo 'Usage: Benchmarks/STT/run.sh {build|corpus|paired|release-ami|release-russian-scripted|datahive-review|automatic-help|answer-latency|transcript-latency|product-ami|visibility-review|verify-release-soak|recipient-review|synthetic|synthetic-test|model|models|test|initial|dual [seconds]|heldout|cancel}' ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
 esac

@@ -4,9 +4,11 @@ import argparse
 import json
 import time
 from pathlib import Path
+
 import mlx.core as mx
 import numpy as np
 from parakeet_mlx import from_pretrained
+
 
 def emit(data):
     print(json.dumps(data), flush=True)

@@ -1,9 +1,13 @@
-#[cfg(any(target_os = "windows", test))]
+//! A local speech engine owns its job, pipes and current worker identity.
+//! Only the pipe bridge and protocol are portable to non-Windows tests.
+
+mod bridge;
 mod incidents;
 #[cfg(target_os = "windows")]
 mod job;
+#[cfg(target_os = "windows")]
+mod ort;
 mod protocol;
-#[cfg(any(target_os = "windows", test))]
 mod timing;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 mod whisper;
@@ -11,38 +15,36 @@ mod whisper;
 #[cfg(target_os = "windows")]
 pub use incidents::OrtWorkerIncidents;
 #[cfg(target_os = "windows")]
+pub use ort::{
+    run_ort_worker, run_ort_worker_with_cropped_actual_mel,
+    run_ort_worker_with_cropped_partial_actual_mel, run_ort_worker_without_intra_op_spinning,
+    OrtProcessEngine,
+};
+#[cfg(target_os = "windows")]
 pub use timing::OrtDecodeTiming;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 pub use whisper::{run_whisper_worker, WhisperProcessEngine, WHISPER_WORKER_FLAG};
 
-#[cfg(target_os = "windows")]
-use crate::OrtInt8TdtEngine;
-use freely_stt::tdt::MAX_MODEL_SAMPLES;
-use freely_stt::{SpeechDecodeIntent, SpeechEngine, SpeechHypothesis, SttError};
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "whisper-local"), test))]
+use freely_stt::whisper_models::WHISPER_MAX_MODEL_SAMPLES;
+use freely_stt::worker_protocol::{is_disconnected, is_worker_deadline};
 use incidents::WorkerReason;
+use std::time::Duration;
 #[cfg(target_os = "windows")]
-use incidents::{IncidentObserver, WorkerPhase};
-#[cfg(target_os = "windows")]
-use job::JobChild;
-#[cfg(target_os = "windows")]
-use parking_lot::Mutex;
-use protocol::{
-    invalid_protocol, read_reply, serve, write_request, Reply, Request, CANCELLED, FAILED, READY,
-    TRANSCRIPT,
+use {
+    bridge::{decode, wait_ready, PipeBridge},
+    freely_stt::tdt::MAX_MODEL_SAMPLES,
+    freely_stt::worker_protocol::{decode_transport_error, invalid_protocol},
+    freely_stt::{SpeechDecodeIntent, SpeechHypothesis, SttError},
+    incidents::{IncidentObserver, WorkerPhase},
+    job::JobChild,
+    parking_lot::Mutex,
+    std::io,
+    std::path::{Path, PathBuf},
+    std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    std::time::Instant,
+    timing::DecodeTimingObserver,
 };
-use std::io::{self, Read, Write};
-#[cfg(target_os = "windows")]
-use std::os::windows::io::{AsHandle, OwnedHandle};
-#[cfg(target_os = "windows")]
-use std::path::{Path, PathBuf};
-#[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-#[cfg(target_os = "windows")]
-use timing::DecodeTimingObserver;
 
 #[cfg(target_os = "windows")]
 pub const ORT_WORKER_FLAG: &str = "--internal-ort-worker";
@@ -56,227 +58,13 @@ pub const ORT_CROP_PARTIAL_ACTUAL_MEL_WORKER_FLAG: &str =
 #[cfg(target_os = "windows")]
 const LOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(8);
-#[cfg(any(all(target_os = "windows", feature = "whisper-local"), test))]
-const WHISPER_MAX_MODEL_SAMPLES: usize = 30 * freely_stt::tdt::SAMPLE_RATE;
 #[cfg(all(target_os = "windows", feature = "whisper-local"))]
 const WHISPER_DECODE_TIMEOUT: Duration = Duration::from_secs(45);
-const CANCEL_GRACE: Duration = Duration::from_millis(200);
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
-const PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
-
-#[derive(Debug, thiserror::Error)]
-#[error("speech worker deadline elapsed")]
-struct WorkerDeadlineElapsed;
-
-struct PipeBridge {
-    requests: Option<SyncSender<Request>>,
-    replies: Receiver<io::Result<Reply>>,
-    threads: [JoinHandle<()>; 2],
-}
-
-impl PipeBridge {
-    fn start(
-        mut output: impl Read + Send + 'static,
-        mut input: impl Write + Send + 'static,
-    ) -> io::Result<Self> {
-        // One decode can be queued with its cancellation before the writer wakes.
-        let (request, writer) = mpsc::sync_channel(2);
-        let (reader, replies) = mpsc::sync_channel(1);
-        let failures = reader.clone();
-        let write = thread::Builder::new()
-            .name("freely-speech-pipe-out".into())
-            .spawn(move || {
-                for message in writer {
-                    if let Err(error) = write_request(&mut input, message) {
-                        let _ = failures.try_send(Err(error));
-                        break;
-                    }
-                }
-            })?;
-        let read = thread::Builder::new()
-            .name("freely-speech-pipe-in".into())
-            .spawn(move || loop {
-                let reply = read_reply(&mut output);
-                let failed = reply.is_err();
-                if reader.try_send(reply).is_err() || failed {
-                    break;
-                }
-            })?;
-        Ok(Self {
-            requests: Some(request),
-            replies,
-            threads: [write, read],
-        })
-    }
-
-    fn send(&self, message: Request) -> io::Result<()> {
-        self.requests
-            .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .try_send(message)
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
-    }
-
-    fn receive(&self, mut deadline: impl FnMut() -> io::Result<Instant>) -> io::Result<Reply> {
-        loop {
-            let remaining = deadline()?.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    WorkerDeadlineElapsed,
-                ));
-            }
-            match self.replies.recv_timeout(remaining.min(POLL_INTERVAL)) {
-                Ok(reply) => return reply,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
-            }
-        }
-    }
-
-    fn disconnect(&mut self) {
-        self.requests.take();
-    }
-
-    fn join(self) -> bool {
-        drop(self.requests);
-        let deadline = Instant::now() + PIPE_JOIN_TIMEOUT;
-        let mut joined = true;
-        for thread in self.threads {
-            while !thread.is_finished() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                std::thread::park_timeout(remaining.min(POLL_INTERVAL));
-            }
-            joined &= thread.is_finished() && thread.join().is_ok();
-        }
-        joined
-    }
-}
-
-fn wait_ready(
-    bridge: &PipeBridge,
-    timeout: Duration,
-    aborted: impl Fn() -> bool,
-) -> io::Result<()> {
-    if aborted() {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    bridge.send(Request::Start)?;
-    let deadline = Instant::now() + timeout;
-    let response = bridge.receive(|| {
-        if aborted() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        Ok(deadline)
-    })?;
-    if response.id != 0 || !response.payload.is_empty() {
-        return Err(invalid_protocol());
-    }
-    match response.kind {
-        READY => Ok(()),
-        FAILED => Err(io::Error::other(
-            "speech worker could not load the verified local model",
-        )),
-        _ => Err(invalid_protocol()),
-    }
-}
-
-fn decode(
-    bridge: &PipeBridge,
-    id: u64,
-    samples: &[f32],
-    intent: SpeechDecodeIntent,
-    timeout: Duration,
-    cancelled: impl Fn() -> bool,
-    stopping: impl Fn() -> bool,
-) -> io::Result<Result<SpeechHypothesis, SttError>> {
-    if cancelled() || stopping() {
-        return Ok(Err(SttError::Cancelled));
-    }
-    bridge.send(Request::Decode {
-        id,
-        samples: samples.to_vec(),
-        intent,
-    })?;
-    let decode_deadline = Instant::now() + timeout;
-    let mut cancel_deadline = None;
-    let response = bridge.receive(|| {
-        if stopping() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if cancelled() && cancel_deadline.is_none() {
-            bridge.send(Request::Cancel { id })?;
-            cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
-        }
-        Ok(cancel_deadline
-            .unwrap_or(decode_deadline)
-            .min(decode_deadline))
-    })?;
-    if response.id != id {
-        return Err(invalid_protocol());
-    }
-    let result = match response.kind {
-        TRANSCRIPT => {
-            Ok(serde_json::from_slice(&response.payload).map_err(|_| invalid_protocol())?)
-        }
-        CANCELLED if response.payload.is_empty() => Err(SttError::Cancelled),
-        FAILED if response.payload.is_empty() => Err(SttError::InferenceFailed(
-            "speech worker inference failed".into(),
-        )),
-        _ => return Err(invalid_protocol()),
-    };
-    Ok(if cancelled() || stopping() {
-        Err(SttError::Cancelled)
-    } else {
-        result
-    })
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn is_pipe_disconnect(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::NotConnected
-    )
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn is_worker_deadline(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|cause| cause.is::<WorkerDeadlineElapsed>())
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn decode_transport_error(
-    error: io::Error,
-    cancelled_or_stopping: bool,
-    worker_reaped: bool,
-) -> SttError {
-    if cancelled_or_stopping {
-        SttError::Cancelled
-    } else if is_pipe_disconnect(&error) {
-        SttError::WorkerDisconnected
-    } else if worker_reaped && is_worker_deadline(&error) {
-        SttError::WorkerTimedOut
-    } else {
-        SttError::InferenceFailed(error.to_string())
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn transport_reason(error: &io::Error) -> WorkerReason {
+fn transport_reason(error: &std::io::Error) -> WorkerReason {
     match error.kind() {
-        io::ErrorKind::TimedOut if is_worker_deadline(error) => WorkerReason::Deadline,
-        io::ErrorKind::InvalidData => WorkerReason::InvalidReply,
-        _ if is_pipe_disconnect(error) => WorkerReason::PipeDisconnected,
+        std::io::ErrorKind::TimedOut if is_worker_deadline(error) => WorkerReason::Deadline,
+        std::io::ErrorKind::InvalidData => WorkerReason::InvalidReply,
+        _ if is_disconnected(error) => WorkerReason::PipeDisconnected,
         _ => WorkerReason::OtherTransport,
     }
 }
@@ -516,10 +304,7 @@ impl ProcessEngine {
         *worker = Some(active);
         Ok(())
     }
-}
 
-#[cfg(target_os = "windows")]
-impl ProcessEngine {
     fn ensure_loaded(&self) -> Result<(), SttError> {
         self.ensure_worker(&mut self.worker.lock(), || self.unloading())
     }
@@ -609,212 +394,13 @@ impl ProcessEngine {
                 }
                 let stopped = self.remove_worker(&mut worker);
                 Err(decode_transport_error(
-                    error,
+                    &error,
                     cancelled() || stopping(),
                     stopped,
                 ))
             }
         }
     }
-}
-
-/// One supervised ONNX Runtime process per speech engine, shared across audio sources.
-#[cfg(target_os = "windows")]
-pub struct OrtProcessEngine(ProcessEngine);
-
-#[cfg(target_os = "windows")]
-impl OrtProcessEngine {
-    pub fn new(model_root: impl AsRef<Path>, executable: impl AsRef<Path>) -> Self {
-        Self::new_with_mode(model_root.as_ref(), executable.as_ref(), OrtMode::Standard)
-    }
-
-    /// Starts a separate worker for a short ONNX speech probe with idle spinning disabled.
-    pub fn new_without_intra_op_spinning(
-        model_root: impl AsRef<Path>,
-        executable: impl AsRef<Path>,
-    ) -> Self {
-        Self::new_with_mode(
-            model_root.as_ref(),
-            executable.as_ref(),
-            OrtMode::WithoutIntraOpSpinning,
-        )
-    }
-
-    /// Starts a diagnostic worker that removes verified padding in the initial encoder pass.
-    pub fn new_with_cropped_actual_mel(
-        model_root: impl AsRef<Path>,
-        executable: impl AsRef<Path>,
-    ) -> Self {
-        Self::new_with_mode(
-            model_root.as_ref(),
-            executable.as_ref(),
-            OrtMode::CropActualMel,
-        )
-    }
-
-    /// Crops mel padding only for explicitly partial windows in a diagnostic replay.
-    pub fn new_with_cropped_partial_actual_mel(
-        model_root: impl AsRef<Path>,
-        executable: impl AsRef<Path>,
-    ) -> Self {
-        Self::new_with_mode(
-            model_root.as_ref(),
-            executable.as_ref(),
-            OrtMode::CropPartialActualMel,
-        )
-    }
-
-    fn new_with_mode(model_root: &Path, executable: &Path, mode: OrtMode) -> Self {
-        Self(ProcessEngine::new(
-            model_root,
-            executable,
-            WorkerBackend::Ort(mode),
-        ))
-    }
-
-    /// The worker being loaded or serving inference, without locking the engine.
-    pub fn worker_pid(&self) -> Option<u32> {
-        self.0.worker_pid()
-    }
-
-    /// Holds the actual owned child identity for a diagnostic that prohibits respawn.
-    #[doc(hidden)]
-    pub fn pin_loaded_worker_for_diagnostics(
-        &self,
-        cancel: &AtomicBool,
-    ) -> Result<OwnedHandle, SttError> {
-        let mut worker = self.0.worker.lock();
-        self.0.ensure_worker(&mut worker, || {
-            self.0.unloading() || cancel.load(Ordering::Acquire)
-        })?;
-        let child = &worker.as_ref().ok_or(SttError::NotLoaded)?.child.child;
-        Ok(child.as_handle().try_clone_to_owned()?)
-    }
-
-    /// Uses a loaded diagnostic worker without starting a new process.
-    #[doc(hidden)]
-    pub fn transcribe_loaded_for_diagnostics(
-        &self,
-        samples: &[f32],
-        cancel: &AtomicBool,
-    ) -> Result<SpeechHypothesis, SttError> {
-        self.0
-            .transcribe_inner(samples, cancel, SpeechDecodeIntent::Final, false)
-    }
-
-    /// Retains a short incident history for the explicitly opted-in speech replay.
-    pub fn enable_incident_observation(&mut self) {
-        self.0.observer = Some(Mutex::new(IncidentObserver::new()));
-    }
-
-    pub fn incidents(&self) -> OrtWorkerIncidents {
-        self.0
-            .observer
-            .as_ref()
-            .map_or_else(OrtWorkerIncidents::default, |observer| {
-                observer.lock().snapshot()
-            })
-    }
-
-    /// Opt-in timing for a bounded offline replay. Normal speech does not read this clock.
-    pub fn enable_decode_timing(&mut self) {
-        self.0.decode_timing = Some(Box::new(Mutex::new(DecodeTimingObserver::default())));
-    }
-
-    /// Consumes the timing samples and returns aggregate values only.
-    pub fn take_decode_timing(&self) -> Option<OrtDecodeTiming> {
-        self.0
-            .decode_timing
-            .as_ref()
-            .map(|observer| std::mem::take(&mut *observer.lock()).finish())
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl SpeechEngine for OrtProcessEngine {
-    fn ensure_loaded(&self) -> Result<(), SttError> {
-        self.0.ensure_loaded()
-    }
-
-    fn ensure_loaded_with_cancel(&self, cancel: &AtomicBool) -> Result<(), SttError> {
-        self.0.ensure_loaded_with_cancel(cancel)
-    }
-
-    fn unload(&self) {
-        self.0.unload();
-    }
-
-    fn is_loaded(&self) -> bool {
-        self.0.is_loaded()
-    }
-
-    fn backend_name(&self) -> &'static str {
-        "onnx-process-int8-tdt-v3"
-    }
-
-    fn transcribe(
-        &self,
-        samples: &[f32],
-        cancel: &AtomicBool,
-    ) -> Result<SpeechHypothesis, SttError> {
-        self.0
-            .transcribe(samples, cancel, SpeechDecodeIntent::Final)
-    }
-
-    fn transcribe_with_intent(
-        &self,
-        samples: &[f32],
-        cancel: &AtomicBool,
-        intent: SpeechDecodeIntent,
-    ) -> Result<SpeechHypothesis, SttError> {
-        self.0.transcribe(samples, cancel, intent)
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn run_ort_worker(model_root: impl AsRef<Path>) -> Result<(), SttError> {
-    run_configured_ort_worker(model_root.as_ref(), OrtMode::Standard)
-}
-
-#[cfg(target_os = "windows")]
-pub fn run_ort_worker_without_intra_op_spinning(
-    model_root: impl AsRef<Path>,
-) -> Result<(), SttError> {
-    run_configured_ort_worker(model_root.as_ref(), OrtMode::WithoutIntraOpSpinning)
-}
-
-#[cfg(target_os = "windows")]
-pub fn run_ort_worker_with_cropped_actual_mel(
-    model_root: impl AsRef<Path>,
-) -> Result<(), SttError> {
-    run_configured_ort_worker(model_root.as_ref(), OrtMode::CropActualMel)
-}
-
-#[cfg(target_os = "windows")]
-pub fn run_ort_worker_with_cropped_partial_actual_mel(
-    model_root: impl AsRef<Path>,
-) -> Result<(), SttError> {
-    run_configured_ort_worker(model_root.as_ref(), OrtMode::CropPartialActualMel)
-}
-
-#[cfg(target_os = "windows")]
-fn run_configured_ort_worker(model_root: &Path, mode: OrtMode) -> Result<(), SttError> {
-    if !model_root.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "worker model path must be absolute",
-        )
-        .into());
-    }
-    let engine = OrtInt8TdtEngine::new(model_root)
-        .map_err(|error| SttError::LoadFailed(error.to_string()))?;
-    let engine = match mode {
-        OrtMode::Standard => engine,
-        OrtMode::WithoutIntraOpSpinning => engine.without_intra_op_spinning(),
-        OrtMode::CropActualMel => engine.with_cropped_actual_mel(),
-        OrtMode::CropPartialActualMel => engine.with_cropped_partial_actual_mel(),
-    };
-    serve(io::stdin(), io::stdout().lock(), &engine, MAX_MODEL_SAMPLES)
 }
 
 #[cfg(test)]

@@ -32,21 +32,11 @@ pub(super) async fn collect(
         }
         match command {
             StreamingSpeechInput::Audio(frame) => {
-                if !frame.timestamp.is_finite() {
-                    return Err(CloudSpeechError::InvalidAudio.into());
-                }
-                let samples = normalizer
-                    .convert_into_scratch(&frame)
-                    .map_err(|_| CloudSpeechError::InvalidAudio)?;
-                let skip = ((-frame.timestamp * SpeechWindow::SAMPLE_RATE).ceil() as usize)
-                    .min(samples.len());
-                let mut samples = &samples[skip..];
+                let mut samples = crate::pcm::normalize(&mut normalizer, &frame)?;
                 if samples.is_empty() {
                     continue;
                 }
-                let origin = *origin.get_or_insert_with(|| {
-                    (frame.timestamp + skip as f64 / SpeechWindow::SAMPLE_RATE).max(0.0)
-                });
+                let origin = *origin.get_or_insert(frame.timestamp);
                 while !samples.is_empty() {
                     let timestamp = origin + cursor as f64 / SpeechWindow::SAMPLE_RATE;
                     let consumed = assembler.append(samples, timestamp);
@@ -173,10 +163,7 @@ fn encode_wave(samples: &[f32]) -> Vec<u8> {
     wave.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     wave.extend_from_slice(b"data");
     wave.extend_from_slice(&pcm_bytes.to_le_bytes());
-    for &sample in samples {
-        let pcm = (sample.clamp(-1.0, 1.0) * 32_768.0).round() as i16;
-        wave.extend_from_slice(&pcm.to_le_bytes());
-    }
+    crate::pcm::append(&mut wave, samples);
     wave
 }
 

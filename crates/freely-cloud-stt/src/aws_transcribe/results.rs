@@ -1,11 +1,11 @@
+use crate::transcript::{self, MAX_TRANSCRIPT_BYTES};
 use freely_audio::StreamingSpeechSource;
-use freely_core::{SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment};
+use freely_core::{TranscriptEvent, TranscriptFinality, TranscriptSegment};
 use freely_stt::CloudSpeechError;
 use serde::Deserialize;
 use std::{collections::VecDeque, ops::Range};
 
 const MAX_EVENT_BYTES: usize = 256 * 1024;
-const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
 const MAX_RESULTS_PER_EVENT: usize = 64;
 const MAX_RESULT_ID_BYTES: usize = 128;
 const MAX_COMPLETED_IDS: usize = 64;
@@ -142,7 +142,7 @@ impl Results {
         }) else {
             if result.is_partial == Some(false) && is_same_segment {
                 if let Some(pending) = self.pending.take() {
-                    events.push(retraction(&pending.segment));
+                    events.push(transcript::retraction(&pending.segment));
                     self.commit_range(pending.provider_range, result_id, pending.provider_id);
                 }
             }
@@ -193,8 +193,8 @@ impl Results {
         if !is_same_segment {
             events.extend(self.retract());
         }
-        let (id, sequence, revision) = if let Some(pending) = &self.pending {
-            let previous = &pending.segment;
+        let previous = self.pending.as_ref().map(|pending| &pending.segment);
+        if let Some(previous) = previous {
             if partial
                 && start_time == previous.start_time
                 && end_time == previous.end_time
@@ -203,35 +203,20 @@ impl Results {
             {
                 return Ok(());
             }
-            (
-                previous.id,
-                previous.sequence,
-                previous
-                    .revision
-                    .checked_add(1)
-                    .ok_or(CloudSpeechError::Protocol)?,
-            )
-        } else {
-            let sequence = *next_sequence;
-            *next_sequence = sequence.checked_add(1).ok_or(CloudSpeechError::Protocol)?;
-            (SegmentId::new(), sequence, 1)
-        };
-        let segment = TranscriptSegment {
-            id,
-            source: self.source.source,
-            stream_epoch: self.source.stream_epoch,
-            sequence,
-            start_time,
-            end_time,
+        }
+        let segment = transcript::segment(
+            self.source,
+            previous,
+            next_sequence,
+            start_time..end_time,
             text,
             confidence,
-            finality: if partial {
+            if partial {
                 TranscriptFinality::Partial
             } else {
                 TranscriptFinality::Final
             },
-            revision,
-        };
+        )?;
         let previous_id = self.pending.take().and_then(|pending| pending.provider_id);
         if partial {
             self.pending = Some(Pending {
@@ -265,23 +250,12 @@ impl Results {
     }
 
     pub(super) fn retract(&mut self) -> Option<TranscriptEvent> {
-        let pending = self.pending.take()?;
-        Some(retraction(&pending.segment))
+        Some(transcript::retraction(&self.pending.take()?.segment))
     }
 }
 
 fn same_result(left: Option<&str>, right: Option<&str>) -> bool {
     left.is_some() && left == right
-}
-
-fn retraction(segment: &TranscriptSegment) -> TranscriptEvent {
-    TranscriptEvent::Retract {
-        id: segment.id,
-        source: segment.source,
-        stream_epoch: segment.stream_epoch,
-        revision: segment.revision.saturating_add(1),
-        sequence: Some(segment.sequence),
-    }
 }
 
 fn confidence(items: &[Item]) -> Result<Option<f64>, CloudSpeechError> {
@@ -340,10 +314,8 @@ mod tests {
     fn preserves_scope_sequence_and_identity_when_the_final_changes_provider_id() {
         let mut results = Results::new(source(), 10.0);
         let mut sequence = 7;
-        let partial = result("partial-a", 0.025, 0.8, true, "blue");
-        let output = results
-            .receive(&event(&[partial.clone()]), 1.0, &mut sequence)
-            .unwrap();
+        let partial = event(&[result("partial-a", 0.025, 0.8, true, "blue")]);
+        let output = results.receive(&partial, 1.0, &mut sequence).unwrap();
         let [TranscriptEvent::Upsert(first)] = output.as_slice() else {
             panic!("expected a partial event");
         };
@@ -356,7 +328,7 @@ mod tests {
             (7, 1, 10.025)
         );
         assert!(results
-            .receive(&event(&[partial]), 1.0, &mut sequence)
+            .receive(&partial, 1.0, &mut sequence)
             .unwrap()
             .is_empty());
 
@@ -371,10 +343,8 @@ mod tests {
             (update.id, update.sequence, update.revision),
             (first.id, first.sequence, 2)
         );
-        let done = result("final-id", 0.025, 1.21, false, "blue block.");
-        let output = results
-            .receive(&event(&[done.clone()]), 1.2, &mut sequence)
-            .unwrap();
+        let done = event(&[result("final-id", 0.025, 1.21, false, "blue block.")]);
+        let output = results.receive(&done, 1.2, &mut sequence).unwrap();
         let [TranscriptEvent::Finalize(finalized)] = output.as_slice() else {
             panic!("expected a final event");
         };
@@ -386,7 +356,7 @@ mod tests {
         assert_eq!(finalized.end_time, 11.2);
         assert!((finalized.confidence.unwrap() - 0.7).abs() < 1e-12);
         assert!(results
-            .receive(&event(&[done]), 1.2, &mut sequence)
+            .receive(&done, 1.2, &mut sequence)
             .unwrap()
             .is_empty());
         let late = result("partial-a", 0.025, 0.9, true, "blue");

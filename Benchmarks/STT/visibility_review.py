@@ -5,7 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from answer_latency import compositor_times, verify_artifact
+from answer_latency import compositor_times
+from replay_evidence import verify_artifact
 
 
 def make_visibility(recording, review, index_path, index_sha256):

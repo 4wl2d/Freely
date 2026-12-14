@@ -1,10 +1,9 @@
+use crate::limits::MAX_ANSWER_BYTES;
 use crate::sse::SseEvent;
 use crate::{LlmEvent, LlmIncompleteReason, LlmUsage};
 use serde::{de::IgnoredAny, Deserialize};
 
 use super::GeminiError;
-
-const MAX_TEXT_BYTES: usize = 128 * 1_024;
 
 #[derive(Default)]
 pub(super) struct GeminiStream {
@@ -86,7 +85,7 @@ impl GeminiStream {
         Ok(events)
     }
 
-    pub(super) fn finish(self) -> Result<Vec<LlmEvent>, GeminiError> {
+    pub(super) fn finish(&self) -> Result<Vec<LlmEvent>, GeminiError> {
         let outcome = match self.state {
             State::CandidateFinished(outcome) | State::PromptBlocked(outcome) => outcome,
             _ => return Err(GeminiError::Interrupted),
@@ -126,7 +125,7 @@ impl GeminiStream {
         let mut text_bytes = self.text_bytes;
         for part in content.parts {
             if let Some(text) = part.visible_text()? {
-                if text.len() > MAX_TEXT_BYTES - text_bytes {
+                if text.len() > MAX_ANSWER_BYTES - text_bytes {
                     return Err(GeminiError::OutputTooLarge);
                 }
                 text_bytes += text.len();
@@ -397,7 +396,7 @@ mod tests {
     #[test]
     fn caps_visible_text_by_utf8_bytes_across_frames() {
         let mut stream = GeminiStream::default();
-        let text = "界".repeat(MAX_TEXT_BYTES / 3);
+        let text = "界".repeat(MAX_ANSWER_BYTES / 3);
         let first = decode(
             &mut stream,
             json!({"candidates":[{"content":{"parts":[{"text":text}]}}]}),

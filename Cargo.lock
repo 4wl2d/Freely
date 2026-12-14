@@ -1970,7 +1970,6 @@ dependencies = [
 name = "freely-audio"
 version = "1.0.0"
 dependencies = [
- "crossbeam-channel",
  "freely-core",
  "freely-diag",
  "freely-stt",
@@ -2013,9 +2012,7 @@ dependencies = [
 name = "freely-core"
 version = "1.0.0"
 dependencies = [
- "libc",
  "serde",
- "serde_json",
  "unicode-segmentation",
  "uuid",
 ]
@@ -2058,6 +2055,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -2085,12 +2083,10 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
- "freely-core",
  "freely-diag",
  "freely-storage",
  "futures-util",
  "libc",
- "objc2",
  "objc2-core-foundation",
  "objc2-security",
  "parking_lot",
@@ -2120,6 +2116,7 @@ dependencies = [
  "objc2-core-graphics",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2129,7 +2126,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "freely-audio",
- "freely-core",
+ "freely-diag",
  "freely-stt",
  "libc",
  "objc2",
@@ -2143,7 +2140,6 @@ dependencies = [
  "objc2-core-ml",
  "objc2-core-video",
  "objc2-foundation",
- "objc2-metal",
  "objc2-quartz-core",
  "objc2-screen-capture-kit",
  "parking_lot",
@@ -2160,7 +2156,6 @@ name = "freely-platform-win"
 version = "1.0.0"
 dependencies = [
  "freely-audio",
- "freely-core",
  "freely-stt",
  "ort",
  "parking_lot",
@@ -2203,7 +2198,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
  "uuid",
  "whisper-rs",
@@ -4279,9 +4273,7 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
- "dispatch2",
  "objc2",
- "objc2-core-foundation",
  "objc2-foundation",
 ]
 

@@ -2,10 +2,8 @@
 //! and its durable renewal work; the meeting only sends text and control.
 
 use super::process::SessionProcess;
-use crate::windows_app::display_share_control::{
-    private_panel_listener, random_nonce, valid_nonce,
-};
 use crate::windows_app::panel_host::connect_host_process;
+use crate::windows_app::private_pipe::{private_panel_listener, random_nonce, valid_nonce};
 use anyhow::{ensure, Result};
 use freely_desktop::chatgpt_plan::relay;
 use freely_desktop::chatgpt_plan::DesktopChatGptSession;

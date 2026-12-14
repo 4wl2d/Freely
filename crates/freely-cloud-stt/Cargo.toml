@@ -27,4 +27,4 @@ tokio-tungstenite.workspace = true
 tonic = { version = "0.14", default-features = false, features = ["channel", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = "0.14"
 url.workspace = true
-zeroize = "1.9"
+zeroize.workspace = true

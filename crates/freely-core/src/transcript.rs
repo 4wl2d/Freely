@@ -1,8 +1,18 @@
+//! Source-epoch validation, transcript reconciliation, and bounded retention.
+//!
+//! The store accepts out-of-order callbacks, but publishes speech in capture
+//! order. A retraction leaves a version behind to reject late callbacks. When
+//! those records roll over, a per-source sequence floor bounds the memory cost.
+
+mod turns;
+
+pub use turns::TurnBuilder;
+pub(crate) use turns::{DEFAULT_GAP_THRESHOLD, DEFAULT_STABILITY_DELAY};
+
 use crate::domain::{
-    AudioDiscontinuity, AudioSource, ConversationTurn, SegmentId, SourceEpoch, TranscriptEvent,
-    TranscriptFinality, TranscriptSegment, TurnId,
+    AudioDiscontinuity, AudioSource, SegmentId, SourceEpoch, TranscriptEvent, TranscriptFinality,
+    TranscriptSegment,
 };
-use crate::questions::IntentHeuristics;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write};
@@ -70,14 +80,35 @@ impl SegmentReference {
             end_time: segment.end_time,
         }
     }
+
+    pub(crate) fn overlaps(&self, gap: &AudioDiscontinuity) -> bool {
+        gap.overlaps(
+            self.source,
+            self.stream_epoch,
+            self.start_time,
+            self.end_time,
+        )
+    }
 }
 
-#[derive(Debug, Clone)]
-struct Tombstone {
-    revision: u64,
+/// Identity survives retraction even when the corresponding text is gone.
+#[derive(Debug, Clone, Copy)]
+struct SegmentVersion {
     source: AudioSource,
-    epoch: SourceEpoch,
-    sequence: Option<u64>,
+    stream_epoch: SourceEpoch,
+    sequence: u64,
+    revision: u64,
+}
+
+impl From<&TranscriptSegment> for SegmentVersion {
+    fn from(segment: &TranscriptSegment) -> Self {
+        Self {
+            source: segment.source,
+            stream_epoch: segment.stream_epoch,
+            sequence: segment.sequence,
+            revision: segment.revision,
+        }
+    }
 }
 
 /// A value store owned by ConversationEngine. No callback-arrival order is exposed as transcript order.
@@ -87,8 +118,9 @@ pub struct TranscriptStore {
     revision: u64,
     context_limited: bool,
     gaps: Vec<AudioDiscontinuity>,
+    earlier_interruptions: HashSet<SegmentId>,
     entries: HashMap<SegmentId, TranscriptSegment>,
-    tombstones: HashMap<SegmentId, Tombstone>,
+    tombstones: HashMap<SegmentId, SegmentVersion>,
     tombstone_order: VecDeque<SegmentId>,
     retired_sequence: HashMap<AudioSource, u64>,
     source_epochs: HashMap<AudioSource, SourceEpoch>,
@@ -108,6 +140,7 @@ impl TranscriptStore {
             revision: 0,
             context_limited: false,
             gaps: Vec::new(),
+            earlier_interruptions: HashSet::new(),
             entries: HashMap::new(),
             tombstones: HashMap::new(),
             tombstone_order: VecDeque::new(),
@@ -127,6 +160,30 @@ impl TranscriptStore {
 
     pub fn gaps(&self) -> &[AudioDiscontinuity] {
         &self.gaps
+    }
+
+    pub(crate) fn interrupted(&self, segment: &TranscriptSegment) -> bool {
+        self.earlier_interruptions.contains(&segment.id)
+            || self.gaps.iter().any(|gap| {
+                gap.overlaps(
+                    segment.source,
+                    segment.stream_epoch,
+                    segment.start_time,
+                    segment.end_time,
+                )
+            })
+    }
+
+    pub(crate) fn mark_earlier_interruptions(&self, turns: &mut [crate::ConversationTurn]) {
+        if self.earlier_interruptions.is_empty() {
+            return;
+        }
+        for turn in turns {
+            turn.has_audio_gap |= turn
+                .segment_ids
+                .iter()
+                .any(|id| self.earlier_interruptions.contains(id));
+        }
     }
 
     pub fn segments(&self) -> Vec<TranscriptSegment> {
@@ -158,9 +215,12 @@ impl TranscriptStore {
         })
     }
 
+    fn source_epoch(&self, source: AudioSource) -> SourceEpoch {
+        self.source_epochs.get(&source).copied().unwrap_or_default()
+    }
+
     pub fn set_source_epoch(&mut self, epoch: SourceEpoch, source: AudioSource) {
-        let current = self.source_epochs.get(&source).copied().unwrap_or_default();
-        if epoch.raw_value() <= current.raw_value() {
+        if epoch <= self.source_epoch(source) {
             return;
         }
         self.source_epochs.insert(source, epoch);
@@ -174,213 +234,225 @@ impl TranscriptStore {
     }
 
     pub fn apply(&mut self, event: TranscriptEvent) -> ReconciliationResult {
-        match event {
+        let result = match event {
             TranscriptEvent::Upsert(segment)
             | TranscriptEvent::Insert(segment)
             | TranscriptEvent::Update(segment)
             | TranscriptEvent::Finalize(segment)
-            | TranscriptEvent::Revise(segment) => {
-                let current_epoch = self
-                    .source_epochs
-                    .get(&segment.source)
-                    .copied()
-                    .unwrap_or_default();
-                if current_epoch != segment.stream_epoch {
-                    return ReconciliationResult::WrongEpoch;
-                }
-                let confidence_ok = segment
-                    .confidence
-                    .is_none_or(|c| c.is_finite() && (0.0..=1.0).contains(&c));
-                if !segment.start_time.is_finite()
-                    || !segment.end_time.is_finite()
-                    || segment.start_time < 0.0
-                    || segment.end_time < segment.start_time
-                    || segment.text.len() > self.limits.maximum_text_bytes
-                    || !confidence_ok
-                {
-                    return ReconciliationResult::InvalidSegment;
-                }
-                if let Some(old) = self.entries.get(&segment.id) {
-                    if old.source != segment.source
-                        || old.stream_epoch != segment.stream_epoch
-                        || old.sequence != segment.sequence
-                    {
-                        return ReconciliationResult::InvalidSegment;
-                    }
-                    if *old == segment {
-                        return ReconciliationResult::Duplicate;
-                    }
-                    if segment.revision <= old.revision {
-                        return ReconciliationResult::StaleRevision;
-                    }
-                    if old.finality == TranscriptFinality::Final
-                        && segment.finality != TranscriptFinality::Final
-                    {
-                        return ReconciliationResult::StaleRevision;
-                    }
-                } else {
-                    if let Some(tombstone) = self.tombstones.get(&segment.id) {
-                        if tombstone.source != segment.source
-                            || tombstone.epoch != segment.stream_epoch
-                        {
-                            return ReconciliationResult::InvalidSegment;
-                        }
-                        if segment.revision <= tombstone.revision {
-                            return ReconciliationResult::StaleRevision;
-                        }
-                    }
-                    if let Some(&floor) = self.retired_sequence.get(&segment.source) {
-                        if segment.sequence <= floor {
-                            return ReconciliationResult::RetiredSegment;
-                        }
-                    }
-                    if segment.end_time < self.newest_time - self.limits.maximum_age {
-                        return ReconciliationResult::RetiredSegment;
-                    }
-                }
-                if segment.end_time > self.newest_time {
-                    self.newest_time = segment.end_time;
-                }
-                self.entries.insert(segment.id, segment);
-            }
+            | TranscriptEvent::Revise(segment) => self.upsert(segment),
             TranscriptEvent::Retract {
                 id,
                 source,
-                stream_epoch: epoch,
-                revision: value,
-                sequence: supplied_sequence,
-            } => {
-                let current_epoch = self.source_epochs.get(&source).copied().unwrap_or_default();
-                if current_epoch != epoch {
-                    return ReconciliationResult::WrongEpoch;
-                }
-                if let Some(old) = self.entries.get(&id) {
-                    if old.source != source || old.stream_epoch != epoch {
-                        return ReconciliationResult::InvalidSegment;
-                    }
-                    if value <= old.revision {
-                        return ReconciliationResult::StaleRevision;
-                    }
-                    if let Some(sup) = supplied_sequence {
-                        if sup != old.sequence {
-                            return ReconciliationResult::InvalidSegment;
-                        }
-                    }
-                } else if let Some(old) = self.tombstones.get(&id) {
-                    if old.source != source || old.epoch != epoch {
-                        return ReconciliationResult::InvalidSegment;
-                    }
-                    if value <= old.revision {
-                        return ReconciliationResult::StaleRevision;
-                    }
-                }
-                let sequence = self
-                    .entries
-                    .get(&id)
-                    .map(|s| s.sequence)
-                    .or(supplied_sequence)
-                    .or_else(|| self.tombstones.get(&id).and_then(|t| t.sequence));
-                if sequence.is_none() {
-                    return ReconciliationResult::InvalidSegment;
-                }
-                self.entries.remove(&id);
-                if !self.tombstones.contains_key(&id) {
-                    self.tombstone_order.push_back(id);
-                }
-                self.tombstones.insert(
-                    id,
-                    Tombstone {
-                        revision: value,
-                        source,
-                        epoch,
-                        sequence,
-                    },
-                );
-                while self.tombstone_order.len() > self.limits.maximum_segments {
-                    if let Some(retired_id) = self.tombstone_order.pop_front() {
-                        if let Some(retired) = self.tombstones.remove(&retired_id) {
-                            let cur = self
-                                .source_epochs
-                                .get(&retired.source)
-                                .copied()
-                                .unwrap_or_default();
-                            if cur == retired.epoch {
-                                if let Some(seq) = retired.sequence {
-                                    let entry =
-                                        self.retired_sequence.entry(retired.source).or_insert(0);
-                                    *entry = (*entry).max(seq);
-                                }
-                            }
-                        }
-                        self.context_limited = true;
-                    }
-                }
+                stream_epoch,
+                revision,
+                sequence,
+            } => self.retract(id, source, stream_epoch, revision, sequence),
+            TranscriptEvent::Gap(gap) => self.record_gap(gap),
+        };
+        if result == ReconciliationResult::Accepted {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        result
+    }
+
+    fn version(&self, id: SegmentId) -> Option<SegmentVersion> {
+        self.entries
+            .get(&id)
+            .map(SegmentVersion::from)
+            .or_else(|| self.tombstones.get(&id).copied())
+    }
+
+    fn upsert(&mut self, segment: TranscriptSegment) -> ReconciliationResult {
+        if self.source_epoch(segment.source) != segment.stream_epoch {
+            return ReconciliationResult::WrongEpoch;
+        }
+        if !segment.start_time.is_finite()
+            || !segment.end_time.is_finite()
+            || segment.start_time < 0.0
+            || segment.end_time < segment.start_time
+            || segment.text.len() > self.limits.maximum_text_bytes
+            || segment
+                .confidence
+                .is_some_and(|c| !(0.0..=1.0).contains(&c))
+        {
+            return ReconciliationResult::InvalidSegment;
+        }
+        if let Some(old) = self.version(segment.id) {
+            if old.source != segment.source
+                || old.stream_epoch != segment.stream_epoch
+                || old.sequence != segment.sequence
+            {
+                return ReconciliationResult::InvalidSegment;
             }
-            TranscriptEvent::Gap(gap) => {
-                let current_epoch = self
-                    .source_epochs
-                    .get(&gap.source)
-                    .copied()
-                    .unwrap_or_default();
-                if current_epoch != gap.stream_epoch {
-                    return ReconciliationResult::WrongEpoch;
-                }
-                let lost_ok = gap.lost_duration.is_none_or(|d| {
-                    d.is_finite() && d >= 0.0 && d <= gap.end_time - gap.start_time + 0.001
-                });
-                if !gap.start_time.is_finite()
-                    || !gap.end_time.is_finite()
-                    || gap.start_time < 0.0
-                    || gap.end_time < gap.start_time
-                    || !lost_ok
-                {
-                    return ReconciliationResult::InvalidSegment;
-                }
-                if self.gaps.last() == Some(&gap) {
-                    return ReconciliationResult::Duplicate;
-                }
-                self.gaps.push(gap);
-                if self.gaps.len() > self.limits.maximum_gaps {
-                    let drop_n = self.gaps.len() - self.limits.maximum_gaps;
-                    self.gaps.drain(0..drop_n);
-                }
+            if segment.revision <= old.revision {
+                return if self.entries.get(&segment.id) == Some(&segment) {
+                    ReconciliationResult::Duplicate
+                } else {
+                    ReconciliationResult::StaleRevision
+                };
             }
         }
-        self.revision = self.revision.wrapping_add(1);
+        if let Some(old) = self.entries.get(&segment.id) {
+            if old.finality == TranscriptFinality::Final
+                && segment.finality != TranscriptFinality::Final
+            {
+                return ReconciliationResult::StaleRevision;
+            }
+        } else if self
+            .retired_sequence
+            .get(&segment.source)
+            .is_some_and(|&floor| segment.sequence <= floor)
+            || segment.end_time < self.newest_time - self.limits.maximum_age
+        {
+            return ReconciliationResult::RetiredSegment;
+        }
+
+        self.newest_time = self.newest_time.max(segment.end_time);
+        self.entries.insert(segment.id, segment);
         ReconciliationResult::Accepted
     }
 
-    pub fn enforce_limits(&mut self) -> Vec<TranscriptSegment> {
-        let ordered = self.ordered_segments();
-        let mut bytes = self.text_bytes();
-        let mut evicted_ids = Vec::new();
-        for (index, segment) in ordered.iter().enumerate() {
-            if ordered.len() - index > self.limits.maximum_segments
-                || bytes > self.limits.maximum_text_bytes
-                || segment.end_time < self.newest_time - self.limits.maximum_age
+    fn retract(
+        &mut self,
+        id: SegmentId,
+        source: AudioSource,
+        stream_epoch: SourceEpoch,
+        revision: u64,
+        supplied_sequence: Option<u64>,
+    ) -> ReconciliationResult {
+        if self.source_epoch(source) != stream_epoch {
+            return ReconciliationResult::WrongEpoch;
+        }
+        let sequence = if let Some(old) = self.version(id) {
+            if old.source != source
+                || old.stream_epoch != stream_epoch
+                || supplied_sequence.is_some_and(|s| s != old.sequence)
             {
-                bytes -= segment.text.len();
-                evicted_ids.push(segment.id);
-            } else {
-                break;
+                return ReconciliationResult::InvalidSegment;
+            }
+            if revision <= old.revision {
+                return ReconciliationResult::StaleRevision;
+            }
+            old.sequence
+        } else if let Some(sequence) = supplied_sequence {
+            sequence
+        } else {
+            // A retraction arriving before the insert needs its own sequence.
+            return ReconciliationResult::InvalidSegment;
+        };
+
+        self.entries.remove(&id);
+        let version = SegmentVersion {
+            source,
+            stream_epoch,
+            sequence,
+            revision,
+        };
+        if self.tombstones.insert(id, version).is_none() {
+            self.tombstone_order.push_back(id);
+        }
+        while self.tombstone_order.len() > self.limits.maximum_segments {
+            let id = self.tombstone_order.pop_front().expect("non-empty queue");
+            if let Some(retired) = self.tombstones.remove(&id) {
+                self.retire(retired);
             }
         }
-        let mut evicted = Vec::with_capacity(evicted_ids.len());
-        for id in evicted_ids {
-            let segment = self.entries.remove(&id).expect("evicted segment in store");
-            let current_epoch = self
-                .source_epochs
-                .get(&segment.source)
-                .copied()
-                .unwrap_or_default();
-            if current_epoch == segment.stream_epoch {
-                let entry = self.retired_sequence.entry(segment.source).or_insert(0);
-                *entry = (*entry).max(segment.sequence);
+        ReconciliationResult::Accepted
+    }
+
+    fn record_gap(&mut self, gap: AudioDiscontinuity) -> ReconciliationResult {
+        if self.source_epoch(gap.source) != gap.stream_epoch {
+            return ReconciliationResult::WrongEpoch;
+        }
+        let lost_ok = gap.lost_duration.is_none_or(|d| {
+            d.is_finite() && d >= 0.0 && d <= gap.end_time - gap.start_time + 0.001
+        });
+        if !gap.start_time.is_finite()
+            || !gap.end_time.is_finite()
+            || gap.start_time < 0.0
+            || gap.end_time < gap.start_time
+            || !lost_ok
+        {
+            return ReconciliationResult::InvalidSegment;
+        }
+        if self.gaps.last() == Some(&gap) {
+            return ReconciliationResult::Duplicate;
+        }
+        self.gaps.push(gap);
+        if self.gaps.len() > self.limits.maximum_gaps {
+            let drop_n = self.gaps.len() - self.limits.maximum_gaps;
+            self.context_limited = true;
+            // Rotating the diagnostic log must not make interrupted speech
+            // eligible for automatic answers or summaries again. Keep just
+            // the affected IDs and prune them on every rotation, bounding
+            // the set to one transcript window even during a gap storm.
+            self.earlier_interruptions
+                .retain(|id| self.entries.contains_key(id));
+            for gap in self.gaps.drain(0..drop_n) {
+                self.earlier_interruptions.extend(
+                    self.entries
+                        .values()
+                        .filter(|s| {
+                            gap.overlaps(s.source, s.stream_epoch, s.start_time, s.end_time)
+                        })
+                        .map(|s| s.id),
+                );
             }
-            evicted.push(segment);
+        }
+
+        ReconciliationResult::Accepted
+    }
+
+    fn retire(&mut self, version: SegmentVersion) {
+        self.context_limited = true;
+        // A new recognizer can start numbering from zero while older finals
+        // are still retained. Their retirement must not affect the new stream.
+        if self.source_epoch(version.source) == version.stream_epoch {
+            let floor = self.retired_sequence.entry(version.source).or_default();
+            *floor = (*floor).max(version.sequence);
+        }
+    }
+
+    /// Return evicted segments in capture order for extractive compaction.
+    pub fn enforce_limits(&mut self) -> Vec<TranscriptSegment> {
+        // Start order and end order can differ when two sources overlap. Age
+        // out every expired segment before applying count and byte limits.
+        let cutoff = self.newest_time - self.limits.maximum_age;
+        let mut bytes = 0;
+        let mut evicted: Vec<_> = self
+            .entries
+            .extract_if(|_, segment| {
+                if segment.end_time < cutoff {
+                    true
+                } else {
+                    bytes += segment.text.len();
+                    false
+                }
+            })
+            .map(|(_, segment)| segment)
+            .collect();
+
+        // In the common case reconciliation will sort the retained transcript
+        // once. Only sort here if we must remove extra entries oldest first.
+        let count = self.entries.len();
+        if count > self.limits.maximum_segments || bytes > self.limits.maximum_text_bytes {
+            let mut ids = Vec::new();
+            for segment in self.ordered_segments() {
+                if count - ids.len() <= self.limits.maximum_segments
+                    && bytes <= self.limits.maximum_text_bytes
+                {
+                    break;
+                }
+                bytes -= segment.text.len();
+                ids.push(segment.id);
+            }
+            evicted.extend(ids.into_iter().filter_map(|id| self.entries.remove(&id)));
         }
         if !evicted.is_empty() {
-            self.context_limited = true;
+            evicted.sort_unstable_by(Self::ordered);
+            for segment in &evicted {
+                self.retire(SegmentVersion::from(segment));
+            }
             self.revision = self.revision.wrapping_add(1);
         }
         evicted
@@ -404,141 +476,6 @@ impl TranscriptStore {
             .raw_value()
             .as_bytes()
             .cmp(rhs.id.raw_value().as_bytes())
-    }
-}
-
-pub struct TurnBuilder;
-
-impl TurnBuilder {
-    pub fn build(
-        segments: &[TranscriptSegment],
-        now: f64,
-        gap_threshold: f64,
-        stability_delay: f64,
-        gaps: &[AudioDiscontinuity],
-        previous: &[ConversationTurn],
-    ) -> Vec<ConversationTurn> {
-        if segments.is_empty() {
-            return Vec::new();
-        }
-        let mut groups = Vec::new();
-        let mut start = 0;
-        for (index, adjacent) in segments.windows(2).enumerate() {
-            let last = &adjacent[0];
-            let next = &adjacent[1];
-            let connected = last.source == next.source
-                && last.stream_epoch == next.stream_epoch
-                && next.start_time - last.end_time <= gap_threshold
-                && !gaps.iter().any(|gap| {
-                    gap.source == next.source
-                        && gap.stream_epoch == next.stream_epoch
-                        && gap.start_time < next.start_time
-                        && gap.end_time > last.end_time
-                });
-            if !connected {
-                groups.push(&segments[start..=index]);
-                start = index + 1;
-            }
-        }
-        groups.push(&segments[start..]);
-
-        let previous_segment_count = previous.iter().map(|turn| turn.segment_ids.len()).sum();
-        let mut previous_by_segment = HashMap::with_capacity(previous_segment_count);
-        for turn in previous {
-            for &id in &turn.segment_ids {
-                previous_by_segment.insert(id, turn);
-            }
-        }
-
-        let mut reused_ids = HashSet::with_capacity(groups.len());
-        let group_count = groups.len();
-        groups
-            .into_iter()
-            .enumerate()
-            .map(|(index, group)| {
-                let first = &group[0];
-                let last = &group[group.len() - 1];
-                let prior = group
-                    .iter()
-                    .filter_map(|seg| previous_by_segment.get(&seg.id).copied())
-                    .find(|t| !reused_ids.contains(&t.id));
-                let candidate_id = prior
-                    .map(|t| t.id)
-                    .unwrap_or_else(|| TurnId::from_uuid(first.id.raw_value()));
-                let turn_id = if reused_ids.contains(&candidate_id) {
-                    TurnId::new()
-                } else {
-                    candidate_id
-                };
-                reused_ids.insert(turn_id);
-
-                let fingerprint = if group.len() == 1 {
-                    revision_fingerprint(&[SegmentReference::from_segment(first)])
-                } else {
-                    let references: Vec<_> =
-                        group.iter().map(SegmentReference::from_segment).collect();
-                    revision_fingerprint(&references)
-                };
-                let revision = match prior {
-                    Some(p) if p.source_revision_fingerprint == fingerprint => p.revision,
-                    Some(p) => p.revision + 1,
-                    None => 1,
-                };
-                let text = if group.len() == 1 {
-                    first.text.clone()
-                } else {
-                    group
-                        .iter()
-                        .map(|s| s.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                let is_final = group
-                    .iter()
-                    .all(|s| s.finality == TranscriptFinality::Final);
-                let has_gap = gaps.iter().any(|g| {
-                    g.source == first.source
-                        && g.stream_epoch == first.stream_epoch
-                        && g.start_time < last.end_time
-                        && g.end_time > first.start_time
-                });
-                let boundary = index + 1 < group_count || now - last.end_time >= stability_delay;
-                let long_enough = text.chars().count() >= 24;
-                let local_material = if first.source == AudioSource::LocalUser && long_enough {
-                    Some(IntentHeuristics::material_text(&text))
-                } else {
-                    None
-                };
-                let possible_duplicate = local_material.as_ref().is_some_and(|lm| {
-                    let upper_idx =
-                        segments.partition_point(|s| s.start_time <= first.start_time + 0.15);
-                    segments[..upper_idx].iter().rev().any(|other| {
-                        other.source == AudioSource::SystemAudio
-                            && first.start_time >= other.start_time - 0.15
-                            && first.start_time <= other.end_time + 1.5
-                            && *lm == IntentHeuristics::material_text(&other.text)
-                    })
-                });
-                ConversationTurn {
-                    id: turn_id,
-                    source: first.source,
-                    segment_ids: group.iter().map(|s| s.id).collect(),
-                    revision,
-                    source_revision_fingerprint: fingerprint,
-                    start_time: first.start_time,
-                    end_time: last.end_time,
-                    text,
-                    is_final,
-                    is_stable: is_final && boundary,
-                    possible_cross_source_duplicate: possible_duplicate,
-                    has_audio_gap: has_gap,
-                }
-            })
-            .collect()
-    }
-
-    pub fn build_default(segments: &[TranscriptSegment], now: f64) -> Vec<ConversationTurn> {
-        Self::build(segments, now, 0.9, 0.3, &[], &[])
     }
 }
 

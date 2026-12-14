@@ -1,5 +1,5 @@
-//! The active session owns this stream. The main thread retains native handles;
-//! capture callbacks publish only owned, packed BGRA pixels and loss events.
+//! The active session owns this stream. The main thread retains native handles.
+//! Capture callbacks publish only owned, packed BGRA pixels and loss events.
 
 mod configuration;
 mod frame;
@@ -115,7 +115,7 @@ impl PresentationStream {
         });
         if let Err(error) = request_shareable_content(move |result| receiver.deliver(result)) {
             self.owner.mailbox.stop();
-            self.owner.state.get(self.mtm).borrow_mut().phase = Phase::Idle;
+            *self.owner.state.get(self.mtm).borrow_mut() = State::default();
             return Err(error);
         }
         Ok(generation)
@@ -490,7 +490,7 @@ define_class!(
 
     unsafe impl SCStreamOutput for StreamOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
-        unsafe fn stream_didOutputSampleBuffer_ofType(
+        unsafe fn stream_did_output_sample_buffer(
             &self,
             _stream: &SCStream,
             sample: &CMSampleBuffer,
@@ -523,7 +523,7 @@ define_class!(
 
     unsafe impl SCStreamDelegate for StreamOutput {
         #[unsafe(method(stream:didStopWithError:))]
-        unsafe fn stream_didStopWithError(&self, _stream: &SCStream, error: &NSError) {
+        unsafe fn stream_did_stop_with_error(&self, _stream: &SCStream, error: &NSError) {
             self.ivars()
                 .lose(ScreenCaptureError::Platform(error.code()), true);
         }
@@ -534,5 +534,16 @@ impl StreamOutput {
     fn new(sink: Sink) -> Retained<Self> {
         let allocated = Self::alloc().set_ivars(sink);
         unsafe { msg_send![super(allocated), init] }
+    }
+}
+
+#[test]
+fn stream_output_registers_the_native_frame_and_loss_selectors() {
+    use objc2::ClassType;
+    for selector in [
+        sel!(stream:didOutputSampleBuffer:ofType:),
+        sel!(stream:didStopWithError:),
+    ] {
+        assert!(StreamOutput::class().instance_method(selector).is_some());
     }
 }

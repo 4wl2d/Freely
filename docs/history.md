@@ -16,7 +16,7 @@ The original local Git history is preserved separately. Public import commits ma
 | `5c93c7bdc04fa3a4dd2aae13a67d71ee5246fc87` | Clean-checkout build evidence and provenance for the then-running paced soak. |
 | `ee0b776ef44dbfc7647e9485cae494389315b5b3` | Completed four-hour local-inference soak and remaining acceptance boundaries. |
 
-These are provenance references, not a fabricated series of earlier public milestones. The source/input manifests and recorded commands remain the basis for connecting a result to the bytes that were tested. See [clean-checkout verification](../Benchmarks/results/clean-checkout-verification.json), [packaging evidence](packaging-evidence.md), and [the verification ledger](verification.md).
+These are provenance references, not a fabricated series of earlier public milestones. The source/input manifests and recorded commands remain the basis for connecting a result to the bytes that were tested. See [clean-checkout verification](../Benchmarks/results/clean-checkout-verification.json), [packaging evidence](archive/swift-preview/packaging-evidence.md), and [the verification ledger](archive/swift-preview/verification.md).
 
 ## Preserved release materials
 
@@ -35,4 +35,4 @@ git -C MeetingCopilot-original-history checkout --detach ef16d1c707226a56cd597f6
 
 Original machine paths and run identifiers may appear inside preserved raw evidence. They describe the environment where a measurement was taken; they are not required installation paths. The current documentation and release manifest identify the portable source, artifact and evidence locations.
 
-The import does not turn a local fixture into live service evidence. OAuth registration and subscription inference entitlement, real simultaneous capture, the receiver/display matrix, and Developer ID/notarization remain subject to the [recorded acceptance boundaries](verification.md).
+The import does not turn a local fixture into live service evidence. OAuth registration and subscription inference entitlement, real simultaneous capture, the receiver/display matrix, and Developer ID/notarization remain subject to the [recorded acceptance boundaries](archive/swift-preview/verification.md).

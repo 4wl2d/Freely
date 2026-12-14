@@ -1,7 +1,7 @@
-use super::super::display_share_control::{private_panel_listener, random_nonce};
 use super::super::panel_host::{accept_child, child_arguments, connect_host_process};
 use super::super::panel_process::PanelProcess;
 pub(in crate::windows_app) use super::super::panel_process::SESSION_CHILD_FLAG as CHILD_FLAG;
+use super::super::private_pipe::{private_panel_listener, random_nonce};
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::fs::File;

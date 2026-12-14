@@ -94,6 +94,7 @@ mod tests {
         let restored: CloudSpeechSettings = serde_json::from_value(value).unwrap();
         assert_eq!(settings, restored);
         assert!(restored.valid());
+        assert!(!restored.requires_credential());
 
         settings.model.push(' ');
         assert!(!settings.valid());
@@ -101,6 +102,7 @@ mod tests {
         settings.region = CloudSpeechRegion::Global;
         assert!(!settings.valid());
         settings.provider = CloudSpeechProvider::GroqWhisper;
+        assert!(settings.requires_credential());
         assert!(!settings.valid());
         settings.compatible_endpoint = None;
         assert!(settings.valid());

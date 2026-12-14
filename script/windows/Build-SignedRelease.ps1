@@ -65,6 +65,7 @@ if (!$IsWindows -or
 
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'BuildTools.psm1')
 Assert-FreelySigningCertificate -Thumbprint $SigningCertificateThumbprint -Store $SigningCertificateStore
 $signTool = Get-FreelySignTool
 $crt = Find-VisualCppRuntime -Architecture $architecture -RequiredVersion $VisualCppRedistVersion
@@ -76,17 +77,10 @@ $null = Get-Command dotnet -CommandType Application
 Push-Location -LiteralPath $root
 try {
     $env:RUSTUP_AUTO_INSTALL = '0'
-    $whisperSetup = @{ Architecture = $architecture }
+    $whisperSetup = @{ Architecture = $architecture; ForRelease = $true }
     if ($LlvmBinDirectory) { $whisperSetup.LlvmBinDirectory = $LlvmBinDirectory }
     & (Join-Path $PSScriptRoot 'Initialize-WhisperBuild.ps1') @whisperSetup
     $sdkVersion = $env:WindowsSDKVersion.TrimEnd('\', '/')
-    $sdkBin = Join-Path $env:WindowsSdkDir "bin/$sdkVersion"
-    $fxc = Join-Path $sdkBin "$architecture/fxc.exe"
-    if ($architecture -eq 'arm64' -and !(Test-Path -LiteralPath $fxc -PathType Leaf)) {
-        $fxc = Join-Path $sdkBin 'x64/fxc.exe'
-    }
-    if (!(Test-Path -LiteralPath $fxc -PathType Leaf)) { throw 'The pinned SDK is missing FXC.' }
-    $env:GPUI_FXC_PATH = (Get-Item -LiteralPath $fxc).FullName
     $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
     $rustVersion = & rustc --version --verbose
     if ($LASTEXITCODE -ne 0 -or $rustVersion -cnotcontains "release: $toolchain") {
@@ -96,7 +90,6 @@ try {
     Write-Host "Signing identity $SigningCertificateThumbprint in $SigningCertificateStore\My"
     Write-Host "SignTool $signTool"
     Write-Host "Approved VC CRT $($crt.FullName)"
-    Write-Host "FXC $env:GPUI_FXC_PATH"
     if ($PreflightOnly) { return }
 
     $null = New-Item -ItemType Directory -Path $stage
@@ -120,46 +113,9 @@ try {
         & $cargo test --workspace @cargoOptions
         if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
 
-        $whisperOutputs = @()
-        $shaderOutputs = @()
-        $executables = @()
-        & $cargo build --release -p freely-desktop --bin freely-desktop @cargoOptions --message-format=json-render-diagnostics |
-            Tee-Object -FilePath (Join-Path $evidence 'release-cargo.jsonl') |
-            ForEach-Object {
-                $event = ConvertFrom-Json -InputObject $_ -AsHashtable
-                if ($event['reason'] -eq 'build-script-executed') {
-                    if ($event['package_id'] -match '#whisper-rs-sys@0\.15\.0$') {
-                        $whisperOutputs += $event['out_dir']
-                    }
-                    if ($event['package_id'] -match '#gpui@') {
-                        $shader = Join-Path $event['out_dir'] 'shaders_bytes.rs'
-                        if ((Test-Path -LiteralPath $shader -PathType Leaf) -and (Get-Item -LiteralPath $shader).Length -gt 0) {
-                            $shaderOutputs += $shader
-                        }
-                    }
-                }
-                if ($event['reason'] -eq 'compiler-artifact' -and $event['target']['name'] -eq 'freely-desktop' -and
-                    $event['target']['kind'] -contains 'bin' -and $event['executable']) {
-                    $executables += $event['executable']
-                }
-            }
-        if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
-        if ($whisperOutputs.Count -ne 1) { throw 'Expected one current release build directory for Whisper bindings.' }
-        if ($shaderOutputs.Count -ne 1) { throw 'Expected one current release file with embedded GPUI shader bytes.' }
-
         $release = Join-Path $targetDirectory "$target/release"
-        $expectedExe = Join-Path $release 'freely-desktop.exe'
-        if ($executables.Count -ne 1 -or [IO.Path]::GetFullPath($executables[0]) -ine $expectedExe -or
-            !(Test-Path -LiteralPath $expectedExe -PathType Leaf)) {
-            throw 'Cargo did not produce the expected native Release executable.'
-        }
-        $machine = if ($architecture -eq 'arm64') { 0xAA64 } else { 0x8664 }
-        if ((Get-PeMachine -File (Get-Item -LiteralPath $expectedExe)) -ne $machine) {
-            throw "The Release executable is not native $architecture."
-        }
-        & (Join-Path $PSScriptRoot 'Assert-WhisperBindings.ps1') -OutputDirectory $whisperOutputs[0]
-        Copy-Item -LiteralPath (Join-Path $whisperOutputs[0] 'bindings.rs') -Destination (Join-Path $evidence 'whisper-bindings.rs')
-        Copy-Item -LiteralPath $shaderOutputs[0] -Destination (Join-Path $evidence 'gpui-shaders_bytes.rs')
+        Invoke-FreelyDesktopRelease -Architecture $architecture -Cargo $cargo -CargoOptions $cargoOptions `
+            -ReleaseDirectory $release -EvidenceDirectory $evidence
 
         Assert-ReviewedCheckout
         $package = @{

@@ -1,16 +1,14 @@
 use super::{ChunkedSpeechRecognizer, ChunkedSpeechTimeOrigin};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
+use crate::test_support::Fixture;
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
     TranscriptSegment,
 };
 use freely_stt::CloudSpeechError;
-use std::{collections::BTreeMap, future::Future, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::JoinHandle,
     time::timeout,
 };
 use url::Url;
@@ -30,87 +28,48 @@ const VOICED_FRAMES: usize = 20;
 const DEADLINE: Duration = Duration::from_secs(6);
 const QUIET_DEADLINE: Duration = Duration::from_millis(120);
 
-struct Capture {
-    pipeline: Arc<SourcePipeline>,
-    ingress: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
+fn offer_frames(capture: &Fixture, first_frame: usize, count: usize, sample: f32) {
+    for frame in first_frame..first_frame + count {
+        let elapsed = (frame * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
+        capture.audio.offer(
+            &[sample; FRAME_SAMPLES],
+            SAMPLE_RATE as f64,
+            capture.origin + CAPTURE_START + elapsed,
+        );
+    }
 }
 
-impl Capture {
-    fn start(recognizer: ChunkedSpeechRecognizer) -> Self {
-        let ingress = Arc::new(AudioIngress::default());
-        let origin = monotonic_uptime_seconds() - 0.5;
-        let pipeline = Arc::new(SourcePipeline::new_streaming(
-            SOURCE,
-            EPOCH,
-            Arc::clone(&ingress),
-            Arc::new(recognizer),
-            origin,
-            None,
-        ));
-        let (send, events) = mpsc::unbounded_channel();
-        let running = Arc::clone(&pipeline);
-        let worker = tokio::spawn(async move {
-            running
-                .run(|event| {
-                    let _ = send.send(event);
-                })
-                .await;
-        });
-        Self {
-            pipeline,
-            ingress,
-            origin,
-            events,
-            worker,
-        }
-    }
+fn complete_speech(capture: &Fixture) {
+    offer_frames(capture, 0, VOICED_FRAMES, 0.125);
+    assert!(capture.pipeline.finalize_utterance());
+}
 
-    fn offer(&self, first_frame: usize, count: usize, sample: f32) {
-        for frame in first_frame..first_frame + count {
-            let elapsed = (frame * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
-            self.ingress.offer(
-                &[sample; FRAME_SAMPLES],
-                SAMPLE_RATE as f64,
-                self.origin + CAPTURE_START + elapsed,
-            );
-        }
-    }
+async fn next_final(capture: &mut Fixture) -> TranscriptSegment {
+    let TranscriptEvent::Finalize(segment) = within(capture.events.recv()).await.unwrap() else {
+        panic!("expected a final chunk transcript as the first event");
+    };
+    assert_eq!(segment.source, SOURCE);
+    assert_eq!(segment.stream_epoch, EPOCH);
+    assert_eq!(segment.finality, TranscriptFinality::Final);
+    segment
+}
 
-    fn complete_speech(&self) {
-        self.offer(0, VOICED_FRAMES, 0.125);
-        assert!(self.pipeline.finalize_utterance());
-    }
+async fn stop(capture: Fixture) {
+    capture.pipeline.stop();
+    within(capture.worker).await.unwrap();
+    assert!(!capture.audio.is_accepting());
+    assert!(capture.pipeline.snapshot().cloud_failure.is_none());
+    assert!(capture.events.is_empty());
+}
 
-    async fn next_final(&mut self) -> TranscriptSegment {
-        let TranscriptEvent::Finalize(segment) = within(self.events.recv()).await.unwrap() else {
-            panic!("expected a final chunk transcript as the first event");
-        };
-        assert_eq!(segment.source, SOURCE);
-        assert_eq!(segment.stream_epoch, EPOCH);
-        assert_eq!(segment.finality, TranscriptFinality::Final);
-        segment
-    }
-
-    async fn stop(self) {
-        self.pipeline.stop();
-        within(self.worker).await.unwrap();
-        assert!(!self.ingress.is_accepting());
-        assert!(self.pipeline.snapshot().cloud_failure.is_none());
-        assert!(self.events.is_empty());
-    }
-
-    async fn expect_failure(mut self, expected: CloudSpeechError) {
-        within(self.worker).await.unwrap();
-        assert_eq!(self.pipeline.snapshot().cloud_failure, Some(expected));
-        let TranscriptEvent::Gap(gap) = self.events.try_recv().unwrap() else {
-            panic!("expected exactly one gap for the failed transcription");
-        };
-        assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
-        assert!(self.events.try_recv().is_err());
-    }
+async fn expect_failure(mut capture: Fixture, expected: CloudSpeechError) {
+    within(capture.worker).await.unwrap();
+    assert_eq!(capture.pipeline.snapshot().cloud_failure, Some(expected));
+    let TranscriptEvent::Gap(gap) = capture.events.try_recv().unwrap() else {
+        panic!("expected exactly one gap for the failed transcription");
+    };
+    assert_eq!(gap.cause, DiscontinuityCause::DecodingFailure);
+    assert!(capture.events.try_recv().is_err());
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -220,10 +179,9 @@ impl Exchange {
         assert_eq!(&wave[32..36], b"\x02\x00\x10\x00"); // Block size, bit depth.
         assert_eq!(&wave[36..40], b"data");
         assert_eq!(le_u32(&wave[40..44]) as usize, wave.len() - 44);
-        let pcm = wave[44..].chunks_exact(2);
-        assert!(pcm.remainder().is_empty());
-        pcm.map(|sample| i16::from_le_bytes(sample.try_into().unwrap()))
-            .collect()
+        let (samples, remainder) = wave[44..].as_chunks::<2>();
+        assert!(remainder.is_empty());
+        samples.iter().copied().map(i16::from_le_bytes).collect()
     }
 
     fn multipart(&self) -> BTreeMap<&str, Part<'_>> {
@@ -382,8 +340,8 @@ async fn compatible_uploads_only_a_completed_utterance_and_uses_its_capture_wind
         recognizer.timing().time_origin,
         ChunkedSpeechTimeOrigin::CaptureWindow
     );
-    let mut capture = Capture::start(recognizer);
-    capture.offer(0, VOICED_FRAMES, 0.125);
+    let mut capture = Fixture::start(recognizer, EPOCH);
+    offer_frames(&capture, 0, VOICED_FRAMES, 0.125);
     assert!(timeout(QUIET_DEADLINE, listener.accept()).await.is_err());
     assert!(capture.events.is_empty());
 
@@ -402,14 +360,14 @@ async fn compatible_uploads_only_a_completed_utterance_and_uses_its_capture_wind
         r#"{"text":"проверка"}"#,
     ))
     .await;
-    let segment = capture.next_final().await;
+    let segment = next_final(&mut capture).await;
     assert_eq!(segment.text, "проверка");
     assert_time(segment.start_time, CAPTURE_START);
     assert_time(
         segment.end_time,
         CAPTURE_START + pcm.len() as f64 / SAMPLE_RATE as f64,
     );
-    capture.stop().await;
+    stop(capture).await;
 }
 
 #[tokio::test]
@@ -426,9 +384,9 @@ async fn groq_uploads_after_silence_and_uses_reported_segment_bounds() {
     assert_eq!(timing.max_utterance, Duration::from_secs(15));
     recognizer.endpoint_override =
         Some(Url::parse(&endpoint(&listener, "/openai/v1/audio/transcriptions")).unwrap());
-    let mut capture = Capture::start(recognizer);
-    capture.offer(0, VOICED_FRAMES, 0.125);
-    capture.offer(VOICED_FRAMES, 23, 0.0);
+    let mut capture = Fixture::start(recognizer, EPOCH);
+    offer_frames(&capture, 0, VOICED_FRAMES, 0.125);
+    offer_frames(&capture, VOICED_FRAMES, 23, 0.0);
 
     let exchange = within(Exchange::accept(&listener)).await;
     let pcm = exchange.wav(
@@ -450,11 +408,11 @@ async fn groq_uploads_after_silence_and_uses_reported_segment_bounds() {
         r#"{"text":"Готово.","segments":[{"text":"Готово.","start":0.06,"end":0.31}]}"#,
     ))
     .await;
-    let segment = capture.next_final().await;
+    let segment = next_final(&mut capture).await;
     assert_eq!(segment.text, "Готово.");
     assert_time(segment.start_time, CAPTURE_START + 0.06);
     assert_time(segment.end_time, CAPTURE_START + 0.31);
-    capture.stop().await;
+    stop(capture).await;
 }
 
 #[test]
@@ -526,8 +484,8 @@ async fn azure_validates_credentials_without_uploading_audio() {
 #[tokio::test]
 async fn azure_uploads_a_completed_wav_with_its_locale_and_maps_phrase_times() {
     let listener = listener().await;
-    let mut capture = Capture::start(azure(&listener));
-    capture.offer(0, VOICED_FRAMES, 0.125);
+    let mut capture = Fixture::start(azure(&listener), EPOCH);
+    offer_frames(&capture, 0, VOICED_FRAMES, 0.125);
     assert!(timeout(QUIET_DEADLINE, listener.accept()).await.is_err());
     assert!(capture.events.is_empty());
 
@@ -563,11 +521,11 @@ async fn azure_uploads_a_completed_wav_with_its_locale_and_maps_phrase_times() {
         }"#,
     ))
     .await;
-    let segment = capture.next_final().await;
+    let segment = next_final(&mut capture).await;
     assert_eq!(segment.text, "Проверка. Готово.");
     assert_time(segment.start_time, CAPTURE_START + 0.06);
     assert_time(segment.end_time, CAPTURE_START + 0.36);
-    capture.stop().await;
+    stop(capture).await;
 }
 
 #[test]
@@ -595,14 +553,12 @@ fn azure_silence_is_empty_and_timestamps_cannot_escape_the_uploaded_wav() {
 async fn azure_protects_the_resource_key_and_audio_when_origin_redirects() {
     let origin = listener().await;
     let redirected = listener().await;
-    let capture = Capture::start(azure(&origin));
-    capture.complete_speech();
+    let capture = Fixture::start(azure(&origin), EPOCH);
+    complete_speech(&capture);
     let exchange = within(Exchange::accept(&origin)).await;
     let location = format!("Location: {}\r\n", endpoint(&redirected, AZURE_PATH));
     within(exchange.reply(307, &location, "")).await;
-    capture
-        .expect_failure(CloudSpeechError::RedirectDenied)
-        .await;
+    expect_failure(capture, CloudSpeechError::RedirectDenied).await;
     assert!(timeout(QUIET_DEADLINE, redirected.accept()).await.is_err());
     assert!(timeout(QUIET_DEADLINE, origin.accept()).await.is_err());
 }
@@ -611,8 +567,8 @@ async fn azure_protects_the_resource_key_and_audio_when_origin_redirects() {
 async fn compatible_denies_redirects_without_resending_captured_audio() {
     let origin = listener().await;
     let redirected = listener().await;
-    let capture = Capture::start(compatible(&origin, Some(KEY)));
-    capture.complete_speech();
+    let capture = Fixture::start(compatible(&origin, Some(KEY)), EPOCH);
+    complete_speech(&capture);
     let exchange = within(Exchange::accept(&origin)).await;
     assert!(!exchange
         .wav(
@@ -627,9 +583,7 @@ async fn compatible_denies_redirects_without_resending_captured_audio() {
         endpoint(&redirected, "/v1/audio/transcriptions")
     );
     within(exchange.reply(307, &location, "")).await;
-    capture
-        .expect_failure(CloudSpeechError::RedirectDenied)
-        .await;
+    expect_failure(capture, CloudSpeechError::RedirectDenied).await;
     assert!(timeout(QUIET_DEADLINE, redirected.accept()).await.is_err());
     assert!(timeout(QUIET_DEADLINE, origin.accept()).await.is_err());
 }
@@ -637,24 +591,24 @@ async fn compatible_denies_redirects_without_resending_captured_audio() {
 #[tokio::test]
 async fn compatible_rejects_an_oversized_streamed_json_response() {
     let listener = listener().await;
-    let capture = Capture::start(compatible(&listener, None));
-    capture.complete_speech();
+    let capture = Fixture::start(compatible(&listener, None), EPOCH);
+    complete_speech(&capture);
     let exchange = within(Exchange::accept(&listener)).await;
     assert!(!exchange
         .wav("/v1/audio/transcriptions", COMPATIBLE_MODEL, "json", None)
         .is_empty());
     within(exchange.oversized_json()).await;
-    capture.expect_failure(CloudSpeechError::Protocol).await;
+    expect_failure(capture, CloudSpeechError::Protocol).await;
 }
 
 #[tokio::test]
 async fn revoking_capture_drops_a_pending_transcription_without_emitting_text() {
     let listener = listener().await;
-    let capture = Capture::start(compatible(&listener, None));
-    capture.complete_speech();
+    let capture = Fixture::start(compatible(&listener, None), EPOCH);
+    complete_speech(&capture);
     let request = within(Exchange::accept(&listener)).await;
     // Keep the request pending until the cancelled capture owner has returned.
-    capture.stop().await;
+    stop(capture).await;
     drop(request);
     assert!(timeout(QUIET_DEADLINE, listener.accept()).await.is_err());
 }

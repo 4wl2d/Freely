@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Measure answer latency across provider, GPUI paint, and compositor evidence."""
-import argparse
-from collections import Counter, defaultdict
-import hashlib
 import json
 import math
-from pathlib import Path
-import re
+from collections import Counter, defaultdict
 
-from analyze import percentile
-from automatic_help import by_id, read_replays, seconds
+from replay_evidence import (
+    capture_clock_anchor,
+    compositor_frame_times,
+    digest,
+    host_clock,
+    read_replays,
+    run_latency_cli,
+    scene_record,
+    seconds,
+    statistics,
+    timestamp,
+    verify_artifact,
+)
 
-
-CLOCKS = {"macos": "macos_uptime_raw", "windows": "windows_qpc"}
 ANSWER_EVENTS = {
     "llm.provider_request_admitted": "providerAdmitted",
     "llm.provider_first_text": "providerFirstText",
@@ -21,47 +26,6 @@ ANSWER_EVENTS = {
 STAGES = (*ANSWER_EVENTS.values(), "gpuiFirstPaint", "gpuiCompletedPaint",
           "firstVisible", "completedVisible")
 OUTCOMES = {"completed", "empty", "failed", "cancelled", "notVisible"}
-
-
-def digest(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-        raise ValueError("Expected a lowercase SHA-256 digest")
-    return value
-
-
-def timestamp(value, name):
-    if type(value) is not int or not 0 <= value < 2**64:
-        raise ValueError(f"Invalid host clock timestamp for {name}")
-    return value
-
-
-def verify_artifact(directory, reference, *, load=False):
-    if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
-        raise ValueError("Each evidence file needs a path and SHA-256")
-    path = directory / reference["path"]
-    with path.open("rb") as stream:
-        if not stream.read(1):
-            raise ValueError(f"Empty evidence file {path.name}")
-        stream.seek(0)
-        data = stream.read() if load else None
-        actual = (hashlib.sha256(data) if load else hashlib.file_digest(stream, "sha256")).hexdigest()
-    if actual != digest(reference.get("sha256")):
-        raise ValueError(f"Evidence SHA-256 mismatch for {path.name}")
-    return data
-
-
-def compositor_frame_times(recording, clock):
-    if (not isinstance(recording, dict) or recording.get("schemaVersion") != 1
-            or recording.get("method") != "composed_desktop"
-            or clock not in CLOCKS.values() or recording.get("clock") != clock):
-        raise ValueError("The reviewed frames need a composed desktop index on the same host clock")
-    frames = recording.get("frames")
-    if not isinstance(frames, list) or not frames or any(not isinstance(frame, dict) for frame in frames):
-        raise ValueError("Missing compositor frame index")
-    dates = [timestamp(frame.get("displayHostNs"), "compositor frame") for frame in frames]
-    if dates != sorted(dates):
-        raise ValueError("Reversed compositor display time")
-    return dates
 
 
 def compositor_times(recording, review):
@@ -91,32 +55,10 @@ def compositor_times(recording, review):
     return observed
 
 
-def capture_clock_anchor(trace, clock):
-    anchor = trace.get("captureClockAnchor")
-    if trace.get("traceComplete") is not True or not isinstance(anchor, dict):
-        return None
-    if anchor.get("clock") != clock:
-        raise ValueError("Capture clock does not match the measurement host")
-    before = timestamp(anchor.get("hostBeforeNs"), "capture anchor start")
-    after = timestamp(anchor.get("hostAfterNs"), "capture anchor end")
-    captured = seconds(anchor.get("captureClockSeconds"), "capture clock anchor")
-    if after < before:
-        raise ValueError("Reversed capture clock anchor")
-    start, stop = trace.get("sessionStart"), trace.get("sessionStop")
-    if not isinstance(start, dict) or not isinstance(stop, dict):
-        raise ValueError("Complete session traces require session boundaries")
-    started = seconds(start.get("captureClockSeconds"), "session start")
-    stopped = seconds(stop.get("captureClockSeconds"), "session stop")
-    if stopped < started:
-        raise ValueError("Reversed session boundaries")
-    return (before + after) // 2, captured, started, stopped, after - before
-
-
 def read_trace_stages(trace, generation, clock):
     anchor = capture_clock_anchor(trace, clock)
     if anchor is None:
         return {}, None
-    origin, captured, started, stopped, width = anchor
     stages = {}
     events = trace.get("answerTiming")
     if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
@@ -127,27 +69,22 @@ def read_trace_stages(trace, generation, clock):
         name = ANSWER_EVENTS.get(event.get("event"))
         if name is None or name in stages:
             raise ValueError("Invalid or duplicate answer timing event")
-        time = seconds(event.get("captureClockSeconds"), name, stopped)
-        if time < started:
+        time = seconds(event.get("captureClockSeconds"), name, anchor.stopped)
+        if time < anchor.started:
             raise ValueError("Answer timing precedes its session")
-        elapsed = time - captured
-        stages[name] = timestamp(origin + round(elapsed * 1_000_000_000), name)
+        stages[name] = anchor.host_ns(time, name)
     ordered = [stages[name] for name in ANSWER_EVENTS.values() if name in stages]
     if ordered != sorted(ordered):
         raise ValueError("Reversed provider or publication timing")
-    return stages, width
+    return stages, anchor
 
 
 def read_paint_stages(data, generation, clock):
     stages = {}
     for line in data.splitlines():
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            raise ValueError("Invalid GPUI scene record")
-        if row.get("event") == "trace_incomplete":
+        row = scene_record(line, clock)
+        if row is None:
             return {}
-        if row.get("event") != "scene_painted" or row.get("clock") != clock:
-            raise ValueError("Invalid GPUI scene trace")
         if row.get("surface") != "answer" or row.get("generation_id") != generation:
             continue
         if type(row.get("completed")) is not bool:
@@ -160,6 +97,25 @@ def read_paint_stages(data, generation, clock):
             and stages.get("gpuiFirstPaint", math.inf) > stages["gpuiCompletedPaint"]):
         raise ValueError("Reversed GPUI answer paint")
     return stages
+
+
+def verify_visibility(directory, visible):
+    """Accept an unobserved attempt, but bind every reported time to its reviewed frame."""
+    index = visible.get("compositorIndex")
+    times = ("firstVisibleHostNs", "completedVisibleHostNs")
+    if index is None:
+        if any(visible.get(key) is not None for key in times):
+            raise ValueError("Visible answer timing requires a compositor index")
+    else:
+        recording = json.loads(verify_artifact(directory, index, load=True))
+        indexed = compositor_times(recording, visible)
+        capture = recording.get("capture")
+        if (not isinstance(capture, dict)
+                or digest(capture.get("sha256")) != digest(visible["capture"]["sha256"])
+                or any(visible.get(key) != indexed.get(key) for key in times)):
+            raise ValueError("The visibility record does not match its compositor index")
+    verify_artifact(directory, visible["capture"])
+    return index["sha256"] if index is not None else None
 
 
 def measure_replay(observation, directory, clock, profile, seen):
@@ -181,21 +137,17 @@ def measure_replay(observation, directory, clock, profile, seen):
     outcome = visible.get("outcome")
     if outcome not in OUTCOMES:
         raise ValueError("Invalid answer outcome")
-    index = visible.get("compositorIndex")
-    if index is not None:
-        recording = json.loads(verify_artifact(directory, index, load=True))
-        indexed = compositor_times(recording, visible)
-        if (digest(recording.get("capture", {}).get("sha256")) != digest(visible["capture"]["sha256"])
-                or any(visible.get(key) != indexed.get(key)
-                       for key in ("firstVisibleHostNs", "completedVisibleHostNs"))):
-            raise ValueError("The visibility record does not match its compositor index")
+    index_digest = verify_visibility(directory, visible)
     question_end = timestamp(visible.get("questionEndHostNs"), "question end")
     tokens = visible.get("outputTokens")
     if tokens is not None and (type(tokens) is not int or tokens <= 0):
         raise ValueError("Invalid output token count")
-    stages, anchor_ns = read_trace_stages(trace, identity[1], clock)
+    stages, anchor = read_trace_stages(trace, identity[1], clock)
     provider_recorded = all(name in stages for name in ANSWER_EVENTS.values())
     stages.update(read_paint_stages(scene, identity[1], clock))
+    if (provider_recorded and "gpuiFirstPaint" in stages
+            and stages["gpuiFirstPaint"] + anchor.uncertainty_ns < stages["answerPublished"]):
+        raise ValueError("The GPUI paint precedes answer publication")
     for name, key, paint in (
         ("firstVisible", "firstVisibleHostNs", "gpuiFirstPaint"),
         ("completedVisible", "completedVisibleHostNs", "gpuiCompletedPaint"),
@@ -214,28 +166,16 @@ def measure_replay(observation, directory, clock, profile, seen):
         or stages["completedVisible"] < stages["firstVisible"]
     ):
         raise ValueError("Invalid completed visible answer")
-    verify_artifact(directory, visible["capture"])
     return {
         "outcome": outcome,
         "sessionId": identity[0],
         "generationId": identity[1],
-        "anchorWidthNs": anchor_ns,
+        "anchorWidthNs": anchor.width_ns if anchor is not None else None,
         "outputTokens": tokens,
         "captureSha256": visible["capture"]["sha256"],
-        "compositorIndexSha256": index["sha256"] if index is not None else None,
+        "compositorIndexSha256": index_digest,
         "evidenceSha256": {key: observation[key]["sha256"] for key in ("session", "scene", "visibility")},
         "latenciesSeconds": {name: (stamp - question_end) / 1e9 for name, stamp in stages.items()},
-    }
-
-
-def statistics(samples, planned):
-    ordered = sorted(samples)
-    planned_rank = math.ceil(0.95 * planned)
-    return {
-        "observed": len(ordered),
-        "p50Seconds": percentile(ordered, 0.5),
-        "p95Seconds": percentile(ordered, 0.95),
-        "plannedP95Seconds": ordered[planned_rank - 1] if len(ordered) >= planned_rank else None,
     }
 
 
@@ -245,12 +185,7 @@ def measure(plan, observations, directory):
     if not expected or set(observed).difference(expected):
         raise ValueError("Answer observations must belong to a nonempty frozen plan")
     host = observations.get("host")
-    if not isinstance(host, dict) or host.get("platform") not in CLOCKS or not all(
-        isinstance(host.get(field), str) and host[field]
-        for field in ("architecture", "osVersion", "cpu")
-    ) or type(host.get("memoryBytes")) is not int or host["memoryBytes"] <= 0:
-        raise ValueError("Expected the measurement host platform, architecture, OS, CPU and RAM")
-    clock = CLOCKS[host["platform"]]
+    clock = host_clock(host)
     reference = plan.get("fastProfile")
     if not isinstance(reference, str) or not reference:
         raise ValueError("The replay plan must declare its reference fast profile")
@@ -302,26 +237,7 @@ def measure(plan, observations, directory):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--observations", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    try:
-        plan = args.plan.read_bytes()
-        observations = args.observations.read_bytes()
-        report = measure(json.loads(plan), json.loads(observations), args.observations.resolve().parent)
-        report["planSha256"] = hashlib.sha256(plan).hexdigest()
-        report["observationsSha256"] = hashlib.sha256(observations).hexdigest()
-        if args.output is not None:
-            with args.output.open("x", encoding="utf-8") as stream:
-                json.dump(report, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        parser.error(str(error))
-    if args.output is None:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["passed"] else 1
+    return run_latency_cli(__doc__, measure)
 
 
 if __name__ == "__main__":

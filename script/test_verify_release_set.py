@@ -1,19 +1,60 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from release_sbom import PLATFORMS, digest, publish_receipts
+from release_artifacts import PLATFORMS, digest
+from release_sbom import publish_receipts
 from verify_release_set import verify_set
-
 
 TREE = "a" * 40
 TEAM = "QA12345678"
 
 
 class ReleaseReceiptPublicationTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Uses macOS /bin/bash and BSD mv")
+    def test_publish_disk_image_only_after_all_sidecars(self):
+        helpers = Path(__file__).with_name("rust_macos_bundle.sh").resolve()
+        command = """
+            set -euo pipefail
+            PROJECT_ROOT="$PWD"
+            source "$1"
+            publish_rust_macos_artifacts "$2" "$3" candidate.dmg inventory checksum notary
+        """
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            stage = output / "staged files"
+            stage.mkdir()
+
+            def publish():
+                return subprocess.run(
+                    ["/bin/bash", "-c", command, "test", helpers, stage, output],
+                    check=False, capture_output=True, text=True,
+                )
+
+            # A failed second move must roll back the first sidecar and leave the DMG staged.
+            for name in ("candidate.dmg", "inventory", "notary"):
+                (stage / name).write_bytes(b"fixture")
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertEqual(list(output.iterdir()), [stage])
+
+            # A file created by another writer must survive a failed publication.
+            (stage / "checksum").write_bytes(b"fixture")
+            (output / "checksum").write_bytes(b"original")
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertEqual((output / "checksum").read_bytes(), b"original")
+            self.assertFalse((output / "inventory").exists())
+            self.assertFalse((output / "candidate.dmg").exists())
+
+            (output / "checksum").unlink()
+            result = publish()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(stage.iterdir()), [])
+            for name in ("candidate.dmg", "inventory", "checksum", "notary"):
+                self.assertEqual((output / name).read_bytes(), b"fixture")
+
     def test_receipt_retry_never_replaces_different_bytes(self):
         with TemporaryDirectory() as directory:
             sbom = Path(directory) / "release.spdx.json"

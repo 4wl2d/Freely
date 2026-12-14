@@ -4,6 +4,58 @@ use std::fmt;
 
 pub const CHATGPT_PLAN_FINISHING: &str = "ChatGPT Plan is still finishing the previous meeting.";
 
+/// Older helpers transmit an English string in the `failed.message` field.
+/// These spellings are wire identifiers. Keep UI copy in the panel and classify
+/// errors in the producer, before any human-readable formatting.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatGptSettingsFailure {
+    #[serde(rename = "Sign in to the selected ChatGPT account.")]
+    SignInRequired,
+    #[serde(rename = "The ChatGPT session expired. Sign in again.")]
+    SessionExpired,
+    #[serde(
+        rename = "The ChatGPT authorization code has expired or was already used. Sign in again."
+    )]
+    InvalidGrant,
+    #[serde(rename = "Sign in to this ChatGPT registration again.")]
+    ReauthorizationRequired,
+    #[serde(rename = "This ChatGPT account did not grant plan usage to Freely.")]
+    PermissionMissing,
+    #[serde(rename = "Approve use of the selected ChatGPT plan in Freely.")]
+    ApprovalRequired,
+    #[serde(rename = "The selected ChatGPT plan connection is rate limited. Try again shortly.")]
+    RateLimited,
+    #[serde(rename = "Freely could not reach the ChatGPT identity service.")]
+    Connection,
+    #[serde(rename = "Freely could not start the local ChatGPT callback listener.")]
+    CallbackUnavailable,
+    #[serde(rename = "Unable to read or replace the protected ChatGPT plan record.")]
+    Vault,
+    #[serde(
+        rename = "The selected account or answer route changed. Reload the settings and try again."
+    )]
+    SelectionChanged,
+    #[serde(rename = "ChatGPT Plan is still finishing the previous meeting.")]
+    PlanFinishing,
+    #[serde(rename = "ChatGPT settings are unavailable. Reopen the settings page and try again.")]
+    HostUnavailable,
+    #[serde(rename = "ChatGPT settings require Freely Desktop.")]
+    DesktopRequired,
+    #[serde(rename = "Unable to configure protected ChatGPT credential storage.")]
+    VaultInteraction,
+    #[serde(rename = "Choose a valid ChatGPT account.")]
+    InvalidAccount,
+    #[serde(rename = "A ChatGPT settings operation is already in progress.")]
+    Busy,
+    #[serde(rename = "Invalid ChatGPT settings command.")]
+    InvalidCommand,
+    #[serde(rename = "The ChatGPT model catalog is too large.")]
+    CatalogTooLarge,
+    /// Preserve unrecognized messages through the host, but never display or log them.
+    #[serde(untagged)]
+    Other(String),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatGptSettingsCommand {
@@ -69,8 +121,18 @@ pub enum ChatGptSettingsEvent {
     },
     Cancelled,
     Failed {
-        message: String,
+        #[serde(deserialize_with = "failure_message")]
+        message: ChatGptSettingsFailure,
     },
+}
+
+// Serde also accepts tagged objects for enum variants. The original IPC
+// field admitted only a JSON string, even when it is a known failure.
+fn failure_message<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<ChatGptSettingsFailure, D::Error> {
+    let message = String::deserialize(input)?;
+    ChatGptSettingsFailure::deserialize(serde::de::value::StringDeserializer::new(message))
 }
 
 impl fmt::Debug for ChatGptSettingsEvent {
@@ -90,4 +152,42 @@ pub struct ChatGptSettingsSelection {
 pub struct ChatGptSettingsModel {
     pub slug: String,
     pub display_name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChatGptSettingsEvent as Event, ChatGptSettingsFailure as Failure, CHATGPT_PLAN_FINISHING,
+    };
+
+    #[test]
+    fn original_and_unknown_failure_frames_round_trip_without_changing_the_payload() {
+        for (message, expected) in [
+            (CHATGPT_PLAN_FINISHING, Failure::PlanFinishing),
+            (
+                "The ChatGPT session expired. Sign in again.",
+                Failure::SessionExpired,
+            ),
+            (
+                "The ChatGPT model catalog is too large.",
+                Failure::CatalogTooLarge,
+            ),
+            (
+                "Unknown helper message",
+                Failure::Other("Unknown helper message".into()),
+            ),
+        ] {
+            let fixture = format!(r#"{{"failed":{{"message":"{message}"}}}}"#);
+            let event: Event = serde_json::from_str(&fixture).unwrap();
+            assert!(matches!(&event, Event::Failed {message} if *message == expected));
+            assert_eq!(serde_json::to_string(&event).unwrap(), fixture);
+            assert!(!format!("{event:?}").contains(message));
+        }
+        assert!(serde_json::from_str::<Event>(r#"{"failed":{"message":null}}"#).is_err());
+        assert!(serde_json::from_str::<Event>(r#"{"failed":{"message":{}}}"#).is_err());
+        assert!(serde_json::from_str::<Event>(
+            r#"{"failed":{"message":{"The ChatGPT session expired. Sign in again.":null}}}"#
+        )
+        .is_err());
+    }
 }

@@ -3,11 +3,9 @@
 
 import argparse
 import ctypes
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import plistlib
 import re
@@ -17,7 +15,8 @@ import struct
 import subprocess
 import tempfile
 import time
-
+from datetime import UTC, datetime
+from pathlib import Path
 
 LIMIT_BYTES = 30 * 1024 * 1024
 CYCLES = 10
@@ -360,7 +359,7 @@ def main():
     require(bundle["CFBundleIdentifier"] == "local.freely.app" and bundle["CFBundleExecutable"] == "Freely",
             "Expected the Freely Desktop release bundle")
     report = {
-        "schema_version": 2, "started_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 2, "started_at": datetime.now(UTC).isoformat(),
         "app": str(app), "expected_dmg_sha256": args.sha256.lower(),
         "developer_team": args.team, "rss_limit_bytes": LIMIT_BYTES,
         "monotonic_clock": "CLOCK_MONOTONIC", "maximum_sample_lateness_ns": LATENESS_NS,
@@ -395,7 +394,7 @@ def main():
         except (AuditError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
             report["error"] = str(error)
         finally:
-            report["finished_at"] = datetime.now(timezone.utc).isoformat()
+            report["finished_at"] = datetime.now(UTC).isoformat()
             json.dump(report, output, indent=2)
             output.write("\n")
             output.flush()

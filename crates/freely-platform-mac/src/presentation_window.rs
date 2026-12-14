@@ -123,7 +123,7 @@ define_class!(
 
     unsafe impl NSWindowDelegate for FreelyPresentationDelegate {
         #[unsafe(method(windowWillClose:))]
-        fn windowWillClose(&self, _notification: &NSNotification) {
+        fn window_will_close(&self, _notification: &NSNotification) {
             self.ivars().closed.set(true);
             self.ivars().surface.clear();
         }
@@ -290,6 +290,14 @@ fn presentation_image(
 #[cfg(test)]
 mod tests {
     use super::valid_bgra;
+
+    #[test]
+    fn window_delegate_registers_the_native_close_selector() {
+        use objc2::{sel, ClassType};
+        assert!(super::FreelyPresentationDelegate::class()
+            .instance_method(sel!(windowWillClose:))
+            .is_some());
+    }
 
     #[test]
     fn validates_padded_rows_and_rejects_incomplete_or_oversized_frames() {

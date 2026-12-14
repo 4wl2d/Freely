@@ -11,7 +11,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$Architecture = $Architecture.ToLowerInvariant()
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
 . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
 
@@ -47,38 +49,13 @@ $evidence = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 if (!(Test-Path -LiteralPath $evidence -PathType Container)) {
     throw 'The evidence directory must be writable by the QA user.'
 }
-$name = "Freely-$Version-windows-$Architecture"
-$package = Join-Path $directory "$name.msi"
-$msiHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($msiHash -ine $ExpectedMsiSha256 -or
-    (Get-Content -LiteralPath "$package.sha256" -Raw).Trim() -cne "$msiHash  $name.msi") {
-    throw 'MSI SHA-256 does not match the signed candidate record.'
-}
-$inventoryPath = Join-Path $directory "$name-components.json"
-$inventoryBytes = [IO.File]::ReadAllBytes($inventoryPath)
-$inventoryHash = [Convert]::ToHexString(
-    [Security.Cryptography.SHA256]::HashData($inventoryBytes)
-).ToLowerInvariant()
-if ($inventoryHash -ine $ExpectedComponentInventorySha256) {
-    throw 'Component inventory SHA-256 does not match the signed candidate record.'
-}
-$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes).TrimStart([char]0xfeff) | ConvertFrom-Json
-if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
-    $inventory.package -cne "$name.msi") {
-    throw 'The component inventory does not identify the signed candidate.'
-}
-$expectedExecutable = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
-if ($expectedExecutable.Count -ne 1 -or $expectedExecutable[0].sha256 -notmatch '^[0-9a-f]{64}$') {
-    throw 'The component inventory must pin the installed executable hash.'
-}
+$package = Read-FreelyPackage -Directory $directory -Version $Version -Architecture $Architecture `
+    -ExpectedMsiSha256 $ExpectedMsiSha256 -ExpectedComponentInventorySha256 $ExpectedComponentInventorySha256
 $signer = @{ ExpectedThumbprint = $ExpectedSigningCertificateThumbprint }
-$msiSignature = Get-FreelyAuthenticodeEvidence @signer -Path $package
+$msiSignature = Get-FreelyAuthenticodeEvidence @signer -Path $package.path
 $installed = Join-Path $env:ProgramFiles 'Freely'
 $app = Join-Path $installed 'freely-desktop.exe'
-Assert-FreelyPayload -Directory $installed -Architecture $Architecture
-if (Compare-Object -ReferenceObject $inventory.files -DifferenceObject @(Get-FreelyPayloadInventory -Directory $installed) -Property path, sha256) {
-    throw 'The installed files do not match the signed MSI component inventory.'
-}
+Assert-FreelyPayload -Directory $installed -Architecture $Architecture -ExpectedFiles $package.components
 $appSignature = Get-FreelyAuthenticodeEvidence @signer -Path $app
 
 function Wait-FreelyStandardClientWindow {
@@ -143,7 +120,7 @@ try {
         throw 'The ordinary launch Job still owns processes after Close.'
     }
     $exeHash = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($exeHash -cne $expectedExecutable[0].sha256) {
+    if ($exeHash -cne $package.executableSha256) {
         throw 'The installed executable changed during the standard client launch check.'
     }
     $report = Join-Path $evidence "freely-$Architecture-standard-launch-$([guid]::NewGuid()).json"
@@ -152,8 +129,8 @@ try {
         architecture = $Architecture
         os = @{ caption = $os.Caption; version = $os.Version; build = $os.BuildNumber; productType = $os.ProductType }
         standardInteractiveUser = $true
-        msiSha256 = $msiHash
-        inventorySha256 = $inventoryHash
+        msiSha256 = $package.sha256
+        inventorySha256 = $package.componentsSha256
         exeSha256 = $exeHash
         signatures = @{ installer = $msiSignature; executable = $appSignature }
         launchPid = $launch.Id

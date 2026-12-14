@@ -1,7 +1,9 @@
 """Tokenize references and hypotheses for speech measurement."""
 import re
+from collections import Counter
 from unicodedata import normalize
 
+TECHNICAL_TERMS = ['XML', 'API', 'Java', 'database', 'interface', 'specification', 'prototype', 'annotation']
 AMI_WORD_PROFILE = "ami"
 UNICODE_WORD_PROFILE = "unicode"
 WORD_NORMALIZATIONS = {
@@ -31,6 +33,17 @@ def annotation_acronyms(text):
 
 def technical_tokens(text, *, word_profile=AMI_WORD_PROFILE):
     return _word_tokens(annotation_acronyms(text), word_profile)
+
+def technical_term_counts(reference, hypothesis, *, word_profile=AMI_WORD_PROFILE):
+    """Count matches within one scoring unit, preserving case and repeated terms."""
+    def counts(text):
+        return Counter(token for token in technical_tokens(text, word_profile=word_profile)
+                       if token in TECHNICAL_TERMS)
+
+    expected = counts(reference)
+    predicted = counts(hypothesis)
+    return sum(expected.values()), sum(predicted.values()), sum((expected & predicted).values())
+
 
 def question_tokens(text, *, word_profile=AMI_WORD_PROFILE):
     text=annotation_acronyms(text).lower()

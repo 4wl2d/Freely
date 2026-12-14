@@ -1,9 +1,10 @@
+use crate::http::fixture::{accept_json as accept, listen, respond, send_json, send_sse};
 use crate::{
     InMemoryCredentialStore, LlmError, LlmEvent, LlmEventStream, LlmImage, LlmImageFormat,
     LlmProviding, LlmRequest, LocalAnswerConfiguration, LocalAnswerConnection, LocalAnswerError,
     LocalAnswerProfile, LocalAnswerProvider, SharedRequestBudget,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     env, fs::OpenOptions, future::Future, io::ErrorKind, num::NonZeroU16, path::PathBuf, sync::Arc,
     time::Duration,
@@ -32,10 +33,6 @@ async fn within(test: impl Future<Output = ()>) {
         .expect("local model HTTP fixture timed out");
 }
 
-async fn listen() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
-}
-
 fn connect(
     listener: &TcpListener,
     profile: LocalAnswerProfile,
@@ -58,74 +55,6 @@ fn provider(connection: &LocalAnswerConnection) -> LocalAnswerProvider {
 
 fn request() -> LlmRequest {
     LlmRequest::new(INSTRUCTIONS, CONTEXT, 50, "fixture-session")
-}
-
-async fn accept(
-    listener: &TcpListener,
-    request_line: &str,
-    auth: Option<&str>,
-) -> (TcpStream, Value) {
-    let (mut socket, _) = listener.accept().await.unwrap();
-    let mut request = Vec::new();
-    let mut buffer = [0; 1024];
-    loop {
-        let count = socket.read(&mut buffer).await.unwrap();
-        assert!(count > 0 && request.len() + count <= 8_192);
-        request.extend_from_slice(&buffer[..count]);
-        let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = std::str::from_utf8(&request[..end]).unwrap();
-        assert_eq!(headers.lines().next(), Some(request_line));
-        let header = |name: &str| {
-            headers.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case(name).then(|| value.trim())
-            })
-        };
-        assert_eq!(header("authorization"), auth);
-        let length = header("content-length").map_or(0, |bytes| bytes.parse::<usize>().unwrap());
-        let body_start = end + 4;
-        if request.len() >= body_start + length {
-            let body = if length == 0 {
-                Value::Null
-            } else {
-                serde_json::from_slice(&request[body_start..body_start + length]).unwrap()
-            };
-            return (socket, body);
-        }
-    }
-}
-
-async fn respond(socket: &mut TcpStream, status: u16, headers: &str, body: &str, length: usize) {
-    let head = format!(
-        "HTTP/1.1 {status} fixture\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n",
-    );
-    socket.write_all(head.as_bytes()).await.unwrap();
-    socket.write_all(body.as_bytes()).await.unwrap();
-}
-
-async fn send_json(socket: &mut TcpStream, data: Value) {
-    let body = data.to_string();
-    respond(
-        socket,
-        200,
-        "Content-Type: application/json\r\n",
-        &body,
-        body.len(),
-    )
-    .await;
-}
-
-async fn send_sse(socket: &mut TcpStream, body: &str, length: usize) {
-    respond(
-        socket,
-        200,
-        "Content-Type: text/event-stream\r\n",
-        body,
-        length,
-    )
-    .await;
 }
 
 async fn send_complete(socket: &mut TcpStream) {
@@ -517,6 +446,34 @@ async fn ollama_blocks_generation_when_cloud_is_enabled() {
                 .await
                 .is_err()
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn catalog_rejects_a_whitespace_only_model_id_without_returning_partial_results() {
+    within(async {
+        for (profile, path, body) in [
+            (
+                LocalAnswerProfile::LmStudio,
+                "GET /v1/models HTTP/1.1",
+                json!({"data": [{"id":MODEL}, {"id":"  "}]}),
+            ),
+            (
+                LocalAnswerProfile::Ollama,
+                "GET /api/tags HTTP/1.1",
+                json!({"models": [{"model":MODEL}, {"model":"\u{2003}"}]}),
+            ),
+        ] {
+            let listener = listen().await;
+            let connection = connect(&listener, profile, None);
+            let serve = async {
+                let (mut socket, _) = accept(&listener, path, None).await;
+                send_json(&mut socket, body).await;
+            };
+            let ((), models) = tokio::join!(serve, connection.models());
+            assert_eq!(models, Err(LocalAnswerError::MalformedResponse));
+        }
     })
     .await;
 }

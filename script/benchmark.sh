@@ -26,7 +26,7 @@ new_report() {
 case "${1:---core}" in
   --core)
     new_report core
-    exec cargo run --locked --release -p freely-core --bin core_replay_4h -- --output "$report"
+    exec cargo run --locked --release -p freely-diag --bin core_replay_4h -- --output "$report"
     ;;
   --stt-build) exec Benchmarks/STT/run.sh build ;;
   --stt-initial) exec Benchmarks/STT/run.sh initial ;;

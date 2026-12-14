@@ -1,16 +1,14 @@
-use crate::store::{create_private_dir, replace_private_file};
+use crate::private_file::{
+    acquire_lock, check_file_or_missing, create_private_dir, read_bounded, replace_private_file,
+};
 use crate::PreferencesError;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-
 const OWNER_FILE: &str = "display-share-owner.lock";
-const STATE_FILE: &str = "display-share.json";
+pub(crate) const STATE_FILE: &str = "display-share.json";
 const MAX_STATE_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -55,21 +53,7 @@ impl DisplayShareStore {
     /// Keep the returned file open and retain its path while the lease is held.
     pub fn acquire_owner_lock(directory: &Path) -> Result<File, PreferencesError> {
         create_private_dir(directory)?;
-        let owner_path = directory.join(OWNER_FILE);
-        check_file_or_missing(&owner_path)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let owner_lock = options
-            .open(owner_path)
-            .map_err(|_| PreferencesError::StorageUnavailable)?;
-        match owner_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(PreferencesError::SettingsInUse),
-            Err(TryLockError::Error(_)) => return Err(PreferencesError::StorageUnavailable),
-        }
-        Ok(owner_lock)
+        acquire_lock(&directory.join(OWNER_FILE), MAX_STATE_BYTES)
     }
 
     /// Refresh after the exact delegated panel and its owned processes exit.
@@ -135,7 +119,7 @@ impl DisplayShareState {
             return Ok(false);
         }
         let path = self.directory.join(STATE_FILE);
-        check_file_or_missing(&path)?;
+        check_file_or_missing(&path, MAX_STATE_BYTES)?;
         let staging = self
             .directory
             .join(format!(".display-share-{}", Uuid::new_v4()));
@@ -156,39 +140,13 @@ impl Drop for DisplayShareStore {
     }
 }
 
-fn check_file_or_missing(path: &Path) -> Result<bool, PreferencesError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(PreferencesError::StorageUnavailable),
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // Reparse points are unsafe for the persistent owner and visibility files.
-        const REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & REPARSE_POINT != 0 {
-            return Err(PreferencesError::CorruptConfiguration);
-        }
-    }
-    if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES as u64 {
-        return Err(PreferencesError::CorruptConfiguration);
-    }
-    Ok(true)
-}
-
 fn read_mode(path: &Path) -> Result<DisplayShareMode, PreferencesError> {
-    if !check_file_or_missing(path)? {
+    let Some(bytes) = read_bounded(path, MAX_STATE_BYTES)? else {
         return Ok(DisplayShareMode::default());
-    }
-    let file = File::open(path).map_err(|_| PreferencesError::StorageUnavailable)?;
-    let mut bytes = Vec::new();
-    file.take((MAX_STATE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| PreferencesError::StorageUnavailable)?;
+    };
     let state: StoredMode =
         serde_json::from_slice(&bytes).map_err(|_| PreferencesError::CorruptConfiguration)?;
-    if bytes.len() > MAX_STATE_BYTES || state.version != 1 {
+    if state.version != 1 {
         return Err(PreferencesError::CorruptConfiguration);
     }
     Ok(state.mode)
@@ -197,6 +155,7 @@ fn read_mode(path: &Path) -> Result<DisplayShareMode, PreferencesError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     #[test]

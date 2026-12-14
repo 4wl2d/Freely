@@ -2,30 +2,27 @@
 """Record the resolved Rust release graph and the native package inventory."""
 
 import argparse
-from datetime import datetime, timezone
-from hashlib import file_digest, sha256
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tomllib
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 
-
-PLATFORMS = {
-    "aarch64-apple-darwin": "macos-arm64",
-    "x86_64-pc-windows-msvc": "windows-x64",
-    "aarch64-pc-windows-msvc": "windows-arm64",
-}
+from release_artifacts import (
+    PLATFORMS,
+    VERSION,
+    ReleaseFiles,
+    check_macos_inventory,
+    object_from,
+    windows_component_hashes,
+)
 
 
 def output(*command, directory):
     return subprocess.check_output(command, cwd=directory, encoding="utf-8").strip()
-
-
-def digest(path):
-    with path.open("rb") as contents:
-        return file_digest(contents, "sha256").hexdigest()
 
 
 def receipt_bytes(document):
@@ -147,20 +144,19 @@ def whisper_native_entry(packages):
 
 
 def windows_runtime_entries(inventory, installer_name, architecture):
-    if (inventory.get("schemaVersion") != 1
-            or str(inventory.get("package", "")).casefold() != installer_name.casefold()
-            or str(inventory.get("architecture", "")).casefold() != architecture):
-        raise ValueError("The Windows inventory does not identify the selected installer")
+    paths = windows_component_hashes(inventory, installer_name, architecture)
     onnx = inventory.get("onnxRuntime", {})
+    if not isinstance(onnx, dict) or not onnx:
+        raise ValueError("The Windows inventory is missing ONNX Runtime metadata")
     onnx_version = onnx.get("version", "")
     archive_hash = onnx.get("archiveSha256", "")
     crt_version = inventory.get("visualCppRedistVersion", "")
-    if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", onnx_version)
+    if (not all(isinstance(value, str) for value in (onnx_version, archive_hash, crt_version))
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", onnx_version)
             or not re.fullmatch(r"[0-9a-fA-F]{64}", archive_hash)
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", crt_version)):
         raise ValueError("The Windows inventory is missing pinned native runtime metadata")
 
-    paths = {item["path"].casefold() for item in inventory["files"]}
     required = {
         "onnxruntime.dll", "onnxruntime_providers_shared.dll",
         "Resources/Licenses/ONNX-Runtime-LICENSE.txt",
@@ -204,48 +200,33 @@ def windows_runtime_entries(inventory, installer_name, architecture):
     ]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=PLATFORMS, required=True)
-    parser.add_argument("--directory", type=Path, default=Path("dist"))
-    parser.add_argument("--version", default="1.0.0")
-    args = parser.parse_args()
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
-        parser.error("--version must be a numeric major.minor.patch version")
-    root = Path(__file__).resolve().parents[1]
-    platform = PLATFORMS[args.target]
-    name = f"Freely-{args.version}-{platform}"
-    destination = args.directory.resolve()
-
-    extension = "dmg" if platform.startswith("macos") else "msi"
-    installer = destination / f"{name}.{extension}"
-    installer_hash = digest(installer)
-    receipt = (destination / f"{installer.name}.sha256").read_text(encoding="utf-8-sig")
-    if receipt.split()[0].lower() != installer_hash:
-        raise ValueError("The installer SHA-256 does not match the packager's receipt")
-    inventory_name = (
-        f"{installer.name}.contents.sha256" if extension == "dmg" else f"{name}-components.json"
-    )
-    inventory = destination / inventory_name
-    inventory_hash = digest(inventory)
-    if output("git", "status", "--porcelain", directory=root):
-        raise ValueError("Build the release provenance from a clean checkout")
-    revision = output("git", "rev-parse", "HEAD", directory=root)
-    tree = output("git", "rev-parse", "HEAD^{tree}", directory=root)
-    timestamp = int(output("git", "show", "-s", "--format=%ct", revision, directory=root))
-
+def release_graph(root, target):
+    """Select the actual release binaries' dependencies, excluding test-only edges."""
     roots = {"freely-desktop"}
     features = ["freely-desktop/whisper-local"]
-    command = [
-        "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
-        "--filter-platform", args.target,
-    ]
-    if extension == "dmg":
+    if PLATFORMS[target] == "macos-arm64":
         roots.add("freely-mac-host")
         features.append("freely-mac-host/desktop-release")
-    command.extend(("--features", ",".join(features)))
-    metadata = json.loads(output(*command, directory=root))
-    packages, edges, root_packages = cargo_graph(metadata, roots)
+    metadata = output(
+        "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+        "--filter-platform", target, "--features", ",".join(features), directory=root,
+    )
+    return cargo_graph(json.loads(metadata), roots)
+
+
+def bundled_runtimes(files, inventory_bytes):
+    platform = PLATFORMS[files.target]
+    if platform == "macos-arm64":
+        check_macos_inventory(inventory_bytes)
+        return []
+    return windows_runtime_entries(
+        object_from(inventory_bytes, files.inventory.name), files.installer.name,
+        platform.removeprefix("windows-"),
+    )
+
+
+def spdx_document(root, files, runtimes, revision, timestamp):
+    packages, edges, root_packages = release_graph(root, files.target)
     lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
     checksums = {
         (package["name"], package["version"], package.get("source")): package["checksum"]
@@ -272,48 +253,62 @@ def main():
         "Cargo runtime and build dependencies and vendored whisper.cpp for the declared target. "
         "Native libraries, bundled resources and their file hashes are recorded by the packager."
     )
-    if extension == "msi":
-        windows_runtime = windows_runtime_entries(
-            json.loads(inventory.read_text(encoding="utf-8-sig")), installer.name,
-            platform.removeprefix("windows-"),
-        )
-        native_packages.extend(windows_runtime)
+    if runtimes:
+        native_packages.extend(runtimes)
         relationships.extend(
             {"spdxElementId": ids[package_id], "relationshipType": "DEPENDS_ON",
              "relatedSpdxElement": runtime["SPDXID"]}
-            for package_id in root_packages for runtime in windows_runtime
+            for package_id in root_packages for runtime in runtimes
         )
         comment += " Included Windows runtimes use versions recorded by the MSI packager."
-    document = {
+    return {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
-        "name": name,
-        "documentNamespace": f"https://github.com/4wl2d/Freely/spdx/{revision}/{name}",
+        "name": files.name,
+        "documentNamespace": f"https://github.com/4wl2d/Freely/spdx/{revision}/{files.name}",
         "creationInfo": {
             "creators": ["Tool: Freely-release-sbom"],
-            "created": datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "created": datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
         "documentComment": comment,
         "packages": [package_entry(package, checksums) for package in packages] + native_packages,
         "relationships": relationships,
     }
-    sbom = destination / f"{name}.spdx.json"
-    sbom_bytes = receipt_bytes(document)
+
+
+def write_receipts(root, files):
+    installer_hash = files.verified_installer_hash()
+    inventory_bytes = files.inventory.read_bytes()
+    runtimes = bundled_runtimes(files, inventory_bytes)
+    if output("git", "status", "--porcelain", directory=root):
+        raise ValueError("Build the release provenance from a clean checkout")
+    revision = output("git", "rev-parse", "HEAD", directory=root)
+    tree = output("git", "rev-parse", "HEAD^{tree}", directory=root)
+    timestamp = int(output("git", "show", "-s", "--format=%ct", revision, directory=root))
+    sbom_bytes = receipt_bytes(spdx_document(root, files, runtimes, revision, timestamp))
     provenance = {
         "sourceRevision": revision,
         "sourceTree": tree,
-        "target": args.target,
+        "target": files.target,
         "rustc": output("rustc", "--version", "--verbose", directory=root),
         "cargo": output("cargo", "--version", directory=root),
-        "installer": {"filename": installer.name, "sha256": installer_hash},
-        "inventory": {"filename": inventory.name, "sha256": inventory_hash},
-        "sbom": {"filename": sbom.name, "sha256": sha256(sbom_bytes).hexdigest()},
+        **files.artifact_records(installer_hash, inventory_bytes, sbom_bytes),
     }
-    publish_receipts((
-        (sbom, sbom_bytes),
-        (destination / f"{name}-provenance.json", receipt_bytes(provenance)),
-    ))
+    publish_receipts(((files.sbom, sbom_bytes), (files.provenance, receipt_bytes(provenance))))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=PLATFORMS, required=True)
+    parser.add_argument("--directory", type=Path, default=Path("dist"))
+    parser.add_argument("--version", default=VERSION)
+    args = parser.parse_args()
+    try:
+        files = ReleaseFiles.for_target(args.directory.resolve(), args.target, args.version)
+        write_receipts(Path(__file__).resolve().parents[1], files)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

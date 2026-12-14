@@ -1,82 +1,66 @@
 //! One same-user local control channel for the owning Windows desktop process.
 
+use super::private_pipe::{
+    self, check_same_user_owner, current_user_sid, random_nonce, valid_nonce, PipeOwner,
+    NONCE_HEX_LEN,
+};
 use freely_storage::{DisplayShareMode, DisplayShareStore};
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::{
-    ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
-    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    io::AsRawHandle,
 };
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
-use std::{fs, mem::size_of};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-};
+use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS,
-    GENERIC_WRITE, HANDLE, HLOCAL,
-};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
-};
-use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_MODE, SECURITY_IDENTIFICATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_IDENTIFICATION,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const ENDPOINT_NAME: &str = "display-share-control-v1";
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\Freely.Desktop.DisplayShare.";
 const HEADER: [u8; 4] = *b"FDS\x01";
 const RECEIVED: u8 = 0x06;
-const NONCE_HEX_LEN: usize = 32;
 pub(super) const MAX_REPLY_BYTES: usize = 512;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 const COLD_SHOW_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// The protocol version and command IDs are also consumed by the installed
+/// Windows CLI and resident host. Never infer IDs from the enum's ordering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub(super) enum Command {
-    Status,
-    Unlock,
-    Show,
-    HiddenIdleStatus,
+    Status = 1,
+    Unlock = 2,
+    Show = 3,
+    HiddenIdleStatus = 4,
 }
 
 impl Command {
     pub(super) fn frame(self) -> [u8; 5] {
-        let mut frame = [0; 5];
-        frame[..HEADER.len()].copy_from_slice(&HEADER);
-        frame[4] = match self {
-            Self::Status => 1,
-            Self::Unlock => 2,
-            Self::Show => 3,
-            Self::HiddenIdleStatus => 4,
-        };
-        frame
+        let [f, d, s, version] = HEADER;
+        [f, d, s, version, self as u8]
     }
 
     pub(super) fn from_frame(frame: [u8; 5]) -> io::Result<Self> {
-        match frame {
-            [b'F', b'D', b'S', 1, 1] => Ok(Self::Status),
-            [b'F', b'D', b'S', 1, 2] => Ok(Self::Unlock),
-            [b'F', b'D', b'S', 1, 3] => Ok(Self::Show),
-            [b'F', b'D', b'S', 1, 4] => Ok(Self::HiddenIdleStatus),
-            _ => Err(invalid_frame()),
-        }
+        [
+            Self::Status,
+            Self::Unlock,
+            Self::Show,
+            Self::HiddenIdleStatus,
+        ]
+        .into_iter()
+        .find(|command| command.frame() == frame)
+        .ok_or_else(invalid_frame)
     }
 
     fn exchange_timeout(self) -> Duration {
@@ -88,7 +72,7 @@ impl Command {
     }
 
     pub(super) fn deadline(self) -> Option<u64> {
-        freely_desktop::scene_trace::clock_ns()
+        freely_desktop::clock::now_ns()
             .map(|now| now.saturating_add(self.exchange_timeout().as_nanos() as u64))
     }
 }
@@ -145,7 +129,7 @@ impl ControlRequest {
     pub(super) fn pending(&self) -> bool {
         !self.reply.is_closed()
             && self.deadline_ns.is_none_or(|deadline| {
-                freely_desktop::scene_trace::clock_ns().is_some_and(|now| now < deadline)
+                freely_desktop::clock::now_ns().is_some_and(|now| now < deadline)
             })
     }
 }
@@ -165,13 +149,12 @@ impl DisplayShareControl {
     ) -> io::Result<(Self, mpsc::Receiver<ControlRequest>)> {
         let directory = checked_directory(directory)?;
         let nonce = random_nonce()?;
-        let sid = current_user_sid()?;
-        let descriptor = UserOnlyDescriptor::new(&sid)?;
-        let mut attributes = descriptor.attributes();
+        let identity = PipeOwner::current()?;
         let _entered = runtime.enter();
-        let pipe = create_same_user_pipe(&pipe_name(&nonce), &mut attributes)
+        let pipe = identity
+            .listen(&pipe_name(&nonce))
             .map_err(|_| unavailable())?;
-        let publication = PublishedEndpoint::publish(&directory, nonce, sid, &attributes)?;
+        let publication = PublishedEndpoint::publish(&directory, nonce, &identity)?;
         let (commands, receive) = mpsc::channel(1);
         let listener = runtime.spawn(serve(pipe, commands));
         Ok((
@@ -191,43 +174,6 @@ impl DisplayShareControl {
     pub(super) fn store_mut(&mut self) -> &mut DisplayShareStore {
         &mut self.owner
     }
-}
-
-// Private panel bootstrap shares the same SID-restricted kernel ACL as the
-// public control pipe. It has no published endpoint or public commands.
-pub(super) fn private_panel_listener(name: &str) -> io::Result<NamedPipeServer> {
-    let sid = current_user_sid()?;
-    let descriptor = UserOnlyDescriptor::new(&sid)?;
-    create_same_user_pipe(name, &mut descriptor.attributes())
-}
-
-fn create_same_user_pipe(
-    name: &str,
-    attributes: &mut SECURITY_ATTRIBUTES,
-) -> io::Result<NamedPipeServer> {
-    // The descriptor and non-inheritable SECURITY_ATTRIBUTES live through
-    // creation. Tokio registers the resulting overlapped handle with IOCP.
-    unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
-            .reject_remote_clients(true)
-            .in_buffer_size(1024)
-            .out_buffer_size(1024)
-            .create_with_security_attributes_raw(
-                name,
-                (attributes as *mut SECURITY_ATTRIBUTES).cast(),
-            )
-    }
-}
-
-pub(super) fn private_panel_client(name: &str) -> io::Result<NamedPipeClient> {
-    let sid = current_user_sid()?;
-    let pipe = ClientOptions::new()
-        .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(name)?;
-    check_same_user_owner(HANDLE(pipe.as_raw_handle()), &sid)?;
-    Ok(pipe)
 }
 
 impl Drop for DisplayShareControl {
@@ -314,17 +260,13 @@ pub(super) async fn request(directory: &Path, command: Command) -> io::Result<Re
     let directory = checked_directory(directory)?;
     let sid = current_user_sid()?;
     let nonce = read_endpoint(&directory.join(ENDPOINT_NAME), &sid)?;
-    let mut pipe = ClientOptions::new()
-        .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(pipe_name(&nonce))
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) {
-                io::Error::new(io::ErrorKind::WouldBlock, "Freely display control is busy.")
-            } else {
-                unavailable()
-            }
-        })?;
-    check_same_user_owner(HANDLE(pipe.as_raw_handle()), &sid)?;
+    let mut pipe = private_pipe::connect_for_owner(&pipe_name(&nonce), &sid).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) {
+            io::Error::new(io::ErrorKind::WouldBlock, "Freely display control is busy.")
+        } else {
+            unavailable()
+        }
+    })?;
     tokio::time::timeout(command.exchange_timeout(), async {
         pipe.write_all(&command.frame())
             .await
@@ -354,12 +296,7 @@ struct PublishedEndpoint {
 }
 
 impl PublishedEndpoint {
-    fn publish(
-        directory: &Path,
-        nonce: String,
-        sid: String,
-        attributes: &SECURITY_ATTRIBUTES,
-    ) -> io::Result<Self> {
+    fn publish(directory: &Path, nonce: String, identity: &PipeOwner) -> io::Result<Self> {
         let path = directory.join(ENDPOINT_NAME);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if !regular_local_file(&metadata) => return Err(unavailable()),
@@ -367,23 +304,7 @@ impl PublishedEndpoint {
             _ => {}
         }
         let staging = directory.join(format!(".{ENDPOINT_NAME}-{nonce}.tmp"));
-        let wide = wide_path(&staging)?;
-        // CREATE_NEW rejects an existing object. The ACL is installed before the
-        // token is written so inheritance never opens a visibility window.
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_MODE(0),
-                Some(attributes),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        }
-        .map_err(|_| unavailable())?;
-        // CreateFileW returned an owned, non-inheritable handle.
-        let mut file = unsafe { fs::File::from_raw_handle(handle.0) };
+        let mut file = identity.create_endpoint(&staging)?;
         let written = file
             .write_all(nonce.as_bytes())
             .and_then(|()| file.sync_all());
@@ -392,7 +313,11 @@ impl PublishedEndpoint {
             let _ = fs::remove_file(staging);
             return Err(unavailable());
         }
-        Ok(Self { path, nonce, sid })
+        Ok(Self {
+            path,
+            nonce,
+            sid: identity.sid().to_owned(),
+        })
     }
 }
 
@@ -460,154 +385,8 @@ fn read_endpoint(path: &Path, sid: &str) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| unavailable())
 }
 
-pub(super) fn valid_nonce(bytes: &[u8]) -> bool {
-    bytes.len() == NONCE_HEX_LEN
-        && bytes
-            .iter()
-            .all(|&value| value.is_ascii_digit() || matches!(value, b'a'..=b'f'))
-}
-
 fn pipe_name(nonce: &str) -> String {
     format!("{PIPE_NAME_PREFIX}{nonce}")
-}
-
-pub(super) fn random_nonce() -> io::Result<String> {
-    let mut entropy = [0_u8; NONCE_HEX_LEN / 2];
-    // The system provider fills exactly the live byte buffer.
-    let status = unsafe { BCryptGenRandom(None, &mut entropy, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    if status.0 < 0 {
-        return Err(unavailable());
-    }
-    let mut nonce = String::with_capacity(NONCE_HEX_LEN);
-    for byte in entropy {
-        write!(nonce, "{byte:02x}").map_err(|_| unavailable())?;
-    }
-    Ok(nonce)
-}
-
-fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
-    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    if wide.contains(&0) {
-        return Err(unavailable());
-    }
-    wide.push(0);
-    Ok(wide)
-}
-
-fn check_same_user_owner(handle: HANDLE, current_sid: &str) -> io::Result<()> {
-    let mut owner = PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // The live file or pipe handle includes READ_CONTROL via GENERIC_READ.
-    // The returned owner SID is valid while its descriptor is retained.
-    let result = unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            Some(&mut descriptor),
-        )
-    };
-    if result != ERROR_SUCCESS {
-        return Err(unavailable());
-    }
-    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
-    if sid_string(owner)? == current_sid {
-        Ok(())
-    } else {
-        Err(unavailable())
-    }
-}
-
-fn current_user_sid() -> io::Result<String> {
-    let mut token = HANDLE::default();
-    // OpenProcessToken initializes an owned token handle for this process.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-        .map_err(|_| unavailable())?;
-    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
-    const SID_WORDS: usize =
-        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
-    let mut buffer = [0_usize; SID_WORDS];
-    let mut size = 0;
-    // The aligned stack buffer fits the token user struct and maximum native SID.
-    unsafe {
-        GetTokenInformation(
-            HANDLE(token.as_raw_handle()),
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            size_of::<[usize; SID_WORDS]>() as u32,
-            &mut size,
-        )
-    }
-    .map_err(|_| unavailable())?;
-    if size < size_of::<TOKEN_USER>() as u32 {
-        return Err(unavailable());
-    }
-    // On success, TOKEN_USER and its SID remain live in the same buffer.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    sid_string(user.User.Sid)
-}
-
-fn sid_string(value: PSID) -> io::Result<String> {
-    if value.is_invalid() {
-        return Err(unavailable());
-    }
-    let mut sid = PWSTR::null();
-    unsafe { ConvertSidToStringSidW(value, &mut sid) }.map_err(|_| unavailable())?;
-    let _allocation = LocalAllocation(HLOCAL(sid.0.cast()));
-    // Win32 returned a null-terminated owned string.
-    unsafe { sid.to_string() }.map_err(|_| unavailable())
-}
-
-struct UserOnlyDescriptor {
-    allocation: LocalAllocation,
-}
-
-impl UserOnlyDescriptor {
-    fn new(sid: &str) -> io::Result<Self> {
-        let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})");
-        let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SDDL contains only the current Windows token's own SID.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(wide.as_ptr()),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-        }
-        .map_err(|_| unavailable())?;
-        Ok(Self {
-            allocation: LocalAllocation(HLOCAL(descriptor.0)),
-        })
-    }
-
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.allocation.address(),
-            ..Default::default()
-        }
-    }
-}
-
-struct LocalAllocation(HLOCAL);
-
-impl LocalAllocation {
-    fn address(&self) -> *mut std::ffi::c_void {
-        self.0 .0
-    }
-}
-
-impl Drop for LocalAllocation {
-    fn drop(&mut self) {
-        // SID strings and security descriptors use LocalAlloc ownership.
-        unsafe { LocalFree(Some(self.0)) };
-    }
 }
 
 fn unavailable() -> io::Error {
@@ -630,23 +409,16 @@ mod tests {
 
     #[test]
     fn frames_are_closed_to_one_version_and_known_commands() {
-        for command in [
-            Command::Status,
-            Command::Unlock,
-            Command::Show,
-            Command::HiddenIdleStatus,
+        for (command, bytes) in [
+            (Command::Status, *b"FDS\x01\x01"),
+            (Command::Unlock, *b"FDS\x01\x02"),
+            (Command::Show, *b"FDS\x01\x03"),
+            (Command::HiddenIdleStatus, *b"FDS\x01\x04"),
         ] {
-            assert_eq!(Command::from_frame(command.frame()).unwrap(), command);
+            assert_eq!(command.frame(), bytes);
+            assert_eq!(Command::from_frame(bytes).unwrap(), command);
         }
         assert!(Command::from_frame(*b"FDS\x02\x03").is_err());
         assert!(Command::from_frame(*b"FDS\x01\x05").is_err());
-    }
-
-    #[test]
-    fn endpoint_file_cannot_supply_a_pipe_path_or_alternate_namespace() {
-        assert!(valid_nonce(b"0123456789abcdef0123456789abcdef"));
-        assert!(!valid_nonce(b"0123456789ABCDEF0123456789ABCDEF"));
-        assert!(!valid_nonce(b"0123456789abcdef0123456789abcde\\"));
-        assert!(!valid_nonce(b"0123456789abcdef0123456789abcdef\n"));
     }
 }

@@ -23,6 +23,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
 
+# ValidateSet accepts mixed case. The published receipt names are lowercase.
+$Architecture = $Architecture.ToLowerInvariant()
 $signed = $PSCmdlet.ParameterSetName -eq 'Signed'
 if ($signed) {
     Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')

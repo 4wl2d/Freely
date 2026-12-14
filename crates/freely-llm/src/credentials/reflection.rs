@@ -8,6 +8,13 @@ pub(crate) struct CredentialFilter<'a> {
     pending: String,
 }
 
+impl Drop for CredentialFilter<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.pending.zeroize();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ReflectedCredential;
 

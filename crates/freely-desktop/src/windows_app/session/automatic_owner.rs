@@ -8,12 +8,13 @@ use super::revocation::RevocationEvent;
 use anyhow::{ensure, Result};
 use freely_app::CapturedVisualFrame;
 use freely_core::{GenerationId, VisualSnapshotId};
-use freely_desktop::scene_trace::clock_ns;
+use freely_desktop::clock::now_ns as clock_ns;
 use freely_desktop::windows_screen_context::{
-    automatic::AutomaticCaptureRequest, ReviewedAutomaticScope, ScreenContextError,
+    automatic::AutomaticCaptureRequest, limits::CAPTURE_WAIT, ReviewedAutomaticScope,
+    ScreenContextError,
 };
 use freely_llm::ImageAdmission;
-use freely_platform_win::screen_capture::{ScreenCaptureError, ScreenSourceClosedSubscription};
+use freely_platform_win::screen_capture::ScreenSourceClosedSubscription;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
 const MAX_PENDING_STOPS: usize = 64;
-const MAX_REQUEST_NS: u64 = 3_000_000_000;
+const MAX_REQUEST_NS: u64 = CAPTURE_WAIT.as_nanos() as u64;
 
 struct Grant {
     session: Uuid,
@@ -48,19 +49,11 @@ impl Grant {
     }
 
     fn revoke(&self) {
-        signal_or_end(&self.revoke, &self.end);
+        self.revoke.signal_or_end(&self.end);
     }
 
     fn on_source_failure(&self, error: &ScreenContextError) {
-        if matches!(
-            error,
-            ScreenContextError::Native(
-                ScreenCaptureError::SourceUnavailable
-                    | ScreenCaptureError::SourceResized
-                    | ScreenCaptureError::InvalidCrop
-                    | ScreenCaptureError::AccessDenied
-            )
-        ) {
+        if error.invalidates_source() {
             self.revoke();
         }
     }
@@ -209,7 +202,7 @@ impl AutoOwner {
         let closed = scope.subscribe_closed({
             let revoke = Arc::clone(&revoke);
             let end = end.clone();
-            move || signal_or_end(&revoke, &end)
+            move || revoke.signal_or_end(&end)
         })?;
         let grant = Arc::new(Grant {
             session,
@@ -223,7 +216,11 @@ impl AutoOwner {
         let ready = Credit::new(1).map_err(|_| ScreenContextError::Stale)?;
         let (receipt, received) = oneshot::channel();
         let mut state = self.0.lock();
-        if state.active.is_some() || state.worker.is_some() || !grant.review_is_current() {
+        if end.borrow().is_some()
+            || state.active.is_some()
+            || state.worker.is_some()
+            || !grant.review_is_current()
+        {
             return Err(ScreenContextError::Stale);
         }
         state.active = Some(Active {
@@ -312,13 +309,13 @@ impl AutoOwner {
             Arc::ptr_eq(&worker.grant, &active.grant)
                 && worker.request.identity.generation_id == generation
         }) {
-            signal_or_end(&worker.credit.stop, end);
+            worker.credit.stop.signal_or_end(end);
         } else if let Some((_, credit)) = active
             .uploading
             .as_ref()
             .filter(|(uploading, _)| *uploading == generation)
         {
-            signal_or_end(&credit.stop, end);
+            credit.stop.signal_or_end(end);
         } else if !active.stopped.remember(generation) {
             // The child could still send a demand for any unknown Stop.
             // Revoke the grant rather than forgetting a cancellation.
@@ -352,10 +349,10 @@ impl AutoOwner {
             return Ok(());
         };
         if let Some((_, uploading)) = active.uploading.take() {
-            signal_or_end(&uploading.stop, &active.grant.end);
+            uploading.stop.signal_or_end(&active.grant.end);
         }
         if active.stopped.consume(request.identity.generation_id) {
-            signal_or_end(&credit.stop, &active.grant.end);
+            credit.stop.signal_or_end(&active.grant.end);
         }
         let worker = Arc::new(Worker {
             request,
@@ -488,12 +485,6 @@ fn retire_active(state: &mut State) {
     }
 }
 
-fn signal_or_end(event: &RevocationEvent, end: &watch::Sender<Option<Instant>>) {
-    if event.signal().is_err() {
-        end.send_replace(Some(Instant::now()));
-    }
-}
-
 fn request_is_current(request: AutomaticCaptureRequest) -> bool {
     request.consent_revision != 0
         && request
@@ -501,6 +492,37 @@ fn request_is_current(request: AutomaticCaptureRequest) -> bool {
             .checked_sub(request.requested_at)
             .is_some_and(|window| window != 0 && window <= MAX_REQUEST_NS)
         && clock_ns().is_some_and(|now| (request.requested_at..request.deadline).contains(&now))
+}
+
+async fn produce(worker: Arc<Worker>, completions: mpsc::Sender<OwnerAutoResult>) {
+    let admitted: ImageAdmission = Arc::new({
+        let worker = Arc::clone(&worker);
+        move || {
+            worker.grant.is_available()
+                && worker.credit.admitted()
+                && request_is_current(worker.request)
+        }
+    });
+    let frame = if admitted() {
+        match worker.grant.scope.capture(admitted).await {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                worker.grant.on_source_failure(&error);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if completions
+        .try_send(OwnerAutoResult {
+            request: worker.request,
+            frame,
+        })
+        .is_err()
+    {
+        worker.grant.revoke();
+    }
 }
 
 #[cfg(test)]
@@ -562,36 +584,5 @@ mod tests {
         finish.send(()).unwrap();
         assert!(!drain.await.unwrap());
         assert!(matches!(*join.lock().await, Join::Finished(true)));
-    }
-}
-
-async fn produce(worker: Arc<Worker>, completions: mpsc::Sender<OwnerAutoResult>) {
-    let admitted: ImageAdmission = Arc::new({
-        let worker = Arc::clone(&worker);
-        move || {
-            worker.grant.is_available()
-                && worker.credit.admitted()
-                && request_is_current(worker.request)
-        }
-    });
-    let frame = if admitted() {
-        match worker.grant.scope.capture(admitted).await {
-            Ok(capture) => Some(capture),
-            Err(error) => {
-                worker.grant.on_source_failure(&error);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if completions
-        .try_send(OwnerAutoResult {
-            request: worker.request,
-            frame,
-        })
-        .is_err()
-    {
-        worker.grant.revoke();
     }
 }

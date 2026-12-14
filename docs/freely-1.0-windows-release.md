@@ -1,12 +1,14 @@
 # Freely Windows release candidates
 
+For local builds and tests, start with [Windows development](../script/windows/README.md).
+
 Build on a trusted checkout of the candidate revision. Use a native x64 Windows
 host for x64 and a native ARM64 Windows host for ARM64. Carry the approved Git
 commit and tree, Rust toolchain, Windows SDK version, Visual C++ redistribution
 version, and build logs into the release record.
 
-The Windows SDK kit is 10.0.26100.0. Set GPUI_FXC_PATH to the absolute path of
-the kit's fxc.exe before compiling Release. On ARM64 the pinned kit's x64 FXC
+The Windows SDK kit is 10.0.26100.0. For a release build, the [initializer](../script/windows/Initialize-WhisperBuild.ps1)
+sets `GPUI_FXC_PATH` to the kit's `fxc.exe`. On ARM64 the pinned kit's x64 FXC
 can emit the same architecture-independent shader bytecode. The Windows
 package script uses Visual Studio's app-local redistributable CRT files. Use
 files covered by your Visual Studio redistribution terms. Keep the exact CRT
@@ -81,7 +83,7 @@ directory only after writing and checking the SPDX and provenance receipts.
 Its `build` subdirectory holds the transcript, Cargo build events and generated
 binding files. If a build fails, the script reports its staging path for
 diagnosis. Keep the build logs with the
-[signed release set](freely-1.0.0-release.md#build-signed-candidates).
+[signed release set](freely-1.0.0-release.md#build-the-signed-candidate).
 Save the printed source tree, provenance SHA-256 and signer thumbprint in the
 trusted release record separately from the copied package. Supply those values
 to the [installed speech soak](benchmarks.md#windows-onnx-memory-measurement).

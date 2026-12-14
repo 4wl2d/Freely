@@ -1,6 +1,5 @@
 use super::session::Meeting;
 use super::{Desktop, SetupWindow};
-use freely_core::SessionPhase;
 use freely_storage::{
     DesktopSettings, HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutKey, ShortcutModifiers,
 };
@@ -399,23 +398,7 @@ impl SetupWindow {
                         if !is_current(active, &owner, &token) {
                             return false;
                         }
-                        let blocked = this.display_ui_hidden()
-                            || this.actions.is_some()
-                            || this.native_dialog_open()
-                            || active.status.system_paused
-                            || active.cloud_speech_revocation_pending
-                            || this
-                                .display_share
-                                .as_ref()
-                                .is_some_and(|owner| owner.confirming)
-                            || this.hint_shortcut_editor.is_some()
-                            || active.confirm_end
-                            || active.saving
-                            || active.screen_control.blocks_questions()
-                            || !matches!(
-                                active.status.phase,
-                                SessionPhase::Running | SessionPhase::Recovering
-                            )
+                        let blocked = this.answer_target().is_none()
                             || active
                                 .question
                                 .as_ref()

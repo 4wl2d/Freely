@@ -32,7 +32,8 @@ function Get-PeMachine {
 function Assert-FreelyPayload {
     param(
         [Parameter(Mandatory)][string]$Directory,
-        [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture
+        [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
+        [ValidateNotNullOrEmpty()][object[]]$ExpectedFiles
     )
 
     $required = @(
@@ -45,6 +46,7 @@ function Assert-FreelyPayload {
         'Resources/Licenses/Freely-LICENSE.txt'
         'Resources/Licenses/Freely-NOTICE.txt'
         'Resources/Licenses/Freely-THIRD-PARTY-NOTICES.md'
+        'Resources/Licenses/AccessKit-MIT.txt'
         'Resources/Licenses/ONNX-Runtime-LICENSE.txt'
         'Resources/Licenses/ONNX-Runtime-ThirdPartyNotices.txt'
         'Resources/Licenses/Parakeet-TDT-v3-NOTICE.txt'
@@ -71,6 +73,17 @@ function Assert-FreelyPayload {
             throw ('Expected {0} PE machine for {1}, got 0x{2:X4}' -f $Architecture, $file.FullName, $machine)
         }
         Write-Host "Verified $Architecture PE: $($file.Name)"
+    }
+
+    # Before packaging we only have the staged payload. On an installed copy,
+    # compare the complete file set and hashes with the candidate's inventory.
+    if ($PSBoundParameters.ContainsKey('ExpectedFiles')) {
+        $actual = @(Get-FreelyPayloadInventory -Directory $Directory)
+        $differences = Compare-Object $ExpectedFiles $actual -Property path, sha256 -CaseSensitive
+        if ($differences) {
+            $differences | Format-Table | Out-String | Write-Host
+            throw 'Installed files did not match the packaged inventory'
+        }
     }
 }
 

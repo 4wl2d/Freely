@@ -15,6 +15,14 @@ pub struct AnswerRouteSelection {
 }
 
 impl AnswerRouteSelection {
+    pub fn has_answer_provider(&self) -> bool {
+        self.local_answer.is_some()
+            || self.api_answer.is_some()
+            || self.chatgpt_answer.is_some()
+            || self.grok_build_answer.is_some()
+            || self.custom_answer.is_some()
+    }
+
     pub fn from_settings(settings: &DesktopSettings) -> Self {
         Self {
             local_answer: settings.local_answer.clone(),

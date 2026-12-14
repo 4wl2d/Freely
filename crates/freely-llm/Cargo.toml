@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
-freely-core = { path = "../freely-core" }
 freely-diag = { path = "../freely-diag" }
 freely-storage = { path = "../freely-storage" }
 base64.workspace = true
@@ -24,12 +23,12 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2.workspace = true
 objc2-core-foundation.workspace = true
 objc2-security.workspace = true
 
@@ -40,7 +39,6 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
-zeroize = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

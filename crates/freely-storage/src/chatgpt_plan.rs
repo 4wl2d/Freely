@@ -160,10 +160,7 @@ pub struct ChatGptPlanAnswerSettings {
 
 impl ChatGptPlanAnswerSettings {
     pub(super) fn valid_for(&self, registrations: &ChatGptPlanMetadata) -> bool {
-        registrations.account(self.account_id).is_some()
-            && !self.model_slug.trim().is_empty()
-            && self.model_slug.len() <= 256
-            && !self.model_slug.chars().any(char::is_control)
+        registrations.account(self.account_id).is_some() && crate::valid_model_id(&self.model_slug)
     }
 }
 

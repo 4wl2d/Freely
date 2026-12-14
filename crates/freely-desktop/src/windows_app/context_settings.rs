@@ -103,7 +103,7 @@ impl SetupWindow {
             && self
                 .desktop
                 .as_ref()
-                .is_some_and(|desktop| !desktop.stopping && desktop.meeting.is_none())
+                .is_some_and(|desktop| desktop.is_idle())
             && !self.native_dialog_open()
     }
 
@@ -358,7 +358,7 @@ pub(super) fn render_settings(
     let field = editor.field().map(|field| field.label(russian));
     let message = editor.message(russian);
     style
-        .box_()
+        .card()
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
         .child(style.muted(message).when_some(frame, |row, frame| {
             row.relative().child(frame.marker(
@@ -394,7 +394,7 @@ pub(super) fn render_settings(
                         )
                         .when_some(frame, |button, frame| {
                             button.relative().child(frame.marker(
-                                Target::for_profile(action),
+                                Target::from(action),
                                 label.to_owned(),
                                 None,
                             ))
@@ -409,13 +409,13 @@ pub(super) fn render_settings(
 
 pub(super) fn render(settings: &ContextSettings, style: Style, cx: &Context<SetupWindow>) -> Div {
     if settings.profile.is_some() {
-        return style.box_().child(style.t(
+        return style.card().child(style.t(
             "Editing profiles in Settings",
             "Редактирование профилей в настройках",
         ));
     }
     style
-        .box_()
+        .card()
         .child(
             div()
                 .text_xl()

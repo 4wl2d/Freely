@@ -231,6 +231,31 @@ fn error_projection_and_export_exclude_untrusted_content() {
 
 #[test]
 fn application_errors_keep_stable_classifications() {
+    for (failure, code) in [
+        (
+            ClassifiedFailure::AnswerContextRejected,
+            "answer.context_rejected",
+        ),
+        (
+            ClassifiedFailure::AnswerStreamClosed,
+            "answer.stream_closed",
+        ),
+        (
+            ClassifiedFailure::AnswerBufferOverflow,
+            "answer.buffer_overflow",
+        ),
+        (
+            ClassifiedFailure::XaiContextTooLarge,
+            "xai.context_too_large",
+        ),
+        (ClassifiedFailure::XaiEarlyEof, "xai.early_eof"),
+        (
+            ClassifiedFailure::XaiOutputBufferOverflow,
+            "xai.output_buffer_overflow",
+        ),
+    ] {
+        assert_eq!(DiagnosticValue::failure(failure).as_str(), code);
+    }
     assert_eq!(
         DiagnosticValue::failure(ClassifiedFailure::GrokBuildIncompatibleRuntime).as_str(),
         "grok_build.incompatible_runtime"
@@ -285,4 +310,64 @@ fn filters_match_severity_category_and_full_correlation_id() {
     assert!(event.matches("offline", DiagnosticLevel::Error, ""));
     assert!(!event.matches("", DiagnosticLevel::Debug, "audio"));
     assert!(!event.matches("missing", DiagnosticLevel::Debug, ""));
+}
+
+#[test]
+fn retained_events_and_timing_snapshots_are_independent_of_their_callers() {
+    let recorder = DiagnosticRecorder::new(2, true);
+    let session = Uuid::from_u128(0x1234_abcd);
+    let mut first = recorder
+        .record(
+            DiagnosticName::SessionStarted,
+            DiagnosticLevel::Info,
+            DiagnosticScope {
+                session: Some(session),
+                ..Default::default()
+            },
+            &[(DiagnosticField::QuestionId, DiagnosticValue::id(session))],
+            Some(0.25),
+        )
+        .unwrap();
+    first.fields.clear();
+    recorder.record(
+        DiagnosticName::AudioStarted,
+        DiagnosticLevel::Debug,
+        DiagnosticScope::default(),
+        &[],
+        Some(0.5),
+    );
+    let snapshot = recorder.snapshot();
+    recorder.clear();
+    assert!(recorder.snapshot().events.is_empty());
+    assert_eq!(
+        snapshot.events[0].fields["questionID"],
+        "00000000-0000-0000-0000-00001234ABCD"
+    );
+    assert_eq!(snapshot.events[0].fields["durationSeconds"], "0.25");
+    assert_eq!(snapshot.timings[0].name, DiagnosticName::AudioStarted);
+    assert_eq!(snapshot.timings[1].name, DiagnosticName::SessionStarted);
+    assert_eq!(snapshot.timings[0].maximum, Some(0.5));
+}
+
+#[test]
+fn shrinking_the_retention_limit_keeps_a_bounded_suffix() {
+    let mut recorder = DiagnosticRecorder::new(3, false);
+    let record = |recorder: &DiagnosticRecorder| {
+        recorder.record(
+            DiagnosticName::DebugMarker,
+            DiagnosticLevel::Info,
+            DiagnosticScope::default(),
+            &[],
+            None,
+        )
+    };
+    for _ in 0..3 {
+        record(&recorder);
+    }
+    recorder.capacity = 1;
+    record(&recorder);
+    let snapshot = recorder.snapshot();
+    assert_eq!(snapshot.events.len(), 1);
+    assert_eq!(snapshot.events[0].id, 4);
+    assert_eq!(snapshot.evicted, 3);
 }

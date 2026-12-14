@@ -170,17 +170,13 @@ impl SetupWindow {
         if self.display_ui_hidden() {
             return;
         }
-        let Some(desktop) = self
-            .desktop
-            .as_ref()
-            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
-        else {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.is_idle()) else {
             return;
         };
         let Some(editor) = self
             .answer_setup
             .as_mut()
-            .filter(|editor| editor.source == AnswerSource::Custom && editor.probing.is_none())
+            .filter(|editor| editor.source == AnswerSource::Custom && editor.probing().is_none())
         else {
             return;
         };
@@ -240,7 +236,7 @@ impl SetupWindow {
         }
         if let Some(editor) = self.answer_setup.as_mut().filter(|editor| {
             editor.source == AnswerSource::Custom
-                && editor.probing.is_none()
+                && editor.probing().is_none()
                 && editor.custom_scope.is_some()
                 && editor
                     .models
@@ -257,7 +253,7 @@ impl SetupWindow {
         if let Some(editor) = self
             .answer_setup
             .as_mut()
-            .filter(|editor| editor.probing.is_none())
+            .filter(|editor| editor.probing().is_none())
         {
             editor.custom_model = None;
             cx.notify();
@@ -268,17 +264,13 @@ impl SetupWindow {
         if self.display_ui_hidden() {
             return;
         }
-        let Some(desktop) = self
-            .desktop
-            .as_ref()
-            .filter(|desktop| desktop.meeting.is_none() && !desktop.stopping)
-        else {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.is_idle()) else {
             return;
         };
         let Some(editor) = self
             .answer_setup
             .as_mut()
-            .filter(|editor| editor.source == AnswerSource::Custom && editor.probing.is_none())
+            .filter(|editor| editor.source == AnswerSource::Custom && editor.probing().is_none())
         else {
             return;
         };

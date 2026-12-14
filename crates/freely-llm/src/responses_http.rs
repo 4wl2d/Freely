@@ -1,8 +1,14 @@
+//! OpenAI, xAI and ChatGPT plan transports share the Responses wire format.
+//! The selected protocol maps failures back to the correct user-facing route.
+
+mod stream;
+mod upload;
+
 use crate::chatgpt_subscription::ChatGptPlanError;
-use crate::credentials::{validate_credential, CredentialFilter, CredentialStoring};
+use crate::credentials::SecretString;
+use crate::http::{has_content_type, parse_retry_after};
 use crate::jobs::{RequestJobs, RequestOutput};
 use crate::openai::OpenAiError;
-use crate::sse::{ResponsesStreamDecoder, SseParser};
 use crate::types::{
     LlmError, LlmEvent, LlmEventStream, LlmRequest, SharedRequestBudget, UploadAdmission, XaiError,
 };
@@ -10,13 +16,14 @@ use chrono::{DateTime, Utc};
 use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
 };
-use futures_util::{stream, Stream};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use stream::StreamProgress;
 use tokio::time::{timeout_at, Instant};
+use upload::{check_upload_admission, RequestBody};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponsesProtocol {
@@ -93,7 +100,7 @@ impl<Gate: ResponsesOutputGate> ResponsesOutput<'_, Gate> {
 
 #[derive(Clone)]
 struct ResponsesHttpExecution {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, XaiError>,
     configuration: ResponsesHttpConfiguration,
     budget: Arc<SharedRequestBudget>,
     starts: Arc<Mutex<Vec<Instant>>>,
@@ -101,17 +108,12 @@ struct ResponsesHttpExecution {
     reject_refusals: bool,
 }
 
-struct RequestBody {
-    bytes: Vec<u8>,
-    admission: Option<UploadAdmission>,
-}
-
 impl ResponsesHttp {
-    pub(crate) fn client_and_endpoint(&self) -> (&reqwest::Client, &str) {
-        (
-            &self.execution.client,
+    pub(crate) fn client_and_endpoint(&self) -> Result<(&reqwest::Client, &str), XaiError> {
+        Ok((
+            self.execution.client.as_ref().map_err(Clone::clone)?,
             &self.execution.configuration.endpoint,
-        )
+        ))
     }
 
     pub(crate) fn new(
@@ -127,7 +129,7 @@ impl ResponsesHttp {
         if protocol == ResponsesProtocol::ChatGptPlan {
             builder = builder.no_proxy();
         }
-        let client = builder.build().expect("build rustls http2 client");
+        let client = builder.build().map_err(|_| XaiError::Network);
         Self {
             execution: ResponsesHttpExecution {
                 client,
@@ -156,7 +158,7 @@ impl ResponsesHttp {
         epoch: u64,
         request: &LlmRequest,
         body: Vec<u8>,
-        authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
+        authenticate: impl Future<Output = Result<SecretString, LlmError>> + Send + 'static,
     ) -> Result<LlmEventStream, LlmError> {
         self.stream_until(
             epoch,
@@ -173,28 +175,18 @@ impl ResponsesHttp {
         epoch: u64,
         request: &LlmRequest,
         body: Vec<u8>,
-        authenticate: impl Future<Output = Result<String, LlmError>> + Send + 'static,
+        authenticate: impl Future<Output = Result<SecretString, LlmError>> + Send + 'static,
         authorization_ended: impl Future<Output = ()> + Send + 'static,
         gate: impl ResponsesOutputGate,
     ) -> Result<LlmEventStream, LlmError> {
         let execution = self.execution.clone();
         let detailed = request.detailed;
-        let admission = gate.upload_admission().or_else(|| {
-            request
-                .image
-                .as_ref()
-                .and_then(|image| image.admission())
-                .cloned()
-        });
-        let max_retries = if request.image.is_some() || admission.is_some() {
-            0
-        } else {
-            execution.configuration.max_retries
-        };
-        let body = RequestBody {
-            bytes: body,
-            admission,
-        };
+        let body = RequestBody::new(
+            request,
+            body,
+            gate.upload_admission(),
+            execution.configuration.max_retries,
+        );
         let scope = DiagnosticScope {
             session: request.diagnostic_session_id,
             request: Some(request.diagnostic_request_id),
@@ -214,7 +206,7 @@ impl ResponsesHttp {
                         result = async {
                             let bearer = authenticate.await?;
                             let output = ResponsesOutput { output: &output, gate };
-                            execution.perform(body, &bearer, detailed, max_retries, &scope, &output).await
+                            execution.perform(body, &bearer, detailed, &scope, &output).await
                         } => result,
                     }
                     .map_err(|error| protocol.scope_error(error));
@@ -231,70 +223,6 @@ impl ResponsesHttp {
     }
 }
 
-pub(crate) async fn load_api_key(store: Arc<dyn CredentialStoring>) -> Result<String, XaiError> {
-    let key = tokio::task::spawn_blocking(move || store.load())
-        .await
-        .map_err(|_| XaiError::MissingCredential)?
-        .map_err(|_| XaiError::MissingCredential)?
-        .ok_or(XaiError::MissingCredential)?;
-    validate_credential(&key)
-        .map(str::to_owned)
-        .map_err(|_| XaiError::MissingCredential)
-}
-
-struct StreamProgress<'a> {
-    secret: CredentialFilter<'a>,
-    began: Instant,
-    last_activity: Instant,
-    has_first_output: bool,
-    emitted_text: bool,
-}
-
-impl<'a> StreamProgress<'a> {
-    fn new(credential: &'a str) -> Self {
-        let now = Instant::now();
-        Self {
-            secret: CredentialFilter::new(credential),
-            began: now,
-            last_activity: now,
-            has_first_output: false,
-            emitted_text: false,
-        }
-    }
-
-    fn activity(&mut self) {
-        self.last_activity = Instant::now();
-    }
-
-    fn text(&mut self, text: &str) {
-        self.emitted_text = true;
-        if !text.trim().is_empty() {
-            self.has_first_output = true;
-        }
-    }
-
-    fn watchdog(
-        &self,
-        deadline: Instant,
-        config: &ResponsesHttpConfiguration,
-    ) -> (Instant, XaiError) {
-        let mut result = (deadline, XaiError::DeadlineExceeded);
-        if let Some(inactive) = self.last_activity.checked_add(config.inactivity_timeout) {
-            if inactive < result.0 {
-                result = (inactive, XaiError::InactivityTimeout);
-            }
-        }
-        if !self.has_first_output {
-            if let Some(first) = self.began.checked_add(config.first_output_timeout) {
-                if first < result.0 {
-                    result = (first, XaiError::FirstOutputTimeout);
-                }
-            }
-        }
-        result
-    }
-}
-
 pub(crate) fn http_error(status: u16, retry_after: Option<&str>, now: DateTime<Utc>) -> XaiError {
     match status {
         401 | 403 => XaiError::Unauthorized { status },
@@ -304,21 +232,6 @@ pub(crate) fn http_error(status: u16, retry_after: Option<&str>, now: DateTime<U
         500..=599 => XaiError::Server { status },
         _ => XaiError::Rejected { status },
     }
-}
-
-pub(crate) fn parse_retry_after(value: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
-    let value = value?.trim();
-    if let Ok(secs) = value.parse::<f64>() {
-        if secs.is_finite() && secs >= 0.0 {
-            return Some(secs.min(86_400.0));
-        }
-        return None;
-    }
-    let parsed = DateTime::parse_from_rfc2822(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))?;
-    let diff = (parsed - now).num_milliseconds() as f64 / 1000.0;
-    Some(diff.clamp(0.0, 86_400.0))
 }
 
 pub(crate) fn is_retryable(error: &XaiError) -> bool {
@@ -350,43 +263,27 @@ fn redact_reqwest(err: reqwest::Error) -> XaiError {
     }
 }
 
-const UPLOAD_CHUNK_BYTES: usize = 16 * 1024;
-
-fn gated_upload_chunks(
-    body: Vec<u8>,
-    admission: UploadAdmission,
-) -> impl Stream<Item = Result<Vec<u8>, LlmError>> + Send + 'static {
-    let mut offset: usize = 0;
-    // Reqwest may poll the request body independently of the generation task.
-    stream::iter(std::iter::from_fn(move || {
-        if offset == body.len() {
-            return None;
-        }
-        let end = offset.saturating_add(UPLOAD_CHUNK_BYTES).min(body.len());
-        let chunk = admission().then(|| body[offset..end].to_vec());
-        if let Some(chunk) = chunk.filter(|_| admission()) {
-            offset = end;
-            return Some(Ok(chunk));
-        }
-        offset = body.len();
-        Some(Err(LlmError::Cancelled))
-    }))
-}
-
-fn check_upload_admission(admission: Option<&UploadAdmission>) -> Result<(), LlmError> {
-    if admission.is_some_and(|admission| !admission()) {
-        return Err(LlmError::Cancelled);
-    }
-    Ok(())
-}
-
 impl ResponsesHttpExecution {
+    fn admit_attempt(&self, deadline: Instant) -> Result<(), XaiError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(XaiError::DeadlineExceeded);
+        }
+        let mut starts = self.starts.lock();
+        starts.retain(|time| now.saturating_duration_since(*time) < Duration::from_secs(60));
+        if starts.len() >= self.configuration.request_starts_per_minute {
+            return Err(XaiError::LocalRateLimited);
+        }
+        self.budget.acquire()?;
+        starts.push(now);
+        Ok(())
+    }
+
     async fn perform(
         &self,
         body: RequestBody,
         credential: &str,
         detailed: bool,
-        max_retries: usize,
         scope: &DiagnosticScope,
         output: &ResponsesOutput<'_, impl ResponsesOutputGate>,
     ) -> Result<(), LlmError> {
@@ -399,48 +296,24 @@ impl ResponsesHttpExecution {
         let deadline = Instant::now()
             .checked_add(limit)
             .ok_or(XaiError::InvalidConfiguration)?;
-        let RequestBody { bytes, admission } = body;
-        let admission: Option<UploadAdmission> = admission.map(|admission| {
-            let request_output = RequestOutput::clone(output.output);
-            Arc::new(move || admission() && request_output.check_cancelled().is_ok())
-                as UploadAdmission
-        });
         let template = self
             .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .post(&config.endpoint)
             .bearer_auth(credential)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .header("Cache-Control", "no-store");
-        let mut template = Some(match &admission {
-            Some(admission) => template
-                .header(reqwest::header::CONTENT_LENGTH, bytes.len().to_string())
-                .body(reqwest::Body::wrap_stream(gated_upload_chunks(
-                    bytes,
-                    Arc::clone(admission),
-                ))),
-            None => template.body(bytes),
-        });
+        let max_retries = body.max_retries;
+        let (template, admission) = body.attach(template, output.output);
+        let mut template = Some(template);
 
         for attempt in 0..=max_retries {
             output.check_cancelled()?;
             check_upload_admission(admission.as_ref())?;
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(XaiError::DeadlineExceeded.into());
-            }
-            {
-                let mut starts = self.starts.lock();
-                starts
-                    .retain(|time| now.saturating_duration_since(*time) < Duration::from_secs(60));
-                if starts.len() >= config.request_starts_per_minute {
-                    return Err(XaiError::LocalRateLimited.into());
-                }
-                self.budget.acquire()?;
-                starts.push(now);
-            }
-
-            let mut progress = StreamProgress::new(credential);
+            self.admit_attempt(deadline)?;
+            let mut progress = StreamProgress::new(credential, self.reject_refusals);
             freely_diag::record(
                 DiagnosticName::RequestStarted,
                 DiagnosticLevel::Info,
@@ -449,7 +322,7 @@ impl ResponsesHttpExecution {
                 None,
             );
 
-            let request = if admission.is_some() {
+            let request = if attempt == max_retries {
                 template.take()
             } else {
                 template
@@ -475,7 +348,7 @@ impl ResponsesHttpExecution {
             if let XaiError::RateLimited { retry_after } = err {
                 self.budget.backoff(retry_after.unwrap_or(2.0));
             }
-            if progress.emitted_text || attempt == max_retries || !is_retryable(&err) {
+            if progress.emitted_text() || attempt == max_retries || !is_retryable(&err) {
                 return Err(err.into());
             }
             let jitter: f64 = rand::rng().random_range(0.8..=1.2);
@@ -545,13 +418,7 @@ impl ResponsesHttpExecution {
                 .and_then(|value| value.to_str().ok());
             return Err(http_error(status, retry_after, Utc::now()).into());
         }
-        let valid_content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
-        if !valid_content_type {
+        if !has_content_type(&response, "text/event-stream") {
             return Err(XaiError::MalformedStream.into());
         }
         if self.protocol == ResponsesProtocol::Xai {
@@ -569,10 +436,6 @@ impl ResponsesHttpExecution {
             })?;
         }
 
-        let mut parser = SseParser::default();
-        let mut decoder = ResponsesStreamDecoder::with_refusal_rejection(self.reject_refusals);
-        let mut total_bytes = 0;
-        let mut answer_bytes = 0;
         loop {
             let (limit, timeout) = progress.watchdog(deadline, config);
             let chunk = timeout_at(limit, response.chunk()).await;
@@ -580,41 +443,14 @@ impl ResponsesHttpExecution {
                 check_upload_admission(admission)?;
             }
             let chunk = chunk.map_err(|_| timeout)?.map_err(redact_reqwest)?;
-            let Some(chunk) = chunk else { break };
+            let Some(chunk) = chunk else {
+                return progress.early_eof();
+            };
             output.check_cancelled()?;
-            for byte in chunk {
-                total_bytes += 1;
-                if total_bytes > 4 * 1_024 * 1_024 {
-                    return Err(XaiError::MalformedStream.into());
-                }
-                let event = parser.append_byte(byte)?;
-                if matches!(byte, b'\n' | b'\r') {
-                    progress.activity();
-                }
-                if let Some(event) = event {
-                    let events = decoder.decode(&event)?;
-                    for decoded in progress
-                        .secret
-                        .filter(events)
-                        .map_err(|_| XaiError::MalformedStream)?
-                    {
-                        if let LlmEvent::TextDelta(text) = &decoded {
-                            answer_bytes += text.len();
-                            if answer_bytes > 128 * 1_024 {
-                                return Err(XaiError::OutputBufferOverflow.into());
-                            }
-                            progress.text(text);
-                        }
-                        output.emit(decoded)?;
-                    }
-                    if decoder.is_terminal() {
-                        return Ok(());
-                    }
-                }
+            if progress.consume(chunk, output)? {
+                return Ok(());
             }
         }
-        parser.finish()?;
-        Err(XaiError::EarlyEof.into())
     }
 
     fn record_result(
@@ -650,104 +486,5 @@ impl ResponsesHttpExecution {
             &fields,
             Some(elapsed.as_secs_f64()),
         );
-    }
-}
-
-#[cfg(test)]
-mod upload_tests {
-    use super::*;
-    use futures_util::StreamExt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::net::TcpListener;
-    use tokio::sync::oneshot;
-    use tokio::time::timeout;
-
-    #[derive(Clone)]
-    struct TextUpload(UploadAdmission);
-
-    impl ResponsesOutputGate for TextUpload {
-        fn upload_admission(&self) -> Option<UploadAdmission> {
-            Some(Arc::clone(&self.0))
-        }
-
-        fn emit(&self, output: &RequestOutput, event: LlmEvent) -> Result<(), LlmError> {
-            output.emit(event)
-        }
-
-        fn report_failure(&self, output: &RequestOutput, error: LlmError) {
-            output.report_failure(error);
-        }
-    }
-
-    #[tokio::test]
-    async fn text_revoked_after_enqueue_does_not_open_a_provider_socket() {
-        timeout(Duration::from_secs(3), async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let http = ResponsesHttp::new(
-                ResponsesHttpConfiguration {
-                    endpoint: format!("http://{}/fixture", listener.local_addr().unwrap()),
-                    first_output_timeout: Duration::from_secs(1),
-                    inactivity_timeout: Duration::from_secs(1),
-                    normal_deadline: Duration::from_secs(1),
-                    detailed_deadline: Duration::from_secs(1),
-                    max_retries: 0,
-                    request_starts_per_minute: 12,
-                },
-                Arc::default(),
-                ResponsesProtocol::ChatGptPlan,
-            );
-            let admitted = Arc::new(AtomicBool::new(true));
-            let upload = Arc::clone(&admitted);
-            let (started, started_receipt) = oneshot::channel();
-            let (release, authorized) = oneshot::channel();
-            let mut events = http
-                .stream_until(
-                    http.admission_epoch().unwrap(),
-                    &LlmRequest::new("fixture instructions", "fixture context", 10, "fixture"),
-                    b"{\"input\":\"fixture prompt\"}".to_vec(),
-                    async move {
-                        started.send(()).unwrap();
-                        authorized.await.unwrap();
-                        Ok("fixture-bearer".to_owned())
-                    },
-                    std::future::pending(),
-                    TextUpload(Arc::new(move || upload.load(Ordering::Acquire))),
-                )
-                .unwrap();
-            started_receipt.await.unwrap();
-            admitted.store(false, Ordering::Release);
-            release.send(()).unwrap();
-            assert_eq!(events.recv().await, Some(Err(LlmError::Cancelled)));
-            assert!(timeout(Duration::ZERO, listener.accept()).await.is_err());
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn upload_aborts_if_revoked_during_chunk_copy() {
-        let checks = AtomicUsize::new(0);
-        let upload = gated_upload_chunks(
-            vec![7; UPLOAD_CHUNK_BYTES + 1],
-            Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) < 3),
-        );
-        tokio::pin!(upload);
-        assert_eq!(upload.next().await, Some(Ok(vec![7; UPLOAD_CHUNK_BYTES])),);
-        assert_eq!(upload.next().await, Some(Err(LlmError::Cancelled)));
-        assert!(upload.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn admitted_upload_preserves_the_exact_body() {
-        let mut body = vec![7; UPLOAD_CHUNK_BYTES];
-        body.extend_from_slice(&[8, 9]);
-        let upload = gated_upload_chunks(body.clone(), Arc::new(|| true));
-        let chunks: Vec<_> = upload.collect().await;
-        let streamed = chunks
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-            .concat();
-        assert_eq!(streamed, body);
     }
 }

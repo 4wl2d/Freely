@@ -1,5 +1,5 @@
 use super::{DeepgramRecognizer, DeepgramRegion};
-use freely_audio::{monotonic_uptime_seconds, AudioIngress, SourcePipeline};
+use crate::test_support::{within, Fixture};
 use freely_core::{
     AudioSource, DiscontinuityCause, SourceEpoch, TranscriptEvent, TranscriptFinality,
 };
@@ -8,16 +8,14 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    future::Future,
     net::{Ipv4Addr, SocketAddr},
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
+    sync::oneshot,
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -38,17 +36,8 @@ const CAPTURE_OFFSET: f64 = 0.15;
 const FRAME_DURATION: f64 = 0.02;
 const FRAME_SIZE: usize = 320;
 const CLOCK_TOLERANCE: f64 = 1e-6;
-const TEST_DEADLINE: Duration = Duration::from_secs(5);
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 const SOURCE_EPOCH: SourceEpoch = SourceEpoch::new(7);
-
-struct Fixture {
-    pipeline: Arc<SourcePipeline>,
-    audio: Arc<AudioIngress>,
-    origin: f64,
-    events: mpsc::UnboundedReceiver<TranscriptEvent>,
-    worker: JoinHandle<()>,
-}
 
 fn fixture_recognizer(server: SocketAddr) -> DeepgramRecognizer {
     let mut recognizer = DeepgramRecognizer::new(
@@ -63,35 +52,7 @@ fn fixture_recognizer(server: SocketAddr) -> DeepgramRecognizer {
 }
 
 fn start_client(server: SocketAddr) -> Fixture {
-    let recognizer = fixture_recognizer(server);
-    let audio = Arc::new(AudioIngress::default());
-    let origin = monotonic_uptime_seconds() - 0.5;
-    let pipeline = Arc::new(SourcePipeline::new_streaming(
-        AudioSource::SystemAudio,
-        SOURCE_EPOCH,
-        audio.clone(),
-        Arc::new(recognizer),
-        origin,
-        None,
-    ));
-    let (send, events) = mpsc::unbounded_channel();
-    let running = pipeline.clone();
-    let worker = tokio::spawn(async move {
-        running.run(|event| send.send(event).unwrap()).await;
-    });
-    Fixture {
-        pipeline,
-        audio,
-        origin,
-        events,
-        worker,
-    }
-}
-
-async fn within<T>(future: impl Future<Output = T>) -> T {
-    timeout(TEST_DEADLINE, future)
-        .await
-        .expect("local WebSocket fixture stalled")
+    Fixture::start(fixture_recognizer(server), SOURCE_EPOCH)
 }
 
 async fn accept_listen(listener: TcpListener) -> WebSocketStream<TcpStream> {
@@ -147,6 +108,27 @@ fn results(transcript: &str, finality: bool) -> Message {
         .to_string()
         .into(),
     )
+}
+
+#[tokio::test]
+async fn a_frame_crossing_session_zero_sends_only_the_in_session_samples() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = start_client(listener.local_addr().unwrap());
+    let mut frame = [-0.5; 1_000];
+    frame[500..].fill(0.25);
+    client
+        .audio
+        .offer(&frame, 16_000.0, client.origin - 1.0 / 32.0);
+
+    let mut ws = accept_listen(listener).await;
+    let Message::Binary(bytes) = within(ws.next()).await.unwrap().unwrap() else {
+        panic!("expected captured PCM");
+    };
+    assert_eq!(bytes.len(), 500 * 2);
+    assert_eq!(bytes.as_ref(), 8192_i16.to_le_bytes().repeat(500));
+    client.pipeline.stop();
+    within(client.worker).await.unwrap();
+    assert!(client.pipeline.snapshot().cloud_failure.is_none());
 }
 
 #[tokio::test]

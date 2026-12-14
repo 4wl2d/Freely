@@ -1,8 +1,8 @@
-use crate::credentials::CredentialStoring;
+use crate::credentials::{load_api_key, CredentialStoring};
 use crate::image_probe;
 use crate::request::{valid_inline_image, InputMessage};
 use crate::responses_http::{
-    http_error, load_api_key, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
+    http_error, ResponsesHttp, ResponsesHttpConfiguration, ResponsesProtocol,
 };
 use crate::types::{
     LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
@@ -17,7 +17,6 @@ use thiserror::Error;
 
 const RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const MAX_REQUEST_BYTES: usize = 8 * 1_024 * 1_024;
-const MAX_TEXT_BYTES: usize = 128 * 1_024;
 const MAX_CATALOG_BYTES: usize = 2 * 1_024 * 1_024;
 const MAX_CATALOG_MODELS: usize = 4_096;
 
@@ -33,11 +32,20 @@ pub struct OpenAiConfiguration {
 }
 
 impl OpenAiConfiguration {
+    fn token_budget(&self) -> crate::limits::TokenBudget {
+        crate::limits::TokenBudget::new(
+            self.model_context_limit,
+            self.normal_output_tokens,
+            self.detailed_output_tokens,
+        )
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
+        let limits = crate::OutputTokenLimits::for_api(freely_storage::ApiAnswerProvider::OpenAi);
         Self {
             model: model.into(),
-            normal_output_tokens: 1_024,
-            detailed_output_tokens: 4_096,
+            normal_output_tokens: limits.normal,
+            detailed_output_tokens: limits.detailed,
             model_context_limit: 24_000,
             vision_supported: false,
         }
@@ -172,14 +180,17 @@ impl OpenAiResponsesProvider {
         tokio::time::timeout(Duration::from_secs(10), async {
             let key = load_api_key(self.credentials.clone())
                 .await
+                .map_err(|_| OpenAiError::MissingCredential)?;
+            let (client, responses) = self
+                .transport
+                .client_and_endpoint()
                 .map_err(OpenAiError::from_transport)?;
-            let (client, responses) = self.transport.client_and_endpoint();
             let url = reqwest::Url::parse(responses)
                 .and_then(|url| url.join("/v1/models"))
                 .map_err(|_| OpenAiError::InvalidConfiguration)?;
             let mut response = client
                 .get(url)
-                .bearer_auth(&key)
+                .bearer_auth(key.as_str())
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CACHE_CONTROL, "no-store")
                 .send()
@@ -196,26 +207,13 @@ impl OpenAiResponsesProvider {
                     chrono::Utc::now(),
                 )));
             }
-            let json = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-            if !json
-                || response
-                    .content_length()
-                    .is_some_and(|size| size > MAX_CATALOG_BYTES as u64)
-            {
-                return Err(OpenAiError::MalformedCatalog);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(catalog_transport_error)? {
-                if chunk.len() > MAX_CATALOG_BYTES - body.len() {
-                    return Err(OpenAiError::MalformedCatalog);
-                }
-                body.extend_from_slice(&chunk);
-            }
+            let body = crate::http::json_body(
+                &mut response,
+                MAX_CATALOG_BYTES,
+                OpenAiError::MalformedCatalog,
+                catalog_transport_error,
+            )
+            .await?;
             let models = parse_catalog(&body)?;
             if models.iter().any(|id| id.contains(key.as_str())) {
                 return Err(OpenAiError::MalformedCatalog);
@@ -289,11 +287,7 @@ fn parse_catalog(body: &[u8]) -> Result<Vec<String>, OpenAiError> {
     }
     let mut seen = HashSet::with_capacity(catalog.data.len());
     for model in &catalog.data {
-        if model.id.trim().is_empty()
-            || model.id.len() > 256
-            || model.id.chars().any(char::is_control)
-            || !seen.insert(model.id.as_str())
-        {
+        if !freely_storage::valid_model_id(&model.id) || !seen.insert(model.id.as_str()) {
             return Err(OpenAiError::MalformedCatalog);
         }
     }
@@ -301,6 +295,16 @@ fn parse_catalog(body: &[u8]) -> Result<Vec<String>, OpenAiError> {
 }
 
 impl LlmProviding for OpenAiResponsesProvider {
+    fn input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration.token_budget().input(detailed, 0)
+    }
+
+    fn visual_input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration
+            .token_budget()
+            .input(detailed, crate::limits::IMAGE_TOKENS)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -310,7 +314,7 @@ impl LlmProviding for OpenAiResponsesProvider {
             let body = OpenAiRequest::build(&self.configuration, &request)?;
             let key = load_api_key(self.credentials.clone())
                 .await
-                .map_err(OpenAiError::from_transport)?;
+                .map_err(|_| OpenAiError::MissingCredential)?;
             self.transport
                 .stream(epoch, &request, body, async move { Ok(key) })
         })
@@ -336,25 +340,13 @@ impl OpenAiRequest<'_> {
         configuration: &OpenAiConfiguration,
         request: &LlmRequest,
     ) -> Result<Vec<u8>, OpenAiError> {
-        if configuration.model.is_empty()
-            || configuration.model.len() > 256
-            || configuration.model.chars().any(char::is_control)
+        let budget = configuration.token_budget();
+        if !freely_storage::valid_model_id(&configuration.model)
             || configuration.model_context_limit == 0
-            || !(16..=32_768).contains(&configuration.normal_output_tokens)
-            || !(16..=32_768).contains(&configuration.detailed_output_tokens)
+            || !budget.valid_output(16)
         {
             return Err(OpenAiError::InvalidConfiguration);
         }
-        let max_output_tokens = if request.detailed {
-            configuration.detailed_output_tokens
-        } else {
-            configuration.normal_output_tokens
-        };
-        let text_bytes = request
-            .trusted_instructions
-            .len()
-            .saturating_add(request.selected_context.len());
-        let input_tokens = request.estimated_input_tokens.max(text_bytes.div_ceil(4));
         let image_tokens = match &request.image {
             Some(_) if !configuration.vision_supported => {
                 return Err(OpenAiError::UnconfirmedVision)
@@ -363,21 +355,15 @@ impl OpenAiRequest<'_> {
             Some(image) => image.estimated_tokens,
             None => 0,
         };
-        if text_bytes > MAX_TEXT_BYTES
-            || request.selected_context.trim().is_empty()
-            || request.estimated_input_tokens == 0
-            || input_tokens > 16_000
-            || image_tokens > 8_000
-            || input_tokens + image_tokens + max_output_tokens + 1_024
-                > configuration.model_context_limit
-        {
+        let text_limit = budget.input(request.detailed, image_tokens);
+        if image_tokens > crate::limits::IMAGE_TOKENS || !request.fits_text_budget(text_limit) {
             return Err(OpenAiError::ContextTooLarge);
         }
         let wire = OpenAiRequest {
             model: &configuration.model,
             instructions: &request.trusted_instructions,
             input: [InputMessage::user(request, "auto")],
-            max_output_tokens,
+            max_output_tokens: budget.output(request.detailed),
             store: false,
             stream: true,
         };

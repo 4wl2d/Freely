@@ -1,3 +1,6 @@
+//! Core ML diagnostics need the extended Mach VM counters. The shared
+//! diagnostics crate supplies the resident-only fallback on older systems.
+
 use std::mem::{offset_of, size_of};
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -12,18 +15,9 @@ pub struct ProcessMemorySnapshot {
     pub neural_nofootprint_peak_mib: Option<f64>,
 }
 
-#[repr(C, packed(4))]
-struct MachTaskBasicInfo {
-    virtual_size: u64,
-    resident_size: u64,
-    resident_size_max: u64,
-    user_time: [u32; 2],
-    system_time: [u32; 2],
-    policy: i32,
-    suspend_count: i32,
-}
-
-// mach/task_info.h packs both task info structures on 4-byte boundaries.
+// Xcode's mach/task_info.h packs task_vm_info on 4-byte boundaries.
+// Fields were appended through revision 7. Never read beyond the count
+// returned by the running kernel.
 #[repr(C, packed(4))]
 #[derive(Default)]
 struct TaskVmInfo {
@@ -78,76 +72,93 @@ struct TaskVmInfo {
 }
 
 const TASK_VM_INFO: u32 = 22;
-const MACH_TASK_BASIC_INFO: u32 = 20;
 
-extern "C" {
-    fn mach_task_self() -> u32;
-    fn task_info(
-        target_task: u32,
-        flavor: u32,
-        task_info_out: *mut libc::c_int,
-        task_info_out_cnt: *mut u32,
-    ) -> i32;
+// Use libSystem's function rather than libc's deprecated global wrapper.
+unsafe extern "C" {
+    fn mach_task_self() -> libc::mach_port_t;
 }
 
 pub fn current_process_memory() -> ProcessMemorySnapshot {
     let mut vm = TaskVmInfo::default();
     let mut count = (size_of::<TaskVmInfo>() / size_of::<u32>()) as u32;
-    let kr_vm = unsafe {
-        task_info(
+    // SAFETY: task_info writes at most count natural_t units into our packed
+    // structure. Failed reads expose no counters to the snapshot conversion.
+    let status = unsafe {
+        libc::task_info(
             mach_task_self(),
             TASK_VM_INFO,
-            (&mut vm as *mut TaskVmInfo).cast::<libc::c_int>(),
+            (&mut vm as *mut TaskVmInfo).cast(),
             &mut count,
         )
     };
+    let returned_bytes = if status == libc::KERN_SUCCESS {
+        count as usize * size_of::<u32>()
+    } else {
+        0
+    };
+    snapshot(&vm, returned_bytes)
+}
 
-    let mut resident = if kr_vm == 0 { vm.resident_size } else { 0 };
-    if resident == 0 {
-        let mut basic = MachTaskBasicInfo {
-            virtual_size: 0,
-            resident_size: 0,
-            resident_size_max: 0,
-            user_time: [0, 0],
-            system_time: [0, 0],
-            policy: 0,
-            suspend_count: 0,
-        };
-        let mut bcount = (size_of::<MachTaskBasicInfo>() / size_of::<u32>()) as u32;
-        let kr_basic = unsafe {
-            task_info(
-                mach_task_self(),
-                MACH_TASK_BASIC_INFO,
-                (&mut basic as *mut MachTaskBasicInfo).cast::<libc::c_int>(),
-                &mut bcount,
-            )
-        };
-        if kr_basic == 0 {
-            resident = basic.resident_size;
-        }
-    }
-    let returned_bytes = count as usize * size_of::<u32>();
-    let footprint = if kr_vm == 0
-        && returned_bytes >= offset_of!(TaskVmInfo, phys_footprint) + size_of::<u64>()
+fn snapshot(vm: &TaskVmInfo, returned_bytes: usize) -> ProcessMemorySnapshot {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let resident = if returned_bytes >= offset_of!(TaskVmInfo, resident_size) + size_of::<u64>()
+        && vm.resident_size != 0
     {
+        vm.resident_size
+    } else {
+        freely_diag::resident_memory_bytes().unwrap_or(0)
+    };
+    let footprint = if returned_bytes >= offset_of!(TaskVmInfo, phys_footprint) + size_of::<u64>() {
         vm.phys_footprint
     } else {
         0
     };
-    let neural_nofootprint_peak_mib = (kr_vm == 0
-        && returned_bytes
-            >= offset_of!(TaskVmInfo, ledger_tag_neural_nofootprint_peak) + size_of::<i64>())
-    .then(|| vm.ledger_tag_neural_nofootprint_peak as f64 / (1024.0 * 1024.0));
+
+    let neural_nofootprint_peak_mib = (returned_bytes
+        >= offset_of!(TaskVmInfo, ledger_tag_neural_nofootprint_peak) + size_of::<i64>())
+    .then(|| vm.ledger_tag_neural_nofootprint_peak as f64 / MIB);
     let has_resident_counters =
-        kr_vm == 0 && returned_bytes >= offset_of!(TaskVmInfo, reusable) + size_of::<u64>();
+        returned_bytes >= offset_of!(TaskVmInfo, reusable) + size_of::<u64>();
     ProcessMemorySnapshot {
         resident_bytes: resident,
         phys_footprint_bytes: footprint,
-        resident_mib: resident as f64 / (1024.0 * 1024.0),
-        phys_footprint_mib: footprint as f64 / (1024.0 * 1024.0),
-        internal_mib: has_resident_counters.then(|| vm.internal as f64 / (1024.0 * 1024.0)),
-        external_mib: has_resident_counters.then(|| vm.external as f64 / (1024.0 * 1024.0)),
-        reusable_mib: has_resident_counters.then(|| vm.reusable as f64 / (1024.0 * 1024.0)),
+        resident_mib: resident as f64 / MIB,
+        phys_footprint_mib: footprint as f64 / MIB,
+        internal_mib: has_resident_counters.then(|| vm.internal as f64 / MIB),
+        external_mib: has_resident_counters.then(|| vm.external as f64 / MIB),
+        reusable_mib: has_resident_counters.then(|| vm.reusable as f64 / MIB),
         neural_nofootprint_peak_mib,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_vm_info_does_not_report_missing_fields_as_measurements() {
+        let vm = TaskVmInfo {
+            resident_size: 2 * 1024 * 1024,
+            phys_footprint: 1024 * 1024,
+            ledger_tag_neural_nofootprint_peak: 4 * 1024 * 1024,
+            ..TaskVmInfo::default()
+        };
+        let old = snapshot(&vm, offset_of!(TaskVmInfo, phys_footprint));
+        assert_eq!(old.resident_mib, 2.0);
+        assert_eq!(old.phys_footprint_bytes, 0);
+        assert_eq!(old.neural_nofootprint_peak_mib, None);
+        let full = snapshot(&vm, size_of::<TaskVmInfo>());
+        assert_eq!(full.phys_footprint_mib, 1.0);
+        assert_eq!(full.neural_nofootprint_peak_mib, Some(4.0));
+    }
+
+    #[test]
+    fn failed_vm_query_uses_only_the_basic_resident_counter() {
+        let fallback = snapshot(&TaskVmInfo::default(), 0);
+        assert!(fallback.resident_bytes > 0);
+        assert_eq!(fallback.internal_mib, None);
+        assert_eq!(fallback.external_mib, None);
+        assert_eq!(fallback.reusable_mib, None);
+        assert_eq!(fallback.neural_nofootprint_peak_mib, None);
     }
 }

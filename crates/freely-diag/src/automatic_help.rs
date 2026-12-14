@@ -58,7 +58,7 @@ struct TranscriptTiming {
 impl DiagnosticRecorder {
     /// Extract a single ended session without exporting the general diagnostic ring.
     pub fn automatic_help_trace(&self, session_id: Uuid) -> AutomaticHelpTrace {
-        let state = self.state.lock();
+        let (verbose, events) = self.session_events(session_id);
         let mut trace = AutomaticHelpTrace {
             schema_version: 1,
             session_id,
@@ -67,17 +67,12 @@ impl DiagnosticRecorder {
             session_stop: None,
             automatic_help: Vec::new(),
             answer_timing: Vec::new(),
-            transcript_timing: state.verbose.then_some(Vec::new()),
+            transcript_timing: verbose.then_some(Vec::new()),
         };
         let mut valid = true;
         // Retention is a contiguous suffix. With both boundaries present,
         // no recorded event inside the interval was evicted.
-        let (earlier, later) = state.ring.split_at(state.cursor);
-        for event in later
-            .iter()
-            .chain(earlier)
-            .filter(|event| event.scope.session == Some(session_id))
-        {
+        for event in &events {
             match event.name {
                 DiagnosticName::SessionStarted => {
                     let boundary = capture_boundary(event);
@@ -110,7 +105,6 @@ impl DiagnosticRecorder {
                 _ => {}
             }
         }
-        drop(state);
         trace.trace_complete = valid
             && trace
                 .session_start

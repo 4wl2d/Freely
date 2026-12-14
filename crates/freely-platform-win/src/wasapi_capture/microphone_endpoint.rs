@@ -128,7 +128,7 @@ impl Drop for MicrophoneEndpoint<'_> {
     }
 }
 
-fn endpoint_id(device: &IMMDevice) -> std::result::Result<Vec<u16>, AudioCaptureError> {
+pub(super) fn endpoint_id(device: &IMMDevice) -> std::result::Result<Vec<u16>, AudioCaptureError> {
     let id = unsafe { device.GetId() }.map_err(|_| AudioCaptureError::NoDevice)?;
     if id.is_null() {
         return Err(AudioCaptureError::NoDevice);

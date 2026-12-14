@@ -6,11 +6,12 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import tarfile
 import tempfile
+from pathlib import Path
 
+from corpus_review import encode_json, needs_output, write_output
 
 MANIFEST = Path(__file__).with_name("release-russian-scripted-manifest.json")
 
@@ -125,7 +126,7 @@ def main():
             raise ValueError("Specify --audio-archive and --clips-dir together")
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         cohort = references(manifest, args.metadata.read_bytes())
-        data = (json.dumps(cohort, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        data = encode_json(cohort)
         if hashlib.sha256(data).hexdigest() != manifest["referenceSha256"]:
             raise ValueError("Generated reference differs from the pinned Russian question cohort")
         if args.audio_archive is not None:
@@ -133,12 +134,9 @@ def main():
                 raise ValueError("Choose an output path separate from the Common Voice audio archive")
             if args.output.resolve().is_relative_to(args.clips_dir.resolve()):
                 raise ValueError("Choose a reference output path outside the clips directory")
+            needs_output(args.output, data)
             extract_audio(manifest, cohort, args.audio_archive, args.clips_dir)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=args.output.parent) as directory:
-            temporary = Path(directory) / "references.json"
-            temporary.write_bytes(data)
-            temporary.replace(args.output)
+        write_output(args.output, data)
     except (OSError, ValueError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Wrote {cohort['questionCount']} read questions from {cohort['questionSpeakers']} contributor codes")

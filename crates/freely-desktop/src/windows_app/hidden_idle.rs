@@ -3,7 +3,7 @@
 use super::display_share_control::{self, Command, ControlFailure, HiddenIdleStatus, Status};
 use super::panel_process::{handle, owned, PanelProcess};
 use anyhow::{bail, ensure, Context, Result};
-use freely_desktop::scene_trace::clock_ns;
+use freely_desktop::clock::now_ns as clock_ns;
 use freely_storage::{DesktopSettingsStore, DisplayShareMode, DisplayShareStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};

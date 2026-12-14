@@ -1,4 +1,5 @@
 use super::*;
+use freely_platform_win::wasapi_capture::process_image;
 use std::f64::consts::TAU;
 use std::fs;
 use std::io;
@@ -9,6 +10,10 @@ use tokio::time::{sleep, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, PlaySoundW, SND_ASYNC, SND_FILENAME, SND_FLAGS, SND_LOOP, SND_NODEFAULT,
+};
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
 const SAMPLE_RATE: u32 = 44_100;
@@ -81,7 +86,15 @@ impl Drop for ToneProcess {
     }
 }
 
+// This preflight concerns the test's playback endpoint. It does not create
+// or modify the production capture client.
 fn default_render_check() -> windows::core::Result<bool> {
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let _apartment = ComApartment;

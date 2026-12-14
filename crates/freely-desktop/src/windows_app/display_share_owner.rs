@@ -1,18 +1,19 @@
+//! Display privacy for the authenticated panel. The resident process holds the profile
+//! lease and recovery hotkeys, and forwards commands to the foreground GPUI thread.
+
+mod commands;
+
+pub(super) use commands::{listen, report_reply, without_owner};
+
 use super::display_share::{self, RecoveryAction, RecoveryHotkeys, RevealGuard};
-use super::display_share_control::{
-    Command, ControlFailure, ControlRequest, DisplayShareControl, HiddenIdleStatus, Reason, Reply,
-    Status,
-};
-use super::text_scale;
+use super::display_share_control::HiddenIdleStatus;
 use super::tray::{self, Tray};
 use super::SetupWindow;
-use anyhow::{bail, Result};
 use freely_platform_win::screen_capture::{screen_captures_drained, set_screen_captures_blocked};
-use freely_storage::{DisplayShareMode, DisplayShareState, DisplayShareStore, PreferencesError};
+use freely_storage::{DisplayShareMode, DisplayShareState};
 use gpui::{AsyncApp, Context, WeakEntity, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::cell::{Cell, RefCell};
-use std::io::{self, Write};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,61 +23,22 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 
-pub(super) type SharedControl = Rc<RefCell<DisplayShareControl>>;
-
-pub(super) enum PanelPrivacy {
-    Local(SharedControl),
-    Resident {
-        state: DisplayShareState,
-        shortcuts_available: bool,
-        retired: Rc<Cell<Option<HiddenIdleStatus>>>,
-        owner_connected: Arc<AtomicBool>,
-    },
+pub(super) struct PanelPrivacy {
+    pub(super) state: DisplayShareState,
+    pub(super) shortcuts_available: bool,
+    pub(super) retired: Rc<Cell<Option<HiddenIdleStatus>>>,
+    pub(super) owner_connected: Arc<AtomicBool>,
 }
 
 impl PanelPrivacy {
     fn has_owner_control(&self) -> bool {
-        match self {
-            Self::Local(_) => true,
-            Self::Resident {
-                owner_connected, ..
-            } => owner_connected.load(Ordering::Acquire),
-        }
-    }
-
-    pub(super) fn mode(&self) -> DisplayShareMode {
-        match self {
-            Self::Local(control) => control.borrow().store().mode(),
-            Self::Resident { state, .. } => state.mode(),
-        }
-    }
-
-    fn begin(&mut self) -> Result<bool, PreferencesError> {
-        match self {
-            Self::Local(control) => control.borrow_mut().store_mut().begin(),
-            Self::Resident { state, .. } => state.begin(),
-        }
-    }
-
-    fn unlock(&mut self) -> Result<bool, PreferencesError> {
-        match self {
-            Self::Local(control) => control.borrow_mut().store_mut().unlock(),
-            Self::Resident { state, .. } => state.unlock(),
-        }
-    }
-
-    fn show(&mut self) -> Result<bool, PreferencesError> {
-        match self {
-            Self::Local(control) => control.borrow_mut().store_mut().show(),
-            Self::Resident { state, .. } => state.show(),
-        }
+        self.owner_connected.load(Ordering::Acquire)
     }
 }
 
 pub(super) struct DisplayShareOwner {
     privacy: PanelPrivacy,
     guard: Option<RevealGuard>,
-    shortcuts: Option<RecoveryHotkeys>,
     hwnd: Option<HWND>,
     capture_end_tick: Option<u64>,
     hidden_capture_end_tick: Option<u64>,
@@ -99,19 +61,16 @@ impl DisplayShareOwner {
     pub(super) fn attach(
         window: &Window,
         privacy: PanelPrivacy,
-        shortcuts: Option<RecoveryHotkeys>,
         position_events: mpsc::Sender<super::compact_position::Event>,
     ) -> Self {
-        let blocked =
-            privacy.mode().is_hidden() || matches!(&privacy, PanelPrivacy::Resident { .. });
         let hwnd = hwnd(window);
+        // Only release the reveal guard after the resident process grants visibility.
         let guard =
-            hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, blocked, Some(position_events)).ok());
+            hwnd.and_then(|hwnd| RevealGuard::attach(hwnd, true, Some(position_events)).ok());
         let notice = guard.is_none().then_some(PrivacyNotice::NativeUnavailable);
         Self {
             privacy,
             guard,
-            shortcuts,
             hwnd,
             capture_end_tick: None,
             hidden_capture_end_tick: None,
@@ -125,29 +84,19 @@ impl DisplayShareOwner {
     }
 
     fn mode(&self) -> DisplayShareMode {
-        self.privacy.mode()
+        self.privacy.state.mode()
     }
 
     fn awaits_hidden_idle_ack(&self, generation: u64) -> bool {
         self.mode() == DisplayShareMode::Active
             && self.hide_generation == generation
-            && (self.hidden_capture_end_tick.is_some()
-                || matches!(&self.privacy, PanelPrivacy::Resident { .. }))
+            && self.has_guard()
             && self.hidden_verified_at_ns.is_none()
             && self.tray_withdrawn()
     }
 
     pub(super) fn shortcuts_available(&self) -> bool {
-        match &self.privacy {
-            PanelPrivacy::Local(_) => self
-                .shortcuts
-                .as_ref()
-                .is_some_and(RecoveryHotkeys::is_active),
-            PanelPrivacy::Resident {
-                shortcuts_available,
-                ..
-            } => *shortcuts_available,
-        }
+        self.privacy.shortcuts_available
     }
 
     pub(super) fn enable_bootstrap_visibility(&self) {
@@ -160,11 +109,7 @@ impl DisplayShareOwner {
     }
 
     pub(super) fn attach_tray(&self) -> Option<mpsc::Receiver<tray::Event>> {
-        if matches!(&self.privacy, PanelPrivacy::Resident { .. }) {
-            self.guard.as_ref()?.attach_tray()
-        } else {
-            None
-        }
+        self.guard.as_ref()?.attach_tray()
     }
 
     fn tray(&self) -> Option<Rc<Tray>> {
@@ -187,7 +132,7 @@ impl DisplayShareOwner {
     }
 
     pub(super) fn has_guard(&self) -> bool {
-        self.guard.is_some()
+        self.guard.as_ref().is_some_and(RevealGuard::is_installed)
     }
 
     pub(super) fn set_position_locked(&self, locked: bool) {
@@ -221,10 +166,8 @@ impl DisplayShareOwner {
     }
 
     fn clear_resident_hide_proof(&mut self) {
-        if matches!(&self.privacy, PanelPrivacy::Resident { .. }) {
-            self.hidden_capture_end_tick = None;
-            self.hidden_verified_at_ns = None;
-        }
+        self.hidden_capture_end_tick = None;
+        self.hidden_verified_at_ns = None;
     }
 }
 
@@ -273,7 +216,7 @@ impl SetupWindow {
                 owner.notice = Some(PrivacyNotice::NativeDialogOpen);
             } else if !owner.privacy.has_owner_control() {
                 owner.notice = Some(PrivacyNotice::NativeUnavailable);
-            } else if owner.guard.is_some() {
+            } else if owner.has_guard() {
                 owner.notice = None;
                 owner.confirmation_generation = owner.confirmation_generation.wrapping_add(1);
                 owner.confirming = true;
@@ -314,7 +257,7 @@ impl SetupWindow {
             cx.notify();
             return;
         }
-        let Some(guard) = &owner.guard else {
+        let Some(guard) = owner.guard.as_ref().filter(|guard| guard.is_installed()) else {
             owner.notice = Some(PrivacyNotice::NativeUnavailable);
             cx.notify();
             return;
@@ -324,51 +267,11 @@ impl SetupWindow {
             if !tray.withdrawn() {
                 let confirmation = owner.confirmation_generation;
                 owner.tray_withdrawal = Some(confirmation);
-                // Shell calls and menu cancellation may dispatch native messages.
-                // Finish them before persisting Active, outside the GPUI borrow.
-                cx.spawn(async move |view, cx| {
-                    let current = |view: &SetupWindow| {
-                        view.display_share.as_ref().is_some_and(|owner| {
-                            owner.mode() == DisplayShareMode::Inactive
-                                && owner.confirmation_generation() == Some(confirmation)
-                                && owner.tray_withdrawal == Some(confirmation)
-                                && owner.guard.as_ref().is_some_and(RevealGuard::is_installed)
-                                && owner.tray().is_some_and(|live| Rc::ptr_eq(&live, &tray))
-                        })
-                    };
-                    if !view.update(cx, |view, _| current(view)).unwrap_or(false) {
-                        return;
-                    }
-                    let withdrawn = tray.withdraw();
-                    let _ = view.update(cx, |view, cx| {
-                        if !current(view) {
-                            return;
-                        }
-                        let Some(owner) = &mut view.display_share else {
-                            return;
-                        };
-                        owner.tray_withdrawal = None;
-                        if withdrawn {
-                            view.begin_display_privacy(cx);
-                        } else {
-                            owner.notice = Some(PrivacyNotice::NativeUnavailable);
-                            // This attempt ended without persisting Active. If Explorer
-                            // restarted during the attempt, it can now accept the icon
-                            // again so a later confirmation can delete it normally.
-                            if owner.hwnd.is_some_and(|hwnd| unsafe {
-                                IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
-                            }) {
-                                owner.enable_tray();
-                            }
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
+                withdraw_tray(tray, confirmation, cx);
                 return;
             }
         }
-        match owner.privacy.begin() {
+        match owner.privacy.state.begin() {
             Ok(true) => {}
             Ok(false) => return,
             Err(_) => {
@@ -385,10 +288,17 @@ impl SetupWindow {
         owner.hidden_verified_at_ns = None;
         owner.hide_generation += 1;
         let hide_generation = owner.hide_generation;
-        let measure_hide = owner.hidden_capture_end_tick.is_some()
-            || meeting_stopped && matches!(&owner.privacy, PanelPrivacy::Resident { .. });
         owner.notice = None;
         owner.confirming = false;
+        self.hide_for_privacy(hide_generation, meeting_stopped, cx);
+    }
+
+    fn hide_for_privacy(
+        &mut self,
+        hide_generation: u64,
+        meeting_stopped: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(accessibility) = &self.accessibility {
             accessibility.retire();
         }
@@ -432,7 +342,7 @@ impl SetupWindow {
                     }
                     cx.notify();
                 });
-            } else if measure_hide {
+            } else if meeting_stopped {
                 confirm_hidden_idle(&view, cx, hide_generation).await;
             }
         })
@@ -453,56 +363,50 @@ impl SetupWindow {
                 .and_then(|desktop| desktop.meeting.as_ref())
                 .is_some_and(|live| live.saving || live.screen_control.picking())
     }
+}
 
-    fn apply_privacy_command(
-        &mut self,
-        command: Command,
-        cx: &mut Context<Self>,
-    ) -> Result<NativeStatus, ControlFailure> {
-        let dialog_open = self.native_dialog_open();
-        let owner = self
-            .display_share
-            .as_mut()
-            .ok_or(ControlFailure::Unavailable)?;
-        if matches!(command, Command::Unlock | Command::Show)
-            && matches!(&owner.privacy, PanelPrivacy::Resident { retired, .. } if retired.get().is_some())
-        {
-            return Err(ControlFailure::Busy);
+fn withdraw_tray(tray: Rc<Tray>, confirmation: u64, cx: &Context<SetupWindow>) {
+    // Shell calls and menu cancellation may dispatch native messages.
+    // Finish them before persisting Active, outside the GPUI borrow.
+    cx.spawn(async move |view, cx| {
+        let current = |view: &SetupWindow| {
+            view.display_share.as_ref().is_some_and(|owner| {
+                owner.mode() == DisplayShareMode::Inactive
+                    && owner.confirmation_generation() == Some(confirmation)
+                    && owner.tray_withdrawal == Some(confirmation)
+                    && owner.has_guard()
+                    && owner.tray().is_some_and(|live| Rc::ptr_eq(&live, &tray))
+            })
+        };
+        if !view.update(cx, |view, _| current(view)).unwrap_or(false) {
+            return;
         }
-        let mut reveal = None;
-        match command {
-            Command::Status | Command::HiddenIdleStatus => {}
-            Command::Unlock => {
-                if owner.mode() == DisplayShareMode::Inactive {
-                    return Err(ControlFailure::Rejected);
+        let withdrawn = tray.withdraw();
+        let _ = view.update(cx, |view, cx| {
+            if !current(view) {
+                return;
+            }
+            let Some(owner) = &mut view.display_share else {
+                return;
+            };
+            owner.tray_withdrawal = None;
+            if withdrawn {
+                view.begin_display_privacy(cx);
+            } else {
+                owner.notice = Some(PrivacyNotice::NativeUnavailable);
+                // This attempt ended without persisting Active. If Explorer
+                // restarted during the attempt, it can now accept the icon
+                // again so a later confirmation can delete it normally.
+                if owner.hwnd.is_some_and(|hwnd| unsafe {
+                    IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                }) {
+                    owner.enable_tray();
                 }
-                owner
-                    .privacy
-                    .unlock()
-                    .map_err(|_| ControlFailure::Unavailable)?;
-                owner.clear_resident_hide_proof();
                 cx.notify();
             }
-            Command::Show => {
-                let hwnd = owner.hwnd.ok_or(ControlFailure::Unavailable)?;
-                if owner.mode() != DisplayShareMode::AwaitingShow {
-                    return Err(ControlFailure::Rejected);
-                }
-                if let Some(guard) = &owner.guard {
-                    guard.set_blocked(false);
-                }
-                reveal = Some(hwnd);
-            }
-        }
-        Ok(NativeStatus {
-            mode: owner.mode(),
-            dialog_open,
-            guard_installed: owner.guard.is_some(),
-            tray_withdrawn: owner.tray_withdrawn(),
-            reveal,
-            hidden_idle: (command == Command::HiddenIdleStatus).then(|| owner.hidden_idle_status()),
-        })
-    }
+        });
+    })
+    .detach();
 }
 
 async fn confirm_hidden_idle(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, generation: u64) {
@@ -520,7 +424,7 @@ async fn confirm_hidden_idle(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, 
         if screen_captures_drained() {
             match display_share::verify_hidden() {
                 Ok(()) => {
-                    let verified_at_ns = freely_desktop::scene_trace::clock_ns();
+                    let verified_at_ns = freely_desktop::clock::now_ns();
                     let _ = view.update(cx, |view, _| {
                         if let Some(owner) = view
                             .display_share
@@ -554,10 +458,9 @@ async fn retire_hidden_resident(
     loop {
         let pending = view.update(cx, |view, _| {
             let owner = view.display_share.as_ref()?;
-            let PanelPrivacy::Resident { retired, .. } = &owner.privacy else {
-                return None;
-            };
+            let retired = &owner.privacy.retired;
             if owner.mode() != DisplayShareMode::Active
+                || !owner.has_guard()
                 || owner.hide_generation != generation
                 || owner.hidden_verified_at_ns.is_none()
                 || !owner.tray_withdrawn()
@@ -591,38 +494,6 @@ async fn retire_hidden_resident(
     }
 }
 
-fn unlock(owner: &mut DisplayShareStore) -> Result<(), ControlFailure> {
-    if owner.mode() == DisplayShareMode::Inactive {
-        return Err(ControlFailure::Rejected);
-    }
-    owner.unlock().map_err(|_| ControlFailure::Unavailable)?;
-    Ok(())
-}
-
-pub(super) fn without_owner(command: Command, owner: &mut DisplayShareStore) -> Reply {
-    match command {
-        Command::Unlock => unlock(owner)?,
-        Command::Status => {}
-        Command::Show => return Err(ControlFailure::Rejected),
-        Command::HiddenIdleStatus => return Err(ControlFailure::Unavailable),
-    }
-    if owner.mode() == DisplayShareMode::Active {
-        // A stored mode alone cannot certify readiness.
-        return Err(ControlFailure::Unavailable);
-    }
-    Ok(status(owner.mode(), false, awaiting_show(owner.mode()), 0))
-}
-
-pub(super) fn report_reply(reply: Reply) -> Result<()> {
-    let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, &reply)?;
-    output.write_all(b"\n")?;
-    if let Err(failure) = reply {
-        bail!("Display sharing command failed ({failure:?})");
-    }
-    Ok(())
-}
-
 pub(super) fn recovery_hotkeys() -> (
     Option<RecoveryHotkeys>,
     Option<mpsc::Receiver<RecoveryAction>>,
@@ -631,157 +502,6 @@ pub(super) fn recovery_hotkeys() -> (
         Ok((hotkeys, keys)) => (Some(hotkeys), Some(keys)),
         Err(_) => (None, None),
     }
-}
-
-pub(super) fn listen(
-    requests: Option<mpsc::Receiver<ControlRequest>>,
-    keys: Option<mpsc::Receiver<RecoveryAction>>,
-    cx: &Context<SetupWindow>,
-) {
-    if let Some(mut requests) = requests {
-        cx.spawn(async move |view, cx| {
-            while let Some(request) = requests.recv().await {
-                if request.pending() {
-                    let result = complete_command(&view, cx, request.command);
-                    let _ = request.reply.send(result);
-                }
-            }
-        })
-        .detach();
-    }
-    if let Some(mut keys) = keys {
-        cx.spawn(async move |view, cx| {
-            while let Some(action) = keys.recv().await {
-                let command = match action {
-                    RecoveryAction::Unlock => Command::Unlock,
-                    RecoveryAction::Show => Command::Show,
-                };
-                let _ = complete_command(&view, cx, command);
-            }
-            let _ = view.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-    }
-}
-
-fn complete_command(view: &WeakEntity<SetupWindow>, cx: &mut AsyncApp, command: Command) -> Reply {
-    let mut native = view
-        .update(cx, |view, cx| view.apply_privacy_command(command, cx))
-        .map_err(|_| ControlFailure::Unavailable)??;
-    let mut shown = None;
-    if let Some(hwnd) = native.reveal {
-        let result = show_panel(hwnd).and_then(|()| {
-            view.update(cx, |view, cx| {
-                let owner = view
-                    .display_share
-                    .as_mut()
-                    .ok_or(ControlFailure::Unavailable)?;
-                if !owner
-                    .privacy
-                    .show()
-                    .map_err(|_| ControlFailure::Unavailable)?
-                {
-                    return Err(ControlFailure::Rejected);
-                }
-                set_screen_captures_blocked(false);
-                owner.notice = None;
-                owner.clear_resident_hide_proof();
-                owner.enable_tray();
-                cx.notify();
-                Ok(view.window.downcast::<SetupWindow>())
-            })
-            .map_err(|_| ControlFailure::Unavailable)?
-        });
-        match result {
-            Ok(primary) => shown = primary.map(|window| (window, hwnd)),
-            Err(error) => {
-                let _ = view.update(cx, |view, _| {
-                    if let Some(guard) = view
-                        .display_share
-                        .as_ref()
-                        .and_then(|owner| owner.guard.as_ref())
-                    {
-                        guard.set_blocked(true);
-                    }
-                });
-                let _ = display_share::hide_owned_windows();
-                return Err(error);
-            }
-        }
-        native.mode = DisplayShareMode::Inactive;
-    } else if command == Command::Unlock {
-        display_share::hide_owned_windows().map_err(|_| ControlFailure::Unavailable)?;
-    }
-    let mut status = native.verify()?;
-    if let Some((primary, hwnd)) = shown {
-        text_scale::resize_after_show(primary, hwnd, cx);
-    }
-    status.hidden_idle = native.hidden_idle;
-    Ok(status)
-}
-
-struct NativeStatus {
-    mode: DisplayShareMode,
-    dialog_open: bool,
-    guard_installed: bool,
-    tray_withdrawn: bool,
-    reveal: Option<HWND>,
-    hidden_idle: Option<HiddenIdleStatus>,
-}
-
-impl NativeStatus {
-    fn verify(&self) -> Reply {
-        if self.mode == DisplayShareMode::Active && (!self.guard_installed || !self.tray_withdrawn)
-        {
-            return Err(ControlFailure::Unavailable);
-        }
-        let reason = if self.mode == DisplayShareMode::Active {
-            if self.dialog_open {
-                Some(Reason::DialogOpen)
-            } else if !screen_captures_drained() {
-                Some(Reason::PresentationDraining)
-            } else {
-                match display_share::verify_hidden() {
-                    Ok(()) => return Ok(status(self.mode, true, None, 0)),
-                    Err(display_share::DisplayShareError::WindowsStillVisible { count }) => {
-                        return Ok(status(self.mode, false, Some(Reason::WindowVisible), count));
-                    }
-                    Err(_) => return Err(ControlFailure::Unavailable),
-                }
-            }
-        } else {
-            awaiting_show(self.mode)
-        };
-        let count =
-            display_share::visible_owned_window_count().map_err(|_| ControlFailure::Unavailable)?;
-        Ok(status(self.mode, false, reason, count))
-    }
-}
-
-fn awaiting_show(mode: DisplayShareMode) -> Option<Reason> {
-    (mode == DisplayShareMode::AwaitingShow).then_some(Reason::AwaitingShow)
-}
-
-fn status(mode: DisplayShareMode, ready: bool, reason: Option<Reason>, count: usize) -> Status {
-    Status {
-        mode,
-        active: mode == DisplayShareMode::Active,
-        ready,
-        reason,
-        visible_windows: u32::try_from(count).unwrap_or(u32::MAX),
-        hidden_idle: None,
-    }
-}
-
-fn show_panel(hwnd: HWND) -> Result<(), ControlFailure> {
-    // Called on GPUI's foreground outside the App borrow.
-    // A hidden panel may still be at its former monitor's coordinates.
-    super::compact_position::place_in_work_area(hwnd, None, true)
-        .ok_or(ControlFailure::Unavailable)?;
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return Err(ControlFailure::Unavailable);
-    }
-    Ok(())
 }
 
 fn hwnd(window: &Window) -> Option<HWND> {

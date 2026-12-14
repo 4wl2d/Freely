@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """Index pinned DataHive call metadata for continuous review without reading audio."""
 import argparse
-from decimal import Decimal
 import hashlib
 import json
-import os
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
-import tempfile
 
-from prepare_release_ami import encode_json, listening_windows
-
+from corpus_review import encode_json, listening_windows, write_output
 
 MANIFEST = Path(__file__).with_name("conversational-source-candidates.json")
 
@@ -75,10 +72,7 @@ def main():
     try:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"), parse_float=Decimal)
         data = review_index(manifest, args.metadata.read_bytes())
-        with tempfile.TemporaryDirectory(dir=args.output.parent) as staging:
-            temporary = Path(staging) / "review.json"
-            temporary.write_bytes(encode_json(data))
-            os.link(temporary, args.output)
+        write_output(args.output, encode_json(data), require_new=True)
     except FileExistsError:
         parser.exit(1, f"Choose a new review index path: {args.output}\n")
     except (KeyError, OSError, ValueError) as error:

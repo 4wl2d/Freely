@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """Score reviewed, actually visible transcript revisions against timed speech fixtures."""
-import argparse
-from collections import Counter
-import hashlib
 import json
-from pathlib import Path
+from collections import Counter
 
 from aligned_latency import aligned_matches
-from answer_latency import CLOCKS, capture_clock_anchor, compositor_frame_times, digest, statistics, timestamp, verify_artifact
-from automatic_help import LANGUAGES, read_replays, seconds
+from replay_evidence import (
+    LANGUAGES,
+    NS,
+    artifact_reference,
+    capture_clock_anchor,
+    compositor_frame_times,
+    digest,
+    host_clock,
+    read_replays,
+    require,
+    run_latency_cli,
+    scene_record,
+    seconds,
+    statistics,
+    timestamp,
+    verify_artifact,
+)
 from text_metrics import UNICODE_WORD_PROFILE, words
-
 
 SOURCES = {"localUser", "systemAudio"}
 OUTCOMES = {"reviewed", "failed", "cancelled", "empty", "notVisible"}
 WORD_LIMIT_SECONDS = 0.9
 FINAL_LIMIT_SECONDS = 1.2
-NS = 1_000_000_000
 
 
 def reference_words(replay):
@@ -29,8 +39,7 @@ def reference_words(replay):
     tokens = []
     previous = 0
     for reference in references:
-        if not isinstance(reference, dict) or not isinstance(reference.get("text"), str):
-            raise ValueError("Invalid reference word")
+        require(isinstance(reference, dict) and isinstance(reference.get("text"), str), "Invalid reference word")
         end = seconds(reference.get("endSeconds"), "reference word end")
         tokenized = words(reference["text"], word_profile=UNICODE_WORD_PROFILE)
         if end <= 0 or end < previous or not tokenized:
@@ -50,13 +59,9 @@ def revision_key(segment, revision, final):
 def scene_paints(data, clock):
     paints = {}
     for line in data.splitlines():
-        record = json.loads(line)
-        if not isinstance(record, dict):
-            raise ValueError("Invalid GPUI scene record")
-        if record.get("event") == "trace_incomplete":
+        record = scene_record(line, clock)
+        if record is None:
             return None
-        if record.get("event") != "scene_painted" or record.get("clock") != clock:
-            raise ValueError("Invalid GPUI scene trace or clock")
         if record.get("surface") == "transcript":
             key = revision_key(record.get("segment_id"), record.get("revision"), record.get("final_text"))
             if key in paints:
@@ -66,7 +71,6 @@ def scene_paints(data, clock):
 
 
 def transcript_events(trace, anchor):
-    origin, captured, started, stopped, _ = anchor
     events = {}
     for event in trace["transcriptTiming"]:
         if not isinstance(event, dict) or event.get("source") not in SOURCES:
@@ -77,20 +81,19 @@ def transcript_events(trace, anchor):
         key = revision_key(event.get("segmentId"), event.get("revision"), kind == "transcript.final")
         if key in events:
             raise ValueError("Duplicate transcript timing event")
-        acceptance = seconds(event.get("captureClockSeconds"), "transcript acceptance", stopped)
-        audio_end = started + seconds(event.get("audioEndSessionSeconds"), "segment audio end")
-        if acceptance < started:
+        acceptance = seconds(event.get("captureClockSeconds"), "transcript acceptance", anchor.stopped)
+        audio_end = anchor.started + seconds(event.get("audioEndSessionSeconds"), "segment audio end")
+        if acceptance < anchor.started:
             raise ValueError("Transcript timing precedes the session")
-        admitted = timestamp(origin + round((acceptance - captured) * NS), "transcript acceptance")
-        end = timestamp(origin + round((audio_end - captured) * NS), "segment audio end")
+        admitted = anchor.host_ns(acceptance, "transcript acceptance")
+        end = anchor.host_ns(audio_end, "segment audio end")
         events[key] = (event["source"], admitted, end)
     return events
 
 
 def verify_media(directory, artifact, verified):
-    if not isinstance(artifact, dict) or not isinstance(artifact.get("path"), str):
-        raise ValueError("Each media file needs a path and SHA-256")
-    key = ((directory / artifact["path"]).resolve(), digest(artifact.get("sha256")))
+    path, expected = artifact_reference(directory, artifact)
+    key = (path.resolve(), expected)
     if key not in verified:
         verify_artifact(directory, artifact)
         verified.add(key)
@@ -122,16 +125,14 @@ def read_review(observation, planned, reference, directory, clock, seen, verifie
     if utterance_end <= start or end_times[-1] > utterance_end:
         raise ValueError("The independently measured utterance does not cover the planned words")
     revisions = observation.get("revisions")
-    if not isinstance(revisions, list):
-        raise ValueError("Each replay review needs a list of observed revisions")
+    require(isinstance(revisions, list), "Each replay review needs a list of observed revisions")
     anchor = capture_clock_anchor(trace, clock)
     if anchor is None or not isinstance(trace.get("transcriptTiming"), list) or paints is None:
         return {"outcome": "incompleteEvidence"}, [], None
     events = transcript_events(trace, anchor)
-    origin, captured, session_start, session_stop, width = anchor
-    uncertainty = (width + 1) // 2
-    lower = origin + round((session_start - captured) * NS) - uncertainty
-    upper = origin + round((session_stop - captured) * NS) + uncertainty
+    uncertainty = anchor.uncertainty_ns
+    lower = anchor.host_ns(anchor.started, "session start") - uncertainty
+    upper = anchor.host_ns(anchor.stopped, "session stop") + uncertainty
     if not lower <= start < utterance_end <= upper:
         raise ValueError("The playback must lie inside the retained session")
 
@@ -140,8 +141,8 @@ def read_review(observation, planned, reference, directory, clock, seen, verifie
     final = None
     empty = unproven = proved = 0
     for review in revisions:
-        if not isinstance(review, dict) or not isinstance(review.get("text"), str):
-            raise ValueError("Each reviewed revision needs the text visible in its frame")
+        require(isinstance(review, dict) and isinstance(review.get("text"), str),
+                "Each reviewed revision needs the text visible in its frame")
         key = revision_key(review.get("segmentId"), review.get("revision"), review.get("final"))
         identity = (observation["sessionId"], *key)
         if identity in seen:
@@ -180,7 +181,7 @@ def read_review(observation, planned, reference, directory, clock, seen, verifie
         "provedRevisions": proved,
         "emptyRevisions": empty,
         "unprovenRevisions": unproven,
-        "anchorWidthNs": width,
+        "anchorWidthNs": anchor.width_ns,
         "captureSha256": capture["sha256"],
         "evidenceSha256": {key: observation[key]["sha256"] for key in ("fixture", "session", "scene", "compositorIndex")},
     }, list(first.values()), final
@@ -196,11 +197,7 @@ def measure(plan, observations, directory):
     if not isinstance(profile, str) or not profile or profile != observations.get("profile") or language not in LANGUAGES:
         raise ValueError("The plan needs the observed speech profile and a declared EN, RU or mixed cohort")
     host = observations.get("host")
-    if not isinstance(host, dict) or host.get("platform") not in CLOCKS or not all(
-        isinstance(host.get(field), str) and host[field]
-        for field in ("architecture", "osVersion", "cpu")
-    ) or type(host.get("memoryBytes")) is not int or host["memoryBytes"] <= 0:
-        raise ValueError("Expected the measurement host platform, architecture, OS, CPU and RAM")
+    clock = host_clock(host)
 
     first, finals, replays = [], [], []
     reference_count = 0
@@ -213,7 +210,7 @@ def measure(plan, observations, directory):
         if observation is not None and status not in OUTCOMES:
             raise ValueError("Invalid transcript replay outcome")
         result, latencies, final = read_review(
-            observation, replay, reference, directory, CLOCKS[host["platform"]], seen, verified,
+            observation, replay, reference, directory, clock, seen, verified,
         ) if status == "reviewed" else ({"outcome": status}, [], None)
         first.extend(latencies)
         if final is not None:
@@ -257,26 +254,7 @@ def measure(plan, observations, directory):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--observations", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    try:
-        plan = args.plan.read_bytes()
-        observations = args.observations.read_bytes()
-        report = measure(json.loads(plan), json.loads(observations), args.observations.resolve().parent)
-        report["planSha256"] = hashlib.sha256(plan).hexdigest()
-        report["observationsSha256"] = hashlib.sha256(observations).hexdigest()
-        if args.output is not None:
-            with args.output.open("x", encoding="utf-8") as stream:
-                json.dump(report, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        parser.error(str(error))
-    if args.output is None:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["passed"] else 1
+    return run_latency_cli(__doc__, measure)
 
 
 if __name__ == "__main__":

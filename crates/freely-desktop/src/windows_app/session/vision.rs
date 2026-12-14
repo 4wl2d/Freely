@@ -1,7 +1,9 @@
 use super::revocation::RevocationEvent;
 use freely_app::{AnswerSlice, ScreenSelection};
 use freely_core::{GenerationId, VisualSnapshotId};
-use freely_desktop::scene_trace::clock_ns;
+use freely_desktop::clock::now_ns as clock_ns;
+pub(super) use freely_desktop::windows_screen_context::limits::MAX_PNG_BYTES as MAX_IMAGE_BYTES;
+use freely_desktop::windows_screen_context::limits::{MAX_PNG_EDGE, PREVIEW_LIFETIME};
 use freely_desktop::windows_screen_context::{
     ScreenContextError, ScreenContextRecipient, ScreenPreview, ScreenSize, WindowsScreenSource,
 };
@@ -14,11 +16,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-pub(super) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ENCODED_EDGE: u32 = 2048;
-const MAX_SOURCE_EDGE: u32 = 8192;
-const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_PREVIEW_NS: u64 = 30_000_000_000;
+const MAX_PREVIEW_NS: u64 = PREVIEW_LIFETIME.as_nanos() as u64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,9 +70,12 @@ pub(super) fn approved_extent(
     [source_width, source_height]: [u32; 2],
     crop: Option<[i32; 4]>,
 ) -> Option<[u32; 2]> {
-    if !bounded_source(source_width, source_height) {
-        return None;
+    ScreenSize {
+        width: source_width,
+        height: source_height,
     }
+    .check_frame()
+    .ok()?;
     let Some([x, y, w, h]) = crop else {
         return Some([source_width, source_height]);
     };
@@ -92,8 +93,8 @@ pub(super) fn checked_image(
     png: &[u8],
 ) -> Option<()> {
     let [review_width, review_height] = approved_extent(source, crop)?;
-    if !(1..=MAX_ENCODED_EDGE).contains(&width)
-        || !(1..=MAX_ENCODED_EDGE).contains(&height)
+    if !(1..=MAX_PNG_EDGE).contains(&width)
+        || !(1..=MAX_PNG_EDGE).contains(&height)
         || width > review_width
         || height > review_height
         || png.len() != image_bytes
@@ -119,14 +120,6 @@ pub(super) enum VisualRequest {
     Retry(GenerationId),
 }
 
-fn bounded_source(width: u32, height: u32) -> bool {
-    width != 0
-        && height != 0
-        && width <= MAX_SOURCE_EDGE
-        && height <= MAX_SOURCE_EDGE
-        && u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS
-}
-
 pub(super) struct PendingVisual {
     pub(super) request: VisualQuestion,
     pub(super) action: VisualRequest,
@@ -140,7 +133,16 @@ struct ActiveVisual {
     event: Arc<RevocationEvent>,
     stop_upload: Arc<RevocationEvent>,
     receipt: Option<oneshot::Sender<bool>>,
+    end: watch::Sender<Option<Instant>>,
     _closed: ScreenSourceClosedSubscription,
+}
+
+impl Drop for ActiveVisual {
+    fn drop(&mut self) {
+        // Replacement, a lost approval waiter and End all retire the exact
+        // frame, even if its command is already in transit to the child.
+        self.event.signal_or_end(&self.end);
+    }
 }
 
 #[derive(Default)]
@@ -169,7 +171,7 @@ impl VisualOwner {
         let closed = source.subscribe_closed({
             let event = event.clone();
             let end = end.clone();
-            move || signal(&event, &end)
+            move || event.signal_or_end(&end)
         })?;
         if event.is_signalled() {
             return Err(ScreenContextError::Stale);
@@ -197,15 +199,17 @@ impl VisualOwner {
         };
         let (receipt, received) = oneshot::channel();
         let mut active = self.0.lock();
-        if let Some(previous) = active.replace(ActiveVisual {
+        if end.borrow().is_some() || event.is_signalled() {
+            return Err(ScreenContextError::Stale);
+        }
+        *active = Some(ActiveVisual {
             id: request.id,
             event: event.clone(),
             stop_upload: stop_upload.clone(),
             receipt: Some(receipt),
+            end: end.clone(),
             _closed: closed,
-        }) {
-            signal(&previous.event, end);
-        }
+        });
         Ok((
             PendingVisual {
                 request,
@@ -219,39 +223,34 @@ impl VisualOwner {
     }
 
     pub(super) fn accept_receipt(&self, id: VisualSnapshotId, accepted: bool) {
-        if let Some(active) = self.0.lock().as_mut().filter(|current| current.id == id) {
-            if let Some(receipt) = active.receipt.take() {
-                let _ = receipt.send(accepted && !active.event.is_signalled());
-            }
+        let mut active = self.0.lock();
+        let Some(review) = active.as_mut().filter(|current| current.id == id) else {
+            return;
+        };
+        let Some(receipt) = review.receipt.take() else {
+            return;
+        };
+        let current = accepted && !review.event.is_signalled();
+        if receipt.send(current).is_err() || !current {
+            // A late acknowledgment must not authorize an upload after
+            // the panel stopped waiting for the review.
+            drop(active.take());
         }
     }
 
-    pub(super) fn retire(&self, end: &watch::Sender<Option<Instant>>) {
-        if let Some(active) = self.0.lock().take() {
-            signal(&active.event, end);
-        }
+    pub(super) fn retire(&self) {
+        drop(self.0.lock().take());
     }
 
-    pub(super) fn stop_upload(
-        &self,
-        answer: &AnswerSlice,
-        generation: GenerationId,
-        end: &watch::Sender<Option<Instant>>,
-    ) {
+    pub(super) fn stop_upload(&self, answer: &AnswerSlice, generation: GenerationId) {
         if let Some(active) = self
             .0
             .lock()
             .as_ref()
             .filter(|current| stop_matches_review(answer, generation, current.id))
         {
-            signal(&active.stop_upload, end);
+            active.stop_upload.signal_or_end(&active.end);
         }
-    }
-
-    pub(super) fn disconnected(&self) {
-        // Supervision has confirmed Job retirement or never started a child.
-        // Drop the pending receipt and source subscription in either case.
-        drop(self.0.lock().take());
     }
 }
 
@@ -265,13 +264,6 @@ fn stop_matches_review(
             active.generation_id == generation
                 && active.question_id.raw_value() == review.raw_value()
         })
-}
-
-fn signal(event: &RevocationEvent, end: &watch::Sender<Option<Instant>>) {
-    if event.signal().is_err() {
-        // Losing the native visual fence requires immediate owned Job retirement.
-        end.send_replace(Some(Instant::now()));
-    }
 }
 
 #[cfg(test)]

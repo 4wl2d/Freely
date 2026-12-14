@@ -1,6 +1,10 @@
 //! API-key speech transcription over the explicitly selected ElevenLabs Scribe region.
 
-use crate::deepgram::{classify_socket_error, close_probe, system_tls};
+use crate::pcm::{self, first_audio, SAMPLE_RATE};
+use crate::websocket::{
+    self, classify_socket_error, close_probe, ensure_active, flush_pong, system_tls, wait_deadline,
+    write_message, Heartbeat, Socket, OPEN_TIMEOUT,
+};
 use crate::ConnectionEnd;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use freely_audio::{
@@ -10,17 +14,12 @@ use freely_audio::{
 use freely_stt::{CloudSpeechError, SttError};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
-use std::{future::pending, sync::Arc, time::Duration};
-use tokio::{net::TcpStream, sync::mpsc, time};
-use tokio_tungstenite::{
-    connect_async_tls_with_config,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::{HeaderValue, Request},
-        protocol::WebSocketConfig,
-        Message,
-    },
-    Connector, MaybeTlsStream, WebSocketStream,
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{HeaderValue, Request},
+    Message,
 };
 use url::Url;
 
@@ -31,20 +30,11 @@ use results::{Event, Results};
 
 pub const DEFAULT_MODEL_ID: &str = "scribe_v2_realtime";
 pub const SCRIBE_V3_LIVE: &str = "scribe_v3_live";
-const SAMPLE_RATE: u32 = 16_000;
 const AUDIO_FORMAT: &str = "pcm_16000";
 const PACKET_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 const MIN_UNCOMMITTED_SAMPLES: u64 = (SAMPLE_RATE / 2) as u64;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(15);
-const PING_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-// Tungstenite verbose logging includes credentials, PCM and transcript data.
-const _: () = assert!(log::STATIC_MAX_LEVEL as usize <= log::LevelFilter::Info as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElevenLabsRegion {
@@ -97,15 +87,7 @@ impl ElevenLabsRecognizer {
         {
             return Err(CloudSpeechError::Configuration);
         }
-        if api_key.is_empty()
-            || api_key.len() > 4096
-            || !api_key.bytes().all(|byte| byte.is_ascii_graphic())
-        {
-            return Err(CloudSpeechError::Authentication);
-        }
-        let mut authorization =
-            HeaderValue::from_str(api_key).map_err(|_| CloudSpeechError::Authentication)?;
-        authorization.set_sensitive(true);
+        let authorization = crate::http::api_key_header("", api_key)?;
         Ok(Self {
             region,
             model_id,
@@ -173,19 +155,8 @@ impl ElevenLabsRecognizer {
 
     async fn connect(&self) -> Result<Socket, CloudSpeechError> {
         let request = self.request()?;
-        let config = WebSocketConfig::default()
-            .read_buffer_size(16 * 1024)
-            .write_buffer_size(0)
-            .max_write_buffer_size(MAX_MESSAGE_BYTES)
-            .max_frame_size(Some(MAX_MESSAGE_BYTES))
-            .max_message_size(Some(MAX_MESSAGE_BYTES));
-        let connector = Connector::Rustls(self.tls.clone());
-        // A single upgrade never follows a redirect with the scoped API key.
         time::timeout(OPEN_TIMEOUT, async {
-            let (mut socket, _) =
-                connect_async_tls_with_config(request, Some(config), false, Some(connector))
-                    .await
-                    .map_err(classify_socket_error)?;
+            let mut socket = websocket::connect(request, &self.tls, MAX_MESSAGE_BYTES).await?;
             loop {
                 match socket
                     .next()
@@ -213,7 +184,9 @@ impl ElevenLabsRecognizer {
                         Event::Ignored => {}
                         _ => return Err(CloudSpeechError::Protocol),
                     },
-                    Some(Message::Ping(_)) => flush(&mut socket).await?,
+                    Some(Message::Ping(_)) => {
+                        socket.flush().await.map_err(classify_socket_error)?
+                    }
                     Some(Message::Pong(_)) => {}
                     Some(Message::Close(_)) | None => return Err(CloudSpeechError::Disconnected),
                     _ => return Err(CloudSpeechError::Protocol),
@@ -232,11 +205,8 @@ impl ElevenLabsRecognizer {
         let (mut input, output) = io.split();
         let mut next_sequence = 0;
         let mut last_rollover = None;
-        while let Some(frame) = first_audio(&mut input).await {
-            if !frame.timestamp.is_finite() || frame.timestamp < 0.0 {
-                return Err(CloudSpeechError::InvalidAudio.into());
-            }
-            ensure_active(&output)?;
+        while let Some(frame) = first_audio(&mut input).await? {
+            ensure_active(Some(&output))?;
             let mut socket = self.connect().await?;
             let mut results = Results::new(source, frame.timestamp);
             let mut connection = Connection::default();
@@ -292,10 +262,8 @@ impl Connection {
         next_sequence: &mut u64,
     ) -> Result<ConnectionEnd, SttError> {
         self.send_audio(socket, first_frame, output).await?;
-        let mut ping = time::interval_at(time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
-        ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        let mut ping_id = 0u64;
-        let mut outstanding = None;
+        let mut ping = Heartbeat::interval();
+        let heartbeat = Heartbeat::default();
         loop {
             let timestamp_deadline = results.deadline();
             let commit_deadline = self.commit_deadline;
@@ -314,12 +282,8 @@ impl Connection {
                             output.publish(update).await?;
                         }
                     }
-                    Some(Message::Ping(_)) => flush(socket).await?,
-                    Some(Message::Pong(data)) => {
-                        if outstanding.as_ref().is_some_and(|id: &[u8; 8]| data.as_ref() == id) {
-                            outstanding = None;
-                        }
-                    }
+                    Some(Message::Ping(_)) => flush_pong(socket, Some(output)).await?,
+                    Some(Message::Pong(data)) => heartbeat.pong(&data),
                     Some(Message::Close(_)) | None => return Err(CloudSpeechError::Disconnected.into()),
                     _ => return Err(CloudSpeechError::Protocol.into()),
                 },
@@ -339,21 +303,14 @@ impl Connection {
                     Some(StreamingSpeechInput::Discontinuity(_)) => return Ok(ConnectionEnd::CaptureBoundary),
                     None => return Ok(ConnectionEnd::InputClosed),
                 },
-                () = wait_for(timestamp_deadline) => {
+                () = wait_deadline(timestamp_deadline) => {
                     for update in results.expire_timestamps() {
                         output.publish(update).await?;
                     }
                 }
-                () = wait_for(commit_deadline) => return Err(CloudSpeechError::TimedOut.into()),
+                () = wait_deadline(commit_deadline) => return Err(CloudSpeechError::TimedOut.into()),
                 _ = ping.tick() => {
-                    ensure_active(output)?;
-                    if outstanding.is_some() {
-                        return Err(CloudSpeechError::TimedOut.into());
-                    }
-                    ping_id = ping_id.wrapping_add(1);
-                    let id = ping_id.to_be_bytes();
-                    send(socket, Message::Ping(id.to_vec().into())).await?;
-                    outstanding = Some(id);
+                    write_message(socket, heartbeat.ping()?, Some(output)).await?;
                 }
             }
         }
@@ -365,46 +322,18 @@ impl Connection {
         frame: CapturedAudio,
         output: &StreamingSpeechOutput,
     ) -> Result<(), SttError> {
-        if !frame.timestamp.is_finite() || frame.timestamp < 0.0 {
-            return Err(CloudSpeechError::InvalidAudio.into());
-        }
-        ensure_active(output)?;
-        let samples = self
-            .normalizer
-            .convert_into_scratch(&frame)
-            .map_err(|_| CloudSpeechError::InvalidAudio)?;
+        ensure_active(Some(output))?;
+        let samples = pcm::normalize(&mut self.normalizer, &frame)?;
         let mut pcm = Vec::with_capacity(PACKET_SAMPLES * 2);
         for chunk in samples.chunks(PACKET_SAMPLES) {
             pcm.clear();
-            for &sample in chunk {
-                let sample = if sample.is_finite() { sample } else { 0.0 };
-                let scaled = (sample.clamp(-1.0, 1.0) * 32_768.0).round() as i16;
-                pcm.extend_from_slice(&scaled.to_le_bytes());
-            }
+            pcm::append(&mut pcm, chunk);
             send_chunk(socket, output, &pcm, false).await?;
             self.sent_samples = self
                 .sent_samples
                 .checked_add(chunk.len() as u64)
                 .ok_or(CloudSpeechError::InvalidAudio)?;
         }
-        Ok(())
-    }
-}
-
-async fn first_audio(input: &mut mpsc::Receiver<StreamingSpeechInput>) -> Option<CapturedAudio> {
-    while let Some(command) = input.recv().await {
-        match command {
-            StreamingSpeechInput::Audio(frame) if !frame.samples.is_empty() => return Some(frame),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn ensure_active(output: &StreamingSpeechOutput) -> Result<(), SttError> {
-    if output.is_cancelled() {
-        Err(SttError::Cancelled)
-    } else {
         Ok(())
     }
 }
@@ -423,7 +352,7 @@ async fn send_chunk(
     pcm: &[u8],
     commit: bool,
 ) -> Result<(), SttError> {
-    ensure_active(output)?;
+    ensure_active(Some(output))?;
     let message = serde_json::to_string(&AudioChunk {
         message_type: "input_audio_chunk",
         audio_base_64: STANDARD.encode(pcm),
@@ -431,28 +360,5 @@ async fn send_chunk(
         commit,
     })
     .map_err(|_| CloudSpeechError::Protocol)?;
-    send(socket, Message::Text(message.into())).await?;
-    Ok(())
-}
-
-async fn send(socket: &mut Socket, message: Message) -> Result<(), CloudSpeechError> {
-    time::timeout(WRITE_TIMEOUT, socket.send(message))
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(classify_socket_error)
-}
-
-async fn flush(socket: &mut Socket) -> Result<(), CloudSpeechError> {
-    time::timeout(WRITE_TIMEOUT, socket.flush())
-        .await
-        .map_err(|_| CloudSpeechError::TimedOut)?
-        .map_err(classify_socket_error)
-}
-
-async fn wait_for(deadline: Option<time::Instant>) {
-    if let Some(deadline) = deadline {
-        time::sleep_until(deadline).await;
-    } else {
-        pending().await
-    }
+    write_message(socket, Message::Text(message.into()), Some(output)).await
 }

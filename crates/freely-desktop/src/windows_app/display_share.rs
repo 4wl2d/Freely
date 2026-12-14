@@ -1,103 +1,57 @@
+//! Guard GPUI-owned windows against passive reveal while display privacy
+//! is active. Recovery shortcuts live in the resident host.
+
+mod recovery;
+pub(super) use recovery::{RecoveryAction, RecoveryHotkeys};
+
 use super::{close_trace, compact_position, tray::Tray};
 use std::cell::{Cell, OnceCell};
-use std::fmt;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::rc::Rc;
-use std::sync::{mpsc as sync_mpsc, Arc};
-use std::thread::{self, JoinHandle};
 use tokio::sync::mpsc;
 use windows::core::{Error as WinError, BOOL};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent, INFINITE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, IsWindowEnabled, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, VIRTUAL_KEY, VK_F8, VK_F9,
-};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowPos, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE,
-    PM_REMOVE, QS_POSTMESSAGE, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SET_WINDOW_POS_FLAGS,
-    SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WINDOWPOS, WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCDESTROY, WM_QUIT, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGING,
+    EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
+    SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WINDOWPOS, WM_DISPLAYCHANGE, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
 };
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum DisplayShareError {
-    EnumerateWindows(WinError),
+    #[error("Cannot enumerate desktop windows ({0})")]
+    EnumerateWindows(#[source] WinError),
+    #[error("Cannot allocate the desktop window inventory")]
     InventoryAllocation,
-    HideWindow(WinError),
-    FlushCompositor(WinError),
-    WindowsStillVisible {
-        count: usize,
-    },
+    #[error("Cannot hide a Freely window ({0})")]
+    HideWindow(#[source] WinError),
+    #[error("Cannot flush the Windows compositor ({0})")]
+    FlushCompositor(#[source] WinError),
+    #[error("{count} Freely windows remain visible")]
+    WindowsStillVisible { count: usize },
+    #[error("The window is unavailable or belongs to another process")]
     ForeignOrInvalidWindow,
+    #[error("Install the reveal guard on the window's owner thread")]
     WrongWindowThread,
+    #[error("Cannot install the Windows reveal guard")]
     InstallRevealGuard,
-    CreateRecoveryEvent(WinError),
-    SpawnRecoveryWorker(io::Error),
+    #[error("Cannot create the shortcut stop event ({0})")]
+    CreateRecoveryEvent(#[source] WinError),
+    #[error("Cannot start the display-share shortcut worker ({0})")]
+    SpawnRecoveryWorker(#[source] io::Error),
+    #[error("Cannot register the {action:?} shortcut ({error})")]
     RegisterRecoveryHotkey {
         action: RecoveryAction,
+        #[source]
         error: WinError,
     },
+    #[error("The display-share shortcut worker stopped during registration")]
     RecoveryWorkerStopped,
-}
-
-impl fmt::Display for DisplayShareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EnumerateWindows(error) => {
-                write!(f, "Cannot enumerate desktop windows ({error})")
-            }
-            Self::InventoryAllocation => {
-                f.write_str("Cannot allocate the desktop window inventory")
-            }
-            Self::HideWindow(error) => write!(f, "Cannot hide a Freely window ({error})"),
-            Self::FlushCompositor(error) => {
-                write!(f, "Cannot flush the Windows compositor ({error})")
-            }
-            Self::WindowsStillVisible { count } => {
-                write!(f, "{count} Freely windows remain visible")
-            }
-            Self::ForeignOrInvalidWindow => {
-                f.write_str("The window is unavailable or belongs to another process")
-            }
-            Self::WrongWindowThread => {
-                f.write_str("Install the reveal guard on the window's owner thread")
-            }
-            Self::InstallRevealGuard => f.write_str("Cannot install the Windows reveal guard"),
-            Self::CreateRecoveryEvent(error) => {
-                write!(f, "Cannot create the shortcut stop event ({error})")
-            }
-            Self::SpawnRecoveryWorker(error) => write!(
-                f,
-                "Cannot start the display-share shortcut worker ({error})"
-            ),
-            Self::RegisterRecoveryHotkey { action, error } => {
-                write!(f, "Cannot register the {action:?} shortcut ({error})")
-            }
-            Self::RecoveryWorkerStopped => {
-                f.write_str("The display-share shortcut worker stopped during registration")
-            }
-        }
-    }
-}
-
-impl std::error::Error for DisplayShareError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::EnumerateWindows(error)
-            | Self::HideWindow(error)
-            | Self::FlushCompositor(error)
-            | Self::CreateRecoveryEvent(error)
-            | Self::RegisterRecoveryHotkey { error, .. } => Some(error),
-            Self::SpawnRecoveryWorker(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 fn owned_window_thread(hwnd: HWND, own_pid: u32) -> Option<u32> {
@@ -433,151 +387,6 @@ unsafe extern "system" fn guard_reveal(
     result
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecoveryAction {
-    Unlock,
-    Show,
-}
-
-impl RecoveryAction {
-    fn id(self) -> i32 {
-        match self {
-            Self::Unlock => 1,
-            Self::Show => 2,
-        }
-    }
-
-    fn from_id(id: usize) -> Option<Self> {
-        [Self::Unlock, Self::Show]
-            .into_iter()
-            .find(|action| action.id() as usize == id)
-    }
-}
-
-struct RegisteredHotkey(RecoveryAction);
-
-impl RegisteredHotkey {
-    fn register(action: RecoveryAction, key: VIRTUAL_KEY) -> Result<Self, DisplayShareError> {
-        let modifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
-        unsafe { RegisterHotKey(None, action.id(), modifiers, u32::from(key.0)) }
-            .map_err(|error| DisplayShareError::RegisterRecoveryHotkey { action, error })?;
-        Ok(Self(action))
-    }
-
-    fn register_pair() -> Result<[Self; 2], DisplayShareError> {
-        Ok([
-            Self::register(RecoveryAction::Unlock, VK_F8)?,
-            Self::register(RecoveryAction::Show, VK_F9)?,
-        ])
-    }
-}
-
-impl Drop for RegisteredHotkey {
-    fn drop(&mut self) {
-        let _ = unsafe { UnregisterHotKey(None, self.0.id()) };
-    }
-}
-
-/// Thread-wide shortcuts work without a visible or active HWND. Ctrl+Alt+Shift+F8
-/// reports Unlock and F9 reports Show. The caller owns display-share transitions.
-pub(super) struct RecoveryHotkeys {
-    stop: Arc<OwnedHandle>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl RecoveryHotkeys {
-    pub(super) fn register() -> Result<(Self, mpsc::Receiver<RecoveryAction>), DisplayShareError> {
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(DisplayShareError::CreateRecoveryEvent)?;
-        let stop = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
-        let worker_stop = Arc::clone(&stop);
-        let (ready, registered) = sync_mpsc::sync_channel(1);
-        let (actions, receiver) = mpsc::channel(8);
-        let thread = thread::Builder::new()
-            .name("freely-display-recovery".into())
-            .spawn(move || recovery_worker(&worker_stop, ready, actions))
-            .map_err(DisplayShareError::SpawnRecoveryWorker)?;
-        let owner = Self {
-            stop,
-            thread: Some(thread),
-        };
-        registered
-            .recv()
-            .map_err(|_| DisplayShareError::RecoveryWorkerStopped)??;
-        Ok((owner, receiver))
-    }
-
-    pub(super) fn is_active(&self) -> bool {
-        self.thread
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-    }
-}
-
-impl Drop for RecoveryHotkeys {
-    fn drop(&mut self) {
-        if unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) }.is_ok() {
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-}
-
-fn recovery_worker(
-    stop: &OwnedHandle,
-    ready: sync_mpsc::SyncSender<Result<(), DisplayShareError>>,
-    actions: mpsc::Sender<RecoveryAction>,
-) {
-    let mut message = MSG::default();
-    // Create the thread queue before registration so the first press is deliverable.
-    let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
-    let _hotkeys = match RegisteredHotkey::register_pair() {
-        Ok(hotkeys) => hotkeys,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    if ready.send(Ok(())).is_err() {
-        return;
-    }
-
-    let events = [HANDLE(stop.as_raw_handle())];
-    loop {
-        let wake = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                Some(&events),
-                INFINITE,
-                QS_POSTMESSAGE,
-                MWMO_INPUTAVAILABLE,
-            )
-        };
-        if wake.0 != WAIT_OBJECT_0.0 + 1 {
-            return;
-        }
-        // Keep each batch bounded so the stop event wins under a busy queue.
-        for _ in 0..32 {
-            if !unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-                break;
-            }
-            if message.message == WM_QUIT {
-                return;
-            }
-            if message.message == WM_HOTKEY {
-                if let Some(action) = RecoveryAction::from_id(message.wParam.0) {
-                    if matches!(
-                        actions.try_send(action),
-                        Err(mpsc::error::TrySendError::Closed(_))
-                    ) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,19 +461,5 @@ mod tests {
             LRESULT(0)
         });
         assert!(!guard.is_installed());
-    }
-
-    #[test]
-    fn recovery_shortcuts_deliver_distinct_explicit_actions() {
-        assert_eq!(
-            RecoveryAction::from_id(RecoveryAction::Unlock.id() as usize),
-            Some(RecoveryAction::Unlock)
-        );
-        assert_eq!(
-            RecoveryAction::from_id(RecoveryAction::Show.id() as usize),
-            Some(RecoveryAction::Show)
-        );
-        assert_ne!(RecoveryAction::Unlock.id(), RecoveryAction::Show.id());
-        assert_eq!(RecoveryAction::from_id(0), None);
     }
 }

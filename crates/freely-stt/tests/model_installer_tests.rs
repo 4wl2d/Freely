@@ -95,6 +95,57 @@ async fn install_verify_repair_and_remove_use_actual_filesystem_transaction() {
 }
 
 #[tokio::test]
+async fn rechecking_changed_files_clears_the_verified_progress() {
+    let dir = TempDir::new().unwrap();
+    let mut installer = make_writer_installer(dir.path().to_owned(), CONTENT.to_vec());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let target = installer.install(cancel.clone()).await.unwrap();
+    assert_eq!(installer.progress().phase, "Verified");
+
+    installer.manifest.schema_version = 2;
+    assert_eq!(
+        installer.verified_installation(&cancel),
+        Err(ModelInstallError::InvalidManifest)
+    );
+    assert_eq!(installer.progress().fraction(), 0.0);
+    installer.manifest.schema_version = 1;
+    installer.verified_installation(&cancel).unwrap();
+
+    fs::write(target.join("weights.bin"), vec![0; CONTENT.len()]).unwrap();
+    assert_eq!(
+        installer.verified_installation(&cancel),
+        Err(ModelInstallError::ChecksumMismatch)
+    );
+    assert_ne!(installer.progress().phase, "Verified");
+    assert_eq!(installer.progress().fraction(), 0.0);
+
+    fs::write(target.join("weights.bin"), CONTENT).unwrap();
+    installer.verified_installation(&cancel).unwrap();
+    fs::remove_dir_all(target).unwrap();
+    assert_eq!(
+        installer.verified_installation(&cancel),
+        Err(ModelInstallError::NotInstalled)
+    );
+    assert_eq!(installer.progress().phase, "Not installed");
+    assert_eq!(installer.progress().completed_bytes, 0);
+}
+
+#[tokio::test]
+async fn removing_an_already_deleted_cache_clears_local_progress() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("models");
+    let installer = make_writer_installer(root.clone(), CONTENT.to_vec());
+    installer
+        .install(Arc::new(AtomicBool::new(false)))
+        .await
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    installer.remove_installed_model().unwrap();
+    assert_eq!(installer.progress().phase, "Not installed");
+    assert_eq!(installer.progress().completed_bytes, 0);
+}
+
+#[tokio::test]
 async fn checksum_failure_preserves_old_model_and_removes_staging() {
     let dir = TempDir::new().unwrap();
     let cancel = Arc::new(AtomicBool::new(false));

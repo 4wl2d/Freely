@@ -1,35 +1,89 @@
-# Native shortcuts and local preferences in the Swift preview
+# Desktop settings and connections
 
-This record applies to the preview at `4f79b8f`. The [Desktop settings and shortcut model](freely-1.0.0-parity.md) uses separate files and credentials.
+Start in [DesktopSettings](../crates/freely-storage/src/desktop_settings.rs).
+Its defaults turn off automatic answers and system audio. The nested
+`AppPreferences` type also serves the older preview, whose defaults differ.
+Create a new Desktop profile through `DesktopSettings::default()`.
 
-`HotkeyController` is `@MainActor @Observable`. Construct one at the application composition root with an action callback, call `configure(preferences.shortcuts)` after loading/saving preferences, and keep it alive until app termination. Read `statuses[action]?.message` in Settings. Each of the ten `HotkeyAction` cases has a menu equivalent; registration failure must leave that menu action usable. Call `unregisterAll()` before termination. Reconfiguration removes old registrations and disables unresolved conflicts instead of silently assigning two actions to one key.
+## What belongs where
 
-```swift
-let hotkeys = HotkeyController { action in
-    // Switch over HotkeyAction and call the corresponding application-owned action.
-}
-hotkeys.configure(preferences.shortcuts)
-```
+| Data | Owner |
+| --- | --- |
+| Desktop preferences, chosen models, profiles, shortcuts and connection metadata | [DesktopSettingsStore](../crates/freely-storage/src/desktop_settings/store.rs) |
+| API keys and region or endpoint scopes | [Native credential stores](../crates/freely-llm/src/credentials) and [cloud speech credentials](../crates/freely-desktop/src/connections/cloud_speech/credentials.rs) |
+| Plan registration and grants | [Account metadata](../crates/freely-storage/src/chatgpt_plan.rs), [Plan vault](../crates/freely-llm/src/chatgpt_plan_vault.rs) and [the desktop account owner](../crates/freely-desktop/src/connections/chatgpt_plan.rs) |
+| Unsaved profile text and delete confirmation | [Profile editor](../crates/freely-desktop/src/ui/profiles.rs) |
+| Session notes, audio, transcript and current screen permission | The active meeting. An export is a separate user-selected file. |
 
-The implementation uses `RegisterEventHotKey`, exclusive registration and an application Carbon event handler, all on the main thread. `CopySymbolicHotKeys` checks enabled macOS shortcuts before registration. It does not install an event tap, monitor arbitrary key presses, require Accessibility, activate the app, or type into another application. The callback executes only for this controller's registered signature/ID. Handler context ownership uses a retained weak reference so an OS cleanup failure cannot leave a dangling C pointer.
+Desktop stores `settings.json` under
+`~/Library/Application Support/Freely/Desktop/` on macOS and
+`%LOCALAPPDATA%\Freely\Desktop\` on Windows. Each platform keeps downloaded
+models separate from the app binary. Windows saves compact panel coordinates
+separately so moving the panel does not invalidate a meeting's settings revision.
+The earlier macOS preview's `Freely/preferences.json` and its credential
+namespace stay separate.
 
-The initial assignments are Control–Option–Command plus `1` through `0`, in this order: start/stop, overlay, answer, capture/analyze, expand, clear, pin, microphone pause, system-audio pause, end session. Settings may choose any supported physical key code with Command or Control, or disable a shortcut by setting its chord to `nil`. `ShortcutKey` supplies a native picker list and `ShortcutChord.label` supplies display text. Labels describe US keyboard positions; other layouts retain physical-key behavior. Bare characters and modifier-only combinations are rejected. This conservative modifier rule works with the macOS 15.0 baseline; Apple's [Sequoia hotkey discussion](https://developer.apple.com/forums/thread/763878) documents version-sensitive restrictions on Option/Shift-only registration. Installed `CarbonEvents.h` was checked on 2026-09-07 for thread affinity, exclusive registration, symbolic conflicts and cleanup semantics. Conflict checks cannot enumerate every app-specific menu shortcut; the app reports actual registration failures and preserves menu alternatives.
+## Add or edit a setting
 
-`PreferencesStore` is an actor that reads/writes `~/Library/Application Support/Freely/preferences.json` (schema 2). At the default app location, its first `load()` copies legacy settings/models once and records a migration marker. An absent preferences file otherwise returns defaults. Explicit test directories do not run legacy migration. `save(_:)` validates bounds and atomically replaces the file; the directory is mode 0700 and the file 0600. These permissions are not encryption. Corrupt or newer-format files are preserved, produce a typed remediation error, and cannot be overwritten by an automatic save. An explicit `clearConfiguration()` removes this app's preference/profile file and permits a fresh save. Keychain deletion and optional model removal have separate owners in the application's Clear local data action.
+1. Define its default, persisted shape, validation and load behavior in
+   `freely-storage`. Preserve existing IDs, field names and optional-field
+   defaults. Test an older document, malformed input and a future version.
+   Start with [the storage tests](../crates/freely-storage/tests/desktop_settings_tests).
+2. Add shared editing rules in [ui](../crates/freely-desktop/src/ui).
+   The screen that renders a choice owns a draft and a revision. A button or
+   delayed callback must still refer to that revision at commit time.
+3. Expose it through [Mac Settings](../crates/freely-desktop/src/bin/freely_mac_panel/view/settings_pages.rs)
+   and [Windows Settings](../crates/freely-desktop/src/windows_app/view/settings.rs).
+   Include labels for both languages, keyboard behavior and native accessibility.
+4. Acquire the writer, read the current document and compare the relevant
+   fields before merging the edit. Preserve unrelated changes. Release the
+   writer before starting asynchronous work. The [store example](../crates/freely-storage/src/desktop_settings/store.rs)
+   demonstrates the order. Use `read_with_revision` when a later action needs
+   to validate the exact saved bytes.
+5. Check how the setting reaches a meeting. `for_meeting(true)` produces a
+   disposable transcription-only snapshot, clearing answer routes, approval
+   and profile context. It keeps the speech choice. Never save this projection
+   back over the user's profile.
 
-`AppPreferences` persists AI, audio, overlay, shortcut and saved-profile choices. API keys, session notes, live screen consent, transcripts, audio, screenshots, generation state and pinned answers have no persistence fields. Screen consent must reset for every new session. An audio application is persisted by bundle identifier, never stale PID. A nil microphone UID follows the current system default. Only English STT is exposed; answer language is independently configurable. Automatic answers are enabled after session start; local-speech triggers and experimental speculation default off.
+## Change an answer connection
 
-At most 20 profiles are saved. Each profile has role, professional background, technology stack, project context, answer preferences, vocabulary, custom instructions and imported text. `selectedProfileID` is nil initially. Missing selection never falls back to another profile. Use `preferences.selectedProfile?.selectedContext(for: questionText, maximumBytes: 2_000)` to select bounded relevant paragraphs; show its `isLimited` indicator when context was omitted. The result preserves whole source paragraphs and their field labels, with deterministic lexical relevance ranking. Then pass only its text to the domain `ContextConfiguration.selectedProfile`; the domain builder still owns final request budgeting. `contextText` exposes the full selected profile for editing/simple inspection and should not bypass relevance selection for large imports. Vocabulary text is saved as context, not evidence that the STT backend supports vocabulary hints or permission to rewrite uncertain speech.
+Use the [route selectors](../crates/freely-storage/src/desktop_settings/routes.rs).
+Desktop v1 stores one optional field per route. A successful selection replaces
+its peers. Clearing a particular route must leave a different active selection
+intact. The approval identity includes the recipient, account or credential
+scope and exact model. Preserve its encoded field order.
 
-`ProfileTextImporter.read(url:)` accepts a user-chosen local UTF-8 `.txt`, `.md` or `.markdown` file up to 128 KiB. It reads a bounded amount, handles a UTF-8 BOM, rejects invalid/empty/binary text, and leaves the original file unchanged. Store the returned derivative only after the user explicitly saves the profile. PDF/scanned imports produce a clear unsupported-format error. The overall JSON file limit is 4 MiB, with tighter per-field profile and overlay/AI setting limits in `AppPreferences.validated()`.
+A verification request can finish after another Settings window commits.
+Compare the reviewed route again under the writer lock. Confirm the saved
+selection before retiring a replaced key. A failed directory sync can follow
+a successful rename. Read the committed state before deciding which credential
+is safe to remove. [Custom answer setup](../crates/freely-desktop/src/connections/custom_answer.rs)
+shows this sequence.
 
-## Executed verification
+## Change a speech connection
 
-```sh
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer FREELY_HOTKEY_TEST=1 \
-  swift test --filter 'PreferencesTests|ShortcutTests'
-```
+Both panels use [SpeechDisclosure](../crates/freely-desktop/src/connections/cloud_speech/disclosure.rs)
+to show the effective language and destination before opening a vault or
+transmitting audio. A provider can use a locale, a language code or its own
+default. A file upload also has a chunk duration and billing terms. Verify the
+displayed destination against the [configured recognizer](../crates/freely-desktop/src/connections/cloud_speech.rs)
+using a fixture key.
 
-On 2026-09-07, **10 tests passed, zero failures, 0.072 s test execution** (latest run, 04:26:23 local test timestamp). The enabled native test registered an actual Carbon global hotkey, observed an exclusive conflict, reconfigured it, released it and registered it again; it used no keyboard monitoring or synthetic keystrokes. Preferences tests exercised atomic replacement, permissions, corruption/newer-format preservation, explicit reset, profile selection, bounds and import source preservation. Application-owned files compiled in Swift 6 mode with macOS 15 deployment.
+The credential scope can depend on a project, region or endpoint. A model
+change alone need not create a different key. [The per-meeting grant](../crates/freely-app/src/session/cloud_speech.rs)
+binds the reviewed sources and recipient to one start request. A previously
+rendered button must never approve a later request.
 
-Actual physical shortcut activation while another application is frontmost and native Settings interactions remain separate GUI validation. Registration/conflict tests do not establish that every keyboard layout, Spaces or fullscreen workflow was exercised.
+## Shortcuts
+
+The [saved shortcut types](../crates/freely-storage/src/shortcuts.rs) represent
+physical keys and modifier masks. Registration lives in the
+[macOS host](../crates/freely-mac-host/src/bin/freely_mac_host/host/quartz.rs)
+and [Windows hotkey owner](../crates/freely-desktop/src/windows_app/hotkey.rs).
+The Hint defaults are Command+Enter and Ctrl+Enter respectively. Keep a panel
+action available when registration fails. Check held keys, a non-English
+keyboard layout and marked text in the native editor.
+
+See [privacy and permissions](privacy-and-permissions.md) for the user's
+choices and [the Swift preview record](archive/swift-preview/integration-settings.md)
+for historical compatibility.

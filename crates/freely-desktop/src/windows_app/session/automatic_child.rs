@@ -2,10 +2,10 @@ use super::automatic_wire::{AutomaticDemand, AutomaticGrant, AutomaticResult, Wi
 use super::observation::Observation;
 use super::revocation::{ChildAbortEvent, RevocationEvent};
 use super::vision::{upload_remaining, MAX_IMAGE_BYTES};
-use super::wire::read_visual_image;
 use anyhow::{ensure, Result};
 use freely_core::SessionId;
-use freely_desktop::scene_trace::clock_ns;
+use freely_desktop::clock::now_ns as clock_ns;
+use freely_desktop::session_wire::read_visual_image;
 use freely_desktop::windows_screen_context::automatic::{
     AutomaticCaptureCredit, AutomaticCaptureRequest, OwnedAutomaticCapture,
 };
@@ -18,8 +18,6 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use windows::Win32::Foundation::WAIT_TIMEOUT;
-use windows::Win32::System::Threading::WaitForSingleObject;
 
 const IMAGE_READ_GRACE: Duration = Duration::from_millis(500);
 
@@ -68,16 +66,7 @@ impl ChildAutomatic {
         let Some(selection) = selection else {
             return Ok(None);
         };
-        let available = Arc::new({
-            let revoke = Arc::clone(&revoke);
-            let owner = Arc::clone(owner);
-            move || {
-                !revoke.is_signalled()
-                    && unsafe {
-                        WaitForSingleObject(super::super::panel_process::handle(&owner), 0)
-                    } == WAIT_TIMEOUT
-            }
-        });
+        let available = revoke.admission_while_owned(owner);
         let (broker, requests) = OwnedAutomaticCapture::new(grant.grant, epoch, available, credit);
         if meeting
             .enable_owned_automatic(
@@ -234,9 +223,9 @@ fn decode_credit(
 #[cfg(test)]
 mod tests {
     use super::super::automatic_wire::AutomaticFrame;
-    use super::super::wire::{read_frame, write_frame, write_visual_image};
     use super::*;
     use freely_core::{GenerationIdentity, QuestionId, SessionEpoch, VisualSnapshotId};
+    use freely_desktop::session_wire::{read_frame, write_frame, write_visual_image};
 
     #[tokio::test]
     async fn an_old_automatic_grant_drains_its_image_without_consuming_the_next_control() {

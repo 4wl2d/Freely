@@ -2,12 +2,12 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::credentials::{CredentialFilter, CredentialStoring};
+use crate::credentials::{load_api_key, CredentialStoring, SecretString};
+use crate::http::events::{self, FirstOutput, StreamFailure};
+use crate::http::parse_retry_after;
 use crate::jobs::{RequestJobs, RequestOutput};
-use crate::responses_http::{load_api_key, parse_retry_after};
-use crate::sse::SseParser;
 use crate::types::{
-    LlmError, LlmEvent, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
+    LlmError, LlmEventStream, LlmProviding, LlmRequest, SharedRequestBudget, XaiError,
 };
 use chrono::Utc;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -26,9 +26,7 @@ const API_VERSION: &str = "2026-10-21";
 const MAX_PAGE_BYTES: usize = 512 * 1_024;
 const PAGE_LIMIT: usize = 100;
 const MAX_CATALOG_PAGES: usize = 20;
-const MAX_STREAM_BYTES: usize = 4 * 1_024 * 1_024;
 const FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct AnthropicConfiguration {
@@ -40,11 +38,21 @@ pub struct AnthropicConfiguration {
 }
 
 impl AnthropicConfiguration {
+    fn token_budget(&self) -> crate::limits::TokenBudget {
+        crate::limits::TokenBudget::new(
+            self.model_context_limit,
+            self.normal_output_tokens,
+            self.detailed_output_tokens,
+        )
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
+        let limits =
+            crate::OutputTokenLimits::for_api(freely_storage::ApiAnswerProvider::Anthropic);
         Self {
             model: model.into(),
-            normal_output_tokens: 1_024,
-            detailed_output_tokens: 4_096,
+            normal_output_tokens: limits.normal,
+            detailed_output_tokens: limits.detailed,
             model_context_limit: 24_000,
         }
     }
@@ -147,15 +155,7 @@ impl AnthropicMessagesProvider {
         origin: &str,
         https_only: bool,
     ) -> Self {
-        let client = Client::builder()
-            .https_only(https_only)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(2)
-            .build()
-            .expect("build rustls http2 client");
+        let client = crate::http::direct_client(https_only).map_err(AnthropicError::transport);
         Self {
             connection: Connection {
                 origin: Url::parse(origin).expect("valid fixed Anthropic origin"),
@@ -177,6 +177,10 @@ impl AnthropicMessagesProvider {
 }
 
 impl LlmProviding for AnthropicMessagesProvider {
+    fn input_token_limit(&self, detailed: bool) -> usize {
+        self.configuration.token_budget().input(detailed, 0)
+    }
+
     fn stream(
         &self,
         request: LlmRequest,
@@ -189,16 +193,14 @@ impl LlmProviding for AnthropicMessagesProvider {
             let body = MessagesRequest::build(&request, &self.configuration)?;
             let connection = self.connection.clone();
             let budget = self.budget.clone();
-            let deadline = Duration::from_secs(if request.detailed { 120 } else { 60 });
+            let detailed = request.detailed;
             self.jobs
                 .spawn(epoch, move |output| async move {
-                    let result = tokio::select! {
-                        biased;
-                        _ = output.cancelled() => Err(LlmError::Cancelled),
-                        result = timeout(deadline, connection.generate(body, &budget, &output)) =>
-                            result.unwrap_or_else(|_| Err(AnthropicError::TimedOut.into())),
-                    };
-                    result.map_err(AnthropicError::shared_error)
+                    let request = connection.generate(body, &budget, &output);
+                    output
+                        .run_http(detailed, AnthropicError::TimedOut.into(), request)
+                        .await
+                        .map_err(AnthropicError::shared_error)
                 })
                 .map_err(AnthropicError::shared_error)
         })
@@ -212,23 +214,31 @@ impl LlmProviding for AnthropicMessagesProvider {
 #[derive(Clone)]
 struct Connection {
     origin: Url,
-    client: Client,
+    client: Result<Client, AnthropicError>,
     credentials: Arc<dyn CredentialStoring>,
 }
 
 impl Connection {
-    async fn key(&self) -> Result<String, AnthropicError> {
+    async fn key(&self) -> Result<SecretString, AnthropicError> {
         load_api_key(self.credentials.clone())
             .await
             .map_err(|_| AnthropicError::MissingCredential)
     }
 
-    fn request(&self, method: Method, url: Url, key: &str) -> RequestBuilder {
-        self.client
+    fn request(
+        &self,
+        method: Method,
+        url: Url,
+        key: &str,
+    ) -> Result<RequestBuilder, AnthropicError> {
+        Ok(self
+            .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .request(method, url)
             .bearer_auth(key)
             .header("anthropic-version", API_VERSION)
-            .header(reqwest::header::CACHE_CONTROL, "no-store")
+            .header(reqwest::header::CACHE_CONTROL, "no-store"))
     }
 
     async fn models(&self) -> Result<Vec<AnthropicModel>, AnthropicError> {
@@ -249,7 +259,7 @@ impl Connection {
                 }
             }
             let response = self
-                .request(Method::GET, url, &key)
+                .request(Method::GET, url, &key)?
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(Duration::from_secs(10))
                 .send()
@@ -263,8 +273,8 @@ impl Connection {
             }
             for model in page.data {
                 if model.kind != "model"
-                    || !valid_identifier(&model.id, 256)
-                    || !valid_identifier(&model.display_name, 1_024)
+                    || !freely_storage::valid_model_id(&model.id)
+                    || !valid_display_name(&model.display_name)
                     || model.id.contains(key.as_str())
                     || model.display_name.contains(key.as_str())
                     || !seen.insert(model.id.clone())
@@ -281,7 +291,7 @@ impl Connection {
             }
             cursor = Some(
                 page.last_id
-                    .filter(|id| valid_identifier(id, 256))
+                    .filter(|id| freely_storage::valid_model_id(id))
                     .ok_or(AnthropicError::MalformedCatalog)?,
             );
         }
@@ -302,7 +312,7 @@ impl Connection {
             .join("/v1/messages")
             .expect("fixed Anthropic messages path");
         let http = self
-            .request(Method::POST, url, &key)
+            .request(Method::POST, url, &key)?
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
@@ -316,16 +326,13 @@ impl Connection {
 
 async fn read_page(mut response: Response) -> Result<ModelsPage, AnthropicError> {
     check_status(&response)?;
-    if !has_content_type(&response, "application/json") {
-        return Err(AnthropicError::MalformedCatalog);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(AnthropicError::transport)? {
-        if chunk.len() > MAX_PAGE_BYTES - bytes.len() {
-            return Err(AnthropicError::MalformedCatalog);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::http::json_body(
+        &mut response,
+        MAX_PAGE_BYTES,
+        AnthropicError::MalformedCatalog,
+        AnthropicError::transport,
+    )
+    .await?;
     let page: ModelsPage =
         serde_json::from_slice(&bytes).map_err(|_| AnthropicError::MalformedCatalog)?;
     if page.data.len() > PAGE_LIMIT {
@@ -340,62 +347,31 @@ async fn receive_messages(
     key: &str,
 ) -> Result<(), LlmError> {
     let first_deadline = Instant::now() + FIRST_OUTPUT_TIMEOUT;
-    let mut response = timeout_at(first_deadline, http.send())
+    let response = timeout_at(first_deadline, http.send())
         .await
         .map_err(|_| AnthropicError::TimedOut)?
         .map_err(AnthropicError::transport)?;
     check_status(&response)?;
-    if !has_content_type(&response, "text/event-stream") {
-        return Err(AnthropicError::MalformedStream.into());
-    }
-    let mut framer = SseParser::default();
     let mut decoder = stream::MessagesStream::default();
-    let mut secret = CredentialFilter::new(key);
-    let mut visible = false;
-    let mut total_bytes = 0;
-    loop {
-        let idle_deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
-        let deadline = if visible {
-            idle_deadline
-        } else {
-            idle_deadline.min(first_deadline)
-        };
-        let Some(chunk) = timeout_at(deadline, response.chunk())
-            .await
-            .map_err(|_| AnthropicError::TimedOut)?
-            .map_err(AnthropicError::transport)?
-        else {
-            break;
-        };
-        output.check_cancelled()?;
-        if chunk.len() > MAX_STREAM_BYTES - total_bytes {
-            return Err(AnthropicError::MalformedStream.into());
-        }
-        total_bytes += chunk.len();
-        for byte in chunk {
-            if let Some(frame) = framer
-                .append_byte(byte)
-                .map_err(|_| AnthropicError::MalformedStream)?
-            {
-                for event in secret
-                    .filter(decoder.decode(frame)?)
-                    .map_err(|_| AnthropicError::MalformedStream)?
-                {
-                    if let LlmEvent::TextDelta(text) = &event {
-                        visible |= !text.trim().is_empty();
-                    }
-                    output.emit(event)?;
-                }
-                if decoder.is_terminal() {
-                    return Ok(());
-                }
+    events::receive(
+        response,
+        output,
+        key,
+        FirstOutput::By(first_deadline),
+        |failure| match failure {
+            StreamFailure::Job(error) => error,
+            StreamFailure::TimedOut => AnthropicError::TimedOut.into(),
+            StreamFailure::Network => AnthropicError::Network.into(),
+            StreamFailure::Malformed | StreamFailure::ReflectedCredential => {
+                AnthropicError::MalformedStream.into()
             }
-        }
-    }
-    framer
-        .finish()
-        .map_err(|_| AnthropicError::MalformedStream)?;
-    Err(AnthropicError::Interrupted.into())
+        },
+        |frame| match frame {
+            Some(frame) => decoder.decode(frame).map_err(Into::into),
+            None => Err(AnthropicError::Interrupted.into()),
+        },
+    )
+    .await
 }
 
 fn check_status(response: &Response) -> Result<(), AnthropicError> {
@@ -423,17 +399,8 @@ fn check_status(response: &Response) -> Result<(), AnthropicError> {
     }
 }
 
-fn has_content_type(response: &Response, expected: &str) -> bool {
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-}
-
-fn valid_identifier(value: &str, max_bytes: usize) -> bool {
-    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+fn valid_display_name(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 1_024 && !value.chars().any(char::is_control)
 }
 
 #[derive(Deserialize)]
@@ -471,31 +438,17 @@ impl MessagesRequest<'_> {
         request: &LlmRequest,
         configuration: &AnthropicConfiguration,
     ) -> Result<Vec<u8>, AnthropicError> {
+        let budget = configuration.token_budget();
         if request.image.is_some() {
             return Err(AnthropicError::UnsupportedImage);
         }
-        if !valid_identifier(&configuration.model, 256)
-            || !(1..=32_768).contains(&configuration.normal_output_tokens)
-            || !(1..=32_768).contains(&configuration.detailed_output_tokens)
+        if !freely_storage::valid_model_id(&configuration.model)
+            || !budget.valid_output(1)
             || configuration.model_context_limit == 0
         {
             return Err(AnthropicError::InvalidConfiguration);
         }
-        let max_tokens = if request.detailed {
-            configuration.detailed_output_tokens
-        } else {
-            configuration.normal_output_tokens
-        };
-        let text_bytes = request
-            .trusted_instructions
-            .len()
-            .saturating_add(request.selected_context.len());
-        let input_tokens = request.estimated_input_tokens.max(text_bytes.div_ceil(4));
-        if request.estimated_input_tokens == 0
-            || request.selected_context.trim().is_empty()
-            || input_tokens > 16_000
-            || input_tokens + max_tokens + 1_024 > configuration.model_context_limit
-        {
+        if !request.fits_text_budget(budget.input(request.detailed, 0)) {
             return Err(AnthropicError::ContextTooLarge);
         }
         let wire = MessagesRequest {
@@ -505,7 +458,7 @@ impl MessagesRequest<'_> {
                 role: "user",
                 content: &request.selected_context,
             }],
-            max_tokens,
+            max_tokens: budget.output(request.detailed),
             stream: true,
         };
         serde_json::to_vec(&wire).map_err(|_| AnthropicError::InvalidConfiguration)

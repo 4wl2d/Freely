@@ -2,6 +2,7 @@ use super::{
     CredentialStoreError, CredentialStoring, WindowsCredentialStore,
     AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES,
 };
+use crate::credentials::AWS_TRANSCRIBE_MAX_PAGES as MAX_PAGES;
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
 use uuid::Uuid;
@@ -17,7 +18,6 @@ const FORMAT_VERSION: u8 = 1;
 const MANIFEST_BYTES: usize = 1 + size_of::<u32>() + 32;
 const RECORD_LIMIT: usize = CRED_MAX_CREDENTIAL_BLOB_SIZE as usize;
 const INLINE_LIMIT: usize = RECORD_LIMIT - MANIFEST_BYTES;
-const MAX_PAGES: usize = AWS_TRANSCRIBE_CREDENTIAL_MAX_BYTES.div_ceil(RECORD_LIMIT);
 
 /// One immutable IAM credential per connection. Long STS records stay in
 /// Credential Manager and become readable only after all pages are written.

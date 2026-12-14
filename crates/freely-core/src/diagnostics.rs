@@ -1,3 +1,6 @@
+//! Bounded numeric measurements and per-source audio continuity. Native
+//! process measurements and diagnostic output belong in `freely-diag`.
+
 use crate::domain::{AudioDiscontinuity, AudioFrame, AudioSource, DiscontinuityCause, SourceEpoch};
 use std::collections::HashMap;
 

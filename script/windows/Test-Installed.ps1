@@ -32,7 +32,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$Architecture = $Architecture.ToLowerInvariant()
 Import-Module (Join-Path $PSScriptRoot 'Payload.psm1')
+Import-Module (Join-Path $PSScriptRoot 'PackageEvidence.psm1')
+Import-Module (Join-Path $PSScriptRoot 'InstalledSmoke.psm1')
 
 if (($ExpectedSigningCertificateThumbprint -or $ExpectedMsiSha256 -or $ExpectedComponentInventorySha256) -and
     (!$ExpectedMsiSha256 -or !$ExpectedComponentInventorySha256)) {
@@ -67,24 +70,14 @@ if ($CaptureHostedSetup -or $HostedWelcomeProbe) {
 function Invoke-Installer {
     param([string]$Operation, [string]$Package, [string]$Log)
 
-    $installer = Join-Path $env:SystemRoot 'System32/msiexec.exe'
     if ($HostedCheckpoint) {
-        $start = [Diagnostics.ProcessStartInfo]::new($installer)
-        $start.UseShellExecute = $false
-        foreach ($argument in @($Operation, $Package, '/qn', '/norestart', '/L*V', $Log)) {
-            $start.ArgumentList.Add($argument)
-        }
-        $process = [Diagnostics.Process]::Start($start)
+        Invoke-FreelyHostedMsi -Operation $Operation -Target $Package -Log $Log
+        return
     }
-    else {
-        $arguments = "$Operation ""$Package"" /qn /norestart /L*V ""$Log"""
-        $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
-    }
+    $installer = Join-Path $env:SystemRoot 'System32/msiexec.exe'
+    $arguments = "$Operation ""$Package"" /qn /norestart /L*V ""$Log"""
+    $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
     try {
-        if ($HostedCheckpoint -and !$process.WaitForExit(90000)) {
-            if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(2000) }
-            throw "Hosted msiexec $Operation timed out with unknown installer state. See $Log."
-        }
         if ($process.ExitCode -ne 0) {
             throw "msiexec $Operation exited with $($process.ExitCode). See $Log."
         }
@@ -128,29 +121,9 @@ if (!$PackageDirectory) {
     $PackageDirectory = Join-Path $PSScriptRoot '../../dist'
 }
 $directory = (Resolve-Path -LiteralPath $PackageDirectory).Path
-$name = "Freely-$Version-windows-$Architecture"
-$package = (Resolve-Path -LiteralPath (Join-Path $directory "$name.msi")).Path
-$msiHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($ExpectedMsiSha256 -and $msiHash -ine $ExpectedMsiSha256) {
-    throw 'MSI SHA-256 does not match the signed candidate record.'
-}
-$receipt = (Get-Content -LiteralPath "$package.sha256" -Raw).Trim()
-if ($receipt -cne "$msiHash  $name.msi") {
-    throw "MSI SHA-256 did not match $package.sha256"
-}
-$inventoryPath = Join-Path $directory "$name-components.json"
-$inventoryBytes = [IO.File]::ReadAllBytes($inventoryPath)
-$inventoryHash = [Convert]::ToHexString(
-    [Security.Cryptography.SHA256]::HashData($inventoryBytes)
-).ToLowerInvariant()
-if ($ExpectedComponentInventorySha256 -and $inventoryHash -ine $ExpectedComponentInventorySha256) {
-    throw 'Component inventory SHA-256 does not match the signed candidate record.'
-}
-$inventory = [Text.Encoding]::UTF8.GetString($inventoryBytes).TrimStart([char]0xfeff) | ConvertFrom-Json
-if ($inventory.schemaVersion -ne 1 -or $inventory.architecture -ne $Architecture -or
-    $inventory.package -cne "$name.msi") {
-    throw 'Component inventory does not apply to this MSI'
-}
+$candidate = Read-FreelyPackage -Directory $directory -Version $Version -Architecture $Architecture `
+    -ExpectedMsiSha256 $ExpectedMsiSha256 -ExpectedComponentInventorySha256 $ExpectedComponentInventorySha256
+$package = $candidate.path
 $expectedSigner = @{}
 if ($ExpectedSigningCertificateThumbprint) {
     Import-Module (Join-Path $PSScriptRoot 'Authenticode.psm1')
@@ -165,11 +138,7 @@ $app = Join-Path $installedPath 'freely-desktop.exe'
 $upgrade = $null
 if ($PSCmdlet.ParameterSetName -eq 'Upgrade') {
     . (Join-Path $PSScriptRoot 'InstalledUpgrade.ps1')
-    $candidateExe = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
-    if ($candidateExe.Count -ne 1 -or $candidateExe[0].sha256 -notmatch '^[0-9a-f]{64}$') {
-        throw 'Upgrade QA requires the exact candidate executable hash in the component inventory.'
-    }
-    $candidateExeSha256 = $candidateExe[0].sha256
+    $candidateExeSha256 = $candidate.executableSha256
     $upgrade = New-FreelyUpgradeRun -ComputerName $UpgradeQaComputerName -Sid $UpgradeQaAccountSid `
         -Architecture $Architecture -Version $Version -CandidateMsi $package -PreviousMsi $PreviousMsi `
         -PreviousVersion $PreviousVersion -PreviousMsiSha256 $PreviousMsiSha256 -PreviousExeSha256 $PreviousExeSha256 `
@@ -196,13 +165,7 @@ try {
         Assert-FreelyUpgradeFixtures $fixtures
     }
     if ($HostedCheckpoint) { & $HostedCheckpoint 'payloadInventory' }
-    Assert-FreelyPayload -Directory $installedPath -Architecture $Architecture
-    $installed = @(Get-FreelyPayloadInventory -Directory $installedPath)
-    $differences = Compare-Object -ReferenceObject $inventory.files -DifferenceObject $installed -Property path, sha256
-    if ($differences) {
-        $differences | Format-Table | Out-String | Write-Host
-        throw 'Installed files did not match the packaged inventory'
-    }
+    Assert-FreelyPayload -Directory $installedPath -Architecture $Architecture -ExpectedFiles $candidate.components
     if ($HostedCheckpoint) { & $HostedCheckpoint 'shortcuts' }
     Assert-DisplayShareShortcuts -Executable $app
     if ($ExpectedSigningCertificateThumbprint) {
@@ -221,43 +184,13 @@ try {
             Stdout = 'hosted-panel.stdout.log'; Stderr = 'hosted-panel.stderr.log'; Deadline = 45000
         }
     }
-    $readbackMethods = @('composedDesktop', 'windowReadback')
     try {
         $env:PATH = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
         $env:ORT_DYLIB_PATH = $null
         foreach ($launch in $launches) {
-            $start = @{
-                FilePath = $app
-                ArgumentList = "$($launch.Flag) ""$($launch.Report)"""
-                WorkingDirectory = $evidence
-                PassThru = $true
-                RedirectStandardOutput = Join-Path $evidence $launch.Stdout
-                RedirectStandardError = Join-Path $evidence $launch.Stderr
-            }
             if ($HostedCheckpoint) { & $HostedCheckpoint $launch.Flag }
-            $process = Start-Process @start
-            if (!$process.WaitForExit($launch.Deadline)) {
-                if ($HostedCheckpoint) {
-                    if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(2000) }
-                }
-                else {
-                    $process.Kill($true)
-                    $process.WaitForExit()
-                }
-                throw "Installed Freely $($launch.Flag) timed out"
-            }
-            if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $launch.Report -PathType Leaf)) {
-                throw "Installed Freely $($launch.Flag) did not produce smoke evidence (exit $($process.ExitCode))."
-            }
-            $result = Get-Content -LiteralPath $launch.Report -Raw | ConvertFrom-Json
-            if ($result.schemaVersion -ne 1 -or $result.architecture -ne $Architecture -or
-                $result.rendered -isnot [bool] -or !$result.rendered -or
-                $result.repainted -isnot [bool] -or !$result.repainted -or
-                $result.firstFrameReadback -cnotin $readbackMethods -or
-                $result.repaintReadback -cnotin $readbackMethods -or
-                $result.onnxRuntimeLoaded -isnot [bool] -or !$result.onnxRuntimeLoaded) {
-                throw "Installed Freely did not verify native rendering and ONNX Runtime. See $($launch.Report)."
-            }
+            Invoke-FreelyInstalledRenderCheck -Executable $app -Directory $evidence -Launch $launch `
+                -Architecture $Architecture -Hosted:([bool]$HostedCheckpoint)
         }
         if ($ResidentPanelCheck) {
             . (Join-Path $PSScriptRoot 'ResidentPanelSmoke.ps1')
@@ -291,13 +224,9 @@ try {
         }
         if ($VerifyHostedOwnedMeeting) {
             . (Join-Path $PSScriptRoot 'HostedOwnedMeetingSmoke.ps1')
-            $installedExe = @($inventory.files | Where-Object { $_.path -ceq 'freely-desktop.exe' })
-            if ($installedExe.Count -ne 1 -or $installedExe[0].sha256 -cnotmatch '^[0-9a-f]{64}$') {
-                throw 'Owned-meeting QA requires the exact executable hash in the MSI component inventory.'
-            }
             $ownedMeetingReport = Join-Path $evidence "freely-$Architecture-owned-meeting-$([guid]::NewGuid()).json"
             if ($HostedCheckpoint) { & $HostedCheckpoint 'ownedPreflight' }
-            Invoke-FreelyHostedOwnedMeetingSmoke -Executable $app -ExeSha256 ($installedExe[0].sha256) `
+            Invoke-FreelyHostedOwnedMeetingSmoke -Executable $app -ExeSha256 $candidate.executableSha256 `
                 -Directory $evidence -Probe $HostedWelcomeProbe -ProfileRoot $setupProfileRoot `
                 -ProfileExisted $setupProfileExisted -Report $ownedMeetingReport -Checkpoint $HostedCheckpoint `
                 -LiveTextSizeProbe $HostedLiveTextSizeProbe
@@ -312,9 +241,9 @@ try {
     $osTimeout = if ($HostedCheckpoint) { @{ OperationTimeoutSec = 10 } } else { @{} }
     $os = Get-CimInstance Win32_OperatingSystem @osTimeout
     $receipt = [ordered]@{
-        package = "$name.msi"
-        sha256 = $msiHash
-        inventorySha256 = $inventoryHash
+        package = [IO.Path]::GetFileName($package)
+        sha256 = $candidate.sha256
+        inventorySha256 = $candidate.componentsSha256
         os = $os.Caption
         osVersion = $os.Version
         architecture = $Architecture
@@ -374,7 +303,7 @@ try {
     Write-Host "Installed Freely startup proof: $report"
 }
 catch {
-    if ($upgrade -or $HostedCheckpoint) { $installSmokeFailure = $_ }
+    $installSmokeFailure = $_
     throw
 }
 finally {
@@ -394,14 +323,17 @@ finally {
         }
     }
     else {
-        if ($HostedCheckpoint) { & $HostedCheckpoint 'msiUninstall' 'unknown' }
         try {
-            Invoke-Installer -Operation /x -Package $package -Log (Join-Path $evidence 'uninstall.log')
+            try { if ($HostedCheckpoint) { & $HostedCheckpoint 'msiUninstall' 'unknown' } }
+            finally {
+                # A failed checkpoint must not strand a successful installation.
+                Invoke-Installer -Operation /x -Package $package -Log (Join-Path $evidence 'uninstall.log')
+            }
             if ($HostedCheckpoint) { & $HostedCheckpoint 'msiUninstalled' 'removed' }
         }
         catch {
             if (!$installSmokeFailure) { throw }
-            Write-Warning "Hosted install smoke MSI cleanup also failed. $($_.Exception.Message)"
+            Write-Warning "Install smoke MSI cleanup also failed. $($_.Exception.Message)"
         }
     }
 }

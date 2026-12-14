@@ -1,10 +1,9 @@
+use crate::limits::MAX_ANSWER_BYTES;
 use crate::sse::SseEvent;
 use crate::{LlmEvent, LlmIncompleteReason, LlmUsage};
 use serde::{de::IgnoredAny, Deserialize};
 
 use super::AnthropicError;
-
-const MAX_TEXT_BYTES: usize = 128 * 1_024;
 
 #[derive(Default)]
 pub(super) struct MessagesStream {
@@ -145,7 +144,7 @@ impl MessagesStream {
     }
 
     fn text(&mut self, text: String) -> Result<Vec<LlmEvent>, AnthropicError> {
-        if text.len() > MAX_TEXT_BYTES - self.text_bytes {
+        if text.len() > MAX_ANSWER_BYTES - self.text_bytes {
             return Err(AnthropicError::OutputTooLarge);
         }
         self.text_bytes += text.len();
@@ -587,7 +586,7 @@ mod tests {
     #[test]
     fn limits_total_text_bytes_across_chunks() {
         let mut stream = start();
-        let text = "界".repeat(MAX_TEXT_BYTES / 3);
+        let text = "界".repeat(MAX_ANSWER_BYTES / 3);
         assert_eq!(
             start_text(&mut stream, 0, &text),
             [LlmEvent::TextDelta(text)]
