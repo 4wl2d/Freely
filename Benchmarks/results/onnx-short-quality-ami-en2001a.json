@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "sampleRate": 16000,
+  "upstreamChecksumReceiptSha256": "51f1d044682bae04550c601db9201d339eaa48f87933d8d9923e528642172d21",
+  "fixturePlanSha256": "bff8666cd1496b313c47b08b778c7fa9e347d79b482d6bbb87e825737f95cfef",
+  "pcmSha256": {
+    "local.f32": "a5aa8bdc19f1834ce9358437c903bc47ba156bea56e11c1f897aee36b50d8b77",
+    "remote.f32": "e83aa808e2724fe421a75af7aabb4f02ee1aa9142aa5fbbbafb1a3e02df6fd7a"
+  },
+  "profiles": {
+    "localUser-5s": {
+      "windows": 60,
+      "referenceWords": 28,
+      "boundaryCrossingWords": 1,
+      "emptyReferenceWindows": 57
+    },
+    "localUser-1s": {
+      "windows": 60,
+      "referenceWords": 0,
+      "boundaryCrossingWords": 0,
+      "emptyReferenceWindows": 60
+    },
+    "systemAudio-5s": {
+      "windows": 60,
+      "referenceWords": 893,
+      "boundaryCrossingWords": 53,
+      "emptyReferenceWindows": 0
+    },
+    "systemAudio-1s": {
+      "windows": 60,
+      "referenceWords": 153,
+      "boundaryCrossingWords": 46,
+      "emptyReferenceWindows": 10
+    }
+  }
+}

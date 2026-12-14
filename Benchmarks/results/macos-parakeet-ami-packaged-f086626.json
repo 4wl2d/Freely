@@ -1,0 +1,105 @@
+{
+  "scope": "Unpaced AMI EN2001a held-out whole-source WER through in-process Core ML and a packaged native Core ML worker",
+  "benchmarkTree": "32d4e7efab1b7f6bf46a3c49ae233630cb18dcbe",
+  "benchmarkRevision": "10d19dc9a25895712b5a84d15b283d93418ec752",
+  "benchmarkExecutableSha256": "67853f5f3b5c938933785ea3991c6f955af3d0df18f0bfc0a2e9c9f8f5ae2eda",
+  "benchmarkSourceSha256": "e9e150e733eead904c877cd1a6995bf000ca498d5eae281b8e6b5a958457eeec",
+  "workerPackageRevision": "fc1594cc6e3f5215f5d533c443d2ac1e0dae61ee",
+  "workerPackageTree": "f7b6e6fc4fdbc427d6974e5b5b669502e73d2efc",
+  "workerDmgSha256": "8eb7ed24272d55adbdf6375bcaf27f41aaffe7ecea6978edfbc52f3102889196",
+  "workerExecutableSha256": "3b4bcbde7f8218460d2072c405b34d183b84c350e5d29e284c48156002a39d89",
+  "inputsReceiptSha256": "344230cf03718216d61e23aebea8a6c39e3a72612167c97c70803d26d570dc8c",
+  "endpointScorerSha256": "1a2954ac98f6ee410521bae35bf9908667453cf7c3cd9599562fc51194dc7aad",
+  "model": {
+    "id": "parakeet-tdt-v3-int8",
+    "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+    "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+    "verifiedFileCount": 21
+  },
+  "replayIntervalSeconds": [
+    1200,
+    1500
+  ],
+  "systemAudioWERLimit": 0.24,
+  "identicalDecodeAndEndpointSchedule": true,
+  "identicalHypothesesAndReferences": true,
+  "visibilityMeasured": false,
+  "productCoordinatorMeasured": false,
+  "loopbackNetworkDenied": true,
+  "detached": true,
+  "runs": {
+    "direct": {
+      "exitCode": 0,
+      "unpacedWallSeconds": 34.058,
+      "traceSha256": "6c7cb981ca721e790b9c0e56b1e802a602b3e9652f97de4a4379eb36c671d9c9",
+      "endpointScoreSha256": "c5db71579854bf2d5d2693a78e4e5606cb01e0693b1f0a1080aa2f9a1e5737a7",
+      "sources": [
+        {
+          "source": "localUser",
+          "engine": "coreml-direct-tdt-v3",
+          "referenceWords": 28,
+          "wordErrors": 14,
+          "WER": 0.5,
+          "audioSeconds": 300,
+          "frames20ms": 15000,
+          "segments": 3,
+          "skippedShortWindows": 1,
+          "metricVersion": 2,
+          "paced": false
+        },
+        {
+          "source": "systemAudio",
+          "engine": "coreml-direct-tdt-v3",
+          "referenceWords": 894,
+          "wordErrors": 210,
+          "WER": 0.2348993288590604,
+          "audioSeconds": 300,
+          "frames20ms": 15000,
+          "segments": 82,
+          "skippedShortWindows": 3,
+          "metricVersion": 2,
+          "paced": false
+        }
+      ],
+      "systemAudioGatePassed": true
+    },
+    "packaged": {
+      "exitCode": 0,
+      "unpacedWallSeconds": 45.261,
+      "traceSha256": "14e55fb49aa2462b26fbd9db93e5bc3d5ee3afd3bca72510b5c84a52c63af657",
+      "endpointScoreSha256": "76b648fb5430582f69303410d745d47d75c7198f6dcd5d4cff115e846ac0525e",
+      "sources": [
+        {
+          "source": "localUser",
+          "engine": "coreml-process-tdt-v3",
+          "referenceWords": 28,
+          "wordErrors": 14,
+          "WER": 0.5,
+          "audioSeconds": 300,
+          "frames20ms": 15000,
+          "segments": 3,
+          "skippedShortWindows": 1,
+          "metricVersion": 2,
+          "paced": false
+        },
+        {
+          "source": "systemAudio",
+          "engine": "coreml-process-tdt-v3",
+          "referenceWords": 894,
+          "wordErrors": 210,
+          "WER": 0.2348993288590604,
+          "audioSeconds": 300,
+          "frames20ms": 15000,
+          "segments": 82,
+          "skippedShortWindows": 3,
+          "metricVersion": 2,
+          "paced": false
+        }
+      ],
+      "systemAudioGatePassed": true
+    }
+  },
+  "schemaVersion": 1,
+  "workerPackagePullRequestHead": "f0866269192cfced3a40d31952a7357d654db9bd",
+  "privateReportSha256": "3de008751a33386ee65641199ea3ca2c583a09b966b29845fb47f0f389cd3bf0"
+}

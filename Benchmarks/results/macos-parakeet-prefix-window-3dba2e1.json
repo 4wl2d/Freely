@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "baseProductRevision": "69c75bf035d67a4f773647ba13dcf14ddb9408c4",
+  "instrumentationSourceRevision": "3dba2e1a7e9a09ad770d44f421fa0c7b6d05a874",
+  "instrumentationSourceTree": "382ac22f02896f03f2bfca2974d78b9f9fe8ce85",
+  "scope": "Native headless Core ML Parakeet replay of a frozen 60-second AMI EN2001a slice with one trailing second",
+  "host": {
+    "model": "Mac17,6",
+    "processor": "Apple M5 Max",
+    "systemVersion": "26.6.2"
+  },
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "partialCadenceExperimentMs": 80,
+  "earlyCoverageDeadlineSecondsAfterWord": 0.9,
+  "aggregateCounts": {
+    "fixed": 6,
+    "matchedAgain": 6,
+    "withEarlyFullWordCoverage": 6,
+    "tokenInAnyEarlyCoveredWindow": 0,
+    "matchingWindowCoversWord": 6,
+    "tokenInMatchingWindow": 6,
+    "firstEarlyAndMatchingStartAtSameFrame": 6
+  },
+  "additionalInputSeconds": {
+    "min": 1.22,
+    "max": 3.28
+  },
+  "remoteFirstWordCoordinatorP95Seconds": 1.3630362080000396,
+  "remoteMatchedReferenceWords": 159,
+  "remoteReferenceWords": 181,
+  "visibilityMeasured": false,
+  "evidenceSha256": {
+    "fixedCasesSha256": "6a1f197a75693b43b35bdd326aa2958795676f133ffc082d2e168db63b827bdc",
+    "experimentalPatchSha256": "ade49bceb91b007e168f4ca87fe9034d65cf919d5e1ed497f1e29714f3fea640",
+    "preparedReceiptSha256": "8cf55bce28c4041f88c83915478e7944f2c5d038ca7cc65f5fc589758342f706",
+    "nativeBinarySha256": "1843b67aba85cf3114e10a6e15a344690d716bb7af3db24d3faaf70fd27a4311",
+    "traceSha256": "b87b14864451735feb0742dea070bee04ab1cdbf6289e8d05c2f62580236f758"
+  },
+  "privateReportSha256": "9c09df504d94160034e5fa28245a911b2312baefeaa61d45943ea5b9c3735277"
+}

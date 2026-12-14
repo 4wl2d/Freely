@@ -1,0 +1,181 @@
+{
+  "schemaVersion": 1,
+  "scope": "Four native GitHub-hosted PR lanes with ad hoc macOS Desktop packages and unsigned installed Windows smoke. Synthetic surfaces use separate fixture launches.",
+  "pullRequestHead": "cf18d65807403afb9af4050d2bdc8fcfb93b5b72",
+  "workflowCheckout": "23d73a53e17415f195ecfa8af051767343b572eb",
+  "sourceTree": "111b481208e2457ff2862b59e82077dcb7558743",
+  "workflowRunId": 46998414259,
+  "workflowRunAttempt": 1,
+  "requiredJobId": 143900701828,
+  "workflowConclusion": "success",
+  "macos": [
+    {
+      "runner": "macos-15",
+      "jobId": 143884032591,
+      "packageArtifactId": 15669004939,
+      "welcomeArtifactId": 15670026722,
+      "firstRunArtifactId": 15668149501,
+      "provenanceSha256": "f4aebcea2965c500811ee74d5d3f79d15137313e1fbca8389d05f4ae10e98e61",
+      "packageSha256": {
+        "installer": "66e4aab7a2335f0368306f817e7892d85f3960b424b9bc8a5a396e7ad7ca31d6",
+        "inventory": "0195d77db4a2583a4ffb6107a82faee7c39923d446528ae8655e44efc31caa11",
+        "sbom": "631fea708f5cb0e41ae52fcfa6732dee6ed60b4118f577c28b494f917f6b1509"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "signing": "ad hoc",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.57300949096681,
+        "scaled": 43.711349487304616,
+        "relaunched": 43.711349487304616,
+        "welcome-ru": 23.99999999999997
+      },
+      "welcomePngSha256": {
+        "baseline": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4",
+        "scaled": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "relaunched": "2a1cf3e10ad574f1767e6ca36ab2bec0483bc9799011cf1ad01af75849577baf",
+        "welcome-ru": "c8ff48eabe1f75d4afc7b6ad991ee7c9060569f6644f554bf32b4395c15d4d9a"
+      }
+    },
+    {
+      "runner": "macos-26",
+      "jobId": 143884033064,
+      "packageArtifactId": 15670532618,
+      "welcomeArtifactId": 15670358055,
+      "firstRunArtifactId": 15670717514,
+      "provenanceSha256": "89aeb92f56d273b9a8c1b3b589da130dfa4effedaa6783ac6d64eee22cc5cb71",
+      "packageSha256": {
+        "installer": "824111c2a0600c72477fde1b5ff03974eb9f7c6a53ab8fbbc952d76fe6741036",
+        "inventory": "b6f9e202d4ddb2a6af4385d31e0ffdd6e4e55d22abf892f388f2f79ff7c1caf5",
+        "sbom": "631fea708f5cb0e41ae52fcfa6732dee6ed60b4118f577c28b494f917f6b1509"
+      },
+      "verifiedBundlePayloadFiles": 28,
+      "signing": "ad hoc",
+      "welcomeTitleHeightPx": {
+        "baseline": 24.57300949096681,
+        "scaled": 43.711349487304616,
+        "relaunched": 43.711349487304616,
+        "welcome-ru": 23.99999999999997
+      },
+      "welcomePngSha256": {
+        "baseline": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+        "scaled": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "relaunched": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+        "welcome-ru": "9f52b87eac9384cb4a38cb045c05545bcf2b4873287c3b681d578edc4f931eb3"
+      },
+      "syntheticPreviewSurfaces": {
+        "artifactId": 15670507095,
+        "pngSha256": {
+          "answer": "46fcc3354a21fe1da18745e622f5dbf62606fc998a9708ba1443621978e4c09e",
+          "connection-error": "8008a91a4ee77ad61f9077e4e5c61c867d7bcccd5ab257927d1ad535cda47190",
+          "meeting": "41d1155c4616010e851c9a105c2098779ffb7ffb2ccb1ce4cdce280225d18f99",
+          "presentation": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6"
+        }
+      }
+    }
+  ],
+  "windows": [
+    {
+      "architecture": "arm64",
+      "runner": "windows-11-arm",
+      "jobId": 143884033103,
+      "os": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "packageArtifactId": 15669726723,
+      "installedSmokeArtifactId": 15669888072,
+      "unsignedUpgradeArtifactId": 15669062836,
+      "provenanceSha256": "39e3404b9364ee8cb0d573f81a7e4fdd11cd0e0291568c37ef93b5304b0b2c27",
+      "packageSha256": {
+        "installer": "2733ae2cc061918fc8cb3f1fef79654fc63e8e3707e0b7a37b5b2143a1f97509",
+        "inventory": "99877a0f4e320197cf4ada37fd5211d0ab25b91d3f4432a2804e85c0c329cf9e",
+        "sbom": "5d0377919b9890682dc3fe08a82cdf1c9cb751442455d04ac1c5982054d76775"
+      },
+      "verifiedCabinetPayloadFiles": 24,
+      "installedExecutableSha256": "74c3cadfe892295d27f619a614982ab78e2e1d7141bed7cf0f06220a5de2df96",
+      "unsignedUpgradePassed": true,
+      "ordinaryClosePassed": true,
+      "verifiedWelcomeLanguages": [
+        "en",
+        "ru"
+      ],
+      "meetingJobEmpty": true,
+      "endToSessionExitMs": 65,
+      "cloudAudioRevocationAcknowledged": true,
+      "installedTextScaleEvidence": {
+        "scaleValueRecorded": false,
+        "liveScaleChangeRecorded": false,
+        "scope": "Hosted installed render and lifecycle at unreported system text scale"
+      },
+      "renderer": {
+        "is_software_emulated": false,
+        "device_name": "Microsoft Basic Render Driver",
+        "driver_name": "Unknown Vendor (ID: 0x1414)",
+        "driver_info": "10.0.26100.9818"
+      },
+      "firstFrameReadback": "windowReadback",
+      "repaintReadback": "windowReadback",
+      "syntheticSurfaces": {
+        "artifactId": 15669088148,
+        "pngSha256": {
+          "answer": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232",
+          "connection-error": "31598750a765678d1487d31412972c3613829a3977330a8b759e8895a7e2db0c",
+          "meeting": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4",
+          "presentation": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+        }
+      }
+    },
+    {
+      "architecture": "x64",
+      "runner": "windows-2025",
+      "jobId": 143884033188,
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "packageArtifactId": 15669966376,
+      "installedSmokeArtifactId": 15669956638,
+      "unsignedUpgradeArtifactId": 15669906757,
+      "provenanceSha256": "16d47d43b053fcce0988a7201b4167301027c5327a9fbbf0fb3a39f16bb1606d",
+      "packageSha256": {
+        "installer": "b720569ae46953daebedc59169b08c98b3936b3b53156817f0b0aa4600bec2a2",
+        "inventory": "8df356c6bafa6b39eb083bf95224ab5e91575dc17f1d69104f2ff94926e01baa",
+        "sbom": "0679356ef25c133c98dc72bcffb52fba18ac42c3a049efc22b13a70dc0481afe"
+      },
+      "verifiedCabinetPayloadFiles": 25,
+      "installedExecutableSha256": "73ba3517ef822ab588cccc5f5f72123cde537dc181d13581ce80e7effb3f8988",
+      "unsignedUpgradePassed": true,
+      "ordinaryClosePassed": true,
+      "verifiedWelcomeLanguages": [
+        "en",
+        "ru"
+      ],
+      "meetingJobEmpty": true,
+      "endToSessionExitMs": 28,
+      "cloudAudioRevocationAcknowledged": true,
+      "installedTextScaleEvidence": {
+        "scaleValueRecorded": false,
+        "liveScaleChangeRecorded": false,
+        "scope": "Hosted installed render and lifecycle at unreported system text scale"
+      },
+      "renderer": {
+        "is_software_emulated": false,
+        "device_name": "Microsoft Basic Render Driver",
+        "driver_name": "Unknown Vendor (ID: 0x1414)",
+        "driver_info": "10.0.26100.33648"
+      },
+      "firstFrameReadback": "composedDesktop",
+      "repaintReadback": "composedDesktop",
+      "syntheticSurfaces": {
+        "artifactId": 15669696558,
+        "pngSha256": {
+          "answer": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232",
+          "connection-error": "c62c10564cf95928f0c462df0f3836c0cb710b8fdca0b50db5a38b56650105a2",
+          "meeting": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4",
+          "presentation": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+        }
+      }
+    }
+  ],
+  "boundaries": [
+    "macOS text size used controlled Desktop profiles for the Welcome window, including a 200% relaunch and a separate Russian launch.",
+    "Windows installed render and lifecycle ran at an unreported system text scale. The receipts do not establish 200% rendering or a live scale change.",
+    "The optional Windows ONNX soak was skipped in this PR run. This receipt covers the hosted matrix and does not establish signed release acceptance."
+  ]
+}

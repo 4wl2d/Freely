@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "69c75bf035d67a4f773647ba13dcf14ddb9408c4",
+  "sourceTree": "f57b38699dafc5a024531e2e897ac1a1110d5624",
+  "scope": "Native ARM64 headless Custom OpenAI-compatible answer transport and meeting coordinator against a real loopback llama-server, using synthetic transcript fixtures",
+  "provider": {
+    "serverVersion": "version: 1.1.0-dev (build 12900, commit 441d04598)\nbuilt with AppleClang 21.0.0.21000101 for Darwin arm64",
+    "serverSha256": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2",
+    "archiveSha256": "bdd085f886c173251c0b5eb7481581e1bab1a631dcd3a07584c5344cfda8cb5e",
+    "model": "freely-fixture:qwen2.5-7b-instruct-q4_k_m",
+    "modelSha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49",
+    "testBinarySha256": "5c6dab38f5f2763640c7e7aab7955c11e3aef33e55ffa45aebeb9153d808f6be",
+    "modelPublisherRevision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f"
+  },
+  "privateHarnessSha256": "3328b68f52e1e85436033cf75724d7c64bdd416d8a5584125ec1ed1ee5767799",
+  "trials": {
+    "anonymous": {
+      "reportSha256": "e5c10344a061f6cab5f576f34910387c1e1fa1d304d74b3dc7b90db06c74aa5a",
+      "wrongSyntheticKeyHttpStatus": null,
+      "unknownModelRejected": true,
+      "blockedNonLoopbackProbe": true,
+      "actions": {
+        "hint": {
+          "streamFragments": 10,
+          "answerBytes": 53
+        },
+        "say": {
+          "streamFragments": 10,
+          "answerBytes": 53
+        },
+        "clarify": {
+          "streamFragments": 13,
+          "answerBytes": 69
+        },
+        "summary": {
+          "streamFragments": 43,
+          "answerBytes": 216
+        }
+      },
+      "stopRetainedPartialAndClosedStream": true,
+      "hintAfterStopCompleted": true,
+      "endClearedSummaryAndReturnedIdle": true,
+      "serverExitedWithEmptyProcessGroup": true,
+      "clarifyRepeatedExactPriorQuestion": false
+    },
+    "bearer": {
+      "reportSha256": "7d2e081888606584c6258f9530a5d68ab623fd3bdd0cc479ea5d4768144da91b",
+      "wrongSyntheticKeyHttpStatus": 401,
+      "unknownModelRejected": true,
+      "blockedNonLoopbackProbe": true,
+      "actions": {
+        "hint": {
+          "streamFragments": 10,
+          "answerBytes": 53
+        },
+        "say": {
+          "streamFragments": 10,
+          "answerBytes": 53
+        },
+        "clarify": {
+          "streamFragments": 32,
+          "answerBytes": 170
+        },
+        "summary": {
+          "streamFragments": 42,
+          "answerBytes": 210
+        }
+      },
+      "stopRetainedPartialAndClosedStream": true,
+      "hintAfterStopCompleted": true,
+      "endClearedSummaryAndReturnedIdle": true,
+      "serverExitedWithEmptyProcessGroup": true,
+      "clarifyRepeatedExactPriorQuestion": true
+    }
+  },
+  "acceptanceBoundary": "No installed UI, physical audio, native credential storage or live external provider. Authenticated Clarify repeated an already observed question."
+}

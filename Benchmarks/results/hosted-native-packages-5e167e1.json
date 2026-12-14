@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "sourceRevision": "5e167e16689fc03fed8c8d9eab4e2a27e04996f1",
+  "sourceTree": "1fa04b119bd0def18e3a0b5ca6f1f2cc81d03533",
+  "workflowCheckout": "3952d67f9827c81991610651633b26b61fb403c8",
+  "workflowRunId": 46971910898,
+  "scope": "Hosted native installation and synthetic scenarios. macOS bundles have ad hoc signatures. Windows installers are unsigned. Windows lifecycle smoke used an unavailable application and a disabled microphone. Windows Server x64 is separate from Windows 11 x64 client acceptance.",
+  "macos": [
+    {
+      "osVersion": "15.8.2",
+      "architecture": "arm64",
+      "jobId": 143788646774,
+      "artifacts": {
+        "package": 15657253472,
+        "firstRun": 15657694349
+      },
+      "verifiedPackageSha256": {
+        "installer": "2c8fce0207a9df41c8cdb20a5d680f77639aec01ec54cbc3a28f84a420fdd777",
+        "inventory": "136b74d8ffe9e7eee0f8bb5400cc8f9254c36bda6a34f6ec59f38071eca15bd7",
+        "sbom": "7cd4aefa3cf25d2c5328c116a00b8b6e0705b736c22b93e94df13fd6dbb5ed19"
+      },
+      "verifiedPayloadFiles": 28,
+      "deploymentTarget": "15.0",
+      "firstRunPngSha256": "a2344eafb014221eb0f8ab77640d52860a8cba003246659c29e5d2adfb6665e4"
+    },
+    {
+      "osVersion": "26.7.2",
+      "architecture": "arm64",
+      "jobId": 143788646037,
+      "artifacts": {
+        "package": 15656967507,
+        "firstRun": 15656792604,
+        "syntheticSurfaces": 15656823108
+      },
+      "verifiedPackageSha256": {
+        "installer": "c8a18f3160c90159c3d7f36a265501151f6f62f565aa99a683abcd0409a8af4a",
+        "inventory": "7f3352e9aba4dc6c93960891598964f196bf5dcaee6fe2d690fc1230e5dd1615",
+        "sbom": "7cd4aefa3cf25d2c5328c116a00b8b6e0705b736c22b93e94df13fd6dbb5ed19"
+      },
+      "verifiedPayloadFiles": 28,
+      "deploymentTarget": "15.0",
+      "firstRunPngSha256": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+      "preview": {
+        "receiptSha256": "7bfa05465546ab81129c6bd1e151615b7b6a963e4b5aa9109a8f505e959c4fdf",
+        "frames": {
+          "meeting": {
+            "width": 720,
+            "height": 520,
+            "sha256": "98077aa162a60ad1c2313af611e3b1a88fcef4b06ef11433d3580895e5e28778"
+          },
+          "answer": {
+            "width": 720,
+            "height": 520,
+            "sha256": "4ecd53e3b2f62710e29c4eb5c079112d3c05aadba07e638607255ef02056bbfe"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 572,
+            "sha256": "6d526b1bcae835acbdf777e90f3878c2e5aa13774a9806d4b0ebabf3796352e6"
+          },
+          "connection-error": {
+            "width": 720,
+            "height": 520,
+            "sha256": "eb89de2708440d71ec122edef7b31819636b2436ece3351ca3fe3f6aa2591506"
+          }
+        },
+        "presentationOwnedBySession": true
+      }
+    }
+  ],
+  "windows": [
+    {
+      "os": "Windows 11 Enterprise",
+      "osBuild": "10.0.26200",
+      "architecture": "arm64",
+      "jobId": 143788646788,
+      "artifacts": {
+        "package": 15655853189,
+        "unsignedUpgrade": 15655998163,
+        "installedSmoke": 15657282362
+      },
+      "verifiedPackageSha256": {
+        "installer": "97555c4ba95f63ca06c83fdfb05b93c82949cb6e6526655213920afde54cfe6b",
+        "inventory": "1d9dc8aeea5f929e40262232a7093469c3866c5351dc1824899a7f61d944fcb5",
+        "sbom": "564e66da8a721a7018bf31a39378b454f7538962abca162992bcb8fe9cff7dc8"
+      },
+      "executableSha256": "9ed63e75c66b61c4359e547171c19a05b16f87568e41749d3b0fd1a9d6e77d84",
+      "upgradeStatus": "passed",
+      "installedRenderReadback": {
+        "launchReport": {
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "onnxRuntimeLoaded": true
+        },
+        "hostedPanelReport": {
+          "firstFrameReadback": "windowReadback",
+          "repaintReadback": "windowReadback",
+          "onnxRuntimeLoaded": true
+        }
+      },
+      "lifecycle": {
+        "scenario": "unavailableApplication",
+        "launchWithoutArguments": true,
+        "expandedPanelObserved": true,
+        "matchedSessionForRevocation": true,
+        "answerLanguageBefore": "English",
+        "answerLanguageAfter": "Russian",
+        "endToSessionExitMs": 61,
+        "exitCodes": {
+          "owner": 0,
+          "panel": 0,
+          "session": 0
+        },
+        "ownedJobEmpty": true,
+        "traceSha256": "6782c234f08a0c3935fa98569cc6af8de21cd60dc9dcf0719a8d4fbf6f1f88e0"
+      },
+      "watchdog": {
+        "workerExitCode": 0,
+        "naturalJobWaitMs": 7,
+        "jobEmpty": true,
+        "installerState": "removed"
+      },
+      "syntheticSurfaces": {
+        "artifactId": 15657858197,
+        "frameReadback": "printWindowClient",
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "c62c10564cf95928f0c462df0f3836c0cb710b8fdca0b50db5a38b56650105a2"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
+    },
+    {
+      "os": "Windows Server 2025 Datacenter",
+      "osBuild": "10.0.26100",
+      "architecture": "x64",
+      "jobId": 143788646795,
+      "artifacts": {
+        "package": 15656658192,
+        "unsignedUpgrade": 15657257898,
+        "installedSmoke": 15655713882
+      },
+      "verifiedPackageSha256": {
+        "installer": "e90f6e50fa225d919ede8bb5ce26c1039a52ddc7bc9d8a4179d8e98ce1885c24",
+        "inventory": "1524011a9a825374922ac4382fbcfc40fb20fda4d6275a45e7cb86ede8ed0403",
+        "sbom": "010078dcc9e4010d40fc22435f4031d21c8c50f512ec79f4e844f6a692ff59dd"
+      },
+      "executableSha256": "9fb099bfa86362eb6bb50f1e27f8c90e77eff35e5e8906f86ac224b1f7b3b0cb",
+      "upgradeStatus": "passed",
+      "installedRenderReadback": {
+        "launchReport": {
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "onnxRuntimeLoaded": true
+        },
+        "hostedPanelReport": {
+          "firstFrameReadback": "composedDesktop",
+          "repaintReadback": "composedDesktop",
+          "onnxRuntimeLoaded": true
+        }
+      },
+      "lifecycle": {
+        "scenario": "unavailableApplication",
+        "launchWithoutArguments": true,
+        "expandedPanelObserved": true,
+        "matchedSessionForRevocation": true,
+        "answerLanguageBefore": "English",
+        "answerLanguageAfter": "Russian",
+        "endToSessionExitMs": 64,
+        "exitCodes": {
+          "session": 0,
+          "owner": 0,
+          "panel": 0
+        },
+        "ownedJobEmpty": true,
+        "traceSha256": "700175707284b447a6c10f5ba8d032234d0bff82129f0750a8d8fe8f12e7a0c4"
+      },
+      "watchdog": {
+        "workerExitCode": 0,
+        "naturalJobWaitMs": 8,
+        "jobEmpty": true,
+        "installerState": "removed"
+      },
+      "syntheticSurfaces": {
+        "artifactId": 15657403568,
+        "frameReadback": "printWindowClient",
+        "frames": {
+          "meeting": {
+            "width": 480,
+            "height": 108,
+            "sha256": "dbe977740441929814eb6cab2c7b1039873722747e567e7999d0b41c687356a4"
+          },
+          "answer": {
+            "width": 680,
+            "height": 670,
+            "sha256": "ebbe76100fd94902a53ab219a4a2e3bbf7501dc1e8721a2b68a663e37ea09232"
+          },
+          "connection-error": {
+            "width": 680,
+            "height": 670,
+            "sha256": "7d8868c925ff18853fa3aa5d0b4be0ecbda165d79de98238ef7449af9f1f5342"
+          },
+          "presentation": {
+            "width": 960,
+            "height": 540,
+            "sha256": "18b0dfdf1e6691b64c4716cef57164463c41d3c9882ee4756bd00fe5147ae9a6"
+          }
+        }
+      }
+    }
+  ],
+  "workflowRequiredJob": {
+    "jobId": 143807627819,
+    "conclusion": "success"
+  }
+}

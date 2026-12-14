@@ -3,9 +3,9 @@
 import concurrent.futures
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import urllib.request
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / '.cache'

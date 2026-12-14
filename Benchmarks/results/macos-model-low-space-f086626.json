@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "f0866269192cfced3a40d31952a7357d654db9bd",
+  "sourceTree": "f7b6e6fc4fdbc427d6974e5b5b669502e73d2efc",
+  "scope": "Native ARM64 macOS model installer component on a disposable real HFS+ volume",
+  "fileSystem": "HFS+",
+  "configuredImageBytes": 402653184,
+  "disposableFillerBytes": 167772160,
+  "hostArchitecture": "arm64",
+  "hostVersion": "26.6.2",
+  "parakeet": {
+    "modelId": "parakeet-tdt-v3-int8",
+    "revision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+    "manifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+    "result": "InsufficientSpace",
+    "published": false,
+    "progressBytes": 0
+  },
+  "loopbackFixture": {
+    "retainedBytesAfterSpaceFailure": 6,
+    "firstRequestRangeAfterFreeingSpace": "bytes=6-",
+    "publishedAndVerified": true
+  },
+  "availableLowBytes": 225390592,
+  "availableAfterBytes": 393162752,
+  "parakeetRequiredBytes": 1234646746,
+  "fixtureRequiredBytes": 268435482,
+  "nonLoopbackProbeBlocked": true,
+  "volumeDetached": true,
+  "testBinarySha256": "0ac4b19deb149935dd9d09ada4bc6cec7fe2092ee6a14f3411edebd126536d7b",
+  "privateHarnessSha256": "0493673e7ea48c0a796afa2d8b70158d121482c98df7e61e992caa289ceedbdc",
+  "rawTestLogSha256": "20d76916d5018566fdc5c80b8f085785467b0679a3591f0c276f361c75ef7ef2"
+}

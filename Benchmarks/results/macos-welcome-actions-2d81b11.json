@@ -1,0 +1,45 @@
+{
+  "archiveSha256": "2d63acecf6afc6d7728d619a06102d697cf632ad619a3855c6c9d6c5c4d3c39f",
+  "checked": {
+    "baseline": {
+      "percent": 100,
+      "dimensionsPx": [
+        720,
+        520
+      ],
+      "localLabelVisible": true,
+      "connectLabelVisible": true,
+      "imageSha256": "17e6fcbec58afc537db0ae7157569d4b78a110ddb9635331e6dcd66d0c49ef41"
+    },
+    "scaled": {
+      "percent": 200,
+      "dimensionsPx": [
+        720,
+        520
+      ],
+      "localLabelVisible": true,
+      "connectLabelVisible": true,
+      "imageSha256": "16205576ed1113c60b55a849dde847aca861a71dc5b19ef9fb367bfa0a47a9b2"
+    },
+    "relaunched": {
+      "percent": 200,
+      "dimensionsPx": [
+        720,
+        520
+      ],
+      "localLabelVisible": true,
+      "connectLabelVisible": true,
+      "imageSha256": "16205576ed1113c60b55a849dde847aca861a71dc5b19ef9fb367bfa0a47a9b2"
+    }
+  },
+  "keyboardAndVoiceOverExercised": false,
+  "schemaVersion": 1,
+  "sourceRevision": "2d81b119bc58cd98cc24f1b5ec4afced432e35b1",
+  "sourceTree": "0998e412143792da32d7432b1061c1e375aa0f29",
+  "workflowRunId": 47021019079,
+  "jobId": 143962429468,
+  "artifactId": 15679159384,
+  "scope": "Apple Vision confirmation of both English action labels in the first viewport of the mounted Desktop Welcome fixture",
+  "recognizerSourceSha256": "5b9b7d1da0308210be4c1e999dad3dff34f25ad33a0205d5a0bfb6b29c1bbe1e",
+  "rawObservationSha256": "6688cc372dec61240f51afcc3b982fa5ad4a080d32d86b3a7a1cb37bd1318ea3"
+}

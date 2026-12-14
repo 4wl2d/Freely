@@ -1,0 +1,13 @@
+{
+  "phase": "phase0-spike-c-audio-tap",
+  "coreaudio_process_object_count": 39,
+  "unique_bundle_count": 31,
+  "known_meeting_or_browser_matches": {},
+  "zero_silent_widening_on_missing_target": true,
+  "tap_probe": {
+    "status": "skipped_without_flag",
+    "note": "Pass --probe-tap to invoke live AudioHardwareCreateProcessTap."
+  },
+  "audio_only_permission_key": "NSAudioCaptureUsageDescription",
+  "screen_recording_prompt_required": false
+}

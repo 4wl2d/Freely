@@ -1,0 +1,522 @@
+//! AppKit routes a local event through this monitor before the active
+//! responder or GPUI. Return true only when the panel consumed the event.
+use super::{
+    meeting_context_editor::MeetingContextEditor, provider_fields::Field, remember_frontmost,
+    PanelInputState, COMPACT_DRAG_HEIGHT, MARGIN,
+};
+use crate::Message;
+use block2::RcBlock;
+use freely_desktop::action_menu::Input;
+use freely_mac_host::protocol::ShellAction;
+use freely_platform_mac::panel::PhysicalKey;
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSScrollView, NSTextField,
+    NSTextInputClient, NSTextView, NSView, NSWindow,
+};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
+use std::cell::Cell;
+use std::ptr::NonNull;
+use std::rc::Rc;
+use tokio::sync::mpsc::UnboundedSender;
+
+const TAB_KEY: u16 = 48;
+
+/// The registration token and its removal live together. AppKit retains the
+/// callback, so everything that points from it to the view hierarchy is weak.
+pub(super) struct LocalMonitor(Retained<AnyObject>);
+
+impl Drop for LocalMonitor {
+    fn drop(&mut self) {
+        // SAFETY: the token is supplied by addLocalMonitorForEventsMatchingMask.
+        unsafe { NSEvent::removeMonitor(&self.0) };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FieldRole {
+    LocalEndpoint,
+    ApiKey,
+    Provider(Field),
+}
+
+impl FieldRole {
+    fn secure(self) -> bool {
+        matches!(self, Self::ApiKey | Self::Provider(Field::Key))
+    }
+}
+
+struct EventRouter {
+    window: Weak<NSWindow>,
+    gpui_view: Weak<NSView>,
+    fields: Vec<(Weak<NSTextField>, FieldRole)>,
+    context: Option<(Weak<NSScrollView>, Weak<NSTextView>)>,
+    state: Rc<PanelInputState>,
+    send: UnboundedSender<Message>,
+    menu_key_up: Cell<Option<u16>>,
+}
+
+impl LocalMonitor {
+    pub(super) fn install(
+        window: &NSWindow,
+        gpui_view: &NSView,
+        fields: [(Option<&NSTextField>, FieldRole); 6],
+        context: Option<&MeetingContextEditor>,
+        mtm: MainThreadMarker,
+        state: Rc<PanelInputState>,
+        send: UnboundedSender<Message>,
+    ) -> Option<Self> {
+        let router = EventRouter {
+            window: Weak::new(window),
+            gpui_view: Weak::new(gpui_view),
+            fields: fields
+                .into_iter()
+                .filter_map(|(field, role)| Some((Weak::new(field?), role)))
+                .collect(),
+            context: context.map(|editor| (Weak::new(&*editor.scroll), Weak::new(&*editor.text))),
+            state,
+            send,
+            menu_key_up: Cell::new(None),
+        };
+        let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
+            // SAFETY: AppKit delivers a live NSEvent on the main thread.
+            let native = unsafe { event.as_ref() };
+            if router.consume(native, mtm) {
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            }
+        });
+        // SAFETY: the callback returns the original live pointer or null.
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::LeftMouseDown,
+                &callback,
+            )
+        }
+        .map(Self)
+    }
+}
+
+impl EventRouter {
+    fn consume(&self, native: &NSEvent, mtm: MainThreadMarker) -> bool {
+        let Some(window) = self.window.load().filter(|window| {
+            native
+                .window(mtm)
+                .is_some_and(|target| Retained::as_ptr(&target) == Retained::as_ptr(window))
+        }) else {
+            return false;
+        };
+        if native.r#type() == NSEventType::KeyUp {
+            if self.menu_key_up.get() == Some(native.keyCode()) {
+                self.menu_key_up.set(None);
+                return true;
+            }
+            return false;
+        }
+        if native.r#type() == NSEventType::LeftMouseDown {
+            return self.mouse_down(&window, native);
+        }
+        self.key_down(&window, native)
+    }
+
+    fn mouse_down(&self, window: &NSWindow, native: &NSEvent) -> bool {
+        let compact = self.state.compact.get();
+        if !self.state.actions.get()
+            && !self.state.position_locked.get()
+            && window.isVisible()
+            && window.contentView().is_some_and(|content| {
+                panel_drag_hit(
+                    content.bounds(),
+                    content.convertPoint_fromView(native.locationInWindow(), None),
+                    content.isFlipped(),
+                    compact,
+                )
+            })
+        {
+            // WindowServer handles the drag after the original mouse-down.
+            let origin = window.frame().origin;
+            let _ = self.send.send(Message::PanelDragStarted {
+                origin: [origin.x, origin.y],
+                compact,
+            });
+            window.performWindowDragWithEvent(native);
+            return true;
+        }
+        remember_frontmost(&self.state.previous_frontmost);
+        if !self.state.editor_visible.get() {
+            self.focus_clicked_field(window, native.locationInWindow());
+        }
+        false
+    }
+
+    fn focus_clicked_field(&self, window: &NSWindow, point: NSPoint) {
+        let field = self
+            .fields
+            .iter()
+            .filter_map(|(field, _)| field.load())
+            .find(|field| {
+                !field.isHiddenOrHasHiddenAncestor()
+                    && field.isEditable()
+                    && contains(
+                        field.visibleRect(),
+                        field.convertPoint_fromView(point, None),
+                    )
+            });
+        window.makeKeyWindow();
+        if let Some(field) = field {
+            window.makeFirstResponder(Some(&field));
+        } else if let Some(editor) = self.context.as_ref().and_then(|(scroll, text)| {
+            let clip = scroll
+                .load()
+                .filter(|scroll| !scroll.isHidden())?
+                .contentView();
+            contains(clip.bounds(), clip.convertPoint_fromView(point, None))
+                .then(|| text.load())
+                .flatten()
+                .filter(|editor| editor.isEditable())
+        }) {
+            window.makeFirstResponder(Some(&editor));
+        } else if let Some(view) = self.gpui_view.load() {
+            window.makeFirstResponder(Some(&view));
+        }
+    }
+
+    fn key_down(&self, window: &NSWindow, native: &NSEvent) -> bool {
+        let modifiers = native.modifierFlags()
+            & (NSEventModifierFlags::Command
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option
+                | NSEventModifierFlags::Shift);
+        let key = PhysicalKey::from_macos_keycode(native.keyCode());
+        let editor = window
+            .firstResponder()
+            .and_then(|responder| responder.downcast::<NSTextView>().ok());
+        let composing = editor.as_ref().is_some_and(|editor| editor.hasMarkedText());
+        if composing && self.state.actions.get() {
+            return false;
+        }
+        if !composing && modifiers == NSEventModifierFlags::Command && key == Some(PhysicalKey::K) {
+            if !native.isARepeat() {
+                let _ = self.send.send(Message::Actions(Input::Toggle));
+            }
+            return true;
+        }
+        if self.state.actions.get() {
+            self.actions_key(native, modifiers, key);
+            return true;
+        }
+        if !composing
+            && modifiers == (NSEventModifierFlags::Command | NSEventModifierFlags::Shift)
+            && key == Some(PhysicalKey::C)
+        {
+            if !native.isARepeat() {
+                let _ = self.send.send(Message::CopyDisplayedAnswer);
+            }
+            return true;
+        }
+        if !composing
+            && modifiers == NSEventModifierFlags::Command
+            && key == Some(PhysicalKey::Comma)
+        {
+            if !native.isARepeat() {
+                let _ = self.send.send(Message::OpenSettingsSection(
+                    crate::settings_window::SettingsSection::Interface,
+                ));
+            }
+            return true;
+        }
+        if editor.is_none()
+            && (self.state.editor_visible.get() || self.state.transcription_only.get())
+            && modifiers == NSEventModifierFlags::Command
+        {
+            let selection = match key {
+                Some(PhysicalKey::C) => Some(Message::CopySelection(None)),
+                Some(PhysicalKey::A) => Some(Message::SelectAllReading),
+                _ => None,
+            };
+            if let Some(message) = selection {
+                if !native.isARepeat() {
+                    let _ = self.send.send(message);
+                }
+                return true;
+            }
+        }
+        if let (Some(backwards), Some(editor)) = (
+            field_tab_direction(native.keyCode(), modifiers, composing),
+            editor.as_ref(),
+        ) {
+            if self.tab(window, editor, backwards, native.isARepeat()) {
+                return true;
+            }
+        }
+        if modifiers == NSEventModifierFlags::Command && !composing {
+            if let Some(editor) = editor.as_ref() {
+                if matches!(key, Some(PhysicalKey::C | PhysicalKey::X))
+                    && self
+                        .fields
+                        .iter()
+                        .filter(|(_, role)| role.secure())
+                        .filter_map(|(field, _)| field.load())
+                        .any(|field| owns_editor(&field, editor))
+                {
+                    return true;
+                }
+                if edit_shortcut(editor, key) {
+                    return true;
+                }
+            }
+        }
+        let escape_for_panel = modifiers.is_empty() && !composing;
+        match key {
+            Some(PhysicalKey::W) if modifiers == NSEventModifierFlags::Command => {}
+            Some(PhysicalKey::Escape) if escape_for_panel => {}
+            _ => return false,
+        }
+        if !native.isARepeat() {
+            let _ = self.send.send(Message::Action(ShellAction::Hide));
+        }
+        true
+    }
+
+    fn actions_key(
+        &self,
+        native: &NSEvent,
+        modifiers: NSEventModifierFlags,
+        key: Option<PhysicalKey>,
+    ) {
+        if !native.isARepeat()
+            && modifiers == NSEventModifierFlags::Command
+            && key == Some(PhysicalKey::W)
+        {
+            let _ = self.send.send(Message::Action(ShellAction::Hide));
+        } else if !native.isARepeat()
+            && modifiers == NSEventModifierFlags::Command
+            && key == Some(PhysicalKey::LeftBracket)
+        {
+            let _ = self.send.send(Message::Actions(Input::Dismiss));
+        } else if modifiers.is_empty() || modifiers == NSEventModifierFlags::Shift {
+            if matches!(native.keyCode(), 36 | 49 | 76) {
+                self.menu_key_up.set(Some(native.keyCode()));
+            }
+            let input = match native.keyCode() {
+                53 => Some(Input::Dismiss),
+                126 => Some(Input::Previous),
+                125 => Some(Input::Next),
+                TAB_KEY if modifiers.is_empty() => Some(Input::Next),
+                TAB_KEY => Some(Input::Previous),
+                51 => Some(Input::Backspace),
+                36 | 76 => (!native.isARepeat() && modifiers.is_empty()).then_some(Input::Enter),
+                _ => native
+                    .characters()
+                    .map(|s| s.to_string())
+                    .filter(|s| s.chars().all(|c| !('\u{f700}'..='\u{f8ff}').contains(&c)))
+                    .map(Input::Type),
+            };
+            if let Some(input) = input {
+                let _ = self.send.send(Message::Actions(input));
+            }
+        }
+    }
+
+    fn tab(&self, window: &NSWindow, editor: &NSTextView, backwards: bool, repeat: bool) -> bool {
+        let context = self
+            .context
+            .as_ref()
+            .and_then(|(_, text)| text.load())
+            .is_some_and(|view| std::ptr::eq(&*view, editor));
+        // A field editor is shared by AppKit. Resolve the exact visible
+        // owner before tabbing between rows, then hand off to GPUI.
+        let visible = self
+            .fields
+            .iter()
+            .filter_map(|(field, role)| Some((field.load()?, *role)))
+            .filter(|(field, _)| !field.isHidden() && field.isEditable())
+            .collect::<Vec<_>>();
+        let field = visible
+            .iter()
+            .position(|(field, _)| owns_editor(field, editor));
+        if !context && field.is_none() && !self.state.editor_visible.get() {
+            return false;
+        }
+        if repeat {
+            return true;
+        }
+        let next = field.and_then(|index| {
+            if backwards {
+                index.checked_sub(1)
+            } else {
+                index.checked_add(1)
+            }
+        });
+        if let Some((next, role)) = next.and_then(|index| visible.get(index)) {
+            if let FieldRole::Provider(row) = role {
+                let _ = self.send.send(Message::FocusProviderField(*row));
+            } else {
+                window.makeFirstResponder(Some(next));
+            }
+        } else if self
+            .gpui_view
+            .load()
+            .is_some_and(|view| window.makeFirstResponder(Some(&view)))
+        {
+            let _ = self.send.send(if context {
+                Message::MeetingContext(crate::view::meeting_context::Action::EditorTab {
+                    backwards,
+                })
+            } else {
+                Message::FocusPanelControl { backwards }
+            });
+        }
+        true
+    }
+}
+
+fn owns_editor(field: &NSTextField, editor: &NSTextView) -> bool {
+    field.currentEditor().is_some_and(|current| {
+        Retained::as_ptr(&current).cast::<()>() == std::ptr::from_ref(editor).cast::<()>()
+    })
+}
+
+fn contains(bounds: NSRect, point: NSPoint) -> bool {
+    point.x >= bounds.origin.x
+        && point.x < bounds.origin.x + bounds.size.width
+        && point.y >= bounds.origin.y
+        && point.y < bounds.origin.y + bounds.size.height
+}
+
+fn panel_drag_hit(bounds: NSRect, point: NSPoint, flipped: bool, compact: bool) -> bool {
+    let x = point.x - bounds.origin.x;
+    let y = point.y - bounds.origin.y;
+    let top = if flipped { y } else { bounds.size.height - y };
+    let strip = if compact {
+        MARGIN..MARGIN + f64::from(COMPACT_DRAG_HEIGHT)
+    } else {
+        // Preserve the native resize edge and never intercept a header button.
+        6.0..MARGIN
+    };
+    (MARGIN..bounds.size.width - MARGIN).contains(&x) && strip.contains(&top)
+}
+
+fn field_tab_direction(
+    key_code: u16,
+    modifiers: NSEventModifierFlags,
+    composing: bool,
+) -> Option<bool> {
+    if composing || key_code != TAB_KEY {
+        None
+    } else if modifiers.is_empty() {
+        Some(false)
+    } else if modifiers == NSEventModifierFlags::Shift {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn edit_shortcut(editor: &NSTextView, key: Option<PhysicalKey>) -> bool {
+    // The floating panel never owns the app's Edit menu. Route the explicit
+    // shortcut directly to its current AppKit text responder.
+    unsafe {
+        match key {
+            Some(PhysicalKey::A) => editor.selectAll(None),
+            Some(PhysicalKey::C) => editor.copy(None),
+            Some(PhysicalKey::V) if editor.isEditable() => editor.paste(None),
+            Some(PhysicalKey::X) if editor.isEditable() => editor.cut(None),
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSSize;
+
+    #[test]
+    fn only_api_keys_and_speech_keys_block_copy_and_cut() {
+        assert!(FieldRole::ApiKey.secure());
+        assert!(FieldRole::Provider(Field::Key).secure());
+        assert!(!FieldRole::LocalEndpoint.secure());
+        for field in [Field::Model, Field::Route, Field::Project] {
+            assert!(!FieldRole::Provider(field).secure());
+        }
+    }
+
+    #[test]
+    fn tab_handoff_leaves_ime_and_modified_keys_to_the_native_responder() {
+        let plain = NSEventModifierFlags::empty();
+        let shift = NSEventModifierFlags::Shift;
+        assert_eq!(field_tab_direction(TAB_KEY, plain, false), Some(false));
+        assert_eq!(field_tab_direction(TAB_KEY, shift, false), Some(true));
+        for flags in [plain, shift] {
+            assert_eq!(field_tab_direction(TAB_KEY, flags, true), None);
+            assert_eq!(field_tab_direction(36, flags, false), None);
+            assert_eq!(
+                field_tab_direction(TAB_KEY, flags | NSEventModifierFlags::Command, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn compact_drag_region_stays_within_the_top_grip_for_both_view_coordinates() {
+        let bounds = NSRect::new(NSPoint::new(4.0, 7.0), NSSize::new(520.0, 128.0));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 29.0),
+            true,
+            true
+        ));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 113.0),
+            false,
+            true
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 53.0),
+            true,
+            true
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(200.0, 89.0),
+            false,
+            true
+        ));
+        assert!(!panel_drag_hit(bounds, NSPoint::new(9.0, 29.0), true, true));
+    }
+
+    #[test]
+    fn expanded_drag_strip_excludes_the_resize_edge_and_header_buttons() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(720.0, 520.0));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 10.0),
+            true,
+            false
+        ));
+        assert!(panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 510.0),
+            false,
+            false
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 2.0),
+            true,
+            false
+        ));
+        assert!(!panel_drag_hit(
+            bounds,
+            NSPoint::new(320.0, 20.0),
+            true,
+            false
+        ));
+    }
+}

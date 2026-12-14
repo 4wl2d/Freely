@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "sourceRevision": "af037ced5a79bcf181d9ba4e5d29d9fc173f75f7",
+  "referencePromptRevision": "3fa78a10a96879f2ebe686355e72e442fc475074",
+  "platform": {
+    "macOS": "26.6.2",
+    "architecture": "arm64",
+    "chip": "Apple M5 Max"
+  },
+  "model": {
+    "id": "freely-fixture:qwen2.5-7b-instruct-q4_k_m",
+    "weightsSha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49",
+    "serverBuild": 12900,
+    "serverSha256": "efc5ce8b125ba4aecb4e18381a916fd4ccbac944ec45319403a0c5f7d77605e2"
+  },
+  "method": {
+    "seeds": [42, 112],
+    "temperature": 0.2,
+    "responseCount": 92,
+    "streamed": true,
+    "network": "Loopback-only sandbox with the server in offline mode.",
+    "coverage": "The archived synthetic offline meeting and 10 independently prepared English and Russian fixtures. Each prompt variant was paired with the production system instruction on the fixtures used for that probe.",
+    "scope": "Text quality from real local model responses. Installed UI, automatic-assistance accuracy, end-to-end latency and other models require separate runs."
+  },
+  "probes": [
+    {
+      "variant": "Decision and next-step classification rules",
+      "fixtureCount": 7,
+      "responseCount": 28,
+      "responsesSha256": "46fe0bbab3f9b9582d8f84ea86b53569453748d0d736d8f97c10e91f862dbffa",
+      "observation": "On the archived meeting, both seeds still promoted proposals to decisions. Both seeds stopped listing unassigned next steps."
+    },
+    {
+      "variant": "Require explicit agreement and distinguish requirement wording from confirmation",
+      "fixtureCount": 11,
+      "responseCount": 44,
+      "responsesSha256": "398da85c51375bd38f8ff1611ed7160fd517c269d5fd98e6b2b6d5d1e74ddf31",
+      "observation": "Both seeds cleared the false decisions and unassigned next steps on the archived meeting. On the English reversal fixture, both seeds omitted the cancellation and moved an already scheduled notification into open questions."
+    },
+    {
+      "variant": "Supply explicit Russian headings",
+      "fixtureCount": 5,
+      "responseCount": 20,
+      "responsesSha256": "9c026a33183959c8d8a6610ddcdfb1756e5aff787f242aefa87d6fa928ee2f6f",
+      "allThreeRussianHeadings": {
+        "original": 0,
+        "candidate": 9,
+        "responsesPerVariant": 10
+      },
+      "observation": "One response switched to Chinese mid-answer. In both runs of the no-decision fixture, the model added next steps that the transcript did not assign."
+    }
+  ],
+  "result": "The production Summary prompt stays in place pending a variant that preserves factual and localization behavior across the fixtures."
+}

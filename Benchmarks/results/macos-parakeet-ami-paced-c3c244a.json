@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "scope": "Paired 20 ms Core ML fixture input to observed hypothesis. Times come from the same monotonic clock.",
+  "observedDate": "2026-12-02",
+  "sourceRevision": "c3c244ac6b890773e856e770a5c47e460cd36ad8",
+  "sourceTree": "4905d0d879ab2a5c72db9cfdeb6a837dd106760b",
+  "hardwareModel": "Mac17,6",
+  "macOS": "26.6.2 (25G83)",
+  "recording": "AMI EN2001a",
+  "heldoutSeconds": [
+    1200,
+    1500
+  ],
+  "inputFramesBySource": {
+    "localUser": 15000,
+    "systemAudio": 15000
+  },
+  "lastInputWallSeconds": 300.005490583,
+  "maximumInputClockDeviationSeconds": 0.012343125000029431,
+  "minimumInputSpacingSeconds": 0.010062332999979162,
+  "referenceWordsWithExpectedEnd": 921,
+  "matchedWords": 774,
+  "coverage": 0.8403908794788274,
+  "firstCorrectWordP95Seconds": 1.4720127080000225,
+  "stableCorrectWordP95Seconds": 2.751536125000001,
+  "perSourceLatency": [
+    {
+      "source": "localUser",
+      "fixture": "localUser-EN2001a-1200-1500",
+      "referenceWords": 28,
+      "firstMatchedWords": 15,
+      "finalStableMatchedWords": 12,
+      "partials": 19,
+      "emptyPartials": 0,
+      "referenceWordsAfterLastPartial": 0,
+      "observedInputFrames": 15000,
+      "missingInputClockReferenceWords": 0,
+      "firstCorrectWordLatencyP95Seconds": 0.4143585420000022
+    },
+    {
+      "source": "systemAudio",
+      "fixture": "systemAudio-EN2001a-1200-1500",
+      "referenceWords": 893,
+      "firstMatchedWords": 759,
+      "finalStableMatchedWords": 686,
+      "partials": 877,
+      "emptyPartials": 0,
+      "referenceWordsAfterLastPartial": 0,
+      "observedInputFrames": 15000,
+      "missingInputClockReferenceWords": 0,
+      "firstCorrectWordLatencyP95Seconds": 1.5033529579999936
+    }
+  ],
+  "perSourceWer": [
+    {
+      "source": "localUser",
+      "referenceWords": 28,
+      "wordErrors": 14,
+      "WER": 0.5
+    },
+    {
+      "source": "systemAudio",
+      "referenceWords": 894,
+      "wordErrors": 210,
+      "WER": 0.2348993288590604
+    }
+  ],
+  "sha256": {
+    "nativeBinary": "824eb03c81bfdfecfd76f4b25a02b2015afc108882f72f8d7c6e76b1dceb6b81",
+    "inputVerification": "ed2c21a02bd156271fcb0cbb48f304dcf52277987950890d6b76b24b9e179236",
+    "rawReplayTrace": "4acb901fbab651547bb5d17aea3dc4ee4fabf8466d5ae048e86e01a81c628c2a",
+    "alignedScorerOutput": "4c4fb06bdadb26bb6ebb3d97d66317e7a3c4d89f6f3229e1af37263b347db89f",
+    "endpointScorerOutput": "846e8064dad5abe956738512a06bc1c68c364b6172e3e4073fa98b1a4a7bb794",
+    "nativeBuildReceipt": "7bab3daea2b64cd8794c2b103168e8fffe6f522de157c2967a835aa1b8b1fd95"
+  }
+}

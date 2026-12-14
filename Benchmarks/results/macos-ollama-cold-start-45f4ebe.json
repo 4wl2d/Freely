@@ -1,0 +1,41 @@
+{
+  "scope": "Native ARM64 headless cold Ollama production adapter, one synthetic request. Not installed desktop, visible latency, release accuracy, or full offline meeting.",
+  "catalogExact": true,
+  "completionSeen": true,
+  "modelId": "freely-fixture:qwen2.5-0.5b-instruct-q4_k_m",
+  "profile": "ollama",
+  "streamEnded": true,
+  "visibleTextDeltas": 2,
+  "sourceRevision": "45f4ebe041987b63bd370dc8423b274882ad023b",
+  "sourceTree": "c036fd381014a6fb7af4baeaaeabdae00deefc89",
+  "serverBinarySha256": "add45eb02df0252fb888549d277a66d6b551801869140d1c280bf11689e81b77",
+  "ggufSha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+  "serverVersion": "0.35.0",
+  "fixtureBinarySha256": "4737074c99ff1ef4f9d7a26f0f38bdd071a29467fab25ce1e0486a4be734c3db",
+  "probeEgressDenied": true,
+  "exclusiveListener": true,
+  "numGpuRequested": 0,
+  "preloaded": false,
+  "coldFirstTextBudgetSeconds": 30,
+  "serverSideHttpWallSeconds": 13.021638542,
+  "serverOffloadedGpuLayers": 0,
+  "modelPublisherRevision": "9217f5db79a29953eb74d5343926648285ec7e67",
+  "hostModel": "Mac17,6",
+  "hostCpu": "Apple M5 Max",
+  "hostOs": "macOS 26.6.2",
+  "baselineF52ReceiptSha256": "6eae99128bcae3ec677ace8646ef9828e99f0eadc9b639c77ff329ae8f0c0181",
+  "registryLockRowsMatchPatchedCandidate": true,
+  "kernelSandboxDenials": {
+    "IPv4TCP": 1,
+    "IPv4UDP": 1,
+    "IPv6TCP": 1,
+    "IPv6UDP": 1,
+    "outsideProfileWrite": 1
+  },
+  "verifiedOwnedTeardown": {
+    "exitCode": 0,
+    "remainingOwnedPids": []
+  },
+  "rawAdapterReceiptSha256": "ee0d6945735940d2fd820b1547ef36f69c5f65f99714ae5b5a3191b3f5d89286",
+  "rawServerLogSha256": "51bde4f2122a6dbb795b9ee68ef71d136bdf316b41bc87f55b1bcc1d84ced9dc"
+}

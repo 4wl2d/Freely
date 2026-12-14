@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-12",
+  "baseRevision": "5e324d20c63aada9d8cf27008aa98f05e648e1f6",
+  "host": "Mac17,6, macOS 26.6.2 (25G83), ARM64",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "modelManifestSha256": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d",
+  "preparedAmiReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+  "scope": "AMI EN2001a, seconds 1200–1500. Local release builds from a changing working tree. Concurrent builds, other Core ML replays and changes to audio queue draining prevent causal timing attribution. These measurements exclude device capture, GPUI, compositor visibility, Windows and release acceptance.",
+  "paced": {
+    "method": "ami_product_timing with the Rust coordinator and an owned Core ML worker. The 300-second recording had one extra second of silence. Each completed run accepted 15,050 input frames per source. Latency ends at coordinator acceptance. The p95 uses matched words only.",
+    "localTimedReferenceWords": 28,
+    "remoteTimedReferenceWords": 893,
+    "identicalOrderedFinalHypothesesPerSource": true,
+    "toneMethod": "Separate worker, six three-second sinusoidal inputs at 120, 220, 440, 660, 880 and 1000 Hz, 16 kHz mono, amplitude 0.03. All produced zero tokens. Median of native inference durations rounded to 0.01 ms.",
+    "baselineFullRecovery": {
+      "binarySha256": "4209d1369a9b4341829e7c16cbd1132384ce5541d1e1c76a36ef5278b269d9d7",
+      "traceSha256": "0be0a44cacff9dff170862c7e007a315a600b8866bd6ec1f0f49aee43aa6d25a",
+      "scoreSha256": "4b94fdf1bfff69120eeab1153ef0c1a14f99f09d65c26bbf78f40b9e5e9c5533",
+      "matchedWords": 775,
+      "firstCorrectWordP50Seconds": 0.340919,
+      "firstCorrectWordP95Seconds": 1.591187,
+      "stableCorrectWordP95Seconds": 2.368405,
+      "localMatchedWords": 12,
+      "remoteMatchedWords": 763,
+      "remoteFirstCorrectWordP95Seconds": 1.591187,
+      "remoteNativePartialP95Ms": 98.163,
+      "remoteEmptyDraftsOverTwoSeconds": 14,
+      "remoteLongEmptyDraftNativeMedianMs": 302.484,
+      "syntheticToneDraftMedianMs": 230.57,
+      "firstCorrectWithin900ms": 658
+    },
+    "rejectedNoDraftRecovery": {
+      "binarySha256": "2bb10c71184c97d95de6ce17a78c5060be38e155c1d8a68b4e05f2434f4eb271",
+      "traceSha256": "758e10aa7b78888a17618607956f146693b29fccbc98c268b50503291b9196d9",
+      "scoreSha256": "61e46597d46e76c1b3a1580f5f2219ee2fbdddad9b489b02f1819332d76d4e99",
+      "matchedWords": 766,
+      "firstCorrectWordP50Seconds": 0.355861,
+      "firstCorrectWordP95Seconds": 1.528711,
+      "stableCorrectWordP95Seconds": 2.321684,
+      "localMatchedWords": 13,
+      "remoteMatchedWords": 753,
+      "remoteFirstCorrectWordP95Seconds": 1.559828,
+      "remoteNativePartialP95Ms": 81.445,
+      "remoteEmptyDraftsOverTwoSeconds": 44,
+      "remoteLongEmptyDraftNativeMedianMs": 38.26,
+      "syntheticToneDraftMedianMs": 36.655,
+      "firstCorrectWithin900ms": 642
+    },
+    "oneDraftRetry": {
+      "binarySha256": "7610a823c130aab6969c826b71f25b289e5451d53b1f099eedb61868a161b1c4",
+      "traceSha256": "8c39885ecf46415b3008a54dd861da56b258b68380cd9e6c47a20f969e1c00d9",
+      "scoreSha256": "72aec9e53f938aed8d52a10ee1438b4a438710265289d4e09887f6a25715b2d5",
+      "matchedWords": 769,
+      "firstCorrectWordP50Seconds": 0.334375,
+      "firstCorrectWordP95Seconds": 1.532712,
+      "stableCorrectWordP95Seconds": 2.411274,
+      "localMatchedWords": 13,
+      "remoteMatchedWords": 756,
+      "remoteFirstCorrectWordP95Seconds": 1.541523,
+      "remoteNativePartialP95Ms": 77.028,
+      "remoteEmptyDraftsOverTwoSeconds": 14,
+      "remoteLongEmptyDraftNativeMedianMs": 74.272,
+      "syntheticToneDraftMedianMs": 98.57,
+      "firstCorrectWithin900ms": 665
+    },
+    "incompleteOneRetryRuns": [
+      {
+        "traceSha256": "53e7d55f2a0a136475b32b096056d769d3edaa9287b8d3c23d2b077cee0b98c4",
+        "reason": "observed frame 1312 is outside its cadence: 40.170 ms late",
+        "framesPerSource": 1311
+      },
+      {
+        "traceSha256": "c45fc4e93680af9c57b618e75e82ec8d0c08de1640fda768126d8c98a27ceb8d",
+        "reason": "observed frame 1486 is outside its cadence: 53.966 ms late",
+        "framesPerSource": 1485
+      }
+    ],
+    "comparison": "Each complete run used the same verified PCM and release flags. The no-recovery build omitted all further attempts for drafts. The one-retry build kept the first retry. All finals retained full recovery. The one-retry run matched six fewer words than the baseline across all timings and seven more words within 900 ms.",
+    "toneDriverSha256": "62cee283f92cdb98d631e3d750c5be0502f2191361e6551ccbf0db25a0746e93",
+    "firstCorrectWordP95TargetSeconds": 0.9,
+    "matchedCohort": {
+      "method": "Reference words matched in both the full-recovery and one-retry runs. The matched count and p95 for each independent run were verified against the project scorer.",
+      "words": 768,
+      "baselineP95Ms": 1551.489,
+      "oneRetryP95Ms": 1532.712,
+      "analysisSha256": "f7071155ebd9880f3fb8b1b8b67f55f25c133224af9a36a376dcd9adaa8a6b1c"
+    },
+    "observedFirstCorrectWordP95Within900ms": false
+  },
+  "pairedDraftDiagnostic": {
+    "method": "Replayed all empty system-audio drafts over two seconds from the no-recovery run, alternating full and bounded recovery on the same PCM and worker. This subset measures recovery on selected windows.",
+    "windows": 44,
+    "sameText": 41,
+    "fullRecoveryNonempty": 31,
+    "boundedRecoveryNonempty": 28,
+    "pairedDriverSha256": "1963bc2914e1173c7261e27c14da05cac5849b5e064c2bc5d33adf114b2c4af5",
+    "windowsSha256": "29e0465bc239a55494fbf4a98580f0175ac565bf6f134e82de615dfd03ed1139"
+  },
+  "unpaced": {
+    "method": "spike_a_stt ami-heldout, verified model, 15,000 frames per track. The endpoint_analyze.py whole-source scorer includes all 894 remote reference words. The in-process control and ad hoc macOS app helper used identical endpoint schedules and produced identical final hypotheses. This benchmark uses full inference throughout.",
+    "binarySha256": "84148bd37d89bc836c482f40a2dd977b6978fc45f4ba3b560b886c41d56147cf",
+    "helperSha256": "24c3afe012e48cd8c4a8237fe094c18a5da281bbf80dafde9035a19f433f9237",
+    "scorerSha256": "1a2954ac98f6ee410521bae35bf9908667453cf7c3cd9599562fc51194dc7aad",
+    "systemAudioWerLimit": 0.24,
+    "systemAudioWerPassed": true,
+    "control": {
+      "engine": "coreml-direct-tdt-v3",
+      "traceSha256": "b96667988c75dd94c59082b6ead99b6216c73b05147073bd9634e5824bbd286c",
+      "scoreSha256": "d5cba58f7b480efa7fc97cbe6b75374c675632697c15200595b7e5d42a071251"
+    },
+    "worker": {
+      "engine": "coreml-process-tdt-v3",
+      "traceSha256": "2d363e8666305f546424ee9135b05bf8e28082d221084f9e54aa64af217bae3d",
+      "scoreSha256": "ad9fd03a1f990b99196454c8dc4d3235178fde4a4f253d4bcf91e5cc08bc1e78"
+    },
+    "sharedScores": {
+      "localUser": {
+        "referenceWords": 28,
+        "wordErrors": 14,
+        "WER": 0.5
+      },
+      "systemAudio": {
+        "referenceWords": 894,
+        "wordErrors": 210,
+        "WER": 0.2348993288590604
+      }
+    }
+  },
+  "boundedDraftDiagnostic": {
+    "method": "Replayed all 14 long empty system-audio drafts from the one-retry run on identical PCM through the same worker. Full recovery provided additional text on one window. The measured time covers native processing alone.",
+    "windows": 14,
+    "identicalText": 13,
+    "fullRecoveryMedianMs": 237.335,
+    "oneRetryMedianMs": 79.375,
+    "pairedDriverSha256": "49da581df7aac46e75ea28631843a9f697c6490937d0d05c356492d084a06cd6",
+    "windowsSha256": "1a613fd2d47250cdf6a1e2830f65207c3f7784a97ca42db45be860b7fceaafc3"
+  }
+}

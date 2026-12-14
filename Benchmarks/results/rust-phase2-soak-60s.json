@@ -1,0 +1,38 @@
+{
+  "phase": "phase2-headless-soak",
+  "duration_seconds": 60.0,
+  "actual_wall_seconds": 60.21,
+  "single_shared_model": true,
+  "passed": true,
+  "teardown_ms": 19.18,
+  "retained_segments": 8,
+  "retained_gaps": 0,
+  "worker_stats": {
+    "completed_local": 167,
+    "completed_remote": 173,
+    "cancelled_count": 1
+  },
+  "local_source": {
+    "received_frames": 3000,
+    "dropped_seconds": 0.0,
+    "max_queued_seconds": 0.12,
+    "analysis_seconds": 53.78,
+    "rtf": 0.258
+  },
+  "remote_source": {
+    "received_frames": 3000,
+    "dropped_seconds": 0.0,
+    "max_queued_seconds": 0.08,
+    "analysis_seconds": 55.7,
+    "rtf": 0.2531
+  },
+  "memory_mib": {
+    "baseline_rss": 17.66,
+    "warm_rss": 110.22,
+    "before_stop_rss": 113.23,
+    "peak_active_rss": 113.17,
+    "peak_active_footprint": 64.3,
+    "after_stop_rss": 77.73,
+    "after_stop_footprint": 40.47
+  }
+}

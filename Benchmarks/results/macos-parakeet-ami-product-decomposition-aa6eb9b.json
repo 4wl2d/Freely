@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "method": "ami_product_accepted_word_timing",
+  "sourceRevision": "aa6eb9b0813f6d64fc3928c06bd6006616e62f26",
+  "sourceTree": "01e8cd87107ffe27e535456a03d66f7003c85650",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "traceSha256": "86e610489ddcd980242a4e1a0a7556d673ceaaa8a04e09e641e79f2aed604baa",
+  "preparedReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+  "sourceReceiptSha256": "e24427557950fe91eff17afbd33e9e027b4e3ab46f2c9459943cef174140a499",
+  "clock": "paced_monotonic_elapsed_seconds",
+  "measuredThrough": "coordinator_accepted_revision",
+  "visibleObservations": 0,
+  "firstBoundary": "Earliest observed remote decode boundary on or after the word's input frame.",
+  "remote": {
+    "source": "systemAudio",
+    "referenceWords": 893,
+    "matchedWords": 756,
+    "matchingFinalRevisions": 16,
+    "stageTimings": {
+      "wordToAcceptedRevision": {
+        "samples": 756,
+        "p50Seconds": 0.3455032910001137,
+        "p95Seconds": 1.5304522910000742
+      },
+      "wordToFirstRepresentedBoundary": {
+        "samples": 756,
+        "p50Seconds": 0.15841737499999908,
+        "p95Seconds": 0.30553454200003216
+      },
+      "firstToMatchingRepresentedBoundary": {
+        "samples": 756,
+        "p50Seconds": 0.0,
+        "p95Seconds": 1.3205738750000364
+      },
+      "wordToMatchingRepresentedBoundary": {
+        "samples": 756,
+        "p50Seconds": 0.2765294579999136,
+        "p95Seconds": 1.4600072920000002
+      },
+      "matchingRepresentedBoundaryToAcceptedRevision": {
+        "samples": 756,
+        "p50Seconds": 0.06938162500000544,
+        "p95Seconds": 0.10468050000008589
+      },
+      "matchingRepresentedBoundaryToDecodeSubmit": {
+        "samples": 756,
+        "p50Seconds": 0.008203666000099474,
+        "p95Seconds": 0.02031095800020921
+      },
+      "decodeSubmitToObservedWorkerResponse": {
+        "samples": 756,
+        "p50Seconds": 0.06049683399987771,
+        "p95Seconds": 0.09735449999993762
+      },
+      "reportedNativeProcessing": {
+        "samples": 756,
+        "p50Seconds": 0.05994,
+        "p95Seconds": 0.09679004100000001
+      },
+      "observedWorkerResponseToAcceptedRevision": {
+        "samples": 756,
+        "p50Seconds": 4.012499994132668e-05,
+        "p95Seconds": 9.000000000014552e-05
+      },
+      "oneTokenWordToAcceptedRevision": {
+        "samples": 756,
+        "p50Seconds": 0.3310574170000109,
+        "p95Seconds": 1.496201666999923
+      }
+    },
+    "oneTokenEarlierMatches": 31,
+    "p95Tail": {
+      "minimumWordToAcceptedRevisionSeconds": 1.5304522910000742,
+      "words": 38,
+      "matchingFinalRevisions": 0,
+      "wordToMatchingRepresentedBoundaryShare": 0.9633289380020365,
+      "additionalAudioAfterFirstRepresentedBoundaryShare": 0.8473027939204417
+    }
+  }
+}

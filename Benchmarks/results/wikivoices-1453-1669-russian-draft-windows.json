@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "status": "machine-listening-cues-only",
+  "preparedOnRevision": "1a2c72ba018089abc47181d6c29a90648077dea7",
+  "cohortId": "ru-wikivoices-interviewer-locators-v1",
+  "frozenCohortSha256": "7e7c1be0325bacba74b65131fcbaa776d9296b17c1fab270b3ed67ec7534b4e4",
+  "sourceLocatorIndexSha256": "f0057ee5d15101be808dd08db111bfeb90ff15d59e811aea32e7ed2f4616e52c",
+  "licenses": {
+    "originalCommonsMedia": "CC0-1.0",
+    "publisherWebsiteMaterials": "CC-BY-SA-4.0",
+    "whisperWeights": "MIT"
+  },
+  "offlineDraftProfile": {
+    "modelId": "whisper-small-q5_1",
+    "modelRevision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+    "modelSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    "workerBinarySha256": "42faeeea8be8cd5f894dd43099e39ff86daa7e8bcc7abc1d85fbbbf526b92643",
+    "preparedAudioSecondsPerRecording": 1200,
+    "nominalWindowSeconds": 15,
+    "strideSeconds": 12
+  },
+  "cumulativeCounts": {
+    "frozenPublisherLocators": 120,
+    "frozenSourceInterviewers": 12,
+    "draftedInterviewers": 6,
+    "frozenLocatorsConsidered": 60,
+    "machineListeningRanges": 57,
+    "directAdjacentWordWitnesses": 40,
+    "contextOnlyWitnesses": 17,
+    "unlocalizedAfterDrafting": 3,
+    "locatorsNotYetDrafted": 60,
+    "verifiedHumanTimedQuestions": 0,
+    "humanReviewedEligibilityDecisions": 0,
+    "humanReviewedNegativeWindows": 0
+  },
+  "additionalRecordings": [
+    {
+      "archiveId": 1453,
+      "commonsPageId": 81757819,
+      "commonsPageRevision": 1145367296,
+      "sourceMediaBytes": 178548800,
+      "publisherMediaSha1": "62455800d7d455bdd886998d248287e75c93e015",
+      "sourceMediaSha256": "419fab124895b9180e52f2ed191ed80fab2d011a2dc2a72c74815f6672b878d7",
+      "publisherPdfSha256": "b5da6824ca9d42e2e2a4f46f2147572ea278a4881907b7adb0422841ec473b31",
+      "savedMachineDraftSha256": "4913d5bad342a3dd574ab324e68db416d501df9cf953f56ed05dd70138bc8e47",
+      "offlineRunReceiptSha256": "11d95c769ddc651f2a66ac13f44550502773a08ba5b5e968cff9a5ceba86f218",
+      "privateReviewIndexSha256": "f95c41dac97a8452a909fe450ecac1e45ae6fb5f11bf88aab49b0b6922ee631b",
+      "counts": {
+        "frozenLocatorsConsidered": 10,
+        "machineDraftWindows": 100,
+        "failedWindows": 0,
+        "emptyWindows": 0,
+        "machineListeningRanges": 8,
+        "directAdjacentWordWitnesses": 7,
+        "contextOnlyWitnesses": 1,
+        "unlocalizedLocators": 2,
+        "humanReviewedTimedQuestions": 0
+      }
+    },
+    {
+      "archiveId": 1669,
+      "commonsPageId": 49137975,
+      "commonsPageRevision": 744085266,
+      "sourceMediaBytes": 291075862,
+      "publisherMediaSha1": "2fbd150aa8f6a2fdde8a53f624a0a1cc0e2380ba",
+      "sourceMediaSha256": "61921396f5e9e3fb64136b314000735b532a01daf3fc463dd377ad6825f521b5",
+      "publisherPdfSha256": "20ab2cffb462157659a76a3fb11de1ce9bc4c86d1dd15bb9e5e37b8d8f1f7414",
+      "savedMachineDraftSha256": "b515b653ef3af236fa1ecd5ae4afc2bc056f35283147ff23a84493a868fed8d0",
+      "offlineRunReceiptSha256": "9cb7e6e423fada7c3f287f67dc23a1fbad0a366d1572e6c915a24efbcda20e93",
+      "privateReviewIndexSha256": "90194c4978f465b1b7a688e734ca35a90dc6859598cb75d28697139493baf4e1",
+      "counts": {
+        "frozenLocatorsConsidered": 10,
+        "machineDraftWindows": 100,
+        "failedWindows": 0,
+        "emptyWindows": 0,
+        "machineListeningRanges": 10,
+        "directAdjacentWordWitnesses": 5,
+        "contextOnlyWitnesses": 5,
+        "unlocalizedLocators": 0,
+        "humanReviewedTimedQuestions": 0
+      }
+    }
+  ]
+}

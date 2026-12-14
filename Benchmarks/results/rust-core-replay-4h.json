@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "fixtureVersion": "two-source-domain-v1",
+  "evidenceType": "accelerated-domain-replay-rust",
+  "os": "macos-aarch64",
+  "cpuCount": 18,
+  "replaySeconds": 14400.0,
+  "actualElapsedSeconds": 10.5311845,
+  "eventsProcessed": 14400,
+  "automaticQuestionsDetected": 240,
+  "expectedAutomaticQuestions": 240,
+  "maximumRetainedSegments": 601,
+  "maximumRetainedTranscriptBytes": 43230,
+  "maximumRetainedQuestions": 20,
+  "maximumEstimatedContextTokens": 5616,
+  "staleCallbacksRejected": 100,
+  "coreApply": {
+    "measuredOperations": 14400,
+    "retainedSamples": 14400,
+    "p50Milliseconds": 0.684375,
+    "p95Milliseconds": 0.7421669999999999,
+    "maximumMilliseconds": 6.840709
+  },
+  "stableTick": {
+    "measuredOperations": 7200,
+    "retainedSamples": 7200,
+    "p50Milliseconds": 0.016125,
+    "p95Milliseconds": 0.017458,
+    "maximumMilliseconds": 0.556959
+  },
+  "contextBuild": {
+    "measuredOperations": 240,
+    "retainedSamples": 240,
+    "p50Milliseconds": 0.6060409999999999,
+    "p95Milliseconds": 0.6563749999999999,
+    "maximumMilliseconds": 1.768
+  },
+  "growth": [
+    {
+      "replaySeconds": 2.0,
+      "residentBytes": 1916928,
+      "retainedSegments": 2,
+      "retainedTranscriptBytes": 127,
+      "retainedQuestions": 1,
+      "retainedSummaryBytes": 0
+    },
+    {
+      "replaySeconds": 602.0,
+      "residentBytes": 6553600,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43208,
+      "retainedQuestions": 11,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 1202.0,
+      "residentBytes": 7847936,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43211,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 1802.0,
+      "residentBytes": 8142848,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 2402.0,
+      "residentBytes": 8159232,
+      "retainedSegments": 600,
+      "retainedTranscriptBytes": 43151,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 164
+    },
+    {
+      "replaySeconds": 3002.0,
+      "residentBytes": 8175616,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43212,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 3602.0,
+      "residentBytes": 8175616,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43212,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 4202.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43207,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 181
+    },
+    {
+      "replaySeconds": 4802.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 5402.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43211,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 6002.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43208,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 6602.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 7202.0,
+      "residentBytes": 8192000,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43210,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 7802.0,
+      "residentBytes": 8159232,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43209,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 8402.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 9002.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43209,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 9602.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43210,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 10202.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 10802.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43208,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 11402.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43211,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 12002.0,
+      "residentBytes": 8208384,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43213,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 12602.0,
+      "residentBytes": 8224768,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43207,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 13202.0,
+      "residentBytes": 8224768,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43212,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    },
+    {
+      "replaySeconds": 13802.0,
+      "residentBytes": 8241152,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43212,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 90
+    },
+    {
+      "replaySeconds": 14400.0,
+      "residentBytes": 8241152,
+      "retainedSegments": 601,
+      "retainedTranscriptBytes": 43225,
+      "retainedQuestions": 20,
+      "retainedSummaryBytes": 91
+    }
+  ],
+  "passedInvariants": true,
+  "limitations": [
+    "Synthetic text fixtures, not a speech-recognition accuracy corpus.",
+    "Accelerated execution does not measure real-time audio capture, model inference, thermal behavior, network latency, or native teardown.",
+    "Resident memory includes the benchmark runner and bounded full-run timing samples, but no STT assets.",
+    "Context token counts are conservative UTF-8 byte estimates, not provider usage."
+  ]
+}

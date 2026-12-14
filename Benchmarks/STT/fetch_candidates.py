@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Fetch optional evaluation candidates at recorded revisions; verify Hub hashes."""
 import argparse
-import hashlib
 import json
-from pathlib import Path
 import re
 import urllib.parse
 import urllib.request
+from pathlib import Path
+
+from fetch_verified_model import fetch_verified
 
 BASE = Path(__file__).resolve().parent
 
@@ -14,7 +15,7 @@ def tree(repository, revision, prefix):
     url = f'https://huggingface.co/api/models/{repository}/tree/{revision}/{prefix}?recursive=true&expand=false'
     result = []
     while url:
-        with urllib.request.urlopen(url) as response:
+        with urllib.request.urlopen(url, timeout=60) as response:
             result.extend(json.load(response))
             match = re.search(r'<([^>]+)>;\s*rel="next"', response.headers.get('Link', ''))
             url = match.group(1) if match else None
@@ -23,33 +24,13 @@ def tree(repository, revision, prefix):
 def fetch(repository, revision, entries, destination, strip=''):
     checked = []
     for entry in entries:
-        relative = entry['path'][len(strip):]
-        if '..' in Path(relative).parts or Path(relative).is_absolute():
-            raise RuntimeError('Unsafe model path')
-        path = destination / relative
-        expected_sha = entry.get('lfs', {}).get('oid')
-        expected_git = entry.get('oid') if not expected_sha else None
-        def validate(file):
-            if not file.is_file() or file.stat().st_size != entry['size']: return None
-            sha = hashlib.sha256()
-            git = hashlib.sha1(f"blob {entry['size']}\0".encode())
-            with file.open('rb') as stream:
-                while chunk := stream.read(1024 * 1024):
-                    sha.update(chunk)
-                    git.update(chunk)
-            if expected_sha and sha.hexdigest() != expected_sha: return None
-            if expected_git and git.hexdigest() != expected_git: return None
-            return sha.hexdigest()
-        digest = validate(path)
+        if not entry["path"].startswith(strip):
+            raise ValueError("Model file is not under the selected prefix")
+        relative = entry["path"][len(strip):]
+        sha256 = (entry.get("lfs") or {}).get("oid")
         url = f'https://huggingface.co/{repository}/resolve/{revision}/{urllib.parse.quote(entry["path"])}'
-        if digest is None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            partial = path.with_suffix(path.suffix + '.partial')
-            print('Fetching', repository, entry['path'], entry['size'], flush=True)
-            urllib.request.urlretrieve(url, partial)
-            digest = validate(partial)
-            if digest is None: raise RuntimeError('Model checksum mismatch: ' + entry['path'])
-            partial.replace(path)
+        digest = fetch_verified(destination, relative, url, entry["size"],
+                                sha256=sha256, git_oid=entry.get("oid"))
         checked.append({'path': entry['path'], 'bytes': entry['size'], 'sha256': digest, 'url': url})
     return checked
 

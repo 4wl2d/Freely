@@ -1,0 +1,108 @@
+{
+  "scope": "Apple Silicon CPU direct decoder only. No Windows result, no queue, worker IPC, VAD, capture, playback pacing, quality score, GUI or delivery measurement.",
+  "system": "Apple M5 Max arm64 macOS 26.6.2, rustc 1.100.0, release, CPU-only ONNX Runtime 1.24.4, two intra-op threads",
+  "protocol": "One direct warm-up using the first 5 s remote window, alternate Partial and Final order by index. Exact same state-free engine and PCM in each pair. Full = retained Final recovery path corresponding to prior partial strategy, not a separate archived binary. No mel crop. One pass over 4 three-second generated sine tones and the first 60 s of both frozen five-second AMI EN2001a profiles.",
+  "hashes": {
+    "probe.rs": "d64cf92baf9105cb761f9c0282dd67e78f90027842f9f6285e032773a83bf403",
+    "probe": "5ed97a843c456d55303a80058b560d391babe074c841f059fd76bf46fd7ce67f",
+    "timings.csv": "35c5b6aae19a6d4886577ae1fb116615e45fcc299ed62463f15244b91b0b205c",
+    "probe.log": "8ec4e7f161b5aa4169287fddba95b731fda063f454a7db1f9ac4056f0ee741ed"
+  },
+  "rust_source_sha256": {
+    "crates/freely-platform-win/src/ort_tdt.rs": "adf5f9674895dbe7530d17caf357cc7598fa06ec2f8b005271b61da9d2a68182",
+    "crates/freely-stt/src/tdt.rs": "2919bdc458857dbb4d72bc460d4c4ac0f3c460443b7afad9ee233b09b5055b6d",
+    "Cargo.lock": "5ce92509bec9eeaa56fd35fb6e714cd178e1d2f2055d679360db3ba8ac97c725"
+  },
+  "qa_sha256": {
+    "libonnxruntime.1.24.4.dylib": "af321205fb850247e85774ec9c00fbd656dd0fadd31b97775be5f2055ff8db14",
+    "local.f32": "a5aa8bdc19f1834ce9358437c903bc47ba156bea56e11c1f897aee36b50d8b77",
+    "remote.f32": "e83aa808e2724fe421a75af7aabb4f02ee1aa9142aa5fbbbafb1a3e02df6fd7a",
+    "tokens.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    "joiner.int8.onnx": "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+    "decoder.int8.onnx": "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+    "encoder.int8.onnx": "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
+    "nemo128.onnx": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+  },
+  "results": {
+    "tone": {
+      "windows": 4,
+      "different_text_pairs": 0,
+      "full": {
+        "median_ms": 2905.68,
+        "maximum_ms": 2930.343,
+        "total_ms": 11623.461,
+        "over_2s": 4,
+        "empty": 4,
+        "tokens": 0
+      },
+      "partial": {
+        "median_ms": 971.026,
+        "maximum_ms": 985.27,
+        "total_ms": 3882.146,
+        "over_2s": 0,
+        "empty": 4,
+        "tokens": 0
+      }
+    },
+    "local": {
+      "windows": 12,
+      "different_text_pairs": 0,
+      "full": {
+        "median_ms": 493.884,
+        "maximum_ms": 529.76,
+        "total_ms": 5954.961,
+        "over_2s": 0,
+        "empty": 0,
+        "tokens": 214
+      },
+      "partial": {
+        "median_ms": 497.655,
+        "maximum_ms": 514.542,
+        "total_ms": 5968.097,
+        "over_2s": 0,
+        "empty": 0,
+        "tokens": 214
+      }
+    },
+    "remote": {
+      "windows": 12,
+      "different_text_pairs": 0,
+      "full": {
+        "median_ms": 524.331,
+        "maximum_ms": 1031.508,
+        "total_ms": 8493.647,
+        "over_2s": 0,
+        "empty": 1,
+        "tokens": 214
+      },
+      "partial": {
+        "median_ms": 508.788,
+        "maximum_ms": 1001.163,
+        "total_ms": 8468.22,
+        "over_2s": 0,
+        "empty": 1,
+        "tokens": 214
+      }
+    },
+    "ami_combined": {
+      "windows": 24,
+      "different_text_pairs": 0,
+      "full": {
+        "median_ms": 498.191,
+        "maximum_ms": 1031.508,
+        "total_ms": 14448.608,
+        "over_2s": 0,
+        "empty": 1,
+        "tokens": 428
+      },
+      "partial": {
+        "median_ms": 502.107,
+        "maximum_ms": 1001.163,
+        "total_ms": 14436.317,
+        "over_2s": 0,
+        "empty": 1,
+        "tokens": 428
+      }
+    }
+  }
+}

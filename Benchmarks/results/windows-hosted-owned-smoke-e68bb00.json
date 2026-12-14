@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "sourceRevision": "e68bb00b3264b53c35593e0c3600f6d00bc7510b",
+  "sourceTree": "7487b8b8aaca1fb44737152571ec9671face3df8",
+  "workflowRunId": "46918001546",
+  "scope": "Ordinary installed hosted Windows Start, audio consent and End with an unavailable application source and the microphone disabled.",
+  "platforms": [
+    {
+      "architecture": "arm64",
+      "os": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "msiSha256": "aab8fabc5103c295879ab4767d13d14ebb4a4ac988d1020b4147a9b2b8bfac91",
+      "installedExecutableSha256": "68f1f3f2cd046c9c7f4065e794c02979199cf343cbb9df886be7cc8f88019967",
+      "boundProcessCount": 3,
+      "exitCodes": {
+        "owner": 0,
+        "panel": 0,
+        "session": 0
+      },
+      "ownedJobEmpty": true,
+      "endActionToOwnedSessionExitMs": 63,
+      "traceSha256": "963942dac02789ad3e58351e16295479b3c85ef022781c6ab8fa3d210865dc3e",
+      "ownedMeetingReportSha256": "469b936053278ad7ca910a726a56a09b75386c698b91bb5f0278368102ef4b56",
+      "watchdogReceiptSha256": "e351ead51a6b5de202791bba1e1e809723a0c9030b6459a8d8a0a89208e15bce",
+      "jobId": "143591284548",
+      "artifactId": "15627048542"
+    },
+    {
+      "architecture": "x64",
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "msiSha256": "2ee71def9d27ee1946c315ff255e253d94a14bc0cb93878bdb59dc16e2367467",
+      "installedExecutableSha256": "5aa8b9dd8bb4d5cdd6a59900b7045d1e27637f277cf24acd7a8f36e159a76d90",
+      "boundProcessCount": 3,
+      "exitCodes": {
+        "panel": 0,
+        "owner": 0,
+        "session": 0
+      },
+      "ownedJobEmpty": true,
+      "endActionToOwnedSessionExitMs": 61,
+      "traceSha256": "deb568b9dbb0954a35e061c0996a7fa92f5fe8ce7509283e33bb6285f0579d11",
+      "ownedMeetingReportSha256": "e36faa7d0c055c667ebd23c55bd7d91158b6e51e976609308c7aa244ab5d2bea",
+      "watchdogReceiptSha256": "f285f6f6f66ea5735125ee8e28e4cd4072021954ae332e6c123cfe8f13a0e438",
+      "jobId": "143591285494",
+      "artifactId": "15629685340"
+    }
+  ]
+}

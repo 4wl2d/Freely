@@ -1,0 +1,215 @@
+//! A transient menu. Search edits never enter a meeting draft or the saved panel snapshot.
+mod row;
+mod view;
+
+pub use row::Row;
+pub use view::Colors;
+
+use gpui::ScrollHandle;
+use unicode_segmentation::UnicodeSegmentation;
+use uuid::Uuid;
+
+const QUERY_BYTES: usize = 128;
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Toggle,
+    Dismiss,
+    Previous,
+    Next,
+    Backspace,
+    Type(String),
+    Enter,
+    Click(Uuid, usize),
+}
+
+pub struct Menu<T> {
+    id: Uuid,
+    rows: Vec<Row<T>>,
+    matches: Vec<usize>,
+    selected: usize,
+    query: String,
+    russian: bool,
+    scroll: ScrollHandle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect<T> {
+    Stay,
+    Close,
+    Invoke(T),
+}
+
+impl<T: Copy> Menu<T> {
+    pub fn new(rows: Vec<Row<T>>, russian: bool) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            selected: 0,
+            query: String::new(),
+            matches: (0..rows.len()).collect(),
+            rows,
+            russian,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn label(&self, (en, ru): (&'static str, &'static str)) -> &'static str {
+        if self.russian {
+            ru
+        } else {
+            en
+        }
+    }
+
+    fn filter(&mut self) {
+        let query = self.query.to_lowercase();
+        self.matches.clear();
+        self.matches.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row.matches(&query).then_some(i)),
+        );
+        self.selected = 0;
+    }
+
+    pub fn input(&mut self, input: Input) -> Effect<T> {
+        let count = self.matches.len();
+        match input {
+            Input::Toggle | Input::Dismiss => return Effect::Close,
+            Input::Previous if count > 0 => self.selected = (self.selected + count - 1) % count,
+            Input::Next if count > 0 => self.selected = (self.selected + 1) % count,
+            Input::Type(text) => {
+                let previous = self.query.len();
+                for character in text.graphemes(true) {
+                    if character.chars().any(char::is_control) {
+                        continue;
+                    }
+                    if character.len() > QUERY_BYTES - self.query.len() {
+                        break;
+                    }
+                    self.query.push_str(character);
+                }
+                if previous == self.query.len() {
+                    return Effect::Stay;
+                }
+                self.filter();
+            }
+            Input::Backspace => {
+                let Some((start, _)) = self.query.grapheme_indices(true).next_back() else {
+                    return Effect::Stay;
+                };
+                self.query.truncate(start);
+                self.filter();
+            }
+            Input::Enter if count > 0 => return self.run(self.matches[self.selected]),
+            Input::Click(id, index) if id == self.id && self.matches.contains(&index) => {
+                return self.run(index);
+            }
+            _ => return Effect::Stay,
+        }
+        self.scroll.scroll_to_item(self.selected);
+        Effect::Stay
+    }
+
+    fn run(&self, index: usize) -> Effect<T> {
+        self.rows[index].action.map_or(Effect::Stay, Effect::Invoke)
+    }
+
+    pub fn filter_text(&self) -> String {
+        if self.query.is_empty() {
+            self.label(("Search actions", "Поиск действий")).into()
+        } else {
+            self.query.clone()
+        }
+    }
+
+    pub fn selection_text(&self) -> String {
+        match self.matches.get(self.selected) {
+            Some(&i) => {
+                let row = &self.rows[i];
+                let mut value = format!(
+                    "{} · {} / {}",
+                    self.label(row.name),
+                    self.selected + 1,
+                    self.matches.len()
+                );
+                if row.action.is_none() {
+                    value.push_str(" · ");
+                    value.push_str(self.label(row.reason));
+                }
+                value
+            }
+            None => self
+                .label(("No matching actions", "Ничего не найдено"))
+                .into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions() -> Menu<u8> {
+        Menu::new(
+            vec![
+                Row::new("Pause microphone", "Пауза микрофона", "mute", 1),
+                Row::new("Pause computer audio", "Пауза звука", "mute", 2),
+            ],
+            true,
+        )
+    }
+
+    #[test]
+    fn ignored_edits_preserve_the_action_that_enter_will_invoke() {
+        let mut menu = actions();
+        menu.input(Input::Next);
+        menu.input(Input::Backspace);
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(2));
+        menu.input(Input::Type("\n".into()));
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(2));
+    }
+
+    #[test]
+    fn backspace_removes_one_visible_character_and_restores_matching_rows() {
+        let mut menu = actions();
+        menu.input(Input::Type("микр👨‍💻".into()));
+        assert_eq!(menu.input(Input::Enter), Effect::Stay);
+        menu.input(Input::Backspace);
+        assert_eq!(menu.filter_text(), "микр");
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(1));
+    }
+
+    #[test]
+    fn filtering_and_navigation_use_only_visible_rows() {
+        let mut menu = actions();
+        menu.input(Input::Previous);
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(2));
+        menu.input(Input::Type("mute МИКР".into()));
+        menu.input(Input::Next);
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(1));
+        menu.input(Input::Type("Я".into()));
+        assert_eq!(menu.input(Input::Enter), Effect::Stay);
+        menu.input(Input::Backspace);
+        assert_eq!(menu.input(Input::Enter), Effect::Invoke(1));
+        assert_eq!(menu.input(Input::Dismiss), Effect::Close);
+    }
+
+    #[test]
+    fn clicks_cannot_activate_a_replaced_menu_or_a_filtered_out_action() {
+        let mut menu = actions();
+        assert_eq!(menu.input(Input::Click(actions().id, 1)), Effect::Stay);
+        menu.input(Input::Type("microphone".into()));
+        assert_eq!(menu.input(Input::Click(menu.id, 1)), Effect::Stay);
+        assert_eq!(menu.input(Input::Click(menu.id, 0)), Effect::Invoke(1));
+    }
+
+    #[test]
+    fn unavailable_commands_explain_why_and_refuse_activation() {
+        let mut menu = Menu::new(Row::<()>::answer_commands(|_| None), false);
+        assert!(menu.selection_text().contains("No answer available"));
+        assert_eq!(menu.input(Input::Enter), Effect::Stay);
+        assert_eq!(menu.input(Input::Click(menu.id, 0)), Effect::Stay);
+    }
+}

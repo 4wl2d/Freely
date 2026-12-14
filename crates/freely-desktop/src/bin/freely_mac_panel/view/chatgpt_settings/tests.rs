@@ -1,0 +1,330 @@
+use super::*;
+
+const AUTHORIZATION: &str = "https://auth.openai.com/api/accounts/authorize?state=example";
+
+fn signing_in() -> (ChatGptSettingsPanel, u64) {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        ..ChatGptSettingsPanel::default()
+    };
+    let Some(PanelEvent::ChatGptSettings { request_id, .. }) = panel.action(Action::NewAccount)
+    else {
+        panic!("expected a sign-in request");
+    };
+    (panel, request_id)
+}
+
+fn browser(url: &str) -> Event {
+    Event::BrowserAuthorization { url: url.into() }
+}
+
+#[test]
+fn an_old_registration_prompt_cannot_act_after_refresh() {
+    for delayed in [Action::ResumePending, Action::RemovePendingRegistration] {
+        let mut panel = ChatGptSettingsPanel::default();
+        let state = || Event::State {
+            account_ids: vec![],
+            registration_pending: true,
+            selected: None,
+        };
+        let Some(PanelEvent::ChatGptSettings { request_id, .. }) = panel.action(Action::Open)
+        else {
+            panic!("initial inspect")
+        };
+        panel.received(request_id, state(), true);
+        let Some(PanelEvent::ChatGptSettings {
+            request_id: refreshed,
+            ..
+        }) = panel.action(Action::Refresh)
+        else {
+            panic!("refresh")
+        };
+        panel.received(refreshed, state(), true);
+        assert!(panel.action(delayed(request_id)).is_none());
+        assert!(matches!(
+            panel.action(Action::ResumePending(refreshed)),
+            Some(PanelEvent::ChatGptSettings {
+                command: Command::ResumePending,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn only_the_current_busy_reply_releases_inspect_for_retry() {
+    let mut panel = ChatGptSettingsPanel::default();
+    let Some(PanelEvent::ChatGptSettings {
+        request_id: id,
+        command: Command::Inspect,
+    }) = panel.action(Action::Open)
+    else {
+        panic!("expected the initial inspect request");
+    };
+    let busy = || Event::Failed {
+        message: WireFailure::PlanFinishing,
+    };
+    assert!(matches!(
+        panel.received(id + 1, busy(), true),
+        Received::Ignored
+    ));
+    assert!(panel.action(Action::Refresh).is_none());
+    assert!(matches!(
+        panel.received(id, busy(), true),
+        Received::Updated
+    ));
+    assert!(matches!(
+        panel.notice,
+        Some(Notice::Failed(Failure::PlanFinishing))
+    ));
+    assert!(matches!(
+        panel.action(Action::Refresh),
+        Some(PanelEvent::ChatGptSettings { request_id, command: Command::Inspect }) if request_id > id
+    ));
+}
+
+#[test]
+fn only_the_visible_current_sign_in_opens_the_browser_once() {
+    let (mut panel, id) = signing_in();
+    assert!(matches!(
+        panel.received(id + 1, browser(AUTHORIZATION), true),
+        Received::Ignored
+    ));
+    assert!(matches!(
+        panel.received(id, browser(AUTHORIZATION), true),
+        Received::OpenBrowser(_)
+    ));
+    assert!(matches!(
+        panel.received(id, browser(AUTHORIZATION), true),
+        Received::Ignored
+    ));
+    assert!(matches!(
+        panel.action(Action::Close),
+        Some(PanelEvent::CloseChatGptSettings)
+    ));
+    assert!(matches!(
+        panel.received(id, browser(AUTHORIZATION), true),
+        Received::Ignored
+    ));
+    assert!(matches!(
+        panel.action(Action::Open),
+        Some(PanelEvent::ChatGptSettings { request_id, .. }) if request_id > id
+    ));
+}
+
+#[test]
+fn cancellation_and_invisible_authorization_use_the_active_request_id() {
+    let (mut panel, id) = signing_in();
+    assert!(matches!(
+        panel.action(Action::CancelSignIn(id)),
+        Some(PanelEvent::ChatGptSettings { request_id, command: Command::CancelPending }) if request_id == id
+    ));
+    assert!(matches!(
+        panel.received(id, browser(AUTHORIZATION), true),
+        Received::Ignored
+    ));
+    let (mut panel, id) = signing_in();
+    let Received::Send(event) = panel.received(id, browser(AUTHORIZATION), false) else {
+        panic!("an invisible authorization must be cancelled");
+    };
+    assert!(matches!(
+        *event,
+        PanelEvent::ChatGptSettings { request_id, command: Command::CancelPending } if request_id == id
+    ));
+}
+
+#[test]
+fn authorization_url_is_pinned_to_the_chatgpt_browser_endpoint() {
+    assert!(authorization_url(AUTHORIZATION).is_some());
+    for url in [
+        "http://auth.openai.com/api/accounts/authorize",
+        "https://auth.openai.com.example/api/accounts/authorize",
+        "https://auth.openai.com:8443/api/accounts/authorize",
+        "https://user@auth.openai.com/api/accounts/authorize",
+        "https://auth.openai.com/api/accounts/oauth/token",
+    ] {
+        assert!(authorization_url(url).is_none());
+    }
+}
+
+#[test]
+fn unknown_helper_failures_are_not_displayed_or_used_for_control_flow() {
+    assert!(matches!(
+        Failure::from(WireFailure::Other("untrusted error detail".into())),
+        Failure::Other
+    ));
+    assert!(matches!(
+        Failure::from(WireFailure::SessionExpired),
+        Failure::SignInRequired
+    ));
+    assert!(matches!(
+        Failure::from(WireFailure::SelectionChanged),
+        Failure::Changed
+    ));
+}
+
+#[test]
+fn delayed_plan_verification_cannot_switch_the_approved_model() {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        focused_account: Some("account".into()),
+        profile: Some(Profile {
+            display_name: None,
+            email: None,
+            permission: true,
+            approved: true,
+        }),
+        catalog: Some(
+            ["first", "second"]
+                .into_iter()
+                .map(|slug| ChatGptSettingsModel {
+                    slug: slug.into(),
+                    display_name: slug.into(),
+                })
+                .collect(),
+        ),
+        model: Some("first".into()),
+        ..Default::default()
+    };
+    let delayed = Action::ForAccount("account".into(), AccountAction::Verify("first".into()));
+    panel.action(Action::ForAccount(
+        "account".into(),
+        AccountAction::Model("second".into()),
+    ));
+    assert!(panel.action(delayed).is_none());
+    assert!(panel.pending.is_none());
+}
+
+#[test]
+fn retained_plan_approval_cannot_switch_accounts() {
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        focused_account: Some("first".into()),
+        profile: Some(Profile {
+            display_name: None,
+            email: None,
+            permission: true,
+            approved: false,
+        }),
+        ..Default::default()
+    };
+    let delayed = Action::ForAccount("first".into(), AccountAction::Approve);
+    panel.focused_account = Some("second".into());
+    assert!(panel.action(delayed).is_none());
+    assert!(panel.pending.is_none());
+}
+
+#[test]
+fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry() {
+    let id = "saved-account";
+    let slug = "plan:Meeting\u{301}/v1";
+    let mut panel = ChatGptSettingsPanel {
+        open: true,
+        accounts: vec![id.into()],
+        ..ChatGptSettingsPanel::default()
+    };
+    let account = |approved| Event::Account {
+        account_id: id.into(),
+        display_name: None,
+        email: None,
+        plan_permission_granted: true,
+        plan_use_approved: approved,
+    };
+    let Some(PanelEvent::ChatGptSettings {
+        request_id,
+        command: Command::Profile { .. },
+    }) = panel.action(Action::Profile(id.into()))
+    else {
+        panic!("expected profile request");
+    };
+    assert!(matches!(
+        panel.received(request_id, account(false), true),
+        Received::Updated
+    ));
+    let scoped = |action| Action::ForAccount(id.into(), action);
+    assert!(panel.action(scoped(AccountAction::Catalog)).is_none());
+    let Some(PanelEvent::ChatGptSettings {
+        request_id,
+        command: Command::ApprovePlanUse { .. },
+    }) = panel.action(scoped(AccountAction::Approve))
+    else {
+        panic!("expected approval request");
+    };
+    assert!(matches!(
+        panel.received(request_id, account(true), true),
+        Received::Updated
+    ));
+    let Some(PanelEvent::ChatGptSettings {
+        request_id,
+        command: Command::Catalog { .. },
+    }) = panel.action(scoped(AccountAction::Catalog))
+    else {
+        panic!("expected catalog request");
+    };
+    let catalog = |account_id: &str| Event::Catalog {
+        account_id: account_id.into(),
+        models: vec![ChatGptSettingsModel {
+            slug: slug.into(),
+            display_name: "Meeting".into(),
+        }],
+    };
+    assert!(matches!(
+        panel.received(request_id, catalog("other-account"), true),
+        Received::Ignored
+    ));
+    assert!(matches!(
+        panel.received(request_id, catalog(id), true),
+        Received::Updated
+    ));
+    panel.action(scoped(AccountAction::Model("plan:Meeting/v1".into())));
+    assert!(panel
+        .action(scoped(AccountAction::Verify(slug.into())))
+        .is_none());
+    panel.action(scoped(AccountAction::Model(slug.into())));
+    let Some(PanelEvent::ChatGptSettings {
+        request_id,
+        command:
+            Command::VerifyAndSelect {
+                account_id,
+                model_slug,
+            },
+    }) = panel.action(scoped(AccountAction::Verify(slug.into())))
+    else {
+        panic!("expected verification request");
+    };
+    assert_eq!(account_id, id);
+    assert_eq!(model_slug.as_bytes(), slug.as_bytes());
+    assert!(matches!(
+        panel.received(
+            request_id,
+            Event::Selected {
+                saved: ChatGptSettingsSelection {
+                    account_id,
+                    model_slug: "other-model".into(),
+                },
+                cleanup_failed: true,
+                retired_custom_answer: None,
+            },
+            true
+        ),
+        Received::Ignored
+    ));
+    assert!(panel.selected().is_none());
+    assert!(matches!(
+        panel.received(
+            request_id,
+            Event::Selected {
+                saved: ChatGptSettingsSelection {
+                    account_id: id.into(),
+                    model_slug,
+                },
+                cleanup_failed: true,
+                retired_custom_answer: None,
+            },
+            true
+        ),
+        Received::Selected { .. }
+    ));
+    assert_eq!(panel.selected().unwrap().model_slug, slug);
+    assert!(matches!(panel.notice, Some(Notice::CleanupWarning)));
+}

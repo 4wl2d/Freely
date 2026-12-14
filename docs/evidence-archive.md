@@ -12,4 +12,4 @@ To inspect the original history in a separate directory:
 git clone MeetingCopilot-original-history.bundle original-history
 ```
 
-Each release asset has a `.sha256` companion. Verify a downloaded file with `shasum -a 256 -c <asset>.sha256` from its download directory. The application archive is an ad-hoc-signed local preview; it is not notarized and the unresolved OAuth/capture acceptance checks remain in [verification](verification.md).
+Each release asset has a `.sha256` companion. Verify a downloaded file with `shasum -a 256 -c <asset>.sha256` from its download directory. The application archive is an ad-hoc-signed local preview; it is not notarized and the unresolved OAuth/capture acceptance checks remain in [verification](archive/swift-preview/verification.md).

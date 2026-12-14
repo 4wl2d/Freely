@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-02",
+  "platform": {
+    "chip": "Apple M5 Max",
+    "macOS": "26.6.2",
+    "architecture": "arm64"
+  },
+  "candidate": {
+    "sourceRevision": "cdd5ff61c80770776d29864477f22b26a103f89a",
+    "sourceTree": "596388a5e5ece0e803afa656cc076531c5f0bf2a",
+    "dmgSha256": "3f467ff80f40b321fbfcfd0e4c7eb4f4b70d504ac7bf503fdd7b7b6d6e85c6f9",
+    "sessionBinarySha256": "8362a55a3f8a43e2ee8bdeff5c563f095d45a0da7a9d3aeb8a57947277bab560",
+    "signature": "ad hoc"
+  },
+  "corpus": {
+    "id": "ru-common-voice-21-scripted-questions-v1",
+    "license": "CC0-1.0",
+    "archiveSha256": "5865b7163a3706bedf362dc5e9d784a7ac4ef664bca2903fd09eba1ce5752cbc",
+    "referenceSha256": "bbcfa2548d870da644632a9662a58c734ebdd4dccd9afa8635628b90da9a43bb",
+    "clips": 539,
+    "speakers": 437,
+    "audioSeconds": 2294.970125,
+    "maximumClipSeconds": 9.504,
+    "clipChecksumListSha256": "dfd73121af71b67e64eeb968440936648c73014106163627d73bb9db116fde8b"
+  },
+  "method": {
+    "audio": "One mono 16 kHz little-endian float32 window per MP3 using ffmpeg.",
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "inference": "Both variants ran sequentially through the same mounted packaged macOS worker, which was restricted to an anonymous local control socket. A TCP control demonstrated sandbox denial.",
+    "scorer": "Benchmarks/STT/analyze.py --word-profile unicode",
+    "scope": "Read Russian questions with unknown acoustic conditions. Installed meeting capture, conversational/mixed-language accuracy and end-to-end latency remain separate.",
+    "driverSha256": "05cfe00259e617013f3238b3d4f1faf06ad223c9723de638b7807c0b2a29f9a3"
+  },
+  "results": [
+    {
+      "model": "whisper-base-q5_1",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "modelBytes": 59707625,
+      "modelSha256": "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+      "languageHint": "ru",
+      "wordErrors": 1005,
+      "referenceWords": 3302,
+      "wer": 0.30436099333737127,
+      "failedClips": 0,
+      "emptyClips": 0,
+      "unpacedRunSeconds": 116.113,
+      "workerExitCode": 0,
+      "replaySha256": "f256ea7eaf0c274c6f3fa832c665937e5b8a4aa8f45769402fcc68ea092ebc94",
+      "replayReceiptSha256": "c1edd05a18842aed41c3b4ba5c49ee8ade4b7b504124d98a9f3c938ba3d35c0c",
+      "scoringReceiptSha256": "3203b9f7e7498b5f465b49839eef8e77d411c809d6dd2c3217ab752722ec1602"
+    },
+    {
+      "model": "whisper-small-q5_1",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "modelBytes": 190085487,
+      "modelSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+      "languageHint": "ru",
+      "wordErrors": 526,
+      "referenceWords": 3302,
+      "wer": 0.15929739551786795,
+      "failedClips": 0,
+      "emptyClips": 0,
+      "unpacedRunSeconds": 343.14,
+      "workerExitCode": 0,
+      "replaySha256": "6bef9f349f2eabe10dd40cd122c23c6a4339b90cce9d6ec1464038dc918e6514",
+      "replayReceiptSha256": "8c64c468900006423360089a08cee082b10ede76d79d741720674a284333dfbf",
+      "scoringReceiptSha256": "8d99a9ec0251873cc7505b71ad5f29c17a654c247ea2d4870ccecff4b676370a"
+    }
+  ],
+  "mixedExcerpt": {
+    "previousReceipt": "macos-packaged-rueg-switch.json",
+    "pcmSha256": "326508febd1f280370340b39551751ec00d3b16a0837f620579a5329b5a9785c",
+    "corpus": {
+      "name": "RUEG 1.0",
+      "license": "CC0-1.0",
+      "doi": "10.5281/zenodo.11234583",
+      "audioMember": "RUEG-1.0_corpora/core/ru/mp3/RUEG/RU/BILINGUAL/USbi74MR_isR.mp3",
+      "audioSha256": "9f7cd74b4bd48c527f2de67d4130ff1e2418f25dbfcf8bc3db7c9bb09bb9079f",
+      "annotationMember": "RUEG-1.0_corpora/core/ru/exb/RUEG/RU/BILINGUAL/USbi74MR_isR.exb",
+      "annotationSha256": "e7ac75ed1a01485ff4e61767df840c6b1535cb970a54c16efa93bf0666073ad3"
+    },
+    "sample": {
+      "offsetSeconds": 47.0,
+      "durationSeconds": 8.1,
+      "humanAlignedCommunicationUnitSeconds": [
+        49.416858723164054,
+        54.67054030978203
+      ],
+      "annotatedEnglishPhrase": "in the back",
+      "normalizedAnnotationRendering": "ин зе бэк",
+      "scope": "One elicited retelling. No conversation WER, question coverage or visible latency measured."
+    },
+    "driverSha256": "d289e4ab81d8ac5a94083027be3b763d2b4915400fe41bfe185ba2ff54682d66",
+    "results": [
+      {
+        "model": "whisper-base-q5_1",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "hypothesisSha256": "638eb003f801e2d072a7c42a3d4125d4f51750e2a5646740ef14d0d572491d35"
+      },
+      {
+        "model": "whisper-base-q5_1",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "hypothesisSha256": "638eb003f801e2d072a7c42a3d4125d4f51750e2a5646740ef14d0d572491d35"
+      },
+      {
+        "model": "whisper-small-q5_1",
+        "languageHint": null,
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "hypothesisSha256": "22564273bce9cc248d8315c1e86b80c28aefa5001a59be4d3f2c2395ba54b414"
+      },
+      {
+        "model": "whisper-small-q5_1",
+        "languageHint": "ru",
+        "workerExitCode": 0,
+        "containsCyrillic": true,
+        "containsFullEnglishPhrase": false,
+        "containsFullAnnotatedCyrillicRendering": false,
+        "hypothesisSha256": "22564273bce9cc248d8315c1e86b80c28aefa5001a59be4d3f2c2395ba54b414"
+      }
+    ]
+  }
+}

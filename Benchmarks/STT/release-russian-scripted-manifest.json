@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "cohort": "ru-common-voice-21-scripted-questions-v1",
+  "language": "ru",
+  "release": "cv-corpus-21.0-2025-03-14",
+  "split": "test",
+  "license": "CC0-1.0",
+  "attribution": "Mozilla Common Voice",
+  "licenseSource": "https://common-voice.github.io/common-voice-docs/en/datasets/",
+  "releaseSource": "https://github.com/common-voice/cv-dataset/blob/main/datasets/scripted-speech/README.md",
+  "metadata": {
+    "url": "https://huggingface.co/datasets/mteb/common_voice_21_0/resolve/a6f490798cf4d9b03de3b7f5af83277e03c4d64b/transcripts/ru/test.tsv",
+    "bytes": 3654314,
+    "sha256": "72039588f301dec4f0bf8b50c912d89e052a5e66be66b77ae39f05f2c07335d6"
+  },
+  "audioArchive": {
+    "url": "https://huggingface.co/datasets/mteb/common_voice_21_0/resolve/a6f490798cf4d9b03de3b7f5af83277e03c4d64b/audio/ru/test/ru_test_0.tar",
+    "bytes": 406405120,
+    "sha256": "5865b7163a3706bedf362dc5e9d784a7ac4ef664bca2903fd09eba1ce5752cbc"
+  },
+  "selection": "Russian test rows with nonempty clip path and contributor code and a written prompt ending with a question mark. Sort by original clip filename.",
+  "expectedQuestions": 539,
+  "expectedContributors": 437,
+  "referenceSha256": "bbcfa2548d870da644632a9662a58c734ebdd4dccd9afa8635628b90da9a43bb"
+}

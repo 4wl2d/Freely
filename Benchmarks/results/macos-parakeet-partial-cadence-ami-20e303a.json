@@ -1,0 +1,204 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-03",
+  "scope": "Single sequential two-source headless replay at 160 ms and 80 ms with fresh Core ML workers. Timing ends at coordinator acceptance.",
+  "host": {
+    "processor": "Apple M5 Max",
+    "os": "macOS 26.6.2",
+    "architecture": "arm64"
+  },
+  "baseSourceRevision": "20e303a9d9f96d092f756cdebf16bd21902a170d",
+  "baseSourceTree": "940741a9b303fd4bcca4c1a7bdb5a7a030b6bce4",
+  "experimentalPatchSha256": "a1bd3dcd9b34e734a1ab5e74d9abc308edd5ce873ed0d1c0cd9b868630e99077",
+  "binarySha256": "a4887b145e8335c6a2765291d6393f831ee03f7626ac569dc40c54f8dd35f583",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "preparedReceiptSha256": "8cf55bce28c4041f88c83915478e7944f2c5d038ca7cc65f5fc589758342f706",
+  "sourcePcmSha256": {
+    "local.f32": "1642dcb51edf4e3f29c402f3df7cf8c720c9b690e3d0904178c10c8bc1a3115f",
+    "remote.f32": "25ae4f8af692c51ab1998eeec90cf00912adb6bfb73553ebaac1d3d1d04cd071"
+  },
+  "fixture": {
+    "meeting": "AMI EN2001a",
+    "startSeconds": 1440,
+    "endSeconds": 1500,
+    "trailingSilenceSeconds": 1
+  },
+  "inputFrameMilliseconds": 20,
+  "visibleObservations": 0,
+  "runs": [
+    {
+      "partialDecodeMilliseconds": 160,
+      "exitCode": 0,
+      "traceSha256": "4087c69c20ccd4c9d17eaeefe7f5da5d3019feedbdb6fae8d2cf08f9031613b8",
+      "completedInputFramesBySource": {
+        "localUser": 3050,
+        "systemAudio": 3050
+      },
+      "sources": [
+        {
+          "source": "localUser",
+          "fixture": "localUser-EN2001a-1440-1500",
+          "referenceWords": 27,
+          "firstMatchedWords": 13,
+          "finalStableMatchedWords": 12,
+          "partials": 20,
+          "emptyPartials": 0,
+          "referenceWordsAfterLastPartial": 0,
+          "observedInputFrames": 3050,
+          "missingInputClockReferenceWords": 0,
+          "firstCorrectWordLatencyP95Seconds": 0.37752720799994677
+        },
+        {
+          "source": "systemAudio",
+          "fixture": "systemAudio-EN2001a-1440-1500",
+          "referenceWords": 181,
+          "firstMatchedWords": 159,
+          "finalStableMatchedWords": 152,
+          "partials": 186,
+          "emptyPartials": 0,
+          "referenceWordsAfterLastPartial": 0,
+          "observedInputFrames": 3050,
+          "missingInputClockReferenceWords": 0,
+          "firstCorrectWordLatencyP95Seconds": 1.8375435410000591
+        }
+      ],
+      "observedTiming": {
+        "localUser": {
+          "decodeWindows": 32,
+          "totalReportedNativeProcessingSeconds": 1.6674797080000001,
+          "maxFeedLatenessMs": 10.021166999972593,
+          "minFeedIntervalMs": 10.10716699988734,
+          "firstMatchedWithin900Ms": 13
+        },
+        "systemAudio": {
+          "decodeWindows": 308,
+          "totalReportedNativeProcessingSeconds": 17.269670321000003,
+          "maxFeedLatenessMs": 10.021166999972593,
+          "minFeedIntervalMs": 10.10716699988734,
+          "firstMatchedWithin900Ms": 140
+        }
+      }
+    },
+    {
+      "partialDecodeMilliseconds": 80,
+      "exitCode": 0,
+      "traceSha256": "35d69fcdc8821e4a34b598ff3ef24af975f0de421461f43520a86d65bf73eca5",
+      "completedInputFramesBySource": {
+        "localUser": 3050,
+        "systemAudio": 3050
+      },
+      "sources": [
+        {
+          "source": "localUser",
+          "fixture": "localUser-EN2001a-1440-1500",
+          "referenceWords": 27,
+          "firstMatchedWords": 14,
+          "finalStableMatchedWords": 12,
+          "partials": 34,
+          "emptyPartials": 0,
+          "referenceWordsAfterLastPartial": 0,
+          "observedInputFrames": 3050,
+          "missingInputClockReferenceWords": 0,
+          "firstCorrectWordLatencyP95Seconds": 0.2466937499998494
+        },
+        {
+          "source": "systemAudio",
+          "fixture": "systemAudio-EN2001a-1440-1500",
+          "referenceWords": 181,
+          "firstMatchedWords": 159,
+          "finalStableMatchedWords": 152,
+          "partials": 269,
+          "emptyPartials": 0,
+          "referenceWordsAfterLastPartial": 0,
+          "observedInputFrames": 3050,
+          "missingInputClockReferenceWords": 0,
+          "firstCorrectWordLatencyP95Seconds": 1.811354584000128
+        }
+      ],
+      "observedTiming": {
+        "localUser": {
+          "decodeWindows": 59,
+          "totalReportedNativeProcessingSeconds": 2.5615943750000003,
+          "maxFeedLatenessMs": 10.02499999986739,
+          "minFeedIntervalMs": 10.12070800015863,
+          "firstMatchedWithin900Ms": 14
+        },
+        "systemAudio": {
+          "decodeWindows": 536,
+          "totalReportedNativeProcessingSeconds": 27.164628991,
+          "maxFeedLatenessMs": 10.02499999986739,
+          "minFeedIntervalMs": 10.12070800015863,
+          "firstMatchedWithin900Ms": 145
+        }
+      }
+    }
+  ],
+  "paired": {
+    "localUser": {
+      "matchedWordsInBoth": 13,
+      "only160Matched": 0,
+      "only80Matched": 1,
+      "160msWordToAcceptedSeconds": {
+        "samples": 13,
+        "p50": 0.21473566700001356,
+        "p95": 0.37752720799994677,
+        "max": 0.37752720799994677
+      },
+      "80msWordToAcceptedSeconds": {
+        "samples": 13,
+        "p50": 0.14981245800004217,
+        "p95": 0.2466937499998494,
+        "max": 0.2466937499998494
+      },
+      "80Minus160OnSameWordSeconds": {
+        "samples": 13,
+        "p50": -0.06039274999989175,
+        "p95": 0.127180332999842,
+        "max": 0.127180332999842
+      },
+      "earlierAt80": 9,
+      "laterAt80": 4
+    },
+    "systemAudio": {
+      "matchedWordsInBoth": 159,
+      "only160Matched": 0,
+      "only80Matched": 0,
+      "160msWordToAcceptedSeconds": {
+        "samples": 159,
+        "p50": 0.25671583300004386,
+        "p95": 1.8375435410000591,
+        "max": 3.4426453339999625
+      },
+      "80msWordToAcceptedSeconds": {
+        "samples": 159,
+        "p50": 0.2015630409998721,
+        "p95": 1.811354584000128,
+        "max": 3.7073020420000375
+      },
+      "80Minus160OnSameWordSeconds": {
+        "samples": 159,
+        "p50": -0.02183562499976688,
+        "p95": 0.12813037500018254,
+        "max": 0.6981065830000261
+      },
+      "earlierAt80": 106,
+      "laterAt80": 53
+    }
+  },
+  "inputBoundaryComparison": {
+    "sharedRemoteWords": 159,
+    "coverageBy900msOnSharedRemoteWords": {
+      "160": 140,
+      "80": 145
+    },
+    "wordToMatchingRepresentedInputBoundaryP95Seconds": {
+      "160": 1.7629730830001336,
+      "80": 1.7405312500000036
+    }
+  },
+  "receiptsSha256": {
+    "componentComparison": "bc338439cc693c2a8e3d33e3793de0fa8f8e26a9d9751d3d7ef5022c63a5758e",
+    "inputBoundaryComparison": "c13f5844273056dbf4da971ea9777f5d95f5dbd5a1d369eb94ee416727a84a9c",
+    "transport": "b0aaa3d5b1a7897d663c2c39344f9e1e72e0bdf3fab13d4b1c8d1178768cf724"
+  }
+}

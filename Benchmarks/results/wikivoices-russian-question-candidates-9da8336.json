@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "9da83361cac2d9e0db3c145d3799325782333109",
+  "sourceManifestSha256": "521887fc197b724028a9352a93e503dcf087c8034f143b440c871269717f4fbd",
+  "privateIndexSha256": "f0057ee5d15101be808dd08db111bfeb90ff15d59e811aea32e7ed2f4616e52c",
+  "status": "untimed-publisher-text-locators",
+  "recordingCollection": "https://commons.wikimedia.org/wiki/Category:Oral_History_(videos)",
+  "recordingLicense": "CC0-1.0",
+  "publisherTermsUrl": "https://oralhistory.ru/about",
+  "selection": {
+    "unit": "One interviewer turn containing one or more literal question marks",
+    "method": "Exclude cover page. Split body at published speaker labels. Map the named interviewer to the official asker ID and exact full name or initials. For archive 1565 use the publisher's colonless speaker labels, and in 1748 retain the additional participant as a turn boundary. Preserve every qualifying turn in PDF order.",
+    "interpretation": "Editorial question punctuation is a triage signal. Reported, quoted, rhetorical, or uncertain questions still require individual review.",
+    "starterQueue": "First ten candidate turns per interviewer in PDF order; all further turns remain available for replacement after review."
+  },
+  "coverage": {
+    "recordings": 12,
+    "deduplicatedInterviewerIds": 12,
+    "candidateTurns": 467,
+    "questionMarksInCandidateTurns": 560,
+    "starterQueue": 120,
+    "verifiedTimedQuestions": 0,
+    "reviewedNegativeWindows": 0,
+    "publisherPdfBytes": 15555470
+  },
+  "recordings": [
+    {
+      "archiveId": 1453,
+      "candidateTurns": 11
+    },
+    {
+      "archiveId": 1465,
+      "candidateTurns": 39
+    },
+    {
+      "archiveId": 1565,
+      "candidateTurns": 39
+    },
+    {
+      "archiveId": 1599,
+      "candidateTurns": 107
+    },
+    {
+      "archiveId": 1621,
+      "candidateTurns": 25
+    },
+    {
+      "archiveId": 1629,
+      "candidateTurns": 27
+    },
+    {
+      "archiveId": 1669,
+      "candidateTurns": 85
+    },
+    {
+      "archiveId": 1677,
+      "candidateTurns": 27
+    },
+    {
+      "archiveId": 1748,
+      "candidateTurns": 30
+    },
+    {
+      "archiveId": 1779,
+      "candidateTurns": 30
+    },
+    {
+      "archiveId": 1819,
+      "candidateTurns": 32
+    },
+    {
+      "archiveId": 1852,
+      "candidateTurns": 15
+    }
+  ]
+}

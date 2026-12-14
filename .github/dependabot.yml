@@ -11,10 +11,20 @@ updates:
     groups:
       github-actions:
         patterns: ['*']
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '07:00'
+      timezone: Europe/Belgrade
+    open-pull-requests-limit: 5
+    groups:
+      cargo-patch-and-minor:
+        patterns: ['*']
+        update-types: [minor, patch]
   - package-ecosystem: swift
-    directories:
-      - /
-      - /Benchmarks/STT
+    directory: /Benchmarks/STT
     schedule:
       interval: weekly
       day: monday

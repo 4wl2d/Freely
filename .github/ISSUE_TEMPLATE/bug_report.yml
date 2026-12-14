@@ -5,13 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the verification ledger before filing an account or capture limitation.
-        Include diagnostic metadata only; do not post tokens, private meeting text, or personal audio.
+        See the [current Desktop checks](https://github.com/4wl2d/Freely/blob/HEAD/docs/ci.md).
+        Share only sanitized metadata. Leave out tokens, account IDs, private meeting text, screenshots and audio.
   - type: input
     id: environment
     attributes:
       label: Environment
-      description: macOS version, Apple chip, and app release or source commit.
+      description: Include the macOS or Windows version, CPU architecture, app version or commit, and how you built or installed Freely.
     validations:
       required: true
   - type: textarea

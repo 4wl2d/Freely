@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "sourceRevision": "d822316e8355e288cde632523cf8e11d1011b34d",
+  "sourceTree": "aba78d195e352b27cba918b3a8ea519618c734a3",
+  "installerSha256": "2dcefec79008a9e0f9456018ee2074abee6c765a42d7f45d43e44678f52f1492",
+  "workerSha256": "4ffd47ef4a09731a0199803d1b11adbaa4ff8e6b6cc81afa95b9a9fd598b8148",
+  "modelId": "parakeet-tdt-v3-int8",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "planSha256": "1a396bee1af774a02c0c1f42b13db66e0a586e6e978165a0745fe5f54833ffa3",
+  "plannedQuestions": 133,
+  "questionSpeakers": 11,
+  "outcomes": {
+    "recognized": 110,
+    "empty": 3,
+    "unmatched": 20
+  },
+  "perMeeting": {
+    "ES2004d": {
+      "recognized": 41,
+      "empty": 2,
+      "unmatched": 8
+    },
+    "IS1009d": {
+      "recognized": 31,
+      "unmatched": 5,
+      "empty": 1
+    },
+    "TS3003d": {
+      "recognized": 38,
+      "unmatched": 7
+    }
+  },
+  "recognizedTailsFraction": 0.8270676691729323,
+  "scope": "Unpaced native worker question-tail recognition, human positive elicitation windows from headset mixes.",
+  "releaseAcceptance": false,
+  "sha256": {
+    "privateQuestionReplay": "eace8d95385efdf4035516806b34917467c8fb8c0dcc8e65d9bca8dfef2af420",
+    "nativeReceipt": "913f03dc031a89ae85f2b4b39377b7efeaeafbf047d077c3ce8b7d5738d86445"
+  }
+}

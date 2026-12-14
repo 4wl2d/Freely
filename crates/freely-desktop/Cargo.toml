@@ -1,0 +1,114 @@
+[package]
+name = "freely-desktop"
+default-run = "freely-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+ami-product-benchmark = ["freely-app/speech-benchmark", "freely-platform-mac/speech-benchmark"]
+whisper-local = [
+    "freely-stt/whisper",
+    "freely-platform-mac/whisper-local",
+    "freely-platform-win/whisper-local",
+]
+
+# Keep the public QA command names stable. Packaging chooses the product
+# binaries in src/main.rs and src/bin, never the standalone probes below.
+[[bin]]
+name = "ami_product_timing"
+path = "src/tools/ami_product/main.rs"
+required-features = ["ami-product-benchmark"]
+
+[[bin]]
+name = "spike_a_stt"
+path = "src/tools/direct_stt/main.rs"
+
+[[bin]]
+name = "spike_b_gpui"
+path = "src/tools/gpui_probe/main.rs"
+
+[[bin]]
+name = "spike_c_audio_tap"
+path = "src/tools/audio_tap/main.rs"
+
+[[bin]]
+name = "phase2_soak"
+path = "src/tools/speech_replay/main.rs"
+
+[[bin]]
+name = "windows_compositor_capture"
+path = "src/tools/windows_compositor_capture.rs"
+
+[dependencies]
+freely-core = { path = "../freely-core" }
+freely-diag = { path = "../freely-diag" }
+freely-audio = { path = "../freely-audio" }
+freely-stt = { path = "../freely-stt" }
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+gpui.workspace = true
+raw-window-handle = "0.6"
+reqwest.workspace = true
+semver = "1"
+unicode-segmentation.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+freely-app = { path = "../freely-app" }
+freely-cloud-stt = { path = "../freely-cloud-stt" }
+freely-storage = { path = "../freely-storage" }
+freely-llm = { path = "../freely-llm" }
+sha2.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+freely-platform-win = { path = "../freely-platform-win" }
+accesskit = "=0.25.2"
+accesskit_windows = "=0.35.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile.workspace = true
+windows-core.workspace = true
+windows = { workspace = true, features = [
+    "UI_ViewManagement",
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_TextServices",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+freely-platform-mac = { path = "../freely-platform-mac" }
+base64.workspace = true
+freely-mac-host = { path = "../freely-mac-host" }
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-av-foundation.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

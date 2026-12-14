@@ -1,0 +1,252 @@
+//! Main-thread bridge for the status item, system prompts and presentation output.
+//!
+//! A request to hide is acknowledged only after AppKit, Keychain, native audio
+//! prompts and presentation streams have all settled. The worker observes the
+//! applied revision through a watch channel.
+
+use super::fixture::FixturePresentation;
+use super::native_capture::AudioAuthorization;
+use super::presentation::{PresentationBridge, PresentationDriver};
+use super::Input;
+use freely_desktop::macos_status_item::StatusItem;
+use freely_llm::{macos_keychain::KeychainInteraction, CredentialStoreError};
+use freely_mac_host::local::DESKTOP_RELEASE;
+use freely_mac_host::protocol::ShellAction;
+use freely_platform_mac::screen_capture::{
+    request_screen_capture_access, screen_capture_authorized,
+};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSApplication, NSEventMask};
+use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode};
+use parking_lot::Mutex;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, watch};
+
+const TRAY_ITEMS: &[(&str, ShellAction)] = &[
+    ("Show Freely", ShellAction::Show),
+    ("End session", ShellAction::End),
+];
+const DESKTOP_TRAY_ITEMS: &[(&str, ShellAction)] = &[
+    ("Show Freely", ShellAction::Show),
+    ("End meeting…", ShellAction::ConfirmEnd),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplayShare {
+    pub(super) revision: u64,
+    pub(super) active: bool,
+}
+
+pub(super) struct SessionUi {
+    pub(super) audio_authorization: Arc<AudioAuthorization>,
+    pub(super) keychain_interaction: Arc<KeychainInteraction>,
+    requested: watch::Sender<Option<DisplayShare>>,
+    applied: watch::Sender<Option<DisplayShare>>,
+    screen_permission: Mutex<Option<oneshot::Sender<bool>>>,
+    pub(super) presentation: PresentationBridge,
+}
+
+impl SessionUi {
+    pub(super) fn new() -> Self {
+        Self {
+            audio_authorization: Arc::default(),
+            keychain_interaction: Arc::default(),
+            requested: watch::Sender::new(None),
+            applied: watch::Sender::new(None),
+            screen_permission: Mutex::default(),
+            presentation: PresentationBridge::new(),
+        }
+    }
+
+    pub(super) fn request(&self, revision: u64, active: bool) {
+        self.audio_authorization.set_suppressed(active);
+        self.requested
+            .send_replace(Some(DisplayShare { revision, active }));
+    }
+
+    pub(super) fn hidden_for_display_share(&self) -> bool {
+        self.requested.borrow().is_some_and(|mode| mode.active)
+    }
+
+    pub(super) fn presentation_revision(&self) -> Option<u64> {
+        if !DESKTOP_RELEASE {
+            return None;
+        }
+        self.visible_revision()
+    }
+
+    fn visible_revision(&self) -> Option<u64> {
+        let requested = (*self.requested.borrow())?;
+        (!requested.active && Some(requested) == *self.applied.borrow())
+            .then_some(requested.revision)
+    }
+
+    pub(super) fn request_screen_permission(&self) -> oneshot::Receiver<bool> {
+        let (reply, received) = oneshot::channel();
+        *self.screen_permission.lock() = Some(reply);
+        received
+    }
+
+    fn apply_screen_permission(&self, mtm: MainThreadMarker) {
+        let reply = self.screen_permission.lock().take();
+        if let Some(reply) = reply.filter(|reply| !reply.is_closed()) {
+            let allowed = !self.hidden_for_display_share()
+                && (screen_capture_authorized() || request_screen_capture_access(mtm));
+            let _ = reply.send(allowed);
+        }
+    }
+
+    fn apply(
+        &self,
+        mode: DisplayShare,
+        mtm: MainThreadMarker,
+        send: &mpsc::Sender<Input>,
+        tray: &mut Option<StatusItem>,
+        presentation_drained: bool,
+    ) -> Result<(), CredentialStoreError> {
+        if mode.active && tray.take().is_some() {
+            // Let AppKit process the removal before acknowledging the transition.
+            return Ok(());
+        }
+        if !self.keychain_interaction.set_suppressed(mode.active)? {
+            return Ok(());
+        }
+        if mode.active {
+            if !self.audio_authorization.is_idle() || !presentation_drained {
+                return Ok(());
+            }
+        } else if tray.is_none() {
+            let send = send.clone();
+            let actions = if DESKTOP_RELEASE {
+                DESKTOP_TRAY_ITEMS
+            } else {
+                TRAY_ITEMS
+            };
+            *tray = Some(StatusItem::new(mtm, "Freely", actions, move |action| {
+                let _ = send.try_send(Input::Tray(action));
+            }));
+        }
+        self.applied.send_replace(Some(mode));
+        Ok(())
+    }
+
+    pub(super) fn applied_modes(&self) -> watch::Receiver<Option<DisplayShare>> {
+        self.applied.subscribe()
+    }
+
+    pub(super) fn initialize(&self, revision: u64, active: bool) -> anyhow::Result<()> {
+        // A headless meeting can start after the host has already reported
+        // readiness. Block Keychain dialogs before the first credential lookup.
+        if active {
+            anyhow::ensure!(
+                self.keychain_interaction.set_suppressed(true)?,
+                "Freely could not apply the initial display-sharing Keychain mode"
+            );
+        }
+        self.request(revision, active);
+        Ok(())
+    }
+
+    pub(super) fn run(
+        &self,
+        mtm: MainThreadMarker,
+        app: &NSApplication,
+        send: &mpsc::Sender<Input>,
+        did_finish_launching: oneshot::Sender<()>,
+        is_finished: impl Fn() -> bool,
+    ) {
+        let mut tray = None;
+        let mut output = PresentationDriver::new(mtm);
+        let mut fixture_output = FixturePresentation::new();
+        let mut failed = None;
+
+        app.finishLaunching();
+        // Workspace may report an initially inactive session during AppKit launch.
+        // Let the service handle power events before it starts capture.
+        let _ = did_finish_launching.send(());
+        // An AVFoundation prompt belongs to the system until the completion callback runs.
+        // Keep the service's UI lease until that dialog settles if teardown races
+        // the share request or the host dies before it can send its saved lock.
+        while !is_finished()
+            || self.audio_authorization.wait_before_exit()
+            || !output.is_drained()
+            || fixture_output
+                .as_ref()
+                .is_some_and(|output| !output.is_drained())
+        {
+            // Status items need AppKit events even when the GPUI helper is gone.
+            autoreleasepool(|_| {
+                let finished = is_finished();
+                output.tick(
+                    mtm,
+                    &self.presentation,
+                    (!finished).then(|| self.presentation_revision()).flatten(),
+                );
+                if let Some(fixture_output) = fixture_output.as_mut() {
+                    fixture_output
+                        .tick(mtm, (!finished).then(|| self.visible_revision()).flatten());
+                }
+                if finished {
+                    drop(tray.take());
+                } else {
+                    let requested = *self.requested.borrow();
+                    if let Some(mode) = requested.filter(|mode| {
+                        Some(*mode) != *self.applied.borrow() && Some(*mode) != failed
+                    }) {
+                        let drained = output.is_drained()
+                            && fixture_output
+                                .as_ref()
+                                .is_none_or(FixturePresentation::is_drained);
+                        if let Err(error) = self.apply(mode, mtm, send, &mut tray, drained) {
+                            eprintln!("Freely display sharing Keychain mode: {error}");
+                            failed = Some(mode);
+                        }
+                    }
+                    self.apply_screen_permission(mtm);
+                }
+                let deadline = NSDate::dateWithTimeIntervalSinceNow(0.05);
+                if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&deadline),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                ) {
+                    app.sendEvent(&event);
+                }
+            });
+        }
+        drop(tray);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_stays_hidden_until_the_exact_visibility_revision_is_applied() {
+        let ui = SessionUi::new();
+        ui.request(1, false);
+        assert_eq!(ui.visible_revision(), None);
+        ui.applied.send_replace(Some(DisplayShare {
+            revision: 1,
+            active: false,
+        }));
+        assert_eq!(ui.visible_revision(), Some(1));
+        ui.request(2, true);
+        assert!(ui.hidden_for_display_share());
+        assert_eq!(ui.visible_revision(), None);
+        ui.request(3, false);
+        assert_eq!(ui.visible_revision(), None);
+        ui.applied.send_replace(Some(DisplayShare {
+            revision: 2,
+            active: true,
+        }));
+        assert_eq!(ui.visible_revision(), None);
+        ui.applied.send_replace(Some(DisplayShare {
+            revision: 3,
+            active: false,
+        }));
+        assert_eq!(ui.visible_revision(), Some(3));
+    }
+}

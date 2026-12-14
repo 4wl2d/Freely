@@ -1,0 +1,203 @@
+//! Route messages on the main thread. Grouped handlers revalidate the
+//! originating session, window, or revision before applying a delayed action.
+
+use super::{Flow, PanelRuntime};
+use crate::settings_window::SettingsScope;
+use crate::Message;
+use freely_mac_host::protocol::PanelCommand;
+use gpui::AsyncApp;
+
+impl PanelRuntime {
+    pub(super) fn dispatch(&mut self, cx: &mut AsyncApp, message: Message) -> anyhow::Result<Flow> {
+        if self.panel.actions_open() && !message.keeps_actions_open() {
+            self.window.update(cx, |view, _, cx| {
+                view.dismiss_actions(&self.panel, false);
+                cx.notify();
+            })?;
+        }
+        // Commands can change the running state. Each handler sees the latest
+        // published GPUI state before processing the next item in the queue.
+        let running = self.session_running(cx)?;
+        match message {
+            Message::Command(command) => return self.host_command(cx, command, running),
+            Message::ParentClosed => return Ok(Flow::ParentClosed),
+
+            Message::Actions(input) => self.actions(cx, input, running)?,
+            Message::SetPositionLock(locked) => self.set_position_lock(cx, locked)?,
+            Message::FocusReading => self.focus_reading(running),
+            Message::SelectAllReading => self.select_all_reading(cx, running)?,
+            Message::CopySelection(expected) => self.copy_selection(cx, running, expected)?,
+            Message::CopyDisplayedAnswer => self.copy_displayed_answer(cx, running)?,
+            Message::RefreshAppearance => self.refresh_appearance(cx)?,
+            Message::SelectRoute(route) => self.change_route(cx, route)?,
+            Message::FocusProviderField(row) => self.focus_provider_field(cx, row, running)?,
+            Message::FocusPanelControl { backwards } => self.focus_control(cx, backwards)?,
+            Message::JumpToLatest => self.jump_to_latest(cx)?,
+            Message::SetCompactMeeting(compact) => {
+                if self.desktop && running && self.panel.window.isVisible() {
+                    self.set_compact(cx, compact)?;
+                }
+            }
+            Message::PanelDragStarted { origin, compact } => {
+                self.begin_drag(cx, origin, compact)?
+            }
+            Message::PollPanelDrag(revision) => self.poll_drag(cx, revision)?,
+            Message::DisplaysChanged => self.displays_changed(),
+
+            Message::OpenSettingsSection(section) => {
+                self.open_settings(cx, SettingsScope::Preparation, Some(section))?
+            }
+            Message::OpenMeetingPrivacy => {
+                self.open_settings(cx, SettingsScope::MeetingPrivacy, None)?
+            }
+            Message::OpenNextMeetingAnswerLanguage => {
+                self.open_settings(cx, SettingsScope::MeetingAnswerLanguage, None)?
+            }
+            Message::CloseSettingsWindow(id) => self.dismiss_settings(cx, id)?,
+            Message::Settings(control) => self.settings_control(cx, control)?,
+            Message::SettingsMeetingContext(id, action) => {
+                self.settings_context(cx, id, action, running)?
+            }
+            Message::ProfileImported(id, revision, result) => {
+                self.profile_imported(cx, id, revision, result, running)?
+            }
+
+            Message::CheckUpdates => self.check_updates(cx, running)?,
+            Message::UpdateChecked(revision, status) => {
+                self.update_checked(cx, revision, status, running)?
+            }
+            Message::IdleMenuLanguageChanged(language) => self.refresh_menu(language, running),
+            Message::ProbeFinished => self.probing = false,
+
+            Message::Welcome(action) => self.welcome(cx, action, running)?,
+            Message::RequestStartPrepared => self.request_start(cx, running)?,
+            Message::SetupChoice(choice) => self.setup_choice(cx, choice, running)?,
+            Message::ModelControl(control) => self.model_control(cx, control, running)?,
+            Message::ModelProgress(identity, progress) => {
+                self.model_progress(cx, identity, progress)?
+            }
+            Message::ModelFinished(identity, state) => self.model_finished(cx, identity, state)?,
+            Message::MeetingContext(action) => self.meeting_context(cx, action, running)?,
+            Message::LocalAnswer(action) => self.local_answer(cx, action)?,
+            Message::LocalAnswerFinished(revision, finished) => {
+                self.local_finished(cx, revision, finished)?
+            }
+            Message::ApiAnswer(action) => self.api_answer(cx, action)?,
+            Message::ApiAnswerFinished(revision, finished) => {
+                self.api_finished(cx, revision, finished)?
+            }
+            Message::CustomAnswer(action) => self.custom_answer(cx, action)?,
+            Message::CustomAnswerFinished(revision, finished) => {
+                self.custom_finished(cx, revision, finished)?
+            }
+            Message::CloudSpeech(action) => self.cloud_speech(cx, action)?,
+            Message::CloudSpeechFinished(revision, finished) => {
+                self.speech_finished(cx, revision, finished)?
+            }
+            Message::ChatGptSettings(action) => self.chatgpt(cx, action)?,
+            Message::GrokBuildSettings(action) => self.grok_build(cx, action)?,
+
+            Message::Action(action) => self.shell_action(cx, action)?,
+            Message::DisplayedAnswer(action, generation) => {
+                self.displayed_answer(cx, action, generation, running)?
+            }
+            Message::MeetingAudio(control) => self.audio_control(cx, control, running)?,
+            Message::RetryMeetingAudio(control) => self.retry_audio(cx, control, running)?,
+            Message::SubmitDraft(session, submitted) => {
+                self.submit_draft(cx, session, submitted, running)?
+            }
+            Message::ScreenContext(action) => self.screen_action(cx, action)?,
+            Message::Presentation(action) => self.presentation_action(cx, action)?,
+            Message::ConfirmEnd => self.confirm_end(cx, false)?,
+            Message::EndChoice(revision, choice) => self.end_choice(cx, revision, choice)?,
+            Message::TranscriptDestination(revision, result) => {
+                self.transcript_destination(cx, revision, result)?
+            }
+            Message::ChooseDiagnostics(origin) => self.choose_diagnostics(cx, origin)?,
+            Message::DiagnosticsDestination { request_id, result } => {
+                self.diagnostics_destination(cx, request_id, result)?
+            }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn host_command(
+        &mut self,
+        cx: &mut AsyncApp,
+        command: PanelCommand,
+        running: bool,
+    ) -> anyhow::Result<Flow> {
+        use PanelCommand::*;
+        match command {
+            // Show was consumed once, before the reader and GPUI were started.
+            Show(_) => {}
+            Hide { revision } => {
+                if revision >= self.revision {
+                    return Ok(Flow::Hide(revision));
+                }
+            }
+            RevealPrimary { revision } => self.reveal(cx, revision)?,
+            FocusQuestion => {
+                if !self.desktop || running {
+                    self.focus_question(cx)?;
+                }
+            }
+            ShowAnswer => {
+                self.set_compact(cx, false)?;
+                self.change_route(cx, freely_mac_host::protocol::Route::Answer)?;
+            }
+            Session { running, snapshot } => self.update_session(cx, running, *snapshot)?,
+            MeetingStarted(request_id) => self.meeting_started(cx, request_id)?,
+            MeetingShortcut {
+                revision,
+                session_id,
+                shortcut,
+            } => self.shortcut(cx, revision, &session_id, shortcut, running)?,
+            ConfirmEnd => self.confirm_end(cx, true)?,
+            ProbePassive => self.request_probe(cx),
+
+            PositionLockResult(result) => self.position_saved(cx, result)?,
+            PanelOpacityResult(result) => self.opacity_saved(cx, result)?,
+            TextSizeResult(result) => self.text_size_saved(cx, result)?,
+            HintShortcutStatus(status) => self.hint_status(cx, status)?,
+            HintShortcutResult(result) => self.hint_saved(cx, result)?,
+            AnswerLanguageResult { request_id, result } => {
+                self.answer_language_saved(cx, request_id, result)?
+            }
+            WhisperLanguageResult { request_id, result } => {
+                self.whisper_language_saved(cx, request_id, result)?
+            }
+            DisplayShareRecovery { revision, status } => {
+                self.recovery_status(cx, revision, status)?
+            }
+            DisplaySharePreparationFailed { revision } => self.recovery_failed(cx, revision)?,
+
+            LocalSpeechModelResult(result) => self.speech_model_saved(cx, result, running)?,
+            MeetingContextResult(result) => self.context_saved(cx, result)?,
+            LocalAnswerSettingsResult(result) => self.local_saved(cx, result)?,
+            ApiAnswerSettingsResult(result) => self.api_saved(cx, result)?,
+            CustomAnswerSettingsResult(result) => self.custom_saved(cx, result)?,
+            CloudSpeechSettingsResult(result) => {
+                if self.speech_saved(cx, result)? && !running {
+                    self.reload_local_model(cx)?;
+                }
+            }
+            ChatGptSettings { request_id, event } => {
+                self.chatgpt_received(cx, request_id, event, running)?
+            }
+            GrokBuildSettings { request_id, event } => {
+                self.grok_received(cx, request_id, event, running)?
+            }
+
+            ScreenContext(reply) => self.screen_reply(cx, reply)?,
+            Presentation(reply) => self.presentation_reply(cx, reply)?,
+            TranscriptExportFailed(error) => self.export_failed(cx, error)?,
+            PreparationDiagnostics {
+                request_id,
+                host_error,
+            } => self.preparation_diagnostics(cx, request_id, host_error)?,
+            DiagnosticsResult(reply) => self.diagnostics_result(cx, reply)?,
+        }
+        Ok(Flow::Continue)
+    }
+}

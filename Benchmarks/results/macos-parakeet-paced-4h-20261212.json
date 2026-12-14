@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "scope": "Paced two-source fixture with the headless release-profile native Core ML worker. Includes concurrent development builds and separate QA fixtures. Excludes live capture, meeting UI, cloud requests, Windows and trusted installation.",
+  "observedDate": "2026-12-12",
+  "baseRevision": "5e324d20c63aada9d8cf27008aa98f05e648e1f6",
+  "workingTreeModified": true,
+  "environment": {
+    "architecture": "arm64",
+    "hardwareModel": "Mac17,6",
+    "macOS": "26.6.2",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)"
+  },
+  "backend": "coreml-process-tdt-v3",
+  "exitCode": 0,
+  "passed": true,
+  "sampleCount": 2898,
+  "durationSeconds": 14490.0,
+  "wallSeconds": 14490.24,
+  "comparisonWindowSeconds": 60,
+  "firstWindowStartSeconds": 30,
+  "secondWindowStartSeconds": 14430,
+  "startMedianRssBytes": 119111680,
+  "endMedianRssBytes": 121831424,
+  "rssGrowthPercent": 2.283356258596969,
+  "maximumObservedPacingDeviationSeconds": 0.0038962500002526212,
+  "receivedFramesPerSource": {
+    "local_source": 724500,
+    "remote_source": 724500
+  },
+  "maximumQueuedSecondsPerSource": {
+    "local_source": 0.18,
+    "remote_source": 0.18
+  },
+  "gapEvents": 0,
+  "droppedSecondsPerSource": {
+    "local_source": 0.0,
+    "remote_source": 0.0
+  },
+  "tailFinalSeconds": {
+    "local_source": 14478.16,
+    "remote_source": 14481.44
+  },
+  "peakActiveRssMiB": 116.22,
+  "postStopRssMiB": 19.72,
+  "teardownMs": 31.41,
+  "checks": {
+    "real_time_playback": true,
+    "same_host_and_worker": true,
+    "memory_summary_agrees": true,
+    "growth_lt_5_percent": true,
+    "both_sources_complete_without_loss": true,
+    "both_sources_finalized_in_tail": true,
+    "both_source_queues_within_replay_caps": true,
+    "queues_drained_in_report": true,
+    "worker_reaped_in_report": true,
+    "teardown_le_2000_ms": true
+  },
+  "fixtureChecks": {
+    "active_rss_le_380_mib": true,
+    "all_frames_received": true,
+    "both_sources_finalized_in_tail": true,
+    "both_sources_transcribed": true,
+    "four_hour_rss_growth_lt_5_percent": true,
+    "no_input_loss": true,
+    "post_stop_rss_lt_25_mib": true,
+    "queue_drained": true,
+    "sampled_queues_within_ingress_caps": true,
+    "teardown_lt_100_ms": true,
+    "worker_memory_sampled": true,
+    "worker_reaped": true
+  },
+  "processExit": "macOS kqueue NOTE_EXIT observed for the original worker then the original host. No process replacements or worker incidents.",
+  "earlierTrials": "Two trials were retired for draft policy changes. The next recorded a meeting-audio gap ending at 12.717 s, one request-write deadline and a replacement worker. That run was stopped after failure. This report uses the bounded transfer fix.",
+  "sha256": {
+    "phase2_soak": "b4c345ac8f1bf5df454ad26ad153475f05eda9e3d866e8e4d241ec27ea462c5b",
+    "local.f32": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+    "remote.f32": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6",
+    "originalReplayReport": "554035f9a27b83017e08ea3fd0802f3c57737f1e728916d8c88613f5e5dde082",
+    "rawMemoryTrace": "2543045dc68c98cc641b21b2890335e8cfb2236c8d19c68f5293cafee3c2a658",
+    "verification": "9208af88ec4377e503fbfc6922129b11eaf0e2a1397dd3f933fb5186730fe0d2",
+    "processExits": "5d9780df8ed6aa908b23352208d1dd151d2d8bd7a850ca908d162c3e35ae056d",
+    "failedBeforeFixTracePrefix": "71d0889cfc02a48d6ae2140f9624a9a6015655769e47548dc5093fccd0d2889a",
+    "modelManifest": "1e35241d2164a82e3c0c573c0b551cc3ee26f42f78fa139242da3e8d61b8135d"
+  }
+}

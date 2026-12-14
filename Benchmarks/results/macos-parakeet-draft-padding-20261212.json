@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-12",
+  "baseRevision": "5e324d20c63aada9d8cf27008aa98f05e648e1f6",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "host": "Mac17,6, macOS 26.6.2 (25G83), ARM64",
+  "preparedReceiptSha256": "16e764425b257baedaf9455f079e6e84fe77f0c2674b174e722c6d7a989441d3",
+  "scope": "Private release builds from a local working-tree copy. The only candidate change declares two extra silent encoder frames for provisional Core ML Parakeet decoding, capped at the 15-second model limit. Final windows, timestamps and the AMI scorer are unchanged. Concurrent machine load was uncontrolled. The trials exclude device capture, compositor visibility, other languages and Windows.",
+  "calibration": {
+    "method": "Four 15-second windows of AMI EN2001a system audio from 60–120 seconds. Compared 0, 160, 320 and 640 ms of silence with 320 ms cadence. Used represented audio age plus measured inference round trip as an unpaced ranking proxy. Selected the lowest p95 without reducing matches before running the held-out comparison.",
+    "planSha256": "ae9bc681a0ec8cc709cf41472d354b4c54c95e86bb87dcb909377eab39244392",
+    "traceSha256": "a815c83c6204f43d47480ff77cca95826ff6540350668fa6d33a3f28eddb7f2e",
+    "referenceWords": 220,
+    "paddingMs": [
+      0,
+      160,
+      320,
+      640
+    ],
+    "matchedWords": [
+      191,
+      195,
+      195,
+      194
+    ],
+    "proxyP95Ms": [
+      2714.279,
+      2511.908,
+      2648.756,
+      3962.094
+    ],
+    "chosenMs": 160
+  },
+  "fixedSchedule": {
+    "method": "Two serial paced worker runs with identical input boundaries for all 863 requests from the earlier coordinator trace. The unpadded worker reproduced each original transcript. The original clock header lacked sampleRate and the scorer rejected it. Both scoring copies add the verified rate of 16 kHz. All observed timestamps and hypotheses were preserved.",
+    "reportSha256": "a3e2941a20e2a91d405cad16e3832f60d7bd905115900a05e123ec26eb9c6cde",
+    "workerSha256": "7610a823c130aab6969c826b71f25b289e5451d53b1f099eedb61868a161b1c4",
+    "scheduleSha256": "8c39885ecf46415b3008a54dd861da56b258b68380cd9e6c47a20f969e1c00d9",
+    "all81FinalsIdentical": true,
+    "controlAndCandidateMatchedWords": [
+      769,
+      775
+    ],
+    "controlAndCandidateP95Seconds": [
+      1.499936,
+      1.352398
+    ]
+  },
+  "coordinator": {
+    "method": "Separate real-time ami_product_timing runs through both source pipelines, the shared worker and SessionCoordinator on AMI EN2001a seconds 1200–1500 plus one second of trailing silence. Each run accepted 15,050 frames per source with no queue loss. The scorer aligns exact sequences of at least two words. Timings end at coordinator acceptance and include matched words only.",
+    "timedReferenceWords": 921,
+    "control": {
+      "binarySha256": "fda7c6f4b019b87629b6d8e60f5ba5de1a1530420e22b7a9dfa7004437025420",
+      "traceSha256": "6000a4d2f00fb333c8e98ffe751412c4b2948081da47d76af62df1a1d163e45b",
+      "scoreSha256": "f183d10736e49c8035086e452a4b49bd6ba23f6eb11eb6ff330506b8a5e586df",
+      "matchedWords": 775,
+      "within900ms": 653,
+      "firstCorrectWordP50Seconds": 0.344687,
+      "firstCorrectWordP95Seconds": 1.719252,
+      "stableCorrectWordP95Seconds": 2.356466,
+      "localMatchedWords": 13,
+      "remoteMatchedWords": 762,
+      "remoteFirstWordP95Seconds": 1.719252,
+      "draftDecodes": 785,
+      "finalDecodes": 81
+    },
+    "candidate": {
+      "binarySha256": "62f88b0536ec9ef46d9ba6b2958dc365a717d45a9ab5a04dc0de70c44bc4b6f8",
+      "traceSha256": "8194657cd7b2bb5e5c8915d7f57112a68eeb52a26c2d3e27c431d4d2c0426ddf",
+      "scoreSha256": "41c41dba79bf57c7efa7ae9e0257612ec4ac69032c575b86050d619eec4acee3",
+      "matchedWords": 777,
+      "within900ms": 693,
+      "firstCorrectWordP50Seconds": 0.303808,
+      "firstCorrectWordP95Seconds": 1.468172,
+      "stableCorrectWordP95Seconds": 1.973492,
+      "localMatchedWords": 13,
+      "remoteMatchedWords": 764,
+      "remoteFirstWordP95Seconds": 1.468172,
+      "draftDecodes": 785,
+      "finalDecodes": 81
+    },
+    "sharedMatches": 769,
+    "controlSharedP95Ms": 1673.023,
+    "candidateSharedP95Ms": 1441.489,
+    "gainedMatches": 8,
+    "lostMatches": 6,
+    "assessment": {
+      "sameFinalText": true,
+      "sameEndpointBoundaries": true,
+      "atLeast769Matches": true,
+      "lowerFirstP95": true,
+      "lowerStableP95": true
+    },
+    "order": "After the reported cadence failures, caffeinate -i was used for both completed runs, candidate first. The 40 ms feeder deadline, model and scorer were unchanged.",
+    "productionSourceSha256": {
+      "audioPipeline": "83a2da8deb860e414628af8f1a0a18be41f9c01d00d2ad9ccfbb735d9d87921a",
+      "controlTdt": "2919bdc458857dbb4d72bc460d4c4ac0f3c460443b7afad9ee233b09b5055b6d",
+      "controlCoreML": "8b426c230580c7903b444cb04c7ba15948abcb7958b07d8e10ebf2a6a90bd0e9",
+      "candidateTdtBeforeTestAdditions": "3d948534acf051f68ab1c1d28537372474dd6cb556ac8eb34ef2f0b2977bafc3",
+      "candidateCoreML": "0a7b634bf2a345a5f640904a562a093dec8fd6d09f56ecb7835d017977c43a97",
+      "candidateTdtWithTestAdditions": "f8a70f46df73f9bc002088fddefdbeb043eb01a62279ca5d9b16449ef1a9000a"
+    },
+    "priorOneRetry": {
+      "matchedWords": 769,
+      "firstCorrectWordP95Seconds": 1.532712,
+      "stableCorrectWordP95Seconds": 2.411274,
+      "traceSha256": "8c39885ecf46415b3008a54dd861da56b258b68380cd9e6c47a20f969e1c00d9"
+    },
+    "firstCorrectWordP95LimitSeconds": 0.9,
+    "observedFirstCorrectWordP95Within900ms": false
+  },
+  "incompleteRuns": [
+    {
+      "run": "product-control.failed1.trace.jsonl",
+      "framesPerSource": 12984,
+      "reason": "observed frame 12985 is outside its cadence: 41.310 ms late",
+      "traceSha256": "f5d61a458d01e510ffd1dbf11395f1562808eeadf821058aa129d833b26665ae"
+    },
+    {
+      "run": "product-padded.failed1.trace.jsonl",
+      "framesPerSource": 10934,
+      "reason": "observed frame 10935 is outside its cadence: 244.189 ms late",
+      "traceSha256": "45cb86d8a6acc04ae1cf703c8065e6e7f61ffce6d6d6e5744b02da17b6a6c842"
+    },
+    {
+      "run": "product-padded.failed2.trace.jsonl",
+      "framesPerSource": 11595,
+      "reason": "observed frame 11596 is outside its cadence: 272.641 ms late",
+      "traceSha256": "759f2eaa4b912be2f5431e45fec21a0643b880f88b3bde68e7ee5a17c71d8e7e"
+    }
+  ],
+  "limitations": "The first and stable p95 values improved in this single paired comparison. The first correct word p95 still exceeds 900 ms. The two runs shared 769 matched words. Eight words gained an alignment and six lost one. No on-screen timing or long-session result is inferred."
+}

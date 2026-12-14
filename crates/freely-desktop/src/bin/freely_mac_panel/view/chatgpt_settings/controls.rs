@@ -1,0 +1,213 @@
+use super::{AccountAction, Action, ChatGptSettingsPanel, Failure, Notice, Operation, PAGE_SIZE};
+use crate::view::{option, text, PanelView};
+use crate::Message;
+use freely_mac_host::protocol::MeetingLanguage;
+use gpui::{div, prelude::*, rgb, Context, Div, ElementId, SharedString, Stateful};
+
+fn notice_label(notice: Notice, language: MeetingLanguage) -> &'static str {
+    let tr = |en, ru| text(language, en, ru);
+    match notice {
+        Notice::BrowserUnavailable => tr(
+            "The sign-in link could not be opened.",
+            "Не удалось открыть ссылку для входа.",
+        ),
+        Notice::Cancelled => tr("Cancelled.", "Отменено."),
+        Notice::Selected => tr(
+            "The verified ChatGPT model is selected.",
+            "Выбрана проверенная модель ChatGPT.",
+        ),
+        Notice::CleanupWarning => tr(
+            "ChatGPT is selected. The previous answer API key may still be stored in Keychain.",
+            "Выбрана модель ChatGPT. Прежний ключ API ответов может оставаться в Связке ключей.",
+        ),
+        Notice::Disconnected(true) => tr(
+            "Disconnected and revoked in ChatGPT.",
+            "Подключение отключено, разрешение отозвано в ChatGPT.",
+        ),
+        Notice::Disconnected(false) => tr(
+            "Disconnected from Freely. Remote revocation was not confirmed.",
+            "Подключение отключено от Freely. Отзыв разрешения в ChatGPT не подтверждён.",
+        ),
+        Notice::Failed(Failure::SignInRequired) => tr(
+            "Sign in to this ChatGPT account again.",
+            "Войдите в этот аккаунт ChatGPT снова.",
+        ),
+        Notice::Failed(Failure::PermissionMissing) => tr(
+            "This account did not grant plan use.",
+            "Этот аккаунт не предоставил разрешение на использование плана.",
+        ),
+        Notice::Failed(Failure::ApprovalRequired) => tr(
+            "Approve use of this ChatGPT plan.",
+            "Подтвердите использование этого плана ChatGPT.",
+        ),
+        Notice::Failed(Failure::RateLimited) => tr(
+            "This ChatGPT plan reached a limit. Try again shortly.",
+            "Достигнут лимит плана ChatGPT. Повторите попытку позже.",
+        ),
+        Notice::Failed(Failure::Unavailable) => tr(
+            "The ChatGPT connection or credential store is unavailable.",
+            "Подключение ChatGPT или хранилище учётных данных недоступно.",
+        ),
+        Notice::Failed(Failure::PlanFinishing) => tr(
+            "ChatGPT is finishing work from the previous meeting. Refresh accounts in a moment.",
+            "ChatGPT завершает работу с предыдущей встречей. Обновите аккаунты через несколько секунд.",
+        ),
+        Notice::Failed(Failure::Changed) => tr(
+            "The account or answer connection changed. Refresh and retry.",
+            "Аккаунт или подключение изменились. Обновите данные и повторите попытку.",
+        ),
+        Notice::Failed(Failure::Other) => tr(
+            "ChatGPT could not complete this operation. Try again.",
+            "Не удалось выполнить действие ChatGPT. Повторите попытку.",
+        ),
+    }
+}
+
+pub(crate) fn control(
+    cx: &Context<PanelView>,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    action: Action,
+) -> Stateful<Div> {
+    option(id, label, selected).on_click(cx.listener(move |view, _, _, _| {
+        let _ = view.send.send(Message::ChatGptSettings(action.clone()));
+    }))
+}
+
+pub(crate) fn render(
+    settings: &ChatGptSettingsPanel,
+    language: MeetingLanguage,
+    cx: &Context<PanelView>,
+) -> Div {
+    let tr = |en, ru| text(language, en, ru);
+    let idle = settings.pending.is_none();
+    let button = |id, title, emphatic, action| control(cx, id, title, emphatic, action);
+    let content = div()
+        .id("chatgpt-settings-content")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .overflow_y_scroll()
+        .child(tr("Answers use the approved ChatGPT plan.", "Ответы используют подтверждённый план ChatGPT."))
+        .when_some(settings.selected.as_ref(), |body, selected| {
+            body.child(format!("{} · {}", tr("Selected model", "Выбранная модель"), selected.model_slug))
+        })
+        .when_some(settings.pending.as_ref(), |body, pending| {
+            match &pending.operation {
+                Operation::SignIn { cancelling: true, .. } => body.child(tr("Cancelling sign-in…", "Отменяем вход…")),
+                Operation::SignIn { browser_opened, .. } => body
+                    .child(if *browser_opened {
+                        tr("Finish sign-in in the browser.", "Завершите вход в браузере.")
+                    } else {
+                        tr("Preparing browser sign-in…", "Готовим вход через браузер…")
+                    })
+                    .child(button("chatgpt-cancel-sign-in", tr("Cancel sign-in", "Отменить вход"), false, Action::CancelSignIn(pending.id))),
+                _ => body.child(tr("Working with ChatGPT…", "Выполняем действие ChatGPT…")),
+            }
+        })
+        .when_some(settings.notice, |body, notice| {
+            body.child(div().text_sm().text_color(rgb(crate::appearance::colors().muted)).child(notice_label(notice, language)))
+        })
+        .when(idle, |body| {
+            body.child(div().flex().flex_wrap().gap_2()
+                .child(button("chatgpt-refresh", tr("Refresh accounts", "Обновить аккаунты"), false, Action::Refresh))
+                .when(settings.registration_prompt.is_none(), |actions| {
+                    actions.child(button("chatgpt-sign-in", tr("Sign in to ChatGPT", "Войти в ChatGPT"), true, Action::NewAccount))
+                })
+                .when_some(settings.registration_prompt, |actions, request_id| {
+                    actions
+                        .child(button("chatgpt-resume-sign-in", tr("Resume sign-in", "Продолжить вход"), true, Action::ResumePending(request_id)))
+                        .child(button("chatgpt-remove-pending", tr("Remove pending registration", "Удалить незавершённую регистрацию"), false, Action::RemovePendingRegistration(request_id)))
+                }))
+                .when(!settings.accounts.is_empty(), |body| {
+                    body.child(div().flex().flex_wrap().gap_2().children(
+                        settings.accounts.iter().enumerate().map(|(index, id)| {
+                            control(cx, ("chatgpt-account", index), format!("{} {} · {}", tr("Account", "Аккаунт"), index + 1, id.chars().take(8).collect::<String>()),
+                                settings.focused_account.as_ref() == Some(id), Action::Profile(id.clone()))
+                        }),
+                    ))
+                })
+        })
+        .when_some(settings.profile.as_ref(), |body, profile| {
+            body.child(
+                div().flex().flex_col().gap_1()
+                    .when_some(profile.display_name.clone(), |identity, name| identity.child(name))
+                    .when_some(profile.email.clone(), |identity, email| identity.child(email))
+                    .child(if !profile.permission {
+                        tr("This account did not grant plan use.", "Этот аккаунт не предоставил разрешение на использование плана.")
+                    } else if profile.approved {
+                        tr("Plan use approved.", "Использование плана подтверждено.")
+                    } else {
+                        tr("Approve this account’s plan before loading models.", "Подтвердите использование плана этого аккаунта перед загрузкой моделей.")
+                    }),
+            )
+        })
+        .when_some(settings.focused_account.as_ref().filter(|_| idle), |body, account| {
+            let scoped = |action| Action::ForAccount(account.clone(), action);
+            body.child(div().flex().flex_wrap().gap_2()
+                .child(button("chatgpt-reauthorize", tr("Sign in again", "Войти снова"), false, scoped(AccountAction::Reauthorize)))
+                .child(button("chatgpt-disconnect", tr("Disconnect", "Отключить"), false, scoped(AccountAction::Disconnect)))
+                .when(settings.profile.as_ref().is_some_and(|p| p.permission && !p.approved), |actions| {
+                    actions.child(button("chatgpt-approve", tr("Approve use of this ChatGPT plan", "Разрешить использование этого плана ChatGPT"), true, scoped(AccountAction::Approve)))
+                })
+                .when(settings.plan_approved(), |actions| {
+                    actions.child(button("chatgpt-catalog", tr("Load account models", "Загрузить модели аккаунта"), false, scoped(AccountAction::Catalog)))
+                }))
+        })
+        .when_some(settings.catalog.as_ref().zip(settings.focused_account.as_ref()), |body, (models, account_id)| {
+            let scoped = |action| Action::ForAccount(account_id.clone(), action);
+            if models.is_empty() {
+                return body.child(tr("No models are available for this account.", "Для этого аккаунта нет доступных моделей."));
+            }
+            body.child(div().flex().flex_col().gap_1().children(
+                models.iter().enumerate().skip(settings.page * PAGE_SIZE).take(PAGE_SIZE).map(|(index, model)| {
+                    let label = format!("{} · {}", model.display_name, model.slug);
+                    let selected = settings.model.as_ref() == Some(&model.slug);
+                    if idle {
+                        control(cx, ("chatgpt-model", index), label, selected,
+                            scoped(AccountAction::Model(model.slug.clone())))
+                    } else {
+                        option(("chatgpt-model", index), label, selected).tab_stop(false).cursor_default()
+                    }
+                }),
+            ))
+                .when(idle, |body| {
+                    body.child(div().flex().flex_wrap().gap_2()
+                        .when(settings.page > 0, |actions| actions.child(button(
+                            "chatgpt-prev", tr("Previous models", "Предыдущие модели"), false,
+                            scoped(AccountAction::Page(settings.page.saturating_sub(1))),
+                        )))
+                        .when(settings.page + 1 < settings.page_count(), |actions| actions.child(button(
+                            "chatgpt-next", tr("Next models", "Следующие модели"), false,
+                            scoped(AccountAction::Page(settings.page + 1)),
+                        )))
+                        .when_some(settings.model.as_ref().filter(|_| settings.plan_approved()), |actions, slug| {
+                            actions.child(button(
+                                "chatgpt-verify-and-select",
+                                tr("Send a test request and select model", "Отправить тестовый запрос и выбрать модель"),
+                                true,
+                                scoped(AccountAction::Verify(slug.clone())),
+                            ))
+                        }))
+                })
+        });
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .tab_group()
+        .on_key_down(crate::view::navigate_tab)
+        .child(content)
+        .child(button(
+            "chatgpt-settings-back",
+            tr("Meeting setup", "К подготовке"),
+            false,
+            Action::Close,
+        ))
+}

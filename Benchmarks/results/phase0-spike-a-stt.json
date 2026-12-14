@@ -1,0 +1,49 @@
+{
+  "phase": "phase0-spike-a-stt",
+  "backend": "coreml-direct-tdt-v3",
+  "model_dir": "/Users/4wl2d/Library/Application Support/Freely/Models/parakeet-tdt-v3-int8-7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "single_shared_model": true,
+  "corpus": {
+    "dir": ".cache/redesign-soak-corpus",
+    "local_secs": 30.361,
+    "remote_secs": 34.1194375,
+    "timeline_secs": 34.1194375
+  },
+  "accuracy": {
+    "local_wer": 0.0405,
+    "local_edits": 3,
+    "local_ref_words": 74,
+    "local_hyp": "I would keep one owner for each task, we can cancel the task and wait for it to finish. The result should carry a revision number. A late result from an old session must be discarded. The screen source is chosen explicitly. Hiding the side The panel should not stop transcription. I will explain the design with a short example. The application keeps a bounded cue and reports missing audio. These statements are synthetic test material. ",
+    "remote_wer": 0.0133,
+    "remote_edits": 1,
+    "remote_ref_words": 75,
+    "remote_hyp": "How would you prevent a late response from updating a closed session? What happens if the screen source disappears? Can you explain the difference between pausing audio and hiding the panel? How do you keep memory bounded during a long meeting. What tests would verify that a private panel does not appear in the presentation? Can you explain the cancellation sequence? What happens when an older transcript segment changes? These questions Our synthetic test material."
+  },
+  "timing": {
+    "cold_load_ms": 125.22,
+    "warm_reload_ms": 81.9,
+    "dual_wall_secs": 0.376,
+    "dual_rtf": 0.011,
+    "active_cancel_samples": 20,
+    "active_cancel_p95_ms": 23.68,
+    "direct_cancel_ms": 0.001
+  },
+  "memory_mib": {
+    "before_load_rss": 8.77,
+    "before_load_footprint": 1.75,
+    "after_load_rss": 40.02,
+    "after_load_footprint": 26.31,
+    "peak_active_rss": 100.84,
+    "peak_active_footprint": 56.05,
+    "after_unload_rss": 67.02,
+    "after_unload_footprint": 52.98,
+    "after_reload_rss": 69.7
+  },
+  "gate_checks": {
+    "dual_rtf_le_0_60": true,
+    "active_cancel_p95_le_45ms": true,
+    "active_rss_under_420_mib": true,
+    "unload_reclaimed": true,
+    "warm_reload_ms": 81.9
+  }
+}

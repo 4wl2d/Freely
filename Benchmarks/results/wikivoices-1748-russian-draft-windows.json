@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "f0866269192cfced3a40d31952a7357d654db9bd",
+  "archiveId": 1748,
+  "scope": "Offline draft of the frozen Russian interview locators for a third interviewer",
+  "recordingLicense": "CC0-1.0",
+  "commonsPageRevision": 1152352944,
+  "recordingBytes": 174291657,
+  "publisherMediaSha1": "d4619e1b4f624c123cc4c8d98ec40dbae330d1c2",
+  "recordingSha256": "5c82052bd9fa3008fcbe0da24af3496335fe2fd446ae64b0feda11758a50377d",
+  "publisherPdfSha256": "2a1e6b1d2eb7b384642ec1d164ecc16dd426559a0b819f44633ddaf6c47859f0",
+  "frozenCohortSha256": "7e7c1be0325bacba74b65131fcbaa776d9296b17c1fab270b3ed67ec7534b4e4",
+  "draftRun": {
+    "archiveId": 1748,
+    "recordingLicense": "CC0-1.0",
+    "scope": "Russian ASR draft with sample-defined overlapping windows",
+    "windowSeconds": 15,
+    "strideSeconds": 12,
+    "audioPrefixSeconds": 1200,
+    "pcmSha256": "79e55906d66eab4c16c260bc7a9f27309d5c3846582a6518b08e34f724ac419f",
+    "workerBinarySha256": "42faeeea8be8cd5f894dd43099e39ff86daa7e8bcc7abc1d85fbbbf526b92643",
+    "modelSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    "windows": 100,
+    "failedWindows": 0,
+    "emptyWindows": 0,
+    "elapsedSeconds": 74.87582933300291,
+    "draftSha256": "bdfca3a4679bbfba93265e3769c83f3478bfa9f82eee6a86341bf36c4c941458"
+  },
+  "candidateListeningCoverage": {
+    "plannedTurns": 10,
+    "reviewRanges": 10,
+    "directAdjacentWordWitnesses": 8,
+    "contextOnlyWitnesses": 2,
+    "deduplicatedRecommendedListeningSeconds": 195,
+    "humanReviewedTimedQuestions": 0,
+    "humanReviewedEligibilityDecisions": 0,
+    "humanReviewedNegativeWindows": 0
+  },
+  "privateReviewIndexSha256": "fc5393ec77fc2583158cb168c4e58d7fc036e1991d2ffaf48f693561ad5aeab4",
+  "privateVerifiedSourcesSha256": "d5391c9fc69f59155dee3dfa500daa090ea4af1241ef5b68e85d11c81992c4f3",
+  "privateDraftReceiptSha256": "3d0ce3326fa955907ad1713c055bcb04840723aff7cc44ea603e4fe118b1b8e7"
+}

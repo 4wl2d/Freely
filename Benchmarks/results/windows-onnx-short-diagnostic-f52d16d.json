@@ -1,0 +1,192 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-03",
+  "scope": "Unsigned installed Windows ONNX replay with paired paced AMI tracks at f52d16d.",
+  "fixtureSeconds": 360,
+  "expectedFramesPerSource": 18000,
+  "comparability": "The options ran in separate GitHub-hosted guests. This is one observation per target and option.",
+  "runs": [
+    {
+      "architecture": "arm64",
+      "mode": "default",
+      "head": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "runId": 47042823711,
+      "jobId": 144035198389,
+      "jobConclusion": "failure",
+      "artifactId": 15689422071,
+      "archiveSha256": "eaafb14b0ac5eb01aadc230a3596f7db17b6ea8a92e208b7dbc6658d5f72fd30",
+      "stage": "verification",
+      "status": "failed",
+      "processExitCode": 1,
+      "reportedPass": false,
+      "guestWallSeconds": 362.5,
+      "gapEvents": 95,
+      "receivedFrames": [
+        18000,
+        18000
+      ],
+      "lostSeconds": [
+        26.56,
+        26.08
+      ],
+      "queuePeakSeconds": [
+        2.0,
+        2.0
+      ],
+      "workerIncidents": {
+        "count": 0,
+        "recent": []
+      },
+      "memoryTraceSamples": 72,
+      "completePacingTrace": true,
+      "resultSha256": "76b46dca5e563660816107529713502701b84ca6423a14bedf102210909f5f73",
+      "traceSha256": "7fd80c4e2a132cd79f27544713e400ccc4fca4fba5459c355b951fd4bad2d678"
+    },
+    {
+      "architecture": "arm64",
+      "mode": "crop-actual-mel",
+      "head": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "runId": 47042828610,
+      "jobId": 144035214011,
+      "jobConclusion": "failure",
+      "artifactId": 15689232709,
+      "archiveSha256": "5de5d3c46904ed0a327b6054bffabd9cf4ed755068f2a5d19cdd22dc193ae136",
+      "stage": "verification",
+      "status": "failed",
+      "processExitCode": 1,
+      "reportedPass": false,
+      "guestWallSeconds": 361.04,
+      "gapEvents": 7,
+      "receivedFrames": [
+        18000,
+        18000
+      ],
+      "lostSeconds": [
+        1.62,
+        2.86
+      ],
+      "queuePeakSeconds": [
+        2.0,
+        2.0
+      ],
+      "workerIncidents": {
+        "count": 0,
+        "recent": []
+      },
+      "memoryTraceSamples": 72,
+      "completePacingTrace": true,
+      "resultSha256": "ec265ff10d1a3cfac8fa2b9cbf407d48b9a983774fc2c627c438612f51e0fa2f",
+      "traceSha256": "093882671794fae5c6861f3eb5e6fd2e54e9c61e749e64434a45e7e94c6d5183"
+    },
+    {
+      "architecture": "x64",
+      "mode": "default",
+      "head": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "runId": 47042823711,
+      "jobId": 144035198836,
+      "jobConclusion": "failure",
+      "artifactId": 15689087432,
+      "archiveSha256": "f3bdaa03c3fec120c238551f287253ea1a6db2b95fed902c4e8b386437e702e1",
+      "stage": "verification",
+      "status": "failed",
+      "processExitCode": 1,
+      "reportedPass": false,
+      "guestWallSeconds": 362.48,
+      "gapEvents": 163,
+      "receivedFrames": [
+        18000,
+        18000
+      ],
+      "lostSeconds": [
+        198.84,
+        199.66
+      ],
+      "queuePeakSeconds": [
+        2.0,
+        2.0
+      ],
+      "workerIncidents": {
+        "count": 4,
+        "recent": [
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 45276,
+            "exit_code": null
+          },
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 227160,
+            "exit_code": null
+          },
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 246540,
+            "exit_code": null
+          },
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 358367,
+            "exit_code": null
+          }
+        ]
+      },
+      "memoryTraceSamples": 72,
+      "completePacingTrace": true,
+      "resultSha256": "fc15ce529f5d99522da0216d7a5fe1a077fab8eed64ee0ba6f03fed07b95270b",
+      "traceSha256": "c877f4e102fe55f59e909fbb88b3bf1db69325066dcdb5d77269cb7c09d4b55b"
+    },
+    {
+      "architecture": "x64",
+      "mode": "crop-actual-mel",
+      "head": "f52d16d6c5f7320bc957749f00dcdd54de0030a4",
+      "runId": 47042828610,
+      "jobId": 144035213605,
+      "jobConclusion": "failure",
+      "artifactId": 15688687201,
+      "archiveSha256": "26d63d8c7366de1ec38e24d38dc4d95715c6b120f0d68b6b2bceece5365b9bc8",
+      "stage": "verification",
+      "status": "failed",
+      "processExitCode": 1,
+      "reportedPass": false,
+      "guestWallSeconds": 362.58,
+      "gapEvents": 114,
+      "receivedFrames": [
+        18000,
+        18000
+      ],
+      "lostSeconds": [
+        101.78,
+        102.92
+      ],
+      "queuePeakSeconds": [
+        2.0,
+        2.0
+      ],
+      "workerIncidents": {
+        "count": 2,
+        "recent": [
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 16976,
+            "exit_code": null
+          },
+          {
+            "phase": "decode",
+            "reason": "deadline",
+            "milliseconds_since_observation_started": 51259,
+            "exit_code": null
+          }
+        ]
+      },
+      "memoryTraceSamples": 72,
+      "completePacingTrace": true,
+      "resultSha256": "b5710b5db3c42aaaf2bcf99df4aacff814dae1679f38252bb30cbd8056587145",
+      "traceSha256": "c22556bf137540dad99edf00ae3228bc66e69e9a93a0f4ee5b147c4fc9365b32"
+    }
+  ]
+}

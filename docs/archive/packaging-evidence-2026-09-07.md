@@ -4,7 +4,7 @@ Historical logs are preserved in the [release evidence archive](../evidence-arch
 
 The exact source snapshot below produced Debug and Release builds, a structurally valid ARM64 `.app`, and a ZIP whose extracted files and executable modes match the staged app. All build/package commands exited 0. This is an **ad hoc signed local artifact**, with hardened runtime enabled. Gatekeeper assessment returned **3, rejected**. Developer ID signing, notarization, a relocated app launch, and operation on macOS 15 remain **NOT TESTED** by this packaging task.
 
-No app was launched, no audio/screen capture was started, and no xAI request was made. Production source and tests were not edited. App launch, service behavior, and soak evidence belong to the separate [verification record](../verification.md).
+No app was launched, no audio/screen capture was started, and no xAI request was made. Production source and tests were not edited. App launch, service behavior, and soak evidence belong to the separate [verification record](swift-preview/verification.md).
 
 Compact inspected facts and the exact hash manifests are also versioned alongside the benchmarks: [inspection](../../Benchmarks/results/packaging-inspection.json), [source](../../Benchmarks/results/packaging-source.sha256), [build inputs](../../Benchmarks/results/packaging-build-inputs.sha256), and [packaged files](../../Benchmarks/results/packaging-app-files.sha256). Full raw build output remains local. These preserve the original snapshot; later documentation and test-fixture corrections are identified separately.
 

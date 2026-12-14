@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "scope": "Native mounted ad hoc Desktop welcome on a disposable hosted macOS login with seeded settings, an exact captured window and Vision title measurements.",
+  "pullRequestHead": "d66719c53a6ebf0aeea3fcefd2381052834f1ca8",
+  "workflowCheckout": "dbec53126f05e8bacc2999f663de5771b7126497",
+  "sourceTree": "1accb161b23834e9d26353f0954015791a03eacd",
+  "workflowRunId": 46984817129,
+  "jobId": 143835509806,
+  "runner": "macos-26",
+  "artifacts": {
+    "package": 15662782077,
+    "textSizeAndLocale": 15662532191
+  },
+  "installerSha256": "0f117bd18b390cce3a38dd832bbc39950c13920a385e608730ab2ac8bafc1b33",
+  "verifiedBundlePayloadFiles": 28,
+  "nativeReceiptSha256": "68a407e7b049bc88ca6340bd460bd4ffb2409d83fea0acdcdee5a75e871a9291",
+  "windowWidthPx": 720,
+  "windowHeightPx": 520,
+  "englishTitleHeightRatio": 1.7788358199826186,
+  "images": {
+    "baseline": {
+      "language": "en",
+      "percent": 100,
+      "imageSha256": "5ee49de3e2e08833885d6710efc87e097fd897982b52118220873803a4ecc62b",
+      "settingsSha256": "de00a2f57f6afadd33adeb1a28538d21a0c038d422e838983e98afe6db3b33b9",
+      "titleHeightPx": 24.57300949096681
+    },
+    "scaled": {
+      "language": "en",
+      "percent": 200,
+      "imageSha256": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+      "settingsSha256": "3c0ddd5a91af8437cfd6020ff4c6e123b02b220cebb43edaf751336d22ea9df0",
+      "titleHeightPx": 43.711349487304616,
+      "imagePath": "docs/assets/qa/macos-welcome-d66719c-200-macos26.png"
+    },
+    "relaunched": {
+      "language": "en",
+      "percent": 200,
+      "imageSha256": "29e4c7f168d7de8a4ddea35e38c47084a74496da36f109e4199b0c325faf945a",
+      "settingsSha256": "3c0ddd5a91af8437cfd6020ff4c6e123b02b220cebb43edaf751336d22ea9df0",
+      "titleHeightPx": 43.711349487304616
+    },
+    "welcome-ru": {
+      "language": "ru",
+      "percent": 100,
+      "imageSha256": "9f52b87eac9384cb4a38cb045c05545bcf2b4873287c3b681d578edc4f931eb3",
+      "settingsSha256": "24dc65348fa95f8cb9ce7305e3dd68d7979256cb0038c41d2017faf827bed920",
+      "titleHeightPx": 23.99999999999997,
+      "imagePath": "docs/assets/qa/macos-welcome-d66719c-ru-macos26.png"
+    }
+  }
+}

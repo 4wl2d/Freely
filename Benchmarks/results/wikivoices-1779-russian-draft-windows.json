@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "2d81b119bc58cd98cc24f1b5ec4afced432e35b1",
+  "archiveId": 1779,
+  "scope": "Offline draft for ten frozen Russian interview locators from a fourth interviewer",
+  "recordingLicense": "CC0-1.0",
+  "commonsPageRevision": 877540388,
+  "recordingBytes": 259564367,
+  "publisherMediaSha1": "022b6d410aa65b53a5b84136e6c8077830aae74f",
+  "recordingSha256": "d7d06dd5179ff95b96447c119c356fbe0e9847118b1303abc3239238d7c9e784",
+  "publisherPdfSha256": "3fde30290d1e04ceaadacbe5c91701bc1c5be588560862ab31935b9cadf404f8",
+  "frozenCohortSha256": "7e7c1be0325bacba74b65131fcbaa776d9296b17c1fab270b3ed67ec7534b4e4",
+  "draftRun": {
+    "archiveId": 1779,
+    "recordingLicense": "CC0-1.0",
+    "scope": "Russian ASR draft with sample-defined overlapping windows",
+    "windowSeconds": 15,
+    "strideSeconds": 12,
+    "audioPrefixSeconds": 1200,
+    "pcmSha256": "73662c29083a043b6cf780264d5b105d274202ea3c77b1f56e0a489b79085b1c",
+    "workerBinarySha256": "42faeeea8be8cd5f894dd43099e39ff86daa7e8bcc7abc1d85fbbbf526b92643",
+    "modelSha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    "windows": 100,
+    "failedWindows": 0,
+    "emptyWindows": 0,
+    "elapsedSeconds": 65.7744101669814,
+    "draftSha256": "1c39db2e16d87465b7c4c6e239ff921012706ab02770db4d8fed180ca3a50f68"
+  },
+  "candidateListeningCoverage": {
+    "plannedTurns": 10,
+    "reviewRanges": 9,
+    "directAdjacentWordWitnesses": 7,
+    "contextOnlyWitnesses": 2,
+    "unlocalizedTurns": 1,
+    "deduplicatedRecommendedListeningSeconds": 183,
+    "humanReviewedTimedQuestions": 0,
+    "humanReviewedEligibilityDecisions": 0,
+    "humanReviewedNegativeWindows": 0
+  },
+  "privateReviewIndexSha256": "7478408f98cb1f74de0cecabd8a0476bbeed0a2d89827536dc9e6f4bb74b1980",
+  "privateVerifiedSourcesSha256": "c687533fec4c0c13105277dd7cb4d0d76778edab96fe337f1677a1061d1312a0",
+  "privateDraftReceiptSha256": "d139bf6b208182d84cf98aee572d8ed367205adbe06b91ee6723745997af854a"
+}

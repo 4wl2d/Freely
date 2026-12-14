@@ -1,0 +1,748 @@
+name: Rust desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      windows_text_size_discovery:
+        description: Inspect Windows Text size controls on the hosted ARM64 client without changing them
+        type: boolean
+        default: false
+      windows_text_size_packaged_activation:
+        description: Use packaged Settings activation for the optional Text size discovery
+        type: boolean
+        default: false
+      windows_installed_text_size:
+        description: Verify and restore live 200% Text size on installed Freely on a disposable ARM64 client
+        type: boolean
+        default: false
+      windows_application_loopback_fixture:
+        description: Play and isolate synthetic application audio on the hosted Windows 11 ARM64 client
+        type: boolean
+        default: false
+      windows_onnx_soak:
+        description: Run the four-hour hosted Windows ONNX component checks
+        type: boolean
+        default: false
+      windows_onnx_short_diagnostic:
+        description: With windows_onnx_soak, run the 360-second hosted diagnostic
+        type: boolean
+        default: false
+      windows_onnx_no_intra_spinning:
+        description: Disable ONNX intra-op thread spinning in the short diagnostic
+        type: boolean
+        default: false
+      windows_onnx_crop_actual_mel:
+        description: Crop ONNX encoder input to actual mel frames in the short diagnostic with default spinning
+        type: boolean
+        default: false
+      windows_onnx_crop_partial_actual_mel:
+        description: Crop ONNX encoder input only for partial decodes in the short diagnostic with default spinning
+        type: boolean
+        default: false
+      windows_onnx_crop_pair:
+        description: With the short diagnostic, run 120 seconds each of default and crop on the same guest
+        type: boolean
+        default: false
+      windows_onnx_short_quality:
+        description: With windows_onnx_soak, compare default and crop on five-second AMI windows
+        type: boolean
+        default: false
+      hosted_lm_studio:
+        description: Check the Freely LM Studio adapter with a bundled CPU runtime on hosted macOS ARM64
+        type: boolean
+        default: false
+      source_run_id:
+        description: Successful Rust desktop pull request build run ID
+        type: string
+      x64_provenance_sha256:
+        description: Expected SHA-256 of the x64 package provenance
+        type: string
+      arm64_provenance_sha256:
+        description: Expected SHA-256 of the ARM64 package provenance
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Supersede stale PRs and pushes. A manual run may be verifying a different
+  # installer or restoring a desktop setting, even on the same commit.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  verify:
+    name: Rust desktop · ${{ matrix.runner }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            architecture: arm64
+            macos-major: 15
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            architecture: arm64
+            macos-major: 26
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            architecture: x64
+            windows-product-type: 3
+            windows-minimum-build: 26100
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            architecture: arm64
+            windows-product-type: 1
+            windows-minimum-build: 26200
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-${{ matrix.target }}
+      RUST_TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      WINDOWS_ARCHITECTURE: ${{ matrix.architecture }}
+    steps:
+      - name: Reserve time for hosted Windows smoke evidence
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          # Leave five minutes of the 65-minute job for cleanup and uploads.
+          $cutoff = [Diagnostics.Stopwatch]::GetTimestamp() + 60L * 60L * [Diagnostics.Stopwatch]::Frequency
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "FREELY_HOSTED_SMOKE_CUTOFF_TICKS=$cutoff"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+
+      - name: Verify macOS runner and select SDK
+        if: runner.os == 'macOS'
+        env:
+          MACOS_MAJOR: ${{ matrix.macos-major }}
+        run: |
+          test "$(uname -m)" = arm64
+          [[ "$(sw_vers -productVersion)" == "$MACOS_MAJOR".* ]]
+          sw_vers
+          rustc --version --verbose | grep -xF "host: $RUST_TARGET"
+          printf 'SDKROOT=%s\n' "$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          printf '%s\n' 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+          PROJECT_ROOT="$PWD"
+          source script/rust_macos_bundle.sh
+          configure_rust_macos_whisper
+          printf 'CMAKE=%s\nLIBCLANG_PATH=%s\nGGML_NATIVE=%s\n' "$CMAKE" "$LIBCLANG_PATH" "$GGML_NATIVE" >> "$GITHUB_ENV"
+
+      - name: Type-check macOS QA tools without running capture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          for tool in script/*.swift Benchmarks/MacPreview/DesktopProbe.swift; do
+            xcrun swiftc -typecheck -target arm64-apple-macos15.0 "$tool"
+          done
+          xcrun swiftc -swift-version 6 -parse-as-library -typecheck \
+            -target arm64-apple-macos15.0 Tests/Fixtures/CaptureFixture.swift
+
+      - name: Build the standalone speech benchmark with pinned Swift dependencies
+        if: matrix.runner == 'macos-26'
+        run: swift build --package-path Benchmarks/STT --disable-automatic-resolution -c release --jobs 4
+
+      - name: Verify Windows runner and Rust host
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_PRODUCT_TYPE: ${{ matrix.windows-product-type }}
+          WINDOWS_MINIMUM_BUILD: ${{ matrix.windows-minimum-build }}
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $process = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+          $hostArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "Hosted runner: $($os.Caption) $($os.Version), host=$hostArchitecture, shell=$process"
+          if ($hostArchitecture -ne $env:WINDOWS_ARCHITECTURE -or
+              $process -ne $env:WINDOWS_ARCHITECTURE -or
+              $os.ProductType -ne [int]$env:WINDOWS_PRODUCT_TYPE -or
+              [int]$os.BuildNumber -lt [int]$env:WINDOWS_MINIMUM_BUILD) {
+              throw 'Hosted runner has an unexpected OS or architecture'
+          }
+          $rustHost = rustc --version --verbose | Select-String -SimpleMatch "host: $env:RUST_TARGET"
+          if ($LASTEXITCODE -ne 0 -or !$rustHost) { throw 'Rust host does not match the native runner' }
+
+      - name: Configure the Windows SDK, GPUI shaders and native Whisper toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./script/windows/Initialize-WhisperBuild.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -ExportToGitHub
+
+      - name: Test Windows candidate package identity with synthetic files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./script/ci/Test-WindowsPackage.ps1
+          ./script/windows/Test-InstalledCandidateBinding.ps1
+
+      - name: Compile the ARM64 Text size probe without touching desktop settings
+        if: matrix.runner == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          Import-Module ./script/windows/BuildTools.psm1
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'text-size-build')
+          New-FreelyTextSizeProbe -OutputDirectory $dir.FullName
+
+      - name: Test package checks, speech benchmarks and release evidence
+        if: matrix.runner == 'macos-15'
+        run: |
+          python3 -m unittest discover -s script -p 'test_*.py'
+          python3 -m unittest discover -s Benchmarks/MacPreview -p 'test_*.py'
+          bash Benchmarks/STT/run.sh test
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy with the product features
+        run: cargo clippy --workspace --all-targets --locked --features freely-desktop/whisper-local,freely-mac-host/desktop-release -- -D warnings
+
+      - name: Test complete Rust workspace with the product features
+        run: cargo test --workspace --locked --features freely-desktop/whisper-local,freely-mac-host/desktop-release
+
+      - name: Check the separate macOS Preview identity without Whisper
+        if: matrix.runner == 'macos-26'
+        run: |
+          preview=(-p freely-mac-host -p freely-desktop -p freely-platform-mac)
+          cargo clippy --locked --all-targets "${preview[@]}" -- -D warnings
+          cargo test --locked "${preview[@]}"
+
+      - name: Check AppKit marked text and Return without opening a window
+        if: runner.os == 'macOS'
+        run: cargo run --locked -p freely-desktop --bin spike_b_gpui --features freely-desktop/whisper-local,freely-mac-host/desktop-release -- --input-smoke
+
+      - name: Test the optional AMI speech measurement target
+        if: matrix.runner == 'macos-15'
+        run: cargo test --locked -p freely-desktop --bin ami_product_timing --features ami-product-benchmark,whisper-local
+
+      - name: Test native Windows application audio isolation and reopen
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.windows_application_loopback_fixture &&
+          matrix.runner == 'windows-11-arm' && runner.environment == 'github-hosted' && github.event.repository.private == false
+        timeout-minutes: 5
+        env:
+          FREELY_RUN_NATIVE_WASAPI_FIXTURE: '1'
+        shell: pwsh
+        run: |
+          $name = 'windows_app::capture::application_loopback_tests::application_loopback_reopens_exact_path'
+          cargo test --locked -p freely-desktop --bin freely-desktop --features freely-desktop/whisper-local `
+            -- --ignored --exact $name --show-output --color never --test-threads=1 | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($testOutput | Where-Object { $_ -ceq "test $name ... ok" }).Count -ne 1) {
+            throw "Expected one passing application loopback test: $name"
+          }
+
+      - name: Test native Windows credential storage with synthetic items
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $tests = @(
+            'chatgpt_plan_vault::windows::tests::dpapi_vault_reopens_and_rejects_cross_account_ciphertext',
+            'credentials::windows_credman::aws_transcribe::tests::native_pages_are_invisible_until_commit_and_support_retry_and_removal',
+            'isolated_native_api_key_vault_roundtrip'
+          )
+          cargo test --locked -p freely-llm --lib --test llm_tests -- --ignored --exact --color never --test-threads=1 @tests |
+            Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in $tests) {
+            $passes = @($testOutput | Where-Object { $_ -ceq "test $name ... ok" })
+            if ($passes.Count -ne 1) { throw "Expected one passing native test: $name" }
+          }
+
+      - name: Test native macOS Plan Keychain with a synthetic item
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # This exact test disables Keychain interaction before accessing the vault.
+          name=chatgpt_plan_vault::macos::tests::isolated_chatgpt_plan_keychain_roundtrip
+          log="$RUNNER_TEMP/freely-native-plan-keychain.log"
+          cargo test --locked -p freely-llm --lib "$name" -- --ignored --exact --color never --test-threads=1 |
+            tee "$log"
+          test "$(grep -Fxc "test $name ... ok" "$log")" -eq 1
+
+      - name: Build and package macOS product
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --locked --release -p freely-mac-host -p freely-desktop \
+            --features freely-mac-host/desktop-release,freely-desktop/whisper-local \
+            --bin freely_mac_launcher --bin freely_mac_host --bin freely_mac_panel --bin freely_mac_session
+          bash script/package_rust_macos.sh --ci-unsigned --bin-dir target/release --output-dir dist
+
+      - name: Build Windows product with embedded GPUI shaders
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Import-Module ./script/windows/BuildTools.psm1
+          Invoke-FreelyDesktopRelease -Architecture $env:WINDOWS_ARCHITECTURE
+
+      - name: Build Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./script/windows/Package.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -ReleaseDirectory target/release
+
+      - name: Record macOS package provenance and SBOM
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python3 script/release_sbom.py --target "$RUST_TARGET"
+
+      - name: Record Windows package provenance and SBOM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python script/release_sbom.py --target $env:RUST_TARGET
+
+      - name: Store unsigned hosted packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-package-${{ matrix.runner }}
+          path: |
+            dist/*.dmg
+            dist/*.msi
+            dist/*.sha256
+            dist/*-components.json
+            dist/*-provenance.json
+            dist/*.spdx.json
+          if-no-files-found: error
+
+      - name: Start macOS app from mounted package
+        if: runner.os == 'macOS'
+        id: macos-launch
+        shell: bash
+        env:
+          FREELY_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash script/ci/smoke_macos_package.sh
+
+      - name: Store macOS first-run window evidence
+        if: runner.os == 'macOS' && steps.macos-launch.outputs.first_run_png != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-first-run-${{ matrix.runner }}
+          path: ${{ steps.macos-launch.outputs.first_run_png }}
+          if-no-files-found: ignore
+
+      - name: Store hosted macOS Desktop text-size diagnostic
+        if: runner.os == 'macOS' && steps.macos-launch.outputs.text_size_evidence != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-desktop-text-size-${{ matrix.runner }}
+          path: ${{ steps.macos-launch.outputs.text_size_evidence }}
+          if-no-files-found: error
+
+      - name: Capture macOS synthetic meeting surfaces
+        if: matrix.runner == 'macos-26' && runner.environment == 'github-hosted'
+        id: macos-surface-fixture
+        continue-on-error: true
+        timeout-minutes: 18
+        shell: bash
+        run: bash script/ci/capture_macos_surfaces.sh
+
+      - name: Store macOS synthetic product surface evidence
+        if: >-
+          ${{ !cancelled() && matrix.runner == 'macos-26' &&
+              steps.macos-surface-fixture.outputs.evidence_dir != '' &&
+              (steps.macos-surface-fixture.outcome == 'success' || steps.macos-surface-fixture.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-synthetic-surfaces-macos
+          path: ${{ steps.macos-surface-fixture.outputs.evidence_dir }}
+          if-no-files-found: ignore
+
+      - name: Verify hosted unsigned MSI upgrade and profile retention
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        id: windows-unsigned-upgrade
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          ./script/windows/Test-HostedUnsignedUpgrade.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
+              -PackageDirectory dist -ReleaseExecutable target/release/freely-desktop.exe
+
+      - name: Store hosted unsigned MSI upgrade evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-unsigned-upgrade.outcome == 'success' || steps.windows-unsigned-upgrade.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-unsigned-upgrade-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/freely-hosted-unsigned-upgrade/*.json
+            ${{ runner.temp }}/freely-hosted-unsigned-upgrade/*.log
+          if-no-files-found: warn
+
+      - name: Smoke test installed app and native runtime
+        if: runner.os == 'Windows'
+        id: windows-smoke
+        # Infrastructure backstop for the hosted watchdog itself. Only its
+        # own receipt can establish measured timeout and test Job cleanup.
+        timeout-minutes: 14
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
+              ./script/windows/Test-HostedInstalled.ps1 -Architecture $env:WINDOWS_ARCHITECTURE
+          }
+          else {
+              ./script/windows/Test-Installed.ps1 -Architecture $env:WINDOWS_ARCHITECTURE -VerifyHostedPanel -ResidentPanelCheck Startup
+          }
+
+      - name: Store Windows install and launch evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure' ||
+               steps.windows-smoke.outcome == 'cancelled') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-install-log-${{ matrix.runner }}
+          path: dist/install-smoke/
+          if-no-files-found: warn
+
+      - name: Build Windows synthetic surface fixture
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted' &&
+              (steps.windows-smoke.outcome == 'success' || steps.windows-smoke.outcome == 'failure') }}
+        id: windows-surface-build
+        # The release test binary has its own ThinLTO link. On slower runners
+        # that alone can consume the entire five-minute capture budget.
+        timeout-minutes: 15
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $fixture = @()
+          cargo test --locked --release --no-run -p freely-desktop --features freely-desktop/whisper-local --bin freely-desktop --message-format=json-render-diagnostics |
+            ForEach-Object {
+              $event = ConvertFrom-Json -InputObject $_
+              if ($event.reason -eq 'compiler-artifact' -and $event.target.name -ceq 'freely-desktop' -and
+                  $event.target.kind -contains 'bin' -and $event.profile.test -eq $true -and $event.executable) {
+                  $fixture += $event.executable
+              }
+              elseif ($event.reason -eq 'compiler-message' -and $event.message.rendered) {
+                  Write-Host $event.message.rendered
+              }
+            }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($fixture.Count -ne 1) { throw 'Expected the exact Cargo test executable for freely-desktop.' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "executable=$($fixture[0])"
+
+      - name: Capture Windows synthetic product surfaces
+        if: ${{ !cancelled() && steps.windows-surface-build.outcome == 'success' }}
+        id: windows-surface-fixture
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FIXTURE_EXECUTABLE: ${{ steps.windows-surface-build.outputs.executable }}
+        run: |
+          ./script/windows/Capture-HostedSurfaces.ps1 -Architecture $env:WINDOWS_ARCHITECTURE `
+              -FixtureExecutable $env:FIXTURE_EXECUTABLE -OutputDirectory (Join-Path $env:RUNNER_TEMP 'freely-synthetic-surfaces')
+
+      - name: Store Windows synthetic product surface evidence
+        if: >-
+          ${{ !cancelled() && runner.os == 'Windows' &&
+              (steps.windows-surface-fixture.outcome == 'success' || steps.windows-surface-fixture.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-synthetic-product-surfaces-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/freely-synthetic-surfaces/*.json
+            ${{ runner.temp }}/freely-synthetic-surfaces/*.png
+          if-no-files-found: ignore
+
+  windows-text-size-discovery:
+    name: Hosted Windows Text size discovery · arm64
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_text_size_discovery && !inputs.windows_onnx_soak && !inputs.windows_installed_text_size
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: runner.environment == 'github-hosted'
+        with:
+          persist-credentials: false
+
+      - name: Discover native Windows Text size controls
+        if: runner.environment == 'github-hosted'
+        id: windows-text-size-discovery
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          FREELY_TEXT_SIZE_PACKAGED_ACTIVATION: ${{ inputs.windows_text_size_packaged_activation }}
+        run: ./script/ci/Discover-WindowsTextSize.ps1
+
+      - name: Store native Windows Text size discovery
+        if: >-
+          ${{ !cancelled() &&
+              (steps.windows-text-size-discovery.outcome == 'success' || steps.windows-text-size-discovery.outcome == 'failure') }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-windows-text-size-discovery-arm64
+          path: ${{ runner.temp }}/freely-text-size-discovery/settings-text-size.json
+          if-no-files-found: ignore
+
+  windows-installed-text-size:
+    name: Installed Windows live Text size · arm64
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_installed_text_size
+    runs-on: windows-11-arm
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify the disposable native ARM64 client
+        shell: pwsh
+        run: |
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ine 'Arm64' -or
+              [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ine 'Arm64') {
+              throw 'Live Text size proof requires the disposable GitHub-hosted ARM64 client.'
+          }
+          $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26200) {
+              throw 'Live Text size proof requires Windows 11 25H2 or newer client.'
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind the exact completed ARM64 PR package
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          EXPECTED_PROVENANCE_SHA256: ${{ inputs.arm64_provenance_sha256 }}
+          PACKAGE_ARTIFACT: freely-hosted-package-windows-11-arm
+        run: ./script/ci/Get-WindowsPackage.ps1 -Purpose TextSize
+
+      - name: Check installed Freely at 100%, 200%, and restored 100%
+        timeout-minutes: 14
+        shell: pwsh
+        env:
+          FREELY_HOSTED_TEXT_SIZE_LIVE: '1'
+        run: |
+          $env:FREELY_HOSTED_SMOKE_CUTOFF_TICKS = [Diagnostics.Stopwatch]::GetTimestamp() + 12L * 60L * [Diagnostics.Stopwatch]::Frequency
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $studio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$studio) { throw 'Native ARM64 Visual Studio C++ tools are unavailable.' }
+          $vcvars = Join-Path $studio 'VC/Auxiliary/Build/vcvarsall.bat'
+          if (!(Test-Path -LiteralPath $vcvars -PathType Leaf)) { throw 'Native ARM64 vcvarsall is unavailable.' }
+          $command = Join-Path $env:RUNNER_TEMP 'freely-installed-text-size.cmd'
+          $pwsh = Join-Path $PSHOME 'pwsh.exe'
+          @"
+          @echo off
+          call "$vcvars" arm64 10.0.26100.0
+          if errorlevel 1 exit /b %errorlevel%
+          if /i not "%VSCMD_ARG_HOST_ARCH%"=="arm64" exit /b 1
+          if /i not "%VSCMD_ARG_TGT_ARCH%"=="arm64" exit /b 1
+          if /i not "%WindowsSDKVersion%"=="10.0.26100.0\" if /i not "%WindowsSDKVersion%"=="10.0.26100.0" exit /b 1
+          "$pwsh" -NoLogo -NoProfile -NonInteractive -File "script\windows\Test-HostedInstalled.ps1" -Architecture arm64
+          exit /b %errorlevel%
+          "@ | Set-Content -LiteralPath $command -Encoding ascii
+          & (Join-Path $env:SystemRoot 'System32/cmd.exe') /d /c $command
+          if ($LASTEXITCODE -ne 0) { throw "Installed live Text size proof exited $LASTEXITCODE." }
+
+      - name: Store installed live Text size evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-installed-text-size-arm64
+          path: dist/install-smoke/
+          if-no-files-found: warn
+
+  required:
+    name: Rust desktop required
+    runs-on: ubuntu-24.04
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || (!inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && !inputs.hosted_lm_studio)) }}
+    needs: [verify]
+    steps:
+      - name: Require all four platform checks
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          if [ "$VERIFY_RESULT" != success ]; then
+            printf 'Rust matrix result: %s\n' "$VERIFY_RESULT" >&2
+            exit 1
+          fi
+
+  hosted-lm-studio:
+    name: Hosted LM Studio adapter · macos-26
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.hosted_lm_studio &&
+      !inputs.windows_installed_text_size && !inputs.windows_onnx_soak && !inputs.windows_text_size_discovery && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-aarch64-apple-darwin
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build the targeted production adapter check
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          [[ "$(sw_vers -productVersion)" == 26.* ]]
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version --verbose | grep -xF 'host: aarch64-apple-darwin'
+          cargo test --locked -p freely-llm --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/freely-lm-studio-cargo.jsonl"
+
+      - name: Run the pinned server and exercise the adapter over loopback
+        timeout-minutes: 20
+        run: python3 script/verify_hosted_lm_studio.py
+
+      - name: Store the bounded LM Studio receipt
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-lm-studio-macos-26
+          path: ${{ runner.temp }}/freely-hosted-lm-studio.json
+          if-no-files-found: warn
+
+  windows-onnx-soak:
+    name: >-
+      Hosted Windows ONNX ${{
+        inputs.windows_onnx_short_quality && 'short quality' ||
+        inputs.windows_onnx_crop_partial_actual_mel && 'diagnostic (crop partial actual mel)' ||
+        inputs.windows_onnx_crop_pair && 'diagnostic (default/crop pair)' ||
+        inputs.windows_onnx_crop_actual_mel && 'diagnostic (crop actual mel)' ||
+        inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic (no intra-op spinning)' || 'diagnostic') ||
+        'soak'
+      }} · ${{ matrix.architecture }}
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_onnx_soak && !inputs.windows_installed_text_size && github.event.repository.private == false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ (inputs.windows_onnx_short_quality || inputs.windows_onnx_short_diagnostic) && 15 || 320 }}
+    env:
+      SHORT_DIAGNOSTIC: ${{ inputs.windows_onnx_short_diagnostic }}
+      SHORT_QUALITY: ${{ inputs.windows_onnx_short_quality }}
+      ORT_NO_INTRA_SPINNING: ${{ inputs.windows_onnx_no_intra_spinning }}
+      ORT_CROP_ACTUAL_MEL: ${{ inputs.windows_onnx_crop_actual_mel }}
+      ORT_CROP_PARTIAL_ACTUAL_MEL: ${{ inputs.windows_onnx_crop_partial_actual_mel }}
+      ORT_CROP_PAIR: ${{ inputs.windows_onnx_crop_pair }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            architecture: x64
+            provenance_input: x64_provenance_sha256
+            uv_target: x86_64-pc-windows-msvc
+            uv_checksum: 8fcb0cb46e1229065e344758980924e569bef5882ef45f46fada8fb24e06b74a
+          - runner: windows-11-arm
+            architecture: arm64
+            provenance_input: arm64_provenance_sha256
+            uv_target: aarch64-pc-windows-msvc
+            uv_checksum: 9bc7c18e616230fa2dc6fb24bc3afde18a95c2b5c9433de747e9502c66041568
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Get the exact completed PR package
+        id: source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          EXPECTED_PROVENANCE_SHA256: ${{ inputs[matrix.provenance_input] }}
+          PACKAGE_ARTIFACT: freely-hosted-package-${{ matrix.runner }}
+        run: ./script/ci/Get-WindowsPackage.ps1 -Purpose Speech
+
+      - name: Install and verify pinned uv
+        shell: pwsh
+        env:
+          UV_TARGET: ${{ matrix.uv_target }}
+          UV_RELEASE_SHA256: ${{ matrix.uv_checksum }}
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'freely-hosted-onnx'
+          $release = "uv-$($env:UV_TARGET).zip"
+          $archive = Join-Path $work $release
+          $bin = Join-Path $work 'uv'
+          Invoke-WebRequest -Uri "https://github.com/astral-sh/uv/releases/download/0.12.1/$release" `
+            -OutFile $archive -MaximumRetryCount 2 -RetryIntervalSec 2
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $env:UV_RELEASE_SHA256) {
+            throw 'uv release archive did not match the pinned SHA-256.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $bin
+          $version = & (Join-Path $bin 'uv.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^uv 0\.12\.1(?:\s|$)') {
+            throw 'The pinned uv executable did not run.'
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+
+      - name: Prepare public fixtures and run the installed ONNX replay
+        shell: pwsh
+        timeout-minutes: ${{ (inputs.windows_onnx_short_quality || inputs.windows_onnx_short_diagnostic) && 13 || 305 }}
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          EXPECTED_SOURCE_TREE: ${{ steps.source.outputs.tree }}
+          EXPECTED_PROVENANCE_SHA256: ${{ inputs[matrix.provenance_input] }}
+        run: |
+          Import-Module ./script/ci/SpeechReplayOptions.psm1
+          $options = Get-SpeechReplayOptions
+          ./script/windows/Invoke-HostedSpeechSoak.ps1 -Architecture $env:ARCHITECTURE `
+            -WorkDirectory (Join-Path $env:RUNNER_TEMP 'freely-hosted-onnx') `
+            -ExpectedSourceTree $env:EXPECTED_SOURCE_TREE `
+            -ExpectedProvenanceSha256 $env:EXPECTED_PROVENANCE_SHA256.ToLowerInvariant() @options
+
+      - name: Store hosted ONNX replay evidence
+        if: always() && !inputs.windows_onnx_short_quality
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: >-
+            freely-hosted-onnx-${{
+              inputs.windows_onnx_crop_partial_actual_mel && 'diagnostic-crop-partial-actual-mel' ||
+              inputs.windows_onnx_crop_pair && 'diagnostic-crop-pair' ||
+              inputs.windows_onnx_crop_actual_mel && 'diagnostic-crop-actual-mel' ||
+              inputs.windows_onnx_short_diagnostic && (inputs.windows_onnx_no_intra_spinning && 'diagnostic-no-intra-spinning' || 'diagnostic') ||
+              'soak'
+            }}-${{ matrix.architecture }}
+          path: |
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/source-run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/ami-attribution.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/*.log
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/result.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/result.memory.jsonl
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/verification.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/windows-soak-*/*.log
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/onnx-crop-pair.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/crop-pair-*/windows-soak-*/*
+          if-no-files-found: warn
+
+      - name: Store hosted ONNX short quality aggregates
+        if: always() && inputs.windows_onnx_short_quality
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freely-hosted-onnx-short-quality-${{ matrix.architecture }}
+          path: |
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/source-run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/short-quality/run.json
+            ${{ runner.temp }}/freely-hosted-onnx/evidence/short-quality/quality-result.json
+          if-no-files-found: warn

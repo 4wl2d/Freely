@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "scope": "AMI EN2001a paired heldout; unpaced direct Core ML",
+  "observedDate": "2026-12-02",
+  "sourceRevision": "162c1bd459e6af1ec5ed6ec00fff0308da89a8de",
+  "sourceTree": "c9df8581353d1ecc742827b4e3166d4cc72e0b55",
+  "hardwareModel": "Mac17,6",
+  "macOS": "26.6.2 (25G83)",
+  "recording": "AMI EN2001a",
+  "heldoutSeconds": [
+    1200,
+    1500
+  ],
+  "systemAudioWerLimit": 0.24,
+  "systemAudioWerAtMost24Percent": true,
+  "sources": {
+    "localUser": {
+      "frames20ms": 15000,
+      "referenceWords": 28,
+      "wordErrors": 14,
+      "WER": 0.5,
+      "annotatedQuestions": 0,
+      "questionTailsRecognized": 0,
+      "nativeInferenceCalls": 19,
+      "nativeInferenceDurationP50Ms": 33.243834,
+      "nativeInferenceDurationP95Ms": 41.581832999999996
+    },
+    "systemAudio": {
+      "frames20ms": 15000,
+      "referenceWords": 894,
+      "wordErrors": 210,
+      "WER": 0.2348993288590604,
+      "annotatedQuestions": 2,
+      "questionTailsRecognized": 1,
+      "nativeInferenceCalls": 877,
+      "nativeInferenceDurationP50Ms": 33.216542000000004,
+      "nativeInferenceDurationP95Ms": 62.948458
+    }
+  },
+  "timingScope": "Hypothesis.processing_ms only; no paced delivery, application publication or compositor observation",
+  "modelRevision": "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
+  "modelFilesVerified": 21,
+  "networkEgressProbe": "IP connect blocked by the replay sandbox.",
+  "sha256": {
+    "nativeBinary": "343e656f532ff7af4e7180e787ef17aba7847781d3a6e36101d22c47850b10f9",
+    "inputVerification": "0c00af085c2824d298e61d44cdb25f15feee1a1df31946026db62af25d1ed384",
+    "rawHypotheses": "dbe465e68e147546c9b21adba58c2a309a7d5dbc915bf78ef565ce1149bf48f1",
+    "independentEndpointScore": "438774713178bfc143ea22e7c24ecb2d6b2b46e0aaaebd8004c77807741e519f",
+    "independentSummary": "83a4336f76aa5b51aa2e64ff5ff76230973912184b21421192176f71db1dc384",
+    "nativeCargoBuildReceipt": "739753c941217bc90b5c4e1d8d3abd441a88d0a1772e921d4fa65c8ea97f5102"
+  }
+}

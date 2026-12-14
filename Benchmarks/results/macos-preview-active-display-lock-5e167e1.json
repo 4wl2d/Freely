@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "5e167e16689fc03fed8c8d9eab4e2a27e04996f1",
+  "sourceTree": "1fa04b119bd0def18e3a0b5ca6f1f2cc81d03533",
+  "startedAtUtc": "2026-12-02T21:27:50.356055+00:00",
+  "scope": "Isolated native macOS Preview, current app host and Core ML worker, synthetic PCM and fixture provider.",
+  "bundleExecutableSha256": {
+    "Contents/MacOS/FreelyRustPreview": "2b100cdeaec3df1ea5c75431681d5d1f72b104dfe61ed984733f0aff2299290f",
+    "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "b3e282c19206ae5d9a254dfcadc8f0720cd59bde9ee4d0411b28516b549b4289",
+    "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "0a6be70811fdeccab372d8a52aba162018d59e78a8d0a3bd241124eade4a22d2",
+    "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "f3cb30a6dd7714077cbb195d57284f70d30586fe50839b5c26fb5403cb7071f2"
+  },
+  "inputPcmSha256": {
+    "local.f32": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+    "remote.f32": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6"
+  },
+  "checks": {
+    "activeResponseBeforeLock": true,
+    "panelRetiredCleanly": true,
+    "sameSessionAndCoreMlWorkerWhileLocked": true,
+    "responseCompletedWhileLocked": true,
+    "audioSecondsAtLock": 0.9,
+    "audioSecondsWhenObservedComplete": 30.0,
+    "transcriptSegmentsAtLock": 2,
+    "transcriptSegmentsWhenObservedComplete": 3,
+    "unlockRequiredExplicitShow": true,
+    "newPanelRestoredTheSameSessionAndResponse": true,
+    "sessionAndWorkerRetiredOnEnd": true,
+    "cleanup": "passed"
+  },
+  "rawReceiptSha256": "6bd3b8fe3cc27564525da43c2f6823ca8d48c2a4e9f7e3cf2fa1f3fb5f99f46e",
+  "result": "passed"
+}

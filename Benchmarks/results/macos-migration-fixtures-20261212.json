@@ -1,0 +1,171 @@
+{
+  "schemaVersion": 1,
+  "baseRevision": "5e324d20c63aada9d8cf27008aa98f05e648e1f6",
+  "date": "2026-12-12",
+  "scope": "Local migration working tree on Apple M5 Max, macOS 26.6.2. Individual binaries identify the tested snapshots. Ad hoc Preview and headless results exclude live capture, paid services, remote recipients and signed installation.",
+  "syntheticPcmSha256": {
+    "local.f32": "51a6c52cf4cea06c519ae38cb2d94d4ea1a8fd29c75cc3e359ea5d07f5bd6a9b",
+    "remote.f32": "fcb67abcfc9a0772b69a3e3e64458f6d46870491b717f32587f0e51e4de038d6"
+  },
+  "previewIdle": {
+    "executableSha256": {
+      "Contents/MacOS/FreelyRustPreview": "59847b59365faa1ece5f4da9447579f503cd18007bde09595172e996bc569db5",
+      "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "5d78a1617068cb65232f77758b0056308fb344de4dcdc7afaae25c0c6f6bbaec",
+      "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "64fa17668a065b08238d2515fa3ace53a021d85f816d675c3f22f1b62d3ba5f1",
+      "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "0eb1490da2532c3b0a20494efdfeb2546e6aae7e052fc20842d0c687cef06e41"
+    },
+    "reportSha256": "4ea2331582d3db6fa2d5479e87b16fb70b481252efa8d4e8bc2899edf33f1642",
+    "earlierAttempt": "Discarded after separate language-test processes appeared during cycle 3. All processes from that attempt retired.",
+    "anchor": "monotonic timestamp at kqueue receipt of the exact owned panel exit, observed concurrently with Hide",
+    "cycles": 10,
+    "hostOnlySamples": 20,
+    "rssLimitMiB": 30,
+    "maximumSampleCompletionDelayMs": 64.85,
+    "maximumEndToExitMs": 155.756792,
+    "rssMiB": {
+      "2s": [
+        7.359375,
+        7.78125,
+        7.90625,
+        7.921875,
+        8.046875,
+        8.09375,
+        8.15625,
+        8.1875,
+        8.1875,
+        8.1875
+      ],
+      "30s": [
+        7.34375,
+        7.765625,
+        7.890625,
+        7.90625,
+        8.03125,
+        8.078125,
+        8.140625,
+        8.171875,
+        8.171875,
+        8.109375
+      ]
+    },
+    "cleanup": true,
+    "laterBuildAttempt": {
+      "scope": "Same Preview as the final display lock check",
+      "passed": false,
+      "completedCycles": 3,
+      "reportSha256": "e7f673382a553ef1e6a889cc150d6ca5e44c198cfd393746cd892f70ae5ed3c0",
+      "reason": "Screen locked in cycle 4. Capture paused and the run was retired. No forced resume.",
+      "cleanup": true
+    }
+  },
+  "previewDisplayLock": {
+    "reportSha256": "b0184a84c2ac66b6b12ae1cfc847ede59bfb94089ceecc8f470b85aa3d9834f5",
+    "executableSha256": {
+      "Contents/MacOS/FreelyRustPreview": "781db44c7d97ddd222b0945d72add7628c29d470a0cb5f9235797528226e491b",
+      "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "5a69c3eef09dc6599825a710b7601ea4484aabce4f330efc72cd9f6ac9496e3d",
+      "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "6f60131899fd73ad71467617664ad3ec495d6ad5567d3a6487d0c29273857ce5",
+      "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "f2dacd0bc627bd6da37dd2381b52fe932b4bc832930fd53b07c8f426632bfe72"
+    },
+    "earlierAttempts": "Initial speech correction cancelled a test request. A subsequent worker stalled opening source PCM under Documents. Final run used private byte-identical copies and waited for finalized speech.",
+    "activeSession": {
+      "audio_seconds": [
+        56.7,
+        59.7
+      ],
+      "transcript_segments": [
+        4,
+        5
+      ],
+      "same_session_and_worker": true,
+      "response_completed_while_locked": true,
+      "worker_retired_on_end": true
+    },
+    "restart": {
+      "replacement_host_preserved_lock": true,
+      "explicit_show_restored_panel": true
+    },
+    "cleanup": "passed"
+  },
+  "previewWindows": {
+    "reportSha256": "243cfbda7a22a89dc91958842afc1a71d915b2d6d507ccef2f2a930a976eaf93",
+    "scope": "Same Preview as display lock. Synthetic silent audio and answer fixture, only app-owned windows.",
+    "frames": {
+      "meeting": {
+        "width": 1440,
+        "height": 1042,
+        "sha256": "53fe569708ae6a95a39b5d7cf2f86e3acbc8cc0a284507ad1019d97dc06c3ac0"
+      },
+      "answer": {
+        "width": 1440,
+        "height": 1042,
+        "sha256": "7080f5f5ce402ca0b67a457180fbd9ea7acbc76f63523eaad69dc7f87a2fc9bc"
+      },
+      "presentation": {
+        "width": 1920,
+        "height": 1144,
+        "sha256": "8f858063c66aea6030eb3fb0c6df18de8cf7404bb261830b783db50893886e3d"
+      },
+      "connection-error": {
+        "width": 1440,
+        "height": 1042,
+        "sha256": "0258e7b8877bcc3c32c2603c16e7f25a8953a0111ae2504be183727ab15676e4"
+      }
+    },
+    "cleanup": true
+  },
+  "shortCoreML": {
+    "scope": "120 seconds per run, same synthetic audio. Other builds and model tests overlapped. Memory and teardown differences cannot be attributed to individual edits.",
+    "baseline": {
+      "binarySha256": "3e5ccefc54be764f0d1dba8b493de436f2c496ad71cbe62bdeefbf312c0b56c8",
+      "reportSha256": "792fc637f52eaec03d99ab5429b891a77fcb8480a95ab610c98aa3fb69fbc647",
+      "rssPeakMiB": 154.88,
+      "postStopMiB": 19.25,
+      "teardownMs": 28.33,
+      "framesPerSource": 6000,
+      "droppedSeconds": 0,
+      "gaps": 0,
+      "workerReaped": true
+    },
+    "boundedDraftRecovery": {
+      "binarySha256": "fc1e300939fb43a2a9f86e1d4e3825fdf1549cf6f73458fc111aac557cd868ba",
+      "reportSha256": "5ba0d16767d205867382d21fbf8a6d9d4342f98454c49ec5b8cc043ab52785d3",
+      "rssPeakMiB": 118.45,
+      "postStopMiB": 19.45,
+      "teardownMs": 24.72,
+      "framesPerSource": 6000,
+      "droppedSeconds": 0,
+      "gaps": 0,
+      "workerReaped": true
+    },
+    "withSilenceAndTransferFix": {
+      "binarySha256": "b4c345ac8f1bf5df454ad26ad153475f05eda9e3d866e8e4d241ec27ea462c5b",
+      "reportSha256": "2eb3c1e1e3009b68f3a321091ba940fd20682a5acb204c759dd76cd432fe737c",
+      "framesPerSource": 6000,
+      "gaps": 0,
+      "droppedSeconds": 0,
+      "workerIncidents": 0,
+      "workerReaped": true,
+      "teardownMs": 30.52,
+      "rssPeakMiB": 114.59,
+      "postStopMiB": 19.13
+    }
+  },
+  "desktop": {
+    "scope": "mounted ad hoc Desktop in isolated home, direct host process with bundled launcher IPC",
+    "dmgSha256": "adbb2d55bd56856c7e2d0acfea1778a5e3c12c0070b77b3f9fe6f5a0cbecf839",
+    "passive": {
+      "updates": 100,
+      "cadence_ms": 40,
+      "frontmost_unchanged": true,
+      "app_became_active": false,
+      "window_became_key": false
+    },
+    "hiddenExit": 0,
+    "showNewPanel": true,
+    "sessionAbsent": true,
+    "payloadFiles": 28,
+    "inventorySha256": "4525ced58fa3af2a578399ac5d5484ac3d67a4d3e20fbb09087b867513ec3a6f",
+    "signedCandidateVerified": false,
+    "accessibility": "AXPress in temporary homes on the mounted app opened English and Russian onboarding, answer settings and a new profile draft. Text size persisted at 200%. No physical IME or VoiceOver speech was tested."
+  }
+}

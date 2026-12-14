@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-12-02",
+  "sourceRevision": "af037ced5a79bcf181d9ba4e5d29d9fc173f75f7",
+  "sourceTree": "75930fa2c6b122c56905f3fd85c56a76e14b67a5",
+  "workflowRunId": "46929883565",
+  "scope": "Ordinary installed hosted Windows Start, audio consent and End with an unavailable application source and the microphone disabled. Upgrade used an unsigned 0.9.0 fixture.",
+  "platforms": [
+    {
+      "architecture": "arm64",
+      "os": "Microsoft Windows 11 Enterprise",
+      "osVersion": "10.0.26200",
+      "msiSha256": "3c2cc0f008988a636891010be22f70bf696a45fca64f24c03b1519a3711b5000",
+      "installedExecutableSha256": "a74ddc70b959a8f447116c9265658c86716b56a7f3239410e680a793e616bf9f",
+      "boundProcessCount": 3,
+      "exitCodes": {
+        "owner": 0,
+        "panel": 0,
+        "session": 0
+      },
+      "ownedJobEmpty": true,
+      "endActionToOwnedSessionExitMs": 70,
+      "traceSha256": "e74b0a89efcde4e3d5deb26bdd06021bd82e419ecec113c234dac688b20bb88a",
+      "ownedMeetingReportSha256": "f6944bb7d5de669f5094b3b1a844a436f423e141923d9d8d95adb8a1ceb54c24",
+      "watchdogReceiptSha256": "7543053cabd1dabc195b03878f9d479a4edbf5d147486dac5e1dfc9d3c1a5384",
+      "upgradeReceiptSha256": "5f0f31dcf07c7e446643232f6acc4675666a899cba872e3ba0aed7009a0275bf",
+      "jobId": "143635213473",
+      "artifactId": "15636050301",
+      "upgradeArtifactId": "15636120220",
+      "packageArtifactId": "15636390058"
+    },
+    {
+      "architecture": "x64",
+      "os": "Microsoft Windows Server 2025 Datacenter",
+      "osVersion": "10.0.26100",
+      "msiSha256": "8ec913888be5f023c6d17fea9fdd21060c3887b39046d0835d7738d7bccfed6a",
+      "installedExecutableSha256": "7650b5844f98004e84c3de75ea47a985bf3b97bf9c24e91f17e6254b4167c845",
+      "boundProcessCount": 3,
+      "exitCodes": {
+        "owner": 0,
+        "session": 0,
+        "panel": 0
+      },
+      "ownedJobEmpty": true,
+      "endActionToOwnedSessionExitMs": 35,
+      "traceSha256": "00d89737e7580b2aab6db7cdd12c25752adba42b89434a14e7ffeee671b9a0c2",
+      "ownedMeetingReportSha256": "f61edd774ab1dcb320319589cb21d0dcda8744a515927829640e884417fbc417",
+      "watchdogReceiptSha256": "6780590f2b273cd485e11f3ca4a8bfc6f6c66e524cc08b7f3e89d87e11db19a7",
+      "upgradeReceiptSha256": "2cfba8f2113aad56057d3d1ce7048d39a2ab4c9d19d8deaee933c60276463083",
+      "jobId": "143635213790",
+      "artifactId": "15634529336",
+      "upgradeArtifactId": "15634009249",
+      "packageArtifactId": "15633634298"
+    }
+  ]
+}

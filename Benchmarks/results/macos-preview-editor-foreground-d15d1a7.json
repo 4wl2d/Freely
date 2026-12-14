@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "sourceRevision": "d15d1a73c59eb38aaf4aea471b1f574470ad9d3b",
+  "sourceTree": "c70981e4155a6cd0408e7ad1115474e951c7567f",
+  "startedAtUtc": "2026-12-02T19:58:18.426504+00:00",
+  "scope": "Isolated ad hoc Preview with an independent AppKit text editor and native keyboard events.",
+  "environment": {
+    "machine": "Apple M5 Max",
+    "architecture": "arm64",
+    "macos": "26.6.2",
+    "osBuild": "25G83",
+    "signature": "Ad hoc"
+  },
+  "bundleExecutableSha256": {
+    "Contents/MacOS/FreelyRustPreview": "17f4584b45bf61760283524920c86acdd41f8d457f132a95ec7c8e56abdfccdd",
+    "Contents/Helpers/FreelyHost.app/Contents/MacOS/FreelyHost": "b3e282c19206ae5d9a254dfcadc8f0720cd59bde9ee4d0411b28516b549b4289",
+    "Contents/Helpers/FreelyPanel.app/Contents/MacOS/FreelyPanel": "47699dc6a5d6be6ecd2e023c9f5dc96f1df3e53fa76f54dc3d620dce45410a76",
+    "Contents/Helpers/FreelySession.app/Contents/MacOS/FreelySession": "eccdef84058821d5a4542d14b354229921eac7b54d07326c2b6fd38395249ff5"
+  },
+  "checks": {
+    "inputSource": "com.apple.keylayout.US",
+    "nativeTextEditsDuringUpdates": 12,
+    "observedPanelUpdates": 100,
+    "cadenceMs": 40,
+    "externalEditorForegroundUnchanged": true,
+    "previewBecameActive": false,
+    "panelBecameKeyWindow": false,
+    "panelExitCode": 0,
+    "panelExitAcknowledged": true,
+    "fixtureCleanup": "passed"
+  },
+  "rawResultSha256": "fef0df1a2e3d11f08769fb4139de56296dc22b686a7f156b1d78a19005588bd8",
+  "result": "passed"
+}

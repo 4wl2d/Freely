@@ -3,11 +3,11 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import urllib.request
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / ".cache"
@@ -15,6 +15,18 @@ SOURCES = {
     "EN2001a.Mix-Headset.wav": "https://groups.inf.ed.ac.uk/ami/AMICorpusMirror/amicorpus/EN2001a/audio/EN2001a.Mix-Headset.wav",
     "ami_public_manual_1.6.2.zip": "https://groups.inf.ed.ac.uk/ami/AMICorpusAnnotations/ami_public_manual_1.6.2.zip",
 }
+
+def read_ami_words(archive):
+    words = []
+    for name in sorted(archive.namelist()):
+        if name.startswith("words/EN2001a.") and name.endswith(".words.xml"):
+            for word in ET.fromstring(archive.read(name)):
+                if word.tag == "w" and word.get("punc") != "true" and word.get("starttime"):
+                    words.append({"start": float(word.get("starttime")), "end": float(word.get("endtime")),
+                                  "text": word.text or "", "channel": name.split(".")[1]})
+    words.sort(key=lambda word: (word["start"], word["channel"]))
+    return words
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -32,15 +44,8 @@ def main():
             partial.replace(path)
         provenance.append({"file": name, "url": url, "bytes": path.stat().st_size,
                            "sha256": hashlib.file_digest(path.open("rb"), "sha256").hexdigest()})
-    words = []
     with zipfile.ZipFile(CACHE / "ami_public_manual_1.6.2.zip") as archive:
-        for name in sorted(archive.namelist()):
-            if name.startswith("words/EN2001a.") and name.endswith(".words.xml"):
-                for word in ET.fromstring(archive.read(name)):
-                    if word.tag == "w" and word.get("punc") != "true" and word.get("starttime"):
-                        words.append({"start": float(word.get("starttime")), "end": float(word.get("endtime")),
-                                      "text": word.text or "", "channel": name.split(".")[1]})
-    words.sort(key=lambda w: (w["start"], w["channel"]))
+        words = read_ami_words(archive)
     corpus = CACHE / "corpus-v1"
     corpus.mkdir(exist_ok=True)
     fixtures = []
