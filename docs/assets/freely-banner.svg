@@ -1,36 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 352" width="1280" height="352" role="img" aria-labelledby="title desc">
   <title id="title">Freely</title>
-  <desc id="description">Meeting assistance with local transcription for macOS.</desc>
+  <desc id="desc">A mountain range reflected in a lake forms an audio waveform at sunrise.</desc>
   <defs>
-    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
-      <stop stop-color="#091c29"/>
-      <stop offset="1" stop-color="#153c42"/>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#acdcd9"/>
+      <stop offset=".54" stop-color="#fff1cf"/>
+      <stop offset="1" stop-color="#91d6cd"/>
     </linearGradient>
-    <radialGradient id="glow">
-      <stop stop-color="#2ee0c9" stop-opacity=".12"/>
-      <stop offset="1" stop-color="#2ee0c9" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="mist">
+      <stop stop-color="#edf7ed"/>
+      <stop offset=".355" stop-color="#edf7ed" stop-opacity=".94"/>
+      <stop offset=".62" stop-color="#edf7ed" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ff895f"/>
+      <stop offset="1" stop-color="#ffd591"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2="0" y2="1">
+      <stop stop-color="#198b8e"/>
+      <stop offset="1" stop-color="#70c7b6"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#fbefca"/>
+      <stop offset="1" stop-color="#83d1c6"/>
+    </linearGradient>
+    <linearGradient id="sound" x2="1" y2="0">
+      <stop stop-color="#52b4aa"/>
+      <stop offset=".45" stop-color="#08767b"/>
+      <stop offset="1" stop-color="#073943"/>
+    </linearGradient>
+    <clipPath id="canvas"><rect width="1280" height="352" rx="28"/></clipPath>
+    <path id="e" fill-rule="evenodd" d="M74 69H20C21 81 28 87 39 87Q51 87 56 78L73 83Q65 103 38 103C15 103 0 88 0 63S16 23 38 23C62 23 76 39 74 69ZM20 55H55C54 45 48 39 38 39S22 45 20 55Z"/>
   </defs>
-  <rect width="1200" height="320" rx="24" fill="url(#background)"/>
-  <ellipse cx="1030" cy="220" rx="330" ry="250" fill="url(#glow)"/>
-  <path d="M800 274h44m14 0h30m14 0h58m14 0h38m14 0h78" fill="none" stroke="#69bcb3" stroke-opacity=".24" stroke-width="2" stroke-linecap="round"/>
-  <g transform="translate(64 100)">
-    <rect width="118" height="118" rx="27" fill="#091c29" stroke="#3b626c" stroke-width="1"/>
-    <g fill="#2ee0c9">
-      <rect x="25" y="46" width="7" height="26" rx="3.5"/>
-      <rect x="39" y="36" width="7" height="46" rx="3.5"/>
-      <rect x="53" y="26" width="7" height="66" rx="3.5"/>
-      <rect x="67" y="38" width="7" height="42" rx="3.5"/>
-      <rect x="81" y="48" width="7" height="22" rx="3.5"/>
+  <g clip-path="url(#canvas)">
+    <path fill="url(#sky)" d="M0 0H1280V352H0Z"/>
+    <circle cx="907" cy="127" r="72" fill="url(#sun)"/>
+    <path fill="#fef7df" opacity=".7" d="M726 113Q752 107 808 109L854 112L796 114ZM963 89Q1001 82 1042 88L1091 90H966ZM905 139Q959 134 984 136L1026 139Z"/>
+    <path fill="#96cfbe" d="M414 209L548 171L597 160L632 139L674 123L729 146L747 144L803 166L858 127L891 145L957 118L978 117L1055 70L1102 84L1138 69L1172 75L1248 26L1280 12V219H414Z"/>
+    <path fill="url(#ridge)" d="M457 217L590 182L622 186L714 138L744 132L795 160L829 170L859 185L953 143L983 138L1086 88L1123 104L1167 79L1191 85L1280 49V221H457Z"/>
+    <path fill="#11767a" d="M627 218L706 183L734 188L769 178L854 211L924 190L985 168L1012 166L1111 114L1140 122L1190 105L1280 74V224H627Z"/>
+    <path fill="url(#water)" d="M0 214H1280V352H0Z"/>
+    <path fill="#fff6dc" d="M756 220H1012L898 224ZM815 232H938L863 235ZM893 246H1027L972 249ZM618 258H786L698 260ZM802 269H928L857 272ZM848 289H985L883 292ZM706 317H941L804 320Z"/>
+    <path fill="url(#mist)" d="M0 0H1280V352H0Z"/>
+    <!-- The same bars trace the ridgeline and its reflection. -->
+    <path stroke="url(#sound)" stroke-width="9" stroke-linecap="round" d="M505 211v6 M517 208v12 M529 205v18 M541 208v12 M553 209v10 M565 203v22
+      M577 199v30 M589 195v38 M601 202v24 M613 198v32 M625 192v44 M637 184v60
+      M649 174v80 M661 178v72 M673 165v98 M685 150v128 M697 160v108 M709 146v136
+      M721 131v166 M733 125v178 M745 142v144 M757 148v132 M769 156v116 M781 152v124
+      M793 167v94 M805 176v76 M817 183v62 M829 188v52 M841 182v64 M853 192v44
+      M865 197v34 M877 201v26 M889 204v20 M901 198v32 M913 203v22 M925 206v16
+      M937 209v10 M949 205v18 M961 200v28 M973 203v22 M985 193v42 M997 190v48
+      M1009 182v64 M1021 178v72 M1033 186v56 M1045 179v70 M1057 165v98 M1069 159v110
+      M1081 146v136 M1093 138v152 M1105 143v142 M1117 127v174 M1129 114v200 M1141 106v216
+      M1153 120v188 M1165 113v202 M1177 105v218 M1189 89v250 M1201 80v268 M1213 88v252
+      M1225 71v286 M1237 61v306 M1249 53v322 M1261 42v344 M1273 48v332 M1285 44v340"/>
+    <g fill="none" stroke="#18494b" stroke-width="3.4" stroke-linecap="round">
+      <path d="M713 67q11 0 17 8q1-9 13-14M754 48q7 0 11 5q3-7 10-8M766 83q7-2 12 3q3-7 9-9"/>
     </g>
-    <circle cx="89" cy="88" r="6.5" fill="#fff"/>
-  </g>
-  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
-    <text x="220" y="99" fill="#8cbbb9" font-size="13" font-weight="600" letter-spacing="2.6">NATIVE MEETING COMPANION</text>
-    <text x="216" y="162" fill="#f3fbfa" font-size="58" font-weight="650" letter-spacing="-1.9">Freely</text>
-    <text x="220" y="202" fill="#b8d0d1" font-size="23">Local transcription. Native meeting assistance.</text>
-    <text x="220" y="249" fill="#8cbbb9" font-size="14" letter-spacing=".5">macOS on Apple Silicon</text>
-    <rect x="1020" y="36" width="130" height="34" rx="17" fill="#2ee0c9" fill-opacity=".1" stroke="#467a7b"/>
-    <text x="1085" y="58" text-anchor="middle" fill="#9ae4d9" font-size="12" font-weight="600" letter-spacing="1.6">DESKTOP</text>
+    <!-- Hand-lettered wordmark, independent of system fonts. -->
+    <g transform="translate(80 115) scale(.99)" fill="#092f37">
+      <path d="M0 0H68V19H22V43H62V62H22V101H0Z"/>
+      <path d="M72 25H92V39Q99 22 119 24V45C102 42 93 51 93 66V101H72Z"/>
+      <use xlink:href="#e" x="121"/>
+      <use xlink:href="#e" x="200"/>
+      <path d="M282 -4H303V101H282ZM308 25H331L349 78L366 25H388L358 107Q351 130 329 130H317V113H326Q336 113 339 102Z"/>
+    </g>
   </g>
 </svg>
