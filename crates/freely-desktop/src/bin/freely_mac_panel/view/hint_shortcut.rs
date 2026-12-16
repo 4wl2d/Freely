@@ -101,8 +101,8 @@ pub(super) fn render(
     let tr = |english, russian| crate::view::text(language, english, russian);
     let status = match state.availability {
         HintShortcutAvailability::Available => tr(
-            "Available during meetings while the Freely shortcuts are enabled.",
-            "Доступно во время встречи, пока горячие клавиши Freely включены.",
+            "Use this shortcut during a meeting to request a hint.",
+            "Во время встречи нажмите это сочетание, чтобы запросить подсказку.",
         ),
         HintShortcutAvailability::Disabled => tr(
             "The shortcut is off. Use the Hint button during the meeting.",
@@ -113,8 +113,8 @@ pub(super) fn render(
             "Это сочетание уже используется в Freely. Выберите другое или нажмите «Подсказать».",
         ),
         HintShortcutAvailability::Unavailable => tr(
-            "The shortcut is unavailable. Enable shortcuts or use the Hint button.",
-            "Сочетание недоступно. Включите горячие клавиши или нажмите «Подсказать».",
+            "In meeting setup, choose “Enable extra shortcuts” or use the Hint button. The panel shortcut doesn’t need Accessibility access.",
+            "При подготовке к встрече выберите «Включить доп. сочетания» или нажмите «Подсказать». Для показа и скрытия панели универсальный доступ не нужен.",
         ),
     };
     let current_hint = state

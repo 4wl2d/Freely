@@ -1,9 +1,12 @@
 //! Meeting setup page. Button callbacks only enqueue actions. The state
 //! checks in preparation.rs also apply to retained accessibility elements.
+use super::controls::start_button;
 use super::{speech::ChoiceList, Choice, Preparation};
 use crate::appearance::colors;
 use crate::model::ModelControlOrigin;
-use crate::native::meeting_accessibility::Frame as AccessibilityFrame;
+use crate::native::meeting_accessibility::{
+    Frame as AccessibilityFrame, MeetingPanelControl, Target,
+};
 use crate::view::api_answers::Action as ApiAnswerAction;
 use crate::view::chatgpt_settings::{self, Action as ChatGptSettingsAction};
 use crate::view::cloud_speech_ui::{self, Action as CloudSpeechAction};
@@ -13,74 +16,68 @@ use crate::view::local_answers::{profile_name, Action as LocalAnswerAction};
 use crate::view::meeting_context::{self, Action as MeetingContextAction};
 use crate::view::{option, text, PanelView};
 use crate::Message;
-use freely_mac_host::protocol::{MeetingLanguage, ShellAction};
+use freely_mac_host::protocol::{HintShortcutAvailability, MeetingLanguage};
 use freely_storage::DesktopLocalSpeechModel;
-use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
+use gpui::{div, prelude::*, rgb, Context, Div, FontWeight, Stateful};
 
 pub(crate) fn render(
     prep: &Preparation,
     view: &PanelView,
-    scroll_controls: bool,
     accessibility: Option<&AccessibilityFrame>,
     cx: &Context<PanelView>,
 ) -> Stateful<Div> {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
-    let title = tr("Prepare your meeting", "Подготовка к встрече");
     let choices = ChoiceList {
         prep,
         origin: ModelControlOrigin::Preparation,
         accessibility,
-        cx,
+        send: &view.send,
     };
-
-    let body = div()
-        .id("meeting-preparation")
+    let title = div()
         .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .when(scroll_controls, |body| body.overflow_y_scroll())
-        .tab_group()
-        .on_key_down(crate::view::navigate_tab)
-        .gap_3()
-        .child(div().flex().items_center().justify_between().flex_wrap().gap_2()
-            .child(div().text_xl().child(title))
-            .when(view.can_show_actions(), |header| header.child(view.actions_button(cx))))
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr("Prepare your meeting", "Подготовка к встрече")),
+        )
+        .child(div().flex_1())
+        .child(choices.button(
+            "refresh-sources",
+            tr("Refresh sources", "Обновить источники"),
+            Choice::Refresh,
+        ))
+        .when(view.can_show_actions(), |header| {
+            header.child(view.actions_button(cx))
+        });
+    let body = div().id("preparation-options").flex().flex_col().flex_none().p_1().gap_3()
+        .child(title)
+        .when_some(view.session.error.as_ref(), |body, error| {
+            body.child(div().text_sm().text_color(rgb(colors().danger)).child(error.clone()))
+        })
         .child(div().text_sm().text_color(rgb(colors().muted)).child(tr(
-            "Transcription is local by default. Cloud transcription requires your approval before audio is sent. Capture starts when you start the meeting.",
-            "По умолчанию расшифровка локальная. Для отправки звука в облачный сервис нужно ваше согласие. Захват начнётся после запуска встречи.",
-        )))
-        ;
-    connection_summary(body, view, prep)
-        .when(view.has_answer_connection() || view.answer_settings_require_reload() || prep.transcription_only, |body| {
-            body.child(div().flex().flex_wrap().gap_2()
-                .child(choices.button("setup-use-answers", tr("Use saved AI", "Использовать ИИ"), Choice::TranscriptionOnly(false)))
-                .child(choices.button("setup-transcription-only", tr("Transcription only", "Только расшифровка"), Choice::TranscriptionOnly(true))))
+            "Capture starts with your meeting. Cloud transcription requires your approval each time.",
+            "Захват звука начнётся со встречей. Для облачной расшифровки каждый раз нужно ваше согласие.",
+        )));
+    let body = connection_summary(body, view, prep)
+        .when(view.has_answer_connection() || view.answer_settings_require_reload()
+            || view.answer_access_denied() || prep.transcription_only, |body| {
+            let modes = div().flex().flex_wrap().gap_2()
+                .when(view.has_answer_connection(), |row| row.child(choices.button(
+                    "setup-use-answers", tr("Use saved AI", "Использовать ИИ"), Choice::TranscriptionOnly(false))))
+                .child(choices.button(
+                    "setup-transcription-only",
+                    tr("Transcription only", "Только расшифровка"),
+                    Choice::TranscriptionOnly(true)));
+            body.child(modes)
                 .when(prep.transcription_only, |body| body.child(div().text_sm().child(tr(
                     "AI answers and screen questions are off for this meeting. Speech settings still apply.",
                     "Ответы ИИ и вопросы по экрану отключены для этой встречи. Настройки распознавания сохраняются.",
                 ))))
-        })
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(choices.button("setup-english", "English", Choice::Language(MeetingLanguage::English)))
-                .child(choices.button("setup-russian", "Русский", Choice::Language(MeetingLanguage::Russian))),
-        )
-        .child(
-            div()
-                .id("preparation-sources")
-                .flex()
-                .flex_col()
-                .when(scroll_controls, |body| body.flex_none())
-                .when(!scroll_controls, |body| body.flex_1().min_h_0().overflow_y_scroll())
-                .gap_3()
-                .children(choices.source_rows(view))
-        )
-        .when_some(view.session.error.as_ref(), |body, error| {
-            body.child(div().text_sm().text_color(rgb(colors().danger)).child(error.clone()))
         })
         .when_some(prep.next_whisper_language.status(language), |body, status| {
             body.child(div().text_sm().child(status))
@@ -91,18 +88,117 @@ pub(crate) fn render(
                 "Скройте и снова откройте Freely, чтобы подтвердить пресет встречи.",
             )))
         })
-        .when(view.custom_answers.needs_reload(), |body| {
-            body.child(div().text_sm().child(tr(
-                "Hide and reopen Freely to confirm the saved answer route.",
-                "Скройте и снова откройте Freely, чтобы подтвердить подключение для ответов.",
-            )))
+        .child(div().flex().flex_wrap().items_center().gap_2()
+            .child(choices.button("setup-english", "English", Choice::Language(MeetingLanguage::English)))
+            .child(choices.button("setup-russian", "Русский", Choice::Language(MeetingLanguage::Russian)))
+            .child(div().flex_1())
+            .when(!prep.submitting && view.hint_shortcut.state.is_none_or(|shortcut| {
+                shortcut.availability != HintShortcutAvailability::Available
+            }), |row| row.child(view.meeting_panel_control(
+                "enable-shortcuts",
+                tr("Enable extra shortcuts", "Включить доп. сочетания"),
+                MeetingPanelControl::EnableShortcuts,
+                accessibility,
+                cx,
+            ))))
+        .child(div().id("preparation-sources").flex().flex_col().flex_none().gap_3()
+            .children(choices.source_rows(view)))
+        .when(!prep.submitting, |body| body.child(setup_actions(&choices, view, cx)));
+
+    // The primary action stays in reach at the minimum panel size and when
+    // text size increases. The options share one scroll area with no nesting.
+    div()
+        .id("meeting-preparation")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_2()
+        .tab_group()
+        .on_key_down(crate::view::navigate_tab)
+        .when_some(prep.setup_focus.as_ref(), |element, focus| {
+            element.track_focus(focus)
         })
-        .child(setup_actions(&choices, view))
+        .child(
+            div()
+                .id("preparation-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .child(start_footer(prep, view, accessibility))
+}
+
+pub(super) fn start_status(prep: &Preparation, view: &PanelView) -> &'static str {
+    let tr = |en, ru| text(prep.choices.interface_language, en, ru);
+    if prep.submitting {
+        tr("Starting…", "Запуск…")
+    } else if !prep.selected_audio_available() {
+        if prep.choices.microphone == freely_mac_host::protocol::MeetingMicrophone::Off
+            && prep.choices.system_audio == freely_mac_host::protocol::MeetingSystemAudio::Off
+        {
+            tr(
+                "Choose a microphone or an app",
+                "Выберите микрофон или приложение",
+            )
+        } else {
+            tr(
+                "Refresh or change the audio source",
+                "Обновите список или смените источник",
+            )
+        }
+    } else if !view.speech_ready_for_start(prep) {
+        tr("Check speech settings", "Проверьте настройки речи")
+    } else if !view.answers_ready_for_start(prep) {
+        tr(
+            "Review AI or choose transcription only",
+            "Проверьте ИИ или выберите только расшифровку",
+        )
+    } else if !view.can_request_start() {
+        tr("Review settings", "Проверьте настройки")
+    } else if prep.transcription_only || !view.has_answer_connection() {
+        tr("Transcription only", "Только расшифровка")
+    } else {
+        tr("Ready to start", "Всё готово")
+    }
+}
+
+pub(super) fn start_footer(
+    prep: &Preparation,
+    view: &PanelView,
+    accessibility: Option<&AccessibilityFrame>,
+) -> Div {
+    let status = start_status(prep, view);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .p_1()
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(rgb(colors().muted))
+                .when_some(accessibility, |row, frame| {
+                    row.child(frame.marker(
+                        Target::PreparationStatus,
+                        status.into(),
+                        Some(status.into()),
+                    ))
+                })
+                .child(status),
+        )
+        .child(start_button(prep, view, accessibility))
 }
 
 fn connection_summary(body: Stateful<Div>, view: &PanelView, prep: &Preparation) -> Stateful<Div> {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
+    let show_answer = !prep.transcription_only && !view.answer_access_denied();
     body.when(
         !prep.transcription_only && view.answer_settings_require_reload(),
         |body| {
@@ -110,6 +206,17 @@ fn connection_summary(body: Stateful<Div>, view: &PanelView, prep: &Preparation)
                 "Hide and reopen Freely to confirm the saved answer connection before starting.",
                 "Скройте и снова откройте Freely, чтобы подтвердить подключение перед встречей.",
             )))
+        },
+    )
+    .when(
+        !prep.transcription_only && view.answer_access_denied(),
+        |body| {
+            body.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(colors().danger))
+                    .child(super::reconnect_guidance(language)),
+            )
         },
     )
     .child(
@@ -135,13 +242,15 @@ fn connection_summary(body: Stateful<Div>, view: &PanelView, prep: &Preparation)
                         DesktopLocalSpeechModel::Parakeet => {
                             tr("Local Parakeet", "Локальный Parakeet").into()
                         }
-                        DesktopLocalSpeechModel::Whisper { model_id } => model_id.clone(),
+                        DesktopLocalSpeechModel::Whisper { model_id } => {
+                            freely_desktop::onboarding::whisper_name(model_id).into()
+                        }
                     }
                 };
                 format!("{} · {selected}", tr("Speech", "Распознавание"))
             }),
     )
-    .when(!prep.transcription_only, |body| {
+    .when(show_answer, |body| {
         body.when_some(
             view.local_answers
                 .as_ref()
@@ -200,10 +309,8 @@ fn connection_summary(body: Stateful<Div>, view: &PanelView, prep: &Preparation)
     })
 }
 
-fn setup_actions(choices: &ChoiceList<'_, '_>, view: &PanelView) -> Div {
+fn setup_actions(choices: &ChoiceList<'_>, view: &PanelView, cx: &Context<PanelView>) -> Div {
     let prep = choices.prep;
-    let accessibility = choices.accessibility;
-    let cx = choices.cx;
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
     div()
@@ -212,12 +319,6 @@ fn setup_actions(choices: &ChoiceList<'_, '_>, view: &PanelView) -> Div {
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(choices.button(
-            "refresh-sources",
-            tr("Refresh sources", "Обновить источники"),
-            Choice::Refresh,
-        ))
-        .child(div().flex_1())
         .when(!prep.submitting, |actions| {
             actions.child(cloud_speech_ui::control(
                 "open-cloud-speech",
@@ -297,41 +398,5 @@ fn setup_actions(choices: &ChoiceList<'_, '_>, view: &PanelView) -> Div {
                 false,
                 GrokBuildSettingsAction::Open,
             ))
-        })
-        .when(
-            prep.submitting && !view.cloud_speech.awaiting_consent(),
-            |actions| {
-                actions.child(
-                    option(
-                        "cancel-prepared-meeting",
-                        tr("Cancel start", "Отменить запуск"),
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, _| {
-                        let _ = view.send.send(Message::Action(ShellAction::End));
-                    })),
-                )
-            },
-        )
-        .child(if view.can_request_start() {
-            let label = tr("Start meeting", "Начать встречу");
-            option("start-prepared-meeting", label, true)
-                .on_click(cx.listener(|view, _, _, _| {
-                    let _ = view.send.send(Message::RequestStartPrepared);
-                }))
-                .relative()
-                .when_some(accessibility, |button, accessibility| {
-                    button.child(accessibility.start_marker(label))
-                })
-        } else {
-            let label = if prep.submitting {
-                tr("Starting…", "Запуск…")
-            } else {
-                tr("Start meeting", "Начать встречу")
-            };
-            option("start-prepared-meeting", label, false)
-                .text_color(rgb(colors().muted))
-                .cursor_default()
-                .tab_stop(false)
         })
 }

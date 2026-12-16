@@ -29,6 +29,7 @@ impl Meeting<'_> {
         let ui = self.ui;
         match command {
             SessionCommand::Initialize(_) => {}
+            SessionCommand::ToggleShortcutStatus(status) => ui.set_toggle(status),
             SessionCommand::End => return Ok(ControlFlow::Break(())),
             SessionCommand::RevokeCloudSpeech => {
                 coordinator.revoke_cloud_speech();

@@ -86,6 +86,13 @@ impl SessionStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub status: SessionStatus,
+    /// The selected answer route needs attention after the session ends.
+    /// No provider response, key or account identifier crosses this boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_access_denied: bool,
+    /// Opaque route fingerprint for an authentication failure during startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_speech_route: Option<[u8; 32]>,
     #[serde(default)]
     pub transcription_only: bool,
     #[serde(default)]

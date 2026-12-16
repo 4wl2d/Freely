@@ -10,7 +10,7 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) "freely-candidate-binding-$([gui
 function New-Candidate {
     param([string]$Directory, [string]$Payload, [string]$Architecture = 'x64')
 
-    $name = "Freely-1.0.0-windows-$Architecture"
+    $name = "Freely-1.1.0-windows-$Architecture"
     [void][IO.Directory]::CreateDirectory($Directory)
     $msi = Join-Path $Directory "$name.msi"
     [IO.File]::WriteAllText($msi, $Payload)
@@ -114,7 +114,7 @@ function Write-FixtureProvenance {
 function Test-ReceiptAndProvenance {
     param($Fixture)
 
-    $name = "Freely-1.0.0-windows-$($Fixture.Architecture)"
+    $name = "Freely-1.1.0-windows-$($Fixture.Architecture)"
     $files = @{ Directory = $Fixture.Directory; Architecture = $Fixture.Architecture.ToUpperInvariant() }
     $candidate = Read-FreelyPackage @files -ExpectedMsiSha256 $Fixture.MsiHash `
         -ExpectedComponentInventorySha256 $Fixture.InventoryHash
@@ -184,7 +184,7 @@ try {
 
     $upgrade = $signed.Clone()
     $upgrade.PreviousMsi = Join-Path $fixture 'unused-prior.msi'
-    $upgrade.PreviousVersion = '0.9.0'
+    $upgrade.PreviousVersion = '1.0.0'
     $upgrade.PreviousMsiSha256 = '2' * 64
     $upgrade.PreviousExeSha256 = '3' * 64
     $upgrade.PreviousSigningCertificateThumbprint = $signer

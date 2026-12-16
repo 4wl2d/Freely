@@ -43,7 +43,7 @@ impl PanelRuntime {
         let previous = self.session_running(cx)?;
         let started = running && !previous;
         let ended = !running && previous;
-        if started && self.close_settings(cx)? {
+        if started && self.close_settings(cx)? && !self.hidden {
             self.panel.show()?;
         }
         let (revoke, close_plans, language, expired) =
@@ -98,10 +98,18 @@ impl PanelRuntime {
             let compact = self.window.read_with(cx, |view, _| view.compact_meeting)?;
             self.panel
                 .set_editor_visible(!self.desktop || (running && !compact));
-            self.status_item =
-                (!running).then(|| status_item(self.mtm, self.send.clone(), language));
+            self.status_item = (!running).then(|| {
+                status_item(
+                    self.mtm,
+                    self.send.clone(),
+                    language,
+                    self.hidden,
+                    self.toggle_shortcut,
+                    None,
+                )
+            });
         }
-        if self.desktop && ended && self.retire_meeting_settings(cx)? {
+        if self.desktop && ended && self.retire_meeting_settings(cx)? && !self.hidden {
             self.panel.show()?;
         }
         Ok(())
@@ -167,7 +175,7 @@ impl PanelRuntime {
             ShellAction::RetryAnswer { generation } => self.window.read_with(cx, |view, _| {
                 view.can_retry_answer(AnswerRetry::Text(*generation))
             })?,
-            ShellAction::Hide | ShellAction::End => return self.publish_hide_or_end(cx, action),
+            ShellAction::End => return self.publish_end(cx),
             _ => true,
         };
         if allowed {

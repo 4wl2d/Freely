@@ -1,5 +1,5 @@
 //! The compact meeting strip keeps audio status and recovery controls visible.
-use super::audio::{audio_activity, meeting_status, meeting_timer};
+use super::audio::{audio_activity, audio_recovery, meeting_status, meeting_timer};
 use super::{panel_surface, PanelView};
 use crate::appearance::colors;
 use crate::native::meeting_accessibility::{
@@ -8,14 +8,24 @@ use crate::native::meeting_accessibility::{
 use crate::native::COMPACT_DRAG_HEIGHT;
 use crate::view::text;
 use freely_mac_host::protocol::MeetingAudioAction;
-use gpui::{div, prelude::*, px, rgb, Context, Div};
+use gpui::{div, prelude::*, rgb, Context, Div};
 
 impl PanelView {
     pub(super) fn render_compact_meeting(&self, cx: &Context<Self>) -> Div {
         let language = self.settings_language();
         let tr = |english, russian| text(language, english, russian);
         let accessibility = self.accessibility.clone().map(AccessibilityFrame::new);
-        let status = meeting_status(&self.session, language);
+        let status = if audio_recovery(&self.session, language).is_some() {
+            tr("Expand to retry audio", "Разверните для настройки звука").into()
+        } else if self.waiting_for_call() {
+            tr(
+                "No call audio · Expand for help",
+                "Нет звука встречи · Разверните",
+            )
+            .into()
+        } else {
+            meeting_status(&self.session, language)
+        };
         let timer = meeting_timer(self.session.elapsed_seconds);
         let microphone = format!(
             "{} · {}",
@@ -142,23 +152,7 @@ impl PanelView {
                     ),
             );
         panel_surface()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .h(px(COMPACT_DRAG_HEIGHT))
-                    .items_center()
-                    .justify_center()
-                    .when(!self.position_locked, |strip| {
-                        strip.child(
-                            div()
-                                .w(px(30.0))
-                                .h(px(3.0))
-                                .rounded_full()
-                                .bg(rgb(colors().muted)),
-                        )
-                    }),
-            )
+            .child(self.drag_grip(COMPACT_DRAG_HEIGHT))
             .child(strip)
     }
 }

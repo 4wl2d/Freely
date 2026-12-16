@@ -305,6 +305,7 @@ async fn reject_handshake(listener: TcpListener, response: String) {
 async fn connection_probe_upgrades_with_the_chosen_configuration_and_closes_without_payload() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let recognizer = fixture_recognizer(listener.local_addr().unwrap());
+    crate::test_support::deny_upgrade(&listener, recognizer.verify_connection()).await;
     let server = async {
         let mut socket = accept_listen(listener).await;
         assert!(matches!(

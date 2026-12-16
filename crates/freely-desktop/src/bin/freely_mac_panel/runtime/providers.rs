@@ -46,9 +46,10 @@ impl PanelRuntime {
             if matches!(action, LocalAnswerAction::Open) && !view.can_open_setup_editor() {
                 return None;
             }
+            let expected = view.answer_route_selection();
             let language = view.settings_language();
             let local = view.local_answers.as_mut()?;
-            local.action(action, &self.panel, language, self.send.clone())
+            local.action(action, expected, &self.panel, language, self.send.clone())
         })
     }
 
@@ -74,9 +75,10 @@ impl PanelRuntime {
             if matches!(action, ApiAnswerAction::Open) && !view.can_open_setup_editor() {
                 return None;
             }
+            let expected = view.answer_route_selection();
             let language = view.settings_language();
             let api = view.api_answers.as_mut()?;
-            api.action(action, &self.panel, language, self.send.clone())
+            api.action(action, expected, &self.panel, language, self.send.clone())
         })
     }
 
@@ -326,7 +328,18 @@ impl PanelRuntime {
                 .received(request_id, event, self.panel.window.isVisible())
             {
                 ChatGptSettingsReceived::Ignored => return None,
-                ChatGptSettingsReceived::OpenBrowser(url) => cx.open_url(url.as_str()),
+                ChatGptSettingsReceived::OpenBrowser(url) => {
+                    use objc2_app_kit::NSWorkspace;
+                    use objc2_foundation::{NSString, NSURL};
+                    // GPUI's open_url discards the result. Close the one-shot
+                    // listener immediately if the OS cannot open a browser.
+                    if !NSURL::URLWithString(&NSString::from_str(url.as_str()))
+                        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+                    {
+                        cx.notify();
+                        return view.chatgpt_settings.browser_unavailable(request_id);
+                    }
+                }
                 ChatGptSettingsReceived::Selected {
                     retired_custom_answer,
                 } => {
@@ -369,9 +382,13 @@ impl PanelRuntime {
         if !self.desktop || running {
             return Ok(());
         }
-        self.window.update(cx, |view, _, cx| {
+        let continuation = self.window.update(cx, |view, _, cx| {
             match view.grok_build_settings.received(request_id, event) {
-                GrokBuildSettingsReceived::Ignored => return,
+                GrokBuildSettingsReceived::Ignored => return None,
+                GrokBuildSettingsReceived::Send(event) => {
+                    cx.notify();
+                    return Some(*event);
+                }
                 GrokBuildSettingsReceived::Updated => {}
                 GrokBuildSettingsReceived::Selected {
                     retired_api_answer,
@@ -395,7 +412,9 @@ impl PanelRuntime {
                 }
             }
             cx.notify();
+            None
         })?;
+        publish_if_some(continuation)?;
         Ok(())
     }
 }

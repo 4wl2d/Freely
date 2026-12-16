@@ -333,6 +333,74 @@ async fn explicit_probe_submits_only_generated_silence_to_the_exact_route() {
 }
 
 #[tokio::test]
+async fn file_probes_report_rejected_credentials_and_can_be_rechecked() {
+    let listener = listener().await;
+    let mut groq =
+        ChunkedSpeechRecognizer::groq(GROQ_MODEL.into(), Some(LANGUAGE.into()), KEY).unwrap();
+    groq.endpoint_override =
+        Some(Url::parse(&endpoint(&listener, "/openai/v1/audio/transcriptions")).unwrap());
+    for (recognizer, path, model, format, key) in [
+        (
+            groq,
+            "/openai/v1/audio/transcriptions",
+            GROQ_MODEL,
+            "verbose_json",
+            Some(KEY),
+        ),
+        (
+            compatible(&listener, Some(KEY)),
+            "/v1/audio/transcriptions",
+            COMPATIBLE_MODEL,
+            "json",
+            Some(KEY),
+        ),
+        (
+            compatible(&listener, None),
+            "/v1/audio/transcriptions",
+            COMPATIBLE_MODEL,
+            "json",
+            None,
+        ),
+    ] {
+        for (status, body, expected) in [
+            (401, KEY, Err(CloudSpeechError::Authentication)),
+            (403, KEY, Err(CloudSpeechError::Authentication)),
+            (429, KEY, Err(CloudSpeechError::RateLimited)),
+            (
+                200,
+                r#"{"error":{"type":"authentication_error"}}"#,
+                Err(CloudSpeechError::Authentication),
+            ),
+            (200, r#"{}"#, Err(CloudSpeechError::Protocol)),
+            (
+                200,
+                r#"{"text":"","error":{"code":"invalid_api_key"}}"#,
+                Err(CloudSpeechError::Authentication),
+            ),
+            (
+                200,
+                r#"{"text":"","error":{"code":"unknown"}}"#,
+                Err(CloudSpeechError::Rejected),
+            ),
+            (200, r#"{"text":""}"#, Ok(())),
+        ] {
+            let server = async {
+                let exchange = Exchange::accept(&listener).await;
+                let pcm = exchange.wav(path, model, format, key);
+                assert!(pcm.iter().all(|sample| *sample == 0));
+                exchange
+                    .reply(status, "Content-Type: application/json\r\n", body)
+                    .await;
+            };
+            let (result, ()) =
+                within(async { tokio::join!(recognizer.verify_with_synthetic_audio(), server) })
+                    .await;
+            assert_eq!(result, expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn compatible_uploads_only_a_completed_utterance_and_uses_its_capture_window() {
     let listener = listener().await;
     let recognizer = compatible(&listener, Some(KEY));
@@ -479,6 +547,38 @@ async fn azure_validates_credentials_without_uploading_audio() {
     let (result, ()) =
         within(async { tokio::join!(recognizer.verify_azure_fast_credentials(), server) }).await;
     assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
+async fn azure_rejects_a_denied_or_missing_token_and_can_verify_again_without_audio() {
+    let listener = listener().await;
+    let recognizer = azure(&listener);
+    for (status, body, expected) in [
+        (403, "denied", Err(CloudSpeechError::Authentication)),
+        (200, "", Err(CloudSpeechError::Protocol)),
+        (
+            200,
+            "<html>login required</html>",
+            Err(CloudSpeechError::Protocol),
+        ),
+        (
+            200,
+            r#"{"error":"access_denied"}"#,
+            Err(CloudSpeechError::Protocol),
+        ),
+        (200, "fixture-issued-token", Ok(())),
+    ] {
+        let server = async {
+            let exchange = Exchange::accept(&listener).await;
+            assert_eq!(exchange.headers["ocp-apim-subscription-key"], KEY);
+            assert!(exchange.body.is_empty());
+            exchange.reply(status, "", body).await;
+        };
+        let (result, ()) =
+            within(async { tokio::join!(recognizer.verify_azure_fast_credentials(), server) })
+                .await;
+        assert_eq!(result, expected);
+    }
 }
 
 #[tokio::test]

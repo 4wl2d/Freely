@@ -101,6 +101,12 @@ impl PlanParent {
     }
 }
 
+/// Preflight in the settings role before requesting credentials or spending
+/// plan usage. The meeting owner still authenticates its private channels.
+pub fn settings_can_use_plan() -> bool {
+    PlanParent::verify_host().is_ok()
+}
+
 /// Verify the still-owned child before sending Init or using its receipts.
 /// The host must retain its Child handle without reaping it during this check.
 pub fn verify_plan_owner_child(child_pid: u32) -> io::Result<()> {

@@ -3,7 +3,8 @@ use freely_desktop::chatgpt_plan::{
     DesktopChatGptSignInAttempt, DesktopChatGptSignInChoice, PresentedRegistration,
 };
 use freely_llm::{
-    macos_keychain::KeychainInteraction, ChatGptPlanSignOut, ChatGptPlanVault, MacChatGptPlanVault,
+    macos_keychain::KeychainInteraction, macos_plan_admission::settings_can_use_plan,
+    ChatGptPlanSignOut, ChatGptPlanVault, MacChatGptPlanVault,
 };
 use freely_mac_host::local::{application_directory, DESKTOP_RELEASE};
 use freely_mac_host::protocol::{
@@ -39,13 +40,24 @@ impl From<DesktopChatGptPlanError> for Failure {
                 Auth::PlanApprovalRequired => WireFailure::ApprovalRequired,
                 Auth::Connection => WireFailure::Connection,
                 Auth::CallbackUnavailable => WireFailure::CallbackUnavailable,
+                Auth::Denied => WireFailure::Denied,
+                Auth::ClientRejected => WireFailure::ClientRejected,
+                Auth::TimedOut => WireFailure::TimedOut,
+                Auth::InvalidIdentity => WireFailure::InvalidIdentity,
                 _ => WireFailure::Other(error.to_string()),
             },
             Error::SignInRequired => WireFailure::SignInRequired,
             Error::Stored(State::ReauthorizationRequired) => WireFailure::ReauthorizationRequired,
+            Error::Stored(State::SignOutPending) => WireFailure::SignOutPending,
             Error::Vault(_) | Error::Stored(State::Vault) => WireFailure::Vault,
             Error::SelectionChanged => WireFailure::SelectionChanged,
             Error::Provider(Plan::RateLimited { .. }) => WireFailure::RateLimited,
+            Error::Provider(Plan::Unauthorized { .. }) => WireFailure::AccessDenied,
+            Error::Provider(Plan::ModelUnavailable) => WireFailure::ModelUnavailable,
+            Error::Provider(Plan::Network | Plan::Unavailable { .. } | Plan::TimedOut) => {
+                WireFailure::Connection
+            }
+            Error::VerificationFailed => WireFailure::VerificationFailed,
             _ => WireFailure::Other(error.to_string()),
         })
     }
@@ -148,6 +160,16 @@ async fn serve(
             Input::Command(command) => command,
             Input::Invalid => return report_invalid(output),
         };
+        // Keep cleanup available, even when this copy cannot admit the
+        // protected meeting owner. Never spend a sample on an unusable route.
+        if !matches!(
+            command,
+            Command::Inspect | Command::CancelPending | Command::Disconnect { .. }
+        ) && !settings_can_use_plan()
+        {
+            report_failure(output, Failure(WireFailure::SignedBuildRequired))?;
+            continue;
+        }
         let signing_in = matches!(
             &command,
             Command::BeginNewAccount | Command::ResumePending | Command::Reauthorize { .. }
@@ -287,9 +309,14 @@ async fn execute(
             let choice = DesktopChatGptSignInChoice::ExistingAccount(parse_account(&account_id)?);
             return Ok(Reply::SignIn(Box::new(owner.begin(choice).await?)));
         }
-        Command::Profile { account_id } => profile(owner, parse_account(&account_id)?)?,
+        Command::Profile { account_id } => {
+            let account = parse_account(&account_id)?;
+            owner.check_account_grant(account).await?;
+            profile(owner, account)?
+        }
         Command::ApprovePlanUse { account_id } => {
             let account = parse_account(&account_id)?;
+            owner.check_account_grant(account).await?;
             owner.approve_plan_use(account)?;
             profile(owner, account)?
         }
@@ -384,6 +411,7 @@ fn inspect(
     Ok(Event::State {
         account_ids,
         registration_pending: presented.is_some(),
+        signed_build_required: !settings_can_use_plan(),
         selected: settings
             .chatgpt_answer
             .map(|answer| ChatGptSettingsSelection {

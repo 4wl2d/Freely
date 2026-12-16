@@ -17,6 +17,17 @@ impl Host {
         match event {
             SessionEvent::Snapshot(mut snapshot) => {
                 session.awaiting_settings = false;
+                // The coordinator clears the meeting contents on stop. Retain
+                // its last access result until the owner can return to setup.
+                if matches!(
+                    snapshot.status,
+                    SessionStatus::Stopped | SessionStatus::Stopping | SessionStatus::Failed
+                ) {
+                    snapshot.answer_access_denied |= self.session_snapshot.answer_access_denied;
+                    snapshot.rejected_speech_route = snapshot
+                        .rejected_speech_route
+                        .or(self.session_snapshot.rejected_speech_route);
+                }
                 if let Some(error) = session.plan_failure {
                     snapshot.status = SessionStatus::Failed;
                     snapshot.error = Some(error.into());
@@ -28,6 +39,13 @@ impl Host {
                 }
                 if snapshot.capture_ready && !session.ending() {
                     if let Some(request_id) = session.start_request.take() {
+                        if let Some(store) = self.desktop_settings.as_ref() {
+                            if let Err(error) = crate::host::settings::confirm_first_capture(store)
+                            {
+                                self.error =
+                                    Some(format!("Could not save setup completion: {error}"));
+                            }
+                        }
                         self.panel_snapshot.transcription_only = false;
                         self.meeting_ready = Some(request_id);
                     }
@@ -59,7 +77,7 @@ impl Host {
                 if let Some(panel) = self
                     .panel
                     .as_mut()
-                    .filter(|panel| Some(panel.revision) == owner)
+                    .filter(|panel| Some(panel.launch_revision) == owner && !panel.is_closing())
                 {
                     panel.export_failure = Some(error);
                 }

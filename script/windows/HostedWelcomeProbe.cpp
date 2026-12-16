@@ -54,24 +54,23 @@ ComPtr<IUIAutomationInvokePattern> enabled_invoke(IUIAutomationElement* element)
 
 enum class Language { English, Russian };
 
-constexpr std::wstring_view russian_disclosure =
-    L"Добро пожаловать в Freely. После нажатия «Начать встречу» Freely захватывает звук "
-    L"с выбранного микрофона и из выбранного приложения. При локальной расшифровке звук "
-    L"остаётся на компьютере. Для облачной расшифровки нужно отдельное согласие на отправку "
-    L"звука. Выбранный ИИ получает контекст разговора для ответов по запросу и для автоматических "
-    L"подсказок, если они включены.";
-
 bool matches_disclosure(std::wstring_view label, Language language) {
     if (language == Language::Russian) {
-        return label == russian_disclosure;
+        return label.find(L"Добро пожаловать в Freely.") == 0
+            && label.find(L"Ответы ИИ можно подключить по желанию.") != std::wstring_view::npos
+            && label.find(L"звук остаётся на компьютере.") != std::wstring_view::npos
+            && label.find(L"Для облачной нужно ваше согласие.") != std::wstring_view::npos
+            && label.find(L"Шаг 1 / 5") != std::wstring_view::npos;
     }
     return label.find(L"Welcome to Freely.") == 0
+        && label.find(L"AI answers are optional.") != std::wstring_view::npos
         && label.find(L"Local transcription keeps audio on this PC.") != std::wstring_view::npos
-        && label.find(L"Cloud transcription") != std::wstring_view::npos;
+        && label.find(L"Cloud transcription needs your approval.") != std::wstring_view::npos
+        && label.find(L"Step 1 / 5") != std::wstring_view::npos;
 }
 
 struct WelcomeInspection {
-    // Bits represent missing or ambiguous disclosure, local, connect and language controls.
+    // The provider choice belongs to the later answers step.
     int missing = 15;
     ComPtr<IUIAutomationInvokePattern> language_switch;
 };
@@ -90,12 +89,12 @@ WelcomeInspection inspect_welcome(IUIAutomation2* automation, IUIAutomationCondi
     }
 
     int introductions = 0;
-    int local_buttons = 0;
+    int audio_buttons = 0;
     int connect_buttons = 0;
     int language_buttons = 0;
     WelcomeInspection inspection;
     const bool russian = language == Language::Russian;
-    const std::wstring_view local = russian ? L"Начать с локальной расшифровки" : L"Start with local transcription";
+    const std::wstring_view audio = russian ? L"Настроить звук" : L"Set up audio";
     const std::wstring_view connect = russian ? L"Подключить ИИ" : L"Connect AI";
     const std::wstring_view switch_label = russian ? L"English" : L"Русский";
     for (int index = 0; index < length; ++index) {
@@ -113,9 +112,9 @@ WelcomeInspection inspect_welcome(IUIAutomation2* automation, IUIAutomationCondi
             if (type == UIA_TextControlTypeId && matches_disclosure(label, language)) {
                 ++introductions;
             } else if (type == UIA_ButtonControlTypeId) {
-                if (label == local && enabled_invoke(element.Get())) {
-                    ++local_buttons;
-                } else if (label == connect && enabled_invoke(element.Get())) {
+                if (label == audio && enabled_invoke(element.Get())) {
+                    ++audio_buttons;
+                } else if (label == connect) {
                     ++connect_buttons;
                 } else if (label == switch_label) {
                     int button_owner = 0;
@@ -131,8 +130,8 @@ WelcomeInspection inspect_welcome(IUIAutomation2* automation, IUIAutomationCondi
         }
         SysFreeString(name);
     }
-    inspection.missing = (introductions == 1 ? 0 : 1) | (local_buttons == 1 ? 0 : 2)
-        | (connect_buttons == 1 ? 0 : 4) | (language_buttons == 1 ? 0 : 8);
+    inspection.missing = (introductions == 1 ? 0 : 1) | (audio_buttons == 1 ? 0 : 2)
+        | (connect_buttons == 0 ? 0 : 4) | (language_buttons == 1 ? 0 : 8);
     return inspection;
 }
 
@@ -206,7 +205,22 @@ struct ActionTarget {
 
 ActionTarget action_target(std::wstring_view action) {
     if (action == L"commit-welcome") {
-        return {L"Start with local transcription", UIA_ButtonControlTypeId, true};
+        return {L"Set up audio", UIA_ButtonControlTypeId, true, -1, 12};
+    }
+    if (action == L"guide-audio") {
+        return {L"Set up speech", UIA_ButtonControlTypeId, true, -1, 12};
+    }
+    if (action == L"guide-speech") {
+        return {L"Continue", UIA_ButtonControlTypeId, true, -1, 12};
+    }
+    if (action == L"observe-optional-ai") {
+        return {L"Connect AI", UIA_ButtonControlTypeId, false, -1, 12};
+    }
+    if (action == L"guide-transcription") {
+        return {L"Transcription only", UIA_ButtonControlTypeId, true, -1, 12};
+    }
+    if (action == L"observe-ready") {
+        return {L"Start meeting", UIA_ButtonControlTypeId, false, -1, 12};
     }
     if (action == L"start-meeting") {
         return {L"Start meeting", UIA_ButtonControlTypeId, true, -32};
@@ -353,7 +367,7 @@ int probe_action(HWND window, DWORD pid, HANDLE process, ActionTarget target) {
                         return 10;
                     }
                     if (!target.invoke) {
-                        return 0;
+                        return target.type != UIA_ButtonControlTypeId || enabled_invoke(element.Get()) ? 0 : 11;
                     }
                     if (auto invoke = enabled_invoke(element.Get())) {
                         if (!active_panel()) {

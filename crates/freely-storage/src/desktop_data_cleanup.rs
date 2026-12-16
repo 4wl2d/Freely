@@ -9,8 +9,8 @@ mod macos;
 mod tests;
 
 use crate::desktop_settings::{
-    SETTINGS_FILE, SETTINGS_STAGING_FILE, WINDOWS_PANEL_POSITION_FILE,
-    WINDOWS_PANEL_POSITION_STAGING,
+    SETTINGS_FILE, SETTINGS_STAGING_FILE, WINDOWS_EXPANDED_POSITION_FILE,
+    WINDOWS_EXPANDED_POSITION_STAGING, WINDOWS_PANEL_POSITION_FILE, WINDOWS_PANEL_POSITION_STAGING,
 };
 use crate::PreferencesError;
 use filesystem::CleanupRoot;
@@ -40,6 +40,8 @@ const ROOT_FILES: &[&str] = &[
     "display-share-control-v1",
     WINDOWS_PANEL_POSITION_FILE,
     WINDOWS_PANEL_POSITION_STAGING,
+    WINDOWS_EXPANDED_POSITION_FILE,
+    WINDOWS_EXPANDED_POSITION_STAGING,
 ];
 
 /// Checks the Desktop path before the caller acquires the platform owner lease.

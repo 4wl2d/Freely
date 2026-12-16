@@ -18,8 +18,9 @@ Create a new Desktop profile through `DesktopSettings::default()`.
 Desktop stores `settings.json` under
 `~/Library/Application Support/Freely/Desktop/` on macOS and
 `%LOCALAPPDATA%\Freely\Desktop\` on Windows. Each platform keeps downloaded
-models separate from the app binary. Windows saves compact panel coordinates
-separately so moving the panel does not invalidate a meeting's settings revision.
+models separate from the app binary. Windows saves compact and expanded panel
+coordinates in separate files so moving the panel keeps the meeting's settings
+revision intact.
 The earlier macOS preview's `Freely/preferences.json` and its credential
 namespace stay separate.
 
@@ -74,7 +75,41 @@ change alone need not create a different key. [The per-meeting grant](../crates/
 binds the reviewed sources and recipient to one start request. A previously
 rendered button must never approve a later request.
 
+## Position the panel
+
+On macOS, drag the top grip, title, status or empty part of the header.
+During first setup, a locked panel offers **Unlock position** beside **Hide**
+on every step. The lock stays in effect until you choose to unlock it.
+On Windows, drag the title bar. The panel snaps to the usable edges, either centerline and
+a row above center. Keep dragging to release a guide, or hold **Option**
+on macOS or **Alt** on Windows while dragging for precise placement.
+After setup, open Actions with **Command+K** or **Ctrl+K** and choose **Lock position**
+or **Unlock position**. The compact and expanded panels remember their
+positions independently across Hide, restore and relaunch.
+
+The [shared guides](../crates/freely-desktop/src/panel_snap.rs) use the space
+left after subtracting the panel size from the work area. The upper guide is
+one quarter of the way down that space. The [Mac panel](../crates/freely-desktop/src/bin/freely_mac_panel/placement/drag.rs)
+tracks the initial grab point and the [Windows panel](../crates/freely-desktop/src/windows_app/compact_position.rs)
+adjusts the native move rectangle. Both constrain the final frame to the
+available work area when the user releases it.
+
 ## Shortcuts
+
+On macOS the resident host registers `⌘\` (Command–backslash) with
+[Carbon](../crates/freely-mac-host/src/bin/freely_mac_host/host/quartz/carbon.rs)
+on its main thread. This uses the physical backslash key (42) and Command (1).
+It works without Accessibility permission, even with another app in front.
+A held key toggles once. The optional Quartz shortcuts still need their
+own permission. Full-display sharing suspends the toggle until an explicit Show.
+
+Freely 1.1.0 replaces the saved Control–Option–Space default on first launch.
+It keeps custom assignments, unbound actions and a previous opt-out.
+If another Freely action already uses the new default, that action keeps
+its binding and the menu reports a conflict. If another app owns the shortcut,
+Freely retries every ten seconds. Both the idle and meeting menus show
+the current binding and availability. You can always use **Show Freely**
+or **Hide Freely** during ordinary use.
 
 The [saved shortcut types](../crates/freely-storage/src/shortcuts.rs) represent
 physical keys and modifier masks. Registration lives in the

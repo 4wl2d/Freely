@@ -24,7 +24,8 @@ For an end-to-end example without a microphone, follow
    and [meeting startup](../crates/freely-mac-host/src/bin/freely_mac_host/host/session/start.rs)
    have different lifetimes.
 3. [The panel](../crates/freely-desktop/src/bin/freely_mac_panel/main.rs)
-   waits for Show before opening GPUI. [PanelView](../crates/freely-desktop/src/bin/freely_mac_panel/view.rs)
+   opens GPUI on the first Show. Subsequent Show requests restore the
+   existing window. [PanelView](../crates/freely-desktop/src/bin/freely_mac_panel/view.rs)
    renders the panel and Settings from one entity. [The dispatcher](../crates/freely-desktop/src/bin/freely_mac_panel/runtime/dispatch.rs)
    handles host messages, user commands and worker results in order.
    AppKit owns native text composition, focus and accessibility.
@@ -178,7 +179,15 @@ cargo test --locked -p freely-app --test coordinator_tests quick_actions_require
   reviewed pixels once. Automatic approval permits fresh captures of that
   scope. The upload checks the revision again. Presentation to other people
   and sending an image to a model have separate controls.
-- **Hide and End have different effects.** Hide keeps a running meeting alive.
+- **Hide and End have different effects.** Ordinary Mac Hide orders out
+  the windows and keeps the running meeting, editor, model work and menu
+  owner alive. The panel owns the menu during setup and the session helper
+  owns it during meetings. A visibility revision rejects stale UI actions.
+  The helper's launch revision continues to identify writes and login jobs.
+  Hiding retires the current screen-context grant. A fresh Show never
+  silently restores that approval. The full-display privacy lock still
+  waits for panel exit and session confirmation. Quit explicitly shuts down
+  the helpers even when the panel was already hidden.
   End stops new work, revokes capture and requests, then waits for owned
   workers to finish. A retiring UI may still have a
   [durable settings write](../crates/freely-desktop/src/pending_settings.rs).

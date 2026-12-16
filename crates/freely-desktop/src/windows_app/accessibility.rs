@@ -302,8 +302,8 @@ pub(super) enum Choice {
 impl Choice {
     fn allowed(&self, previous: &Scope, current: &Scope) -> bool {
         match (self, previous, current) {
-            (Self::Audio(_), Scope::Setup(old), Scope::Setup(new)) => {
-                old == new && new.allows_audio_choices()
+            (Self::Audio(action), Scope::Setup(old), Scope::Setup(new)) => {
+                old == new && new.allows_audio_choice(action)
             }
             (Self::Screen(_) | Self::Presentation(_), Scope::Meeting(old), Scope::Meeting(new)) => {
                 old.identity == new.identity

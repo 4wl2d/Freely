@@ -17,6 +17,31 @@ pub fn same_credential(left: &CloudSpeechSettings, right: &CloudSpeechSettings) 
     left.provider == right.provider && credential_account(left) == credential_account(right)
 }
 
+/// A replacement receives a fresh vault ID. Only send a saved key for a new
+/// verification to the same provider, region, project, full URL and auth mode.
+pub fn can_reuse_credential(saved: &CloudSpeechSettings, candidate: &CloudSpeechSettings) -> bool {
+    candidate.requires_credential()
+        && saved.provider == candidate.provider
+        && saved.region == candidate.region
+        && saved.google_project == candidate.google_project
+        && saved.compatible_endpoint == candidate.compatible_endpoint
+}
+
+/// A failed check of a different model, endpoint or freshly typed key says
+/// nothing about the source that was previously selected for meetings.
+pub fn rechecks_saved_route(
+    saved: &CloudSpeechSettings,
+    candidate: &CloudSpeechSettings,
+    entered_new_key: bool,
+) -> bool {
+    if entered_new_key {
+        return false;
+    }
+    let mut reviewed = candidate.clone();
+    reviewed.credential_id = saved.credential_id;
+    reviewed == *saved
+}
+
 pub(super) fn credential_account(settings: &CloudSpeechSettings) -> String {
     let id = settings.credential_id;
     if let Some(endpoint) = &settings.compatible_endpoint {

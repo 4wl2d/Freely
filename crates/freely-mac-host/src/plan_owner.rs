@@ -29,12 +29,39 @@ pub enum Command {
     Begin { lease: [u8; 16], revision: [u8; 32] },
 }
 
+/// No credential, provider response text or account profile crosses this pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingFailure {
+    Reconnect,
+    Vault,
+    RateLimited,
+    Unavailable,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "receipt", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Receipt {
-    HeadlessReady { lease: [u8; 16] },
-    Prepared { lease: [u8; 16], revision: [u8; 32] },
-    Begun { lease: [u8; 16], revision: [u8; 32] },
-    InferenceDrained { lease: [u8; 16] },
-    AuthSettled { lease: [u8; 16] },
+    HeadlessReady {
+        lease: [u8; 16],
+    },
+    BindingFailed {
+        lease: [u8; 16],
+        revision: [u8; 32],
+        reason: BindingFailure,
+    },
+    Prepared {
+        lease: [u8; 16],
+        revision: [u8; 32],
+    },
+    Begun {
+        lease: [u8; 16],
+        revision: [u8; 32],
+    },
+    InferenceDrained {
+        lease: [u8; 16],
+    },
+    AuthSettled {
+        lease: [u8; 16],
+    },
 }

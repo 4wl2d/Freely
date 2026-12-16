@@ -84,6 +84,7 @@ fn request_signs_the_pinned_aws_host_and_exposes_only_unsigned_endpoint() {
 async fn verification_performs_a_signed_handshake_and_sends_no_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
+    crate::test_support::deny_upgrade(&listener, fixture(address).verify_connection()).await;
     let server = tokio::spawn(async move {
         let mut ws = accept(listener).await;
         assert!(matches!(

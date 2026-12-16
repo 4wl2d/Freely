@@ -153,10 +153,17 @@ fn saving_panel_position_preserves_linked_paths_and_staged_user_data() {
     for name in [
         "windows-panel-position-v1.json",
         ".windows-panel-position-v1.tmp",
+        "windows-expanded-position-v1.json",
+        ".windows-expanded-position-v1.tmp",
     ] {
         let path = root.path().join(name);
         symlink(&other, &path).unwrap();
-        assert!(store.save_windows_panel_position(position).is_err());
+        let result = if name.contains("expanded") {
+            store.save_windows_expanded_position(position)
+        } else {
+            store.save_windows_panel_position(position)
+        };
+        assert!(result.is_err());
         assert!(path.is_symlink());
         assert_eq!(fs::read(&other).unwrap(), b"preserve");
         fs::remove_file(path).unwrap();

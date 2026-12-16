@@ -1,7 +1,87 @@
 use super::*;
+use crate::test_support::{rpc::Exchange, within, Fixture};
+use freely_core::{SourceEpoch, TranscriptEvent};
 use futures_util::StreamExt;
 use prost::Message;
 use std::sync::atomic::AtomicBool;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn speechkit_grpc_rechecks_credentials_without_audio_then_transcribes_on_a_new_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let voice = |key: &str| {
+        let mut voice = YandexSpeechKitRecognizer::new(
+            YandexSpeechKitRegion::Kazakhstan,
+            "general",
+            "ru-RU",
+            key,
+        )
+        .unwrap();
+        voice.endpoint_override = Some(listener.local_addr().unwrap());
+        voice
+    };
+    for (key, status, expected) in [
+        (
+            "expired",
+            tonic::Code::Unauthenticated,
+            Err(CloudSpeechError::Authentication),
+        ),
+        (
+            "forbidden",
+            tonic::Code::PermissionDenied,
+            Err(CloudSpeechError::Authentication),
+        ),
+        ("replacement", tonic::Code::Ok, Ok(())),
+    ] {
+        let client = voice(key);
+        let options = client.session_options();
+        let probe = tokio::spawn(async move { client.verify_connection().await });
+        let mut call = within(Exchange::accept(
+            &listener,
+            wire::RECOGNIZE_STREAMING,
+            &format!("Api-Key {key}"),
+            None,
+            options,
+            None,
+        ))
+        .await;
+        call.finish(status);
+        assert_eq!(within(probe).await.unwrap(), expected);
+    }
+
+    let client = voice("replacement");
+    let options = client.session_options();
+    let mut session = Fixture::start(client, SourceEpoch::new(1));
+    session.offer_100ms(0.125, 0.0);
+    let mut call = within(Exchange::accept(
+        &listener,
+        wire::RECOGNIZE_STREAMING,
+        "Api-Key replacement",
+        None,
+        options,
+        Some(StreamingRequest::audio([0, 16].repeat(1600))),
+    ))
+    .await;
+    call.send(StreamingResponse {
+        audio_cursors: Some(wire::AudioCursors {
+            received_data_ms: 100,
+            final_time_ms: 100,
+            final_index: 1,
+            ..Default::default()
+        }),
+        event: Some(Event::Final(wire::AlternativeUpdate {
+            alternatives: vec![wire::Alternative {
+                text: "Привет".into(),
+                end_time_ms: 100,
+                ..Default::default()
+            }],
+        })),
+    });
+    assert!(
+        matches!(within(session.events.recv()).await, Some(TranscriptEvent::Finalize(text)) if text.text == "Привет")
+    );
+    session.stop().await;
+}
 
 #[test]
 fn pins_exact_model_and_region_with_sensitive_service_account_authorization() {

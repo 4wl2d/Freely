@@ -101,7 +101,7 @@ impl Host {
             ShellAction::Hide => self.hide_explicitly(),
             ShellAction::Toggle => {
                 if self.desired_visible {
-                    self.hide();
+                    self.hide_explicitly();
                 } else {
                     self.show(false);
                 }
@@ -152,7 +152,7 @@ impl Host {
                 self.set_hotkeys(true);
                 self.session_snapshot.error = self.error.clone().or_else(|| {
                     (!self.hotkeys.tap_status().enabled).then(|| {
-                        "Allow Freely in macOS Accessibility, then enable shortcuts again.".into()
+                        "For additional global shortcuts, allow Freely in macOS Accessibility and try again.".into()
                     })
                 });
                 self.session_changed = true;
@@ -196,8 +196,7 @@ impl Host {
             && !session.ending()
             && self.shell.display_share() == DisplayShare::Inactive
             && self.desired_visible
-            && panel.visible
-            && !panel.is_closing()
+            && panel.presented()
             && self.revision == panel.revision)
             .then(|| (panel.revision, session.process.pid()))
     }
@@ -221,14 +220,17 @@ impl Host {
             self.hidden_idle_attempt = None;
             self.revision += 1;
             self.desired_visible = true;
+            if let Some(panel) = &mut self.panel {
+                panel.request_visibility(self.revision, true);
+            }
             self.passive = None;
             self.error = None;
         }
         true
     }
 
-    pub(super) fn hide(&mut self) {
-        if !self.desired_visible {
+    pub(super) fn retire_panel(&mut self) {
+        if !self.desired_visible && self.panel.as_ref().is_none_or(|panel| panel.is_closing()) {
             return;
         }
         self.hidden_idle_attempt = None;
@@ -241,17 +243,28 @@ impl Host {
     }
 
     fn hide_explicitly(&mut self) {
-        let ready_to_hide = DESKTOP_RELEASE
-            && self.desired_visible
-            && self.session.is_none()
+        if !self.desired_visible {
+            return;
+        }
+        if !DESKTOP_RELEASE {
+            self.retire_panel();
+            return;
+        }
+        let ready_to_hide = self.session.is_none()
             && self.pending_start.is_none()
             && self.shell.display_share() == DisplayShare::Inactive;
         let candidate = self
             .panel
             .as_ref()
-            .filter(|panel| ready_to_hide && panel.visible && !panel.is_closing())
+            .filter(|panel| ready_to_hide && panel.presented())
             .and_then(|panel| Some((panel.ended_session_pid?, panel.process.pid())));
-        self.hide();
+        self.hidden_idle_attempt = None;
+        self.revision += 1;
+        self.desired_visible = false;
+        self.panel_actions = Default::default();
+        if let Some(panel) = &mut self.panel {
+            panel.request_visibility(self.revision, false);
+        }
         if let Some((session_pid, panel_pid)) = candidate {
             self.hidden_idle_attempt = Some(HiddenIdleProof {
                 end_generation: self.hidden_idle_end_generation,

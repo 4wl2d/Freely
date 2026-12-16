@@ -67,16 +67,6 @@ pub struct HiddenIdleProof {
     pub acknowledged_monotonic_ns: Option<u64>,
 }
 
-impl HiddenIdleProof {
-    pub fn matches_panel_exit(&self, exit: &PanelExit) -> bool {
-        exit.revision == self.hide_revision
-            && exit.process.pid == self.panel_pid
-            && exit.process.code == Some(0)
-            && exit.acknowledged
-            && !exit.forced
-    }
-}
-
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct HostStatus {
     pub host_pid: u32,
@@ -105,6 +95,10 @@ pub struct HostStatus {
     pub session_status: SessionStatus,
     pub session_error: Option<String>,
     pub transcript_segments: usize,
+    /// Meeting-relative start of the latest finalized line in the current
+    /// excerpt. The retained segment count can stay flat as old lines expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_final_start_seconds: Option<u64>,
     pub audio_seconds: f64,
     pub generation_status: String,
     pub passive: Option<PassiveFocusReport>,

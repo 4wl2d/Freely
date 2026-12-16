@@ -55,6 +55,13 @@ fn saved_connection(card: Div, saved: &CloudSpeechSettings, style: Style, select
         })
 }
 
+fn reconnect_hint(style: Style) -> &'static str {
+    style.t(
+        "The saved speech connection needs attention. Verify it again or choose local transcription.",
+        "Проверьте сохранённое подключение для расшифровки заново или выберите локальное распознавание.",
+    )
+}
+
 pub(super) fn render_speech_preferences(
     desktop: &Desktop,
     accessibility: Option<&AccessibilityFrame>,
@@ -65,6 +72,9 @@ pub(super) fn render_speech_preferences(
         .card()
         .when_some(desktop.settings.cloud_speech.as_ref(), |card, saved| {
             saved_connection(card, saved, style, false)
+        })
+        .when(desktop.speech_rejected(), |card| {
+            card.child(style.choice_label(accessibility, reconnect_hint(style)))
         })
         .child(style.choice_control(
             cx,
@@ -121,6 +131,10 @@ pub(super) fn render_speech_setup(
                 ))
             })
         })
+        .when(
+            desktop.speech_rejected() && editor.error.is_none(),
+            |card| card.child(style.muted(reconnect_hint(style))),
+        )
         .when_some(editor.error.as_ref(), |card, error| {
             card.child(style.muted(error.clone()))
         });
@@ -249,7 +263,10 @@ fn review_connection(
     .child(format!(
         "{} · {}",
         style.t("Speech language", "Язык речи"),
-        review.speech_language()
+        review
+            .speech_language()
+            .as_deref()
+            .unwrap_or_else(|| style.t("Provider default", "По умолчанию у провайдера"))
     ))
     .child(render_chunked_details(&review.details, style))
     .child(style.muted(disclosure))
@@ -410,13 +427,14 @@ fn credentials(
     let regional = CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&editor.provider);
     let chunked = editor.provider.is_chunked();
     let compatible = editor.provider == CloudSpeechProvider::OpenAiCompatibleTranscription;
-    let reused_aws_credentials = editor
-        .saved_aws_scope(desktop.settings.cloud_speech.as_ref())
-        .is_some();
+    let entered = editor.key.read(cx).has_secret();
+    let matching_saved =
+        !entered && editor.saved_key_matches_scope(desktop.settings.cloud_speech.as_ref(), cx);
+    let can_reuse = editor.allow_saved_key && matching_saved;
     let show_key =
         !compatible || editor.authentication == Some(CompatibleSpeechAuthentication::ApiKey);
     let credential_ready = if show_key {
-        editor.key.read(cx).has_secret() || reused_aws_credentials
+        entered || can_reuse
     } else {
         editor.authentication == Some(CompatibleSpeechAuthentication::NoAuth)
     };
@@ -441,11 +459,27 @@ fn credentials(
             card.child(style.muted(speech_credential_label(editor.provider, style)))
                 .child(editor.key.clone())
         })
-        .when(reused_aws_credentials, |card| {
+        .when(can_reuse, |card| {
             card.child(style.muted(style.t(
-                "Leave this field empty to reuse the saved credentials for this region.",
-                "Оставьте поле пустым, чтобы использовать сохранённые данные для этого региона.",
+                "Leave this field empty to verify the saved credentials for this connection.",
+                "Оставьте поле пустым, чтобы проверить сохранённые данные для этого подключения.",
             )))
+        })
+        .when(show_key && !entered && !editor.allow_saved_key, |card| {
+            card.child(style.muted(style.t(
+                "The previous entry was cleared. Re-enter your credentials to try again.",
+                "Поле очищено. Для повторной проверки заново введите данные.",
+            )))
+            .when(matching_saved, |card| {
+                let field = editor.key.entity_id();
+                card.child(style.control(
+                    cx,
+                    "use-saved-speech-key",
+                    style.t("Use saved credentials", "Использовать сохранённые данные"),
+                    false,
+                    move |view, cx| view.use_saved_speech_key(field, cx),
+                ))
+            })
         })
         .when(aws, |card| card.child(style.muted(billing)))
         .when(
@@ -473,7 +507,7 @@ fn credentials(
         )
 }
 
-fn speech_provider_label(provider: CloudSpeechProvider, style: Style) -> &'static str {
+pub(super) fn speech_provider_label(provider: CloudSpeechProvider, style: Style) -> &'static str {
     match provider {
         CloudSpeechProvider::GoogleCloudSpeech => "Google Cloud Speech-to-Text V2",
         CloudSpeechProvider::YandexSpeechKit => "Yandex SpeechKit v3",
@@ -502,10 +536,7 @@ fn speech_credential_label(provider: CloudSpeechProvider, style: Style) -> &'sta
             "API key of a service account with the ai.speechkit-stt.user role in the selected Yandex Cloud region.",
             "Ключ API сервисного аккаунта с ролью ai.speechkit-stt.user в выбранном регионе Yandex Cloud.",
         ),
-        _ => style.t(
-            "API key · Enter a new key to verify and save",
-            "Ключ API · Для проверки и сохранения введите новый ключ",
-        ),
+        _ => style.t("API key", "Ключ API"),
     }
 }
 

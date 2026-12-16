@@ -196,6 +196,7 @@ impl Frame {
             MeetingPanelControl::Collapse => Target::MeetingCollapse,
             MeetingPanelControl::Expand => Target::MeetingExpand,
             MeetingPanelControl::End => Target::MeetingEnd,
+            MeetingPanelControl::UnlockPosition => Target::UnlockPosition,
             MeetingPanelControl::Hide => Target::MeetingHide,
             MeetingPanelControl::SharingPrivacy => Target::MeetingSharingPrivacy,
             MeetingPanelControl::NextAnswerLanguage => Target::MeetingNextAnswerLanguage,

@@ -83,10 +83,15 @@ impl SetupWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let guide = self.primary_window(window)
+            && self
+                .active_guide()
+                .is_some_and(|page| page.step == super::Step::Speech);
+        let settings = self
+            .settings_for_window(window)
+            .is_some_and(|settings| settings.section == settings_window::Section::Audio);
         if !self.settings_accepts_control(window)
-            || !self
-                .settings_for_window(window)
-                .is_some_and(|settings| settings.section == settings_window::Section::Audio)
+            || !(guide || settings)
             || !self.settings_chrome_visible()
             || self
                 .display_share

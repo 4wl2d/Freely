@@ -33,11 +33,8 @@ impl CustomProbeScope {
             .transpose()
     }
 
-    fn connection(&self) -> Result<CustomAnswerConnection, String> {
-        let key = self
-            .fresh_key()
-            .map_err(|error| error.to_string())?
-            .map(Zeroizing::new);
+    fn connection(&self) -> Result<CustomAnswerConnection, DesktopCustomAnswerError> {
+        let key = self.fresh_key()?.map(Zeroizing::new);
         let connection = if let Some(key) = key.as_ref() {
             CustomAnswerConnection::with_api_key(&self.endpoint, key)
         } else {
@@ -46,11 +43,21 @@ impl CustomProbeScope {
                 desktop_custom_answer_credential_store(&self.endpoint),
             )
         };
-        connection.map_err(|error| error.to_string())
+        Ok(connection?)
     }
 }
 
 impl AnswerSetup {
+    pub(super) fn testing_saved_custom(&self, settings: &DesktopSettings) -> bool {
+        self.custom_scope.as_ref().is_some_and(|scope| {
+            scope.fresh_key.is_none()
+                && settings
+                    .custom_answer
+                    .as_ref()
+                    .is_some_and(|saved| saved.endpoint == scope.endpoint)
+        })
+    }
+
     pub(in crate::windows_app) fn canonical_custom_base(&self, cx: &App) -> Option<String> {
         CustomAnswerEndpoint::new(self.address.read(cx).value(), CustomAnswerAuth::None)
             .ok()
@@ -79,6 +86,7 @@ impl AnswerSetup {
         cx: &App,
     ) -> bool {
         self.custom_auth == Some(CustomAuthChoice::ApiKey)
+            && self.allow_saved_key
             && saved_key_scope(settings, self.address.read(cx).value()).is_some()
     }
 
@@ -99,6 +107,7 @@ impl AnswerSetup {
         let (endpoint, fresh_key) = match (authentication, key) {
             (CustomAuthChoice::NoAuth, None) => (canonical, None),
             (CustomAuthChoice::ApiKey, Some(key)) => {
+                self.allow_saved_key = false;
                 let endpoint = CustomAnswerEndpoint::new(
                     &canonical.base_url,
                     CustomAnswerAuth::new_api_key(),
@@ -123,6 +132,7 @@ impl AnswerSetup {
                     );
                     (scope.endpoint.clone(), scope.fresh_key.clone())
                 } else {
+                    anyhow::ensure!(self.allow_saved_key, "Enter a new key for this server.");
                     let saved = saved_key_scope(&expected, address)
                         .context("Enter the API key for this exact custom server.")?;
                     (saved, None)
@@ -220,11 +230,8 @@ impl SetupWindow {
             None,
             async move {
                 let connection = scope.connection()?;
-                let models = connection
-                    .models()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok::<_, String>(ResultValue::Models(models))
+                let models = connection.models().await?;
+                Ok::<_, DesktopCustomAnswerError>(ResultValue::Models(models))
             },
             cx,
         );
@@ -244,6 +251,7 @@ impl SetupWindow {
                     .is_some_and(|models| models.iter().any(|item| item == model))
         }) {
             editor.custom_model = Some(model.to_owned());
+            editor.revision = editor.revision.wrapping_add(1);
             editor.error = None;
             cx.notify();
         }
@@ -256,6 +264,7 @@ impl SetupWindow {
             .filter(|editor| editor.probing().is_none())
         {
             editor.custom_model = None;
+            editor.revision = editor.revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -303,17 +312,22 @@ impl SetupWindow {
         };
         editor.start_probe(
             &desktop.runtime,
-            Probe::Model,
+            Probe::Model {
+                selected: desktop
+                    .settings
+                    .custom_answer
+                    .as_ref()
+                    .is_some_and(|saved| saved.model == model),
+            },
             Some(address),
             None,
             async move {
                 let store = DesktopSettingsStore::new(directory);
-                let key = scope.fresh_key().map_err(|error| error.to_string())?;
+                let key = scope.fresh_key()?;
                 let proof =
                     verify_custom_answer(&store, &scope.expected, &scope.endpoint, &model, key)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                Ok::<_, String>(ResultValue::CustomVerified(Box::new(proof)))
+                        .await?;
+                Ok::<_, DesktopCustomAnswerError>(ResultValue::CustomVerified(Box::new(proof)))
             },
             cx,
         );
@@ -346,7 +360,10 @@ fn finish_custom_change(
     match result {
         Ok(change) => {
             desktop.settings = change.settings;
+            desktop.confirm_answers();
             editor.clear();
+            editor.allow_saved_key = true;
+            editor.confirmed = desktop.settings.custom_answer.is_some();
             editor.cleanup_error = retire_displaced_credentials(
                 &desktop.settings_store,
                 change.retired_api,

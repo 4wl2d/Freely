@@ -14,7 +14,7 @@ use freely_mac_host::local::{PanelExit, DESKTOP_RELEASE};
 use freely_mac_host::protocol::{
     ChatGptSettingsEvent, DiagnosticsReply, DisplayShareRecovery, GrokBuildSettingsEvent,
     HintShortcutState, MeetingContextSettings, PanelCommand, PanelLaunch, PanelSnapshot,
-    PresentationReply, Route, ScreenContextReply, TranscriptExportError,
+    PresentationReply, Route, ScreenContextReply, ToggleShortcutState, TranscriptExportError,
 };
 use freely_storage::DesktopSettings;
 use replies::SettingsReplies;
@@ -28,6 +28,12 @@ struct ClosingPanel {
     revision: u64,
     shutdown: Shutdown,
     acknowledged: bool,
+}
+
+struct VisibilityChange {
+    visible: bool,
+    sent: bool,
+    startup_deadline: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,13 +50,19 @@ pub(super) struct DisplayShareRecoveryCheck {
 
 pub(super) struct Panel {
     pub(super) process: Helper<PanelCommand>,
+    // Pending writes still belong to this helper after a visibility change.
+    pub(super) launch_revision: u64,
     pub(super) revision: u64,
-    startup_until: Instant,
+    // The last Shown receipt stays valid for in-flight stop actions until
+    // the ordered panel pipe delivers Hidden or a newer Shown.
+    last_shown: Option<u64>,
+    transition: Option<VisibilityChange>,
     pub(super) visible: bool,
     pub(super) reveal_primary: bool,
     // Only the panel that was present at a clean End can certify its Hide.
     pub(super) ended_session_pid: Option<u32>,
     hint_shortcut_sent: Option<HintShortcutState>,
+    toggle_shortcut_sent: Option<ToggleShortcutState>,
     pub(super) replies: SettingsReplies,
     display_share_failed: bool,
     pub(super) recovery_check: Option<DisplayShareRecoveryCheck>,
@@ -78,12 +90,19 @@ impl Panel {
     ) -> Self {
         Self {
             process,
+            launch_revision: revision,
+            last_shown: None,
             revision,
-            startup_until: Instant::now() + STARTUP_TIMEOUT,
+            transition: Some(VisibilityChange {
+                visible: true,
+                sent: true,
+                startup_deadline: Some(Instant::now() + STARTUP_TIMEOUT),
+            }),
             visible: false,
             reveal_primary: false,
             ended_session_pid: None,
             hint_shortcut_sent: hint_shortcut,
+            toggle_shortcut_sent: None,
             replies: SettingsReplies::default(),
             display_share_failed: false,
             recovery_check: None,
@@ -108,8 +127,52 @@ impl Panel {
         self.closing.is_some()
     }
 
+    pub(super) fn presented(&self) -> bool {
+        self.visible && self.transition.is_none() && !self.is_closing()
+    }
+
+    pub(super) fn request_visibility(&mut self, revision: u64, visible: bool) {
+        if self.is_closing() {
+            return;
+        }
+        self.revision = revision;
+        self.reveal_primary = false;
+        self.recovery_check = None;
+        self.recovery_status_sent = None;
+        self.display_share_failed = false;
+        self.ended_session_pid = None;
+        self.screen_request = None;
+        self.screen_reply = None;
+        self.screen_invalidation = None;
+        self.presentation_request = None;
+        self.presentation_reply = None;
+        self.transition = Some(VisibilityChange {
+            visible,
+            sent: false,
+            // Backpressure or a slow AppKit sheet must not turn Hide into
+            // Quit. Only a cold launch or explicit shutdown has a deadline.
+            startup_deadline: None,
+        });
+    }
+
+    fn acknowledge(&mut self, revision: u64, visible: bool) -> bool {
+        if revision != self.revision
+            || !self
+                .transition
+                .as_ref()
+                .is_some_and(|change| change.sent && change.visible == visible)
+        {
+            return false;
+        }
+        self.transition = None;
+        self.visible = visible;
+        self.last_shown = visible.then_some(revision);
+        true
+    }
+
     pub(super) fn close(&mut self, revision: u64) {
         self.ended_session_pid = None;
+        self.transition = None;
         self.reveal_primary = false;
         self.closing.get_or_insert_with(|| ClosingPanel {
             revision,
@@ -121,8 +184,10 @@ impl Panel {
     pub(super) fn deadline(&self) -> Option<Instant> {
         match &self.closing {
             Some(closing) => closing.shutdown.deadline(),
-            None if !self.visible => Some(self.startup_until),
-            _ => None,
+            None => self
+                .transition
+                .as_ref()
+                .and_then(|change| change.startup_deadline),
         }
     }
 }
@@ -134,14 +199,14 @@ impl Host {
                 .session
                 .as_ref()
                 .is_some_and(|session| session.awaiting_settings);
-        if let Some((revision, result)) = self
+        if let Some((launch_revision, result)) = self
             .panel_writes
             .flush(self.desktop_settings.as_ref(), starting)
         {
             if let Some(panel) = self
                 .panel
                 .as_mut()
-                .filter(|panel| panel.revision == revision)
+                .filter(|panel| panel.launch_revision == launch_revision)
             {
                 panel.replies.position_lock = Some(result);
             }
@@ -152,15 +217,35 @@ impl Host {
         if self.desired_visible && self.panel.is_none() {
             if let Err(error) = self.launch_panel() {
                 self.error = Some(format!("Freely panel launch: {error}"));
-                self.hide();
+                self.retire_panel();
             }
         }
         let now = Instant::now();
-        if self.panel.as_ref().is_some_and(|panel| {
-            panel.closing.is_none() && !panel.visible && now >= panel.startup_until
-        }) {
-            self.error = Some("Freely panel did not become visible".into());
-            self.hide();
+        if let Some(change) = self
+            .panel
+            .as_ref()
+            .and_then(|panel| panel.transition.as_ref())
+        {
+            if change.startup_deadline.is_some_and(|until| now >= until) {
+                self.error = Some("Freely panel did not confirm its visibility".into());
+                self.retire_panel();
+            } else if !change.sent {
+                // Coalesce requests while the bounded writer is full. A delayed
+                // receipt from an older revision cannot win a rapid toggle.
+                let command = if change.visible {
+                    PanelCommand::Show(Box::new(self.initial_panel_state()))
+                } else {
+                    PanelCommand::Hide {
+                        revision: self.revision,
+                    }
+                };
+                if let Some(panel) = &mut self.panel {
+                    let result = panel.process.try_send(command);
+                    if let Some(change) = &mut panel.transition {
+                        change.sent = result == Delivery::Queued;
+                    }
+                }
+            }
         }
         self.send_panel_commands();
     }
@@ -168,7 +253,7 @@ impl Host {
     fn panel_settings(&mut self) -> Option<DesktopSettings> {
         self.desktop_settings
             .as_ref()
-            .map(|store| match store.read_existing() {
+            .and_then(|store| match store.read_existing() {
                 Ok(settings) => {
                     self.hotkeys.replace_bindings(&desktop_shortcuts(
                         settings.preferences.shortcuts.clone(),
@@ -176,12 +261,17 @@ impl Host {
                     if self.connection_settings_unconfirmed {
                         self.connection_settings_unconfirmed = false;
                         self.session_snapshot.error = None;
+                        self.session_changed = true;
                     }
-                    settings
+                    Some(settings)
                 }
                 Err(error) => {
-                    self.session_snapshot.error = Some(error.to_string());
-                    DesktopSettings::default()
+                    if self.session.is_none() {
+                        self.session_snapshot.error = Some(error.to_string());
+                        self.connection_settings_unconfirmed = true;
+                        self.session_changed = true;
+                    }
+                    None
                 }
             })
     }
@@ -202,11 +292,13 @@ impl Host {
         else {
             return Ok(());
         };
-        let initial = self.initial_panel_state();
+        let mut initial = self.initial_panel_state();
+        initial.probe_passive = std::mem::take(&mut self.panel_actions.probe_passive);
         // Record ownership before writing so even a failed launch gets reaped.
         let panel = self
             .panel
             .insert(Panel::new(process, initial.revision, initial.hint_shortcut));
+        panel.toggle_shortcut_sent = initial.toggle_shortcut;
         match panel
             .process
             .try_send(PanelCommand::Show(Box::new(initial)))
@@ -234,23 +326,26 @@ impl Host {
         let profile = self.panel_settings();
         // Preview has no desktop settings. In particular, a missing preparation
         // field selects its fixture-driven startup path in the panel.
-        let desktop = profile.is_some();
+        let desktop = self.desktop_settings.is_some();
+        let settings_loaded = profile.is_some();
         let settings = profile.unwrap_or_default();
         let preferences = &settings.preferences;
         let placement = |expanded| last_panel_placement(&preferences.panel, expanded).cloned();
         PanelLaunch {
             revision: self.revision,
+            settings_loaded,
             snapshot,
             session: self.session_snapshot.clone(),
             session_running: self.session.is_some(),
             focus_question: false,
             hint_shortcut: DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status()),
+            toggle_shortcut: self.hotkeys.toggle_shortcut_status(),
             panel_opacity: desktop.then_some(preferences.overlay.opacity),
             text_size_percent: settings.appearance.text_size_percent,
             compact_placement: placement(false),
             expanded_placement: placement(true),
             position_locked: preferences.panel.position_locked,
-            probe_passive: std::mem::take(&mut self.panel_actions.probe_passive),
+            probe_passive: false,
             meeting_context: desktop.then(|| MeetingContextSettings::from_preferences(preferences)),
             preparation: desktop.then(|| meeting_preparation(&settings)),
             answer_language: desktop.then_some(settings.preferences.ai.answer_language),
@@ -287,16 +382,7 @@ impl Host {
                 .is_some_and(|closing| closing.shutdown.forced()),
             acknowledged: closing.is_some_and(|closing| closing.acknowledged),
         };
-        let revision = self.revision;
-        if let Some(proof) = self
-            .hidden_idle_attempt
-            .as_mut()
-            .filter(|proof| revision == proof.hide_revision && proof.matches_panel_exit(&exit))
-        {
-            // The host establishes concealment when the matching panel has
-            // acknowledged Hide and exited, independently of status polling.
-            proof.acknowledged_monotonic_ns = hide_acknowledgment_time();
-        }
+        self.hidden_idle_attempt = None;
         self.panel_exit = Some(exit);
         self.panel = None;
         Ok(())

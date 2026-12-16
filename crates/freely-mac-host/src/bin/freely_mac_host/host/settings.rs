@@ -14,32 +14,33 @@ mod tests;
 
 use super::{DisplayShare, Host};
 use appearance::{save_answer_language, save_panel_opacity, save_text_size, save_whisper_language};
-pub(super) use connections::ApiAnswerSelection;
-use connections::{save_api_answer, save_cloud_speech, save_local_answer, save_local_speech_model};
+use connections::{
+    publish_api_answer, publish_local_answer, save_cloud_speech, save_local_speech_model,
+};
 use freely_mac_host::local::DESKTOP_RELEASE;
+use freely_mac_host::protocol::{AnswerRouteSelection, ApiAnswerSelection};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, CustomAnswerSettingsRequest, HintShortcutError, LanguageSaveError,
     MeetingContextSave, MeetingContextSaveFailure, MeetingLanguage, PanelOpacityError,
     TextSizeError, WhisperLanguage,
 };
 use freely_storage::{
-    CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettingsStore, LocalAnswerSettings,
-    ShortcutChord,
+    DesktopLocalSpeechModel, DesktopSettingsStore, LocalAnswerSettings, ShortcutChord,
 };
-pub(super) use hint_shortcut::desktop_shortcuts;
 use hint_shortcut::save_hint_shortcut;
-pub(super) use meeting::{meeting_preparation, save_meeting_preparation};
+pub(super) use hint_shortcut::{desktop_shortcuts, load_desktop_shortcuts};
+pub(super) use meeting::{confirm_first_capture, meeting_preparation, save_meeting_preparation};
 pub(super) use placement::{last_panel_placement, PanelWrites};
 
 const CONNECTION_SETTINGS_UNAVAILABLE: &str =
     "Return to meeting preparation before changing the connection.";
-pub(super) const CONNECTION_SETTINGS_UNCONFIRMED: &str =
-    "Hide and reopen Freely to confirm the saved connection before starting.";
+pub(super) use freely_mac_host::protocol::CONNECTION_SETTINGS_UNCONFIRMED;
 
 impl Host {
-    pub(super) fn settings_panel_revision(&self) -> Option<u64> {
+    // An admitted plan operation belongs to the same running panel through
+    // ordinary Hide. Retirement, screen sharing and meeting startup revoke it.
+    pub(super) fn settings_panel_owner(&self) -> Option<u32> {
         if !DESKTOP_RELEASE
-            || !self.desired_visible
             || self.quitting
             || self.pending_start.is_some()
             || self.session.is_some()
@@ -49,8 +50,16 @@ impl Host {
         }
         self.panel
             .as_ref()
-            .filter(|panel| panel.visible && !panel.is_closing())
-            .map(|panel| panel.revision)
+            .filter(|panel| !panel.process.drained && !panel.is_closing())
+            .map(|panel| panel.process.pid())
+    }
+
+    pub(super) fn settings_panel_visible(&self) -> bool {
+        self.desired_visible
+            && self
+                .panel
+                .as_ref()
+                .is_some_and(|panel| panel.presented() && panel.revision == self.revision)
     }
 
     fn editable_desktop_settings(&self) -> Option<&DesktopSettingsStore> {
@@ -68,12 +77,23 @@ impl Host {
             .filter(|_| self.session.is_none())
     }
 
-    pub(super) fn set_local_answer(&mut self, connection: Option<LocalAnswerSettings>) {
-        let result = if let Some(store) = self.connection_settings_store() {
-            save_local_answer(store, connection).map_err(|error| error.to_string())
-        } else {
-            Err(CONNECTION_SETTINGS_UNAVAILABLE.into())
-        };
+    pub(super) fn set_local_answer(
+        &mut self,
+        expected: &AnswerRouteSelection,
+        connection: Option<LocalAnswerSettings>,
+    ) {
+        let result = self
+            .update_connection(|store| publish_local_answer(store, expected, connection))
+            .map_err(|error| match error {
+                ApiAnswerSettingsFailure::Rejected(message) => message,
+                ApiAnswerSettingsFailure::SelectionChanged
+                | ApiAnswerSettingsFailure::PublicationUnknown(_) => {
+                    CONNECTION_SETTINGS_UNCONFIRMED.into()
+                }
+            });
+        self.connection_settings_unconfirmed |= result
+            .as_ref()
+            .is_ok_and(|update| update.durability_warning);
         if let Some(panel) = &mut self.panel {
             panel.replies.local_answer = Some(result);
         }
@@ -99,8 +119,15 @@ impl Host {
         result
     }
 
-    pub(super) fn set_api_answer(&mut self, selection: ApiAnswerSelection) {
-        let result = self.update_connection(|store| save_api_answer(store, selection));
+    pub(super) fn set_api_answer(
+        &mut self,
+        expected: &AnswerRouteSelection,
+        selection: ApiAnswerSelection,
+    ) {
+        let result = self.update_connection(|store| publish_api_answer(store, expected, selection));
+        self.connection_settings_unconfirmed |= result
+            .as_ref()
+            .is_ok_and(|update| update.durability_warning);
         if let Some(panel) = &mut self.panel {
             panel.replies.api_answer = Some(result);
         }
@@ -119,8 +146,26 @@ impl Host {
         }
     }
 
-    pub(super) fn set_cloud_speech(&mut self, connection: Option<CloudSpeechSettings>) {
-        let result = self.update_connection(|store| save_cloud_speech(store, connection));
+    pub(super) fn set_cloud_speech(
+        &mut self,
+        request: freely_mac_host::protocol::CloudSpeechSettingsRequest,
+    ) {
+        let result = self.update_connection(|store| save_cloud_speech(store, request));
+        if let Ok(update) = &result {
+            self.connection_settings_unconfirmed |= update.durability_warning;
+            if !update.durability_warning
+                && self.session_snapshot.rejected_speech_route.take().is_some()
+            {
+                // Retire the startup warning after a verified reconnect or a
+                // switch to local speech. Keep independent termination errors.
+                if self.session_snapshot.status == freely_mac_host::protocol::SessionStatus::Stopped
+                    && !self.session_snapshot.answer_access_denied
+                {
+                    self.session_snapshot.error = None;
+                }
+                self.session_changed = true;
+            }
+        }
         if let Some(panel) = &mut self.panel {
             panel.replies.cloud_speech = Some(result);
         }

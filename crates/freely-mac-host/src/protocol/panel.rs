@@ -1,5 +1,5 @@
-//! First send Show with a complete launch state. Later commands update only
-//! the visible panel's state or settle changes submitted by that panel.
+//! Show opens or restores the owned panel. Hide orders it out without tearing
+//! down GPUI. Only Shutdown releases the window and exits the helper.
 
 use super::{
     AnswerEdit, AnswerGenerationId, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
@@ -9,8 +9,8 @@ use super::{
     LanguageSaveError, LocalAnswerSettingsUpdate, MeetingAudioAction, MeetingContextSave,
     MeetingContextSaveFailure, MeetingContextSettings, MeetingLanguage, MeetingPreparation,
     MeetingStart, MeetingStartId, PresentationReply, PresentationRequest, ScreenContextReply,
-    ScreenContextRequest, SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
-    WhisperLanguage,
+    ScreenContextRequest, SessionSnapshot, ShellAction, ToggleShortcutState, TranscriptExport,
+    TranscriptExportError, WhisperLanguage,
 };
 use freely_storage::{
     ApiAnswerSettings, ChatGptPlanAnswerSettings, CloudSpeechSettings, CustomAnswerSettings,
@@ -75,16 +75,21 @@ pub enum MeetingShortcut {
     Presentation,
 }
 
-/// This one-time payload is boxed so that small commands stay small in the queue.
+/// Boxed so small commands stay small in the queue, including during restore.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PanelLaunch {
     pub revision: u64,
+    /// An unreadable profile must never replace a retained choice with defaults.
+    #[serde(default)]
+    pub settings_loaded: bool,
     pub snapshot: PanelSnapshot,
     pub session: SessionSnapshot,
     pub session_running: bool,
     pub focus_question: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint_shortcut: Option<HintShortcutState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_shortcut: Option<ToggleShortcutState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_opacity: Option<f64>,
     #[serde(default = "default_text_size_percent")]
@@ -140,6 +145,9 @@ pub enum PanelCommand {
     Hide {
         revision: u64,
     },
+    Shutdown {
+        revision: u64,
+    },
     FocusQuestion,
     ShowAnswer,
     ConfirmEnd,
@@ -154,6 +162,7 @@ pub enum PanelCommand {
     CloudSpeechSettingsResult(Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure>),
     LocalSpeechModelResult(Result<DesktopLocalSpeechModel, ApiAnswerSettingsFailure>),
     HintShortcutStatus(HintShortcutState),
+    ToggleShortcutStatus(ToggleShortcutState),
     HintShortcutResult(Result<(), HintShortcutError>),
     PanelOpacityResult(Result<f64, PanelOpacityError>),
     PositionLockResult(Result<bool, ()>),
@@ -189,6 +198,7 @@ pub enum PanelCommand {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelEvent {
+    Quit,
     Shown {
         revision: u64,
     },
@@ -222,7 +232,9 @@ pub enum PanelEvent {
         start: MeetingStart,
         connection: CloudSpeechSettings,
     },
+    // Older panels may send this unscoped edit. Reply without applying it.
     SetCloudSpeechSettings(Option<CloudSpeechSettings>),
+    PublishCloudSpeech(Box<super::CloudSpeechSettingsRequest>),
     SetLocalSpeechModel(DesktopLocalSpeechModel),
     SetHintShortcut {
         expected: Option<ShortcutChord>,
@@ -264,6 +276,16 @@ pub enum PanelEvent {
         action: MeetingAudioAction,
         power_revision: u64,
     },
+    PublishLocalAnswer {
+        expected: Box<super::AnswerRouteSelection>,
+        connection: Option<LocalAnswerSettings>,
+    },
+    PublishApiAnswer {
+        expected: Box<super::AnswerRouteSelection>,
+        selection: super::ApiAnswerSelection,
+    },
+    // Legacy unscoped edits are decoded only to acknowledge rejection, so
+    // an older panel can safely retire a newly staged credential.
     SetLocalAnswerSettings(Option<LocalAnswerSettings>),
     SetApiAnswerSettings(Option<ApiAnswerSettings>),
     SetCustomAnswerSettings(CustomAnswerSettingsRequest),

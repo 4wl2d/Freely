@@ -19,6 +19,24 @@ pub enum ChatGptSettingsFailure {
     InvalidGrant,
     #[serde(rename = "Sign in to this ChatGPT registration again.")]
     ReauthorizationRequired,
+    #[serde(rename = "ChatGPT authorization was declined.")]
+    Denied,
+    #[serde(rename = "ChatGPT rejected the issued client registration.")]
+    ClientRejected,
+    #[serde(rename = "The ChatGPT sign-in operation timed out.")]
+    TimedOut,
+    #[serde(rename = "The ChatGPT identity could not be verified for the selected account.")]
+    InvalidIdentity,
+    #[serde(rename = "Finish signing out of this ChatGPT registration before connecting again.")]
+    SignOutPending,
+    #[serde(
+        rename = "ChatGPT denied the request. Check the selected account's plan permission and model."
+    )]
+    AccessDenied,
+    #[serde(rename = "Choose a model from this ChatGPT account's current catalog.")]
+    ModelUnavailable,
+    #[serde(rename = "The selected ChatGPT model did not complete a sample with visible text.")]
+    VerificationFailed,
     #[serde(rename = "This ChatGPT account did not grant plan usage to Freely.")]
     PermissionMissing,
     #[serde(rename = "Approve use of the selected ChatGPT plan in Freely.")]
@@ -41,6 +59,8 @@ pub enum ChatGptSettingsFailure {
     HostUnavailable,
     #[serde(rename = "ChatGPT settings require Freely Desktop.")]
     DesktopRequired,
+    #[serde(rename = "ChatGPT meetings require an installed Developer ID signed copy of Freely.")]
+    SignedBuildRequired,
     #[serde(rename = "Unable to configure protected ChatGPT credential storage.")]
     VaultInteraction,
     #[serde(rename = "Choose a valid ChatGPT account.")]
@@ -92,6 +112,8 @@ pub enum ChatGptSettingsEvent {
         account_ids: Vec<String>,
         registration_pending: bool,
         selected: Option<ChatGptSettingsSelection>,
+        #[serde(default)]
+        signed_build_required: bool,
     },
     BrowserAuthorization {
         url: String,
@@ -142,7 +164,7 @@ impl fmt::Debug for ChatGptSettingsEvent {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatGptSettingsSelection {
     pub account_id: String,
     pub model_slug: String,

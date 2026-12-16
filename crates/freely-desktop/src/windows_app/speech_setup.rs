@@ -9,7 +9,7 @@ use freely_desktop::cloud_speech::{
 };
 use freely_storage::{
     AudioPreferences, CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings,
-    CompatibleSpeechAuthentication, DesktopSettings,
+    CompatibleSpeechAuthentication, CompatibleSpeechEndpoint, DesktopSettings, InterfaceLanguage,
 };
 use gpui::{AppContext, Context, Entity, Subscription};
 use probe::SpeechProbe;
@@ -22,6 +22,7 @@ pub(super) struct SpeechSetup {
     pub(super) region: CloudSpeechRegion,
     pub(super) model: Entity<TextField>,
     pub(super) key: Entity<TextField>,
+    pub(super) allow_saved_key: bool,
     pub(super) speech_locale: Entity<TextField>,
     pub(super) google_project: Entity<TextField>,
     pub(super) endpoint: Entity<TextField>,
@@ -71,15 +72,31 @@ impl SpeechSetup {
         }
     }
 
-    pub(super) fn saved_aws_scope<'a>(
+    pub(super) fn saved_key_matches_scope(
         &self,
-        saved: Option<&'a CloudSpeechSettings>,
-    ) -> Option<&'a CloudSpeechSettings> {
-        saved.filter(|saved| {
-            self.provider == CloudSpeechProvider::AwsTranscribe
+        saved: Option<&CloudSpeechSettings>,
+        cx: &Context<SetupWindow>,
+    ) -> bool {
+        let Some(saved) = saved.filter(|saved| {
+            saved.requires_credential()
                 && saved.provider == self.provider
                 && saved.region == self.region
-        })
+        }) else {
+            return false;
+        };
+        if let Some(endpoint) = &saved.compatible_endpoint {
+            return self.authentication == Some(endpoint.authentication)
+                && CompatibleSpeechEndpoint::new(
+                    self.endpoint.read(cx).value(),
+                    endpoint.authentication,
+                )
+                .as_ref()
+                    == Some(endpoint);
+        }
+        saved
+            .google_project
+            .as_deref()
+            .is_none_or(|project| self.google_project.read(cx).value() == project)
     }
 }
 
@@ -92,6 +109,12 @@ enum Verification {
 }
 
 impl Verification {
+    fn cancel_review(&mut self) {
+        if matches!(self, Self::Review(_)) {
+            *self = Self::Editing;
+        }
+    }
+
     fn take_review(&mut self, expected: SpeechCheck) -> Option<SpeechProbe> {
         if !matches!(self, Self::Review(review) if review.check == expected) {
             return None;
@@ -130,8 +153,11 @@ impl ChunkedTestReview {
         self.check == SpeechCheck::AzureCredentials
     }
 
-    pub(super) fn speech_language(&self) -> &str {
-        exact_locale(&self.probe.settings).unwrap_or(&self.probe.speech_language)
+    pub(super) fn speech_language(&self) -> Option<String> {
+        freely_desktop::cloud_speech::recognition_language(
+            &self.probe.settings,
+            &self.probe.speech_language,
+        )
     }
 }
 
@@ -240,6 +266,7 @@ impl SetupWindow {
             region,
             model,
             key,
+            allow_saved_key: true,
             speech_locale,
             google_project,
             endpoint,
@@ -282,12 +309,7 @@ impl SetupWindow {
             .desktop
             .as_ref()
             .and_then(|desktop| desktop.settings.cloud_speech.as_ref())
-            .filter(|saved| {
-                (provider == CloudSpeechProvider::AwsTranscribe
-                    || provider.is_chunked()
-                    || CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&provider))
-                    && saved.provider == provider
-            });
+            .filter(|saved| saved.provider == provider);
         editor.provider = provider;
         editor.region = saved.map_or_else(
             || {
@@ -349,10 +371,7 @@ impl SetupWindow {
         else {
             return;
         };
-        if editor.region != region
-            && (editor.provider == CloudSpeechProvider::AwsTranscribe
-                || CloudSpeechProvider::REGIONAL_PROVIDERS.contains(&editor.provider))
-        {
+        if editor.region != region {
             editor
                 .key
                 .update(cx, |field, cx| field.set(String::new(), cx));
@@ -378,6 +397,28 @@ impl SetupWindow {
         editor.error = None;
         editor.key.update(cx, |key, cx| key.set(String::new(), cx));
         cx.notify();
+    }
+
+    pub(super) fn use_saved_speech_key(&mut self, field: gpui::EntityId, cx: &mut Context<Self>) {
+        if self.display_ui_hidden() {
+            return;
+        }
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.is_idle()) else {
+            return;
+        };
+        let Some(editor) = self.speech_setup.as_mut().filter(|editor| editor.editing()) else {
+            return;
+        };
+        if editor.key.entity_id() == field
+            && !editor.key.read(cx).has_secret()
+            && editor.saved_key_matches_scope(desktop.settings.cloud_speech.as_ref(), cx)
+        {
+            // Re-enable only the explicit saved-key option. A separate action
+            // still owns verification and any approval to send test audio.
+            editor.allow_saved_key = true;
+            editor.error = None;
+            cx.notify();
+        }
     }
 
     pub(super) fn verify_speech_setup(&mut self, cx: &mut Context<Self>) {
@@ -412,12 +453,8 @@ impl SetupWindow {
     }
 
     pub(super) fn cancel_chunked_test(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self
-            .speech_setup
-            .as_mut()
-            .filter(|editor| editor.review().is_some())
-        {
-            editor.verification = Verification::Editing;
+        if let Some(editor) = self.speech_setup.as_mut() {
+            editor.verification.cancel_review();
             cx.notify();
         }
     }
@@ -467,6 +504,8 @@ impl SetupWindow {
         }
         editor.error = None;
         let expected = probe.settings.clone();
+        let checked_saved_route = probe.checked_saved_route().cloned();
+        let language = desktop.settings.interface_language;
         let job = desktop.runtime.spawn(probe.verify(check));
         let token = Arc::new(());
         editor.verification = Verification::Checking(SpeechJob {
@@ -475,12 +514,24 @@ impl SetupWindow {
             check,
         });
         cx.spawn(async move |this, cx| {
+            let mut rejected = None;
             let result = match job.await {
-                Ok(result) => result.map_err(|error| error.to_string()),
+                Ok(result) => result.map_err(|error| {
+                    if error != freely_stt::CloudSpeechError::Authentication {
+                        return error.to_string();
+                    }
+                    rejected = checked_saved_route;
+                    match (expected.requires_credential(), language) {
+                        (false, InterfaceLanguage::English) => "The server denied access without credentials. Check the URL or select API key and verify again.",
+                        (false, InterfaceLanguage::Russian) => "Сервер отклонил запрос без авторизации. Проверьте адрес или выберите ключ API и повторите проверку.",
+                        (true, InterfaceLanguage::English) => "Could not authenticate. Check the credentials, region and account permissions, then verify again.",
+                        (true, InterfaceLanguage::Russian) => "Ошибка авторизации. Проверьте данные, регион и права аккаунта, затем повторите проверку.",
+                    }.to_owned()
+                }),
                 Err(_) => Err("Speech connection verification was interrupted.".into()),
             };
             let _ = this.update(cx, |this, cx| {
-                this.complete_probe(&token, &expected, check, result, cx);
+                this.complete_probe(&token, &expected, check, result, rejected, cx);
             });
         })
         .detach();
@@ -493,6 +544,7 @@ impl SetupWindow {
         expected: &CloudSpeechSettings,
         check: SpeechCheck,
         result: Result<SpeechProbe, String>,
+        rejected: Option<CloudSpeechSettings>,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -521,6 +573,9 @@ impl SetupWindow {
         let verified = match result {
             Ok(verified) => verified,
             Err(error) => {
+                if rejected.is_some() && rejected == desktop.settings.cloud_speech {
+                    desktop.rejected_speech = rejected;
+                }
                 editor.error = Some(error);
                 return;
             }
@@ -532,6 +587,7 @@ impl SetupWindow {
         }
         match verified.publish(&desktop.settings_store, &mut desktop.settings) {
             Ok(cleanup_error) => {
+                desktop.rejected_speech = None;
                 desktop.error = cleanup_error.map(|_| {
                     "The saved speech connection changed. The previous key could not be removed.".into()
                 });
@@ -558,6 +614,7 @@ impl SetupWindow {
             cloud_speech_credential_store,
         ) {
             Ok(cleanup_error) => {
+                desktop.rejected_speech = None;
                 desktop.error = cleanup_error.map(|_| {
                     "Local speech is selected. The previous speech API key could not be removed.".into()
                 });

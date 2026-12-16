@@ -21,6 +21,14 @@ pub(crate) struct NextWhisperLanguage {
 }
 
 impl NextWhisperLanguage {
+    pub(crate) fn recover(&mut self, draft: &mut Option<String>, saved: Option<&str>) {
+        if self.error == Some(LanguageSaveError::ReloadRequired) {
+            *draft = saved.map(str::to_owned);
+            self.revision = self.revision.wrapping_add(1);
+            self.error = None;
+        }
+    }
+
     pub(super) fn is_saving(&self) -> bool {
         self.pending.is_some()
     }

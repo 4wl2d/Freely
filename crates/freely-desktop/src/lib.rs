@@ -10,13 +10,16 @@
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod connections;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use connections::{chatgpt_plan, cloud_speech, custom_answer, grok_build, local_speech};
+pub use connections::{
+    answer_check, chatgpt_plan, cloud_speech, custom_answer, grok_build, local_speech,
+};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod ui;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub use ui::{
-    action_menu, answer_actions, answer_preferences, audio_actions, profiles, quick_actions,
+    action_menu, answer_actions, answer_preferences, audio_actions, onboarding, profiles,
+    quick_actions,
 };
 
 #[cfg(target_os = "macos")]
@@ -34,6 +37,8 @@ mod windows;
 #[doc(hidden)]
 pub use windows::export_file;
 #[cfg(any(target_os = "windows", all(test, target_os = "macos")))]
+pub use windows::onboarding as windows_onboarding;
+#[cfg(any(target_os = "windows", all(test, target_os = "macos")))]
 pub use windows::screen_context as windows_screen_context;
 #[cfg(target_os = "windows")]
 pub use windows::session as windows_session;
@@ -42,6 +47,7 @@ pub use windows::session as windows_session;
 pub mod clock;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod meeting_export;
+pub mod panel_snap;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod pending_settings;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -13,6 +13,113 @@ pub(crate) async fn listen() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
+/// A refused catalog must not look like an empty or malformed model list.
+pub(crate) async fn assert_catalog_denial<T, E: Into<crate::LlmError>>(
+    listener: &TcpListener,
+    path: &str,
+    models: impl std::future::Future<Output = Result<T, E>>,
+) {
+    let server = async {
+        let mut request = Request::read(listener, 16_384).await;
+        request.url("GET", path);
+        let key = request
+            .headers
+            .get("authorization")
+            .and_then(|auth| auth.strip_prefix("Bearer "))
+            .or_else(|| request.headers.get("x-goog-api-key").map(String::as_str))
+            .expect("the catalog must include the fixture credential");
+        assert!(!request.line.contains(key));
+        respond(&mut request.socket, 401, "", key, key.len()).await;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let ((), result) = tokio::join!(server, models);
+        let Err(error) = result else {
+            panic!("a refused request returned a model list")
+        };
+        assert_eq!(
+            crate::AnswerConnectionIssue::from_error(&error.into()),
+            Some(crate::AnswerConnectionIssue::Authentication)
+        );
+    })
+    .await
+    .expect("catalog denial fixture stalled");
+}
+
+/// Exercise the same adapter and key store through rejection, an explicit
+/// retry, a normal answer and disconnect. No environment or vault lookup.
+pub(crate) async fn verify_reconnection(
+    listener: &TcpListener,
+    provider: &dyn crate::LlmProviding,
+    vault: &crate::InMemoryCredentialStore,
+    path: &str,
+    header: &str,
+    denial: crate::LlmError,
+    reply: &[u8],
+) {
+    use crate::{desktop_api_answer::verify_text, CredentialStoring, LlmEvent, LlmRequest};
+    const OLD: &str = "fixture-expired-key";
+    const NEW: &str = "fixture-replacement-key";
+    assert!(listener.local_addr().unwrap().ip().is_loopback());
+    let server = async {
+        for (step, key) in [OLD, NEW, NEW].into_iter().enumerate() {
+            let mut request = Request::read(listener, 16_384).await;
+            request.url("POST", path);
+            let expected = if header == "authorization" {
+                format!("Bearer {key}")
+            } else {
+                assert!(!request.headers.contains_key("authorization"));
+                key.to_owned()
+            };
+            assert_eq!(request.headers[header], expected);
+            let body = request.json_body().to_string();
+            assert!(!body.contains(key) && !request.line.contains(key));
+            assert_eq!(body.contains("Say hello."), step < 2);
+            assert_eq!(body.contains("meeting-fixture-question"), step == 2);
+            if step == 0 {
+                respond(&mut request.socket, 401, "", OLD, OLD.len()).await;
+            } else {
+                send_sse(&mut request.socket, reply, reply.len()).await;
+            }
+        }
+    };
+    let client = async {
+        vault.save(OLD).unwrap();
+        let error = verify_text(provider, "api-connection-test")
+            .await
+            .unwrap_err();
+        assert_eq!(error, denial);
+        assert!(!error.to_string().contains(OLD));
+        vault.save(NEW).unwrap();
+        verify_text(provider, "api-connection-test").await.unwrap();
+        let mut stream = provider
+            .stream(LlmRequest::new(
+                "Fixture",
+                "meeting-fixture-question",
+                30,
+                "meeting",
+            ))
+            .await
+            .unwrap();
+        let mut visible = false;
+        let mut completed = false;
+        while let Some(event) = stream.recv().await {
+            match event.unwrap() {
+                LlmEvent::TextDelta(text) => visible |= !text.trim().is_empty(),
+                LlmEvent::Completed => completed = true,
+                _ => {}
+            }
+        }
+        assert!(visible && completed);
+        vault.delete().unwrap();
+        assert!(verify_text(provider, "api-connection-test").await.is_err());
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .expect("key rotation fixture stalled");
+}
+
 pub(crate) struct Request {
     pub socket: TcpStream,
     pub line: String,

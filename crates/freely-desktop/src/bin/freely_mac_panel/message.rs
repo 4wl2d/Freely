@@ -49,7 +49,7 @@ pub(crate) enum Message {
         origin: [f64; 2],
         compact: bool,
     },
-    PollPanelDrag(u64),
+    PanelDragEnded,
     DisplaysChanged,
     ConfirmEnd,
     MeetingAudio(MeetingAudioControl),
@@ -95,6 +95,7 @@ pub(crate) enum Message {
         result: Result<Option<String>, TranscriptExportError>,
     },
     IdleMenuLanguageChanged(MeetingLanguage),
+    Quit,
     CheckUpdates,
     UpdateChecked(u64, Option<UpdateStatus>),
     ProbeFinished,
@@ -114,9 +115,11 @@ impl Message {
                 | Self::Command(
                     PanelCommand::Session { .. }
                         | PanelCommand::HintShortcutStatus(_)
+                        | PanelCommand::ToggleShortcutStatus(_)
                         | PanelCommand::MeetingShortcut { .. }
                 )
-                | Self::PollPanelDrag(_)
+                | Self::PanelDragStarted { .. }
+                | Self::PanelDragEnded
         )
     }
 }

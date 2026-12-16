@@ -28,6 +28,7 @@ mod events;
 mod results;
 #[cfg(test)]
 mod tests;
+pub(crate) use events::ServerError;
 use results::{Response, TurnLedger};
 
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime?intent=transcription";

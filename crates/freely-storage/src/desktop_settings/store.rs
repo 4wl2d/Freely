@@ -17,8 +17,10 @@ pub(crate) const SETTINGS_STAGING_FILE: &str = ".settings.json.tmp";
 const SETTINGS_LOCK_FILE: &str = ".settings.lock";
 pub(crate) const WINDOWS_PANEL_POSITION_FILE: &str = "windows-panel-position-v1.json";
 pub(crate) const WINDOWS_PANEL_POSITION_STAGING: &str = ".windows-panel-position-v1.tmp";
+pub(crate) const WINDOWS_EXPANDED_POSITION_FILE: &str = "windows-expanded-position-v1.json";
+pub(crate) const WINDOWS_EXPANDED_POSITION_STAGING: &str = ".windows-expanded-position-v1.tmp";
 
-/// Compact-panel origin in the Windows virtual desktop coordinate space.
+/// Panel origin in the Windows virtual desktop coordinate space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsPanelPosition {
@@ -80,7 +82,17 @@ impl DesktopSettingsStore {
     pub fn read_windows_panel_position(
         &self,
     ) -> Result<Option<WindowsPanelPosition>, PreferencesError> {
-        read_configuration(&self.directory.join(WINDOWS_PANEL_POSITION_FILE))?
+        self.read_position(WINDOWS_PANEL_POSITION_FILE)
+    }
+
+    pub fn read_windows_expanded_position(
+        &self,
+    ) -> Result<Option<WindowsPanelPosition>, PreferencesError> {
+        self.read_position(WINDOWS_EXPANDED_POSITION_FILE)
+    }
+
+    fn read_position(&self, name: &str) -> Result<Option<WindowsPanelPosition>, PreferencesError> {
+        read_configuration(&self.directory.join(name))?
             .map(|bytes| {
                 serde_json::from_slice(&bytes).map_err(|_| PreferencesError::CorruptConfiguration)
             })
@@ -93,10 +105,34 @@ impl DesktopSettingsStore {
         &self,
         position: WindowsPanelPosition,
     ) -> Result<(), PreferencesError> {
+        self.save_position(
+            WINDOWS_PANEL_POSITION_FILE,
+            WINDOWS_PANEL_POSITION_STAGING,
+            position,
+        )
+    }
+
+    pub fn save_windows_expanded_position(
+        &self,
+        position: WindowsPanelPosition,
+    ) -> Result<(), PreferencesError> {
+        self.save_position(
+            WINDOWS_EXPANDED_POSITION_FILE,
+            WINDOWS_EXPANDED_POSITION_STAGING,
+            position,
+        )
+    }
+
+    fn save_position(
+        &self,
+        name: &str,
+        staging_name: &str,
+        position: WindowsPanelPosition,
+    ) -> Result<(), PreferencesError> {
         create_private_dir(&self.directory)?;
-        let target = self.directory.join(WINDOWS_PANEL_POSITION_FILE);
+        let target = self.directory.join(name);
         crate::private_file::check_file_or_missing(&target, MAXIMUM_CONFIG_BYTES)?;
-        let staging = self.directory.join(WINDOWS_PANEL_POSITION_STAGING);
+        let staging = self.directory.join(staging_name);
         remove_file_if_present(&staging)?;
         let data =
             serde_json::to_vec(&position).map_err(|_| PreferencesError::InvalidConfiguration)?;

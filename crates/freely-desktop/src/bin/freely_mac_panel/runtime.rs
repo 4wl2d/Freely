@@ -112,12 +112,15 @@ fn publish_if_some(event: Option<PanelEvent>) -> io::Result<()> {
     Ok(())
 }
 
-/// One lifetime per Show. Only the view stores whether a meeting is running.
+/// One lifetime across repeated Show and Hide requests.
 /// The runtime owns the native resources that must outlive individual renders.
 struct PanelRuntime {
     mtm: MainThreadMarker,
     revision: u64,
     desktop: bool,
+    hidden: bool,
+    deferred_verifications: Vec<Message>,
+    toggle_shortcut: Option<freely_mac_host::protocol::ToggleShortcutState>,
     window: WindowHandle<PanelView>,
     panel: NativePanel,
     settings: Option<SettingsWindow>,
@@ -136,7 +139,7 @@ struct PanelRuntime {
 
 enum Flow {
     Continue,
-    Hide(u64),
+    Shutdown(u64),
     ParentClosed,
 }
 
@@ -149,7 +152,7 @@ impl PanelRuntime {
         while let Some(message) = messages.recv().await {
             match self.dispatch(cx, message)? {
                 Flow::Continue => {}
-                Flow::Hide(revision) => return self.hide(cx, revision, messages).await,
+                Flow::Shutdown(revision) => return self.shutdown(cx, revision, messages).await,
                 Flow::ParentClosed => break,
             }
         }
@@ -169,9 +172,9 @@ impl PanelRuntime {
             .preparation
             .as_ref()
             .map(|choices| choices.interface_language);
-        // A user can save cloud speech settings before starting their first meeting.
+        // Saving a speech connection is only one part of the first meeting.
         let setup_page = initial.preparation.as_ref().map(|choices| {
-            SetupPage::initial(choices.onboarding_completed || initial.cloud_speech.is_some())
+            SetupPage::initial(choices.onboarding_completed || initial.session_running)
         });
         let (model, model_view) = if setup_page == Some(SetupPage::Preparation)
             && !initial.session_running
@@ -204,13 +207,13 @@ impl PanelRuntime {
                         ..Default::default()
                     },
                     |window, cx| {
-                        if let Some(prep) = preparation.as_mut().filter(|prep| {
-                            prep.page == SetupPage::Welcome && !initial.session_running
-                        }) {
+                        if let Some(prep) =
+                            preparation.as_mut().filter(|_| !initial.session_running)
+                        {
                             // Give the first Tab a GPUI dispatch path without making the panel key.
                             let focus = cx.focus_handle().tab_index(0).tab_stop(false);
                             window.focus(&focus);
-                            prep.welcome_focus = Some(focus);
+                            prep.setup_focus = Some(focus);
                         }
                         cx.new(|_| {
                             PanelView::new(
@@ -242,6 +245,7 @@ impl PanelRuntime {
             let window_appearance = window.update(cx, |view, window, cx| {
                 view.accessibility = panel.accessibility.as_ref().map(Weak::from_retained);
                 view.provider_fields = panel.provider_fields.clone();
+                view.drag_header = panel.drag_header();
                 panel
                     .set_question_session(view.question_session(), view.session.transcription_only);
                 view.panel_opacity.saved = initial.panel_opacity;
@@ -272,12 +276,23 @@ impl PanelRuntime {
             panel.show()?;
             Ok((window, panel, window_appearance))
         })?;
-        let status_item = (!initial.session_running)
-            .then(|| idle::status_item(mtm, send.clone(), initial_language));
+        let status_item = (!initial.session_running).then(|| {
+            idle::status_item(
+                mtm,
+                send.clone(),
+                initial_language,
+                false,
+                initial.toggle_shortcut,
+                None,
+            )
+        });
         let mut runtime = Self {
             mtm,
             revision: initial.revision,
             desktop,
+            hidden: false,
+            deferred_verifications: Vec::new(),
+            toggle_shortcut: initial.toggle_shortcut,
             window,
             panel,
             settings: None,

@@ -89,6 +89,8 @@ pub struct GoogleSpeechRecognizer {
     model: String,
     language: String,
     access_token: Zeroizing<String>,
+    #[cfg(test)]
+    endpoint_override: Option<std::net::SocketAddr>,
 }
 
 impl GoogleSpeechRecognizer {
@@ -107,12 +109,8 @@ impl GoogleSpeechRecognizer {
         if !valid_project(project) || !valid_model(model) || !valid_language(language) {
             return Err(CloudSpeechError::Configuration);
         }
-        if oauth_access_token.is_empty()
-            || oauth_access_token.len() > 8192
-            || !oauth_access_token.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
-            })
+        if oauth_access_token.len() > 8192
+            || !crate::http::valid_bearer_token(oauth_access_token.as_bytes())
         {
             return Err(CloudSpeechError::Authentication);
         }
@@ -122,6 +120,8 @@ impl GoogleSpeechRecognizer {
             model: model.to_owned(),
             language: language.to_owned(),
             access_token: Zeroizing::new(oauth_access_token.to_owned()),
+            #[cfg(test)]
+            endpoint_override: None,
         })
     }
 
@@ -166,6 +166,8 @@ impl GoogleSpeechRecognizer {
             .connect_timeout(OPEN_TIMEOUT)
             .tls_config(ClientTlsConfig::new().with_native_roots())
             .map_err(|_| CloudSpeechError::Configuration)?;
+        #[cfg(test)]
+        let endpoint = crate::test_support::rpc::endpoint(self.endpoint_override, endpoint);
         time::timeout(OPEN_TIMEOUT, endpoint.connect())
             .await
             .map_err(|_| CloudSpeechError::TimedOut)?

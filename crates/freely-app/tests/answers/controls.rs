@@ -1,6 +1,81 @@
 use crate::*;
 
 #[tokio::test]
+async fn rejected_api_access_keeps_the_session_and_allows_one_explicit_retry() {
+    let (provider, mut requests) = ControlledProvider::new();
+    let coordinator = session_fixture(
+        MockCapture::new(false, false),
+        Arc::new(MockScreen::default()),
+        provider,
+        silent_model(),
+    );
+    coordinator.start(
+        microphone_only(),
+        String::new(),
+        String::new(),
+        false,
+        false,
+    );
+    eventually(|| coordinator.phase() == SessionPhase::Running).await;
+    let epoch = coordinator.active_epoch();
+    coordinator.answer_now("What should we do next?", false, false);
+    let (first, events) = next_request(&mut requests).await;
+    let id = GenerationId::from_uuid(first.diagnostic_request_id);
+    events
+        .send(Err(
+            freely_llm::OpenAiError::Unauthorized { status: 401 }.into()
+        ))
+        .await
+        .unwrap();
+    drop(events);
+    let answers = &coordinator.slices.answer;
+    eventually(|| answers.borrow().controls.retry == Some(AnswerRetry::Text(id))).await;
+    {
+        let answer = answers.borrow();
+        let error = answer
+            .presentation
+            .displayed()
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap();
+        assert_eq!(error.domain, freely_core::AppErrorDomain::Credentials);
+        assert_eq!(
+            error.category,
+            freely_core::AppErrorCategory::PermissionDenied
+        );
+        assert!(error.user_action.contains("Reconnect"));
+        assert_eq!(error.diagnostic_code, "answer_access_denied");
+    }
+    assert!(requests.try_recv().is_err());
+    assert!(coordinator.retry_answer(id, None));
+    assert!(!coordinator.retry_answer(id, None));
+    let (next, events) = next_request(&mut requests).await;
+    assert_ne!(next.diagnostic_request_id, first.diagnostic_request_id);
+    assert_eq!(next.selected_context, first.selected_context);
+    events
+        .send(Ok(LlmEvent::TextDelta("Resumed".into())))
+        .await
+        .unwrap();
+    events.send(Ok(LlmEvent::Completed)).await.unwrap();
+    eventually(|| {
+        answers
+            .borrow()
+            .presentation
+            .displayed()
+            .is_some_and(|answer| {
+                answer.lifecycle == AnswerLifecycle::Completed
+                    && answer.text == "Resumed"
+                    && answer.error.is_none()
+            })
+    })
+    .await;
+    assert_eq!(coordinator.phase(), SessionPhase::Running);
+    assert_eq!(coordinator.active_epoch(), epoch);
+    coordinator.stop().await;
+}
+
+#[tokio::test]
 async fn local_stream_errors_distinguish_disconnect_from_display_capacity() {
     for oversized in [false, true] {
         let (provider, mut requests) = ControlledProvider::new();

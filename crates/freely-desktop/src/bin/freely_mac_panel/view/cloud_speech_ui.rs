@@ -10,13 +10,14 @@ use crate::view::text;
 use crate::{provider_store, Message};
 pub(crate) use controls::{control, render, render_consent, summary};
 use freely_desktop::cloud_speech::{
-    chunked_speech_details, normalize_aws_transcribe_credential, suggested_model,
-    ChunkedSpeechDetails, SpeechDisclosure,
+    can_reuse_credential, chunked_speech_details, normalize_aws_transcribe_credential,
+    suggested_model, ChunkedSpeechDetails, SpeechDisclosure,
 };
 use freely_llm::{validate_credential, CredentialStoring};
 use freely_mac_host::protocol::{
-    ApiAnswerSettingsFailure, CloudSpeechSettingsUpdate, MeetingLanguage, MeetingPreparation,
-    MeetingStart, MeetingStartContext, MeetingStartId, PanelEvent,
+    ApiAnswerSettingsFailure, CloudSpeechSettingsRequest, CloudSpeechSettingsUpdate,
+    MeetingLanguage, MeetingPreparation, MeetingStart, MeetingStartContext, MeetingStartId,
+    PanelEvent,
 };
 use freely_storage::{
     valid_aws_transcribe_language, CloudSpeechProvider as Provider, CloudSpeechRegion as Region,
@@ -24,7 +25,7 @@ use freely_storage::{
     CompatibleSpeechEndpoint, DesktopSettings,
 };
 use freely_stt::CloudSpeechError;
-use probe::{delete_credential, probe, retire_credential, speech_vault};
+use probe::{probe, retire_credential, speech_vault};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
 
@@ -74,6 +75,11 @@ enum Failure {
     RegionalFields(Provider),
     RegionalCredential(Provider),
     InvalidSavedRoute,
+    MissingSavedCredential,
+    SavedAuthentication,
+    ReenterReplacement,
+    SelectionChanged,
+    AuthenticationRequired,
     Connection(CloudSpeechError),
     Vault,
     Settings,
@@ -92,6 +98,7 @@ struct PendingChunkedProbe {
     settings: CloudSpeechSettings,
     credential: ProbeCredential,
     details: ChunkedSpeechDetails,
+    verified_language: String,
 }
 
 #[derive(Clone, Copy)]
@@ -102,7 +109,7 @@ enum ProbeMode {
 
 enum ProbeCompletion {
     Verified {
-        settings: CloudSpeechSettings,
+        request: Box<CloudSpeechSettingsRequest>,
         credential: Option<Zeroizing<String>>,
     },
     AzureCredentials(Box<PendingChunkedProbe>),
@@ -125,6 +132,9 @@ pub(crate) struct CloudSpeechPanel {
     region: Region,
     authentication: Authentication,
     status: Status,
+    checking_saved: Option<uuid::Uuid>,
+    rejected_saved: Option<uuid::Uuid>,
+    allow_saved_key: bool,
     revision: u64,
     cancel: Option<oneshot::Sender<()>>,
     consent: Option<StartConsent>,
@@ -139,6 +149,9 @@ impl CloudSpeechPanel {
             authentication: saved_authentication(saved.as_ref()),
             saved,
             status: Status::Idle,
+            checking_saved: None,
+            rejected_saved: None,
+            allow_saved_key: true,
             revision: 0,
             cancel: None,
             consent: None,
@@ -159,10 +172,54 @@ impl CloudSpeechPanel {
 
     pub(crate) fn invalid_saved_route(&self) -> bool {
         matches!(self.status, Status::Error(Failure::InvalidSavedRoute))
+            || self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| self.rejected_saved == Some(saved.credential_id))
+    }
+
+    pub(super) fn reject_start(&mut self, route: [u8; 32]) {
+        let Some(saved) = self.saved.as_ref().filter(|selected| {
+            freely_desktop::cloud_speech::speech_route_id(selected) == Some(route)
+        }) else {
+            return;
+        };
+        self.rejected_saved = Some(saved.credential_id);
+        if !self.busy() && !self.needs_reload() {
+            self.status = Status::Error(Failure::SavedAuthentication);
+        }
+    }
+
+    fn probe_failed(&mut self, failure: Failure) {
+        if matches!(
+            failure,
+            Failure::Connection(CloudSpeechError::Authentication)
+                | Failure::AuthenticationRequired
+                | Failure::MissingSavedCredential
+        ) {
+            if let Some(id) = self.checking_saved {
+                self.rejected_saved = Some(id);
+            }
+        }
+        self.status = match failure {
+            Failure::SelectionChanged => Status::Reload,
+            _ => Status::Error(failure),
+        };
     }
 
     pub(crate) fn needs_reload(&self) -> bool {
         matches!(self.status, Status::Reload)
+    }
+
+    pub(crate) fn reload(&self, saved: Option<CloudSpeechSettings>) -> Self {
+        let mut next = Self::new(saved);
+        next.revision = self.revision.wrapping_add(1);
+        next.rejected_saved = self.rejected_saved.filter(|id| {
+            next.saved
+                .as_ref()
+                .is_some_and(|route| route.credential_id == *id)
+        });
+        next
     }
 
     pub(crate) fn awaiting_consent(&self) -> bool {
@@ -275,19 +332,28 @@ impl CloudSpeechPanel {
         let label = self
             .provider
             .map_or("", |provider| credential_label(provider, language));
-        let placeholder = if project && self.saved_for_selection().is_some() {
+        let saved_key = self
+            .saved_for_selection()
+            .is_some_and(CloudSpeechSettings::requires_credential);
+        let placeholder = if !self.allow_saved_key && saved_key {
+            text(
+                language,
+                "Re-enter the replacement credentials",
+                "Введите новые данные ещё раз",
+            )
+        } else if project && saved_key {
             text(
                 language,
                 "Reuse token for the saved project or paste a new one",
                 "Токен сохранённого проекта или новый токен",
             )
-        } else if custom && self.saved_for_selection().is_some() {
+        } else if custom && saved_key {
             text(
                 language,
                 "Leave empty to reuse the key for the saved URL",
                 "Пустое поле оставит ключ для сохранённого адреса",
             )
-        } else if self.saved_for_selection().is_some() {
+        } else if saved_key {
             text(
                 language,
                 "Leave empty to reuse saved credentials",
@@ -334,6 +400,22 @@ impl CloudSpeechPanel {
         panel.show_speech_project(false, false);
     }
 
+    fn open_selection(&mut self) {
+        self.open = true;
+        if !self.allow_saved_key
+            && matches!(self.status, Status::Error(error) if !matches!(error, Failure::Cleanup))
+        {
+            self.status = Status::Idle;
+        }
+        self.allow_saved_key = true;
+        self.provider = self.saved.as_ref().map(|saved| saved.provider);
+        self.region = self
+            .saved
+            .as_ref()
+            .map_or(Region::Global, |saved| saved.region);
+        self.authentication = saved_authentication(self.saved.as_ref());
+    }
+
     pub(crate) fn action(
         &mut self,
         action: Action,
@@ -341,19 +423,27 @@ impl CloudSpeechPanel {
         language: MeetingLanguage,
         send: UnboundedSender<Message>,
     ) -> Option<PanelEvent> {
+        // Switching a route, region or authentication mode clears the native
+        // field. Preserve the replacement intent even if validation stops early.
+        if self.open
+            && matches!(
+                action,
+                Action::Select(_)
+                    | Action::Region(_)
+                    | Action::SetAuthentication(_)
+                    | Action::Verify
+            )
+            && panel.has_speech_key_input()
+        {
+            self.allow_saved_key = false;
+        }
         match action {
             Action::Close => {
                 self.close(panel);
                 return None;
             }
             Action::Open if !self.open && !self.awaiting_consent() => {
-                self.open = true;
-                self.provider = self.saved.as_ref().map(|saved| saved.provider);
-                self.region = self
-                    .saved
-                    .as_ref()
-                    .map_or(Region::Global, |saved| saved.region);
-                self.authentication = saved_authentication(self.saved.as_ref());
+                self.open_selection();
                 self.reset_fields(panel, language);
             }
             _ if !self.open || self.busy() || self.needs_reload() => return None,
@@ -363,6 +453,7 @@ impl CloudSpeechPanel {
                     self.start_probe(
                         probe.settings,
                         probe.credential,
+                        probe.verified_language,
                         ProbeMode::VerifyAndSave,
                         send,
                     );
@@ -423,12 +514,49 @@ impl CloudSpeechPanel {
             Action::UseLocal if self.provider.is_none() && self.saved.is_some() => {
                 self.status = Status::Saving(None);
                 self.refresh_fields(panel, language);
-                return Some(PanelEvent::SetCloudSpeechSettings(None));
+                return Some(PanelEvent::PublishCloudSpeech(Box::new(
+                    CloudSpeechSettingsRequest {
+                        expected: self.saved.clone(),
+                        proposed: None,
+                        verified_language: None,
+                    },
+                )));
             }
             _ => {}
         }
         self.refresh_fields(panel, language);
         None
+    }
+
+    fn credential_for_probe(
+        &mut self,
+        settings: &CloudSpeechSettings,
+        entered: &str,
+    ) -> Result<ProbeCredential, Failure> {
+        let key_error = credential_failure(settings.provider);
+        if !settings.requires_credential() {
+            return Ok(ProbeCredential::NoAuth);
+        }
+        if entered.is_empty() {
+            let saved = self
+                .saved_for_selection()
+                .filter(|saved| can_reuse_credential(saved, settings))
+                .ok_or(key_error)?;
+            if !self.allow_saved_key {
+                return Err(Failure::ReenterReplacement);
+            }
+            return Ok(ProbeCredential::Saved(saved.clone()));
+        }
+        // The native field is cleared after every attempt. A blank retry
+        // must never send the previous key after a failed or cancelled edit.
+        self.allow_saved_key = false;
+        let key = if settings.provider == Provider::AwsTranscribe {
+            normalize_aws_transcribe_credential(entered).map_err(|_| key_error)?
+        } else {
+            let validated = validate_credential(entered).map_err(|_| key_error)?;
+            Zeroizing::new(validated.to_owned())
+        };
+        Ok(ProbeCredential::Entered(key))
     }
 
     fn verify(
@@ -456,7 +584,6 @@ impl CloudSpeechPanel {
             self.status = Status::Error(Failure::Model);
             return;
         }
-        let aws = provider == Provider::AwsTranscribe;
         let settings = match self.region {
             Region::AwsTranscribe(region) => {
                 let code = panel.speech_route_detail();
@@ -495,38 +622,46 @@ impl CloudSpeechPanel {
             return;
         }
         let entered = Zeroizing::new(panel.read_and_clear_speech_key());
-        let key_error = credential_failure(provider);
-        let credential = if !settings.requires_credential() {
-            ProbeCredential::NoAuth
-        } else if entered.is_empty() {
-            let Some(saved) = self
-                .saved_for_selection()
-                .filter(|saved| can_reuse_credential(saved, &settings))
-                .cloned()
-            else {
-                self.status = Status::Error(key_error);
+        let credential = match self.credential_for_probe(&settings, &entered) {
+            Ok(credential) => credential,
+            Err(error) => {
+                self.status = Status::Error(error);
+                return;
+            }
+        };
+        self.checking_saved = self
+            .saved
+            .as_ref()
+            .filter(|saved| {
+                freely_desktop::cloud_speech::rechecks_saved_route(
+                    saved,
+                    &settings,
+                    matches!(credential, ProbeCredential::Entered(_)),
+                )
+            })
+            .map(|saved| saved.credential_id);
+        let verified_language = if let Some(language) = settings
+            .locale
+            .as_ref()
+            .or(settings.aws_language_code.as_ref())
+        {
+            language.clone()
+        } else {
+            let Ok(current) = read_desktop_settings() else {
+                self.status = Status::Error(Failure::Settings);
                 return;
             };
-            ProbeCredential::Saved(saved)
-        } else {
-            let validated = if aws {
-                normalize_aws_transcribe_credential(&entered).map_err(|_| key_error)
-            } else {
-                validate_credential(&entered)
-                    .map(|key| Zeroizing::new(key.to_owned()))
-                    .map_err(|_| key_error)
-            };
-            match validated {
-                Ok(credential) => ProbeCredential::Entered(credential),
-                Err(error) => {
-                    self.status = Status::Error(error);
-                    return;
-                }
-            }
+            current.preferences.audio.speech_language
         };
         if provider == Provider::AzureFast {
             set_candidate_fields(panel, &settings, language);
-            self.start_probe(settings, credential, ProbeMode::AzureCredentials, send);
+            self.start_probe(
+                settings,
+                credential,
+                verified_language,
+                ProbeMode::AzureCredentials,
+                send,
+            );
         } else if provider.is_chunked() {
             match chunked_speech_details(&settings) {
                 Ok(details) => {
@@ -535,13 +670,20 @@ impl CloudSpeechPanel {
                         settings,
                         credential,
                         details,
+                        verified_language,
                     }));
                 }
                 Err(error) => self.status = Status::Error(Failure::Connection(error)),
             }
         } else {
             set_candidate_fields(panel, &settings, language);
-            self.start_probe(settings, credential, ProbeMode::VerifyAndSave, send);
+            self.start_probe(
+                settings,
+                credential,
+                verified_language,
+                ProbeMode::VerifyAndSave,
+                send,
+            );
         }
     }
 
@@ -560,15 +702,21 @@ impl CloudSpeechPanel {
         &mut self,
         settings: CloudSpeechSettings,
         credential: ProbeCredential,
+        verified_language: String,
         mode: ProbeMode,
         send: UnboundedSender<Message>,
     ) {
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
+        let request = Box::new(CloudSpeechSettingsRequest {
+            expected: self.saved.clone(),
+            proposed: Some(settings),
+            verified_language: Some(verified_language),
+        });
         let worker = crate::worker::spawn(
             "freely-cloud-speech-verify",
             send,
-            move || probe(settings, credential, mode),
+            move || probe(request, credential, mode),
             Err(Failure::Worker),
             move |outcome| Message::CloudSpeechFinished(revision, Finished(outcome)),
         );
@@ -598,26 +746,31 @@ impl CloudSpeechPanel {
                 None
             }
             Ok(ProbeCompletion::Verified {
-                settings,
+                request,
                 credential,
             }) => {
-                let staged = match credential {
-                    Some(key) => {
-                        speech_vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())
-                    }
-                    None => !settings.requires_credential(),
-                };
+                let staged = request
+                    .proposed
+                    .as_ref()
+                    .is_some_and(|settings| match credential {
+                        Some(key) => {
+                            speech_vault(settings).is_ok_and(|vault| vault.save(&key).is_ok())
+                        }
+                        None => !settings.requires_credential(),
+                    });
                 if staged {
-                    self.status = Status::Saving(Some(settings.clone()));
-                    Some(PanelEvent::SetCloudSpeechSettings(Some(settings)))
+                    self.status = Status::Saving(request.proposed.clone());
+                    Some(PanelEvent::PublishCloudSpeech(request))
                 } else {
-                    let _ = delete_credential(&settings);
+                    if let Some(settings) = &request.proposed {
+                        let _ = retire_credential(settings);
+                    }
                     self.status = Status::Error(Failure::Vault);
                     None
                 }
             }
             Err(error) => {
-                self.status = Status::Error(error);
+                self.probe_failed(error);
                 None
             }
         };
@@ -637,6 +790,8 @@ impl CloudSpeechPanel {
         self.status = match result {
             Ok(update) if update.saved == *staged => {
                 self.saved = update.saved;
+                self.rejected_saved = None;
+                self.allow_saved_key = true;
                 if update.durability_warning {
                     Status::Reload
                 } else if update
@@ -652,18 +807,20 @@ impl CloudSpeechPanel {
             Err(ApiAnswerSettingsFailure::Rejected(_)) => {
                 if staged
                     .take()
-                    .is_some_and(|staged| !delete_credential(&staged))
+                    .is_some_and(|staged| !retire_credential(&staged))
                 {
                     Status::Error(Failure::Cleanup)
                 } else {
                     Status::Error(Failure::Publication)
                 }
             }
-            Ok(_)
-            | Err(
-                ApiAnswerSettingsFailure::PublicationUnknown(_)
-                | ApiAnswerSettingsFailure::SelectionChanged,
-            ) => Status::Reload,
+            Err(ApiAnswerSettingsFailure::SelectionChanged) => {
+                if let Some(staged) = staged.take() {
+                    let _ = retire_credential(&staged);
+                }
+                Status::Reload
+            }
+            Ok(_) | Err(ApiAnswerSettingsFailure::PublicationUnknown(_)) => Status::Reload,
         };
         if self.open {
             self.refresh_fields(panel, language);
@@ -699,14 +856,6 @@ fn saved_authentication(settings: Option<&CloudSpeechSettings>) -> Authenticatio
     settings
         .and_then(|settings| settings.compatible_endpoint.as_ref())
         .map_or(Authentication::ApiKey, |endpoint| endpoint.authentication)
-}
-
-fn can_reuse_credential(saved: &CloudSpeechSettings, candidate: &CloudSpeechSettings) -> bool {
-    saved.provider == candidate.provider
-        && saved.region == candidate.region
-        && saved.google_project == candidate.google_project
-        && saved.compatible_endpoint == candidate.compatible_endpoint
-        && candidate.requires_credential()
 }
 
 fn set_candidate_fields(

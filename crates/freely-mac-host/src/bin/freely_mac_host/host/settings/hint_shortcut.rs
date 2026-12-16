@@ -1,7 +1,7 @@
 use freely_mac_host::protocol::{HintShortcutError, DEFAULT_HINT_SHORTCUT, HINT_SHORTCUT_CHOICES};
 use freely_storage::{
-    DesktopSettingsStore, HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutKey,
-    ShortcutModifiers,
+    DesktopSettingsStore, HotkeyAction, PreferencesError, ShortcutBinding, ShortcutChord,
+    ShortcutKey, ShortcutModifiers,
 };
 
 // Desktop inherited this default from Preview. Keep the stored binding shape
@@ -13,9 +13,27 @@ const LEGACY_HINT: ShortcutChord = ShortcutChord::from_key(
         .union(ShortcutModifiers::OPTION),
 );
 
+/// The resident host upgrades the committed Desktop profile once at startup.
+/// Keep the in-memory upgrade if another writer is busy. Never create a
+/// settings document for a first launch or persist the runtime Hint alias.
+pub(in crate::host) fn load_desktop_shortcuts(
+    store: &DesktopSettingsStore,
+) -> Result<Vec<ShortcutBinding>, PreferencesError> {
+    let writer = store.open_writer();
+    let mut settings = store.read_existing()?;
+    if ShortcutBinding::migrate_macos_toggle(&mut settings.preferences.shortcuts) {
+        if let Err(error) = writer.and_then(|mut writer| writer.save(&settings)) {
+            eprintln!("Freely could not save the updated Show/Hide shortcut: {error}");
+        }
+    }
+    Ok(desktop_shortcuts(settings.preferences.shortcuts))
+}
+
 pub(in crate::host) fn desktop_shortcuts(
     mut shortcuts: Vec<ShortcutBinding>,
 ) -> Vec<ShortcutBinding> {
+    // Panel restoration and Hint edits may reload an unmigrated document.
+    ShortcutBinding::migrate_macos_toggle(&mut shortcuts);
     if let Some(hint) = shortcuts
         .iter_mut()
         .find(|binding| binding.action == HotkeyAction::AnswerNow)

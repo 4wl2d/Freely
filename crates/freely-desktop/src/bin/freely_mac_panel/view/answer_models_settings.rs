@@ -138,6 +138,14 @@ pub(crate) struct AnswerLanguageSettings {
 }
 
 impl AnswerLanguageSettings {
+    pub(super) fn recover(&mut self, saved: Option<&str>) {
+        if self.error == Some(LanguageSaveError::ReloadRequired) {
+            self.saved = saved.map(str::to_owned);
+            self.error = None;
+            self.renew_controls();
+        }
+    }
+
     pub(crate) fn new(saved: Option<String>) -> Self {
         Self {
             saved,
@@ -210,6 +218,11 @@ pub(super) fn render(
         Some(tr(
             "Hide and reopen Freely to reload the saved answer connection.",
             "Скройте и снова откройте Freely, чтобы перечитать сохранённое подключение для ответов.",
+        ))
+    } else if view.answer_access_denied() {
+        Some(tr(
+            "Reconnect the saved model or choose transcription only.",
+            "Подключите сохранённую модель заново или выберите только расшифровку.",
         ))
     } else if !view.has_answer_connection() {
         Some(tr(
@@ -462,7 +475,7 @@ fn accessible_details(name: &str, description: &str, saved: Option<&str>) -> Str
     }
 }
 
-fn saved_details(
+pub(super) fn saved_details(
     editor: AnswerSettingsEditor,
     route: &AnswerRouteSelection,
     language: MeetingLanguage,

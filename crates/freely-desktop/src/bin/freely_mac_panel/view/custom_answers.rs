@@ -9,6 +9,7 @@ use crate::provider_store;
 use crate::view::text;
 use crate::Message;
 pub(crate) use controls::{control, render};
+use freely_desktop::answer_check::Issue;
 use freely_llm::{
     desktop_custom_answer_keychain, validate_credential, CredentialStoring, CustomAnswerConnection,
     CustomAnswerCredentialStore,
@@ -29,7 +30,7 @@ pub enum Authentication {
     NoKey,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open,
     Close,
@@ -43,11 +44,13 @@ pub enum Action {
     Review,
     ConfirmTest(u64),
     Edit(u64),
-    Disconnect,
+    Disconnect(u64),
 }
 
 #[derive(Clone, Copy)]
 enum Failure {
+    Connection(Issue),
+    Changed,
     Address,
     Authentication,
     Key,
@@ -108,6 +111,9 @@ pub(crate) struct CustomAnswers {
     pub(crate) open: bool,
     pub(crate) saved: Option<CustomAnswerSettings>,
     expected: Option<AnswerRouteSelection>,
+    checking_saved: bool,
+    checking_saved_model: bool,
+    rejected: bool,
     authentication: Option<Authentication>,
     use_saved_key: bool,
     staged: Option<PreparedRoute>,
@@ -123,6 +129,9 @@ impl CustomAnswers {
             open: false,
             saved,
             expected: None,
+            checking_saved: false,
+            checking_saved_model: false,
+            rejected: false,
             authentication: None,
             use_saved_key: true,
             staged: None,
@@ -131,6 +140,22 @@ impl CustomAnswers {
             revision: 0,
             cancel: None,
         }
+    }
+
+    pub(crate) fn reload(&self, saved: Option<CustomAnswerSettings>) -> Self {
+        Self {
+            rejected: self.rejected() && self.saved == saved,
+            revision: self.revision.wrapping_add(1),
+            ..Self::new(saved)
+        }
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.rejected && self.saved.is_some()
+    }
+
+    pub(crate) fn reject_saved(&mut self) {
+        self.rejected = self.saved.is_some();
     }
 
     pub(crate) fn needs_reload(&self) -> bool {
@@ -302,7 +327,7 @@ impl CustomAnswers {
                     }
                 }
             }
-            Action::Disconnect if self.saved.is_some() => {
+            Action::Disconnect(revision) if self.saved.is_some() && self.revision == revision => {
                 let event = self.begin_save(None, None);
                 self.refresh_fields(panel);
                 return event;
@@ -377,14 +402,29 @@ impl CustomAnswers {
     fn request(&mut self, request: Request, send: UnboundedSender<Message>) {
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
-        let status = match &request {
-            Request::Catalogue(_) => Status::LoadingModels,
-            Request::Verify(_) => Status::Verifying,
+        let (status, route) = match &request {
+            Request::Catalogue(route) => (Status::LoadingModels, route),
+            Request::Verify(review) => (Status::Verifying, &review.route),
         };
+        self.checking_saved = self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| route.key.is_none() && saved.endpoint == route.endpoint);
+        self.checking_saved_model = matches!(&request, Request::Verify(review)
+            if self.saved.as_ref() == Some(&review.settings));
+        let expected = self.expected.clone();
         let worker = crate::worker::spawn(
             "freely-compatible-answer-check",
             send,
-            move || check(request),
+            move || async move {
+                if !expected
+                    .as_ref()
+                    .is_some_and(provider_store::answers_unchanged)
+                {
+                    return Err(Failure::Changed);
+                }
+                check(request).await
+            },
             Err(Failure::Worker),
             move |outcome| Message::CustomAnswerFinished(revision, Finished(outcome)),
         );
@@ -423,12 +463,33 @@ impl CustomAnswers {
                 }
             },
             Err(error) => {
-                self.status = Status::Error(error);
+                self.failed(error);
                 None
             }
         };
         self.refresh_fields(panel);
         event
+    }
+
+    fn failed(&mut self, error: Failure) {
+        if let Failure::Connection(issue) = error {
+            if self.checking_saved
+                && (issue.needs_key() || (self.checking_saved_model && issue == Issue::Permission))
+            {
+                self.rejected = true;
+            }
+            if issue.needs_key() {
+                self.catalogue = None;
+                self.staged = None;
+            }
+        }
+        self.status = if matches!(error, Failure::Changed) {
+            self.catalogue = None;
+            self.staged = None;
+            Status::Reload
+        } else {
+            Status::Error(error)
+        };
     }
 
     fn begin_save(
@@ -471,6 +532,7 @@ impl CustomAnswers {
         let selected = match result {
             Ok(update) if update.saved == *proposed => {
                 self.saved = update.saved;
+                self.rejected = false;
                 self.use_saved_key = true;
                 self.staged = None;
                 self.catalogue = None;
@@ -543,14 +605,7 @@ impl CustomAnswers {
         panel.set_speech_model(model, language, false);
         panel.set_speech_route_detail(address, label, "https://server.example/v1/");
         let key_label = text(language, "API key", "Ключ API");
-        panel.set_speech_key_label(
-            key_label,
-            text(
-                language,
-                "Paste a key or reuse one for this saved address",
-                "Вставьте ключ или оставьте ключ этого сохранённого адреса",
-            ),
-        );
+        panel.set_speech_key_label(key_label, key_label);
     }
 
     fn refresh_fields(&self, panel: &NativePanel) {
@@ -630,10 +685,22 @@ fn stage_key(route: &PreparedRoute) -> Result<Option<CustomAnswerEndpoint>, Fail
 
 fn connection(route: &PreparedRoute, error: Failure) -> Result<CustomAnswerConnection, Failure> {
     if let Some(key) = &route.key {
-        CustomAnswerConnection::with_api_key(&route.endpoint, key).map_err(|_| error)
+        CustomAnswerConnection::with_api_key(&route.endpoint, key)
+            .map_err(|e| check_failure(e, error))
     } else {
-        CustomAnswerConnection::new(&route.endpoint, vault(&route.endpoint)?).map_err(|_| error)
+        CustomAnswerConnection::new(&route.endpoint, vault(&route.endpoint)?)
+            .map_err(|e| check_failure(e, error))
     }
+}
+
+fn check_failure(error: freely_llm::LlmError, fallback: Failure) -> Failure {
+    if matches!(
+        error,
+        freely_llm::LlmError::CustomAnswer(freely_llm::CompatibleChatError::ModelUnavailable)
+    ) {
+        return Failure::ModelUnavailable;
+    }
+    Issue::from_error(&error).map_or(fallback, Failure::Connection)
 }
 
 async fn check(request: Request) -> Result<Response, Failure> {
@@ -642,7 +709,7 @@ async fn check(request: Request) -> Result<Response, Failure> {
             let models = connection(&route, Failure::Catalogue)?
                 .models()
                 .await
-                .map_err(|_| Failure::Catalogue)?;
+                .map_err(|error| check_failure(error, Failure::Catalogue))?;
             Ok(Response::Catalogue(Catalogue {
                 endpoint: route.endpoint,
                 models,
@@ -653,18 +720,7 @@ async fn check(request: Request) -> Result<Response, Failure> {
             let verified = connection(&review.route, Failure::Verification)?
                 .verify(&review.settings.model)
                 .await
-                .map_err(|error| {
-                    if matches!(
-                        error,
-                        freely_llm::LlmError::CustomAnswer(
-                            freely_llm::CompatibleChatError::ModelUnavailable
-                        )
-                    ) {
-                        Failure::ModelUnavailable
-                    } else {
-                        Failure::Verification
-                    }
-                })?;
+                .map_err(|error| check_failure(error, Failure::Verification))?;
             if verified == review.settings {
                 Ok(Response::Verified(review))
             } else {

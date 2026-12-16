@@ -24,6 +24,7 @@ mod panel;
 pub(super) mod presentation;
 mod reading;
 mod reading_selection;
+mod restore;
 pub(super) mod screen_context;
 mod session;
 mod settings;
@@ -93,6 +94,7 @@ pub struct PanelView {
     actions: Option<actions::Actions>,
     selection: Option<reading_selection::Selection>,
     pub(super) provider_fields: crate::native::provider_fields::ProviderFields,
+    pub(super) drag_header: crate::placement::DragHeader,
     pub(super) position_locked: bool,
     pub(super) position_saving: bool,
     pub(super) position_error: bool,
@@ -103,6 +105,7 @@ pub struct PanelView {
     pub route: Route,
     pub session: SessionSnapshot,
     pub session_running: bool,
+    system_audio_seen: bool,
     pub(super) compact_meeting: bool,
     meeting_audio_revision: u64,
     audio_retry_revision: u64,
@@ -155,10 +158,17 @@ impl PanelView {
         if let Some(prep) = &mut preparation {
             prep.transcription_only = snapshot.transcription_only && !session.capture_ready;
         }
+        // A new panel can arrive after the helper's last update. Only the
+        // matching saved connection can inherit that terminal refusal.
+        let mut cloud_speech = CloudSpeechPanel::new(settings.cloud_speech);
+        if let Some(route) = session.rejected_speech_route.filter(|_| !session_running) {
+            cloud_speech.reject_start(route);
+        }
         Self {
             actions: None,
             selection: None,
             provider_fields: Default::default(),
+            drag_header: Default::default(),
             position_locked: false,
             position_saving: false,
             position_error: false,
@@ -171,6 +181,7 @@ impl PanelView {
             } else {
                 snapshot.route
             },
+            system_audio_seen: audio::has_system_signal(&session),
             session,
             session_running,
             compact_meeting: snapshot.compact && session_running && preparation.is_some(),
@@ -186,7 +197,7 @@ impl PanelView {
             custom_answers: CustomAnswers::new(settings.custom_answer),
             chatgpt_settings: ChatGptSettingsPanel::new(settings.chatgpt_answer),
             grok_build_settings: GrokBuildSettingsPanel::new(settings.grok_build_answer),
-            cloud_speech: CloudSpeechPanel::new(settings.cloud_speech),
+            cloud_speech,
             hint_shortcut: HintShortcutPanel::new(settings.hint_shortcut),
             panel_opacity: PanelOpacitySettings::default(),
             text_size: TextSizeSettings::default(),
@@ -267,7 +278,7 @@ impl Render for PanelView {
         } else {
             let size = window.viewport_size();
             let small_panel = size.width < px(720.0) || size.height < px(600.0);
-            self.render_panel(small_panel, cx)
+            self.render_panel(small_panel, size.width, cx)
         };
         let root = if colors.needs_content_surface() {
             // Two eight-point insets retain the total sixteen-point inset
@@ -286,6 +297,17 @@ impl Render for PanelView {
         } else {
             panel.bg(colors.panel_fill())
         };
-        root.relative().children(self.render_actions(window))
+        root.relative()
+            .when(!self.compact_meeting && self.can_drag(), |root| {
+                let edge = crate::native::RESIZE_EDGE;
+                root.child(
+                    self.drag_grip(PANEL_INSET - edge)
+                        .absolute()
+                        .top(px(edge))
+                        .left(px(PANEL_INSET))
+                        .right(px(PANEL_INSET)),
+                )
+            })
+            .children(self.render_actions(window))
     }
 }

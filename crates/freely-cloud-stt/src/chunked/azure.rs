@@ -99,10 +99,18 @@ impl ChunkedSpeechRecognizer {
             .send()
             .await
             .map_err(request_error)?;
-        match response.status().as_u16() {
-            200 => Ok(()),
-            status => Err(status_error(status)),
+        if response.status().as_u16() != 200 {
+            return Err(status_error(response.status().as_u16()));
         }
+        // Reject empty responses, JSON errors and HTML sign-in pages.
+        // Do not retain or log the disposable credential from this probe.
+        let token = zeroize::Zeroizing::new(
+            crate::http::bounded_response(response, 16 * 1024, request_error).await?,
+        );
+        if !crate::http::valid_bearer_token(token.trim_ascii()) {
+            return Err(CloudSpeechError::Protocol);
+        }
+        Ok(())
     }
 }
 

@@ -1,7 +1,115 @@
 use super::*;
 use crate::pcm::CHUNK_BYTES;
+use crate::test_support::{rpc::Exchange, within, Fixture};
+use freely_core::{SourceEpoch, TranscriptEvent};
 use futures_util::StreamExt;
 use std::{future::Future, sync::atomic::AtomicBool};
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn catalogue_rejects_expired_tokens_then_accepts_a_fresh_project_token_without_audio() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metadata = r#"{"locationId":"eu","metadata":{"languages":{"models":{"ru-RU":{"modelFeatures":{"chirp_3":{}}}}}}}"#;
+    for (token, status, body, expected) in [
+        (
+            "expired",
+            401,
+            "sensitive response",
+            Err(CloudSpeechError::Authentication),
+        ),
+        (
+            "forbidden",
+            403,
+            "sensitive response",
+            Err(CloudSpeechError::Authentication),
+        ),
+        ("replaced", 200, metadata, Ok(())),
+    ] {
+        let mut voice = GoogleSpeechRecognizer::new(
+            GoogleSpeechRegion::Eu,
+            "fixture-project",
+            "chirp_3",
+            "ru-RU",
+            token,
+        )
+        .unwrap();
+        voice.endpoint_override = Some(listener.local_addr().unwrap());
+        let server = async {
+            let mut input = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut headers).await.unwrap() > 0);
+                assert!(headers.len() < 8192);
+            }
+            let mut lines = headers.lines();
+            assert_eq!(
+                lines.next(),
+                Some("GET /v2/projects/fixture-project/locations/eu HTTP/1.1")
+            );
+            assert!(headers
+                .lines()
+                .any(|h| h == format!("authorization: Bearer {token}")));
+            assert!(headers
+                .lines()
+                .any(|h| h == "x-goog-user-project: fixture-project"));
+            assert!(input.buffer().is_empty());
+            let reply = format!("HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            input.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        };
+        let (result, ()) = within(async { tokio::join!(voice.verify_connection(), server) }).await;
+        assert_eq!(result, expected);
+    }
+}
+
+#[tokio::test]
+async fn google_grpc_checks_project_and_token_on_the_actual_transcription_stream() {
+    use protocol::{Alternative, RecognitionResult, TimeOffset};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for denied in [true, false] {
+        let mut voice = recognizer();
+        voice.endpoint_override = Some(listener.local_addr().unwrap());
+        let options = voice.session_options();
+        let mut session = Fixture::start(voice, SourceEpoch::new(1));
+        session.offer_100ms(0.125, 0.0);
+        let mut call = within(Exchange::accept(
+            &listener,
+            STREAMING_METHOD,
+            "Bearer fixture-bearer",
+            Some("fixture-project"),
+            options,
+            Some(StreamingRequest::audio([0, 16].repeat(1600))),
+        ))
+        .await;
+        if denied {
+            call.finish(tonic::Code::PermissionDenied);
+            within(session.worker).await.unwrap();
+            assert_eq!(
+                session.pipeline.snapshot().cloud_failure,
+                Some(CloudSpeechError::Authentication)
+            );
+            continue;
+        }
+        call.send(StreamingResponse {
+            results: vec![RecognitionResult {
+                alternatives: vec![Alternative {
+                    transcript: "Привет".into(),
+                    ..Default::default()
+                }],
+                is_final: true,
+                result_end_offset: Some(TimeOffset {
+                    seconds: 0,
+                    nanos: 100_000_000,
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            matches!(within(session.events.recv()).await, Some(TranscriptEvent::Finalize(text)) if text.text == "Привет")
+        );
+        session.stop().await;
+    }
+}
 
 #[tokio::test]
 async fn queued_audio_does_not_advance_google_timestamps() {

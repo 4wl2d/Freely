@@ -24,6 +24,16 @@ pub(crate) fn read() -> Result<DesktopSettings, PreferencesError> {
     store()?.read_existing()
 }
 
+/// Recheck the reviewed recipient before a probe can access a saved key or
+/// send a billable request. The host checks it again under the write lock.
+pub(crate) fn answers_unchanged(
+    expected: &freely_mac_host::protocol::AnswerRouteSelection,
+) -> bool {
+    read().is_ok_and(|settings| {
+        freely_mac_host::protocol::AnswerRouteSelection::from_settings(&settings) == *expected
+    })
+}
+
 /// A writer may have reselected a key since the host saved its replacement.
 /// Keep the lock until the scoped deletion finishes. Fail closed on contention.
 pub(crate) fn with_current_routes(retire: impl FnOnce(DesktopSettings) -> bool) -> bool {

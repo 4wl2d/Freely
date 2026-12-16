@@ -7,7 +7,8 @@ use super::{
     display_share_owner::{self, DisplayShareOwner, PanelPrivacy},
     panel_host::HostedSmokeControl,
     resident_panel::PanelStartup,
-    smoke, text_scale, tray, Desktop, SetupWindow, COMPACT_SIZE, MIN_WIDTH, PANEL_SIZE,
+    smoke, text_scale, tray, Desktop, SetupWindow, COMPACT_SIZE, MIN_WIDTH, ONBOARDING_SIZE,
+    PANEL_SIZE,
 };
 use anyhow::{bail, Context as _, Result};
 use freely_desktop::pending_settings::PendingSettingsWork;
@@ -55,6 +56,7 @@ pub(super) fn run_resident_panel(
         owner_connected,
     } = startup;
     let visible = !state.mode().is_hidden();
+    let initial_position = desktop.expanded_position;
     let privacy = PanelPrivacy {
         state,
         shortcuts_available,
@@ -81,6 +83,14 @@ pub(super) fn run_resident_panel(
                 ));
                 let _ = cx.update(|cx| cx.quit());
                 return;
+            }
+            // Restore while the guard still blocks visible activation. Moving
+            // a native window can synchronously reenter GPUI.
+            if let Some(position) = initial_position {
+                let hwnd = handle.update(cx, |_, window, _| compact_position::panel_handle(window));
+                if let Ok(Some(hwnd)) = hwnd {
+                    let _ = compact_position::place_in_work_area(hwnd, Some(position), false);
+                }
             }
             if visible {
                 let _ = handle.update(cx, |view, window, _| {
@@ -157,9 +167,19 @@ fn open_window(resident: Option<Resident>, cx: &mut App) -> Result<WindowHandle<
     } else {
         None
     };
+    let initial_size = if resident
+        .as_ref()
+        .is_some_and(|state| state.desktop.onboarding.is_some())
+    {
+        ONBOARDING_SIZE
+    } else {
+        PANEL_SIZE
+    };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None, PANEL_SIZE, cx,
+            None,
+            initial_size,
+            cx,
         ))),
         titlebar: Some(TitlebarOptions {
             title: Some("Freely".into()),

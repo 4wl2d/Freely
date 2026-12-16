@@ -7,7 +7,7 @@ use crate::Message;
 use freely_desktop::macos_diagnostics;
 use freely_diag::DiagnosticValue;
 use freely_mac_host::protocol::{
-    DiagnosticsReply, PanelEvent, ShellAction, TranscriptExport, TranscriptExportError,
+    DiagnosticsReply, PanelEvent, TranscriptExport, TranscriptExportError,
 };
 use gpui::AsyncApp;
 use objc2_app_kit::NSWindow;
@@ -45,7 +45,7 @@ impl PanelRuntime {
                     ));
                 }
             }
-            Some(EndChoiceEffect::End) => self.publish_hide_or_end(cx, ShellAction::End)?,
+            Some(EndChoiceEffect::End) => self.publish_end(cx)?,
             Some(EndChoiceEffect::Cancelled) | None => {}
         }
         Ok(())

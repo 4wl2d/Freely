@@ -3,7 +3,7 @@ use super::{publish, publish_if_some, PanelRuntime};
 use crate::model::{ModelAction, ModelControl, ModelControlOrigin, ModelController, ModelState};
 use crate::preparation::SetupChoice;
 use crate::settings_window::SettingsSection;
-use crate::view::welcome;
+use crate::view::welcome::{self, SetupPage};
 use freely_mac_host::protocol::{ApiAnswerSettingsFailure, PanelEvent};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallProgress;
@@ -20,28 +20,55 @@ impl PanelRuntime {
         if running || !self.panel.window.isVisible() {
             return Ok(());
         }
-        let (next, preparing) = self.window.update(cx, |view, _, cx| {
+        if let welcome::Action::CancelStart(request) = action {
+            let pending = self.window.read_with(cx, |view, _| {
+                !view.cloud_speech.awaiting_consent()
+                    && view.preparation.as_ref().is_some_and(|prep| {
+                        matches!(prep.page, SetupPage::Ready | SetupPage::Preparation)
+                            && prep.submitting
+                            && prep.pending_start == Some(request)
+                    })
+            })?;
+            if pending {
+                self.publish_end(cx)?;
+            }
+            return Ok(());
+        }
+        let (next, check_model) = self.window.update(cx, |view, window, cx| {
             if !view.can_open_setup_editor() {
                 return (None, false);
             }
-            let can_continue = view.has_answer_connection();
             let Some(prep) = &mut view.preparation else {
                 return (None, false);
             };
             let previous_page = prep.page;
-            let next =
-                prep.page
-                    .activate(action, &mut prep.choices.interface_language, can_continue);
-            let preparing = previous_page != prep.page && prep.is_preparing();
-            if preparing {
+            if previous_page == SetupPage::Audio && action == welcome::Action::ConfirmAudio {
                 prep.refresh_sources();
             }
-            if previous_page != prep.page || next.is_some() {
-                cx.notify();
+            let next = view.activate_welcome(action);
+            let Some(prep) = view.preparation.as_mut() else {
+                return (None, false);
+            };
+            let changed = previous_page != prep.page;
+            if changed {
+                if matches!(prep.page, SetupPage::Audio | SetupPage::Ready) {
+                    prep.refresh_sources();
+                }
+                if previous_page == SetupPage::Welcome && prep.page == SetupPage::Audio {
+                    prep.check_initial_microphone();
+                }
+                // Return Tab navigation to the new page, never to a retired button.
+                if let Some(focus) = &prep.setup_focus {
+                    window.focus(focus);
+                }
             }
-            (next, preparing)
+            cx.notify();
+            (
+                next,
+                changed && prep.page == SetupPage::Speech && view.cloud_speech.saved.is_none(),
+            )
         })?;
-        if preparing && self.model.is_none() {
+        if check_model && self.model.is_none() {
             self.reload_local_model(cx)?;
         }
         if let Some(next) = next {
@@ -55,6 +82,11 @@ impl PanelRuntime {
             return Ok(());
         }
         let event = self.window.update(cx, |view, _, cx| {
+            if view.can_request_start() {
+                if let Some(prep) = view.preparation.as_mut() {
+                    prep.refresh_sources();
+                }
+            }
             let event = view.start_prepared();
             cx.notify();
             event
@@ -222,7 +254,7 @@ impl PanelRuntime {
             if let Some(prep) = view
                 .preparation
                 .as_mut()
-                .filter(|prep| prep.is_preparing() || speech_settings)
+                .filter(|prep| prep.page.needs_model() || speech_settings)
             {
                 prep.model = if local {
                     let (controller, preview) =

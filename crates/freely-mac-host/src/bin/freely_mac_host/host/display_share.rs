@@ -51,7 +51,7 @@ impl Host {
         }
         self.ui_revision += 1;
         self.error = None;
-        self.hide();
+        self.retire_panel();
         true
     }
 

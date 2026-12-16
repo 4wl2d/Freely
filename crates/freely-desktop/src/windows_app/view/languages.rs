@@ -6,18 +6,15 @@ use crate::windows_app::{AnswerLanguageOwner, SetupWindow, WhisperLanguageSelect
 use freely_storage::DesktopLocalSpeechModel;
 use gpui::{div, prelude::*, Context, Div};
 
-pub(super) fn render_whisper_language(
-    saved: &str,
-    meeting: Option<(uuid::Uuid, &DesktopLocalSpeechModel)>,
-    accessibility: Option<&AccessibilityFrame>,
-    style: Style,
-    cx: &Context<SetupWindow>,
-) -> Div {
-    let language = saved;
+fn whisper_code(language: &str) -> &str {
     #[cfg(feature = "whisper-local")]
     let language = freely_stt::whisper_cpp::normalize_whisper_language(Some(language))
         .map_or(language, |code| code.unwrap_or("auto"));
-    let choices = [
+    language
+}
+
+fn whisper_choices(style: Style) -> [(AccessibilityTarget, &'static str, &'static str); 3] {
+    [
         (
             AccessibilityTarget::WhisperLanguageAuto,
             "whisper-language-auto",
@@ -33,13 +30,29 @@ pub(super) fn render_whisper_language(
             "whisper-language-russian",
             style.t("Russian", "Русский"),
         ),
-    ];
-    let current = choices
+    ]
+}
+
+pub(super) fn whisper_language_name(saved: &str, style: Style) -> &str {
+    let language = whisper_code(saved);
+    whisper_choices(style)
         .iter()
         .find_map(|(target, _, label)| {
             (target.whisper_language() == Some(language)).then_some(*label)
         })
-        .unwrap_or(language);
+        .unwrap_or(language)
+}
+
+pub(super) fn render_whisper_language(
+    saved: &str,
+    meeting: Option<(uuid::Uuid, &DesktopLocalSpeechModel)>,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let language = whisper_code(saved);
+    let current = whisper_language_name(saved, style);
+    let choices = whisper_choices(style);
     let heading = if meeting.is_some() {
         style.t(
             "Whisper language for the next meeting",

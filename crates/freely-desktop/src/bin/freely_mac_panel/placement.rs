@@ -1,27 +1,23 @@
+mod drag;
+pub(crate) use drag::{DragHeader, PanelDrag};
+
 use crate::Message;
 use block2::RcBlock;
 use freely_platform_mac::panel::panel_display_identity;
 use freely_storage::PanelGeometry;
-use gpui::AsyncApp;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSScreen, NSWindow,
-};
+use objc2_app_kit::{NSApplicationDidChangeScreenParametersNotification, NSScreen, NSWindow};
 use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect};
 use std::ptr::NonNull;
-use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-
-const DRAG_POLL: Duration = Duration::from_millis(50);
 
 pub(super) struct PanelPlacement {
     mtm: MainThreadMarker,
     compact: Option<PanelGeometry>,
     expanded: Option<PanelGeometry>,
     expanded_frame: Option<NSRect>,
-    drag: Option<(u64, [f64; 2])>,
-    revision: u64,
+    drag: Option<[f64; 2]>,
 }
 
 impl PanelPlacement {
@@ -36,7 +32,6 @@ impl PanelPlacement {
             expanded: expanded.filter(|geometry| geometry.expanded && geometry.is_valid()),
             expanded_frame: None,
             drag: None,
-            revision: 0,
         }
     }
 
@@ -70,31 +65,13 @@ impl PanelPlacement {
         }
     }
 
-    pub(super) fn drag_started(
-        &mut self,
-        origin: [f64; 2],
-        cx: &AsyncApp,
-        send: &UnboundedSender<Message>,
-    ) {
-        self.revision = self.revision.wrapping_add(1);
-        self.drag = Some((self.revision, origin));
-        schedule_drag_poll(cx, send, self.revision);
+    pub(super) fn drag_started(&mut self, origin: [f64; 2]) {
+        self.drag = Some(origin);
     }
 
-    pub(super) fn poll_drag(
-        &mut self,
-        revision: u64,
-        window: &NSWindow,
-        cx: &AsyncApp,
-        send: &UnboundedSender<Message>,
-    ) -> Option<PanelGeometry> {
-        if self.drag.is_none_or(|(active, _)| active != revision) {
-            return None;
-        }
-        if left_pressed() {
-            schedule_drag_poll(cx, send, revision);
-            return None;
-        }
+    pub(super) fn finish_drag(&mut self, window: &NSWindow) -> Option<PanelGeometry> {
+        // Hide or a display change may already have consumed this drag.
+        self.drag?;
         self.finish_placement(window)
     }
 
@@ -103,11 +80,11 @@ impl PanelPlacement {
         let moved = self
             .drag
             .take()
-            .is_some_and(|(_, origin)| [frame.origin.x, frame.origin.y] != origin);
+            .is_some_and(|origin| [frame.origin.x, frame.origin.y] != origin);
         let resized = self
             .expanded_frame
             .is_some_and(|previous| previous.size != frame.size);
-        if (!moved && !resized) || left_pressed() || !window.isVisible() || !window.isMovable() {
+        if (!moved && !resized) || !window.isVisible() {
             return None;
         }
         let screen = select_screen(self.mtm, frame, None)?;
@@ -148,22 +125,6 @@ fn restored_frame(
     }
     frame.origin = NSPoint::new(saved.x, saved.y + saved.height - frame.size.height);
     frame
-}
-
-fn schedule_drag_poll(cx: &AsyncApp, send: &UnboundedSender<Message>, revision: u64) {
-    let executor = cx.background_executor();
-    let timer = executor.timer(DRAG_POLL);
-    let send = send.clone();
-    executor
-        .spawn(async move {
-            timer.await;
-            let _ = send.send(Message::PollPanelDrag(revision));
-        })
-        .detach();
-}
-
-fn left_pressed() -> bool {
-    NSEvent::pressedMouseButtons() & 1 != 0
 }
 
 fn select_screen(

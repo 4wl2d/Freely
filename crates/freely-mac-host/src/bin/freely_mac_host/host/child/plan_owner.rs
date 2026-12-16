@@ -3,7 +3,7 @@
 
 use super::{spawn_with_inherited_fds, verify_plan_child, EventSender};
 use freely_mac_host::local::{plan_owner_lock_path, try_lock_file, ProcessExit};
-use freely_mac_host::plan_owner::{Command, Receipt, Scope, INHERITED_FDS};
+use freely_mac_host::plan_owner::{BindingFailure, Command, Receipt, Scope, INHERITED_FDS};
 use freely_mac_host::protocol::{read_message, write_message};
 use std::io::{self, BufReader};
 use std::net::Shutdown;
@@ -20,6 +20,7 @@ const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 enum Phase {
     Starting,
     Headless,
+    BindingFailed(BindingFailure),
     Prepared,
     Beginning,
     Running,
@@ -38,6 +39,14 @@ impl Phase {
             {
                 Self::Prepared
             }
+            (
+                Self::Headless,
+                Receipt::BindingFailed {
+                    lease,
+                    revision,
+                    reason,
+                },
+            ) if lease == scope.lease && revision == scope.revision => Self::BindingFailed(reason),
             (Self::Beginning, Receipt::Begun { lease, revision })
                 if lease == scope.lease && revision == scope.revision =>
             {
@@ -65,6 +74,7 @@ impl Phase {
 pub(in crate::host) struct PlanOwnerProcess {
     scope: Scope,
     phase: Phase,
+    binding_failure: Option<BindingFailure>,
     initialization_started: bool,
     control: UnixStream,
     end: Option<UnixStream>,
@@ -166,6 +176,7 @@ impl PlanOwnerProcess {
         Ok(Self {
             scope,
             phase: Phase::Starting,
+            binding_failure: None,
             initialization_started: false,
             control,
             end: Some(end),
@@ -203,6 +214,9 @@ impl PlanOwnerProcess {
                         Ok(phase) => {
                             self.phase = phase;
                             self.headless_verified |= phase == Phase::Headless;
+                            if let Phase::BindingFailed(reason) = phase {
+                                self.binding_failure = Some(reason);
+                            }
                         }
                         Err(error) => {
                             self.receipt_failed = true;
@@ -252,7 +266,12 @@ impl PlanOwnerProcess {
     }
 
     pub(in crate::host) fn is_live(&self) -> bool {
-        self.end.is_some() && !self.inference_drained()
+        self.end.is_some() && self.binding_failure.is_none() && !self.inference_drained()
+    }
+
+    pub(in crate::host) fn binding_failure(&self, pending: &Scope) -> Option<BindingFailure> {
+        self.binding_failure
+            .filter(|_| !self.receipt_failed && &self.scope == pending)
     }
 
     pub(in crate::host) fn begun(&self) -> bool {
@@ -373,6 +392,38 @@ mod tests {
     }
 
     #[test]
+    fn binding_failure_requires_matching_scope_and_never_admits_a_meeting() {
+        let scope = scope();
+        let rejection = |revision| Receipt::BindingFailed {
+            lease: scope.lease,
+            revision,
+            reason: BindingFailure::Reconnect,
+        };
+        assert!(Phase::Starting
+            .accept(&scope, rejection(scope.revision))
+            .is_err());
+        assert!(Phase::Headless.accept(&scope, rejection([9; 32])).is_err());
+        let rejected = Phase::Headless
+            .accept(&scope, rejection(scope.revision))
+            .unwrap();
+        assert!(rejected
+            .accept(
+                &scope,
+                Receipt::Prepared {
+                    lease: scope.lease,
+                    revision: scope.revision,
+                }
+            )
+            .is_err());
+        assert_eq!(
+            rejected
+                .accept(&scope, Receipt::InferenceDrained { lease: scope.lease })
+                .unwrap(),
+            Phase::Drained
+        );
+    }
+
+    #[test]
     fn cancelling_before_init_closes_control_but_still_waits_for_the_child() {
         use std::io::Read;
 
@@ -386,6 +437,7 @@ mod tests {
         let mut owner = PlanOwnerProcess {
             scope: scope(),
             phase: Phase::Starting,
+            binding_failure: None,
             initialization_started: false,
             control,
             end: Some(end),

@@ -497,8 +497,8 @@ fn a_welcome_action_expires_after_a_language_or_page_change() {
     let preparation = Scope::Setup(Box::new(setup::Scope::fixture(None, true)));
     let bounds = Rect::new(2., 4., 36., 48.);
     for (target, label) in [
-        (Target::WelcomeLocal, "Start with local transcription"),
-        (Target::WelcomeConnectAnswers, "Connect AI"),
+        (Target::WelcomeStart, "Set up audio"),
+        (Target::WelcomeLanguage, "Русский"),
     ] {
         let mut published = Published::default();
         published.update(Some(english.clone()), one_sample(target, label, bounds));
@@ -514,6 +514,61 @@ fn a_welcome_action_expires_after_a_language_or_page_change() {
         assert_eq!(published.invoke(id, &russian), None);
         assert_eq!(published.invoke(id, &preparation), None);
     }
+}
+
+#[test]
+fn guide_only_invokes_painted_controls_for_the_current_step_and_readiness() {
+    use freely_desktop::onboarding::Step;
+    use freely_desktop::windows_onboarding::{Audio, Guide};
+    let page = |step, ready| {
+        Scope::Setup(Box::new(setup::Scope::guide_fixture(Guide::new(
+            step,
+            Audio::Selected,
+            ready,
+            false,
+        ))))
+    };
+    let speech = page(Step::Speech, true);
+    let unverified = page(Step::Speech, false);
+    let answers = page(Step::Answers, true);
+    let ready = page(Step::Ready, true);
+    let target = Target::GuideConfirmSpeech;
+    let mut published = Published::default();
+    published.update(
+        Some(speech.clone()),
+        one_sample(target, "Continue", Rect::new(2., 4., 150., 38.)),
+    );
+    let id = target.id(published.generation);
+    assert_eq!(
+        published.invoke(id, &speech),
+        Some(Invocation::Setup(target))
+    );
+    assert_eq!(published.invoke(id, &unverified), None);
+    assert_eq!(published.invoke(id, &answers), None);
+    assert_eq!(answers.invocation(Target::GuideUseAnswers), None);
+    assert_eq!(answers.invocation(Target::StartMeeting), None);
+    assert_eq!(
+        ready.invocation(Target::StartMeeting),
+        Some(Invocation::Setup(Target::StartMeeting))
+    );
+    assert_eq!(ready.invocation(Target::ConnectAnswers), None);
+    assert_eq!(speech.invocation(Target::WhisperLanguageAuto), None);
+    let mut whisper = freely_storage::DesktopSettings::default();
+    whisper.local_speech = freely_storage::DesktopLocalSpeechModel::Whisper {
+        model_id: "whisper-base-q5_1".to_owned(),
+    };
+    let page = |step| {
+        let guide = Guide::new(step, Audio::Selected, true, false);
+        Scope::Setup(Box::new(
+            setup::Scope::guide_fixture(guide).with_saved_settings(whisper.clone()),
+        ))
+    };
+    let language = Target::WhisperLanguageAuto;
+    assert_eq!(
+        page(Step::Speech).invocation(language),
+        cfg!(feature = "whisper-local").then_some(Invocation::Setup(language))
+    );
+    assert_eq!(page(Step::Answers).invocation(language), None);
 }
 
 #[test]

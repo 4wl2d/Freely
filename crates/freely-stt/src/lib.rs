@@ -48,7 +48,9 @@ pub struct SpeechHypothesis {
 pub enum CloudSpeechError {
     #[error("The cloud speech configuration is invalid. Check the region, model and language.")]
     Configuration,
-    #[error("The cloud speech provider refused the credentials. Check the connection settings.")]
+    #[error(
+        "Cloud speech authentication failed. Verify the saved credentials in speech settings."
+    )]
     Authentication,
     #[error(
         "The cloud speech provider limited this connection. Wait before resuming this source."

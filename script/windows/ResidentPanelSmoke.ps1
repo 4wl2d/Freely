@@ -421,8 +421,8 @@ function Assert-FreelyHostedWelcome {
         $evidence.finalLanguage = 'ru'
         $evidence.verifiedLanguages = @('en', 'ru')
         $evidence.disclosure = $true
-        $evidence.localTranscriptionInvokable = $true
-        $evidence.connectAiInvokable = $true
+        $evidence.setupAudioInvokable = $true
+        $evidence.providerChoiceDeferred = $true
     }
     finally {
         Write-FreelyResidentEvidence $Report $evidence

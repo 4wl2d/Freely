@@ -376,6 +376,7 @@ async fn expired_provider_session_reopens_only_on_fresh_authorized_audio() {
 async fn connection_probe_checks_begin_and_terminates_without_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
+    crate::test_support::deny_upgrade(&listener, recognizer(address).verify_connection()).await;
     let server = tokio::spawn(async move {
         let mut socket = accept(&listener).await;
         begin(&mut socket, MODEL).await;

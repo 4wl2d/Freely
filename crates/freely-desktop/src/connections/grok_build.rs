@@ -27,6 +27,21 @@ pub enum DesktopGrokBuildError {
     ReloadRequired,
 }
 
+impl DesktopGrokBuildError {
+    pub fn requires_reconnect(&self) -> bool {
+        match self {
+            Self::Connection(cause) | Self::Response(LlmError::GrokBuild(cause)) => matches!(
+                cause,
+                GrokBuildError::SignInRequired
+                    | GrokBuildError::SignInFailed
+                    | GrokBuildError::NotInstalled
+                    | GrokBuildError::ModelUnavailable
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Uses a separate Freely account profile managed by the installed Grok Build CLI.
 /// A failure never changes the model, account, or billing route. Provider
 /// usage and any account-enabled additional charges apply to the sample.
@@ -92,8 +107,12 @@ impl DesktopGrokBuild {
     }
 
     /// Invoke the official client's browser login only for an explicit sign-in
-    /// action. The CLI owns the credentials.
+    /// action. The CLI owns the credentials and exposes no stable account ID.
+    /// First commit the reviewed model's removal with `disconnect_saved`.
     pub async fn sign_in(&self) -> Result<Vec<String>, DesktopGrokBuildError> {
+        if self.store.read_existing()?.grok_build_answer.is_some() {
+            return Err(DesktopGrokBuildError::SelectionChanged);
+        }
         Ok(plan_models(self.runtime.desktop_sign_in().await?))
     }
 
@@ -334,6 +353,215 @@ mod tests {
             "You are logged in with an API key.\nAvailable models:\n * grok-4.7 (You are logged in with grok.com.)",
         );
         assert_eq!(account, Err(GrokBuildError::SignInRequired));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn switching_grok_accounts_cannot_reuse_a_saved_model_after_restart() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("fixture-grok");
+        let auth = root.path().join("fixture-account");
+        fs::write(&auth, "profile-a").unwrap();
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  login)
+    printf 'profile-b' > "$GROK_AUTH_PATH"
+    test ! -f "$GROK_AUTH_PATH.fail"
+    ;;
+  models) printf 'You are logged in with grok.com.\n * grok-4.7\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let open = || DesktopGrokBuild {
+            store: DesktopSettingsStore::new(root.path()),
+            runtime: GrokBuildRuntime::new(
+                executable.clone(),
+                auth.clone(),
+                root.path().join("runs"),
+            ),
+        };
+        let client = open();
+        let selected = GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        };
+        let mut settings = DesktopSettings::default();
+        settings
+            .select_grok_build_answer(Some(selected.clone()))
+            .unwrap();
+        client.store.open_writer().unwrap().save(&settings).unwrap();
+        // A stale login must not be able to replace A while Freely can still
+        // authorize requests for the saved model.
+        assert!(matches!(
+            client.sign_in().await,
+            Err(DesktopGrokBuildError::SelectionChanged)
+        ));
+        assert_eq!(fs::read_to_string(&auth).unwrap(), "profile-a");
+        client.disconnect(&selected).unwrap();
+        for fail in [true, false] {
+            let marker = auth.with_extension("fail");
+            if fail {
+                fs::write(&marker, "").unwrap();
+            } else {
+                fs::remove_file(&marker).unwrap();
+            }
+            let result = client.sign_in().await;
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(fs::read_to_string(&auth).unwrap(), "profile-b");
+            let reopened = open();
+            assert!(!reopened
+                .store
+                .read_existing()
+                .unwrap()
+                .has_answer_provider());
+            assert!(matches!(
+                reopened
+                    .bind_selected_provider(&selected, Arc::default())
+                    .await,
+                Err(DesktopGrokBuildError::SelectionChanged)
+            ));
+        }
+
+        let mut competing = DesktopSettings::default();
+        competing.api_answer = Some(ApiAnswerSettings::new(
+            freely_storage::ApiAnswerProvider::Xai,
+            "grok-4.7".into(),
+        ));
+        client
+            .store
+            .open_writer()
+            .unwrap()
+            .save(&competing)
+            .unwrap();
+        client.sign_in().await.unwrap();
+        assert_eq!(open().store.read_existing().unwrap(), competing);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fixture_cli_connects_verifies_answers_and_reconnects_after_sign_out() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("fixture-grok");
+        let auth = root.path().join("fixture-account");
+        // Exercise the real child process, account parser and stream protocol.
+        // The fixture never opens a browser or contacts the provider.
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+test -z "${XAI_API_KEY:-}"
+test -f "$GROK_HOME/config.toml"
+case "$1" in
+  login) umask 077; printf 'fixture' > "$GROK_AUTH_PATH" ;;
+  models)
+    test -f "$GROK_AUTH_PATH"
+    printf 'You are logged in with grok.com.\n * grok-4.7\n - auto\n'
+    ;;
+  --agent)
+    test -f "$GROK_AUTH_PATH"
+    while [ "$1" != "--model" ]; do shift; done
+    test "$2" = "grok-4.7"
+    while [ "$1" != "--prompt-file" ]; do shift; done
+    if grep -q FREELY_READY "$2"; then answer=FREELY_READY; else answer=fixture-answer; fi
+    printf '%s\n' '{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}'
+    printf '{"type":"result","result":"%s","stop_reason":"end_turn","is_error":false}\n' "$answer"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let client = DesktopGrokBuild {
+            store: DesktopSettingsStore::new(root.path()),
+            runtime: GrokBuildRuntime::new(executable, auth.clone(), root.path().join("runs")),
+        };
+        let selected = GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        };
+        assert!(matches!(
+            client.models().await,
+            Err(DesktopGrokBuildError::Connection(
+                GrokBuildError::SignInRequired
+            ))
+        ));
+        assert_eq!(client.sign_in().await.unwrap(), ["grok-4.7"]);
+        assert!(matches!(
+            client.verify_model("auto").await,
+            Err(DesktopGrokBuildError::Connection(
+                GrokBuildError::ModelUnavailable
+            ))
+        ));
+        assert!(client
+            .store
+            .read_existing()
+            .unwrap()
+            .grok_build_answer
+            .is_none());
+        client
+            .verify_and_select_model(&selected.model)
+            .await
+            .unwrap();
+        let provider = client
+            .bind_selected_provider(&selected, Arc::default())
+            .await
+            .unwrap();
+        let mut answer = provider
+            .stream(LlmRequest::new(
+                "Answer briefly.",
+                "Fixture",
+                32,
+                "test-session",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            answer.recv().await,
+            Some(Ok(LlmEvent::ProviderPrivacy { .. }))
+        ));
+        assert_eq!(
+            answer.recv().await,
+            Some(Ok(LlmEvent::TextDelta("fixture-answer".into())))
+        );
+        assert_eq!(answer.recv().await, Some(Ok(LlmEvent::Completed)));
+        assert!(answer.recv().await.is_none());
+
+        fs::remove_file(&auth).unwrap();
+        assert!(matches!(
+            client
+                .bind_selected_provider(&selected, Arc::default())
+                .await,
+            Err(DesktopGrokBuildError::Connection(
+                GrokBuildError::SignInRequired
+            ))
+        ));
+        client.disconnect(&selected).unwrap();
+        assert!(client
+            .store
+            .read_existing()
+            .unwrap()
+            .grok_build_answer
+            .is_none());
+        client.sign_in().await.unwrap();
+        client
+            .verify_and_select_model(&selected.model)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.store.read_existing().unwrap().grok_build_answer,
+            Some(selected)
+        );
     }
 
     #[test]

@@ -20,8 +20,13 @@ impl GoogleSpeechRecognizer {
             .timeout(OPEN_TIMEOUT)
             .build()
             .map_err(|_| CloudSpeechError::Configuration)?;
+        let endpoint = self.endpoint();
+        #[cfg(test)]
+        let endpoint = self
+            .endpoint_override
+            .map_or_else(|| endpoint.to_owned(), crate::test_support::rpc::url);
         let response = client
-            .get(format!("{}/v2/{}", self.endpoint(), self.location()))
+            .get(format!("{endpoint}/v2/{}", self.location()))
             .bearer_auth(self.access_token.as_str())
             .header("x-goog-user-project", &self.project)
             .send()

@@ -231,6 +231,73 @@ async fn accept_stored_revocation(
 }
 
 #[tokio::test]
+async fn revoked_account_reconnects_with_the_same_identity_and_fresh_approval() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let vault = MemoryPlanVault::default();
+        let (registration, mut plan) = sign_in_to_vault(&listener, &origin, &client, &vault).await;
+        let ((), result) = tokio::join!(
+            async {
+                accept_stored_revocation(&listener, &origin, &vault)
+                    .await
+                    .send("200 OK", "application/json", b"")
+                    .await;
+            },
+            plan.sign_out(&client)
+        );
+        assert_eq!(result.unwrap(), ChatGptPlanSignOut::Revoked);
+        vault.phase_is("signed_out");
+        drop(plan);
+
+        let host = registration.host_id();
+        let attempt = client.begin(host, Some(&registration)).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host, true);
+        let ((), account) = tokio::join!(
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT),
+            finish_login(&client, attempt, &browser, false),
+        );
+        let mut reopened = ChatGptStoredPlan::open(registration, Box::new(vault)).unwrap();
+        reopened.install(account.unwrap()).unwrap();
+        assert_eq!(
+            client.models(reopened.account().unwrap()).await,
+            Err(ChatGptAuthError::PlanApprovalRequired)
+        );
+        reopened.approve_plan_use().unwrap();
+        let ((), models) = tokio::join!(
+            serve_plan_catalog(&listener),
+            client.models(reopened.account().unwrap())
+        );
+        assert_eq!(models.unwrap()[0].slug, PLAN_SLUG);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_refresh_requires_browser_sign_in_without_a_token_replay() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let vault = MemoryPlanVault::default();
+        let (_, mut plan) = sign_in_to_vault(&listener, &origin, &client, &vault).await;
+        let ((), result) = tokio::join!(
+            async {
+                accept_refresh(&listener, &origin, &vault)
+                    .await
+                    .send(
+                        "400 Bad Request",
+                        "application/json",
+                        br#"{"error":"invalid_grant"}"#,
+                    )
+                    .await;
+            },
+            plan.refresh(&client)
+        );
+        assert_eq!(result, Err(ChatGptPlanStateError::ReauthorizationRequired));
+        assert_refresh_requires_new_sign_in(&mut plan, &client, &listener).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn interrupted_sign_out_reopens_fenced_and_clears_tokens_even_if_revocation_fails() {
     within(async {
         let (listener, origin, client) = authority().await;

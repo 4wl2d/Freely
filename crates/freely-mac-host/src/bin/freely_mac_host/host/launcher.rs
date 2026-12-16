@@ -3,7 +3,7 @@
 
 use super::{DisplayShare, Event, EventSender, Host};
 use freely_mac_host::local::{HostStatus, Request, DISPLAY_SHARE_TIMEOUT};
-use freely_mac_host::protocol::{read_message, write_message};
+use freely_mac_host::protocol::{read_message, write_message, TranscriptDetail};
 use std::io::{self, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
@@ -73,12 +73,14 @@ impl Host {
                     self.panel_actions.probe_passive = true;
                 }
             }
-            Request::Quit => {
-                self.quitting = true;
-                self.hide();
-                self.end();
-            }
+            Request::Quit => self.quit(),
         }
+    }
+
+    pub(super) fn quit(&mut self) {
+        self.quitting = true;
+        self.retire_panel();
+        self.end();
     }
 
     pub(super) fn status(&self) -> HostStatus {
@@ -114,14 +116,15 @@ impl Host {
                     && !self.desired_visible
                     && !self.quitting
                     && self.pending_start.is_none()
-                    && self.panel.is_none()
+                    && self.panel.as_ref().is_some_and(|panel| {
+                        !panel.visible
+                            && !panel.is_closing()
+                            && panel.process.pid() == proof.panel_pid
+                            && panel.revision == proof.hide_revision
+                    })
                     && self.session.is_none()
                     && self.revision == proof.hide_revision
                     && self.shell.display_share() == DisplayShare::Inactive
-                    && self
-                        .panel_exit
-                        .as_ref()
-                        .is_some_and(|exit| proof.matches_panel_exit(exit))
             }),
             hotkeys: self.hotkeys.status(),
             hotkey_tap: self.hotkeys.tap_status(),
@@ -134,6 +137,14 @@ impl Host {
             session_status: self.session_snapshot.status.clone(),
             session_error: self.session_snapshot.error.clone(),
             transcript_segments: self.session_snapshot.transcript_segments,
+            latest_final_start_seconds: self
+                .session_snapshot
+                .transcript
+                .iter()
+                .filter_map(|line| line.timing)
+                .filter(|timing| timing.detail == TranscriptDetail::Final)
+                .map(|timing| timing.start_seconds)
+                .max(),
             audio_seconds: self.session_snapshot.audio_seconds,
             generation_status: self.session_snapshot.generation_status.clone(),
             passive: self.passive.clone(),

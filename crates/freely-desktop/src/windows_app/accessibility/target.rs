@@ -8,6 +8,7 @@ use freely_core::AudioSource;
 use freely_desktop::answer_actions::AnswerAction;
 use freely_desktop::answer_preferences::Action as AnswerOption;
 use freely_desktop::profiles::Action as ProfileAction;
+use freely_desktop::windows_onboarding::Action as GuideAction;
 
 // The low bits hold fixed targets followed by the painted choices. Changing the
 // source list or its approvals invalidates retained UIA references even when
@@ -52,6 +53,10 @@ targets! {
     NextAnswerLanguageStatus,
     NextAnswerLanguageEnglish,
     NextAnswerLanguageRussian,
+    WelcomeIntro,
+    WelcomeLanguage,
+    WelcomeStart,
+    GuideBack,
     ModelStatus,
     Language,
     VerifyModel,
@@ -66,10 +71,14 @@ targets! {
     UseTranscriptionOnly,
     UseSavedAnswerModel,
     StartMeeting,
-    WelcomeIntro,
-    WelcomeLanguage,
-    WelcomeLocal,
-    WelcomeConnectAnswers,
+    GuideConfirmAudio,
+    GuideConfirmSpeech,
+    GuideTranscriptionOnly,
+    GuideUseAnswers,
+    GuideMoreOptions,
+    GuidePrivacy,
+    GuideRefresh,
+    GuideModelChoices,
     SpeechConsentDisclosure,
     CancelSpeechConsent,
     ConfirmSpeechConsent,
@@ -165,6 +174,18 @@ targets! {
 }
 
 impl Target {
+    pub(in crate::windows_app) fn guide_action(self) -> Option<GuideAction> {
+        Some(match self {
+            Self::WelcomeStart => GuideAction::Begin,
+            Self::GuideConfirmAudio => GuideAction::ConfirmAudio,
+            Self::GuideConfirmSpeech => GuideAction::ConfirmSpeech,
+            Self::GuideTranscriptionOnly => GuideAction::TranscriptionOnly,
+            Self::GuideUseAnswers => GuideAction::UseAnswers,
+            Self::GuideBack => GuideAction::Back,
+            _ => return None,
+        })
+    }
+
     pub(super) fn role(self) -> Role {
         match self {
             Target::Status

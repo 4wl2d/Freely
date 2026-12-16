@@ -116,6 +116,49 @@ async fn custom_verification_uses_the_exact_base_key_model_and_synthetic_text() 
 }
 
 #[tokio::test]
+async fn custom_server_rejects_credentials_then_verifies_and_streams_on_the_selected_route() {
+    for keyed in [true, false] {
+        within(async {
+            let listener = listen().await;
+            let base = format!("http://{}/tenant/v1", listener.local_addr().unwrap());
+            let new_connection = |key| {
+                if keyed {
+                    let endpoint = CustomAnswerEndpoint::new(&base, CustomAnswerAuth::new_api_key()).unwrap();
+                    CustomAnswerConnection::with_api_key(&endpoint, key).unwrap()
+                } else {
+                    let endpoint = CustomAnswerEndpoint::new(&base, CustomAnswerAuth::None).unwrap();
+                    CustomAnswerConnection::new(&endpoint, None).unwrap()
+                }
+            };
+            let server = tokio::spawn(async move {
+                let (mut denied, _) = accept_auth(&listener, "GET", "/tenant/v1/models", keyed.then_some("Bearer fixture-expired")).await;
+                respond(&mut denied, 401, "", KEY, KEY.len()).await;
+                let (mut catalog, _) = accept_auth(&listener, "GET", "/tenant/v1/models", keyed.then_some(BEARER)).await;
+                send_json(&mut catalog, json!({"data": [{"id": MODEL}]})).await;
+                for expected in ["Say hello.", CONTEXT] {
+                    let (mut chat, body) = accept_auth(&listener, "POST", "/tenant/v1/chat/completions", keyed.then_some(BEARER)).await;
+                    assert_eq!(body["model"], MODEL);
+                    assert_eq!(body["messages"][1]["content"], expected);
+                    let reply = frame(json!({"model": MODEL, "choices": [{"index":0,"delta":{"content":VISIBLE},"finish_reason":"stop"}]})) + DONE;
+                    send_sse(&mut chat, &reply, reply.len()).await;
+                }
+            });
+            let first = new_connection("fixture-expired");
+            assert_eq!(first.verify(MODEL).await, Err(LlmError::CustomAnswer(CompatibleChatError::Unauthorized { status: 401 })));
+            let selected = new_connection(KEY);
+            let saved = selected.verify(MODEL).await.unwrap();
+            assert_eq!(saved.endpoint.auth.credential_id().is_some(), keyed);
+            if keyed {
+                assert!(first.answer_provider(&saved, Arc::default()).is_err());
+            }
+            let adapter = selected.answer_provider(&saved, Arc::default()).unwrap();
+            collect(adapter.stream(request()).await).await.assert_completed(VISIBLE);
+            server.await.unwrap();
+        }).await;
+    }
+}
+
+#[tokio::test]
 async fn custom_answer_caps_apply_per_request_without_raising_the_service_limit() {
     within(async {
         let listener = listen().await;
@@ -285,6 +328,38 @@ async fn chat_fixture(profile: NamedChatProfile, path: &'static str, body: Strin
     let outcome = collect(provider.stream(request()).await).await;
     server.await.unwrap();
     outcome
+}
+
+#[tokio::test]
+async fn named_chat_reconnects_with_a_new_api_key_after_rejection() {
+    for profile in [
+        NamedChatProfile::DeepSeek,
+        NamedChatProfile::Mistral,
+        NamedChatProfile::Groq,
+        NamedChatProfile::OpenRouter,
+    ] {
+        let listener = listen().await;
+        crate::http::fixture::assert_catalog_denial(
+            &listener,
+            profile.models_path(),
+            connect(&listener, profile).models(),
+        )
+        .await;
+        let vault = Arc::new(InMemoryCredentialStore::default());
+        let adapter =
+            CompatibleChatProvider::new(profile, vault.clone(), MODEL, Arc::default(), None)
+                .with_fixture_origin(&format!("http://{}", listener.local_addr().unwrap()));
+        crate::http::fixture::verify_reconnection(
+            &listener,
+            &adapter,
+            &vault,
+            profile.chat_path(),
+            "authorization",
+            profile.failure(CompatibleChatError::Unauthorized { status: 401 }),
+            [delta(VISIBLE).as_str(), STOP, DONE].concat().as_bytes(),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

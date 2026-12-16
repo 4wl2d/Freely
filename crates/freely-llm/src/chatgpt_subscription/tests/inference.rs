@@ -69,6 +69,52 @@ async fn expect_plan_answer(mut stream: LlmEventStream) {
 }
 
 #[tokio::test]
+async fn rejected_catalog_revokes_stale_model_proof_until_a_new_catalog_succeeds() {
+    within(async {
+        let (listener, origin, client) = authority().await;
+        let host_id = Uuid::new_v4();
+        let attempt = client.begin(host_id, None).await.unwrap();
+        let browser = Browser::for_attempt(&attempt, &origin, host_id, false);
+        let server = async {
+            serve_login(&listener, &origin, &browser, Some(SCOPES), SUBJECT).await;
+            serve_plan_catalog(&listener).await;
+            for status in ["401 Unauthorized", "403 Forbidden"] {
+                HttpRequest::accept(&listener, "GET /v1/models")
+                    .await
+                    .send(status, "application/json", b"{}")
+                    .await;
+                serve_plan_catalog(&listener).await;
+            }
+            serve_complete_plan_response(&listener).await;
+        };
+        let workflow = async {
+            let mut account = finish_login(&client, attempt, &browser, true)
+                .await
+                .unwrap();
+            account.approve_plan_use().unwrap();
+            client.models(&account).await.unwrap();
+            let provider = client
+                .answer_provider(&account, PLAN_SLUG, Arc::default())
+                .unwrap();
+            for status in [401, 403] {
+                assert_eq!(
+                    client.models(&account).await,
+                    Err(ChatGptAuthError::CatalogRejected { status })
+                );
+                assert!(matches!(
+                    provider.stream(plan_request()).await,
+                    Err(LlmError::ChatGptPlan(ChatGptPlanError::ModelUnavailable))
+                ));
+                client.models(&account).await.unwrap();
+            }
+            expect_plan_answer(provider.stream(plan_request()).await.unwrap()).await;
+        };
+        tokio::join!(server, workflow);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn plan_inference_requires_current_catalog_and_sends_only_the_plan_payload() {
     within(async {
         let (listener, origin, client) = authority().await;

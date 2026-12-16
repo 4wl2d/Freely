@@ -17,7 +17,10 @@ pub use chunked::{
 pub use credentials::cloud_speech_credential_store;
 #[cfg(target_os = "macos")]
 pub use credentials::cloud_speech_keychain;
-pub use credentials::{normalize_aws_transcribe_credential, same_credential};
+pub use credentials::{
+    can_reuse_credential, normalize_aws_transcribe_credential, rechecks_saved_route,
+    same_credential,
+};
 pub use disclosure::{streaming_regional_endpoint, SpeechDisclosure};
 
 use credentials::load_credential;
@@ -29,6 +32,14 @@ use freely_storage::{
     AZURE_FAST_TRANSCRIPTION_PROFILE_ID,
 };
 use freely_stt::CloudSpeechError;
+
+/// Bind a Mac session failure to the exact reviewed route and credential
+/// without adding a vault ID, project or endpoint to the session snapshot.
+#[cfg(target_os = "macos")]
+pub fn speech_route_id(settings: &CloudSpeechSettings) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Some(Sha256::digest(serde_json::to_vec(settings).ok()?).into())
+}
 
 pub fn suggested_model(provider: CloudSpeechProvider) -> &'static str {
     match provider {

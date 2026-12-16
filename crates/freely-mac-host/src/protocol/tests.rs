@@ -44,6 +44,26 @@ fn initialization_and_snapshots_preserve_the_existing_json_envelopes() {
 }
 
 #[test]
+fn legacy_snapshots_have_no_denial_and_current_refusals_round_trip() {
+    let mut snapshot = SessionSnapshot::default();
+    let old = serde_json::to_value(&snapshot).unwrap();
+    assert!(old.get("answer_access_denied").is_none());
+    assert!(old.get("rejected_speech_route").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionSnapshot>(old).unwrap(),
+        snapshot
+    );
+    snapshot.answer_access_denied = true;
+    snapshot.rejected_speech_route = Some([7; 32]);
+    let new = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(new["answer_access_denied"], true);
+    assert_eq!(
+        serde_json::from_value::<SessionSnapshot>(new).unwrap(),
+        snapshot
+    );
+}
+
+#[test]
 fn source_actions_follow_capture_state_and_refuse_stale_approvals() {
     use MeetingAudioSource::{Microphone, SystemAudio};
     let mut session = SessionSnapshot {
@@ -178,6 +198,7 @@ fn preparation_preserves_the_explicit_source() {
         request_id: [1; 16],
         preparation: selection,
         transcription_only: true,
+        reviewed_answer: None,
         context: MeetingStartContext {
             notes: "Личные заметки\nдля встречи".into(),
             pinned_facts: "Meeting-local marker".into(),
@@ -191,6 +212,29 @@ fn preparation_preserves_the_explicit_source() {
     assert!(matches!(
         read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
         Some(PanelEvent::StartPrepared(choices)) if choices == start
+    ));
+
+    let selected = freely_storage::ApiAnswerSettings::new(
+        freely_storage::ApiAnswerProvider::OpenAi,
+        "reviewed-fixture-model".into(),
+    );
+    let credential_id = selected.credential_id.to_string();
+    let with_answers = MeetingStart {
+        transcription_only: false,
+        reviewed_answer: Some(Box::new(AnswerRouteSelection {
+            api_answer: Some(selected),
+            ..Default::default()
+        })),
+        ..start.clone()
+    };
+    let event = PanelEvent::StartPrepared(with_answers.clone());
+    assert!(!format!("{event:?}").contains(&credential_id));
+    assert!(!format!("{event:?}").contains("reviewed-fixture-model"));
+    wire.clear();
+    write_message(&mut wire, &event).unwrap();
+    assert!(matches!(
+        read_message::<PanelEvent>(&mut wire.as_slice()).unwrap(),
+        Some(PanelEvent::StartPrepared(received)) if received == with_answers
     ));
 
     wire.clear();

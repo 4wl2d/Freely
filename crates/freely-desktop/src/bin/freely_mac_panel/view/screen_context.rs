@@ -180,6 +180,15 @@ impl Picker {
 }
 
 impl ScreenPicker {
+    /// Hide retires this visibility revision at the host, which revokes
+    /// screen access in the meeting helper. The old view cannot receive a
+    /// revoke receipt. Retain only the request counter to fence late work.
+    pub(crate) fn retire_visibility(&mut self) -> Option<Arc<RenderImage>> {
+        self.automatic = None;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.picker.take()?.preview.map(|preview| preview.image)
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.picker.is_some()
     }

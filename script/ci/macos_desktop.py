@@ -156,23 +156,22 @@ class MountedApp:
         prior_pid = self.panel_pid
         hidden = self.owned_status(self.status("--hide"), "hide")
 
-        def retired():
+        def concealed():
             state = self.owned_status(self.status(), "wait_for_hide")
-            require(state["session_pid"] is None and state["revision"] == hidden["revision"],
+            require(state["session_pid"] is None and state["revision"] == hidden["revision"] == before["revision"] + 1,
                     "unexpected_host_change", "wait_for_hide")
-            if state["visible"] or state["panel_pid"] is not None:
-                return False
-            receipt = state["panel_exit"]
-            require(receipt and receipt["pid"] == prior_pid and receipt["revision"] == hidden["revision"]
-                    and receipt["acknowledged"] and not receipt["forced"] and receipt["code"] == 0,
-                    "panel_hide_not_acknowledged", "wait_for_hide")
-            return process(prior_pid) is None
+            require(not state["desired_visible"] and state["panel_pid"] == prior_pid
+                    and state["panel_exit"] is None and not state["display_share"]["active"]
+                    and process(prior_pid) == (os.geteuid(), self.panel),
+                    "panel_changed_during_hide", "wait_for_hide")
+            return not state["visible"]
 
-        wait_for(retired, "wait_for_hide")
+        wait_for(concealed, "wait_for_hide")
         self.owned_status(self.status("--show"), "reopen")
         current = self.wait_for_panel()
-        require(current["panel_pid"] != prior_pid and current["revision"] > hidden["revision"],
-                "panel_was_not_replaced", "reopen")
+        require(current["panel_pid"] == prior_pid and current["revision"] == hidden["revision"] + 1
+                and current["desired_visible"] and current["panel_exit"] is None,
+                "panel_changed_during_show", "reopen")
         return current
 
     def require_same_panel(self, before):
@@ -226,7 +225,7 @@ def smoke(bundle):
         except (OSError, subprocess.SubprocessError, ValueError):
             print("::notice::Optional macOS first-run window image was not collected.")
         app.hide_and_reopen(before)
-    print("Verified mounted Desktop host, panel replacement and clean exit.")
+    print("Verified mounted Desktop host, same-panel Hide and Show, and clean exit.")
 
 
 def run_diagnostic(check, *args):

@@ -59,6 +59,57 @@ async fn accept_request(listener: &TcpListener) -> (TcpStream, Value) {
 }
 
 #[tokio::test]
+async fn responses_reconnects_with_a_new_api_key_after_rejection() {
+    let listener = listen().await;
+    crate::http::fixture::assert_catalog_denial(
+        &listener,
+        "/v1/models",
+        provider(&listener).models(),
+    )
+    .await;
+    for xai in [false, true] {
+        let listener = listen().await;
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let vault = Arc::new(InMemoryCredentialStore::default());
+        let (adapter, error): (Box<dyn LlmProviding>, LlmError) = if xai {
+            let config = crate::XaiConfiguration {
+                endpoint_url: endpoint,
+                max_retries: 0,
+                ..Default::default()
+            };
+            (
+                Box::new(XaiResponsesProvider::new(
+                    vault.clone(),
+                    config,
+                    Arc::default(),
+                )),
+                XaiError::Unauthorized { status: 401 }.into(),
+            )
+        } else {
+            (
+                Box::new(OpenAiResponsesProvider::with_test_endpoint(
+                    vault.clone(),
+                    OpenAiConfiguration::new(MODEL),
+                    Arc::default(),
+                    endpoint,
+                )),
+                OpenAiError::Unauthorized { status: 401 }.into(),
+            )
+        };
+        crate::http::fixture::verify_reconnection(
+            &listener,
+            adapter.as_ref(),
+            &vault,
+            "/v1/responses",
+            "authorization",
+            error,
+            &[DELTA, COMPLETED].concat(),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn openai_catalog_uses_the_selected_api_key_and_keeps_order_and_exact_ids() {
     within(async {
         let data = [

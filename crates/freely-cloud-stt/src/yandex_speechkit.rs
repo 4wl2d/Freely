@@ -73,6 +73,8 @@ pub struct YandexSpeechKitRecognizer {
     model: String,
     language_code: String,
     api_key: Zeroizing<String>,
+    #[cfg(test)]
+    endpoint_override: Option<std::net::SocketAddr>,
 }
 
 impl YandexSpeechKitRecognizer {
@@ -101,6 +103,8 @@ impl YandexSpeechKitRecognizer {
             model: model.to_owned(),
             language_code: language_code.to_owned(),
             api_key: Zeroizing::new(api_key.to_owned()),
+            #[cfg(test)]
+            endpoint_override: None,
         })
     }
 
@@ -162,6 +166,8 @@ impl YandexSpeechKitRecognizer {
                 .connect_timeout(OPEN_TIMEOUT)
                 .tls_config(ClientTlsConfig::new().with_native_roots())
                 .map_err(|_| CloudSpeechError::Unavailable)?;
+            #[cfg(test)]
+            let endpoint = crate::test_support::rpc::endpoint(self.endpoint_override, endpoint);
             let channel: Channel = endpoint
                 .connect()
                 .await

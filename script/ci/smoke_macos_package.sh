@@ -3,7 +3,7 @@
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_OUTPUT:?}" "${FREELY_CI_RUNNER_ENVIRONMENT:?}"
 mount="$(mktemp -d "$RUNNER_TEMP/freely-mounted.XXXXXX")"
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" dist/Freely-1.0.0-macos-arm64.dmg
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" dist/Freely-1.1.0-macos-arm64.dmg
 app="$mount/Freely.app"
 
 cleanup() {

@@ -55,10 +55,12 @@ pub(crate) struct ChatGptSettingsPanel {
     sequence: u64,
     pending: Option<Pending>,
     accounts: Vec<String>,
+    signed_build_required: bool,
     // The helper binds the registration itself. The panel keeps only the
     // request that produced the visible prompt, including across refreshes.
     registration_prompt: Option<u64>,
     selected: Option<ChatGptSettingsSelection>,
+    rejected: bool,
     focused_account: Option<String>,
     profile: Option<Profile>,
     catalog: Option<Vec<ChatGptSettingsModel>>,
@@ -109,11 +111,22 @@ enum Notice {
 
 #[derive(Clone, Copy)]
 enum Failure {
+    SignedBuildRequired,
     SignInRequired,
+    Denied,
+    ClientRejected,
+    TimedOut,
+    InvalidIdentity,
+    SignOutPending,
+    AccessDenied,
+    ModelUnavailable,
+    Verification,
     PermissionMissing,
     ApprovalRequired,
     RateLimited,
-    Unavailable,
+    Connection,
+    CallbackUnavailable,
+    Vault,
     PlanFinishing,
     Changed,
     Other,
@@ -134,12 +147,47 @@ impl ChatGptSettingsPanel {
         self.selected.as_ref()
     }
 
+    pub(crate) fn reload(&self, saved: Option<ChatGptPlanAnswerSettings>) -> Self {
+        // The host keeps a process-wide last request ID across Hide and Show.
+        let mut next = Self::new(saved);
+        next.sequence = self.sequence;
+        next.rejected = self.rejected() && self.selected == next.selected;
+        next
+    }
+
     pub(crate) fn clear_selected(&mut self) {
         self.selected = None;
+        self.rejected = false;
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.selected.is_some() && self.rejected
+    }
+
+    pub(crate) fn reject_saved(&mut self) {
+        self.rejected = self.selected.is_some();
     }
 
     pub(crate) fn warn_about_retired_key(&mut self) {
         self.notice = Some(Notice::CleanupWarning);
+    }
+
+    pub(crate) fn browser_unavailable(&mut self, request_id: u64) -> Option<PanelEvent> {
+        let cancel = self.action(Action::CancelSignIn(request_id))?;
+        self.notice = Some(Notice::BrowserUnavailable);
+        Some(cancel)
+    }
+
+    fn saving(&self) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            matches!(
+                pending.operation,
+                Operation::Approve(_)
+                    | Operation::Verify { .. }
+                    | Operation::Disconnect(_)
+                    | Operation::CancelRegistration
+            )
+        })
     }
 
     pub(crate) fn close(&mut self) -> bool {
@@ -164,7 +212,9 @@ impl ChatGptSettingsPanel {
                 self.open = true;
                 return Some(event);
             }
-            Action::Close => return self.close().then_some(PanelEvent::CloseChatGptSettings),
+            Action::Close if !self.saving() => {
+                return self.close().then_some(PanelEvent::CloseChatGptSettings)
+            }
             _ => {}
         }
         if !self.open {
@@ -185,10 +235,14 @@ impl ChatGptSettingsPanel {
         match action {
             Action::Open | Action::Close => None,
             Action::Refresh => self.start(Operation::Inspect, Command::Inspect),
-            Action::NewAccount if self.registration_prompt.is_none() => {
+            Action::NewAccount
+                if self.registration_prompt.is_none() && !self.signed_build_required =>
+            {
                 self.sign_in(None, Command::BeginNewAccount)
             }
-            Action::ResumePending(id) if self.registration_prompt == Some(id) => {
+            Action::ResumePending(id)
+                if self.registration_prompt == Some(id) && !self.signed_build_required =>
+            {
                 self.sign_in(None, Command::ResumePending)
             }
             Action::RemovePendingRegistration(id) if self.registration_prompt == Some(id) => {
@@ -198,6 +252,9 @@ impl ChatGptSettingsPanel {
                 self.focused_account = Some(account_id.clone());
                 self.profile = None;
                 self.clear_catalog();
+                if self.signed_build_required {
+                    return None;
+                }
                 self.start(
                     Operation::Profile(account_id.clone()),
                     Command::Profile { account_id },
@@ -211,6 +268,9 @@ impl ChatGptSettingsPanel {
     fn account_action(&mut self, account_id: String, action: AccountAction) -> Option<PanelEvent> {
         // A response can replace the focused account between render and click.
         if self.focused_account.as_ref() != Some(&account_id) {
+            return None;
+        }
+        if self.signed_build_required && !matches!(action, AccountAction::Disconnect) {
             return None;
         }
         match action {
@@ -238,6 +298,7 @@ impl ChatGptSettingsPanel {
             }
             AccountAction::Model(slug) if self.in_catalog(&slug) => {
                 self.model = Some(slug);
+                self.notice = None;
                 None
             }
             AccountAction::Page(page) if page < self.page_count() => {
@@ -279,6 +340,10 @@ impl ChatGptSettingsPanel {
     }
 
     fn sign_in(&mut self, account_id: Option<String>, command: Command) -> Option<PanelEvent> {
+        if account_id.is_some() {
+            self.profile = None;
+            self.clear_catalog();
+        }
         self.start(
             Operation::SignIn {
                 account_id,
@@ -365,16 +430,25 @@ impl ChatGptSettingsPanel {
                     account_ids,
                     registration_pending,
                     selected,
+                    signed_build_required,
                 },
                 Operation::Inspect,
             ) => {
                 self.accounts = account_ids;
                 self.registration_prompt = registration_pending.then_some(request_id);
+                if self.selected != selected {
+                    self.rejected = false;
+                }
                 self.selected = selected;
-                if self
-                    .focused_account
-                    .as_ref()
-                    .is_some_and(|id| !self.accounts.contains(id))
+                self.signed_build_required = signed_build_required;
+                if self.signed_build_required {
+                    self.reject_saved();
+                }
+                if self.signed_build_required
+                    || self
+                        .focused_account
+                        .as_ref()
+                        .is_some_and(|id| !self.accounts.contains(id))
                 {
                     self.focused_account = None;
                     self.profile = None;
@@ -410,6 +484,14 @@ impl ChatGptSettingsPanel {
                 if !self.accounts.contains(&account_id) {
                     self.accounts.push(account_id.clone());
                 }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|saved| saved.account_id == account_id)
+                    && !(plan_permission_granted && plan_use_approved)
+                {
+                    self.rejected = true;
+                }
                 self.focused_account = Some(account_id);
                 self.profile = Some(Profile {
                     display_name,
@@ -442,6 +524,15 @@ impl ChatGptSettingsPanel {
                         selected.account_id == account_id && self.in_catalog(&selected.model_slug)
                     })
                     .map(|selected| selected.model_slug.clone());
+                if self.model.is_none()
+                    && self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|saved| saved.account_id == account_id)
+                {
+                    self.rejected = true;
+                    self.notice = Some(Notice::Failed(Failure::ModelUnavailable));
+                }
                 self.page = 0;
                 Received::Updated
             }
@@ -454,6 +545,7 @@ impl ChatGptSettingsPanel {
                 Operation::Verify { account_id, slug },
             ) if &selected.account_id == account_id && &selected.model_slug == slug => {
                 self.selected = Some(selected);
+                self.rejected = false;
                 self.notice = Some(if cleanup_failed {
                     Notice::CleanupWarning
                 } else {
@@ -475,7 +567,7 @@ impl ChatGptSettingsPanel {
                     .as_ref()
                     .is_some_and(|selected| selected.account_id == account_id)
                 {
-                    self.selected = None;
+                    self.clear_selected();
                 }
                 self.profile = None;
                 self.clear_catalog();
@@ -487,19 +579,58 @@ impl ChatGptSettingsPanel {
                 self.notice = Some(Notice::Cancelled);
                 Received::Updated
             }
-            (
-                Event::Cancelled,
-                Operation::SignIn {
-                    cancelling: true, ..
-                },
-            ) => {
+            (Event::Cancelled, Operation::SignIn { .. }) => {
                 if self.notice.is_none() {
                     self.notice = Some(Notice::Cancelled);
                 }
                 Received::Updated
             }
             (Event::Failed { message }, _) => {
-                self.notice = Some(Notice::Failed(message.into()));
+                let failure = Failure::from(message);
+                if matches!(failure, Failure::SignedBuildRequired) {
+                    self.signed_build_required = true;
+                    self.reject_saved();
+                    self.profile = None;
+                    self.clear_catalog();
+                }
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|saved| pending.operation.rejects(saved, failure))
+                {
+                    self.rejected = true;
+                }
+                // A saved account is still useful for reconnecting. Its previous
+                // model list is no longer evidence that a test may be sent.
+                if matches!(
+                    pending.operation,
+                    Operation::Catalog(_)
+                        | Operation::Verify { .. }
+                        | Operation::Approve(_)
+                        | Operation::Disconnect(_)
+                ) {
+                    match failure {
+                        Failure::SignInRequired
+                        | Failure::ClientRejected
+                        | Failure::InvalidIdentity
+                        | Failure::SignOutPending
+                        | Failure::PermissionMissing
+                        | Failure::Vault
+                        | Failure::Changed => {
+                            self.profile = None;
+                            self.clear_catalog();
+                        }
+                        Failure::ApprovalRequired => {
+                            if let Some(profile) = &mut self.profile {
+                                profile.approved = false;
+                            }
+                            self.clear_catalog();
+                        }
+                        Failure::AccessDenied | Failure::ModelUnavailable => self.clear_catalog(),
+                        _ => {}
+                    }
+                }
+                self.notice = Some(Notice::Failed(failure));
                 Received::Updated
             }
             _ => {
@@ -520,6 +651,33 @@ impl ChatGptSettingsPanel {
 }
 
 impl Operation {
+    fn rejects(&self, saved: &ChatGptSettingsSelection, failure: Failure) -> bool {
+        let target = match self {
+            Self::Profile(id) | Self::Approve(id) | Self::Catalog(id) | Self::Disconnect(id) => id,
+            Self::Verify { account_id, slug } => {
+                if matches!(failure, Failure::AccessDenied | Failure::ModelUnavailable)
+                    && slug != &saved.model_slug
+                {
+                    return false;
+                }
+                account_id
+            }
+            _ => return false,
+        };
+        target == &saved.account_id
+            && matches!(
+                failure,
+                Failure::SignInRequired
+                    | Failure::ClientRejected
+                    | Failure::PermissionMissing
+                    | Failure::ApprovalRequired
+                    | Failure::AccessDenied
+                    | Failure::InvalidIdentity
+                    | Failure::SignOutPending
+                    | Failure::ModelUnavailable
+            )
+    }
+
     fn matches_account(&self, account_id: &str) -> bool {
         match self {
             Self::Profile(expected) | Self::Approve(expected) => expected == account_id,
@@ -543,35 +701,37 @@ fn request(request_id: u64, command: Command) -> PanelEvent {
 }
 
 fn authorization_url(raw: &str) -> Option<Url> {
-    let url = Url::parse(raw).ok()?;
-    (url.scheme() == "https"
-        && url.host_str() == Some("auth.openai.com")
-        && url.port_or_known_default() == Some(443)
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/api/accounts/authorize"
-        && url.fragment().is_none())
-    .then_some(url)
+    Url::parse(raw)
+        .ok()
+        .filter(freely_desktop::chatgpt_plan::is_chatgpt_authorization_url)
 }
 
 impl From<WireFailure> for Failure {
     fn from(failure: WireFailure) -> Self {
         match failure {
+            WireFailure::SignedBuildRequired => Self::SignedBuildRequired,
             WireFailure::SignInRequired
             | WireFailure::SessionExpired
             | WireFailure::InvalidGrant
             | WireFailure::ReauthorizationRequired => Self::SignInRequired,
             WireFailure::PermissionMissing => Self::PermissionMissing,
+            WireFailure::Denied => Self::Denied,
+            WireFailure::ClientRejected => Self::ClientRejected,
+            WireFailure::TimedOut => Self::TimedOut,
+            WireFailure::InvalidIdentity => Self::InvalidIdentity,
+            WireFailure::SignOutPending => Self::SignOutPending,
+            WireFailure::AccessDenied => Self::AccessDenied,
+            WireFailure::VerificationFailed => Self::Verification,
+            WireFailure::ModelUnavailable => Self::ModelUnavailable,
             WireFailure::ApprovalRequired => Self::ApprovalRequired,
             WireFailure::RateLimited => Self::RateLimited,
-            WireFailure::Connection | WireFailure::CallbackUnavailable | WireFailure::Vault => {
-                Self::Unavailable
-            }
+            WireFailure::Connection => Self::Connection,
+            WireFailure::CallbackUnavailable => Self::CallbackUnavailable,
+            WireFailure::Vault | WireFailure::VaultInteraction => Self::Vault,
             WireFailure::SelectionChanged => Self::Changed,
             WireFailure::PlanFinishing => Self::PlanFinishing,
             WireFailure::HostUnavailable
             | WireFailure::DesktopRequired
-            | WireFailure::VaultInteraction
             | WireFailure::InvalidAccount
             | WireFailure::Busy
             | WireFailure::InvalidCommand

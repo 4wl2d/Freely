@@ -2,6 +2,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -99,22 +100,20 @@ class MountedDesktopOwnershipTests(unittest.TestCase):
             self.app.quit()
         status.assert_called_once_with()
 
-    def test_reopen_requires_the_exact_hide_receipt_and_a_new_panel(self):
+    def test_reopen_requires_the_exact_visibility_change_and_same_panel(self):
         self.app.panel_pid = 26
         initial = {"host_pid": 25, "panel_pid": 26, "revision": 1, "session_pid": None,
-                   "visible": True, "display_share": {"active": False}}
-        hidden = {**initial, "panel_pid": None, "revision": 2, "visible": False}
-        exited = {"pid": 26, "code": 0, "forced": False, "acknowledged": True, "revision": 2}
-        opened = {**initial, "panel_pid": 27, "revision": 3}
+                   "visible": True, "desired_visible": True, "panel_exit": None, "display_share": {"active": False}}
+        hidden = {**initial, "revision": 2, "visible": False, "desired_visible": False}
+        opened = {**initial, "revision": 3}
 
-        def reopen(changes):
-            replies = iter([initial, hidden, {**hidden, "panel_exit": {**exited, **changes}}, opened, opened])
+        def reopen(changes, on_show=None):
+            self.app.panel_pid = 26
+            replies = iter([initial, hidden, {**hidden, **changes}, opened, {**opened, **(on_show or {})}])
             host, panel = (os.geteuid(), self.app.host), (os.geteuid(), self.app.panel)
             running = {25: host, 26: panel, 27: panel}
 
             def status(action="--status"):
-                if action == "--hide":
-                    del running[26]
                 return next(replies)
 
             with (
@@ -123,21 +122,64 @@ class MountedDesktopOwnershipTests(unittest.TestCase):
             ):
                 return self.app.hide_and_reopen(initial)
 
-        for change in ({"pid": 27}, {"revision": 1}, {"code": 1}, {"forced": True}, {"acknowledged": False}):
+        for change in ({"panel_pid": 27}, {"panel_pid": None}, {"panel_exit": {"pid": 26}},
+                       {"desired_visible": True}, {"display_share": {"active": True}}):
             with (
                 self.subTest(change=change),
-                self.assertRaisesRegex(probe.DiagnosticFailure, "panel_hide_not_acknowledged"),
+                self.assertRaisesRegex(probe.DiagnosticFailure, "panel_changed_during_hide"),
             ):
                 reopen(change)
 
+        with self.assertRaisesRegex(probe.DiagnosticFailure, "unexpected_host_change"):
+            reopen({"revision": 1})
+        with self.assertRaisesRegex(probe.DiagnosticFailure, "panel_changed_during_show"):
+            reopen({}, {"panel_pid": 27})
         self.assertEqual(reopen({}), opened)
-        self.assertEqual(self.app.panel_pid, 27)
+        self.assertEqual(self.app.panel_pid, 26)
 
     def test_the_text_size_diagnostic_uses_the_same_disposable_bundle(self):
         self.assertIs(text_size.MountedApp, probe.MountedApp)
         self.assertTrue(text_size.SEED.is_file())
         self.assertTrue(text_size.CAPTURE.is_file())
         self.assertIn(b'"textSizePercent": 200', text_size.settings(200, "ru"))
+
+    def test_failed_first_launch_cleans_its_settings_and_writer_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile, lock = root / "settings.json", root / ".settings.lock"
+            owned = {}
+
+            def launch():
+                self.assertEqual(lock.read_bytes(), b"")
+                self.assertEqual(profile.read_bytes(), text_size.settings(100, "en"))
+                raise RuntimeError("launch failed")
+
+            with (patch.object(self.app, "launch", side_effect=launch),
+                  self.assertRaisesRegex(RuntimeError, "launch failed")):
+                text_size.measure(self.app, profile, root, owned)
+            text_size.remove_owned_settings(owned)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_diagnostic_never_adopts_or_deletes_a_foreign_writer_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile, lock = root / "settings.json", root / ".settings.lock"
+            owned = {}
+            lock.write_bytes(b"prior")
+            with patch.object(self.app, "launch") as launch, self.assertRaises(FileExistsError):
+                text_size.measure(self.app, profile, root, owned)
+            launch.assert_not_called()
+            self.assertEqual(owned, {})
+            self.assertEqual(lock.read_bytes(), b"prior")
+
+            lock.rename(root / "prior")
+            with (patch.object(self.app, "launch", side_effect=RuntimeError("launch failed")),
+                  self.assertRaisesRegex(RuntimeError, "launch failed")):
+                text_size.measure(self.app, profile, root, owned)
+            (root / "prior").replace(lock)
+            with self.assertRaises(probe.DiagnosticFailure):
+                text_size.remove_owned_settings(owned)
+            self.assertEqual(lock.read_bytes(), b"prior")
 
 
 if __name__ == "__main__":

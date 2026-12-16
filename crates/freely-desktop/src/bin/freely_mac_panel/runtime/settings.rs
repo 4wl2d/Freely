@@ -37,7 +37,7 @@ impl PanelRuntime {
         scope: SettingsScope,
         section: Option<SettingsSection>,
     ) -> anyhow::Result<()> {
-        if !self.desktop || scope.is_meeting_only() != self.session_running(cx)? {
+        if !self.desktop || self.hidden || scope.is_meeting_only() != self.session_running(cx)? {
             return Ok(());
         }
         if let Some(opened) = &mut self.settings {
@@ -78,10 +78,11 @@ impl PanelRuntime {
         cx: &mut AsyncApp,
         id: WindowId,
     ) -> anyhow::Result<()> {
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|settings| settings.id() == id)
+        if !self.hidden
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.id() == id)
             && self.can_close_settings(cx)?
             && self.close_settings(cx)?
         {

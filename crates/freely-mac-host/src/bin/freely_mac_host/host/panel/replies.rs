@@ -40,15 +40,16 @@ impl SettingsReplies {
         // A late request may arrive after a successful write but before the
         // receipt has left the queue. Never overwrite a previous decision.
         match event {
-            PanelEvent::SetLocalAnswerSettings(_) => {
+            PanelEvent::SetLocalAnswerSettings(_) | PanelEvent::PublishLocalAnswer { .. } => {
                 let _ = self.local_answer.get_or_insert_with(|| Err(CLOSING.into()));
             }
-            PanelEvent::SetApiAnswerSettings(_)
+            PanelEvent::PublishApiAnswer { .. }
+            | PanelEvent::SetApiAnswerSettings(_)
             | PanelEvent::ReuseApiAnswerSettings(_)
             | PanelEvent::ConfirmApiImageInput(_) => {
                 let _ = self.api_answer.get_or_insert_with(|| Err(rejected()));
             }
-            PanelEvent::SetCloudSpeechSettings(_) => {
+            PanelEvent::SetCloudSpeechSettings(_) | PanelEvent::PublishCloudSpeech(_) => {
                 let _ = self.cloud_speech.get_or_insert_with(|| Err(rejected()));
             }
             PanelEvent::SetCustomAnswerSettings(_) => {

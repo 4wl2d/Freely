@@ -4,7 +4,7 @@ use freely_storage::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AnswerRouteSelection {
     pub local_answer: Option<LocalAnswerSettings>,
@@ -12,6 +12,15 @@ pub struct AnswerRouteSelection {
     pub chatgpt_answer: Option<ChatGptPlanAnswerSettings>,
     pub grok_build_answer: Option<GrokBuildAnswerSettings>,
     pub custom_answer: Option<CustomAnswerSettings>,
+}
+
+/// Metadata only. A panel must receive a durable receipt before retiring a key.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiAnswerSelection {
+    Replace(Option<ApiAnswerSettings>),
+    Reuse(ApiAnswerSettings),
+    ConfirmImage(ApiAnswerSettings),
 }
 
 impl AnswerRouteSelection {

@@ -115,6 +115,7 @@ impl SetupWindow {
                 let desktop = this.desktop.as_mut()?;
                 let capture_started = status.borrow().capture_started;
                 if capture_started {
+                    desktop.onboarding = None;
                     this.meeting_context_draft = None;
                     this.transcription_only = false;
                 }
@@ -140,6 +141,11 @@ impl SetupWindow {
                 desktop.stopping = result
                     .as_ref()
                     .is_err_and(|error| error.is::<session::isolated::UnconfirmedRetirement>());
+                if !capture_started {
+                    if let Err(error) = &result {
+                        desktop.note_start_failure(error);
+                    }
+                }
                 desktop.error = result.err().map(|error| error.to_string());
                 let close = if desktop.stopping {
                     None

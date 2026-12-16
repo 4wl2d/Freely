@@ -413,11 +413,8 @@ struct MenuOptions {
 impl SetupWindow {
     fn tray_options(&self) -> Option<MenuOptions> {
         let desktop = self.desktop.as_ref()?;
-        let language = desktop
-            .welcome_language
-            .unwrap_or(desktop.settings.interface_language);
         Some(MenuOptions {
-            language,
+            language: desktop.settings.interface_language,
             can_hide: self.primary_privacy_control_visible() && !self.native_dialog_open(),
             can_check_updates: self.can_open_settings()
                 && !matches!(desktop.update_check, UpdateCheck::Checking),

@@ -16,6 +16,7 @@ fn dragging_and_locking_during_launch_preserves_start_until_the_first_snapshot()
         },
         None,
         false,
+        None,
     )
     .unwrap();
     let mut geometry = PanelGeometry {
@@ -149,6 +150,97 @@ fn saving_text_size_rejects_a_stale_panel_without_replacing_other_settings() {
         Err(TextSizeError::InvalidSelection)
     );
     assert_eq!(store.read_existing().unwrap(), settings);
+}
+
+#[test]
+fn upgrades_only_the_legacy_toggle_on_disk_once() {
+    use freely_storage::{ShortcutBinding, ShortcutModifiers};
+
+    let (_directory, store) = fixture_store();
+    let fresh = load_desktop_shortcuts(&store).unwrap();
+    assert!(!store.file_path().exists());
+    let mut settings = store.read_existing().unwrap();
+    settings.preferences.shortcuts = ShortcutBinding::defaults();
+    settings.preferences.shortcuts.reverse();
+    settings.preferences.audio.speech_language = "ru".into();
+    settings
+        .preferences
+        .shortcuts
+        .iter_mut()
+        .find(|binding| binding.action == HotkeyAction::FocusQuestion)
+        .unwrap()
+        .chord = Some(ShortcutChord::new(13, ShortcutModifiers::COMMAND));
+    store.open_writer().unwrap().save(&settings).unwrap();
+    let original = settings.clone();
+    let toggle = settings
+        .preferences
+        .shortcuts
+        .iter_mut()
+        .find(|binding| binding.action == HotkeyAction::ToggleOverlay)
+        .unwrap();
+    assert_eq!(toggle.chord.unwrap().label(), "⌃⌥Space");
+    toggle.chord = Some(ShortcutChord::MACOS_TOGGLE);
+    let effective = desktop_shortcuts(settings.preferences.shortcuts.clone());
+    assert_eq!(
+        fresh
+            .iter()
+            .find(|b| b.action == HotkeyAction::ToggleOverlay)
+            .unwrap()
+            .chord,
+        Some(ShortcutChord::MACOS_TOGGLE)
+    );
+
+    // A busy settings writer must not block the new binding or lose edits.
+    let writer = store.open_writer().unwrap();
+    assert_eq!(load_desktop_shortcuts(&store).unwrap(), effective);
+    assert_eq!(store.read_existing().unwrap(), original);
+    assert_eq!(desktop_shortcuts(original.preferences.shortcuts), effective);
+    drop(writer);
+    assert_eq!(load_desktop_shortcuts(&store).unwrap(), effective);
+    assert_eq!(store.read_existing().unwrap(), settings);
+    let before = std::fs::metadata(store.file_path()).unwrap();
+    assert_eq!(load_desktop_shortcuts(&store).unwrap(), effective);
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata(store.file_path()).unwrap().ino(),
+        before.ino()
+    );
+}
+
+#[test]
+fn custom_and_unbound_toggles_survive_startup_and_reloads() {
+    use freely_storage::ShortcutModifiers;
+
+    let (_directory, store) = fixture_store();
+    for chord in [
+        None,
+        Some(ShortcutChord::new(49, ShortcutModifiers::COMMAND)),
+        Some(ShortcutChord::new(19, ShortcutModifiers::new(7))),
+        Some(ShortcutChord::new(42, ShortcutModifiers::new(6))),
+    ] {
+        let mut settings = store.read_existing().unwrap();
+        for binding in &mut settings.preferences.shortcuts {
+            match binding.action {
+                HotkeyAction::ToggleOverlay => binding.chord = chord,
+                HotkeyAction::FocusQuestion => {
+                    binding.chord = Some(ShortcutChord::new(49, ShortcutModifiers::new(6)));
+                }
+                _ => {}
+            }
+        }
+        store.open_writer().unwrap().save(&settings).unwrap();
+        let effective = load_desktop_shortcuts(&store).unwrap();
+        assert_eq!(store.read_existing().unwrap(), settings);
+        assert_eq!(effective, desktop_shortcuts(settings.preferences.shortcuts));
+        assert_eq!(
+            effective
+                .iter()
+                .find(|b| b.action == HotkeyAction::ToggleOverlay)
+                .unwrap()
+                .chord,
+            chord
+        );
+    }
 }
 
 #[test]

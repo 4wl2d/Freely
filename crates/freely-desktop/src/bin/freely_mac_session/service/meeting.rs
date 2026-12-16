@@ -171,6 +171,7 @@ impl<'a> Meeting<'a> {
             &self.coordinator.slices,
             revision.map(|_| (&self.presentation, self.coordinator.active_epoch())),
             DESKTOP_RELEASE && !self.visuals_blocked(),
+            self.latest.answer_access_denied,
         );
         current.screen_context = self.screen.route(self.coordinator, self.visuals_blocked());
         // This flag represents permission. The coordinator separately tracks

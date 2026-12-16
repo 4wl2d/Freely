@@ -66,7 +66,24 @@ def verify_scale(stages):
             "The measured welcome title changed after reopening the 200% profile")
 
 
+def create_owned_setting(path, data, owned_settings):
+    with path.open("xb") as stream:
+        info = os.fstat(stream.fileno())
+        owned_settings[path] = (info.st_dev, info.st_ino, info.st_uid)
+        stream.write(data)
+
+
+def remove_owned_settings(owned_settings):
+    for path, original in owned_settings.items():
+        if not absent(path):
+            require(identity(path) == original, "The owned synthetic settings file changed")
+            path.unlink()
+
+
 def measure(app, profile, output, owned_settings):
+    # The shortcut migration opens the settings writer even for an unbound
+    # toggle. Create its lock first so cleanup can verify ownership after Quit.
+    create_owned_setting(profile.with_name(".settings.lock"), b"", owned_settings)
     stages = []
     previous = None
     for stage, percent, language in (
@@ -80,9 +97,7 @@ def measure(app, profile, output, owned_settings):
                 require(identity(profile) == owned_settings[profile] and profile.read_bytes() == previous,
                         "The synthetic settings changed before the next launch")
                 profile.unlink()
-            with profile.open("xb") as stream:
-                owned_settings[profile] = identity(profile)
-                stream.write(expected)
+            create_owned_setting(profile, expected, owned_settings)
         require(identity(profile) == owned_settings[profile] and profile.read_bytes() == expected,
                 "The synthetic settings changed")
         before = app.launch()
@@ -123,8 +138,8 @@ def main(app_path, output_path):
     with (bundle / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     require(info["CFBundleIdentifier"] == "local.freely.app"
-            and info["CFBundleExecutable"] == "Freely" and info["CFBundleShortVersionString"] == "1.0.0",
-            "Expected the Freely 1.0.0 Desktop bundle")
+            and info["CFBundleExecutable"] == "Freely" and info["CFBundleShortVersionString"] == "1.1.0",
+            "Expected the Freely 1.1.0 Desktop bundle")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
     app = MountedApp(bundle)
     require(all(path.is_file() and path.resolve() == path for path in (app.launcher, app.host, app.panel)),
@@ -154,10 +169,7 @@ def main(app_path, output_path):
         app.quit()
         for path, original in owned.items():
             require(identity(path) == original, "An owned diagnostic directory changed")
-        for path, original in owned_settings.items():
-            if not absent(path):
-                require(identity(path) == original, "The owned synthetic settings file changed")
-                path.unlink()
+        remove_owned_settings(owned_settings)
         if profile_root in owned:
             for path in (desktop / "Shell", desktop, profile_root):
                 if not absent(path):

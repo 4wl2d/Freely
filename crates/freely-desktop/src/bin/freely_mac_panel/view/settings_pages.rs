@@ -280,8 +280,8 @@ impl PanelView {
                 )
             }
             SharingPreparation::Available if recovery.checking => tr(
-                "Enable Freely shortcuts in macOS to verify recovery.",
-                "Разрешите горячие клавиши Freely в macOS, чтобы проверить возврат.",
+                "Allow Accessibility access in macOS to test the extra recovery shortcuts.",
+                "Разрешите универсальный доступ в macOS, чтобы проверить сочетания для возврата.",
             ),
             SharingPreparation::Available => tr(
                 "Test the recovery shortcuts before hiding Freely.",
@@ -314,7 +314,10 @@ impl PanelView {
                 .when(recovery.checking && !recovery.shortcuts_available, |pane| {
                     pane.child(settings_control(
                         "settings-enable-sharing-recovery",
-                        tr("Enable shortcuts", "Включить горячие клавиши"),
+                        tr(
+                            "Enable recovery shortcuts",
+                            "Включить сочетания для возврата",
+                        ),
                         false,
                         Some(SettingsControl::EnablePrivacyRecovery(id)),
                         Target::SettingsEnablePrivacyRecovery,
@@ -401,7 +404,6 @@ impl PanelView {
                 self,
                 id,
                 accessibility,
-                cx,
             ))
             .child(
                 div()

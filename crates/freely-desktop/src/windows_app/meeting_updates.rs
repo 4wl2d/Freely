@@ -11,6 +11,7 @@ use super::{
 };
 use freely_app::{AnswerSlice, AppStateSlices, SessionStatusSlice, TranscriptSlice};
 use freely_core::SessionPhase;
+use freely_desktop::answer_check::{meeting_access, Access};
 use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, SystemAudioScope};
 use gpui::{prelude::*, px, Context, ScrollHandle, Window};
 use std::sync::{Arc, Weak};
@@ -91,6 +92,14 @@ impl SetupWindow {
         let initial_answer = streams.answer.borrow_and_update().clone();
         let transcription_only = self.transcription_only;
         let has_answers = !transcription_only && desktop.settings.has_answer_provider();
+        let recipient = if has_answers {
+            desktop.settings.answer_recipient_id()
+        } else {
+            None
+        };
+        if has_answers {
+            record_access(desktop, recipient, meeting_access(&initial_answer));
+        }
         // The isolated worker assigns a session ID after authenticating the plan.
         let defer_plan_controls =
             has_answers && desktop.settings.chatgpt_answer.is_some() && meeting.is_isolated();
@@ -99,6 +108,7 @@ impl SetupWindow {
         desktop.owned_session_diagnostics = meeting.owned_diagnostics();
         self.local_model_options_open = false;
         if initial_status.capture_started {
+            desktop.onboarding = None;
             self.meeting_context_draft = None;
             self.transcription_only = false;
         }
@@ -170,7 +180,7 @@ impl SetupWindow {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(update) = streams.next().await {
                 let applied = this.update_in(cx, |this, window, cx| {
-                    this.apply_update(&owner, update, defer_plan_controls, window, cx)
+                    this.apply_update(&owner, update, defer_plan_controls, recipient, window, cx)
                 });
                 if !matches!(applied, Ok(true)) {
                     break;
@@ -186,6 +196,7 @@ impl SetupWindow {
         owner: &Weak<Meeting>,
         update: Update,
         defer_plan_controls: bool,
+        recipient: Option<[u8; 32]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -213,6 +224,7 @@ impl SetupWindow {
             return false;
         }
         if status.capture_started {
+            desktop.onboarding = None;
             self.meeting_context_draft = None;
             self.transcription_only = false;
         }
@@ -244,7 +256,13 @@ impl SetupWindow {
             live.update_transcript(transcript);
         }
         if let Some(answer) = answer {
+            let access = if live.has_answers && !live.transcription_only {
+                meeting_access(&answer)
+            } else {
+                None
+            };
             live.update_answer(answer, cx);
+            record_access(desktop, recipient, access);
         }
         if let Some(receiver) = receiver {
             self.listen_hint_registration(receiver, cx);
@@ -252,6 +270,51 @@ impl SetupWindow {
         cx.notify();
         true
     }
+}
+
+fn record_access(
+    desktop: &mut super::Desktop,
+    recipient: Option<[u8; 32]>,
+    access: Option<Access>,
+) {
+    // A meeting keeps its original route even when the next meeting's
+    // selection has already changed. Do not mark that other key as rejected.
+    let (Some(recipient), Some(access)) = (recipient, access) else {
+        return;
+    };
+    if desktop.settings.answer_recipient_id() != Some(recipient) {
+        return;
+    }
+    match access {
+        Access::Denied => desktop.reject_answers(),
+        Access::Confirmed => desktop.confirm_answers(),
+    }
+}
+
+#[tokio::test]
+async fn live_access_results_cannot_reject_or_confirm_a_replacement_credential() {
+    use freely_storage::{ApiAnswerProvider, ApiAnswerSettings};
+    let root = tempfile::tempdir().unwrap();
+    let mut desktop = super::Desktop::load(
+        root.path().to_owned(),
+        tokio::runtime::Handle::current(),
+        Default::default(),
+    )
+    .unwrap();
+    let route = || ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
+    desktop.settings.select_api_answer(Some(route())).unwrap();
+    let original = desktop.settings.answer_recipient_id();
+    record_access(&mut desktop, original, Some(Access::Denied));
+    assert!(desktop.answers_rejected());
+    desktop.settings.select_api_answer(Some(route())).unwrap();
+    let replacement = desktop.settings.answer_recipient_id();
+    record_access(&mut desktop, original, Some(Access::Denied));
+    assert!(!desktop.answers_rejected());
+    record_access(&mut desktop, replacement, Some(Access::Denied));
+    record_access(&mut desktop, original, Some(Access::Confirmed));
+    assert!(desktop.answers_rejected());
+    record_access(&mut desktop, replacement, Some(Access::Confirmed));
+    assert!(!desktop.answers_rejected());
 }
 
 impl QuestionComposer {

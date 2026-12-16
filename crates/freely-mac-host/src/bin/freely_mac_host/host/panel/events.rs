@@ -4,12 +4,11 @@
 
 use super::{preparation_snapshot, DiagnosticsResponse, DisplayShareRecoveryCheck};
 use crate::host::child::Delivery;
-use crate::host::settings::ApiAnswerSelection;
 use crate::host::{DisplayShare, Host};
 use freely_mac_host::local::DESKTOP_RELEASE;
 use freely_mac_host::protocol::{
-    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, MeetingAudioAction, PanelEvent,
-    PresentationAction, PresentationFailure, PresentationReply, PresentationRequest,
+    DiagnosticsExport, DiagnosticsOwner, DiagnosticsReply, LanguageSaveError, MeetingAudioAction,
+    PanelEvent, PresentationAction, PresentationFailure, PresentationReply, PresentationRequest,
     ScreenContextAction, ScreenContextFailure, ScreenContextReply, ScreenContextRequest,
     SessionCommand, ShellAction, TranscriptExport, TranscriptExportError,
 };
@@ -23,18 +22,22 @@ impl Host {
         else {
             return;
         };
-        if panel.is_closing() {
-            self.closing_panel_event(event);
+        if matches!(event, PanelEvent::Hidden { .. }) || panel.is_closing() {
+            self.hidden_panel_event(event);
             return;
         }
-        let visible = panel.visible
-            && self.desired_visible
-            && !self.quitting
-            && self.shell.display_share() == DisplayShare::Inactive;
+        let available = !self.quitting && self.shell.display_share() == DisplayShare::Inactive;
+        let visible = available && panel.presented() && self.desired_visible;
+        // The ordered panel stream delivers in-flight placement and stop
+        // actions before Hidden. It cannot start new work after Hide.
+        let before_hidden = available && panel.visible;
         let current = (visible && panel.revision == self.revision).then_some(panel.revision);
         let desktop = current.filter(|_| DESKTOP_RELEASE);
         match event {
-            PanelEvent::Shown { revision } if revision == panel.revision => panel.visible = true,
+            PanelEvent::Shown { revision } => {
+                panel.acknowledge(revision, true);
+            }
+            PanelEvent::Quit if DESKTOP_RELEASE && self.session.is_none() => self.quit(),
             PanelEvent::TestDisplayShareRecovery { revision, enabled }
                 if desktop == Some(revision) =>
             {
@@ -49,14 +52,18 @@ impl Host {
                 self.prepare_display_share();
             }
             PanelEvent::SetPositionLock { revision, locked } if desktop == Some(revision) => {
-                self.panel_writes.lock = Some((revision, locked));
+                self.panel_writes.lock = Some((panel.launch_revision, locked));
             }
-            PanelEvent::MovedExpandedPanel(geometry) if geometry.expanded && visible => {
+            PanelEvent::SetPositionLock { .. } => {
+                // The retained view needs a result to re-enable its lock action.
+                panel.replies.position_lock.get_or_insert(Err(()));
+            }
+            PanelEvent::MovedExpandedPanel(geometry) if geometry.expanded && before_hidden => {
                 self.panel_writes.moved(geometry);
             }
             PanelEvent::MovedCompactPanel(geometry)
                 if !geometry.expanded
-                    && visible
+                    && before_hidden
                     && self
                         .session
                         .as_ref()
@@ -78,13 +85,36 @@ impl Host {
                     self.session_command(SessionCommand::RetryAudioSource(retry));
                 }
             }
-            PanelEvent::Action(action) => self.action(action),
-            PanelEvent::StartPrepared(start) if panel.visible => self.start_prepared(start, None),
-            PanelEvent::StartWithCloudSpeech { start, connection } if panel.visible => {
+            // Restrictive commands may be in the pipe when a global Hide
+            // arrives. The same panel still owns them up to its Hidden reply.
+            PanelEvent::Action(ShellAction::End) if before_hidden => self.end(),
+            PanelEvent::Action(ShellAction::StopAnswer { generation })
+                if before_hidden
+                    && self.session_snapshot.answer_controls.stop == Some(generation) =>
+            {
+                self.session_command(SessionCommand::StopAnswer { generation });
+            }
+            PanelEvent::Action(action) if visible || matches!(action, ShellAction::Show) => {
+                self.action(action)
+            }
+            PanelEvent::StartPrepared(start) if visible => self.start_prepared(start, None),
+            PanelEvent::StartWithCloudSpeech { start, connection } if visible => {
                 self.start_prepared(start, Some(connection))
             }
-            PanelEvent::SetCloudSpeechSettings(connection) if panel.visible => {
-                self.set_cloud_speech(connection)
+            PanelEvent::StartPrepared(_) | PanelEvent::StartWithCloudSpeech { .. } => {
+                // A Start overtaken by Hide must not capture or leave the
+                // retained setup page waiting for a helper that never started.
+                self.session_changed = true;
+            }
+            PanelEvent::PublishCloudSpeech(request) if visible => self.set_cloud_speech(*request),
+            PanelEvent::SetCloudSpeechSettings(_) | PanelEvent::PublishCloudSpeech(_) => {
+                panel.replies.cloud_speech.get_or_insert_with(|| {
+                    Err(
+                        freely_mac_host::protocol::ApiAnswerSettingsFailure::Rejected(
+                            "Reopen speech settings to verify the current connection.".into(),
+                        ),
+                    )
+                });
             }
             PanelEvent::SetLocalSpeechModel(model) if panel.visible => {
                 self.set_local_speech_model(model)
@@ -123,6 +153,18 @@ impl Host {
                     selected,
                 );
             }
+            PanelEvent::SetAnswerLanguage { request_id, .. } => {
+                panel
+                    .replies
+                    .answer_language
+                    .get_or_insert((request_id, Err(LanguageSaveError::Busy)));
+            }
+            PanelEvent::SetWhisperLanguage { request_id, .. } => {
+                panel
+                    .replies
+                    .whisper_language
+                    .get_or_insert((request_id, Err(LanguageSaveError::Busy)));
+            }
             PanelEvent::EditAnswer {
                 revision,
                 generation,
@@ -137,39 +179,63 @@ impl Host {
                 session_id,
                 action,
                 power_revision,
-            } if current == Some(revision)
+            } if (current == Some(revision)
+                || (available
+                    && panel.last_shown == Some(revision)
+                    && matches!(
+                        action,
+                        MeetingAudioAction::Pause
+                            | MeetingAudioAction::PauseSource(_)
+                            | MeetingAudioAction::RevokeCloudSpeech
+                    )))
                 && action.session_id(&self.session_snapshot) == Some(session_id.as_str()) =>
             {
                 self.meeting_audio(action, power_revision);
             }
-            PanelEvent::SetLocalAnswerSettings(connection) => self.set_local_answer(connection),
-            PanelEvent::SetApiAnswerSettings(connection) => {
-                self.set_api_answer(ApiAnswerSelection::Replace(connection))
-            }
-            PanelEvent::ReuseApiAnswerSettings(connection) => {
-                self.set_api_answer(ApiAnswerSelection::Reuse(connection))
-            }
-            PanelEvent::ConfirmApiImageInput(connection) => {
-                self.set_api_answer(ApiAnswerSelection::ConfirmImage(connection))
-            }
-            PanelEvent::SetCustomAnswerSettings(request) if panel.visible => {
+            PanelEvent::PublishLocalAnswer {
+                expected,
+                connection,
+            } if visible => self.set_local_answer(&expected, connection),
+            PanelEvent::PublishApiAnswer {
+                expected,
+                selection,
+            } if visible => self.set_api_answer(&expected, selection),
+            event @ (PanelEvent::SetLocalAnswerSettings(_)
+            | PanelEvent::SetApiAnswerSettings(_)
+            | PanelEvent::ReuseApiAnswerSettings(_)
+            | PanelEvent::ConfirmApiImageInput(_)
+            | PanelEvent::PublishLocalAnswer { .. }
+            | PanelEvent::PublishApiAnswer { .. }) => panel.replies.reject_while_closing(event),
+            PanelEvent::SetCustomAnswerSettings(request) if visible => {
                 self.set_custom_answer(request)
+            }
+            event @ PanelEvent::SetCustomAnswerSettings(_) => {
+                panel.replies.reject_while_closing(event)
             }
             PanelEvent::SaveMeetingContext(edit) if panel.visible => self.set_meeting_context(edit),
             PanelEvent::ChatGptSettings {
                 request_id,
                 command,
-            } if panel.visible => {
+            } => {
+                // The plan handlers admit new requests only when presented.
+                // Cancellation and stale-click failures must survive Hide.
                 self.chatgpt_settings_request(request_id, command);
             }
             PanelEvent::CloseChatGptSettings => self.close_chatgpt_settings(),
             PanelEvent::GrokBuildSettings {
                 request_id,
                 command,
-            } if panel.visible => self.grok_build_settings_request(request_id, command),
+            } => self.grok_build_settings_request(request_id, command),
             PanelEvent::CloseGrokBuildSettings => self.close_grok_build_settings(),
-            PanelEvent::ScreenContext(request) if panel.visible => self.screen_request(request),
-            PanelEvent::Presentation(request) if panel.visible => {
+            PanelEvent::ScreenContext(request) if visible => self.screen_request(request),
+            PanelEvent::Presentation(request)
+                if visible
+                    || (before_hidden
+                        && matches!(
+                            request.action,
+                            PresentationAction::Stop | PresentationAction::ClearAnswer
+                        )) =>
+            {
                 self.presentation_request(request)
             }
             PanelEvent::PassiveResult(report) => self.passive = Some(report),
@@ -177,12 +243,13 @@ impl Host {
         }
     }
 
-    fn closing_panel_event(&mut self, event: PanelEvent) {
+    fn hidden_panel_event(&mut self, event: PanelEvent) {
         let Some(panel) = &mut self.panel else { return };
-        let Some(closing) = &mut panel.closing else {
-            return;
-        };
-        if closing.acknowledged || closing.shutdown.forced() {
+        if panel
+            .closing
+            .as_ref()
+            .is_some_and(|closing| closing.acknowledged || closing.shutdown.forced())
+        {
             return;
         }
         match event {
@@ -191,9 +258,20 @@ impl Host {
                 snapshot,
                 completed_compact_drag,
                 completed_expanded_drag,
-            } if revision == closing.revision => {
-                closing.acknowledged = true;
-                panel.visible = false;
+            } => {
+                if let Some(closing) = &mut panel.closing {
+                    if revision != closing.revision {
+                        return;
+                    }
+                    closing.acknowledged = true;
+                    panel.visible = false;
+                } else if !panel.acknowledge(revision, false) {
+                    return;
+                } else if let Some(proof) = self.hidden_idle_attempt.as_mut().filter(|proof| {
+                    proof.hide_revision == revision && proof.panel_pid == panel.process.pid()
+                }) {
+                    proof.acknowledged_monotonic_ns = super::hide_acknowledgment_time();
+                }
                 let completed_drag = if snapshot.compact {
                     completed_compact_drag.filter(|g| !g.expanded)
                 } else {
@@ -316,7 +394,7 @@ impl Host {
                     .try_send(SessionCommand::SaveTranscriptAndEnd(export))
                     == Delivery::Queued;
                 if accepted {
-                    session.export_panel_revision = Some(panel.revision);
+                    session.export_panel_revision = Some(panel.launch_revision);
                 }
                 accepted
             });

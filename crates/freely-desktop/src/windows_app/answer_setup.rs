@@ -2,13 +2,14 @@
 //! probes separate from the locked route and credential commit in `publication`.
 use super::text_field::TextField;
 use super::{Desktop, SetupWindow};
-use freely_desktop::custom_answer::VerifiedCustomAnswer;
+use freely_desktop::answer_check::Issue;
+use freely_desktop::custom_answer::{DesktopCustomAnswerError, VerifiedCustomAnswer};
 use freely_llm::{
     desktop_api_credential_store, CredentialStoring, DesktopApiAnswerConnection,
     InMemoryCredentialStore, LlmError, LocalAnswerConfiguration, LocalAnswerConnection,
 };
 use freely_storage::{
-    ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, DesktopSettings, DesktopSettingsStore,
+    ApiAnswerProvider, ApiAnswerSettings, CustomAnswerAuth, DesktopSettings, InterfaceLanguage,
     LocalAnswerProfile, LocalAnswerSettings,
 };
 use gpui::{App, AppContext, Context, Entity, Subscription};
@@ -59,6 +60,8 @@ pub(super) struct AnswerSetup {
     pub(super) page: usize,
     pub(super) error: Option<String>,
     pub(super) cleanup_error: bool,
+    pub(super) confirmed: bool,
+    pub(super) allow_saved_key: bool,
     pub(super) custom_auth: Option<CustomAuthChoice>,
     pub(super) custom_model: Option<String>,
     custom_scope: Option<custom::CustomProbeScope>,
@@ -73,8 +76,28 @@ pub(super) struct AnswerSetup {
 #[derive(Clone, Copy)]
 pub(super) enum Probe {
     Catalog,
-    Model,
+    Model { selected: bool },
     Image,
+}
+
+enum ProbeError {
+    Connection(Issue),
+    Other(String),
+}
+
+impl From<LlmError> for ProbeError {
+    fn from(error: LlmError) -> Self {
+        Issue::from_error(&error).map_or_else(|| Self::Other(error.to_string()), Self::Connection)
+    }
+}
+
+impl From<DesktopCustomAnswerError> for ProbeError {
+    fn from(error: DesktopCustomAnswerError) -> Self {
+        match error {
+            DesktopCustomAnswerError::Connection(error) => error.into(),
+            other => Self::Other(other.to_string()),
+        }
+    }
 }
 
 struct ProbeJob {
@@ -128,6 +151,24 @@ impl AnswerSetup {
         }
     }
 
+    /// A control retained by GPUI must still represent the editor and
+    /// recipient for which it was painted before starting a billable test.
+    pub(super) fn scoped(
+        &self,
+        action: impl Fn(&mut SetupWindow, &mut Context<SetupWindow>) + 'static,
+    ) -> impl Fn(&mut SetupWindow, &mut Context<SetupWindow>) + 'static {
+        let owner = self.language_owner();
+        move |window, cx| {
+            if window
+                .answer_setup
+                .as_ref()
+                .is_some_and(|editor| editor.language_owner() == owner)
+            {
+                action(window, cx);
+            }
+        }
+    }
+
     pub(super) fn accessibility_revision(&self) -> u64 {
         self.revision
     }
@@ -138,6 +179,7 @@ impl AnswerSetup {
 
     pub(super) fn can_verify_saved_image(&self, saved: &ApiAnswerSettings, cx: &App) -> bool {
         self.source == AnswerSource::Api(saved.provider)
+            && self.allow_saved_key
             && saved.provider.supports_image_probe()
             && !saved.image_input_verified()
             && self.probing().is_none()
@@ -146,20 +188,26 @@ impl AnswerSetup {
     }
 
     fn api_credentials(
-        &self,
+        &mut self,
         provider: ApiAnswerProvider,
-        store: &DesktopSettingsStore,
+        settings: &DesktopSettings,
         cx: &mut Context<SetupWindow>,
     ) -> anyhow::Result<ApiCredentials> {
         if let Some(key) = self.key.update(cx, |key, cx| key.take_secret(cx)) {
-            return Ok(ApiCredentials::Fresh(Arc::new(
-                InMemoryCredentialStore::new(Some(key)),
-            )));
+            self.allow_saved_key = false;
+            let key = zeroize::Zeroizing::new(key);
+            let credentials = Arc::new(InMemoryCredentialStore::default());
+            credentials.save(&key)?;
+            return Ok(ApiCredentials::Fresh(credentials));
         }
         if let Some(ApiCredentials::Fresh(credentials)) = &self.api_credentials {
             return Ok(ApiCredentials::Fresh(credentials.clone()));
         }
-        let committed = store.read_existing()?.api_answer;
+        anyhow::ensure!(
+            self.allow_saved_key,
+            "Enter a new key before loading models."
+        );
+        let committed = settings.api_answer.clone();
         if let Some(ApiCredentials::Saved(scope)) = &self.api_credentials {
             if !committed
                 .as_ref()
@@ -181,12 +229,26 @@ impl AnswerSetup {
         self.page = 0;
         self.error = None;
         self.cleanup_error = false;
+        self.confirmed = false;
         self.api_credentials = None;
         self.custom_scope = None;
         self.custom_model = None;
     }
 
-    fn start_probe<E: std::fmt::Display + Send + 'static>(
+    fn testing_saved_route(&self, settings: &DesktopSettings, mode: Probe) -> bool {
+        match self.source {
+            AnswerSource::Local(profile) => settings.local_answer.as_ref().is_some_and(|saved| {
+                saved.profile == profile && saved.endpoint == self.observed_address
+            }),
+            AnswerSource::Api(provider) => settings.api_answer.as_ref().is_some_and(|saved| {
+                saved.provider == provider && (matches!(mode, Probe::Image)
+                    || matches!(&self.api_credentials, Some(ApiCredentials::Saved(scope)) if scope == saved))
+            }),
+            AnswerSource::Custom => self.testing_saved_custom(settings),
+        }
+    }
+
+    fn start_probe<E: Into<ProbeError> + Send + 'static>(
         &mut self,
         runtime: &Handle,
         mode: Probe,
@@ -198,6 +260,7 @@ impl AnswerSetup {
         let input = self.address.entity_id();
         self.error = None;
         self.cleanup_error = false;
+        self.confirmed = false;
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         let job = runtime.spawn(request);
@@ -208,8 +271,8 @@ impl AnswerSetup {
         cx.spawn(async move |this, cx| {
             let result = job
                 .await
-                .map_err(|_| "The connection test stopped unexpectedly.".to_owned())
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                .map_err(|_| ProbeError::Other("The connection test stopped unexpectedly.".into()))
+                .and_then(|result| result.map_err(Into::into));
             let _ = this.update(cx, |this, cx| {
                 if !this.answer_setup.as_ref().is_some_and(|editor| {
                     editor.address.entity_id() == input && editor.revision == revision
@@ -260,7 +323,32 @@ impl AnswerSetup {
                             custom::apply_custom_answer(desktop, editor, *proof);
                         }
                     }
-                    Err(error) => editor.error = Some(error),
+                    Err(ProbeError::Connection(issue)) => {
+                        let mut russian = false;
+                        if let Some(desktop) = this.desktop.as_mut() {
+                            russian =
+                                desktop.settings.interface_language == InterfaceLanguage::Russian;
+                            let denied = issue.needs_key()
+                                || (issue == Issue::Permission
+                                    && matches!(mode, Probe::Model { selected: true }))
+                                || (issue == Issue::LocalAuthentication
+                                    && !matches!(mode, Probe::Model { selected: false }));
+                            if denied
+                                && editor.testing_saved_route(&desktop.settings, mode)
+                                && expected_routes.as_ref().is_none_or(|expected| {
+                                    expected.same_answer_routes(&desktop.settings)
+                                })
+                            {
+                                desktop.reject_answers();
+                            }
+                        }
+                        if issue.needs_key() {
+                            editor.clear();
+                        }
+                        editor.error =
+                            Some(freely_desktop::answer_check::message(issue, russian).into());
+                    }
+                    Err(ProbeError::Other(error)) => editor.error = Some(error),
                 }
                 cx.notify();
             });
@@ -363,6 +451,8 @@ impl SetupWindow {
             page: 0,
             error: None,
             cleanup_error: false,
+            confirmed: false,
+            allow_saved_key: true,
             custom_auth,
             custom_model: None,
             custom_scope: None,
@@ -391,6 +481,7 @@ impl SetupWindow {
         };
         editor.clear();
         editor.source = source;
+        editor.allow_saved_key = true;
         editor
             .key
             .update(cx, |input, cx| input.set(String::new(), cx));
@@ -428,6 +519,7 @@ impl SetupWindow {
     pub(super) fn change_answer_key(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.answer_setup.as_mut() {
             editor.clear();
+            editor.allow_saved_key = false;
             editor
                 .key
                 .update(cx, |input, cx| input.set(String::new(), cx));
@@ -473,6 +565,9 @@ impl SetupWindow {
         let Some(desktop) = self.desktop.as_mut().filter(|desktop| desktop.is_idle()) else {
             return;
         };
+        if desktop.answers_rejected() {
+            return;
+        }
         let Some(expected) = desktop.settings.api_answer.as_ref().filter(|saved| {
             same_api_model(saved, shown) && editor.can_verify_saved_image(saved, cx)
         }) else {
@@ -556,6 +651,7 @@ impl SetupWindow {
             } else {
                 editor.page.saturating_sub(1)
             };
+            editor.revision = editor.revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -571,7 +667,7 @@ impl SetupWindow {
         else {
             return;
         };
-        let Some(desktop) = self.desktop.as_ref() else {
+        let Some(desktop) = self.desktop.as_ref().filter(|desktop| desktop.is_idle()) else {
             return;
         };
         if model.as_ref().is_some_and(|model| {
@@ -580,6 +676,18 @@ impl SetupWindow {
                 .as_ref()
                 .is_some_and(|models| models.contains(model))
         }) {
+            return;
+        }
+        // Recheck before sending a key or a billable test. The writer verifies
+        // the same reviewed selection again before publishing the result.
+        if !desktop
+            .settings_store
+            .read_existing()
+            .is_ok_and(|saved| saved.same_answer_routes(&desktop.settings))
+        {
+            editor.clear();
+            editor.error = Some("Reopen answer settings to confirm the saved connection.".into());
+            cx.notify();
             return;
         }
         let (connection, expected_address) = match editor.source {
@@ -594,23 +702,32 @@ impl SetupWindow {
                 )
             }
             AnswerSource::Api(provider) => {
-                let credentials =
-                    match editor.api_credentials(provider, &desktop.settings_store, cx) {
-                        Ok(credentials) => credentials,
-                        Err(error) => {
-                            editor.clear();
-                            editor.error = Some(error.to_string());
-                            cx.notify();
-                            return;
-                        }
-                    };
+                let credentials = match editor.api_credentials(provider, &desktop.settings, cx) {
+                    Ok(credentials) => credentials,
+                    Err(error) => {
+                        editor.clear();
+                        editor.error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
                 editor.api_credentials = Some(credentials.clone());
                 (ProbeConnection::Api(provider, credentials), None)
             }
             AnswerSource::Custom => return,
         };
-        let mode = if model.is_some() {
-            Probe::Model
+        let mode = if let Some(model) = &model {
+            let selected = desktop
+                .settings
+                .api_answer
+                .as_ref()
+                .is_some_and(|route| route.model == *model)
+                || desktop
+                    .settings
+                    .local_answer
+                    .as_ref()
+                    .is_some_and(|route| route.model == *model);
+            Probe::Model { selected }
         } else {
             editor.models = None;
             editor.page = 0;
@@ -677,6 +794,10 @@ fn apply_answer_selection(
     selection: AnswerSelection,
     expected_routes: Option<&DesktopSettings>,
 ) {
+    let tested_text = !matches!(
+        &selection,
+        AnswerSelection::Disconnected | AnswerSelection::VerifiedImage(_)
+    );
     let applied = publication::publish_answer_selection(
         &desktop.settings_store,
         &mut desktop.settings,
@@ -686,7 +807,10 @@ fn apply_answer_selection(
     );
     match applied {
         Ok(cleanup_error) => {
+            desktop.confirm_answers();
             editor.clear();
+            editor.allow_saved_key = true;
+            editor.confirmed = tested_text;
             editor.cleanup_error = cleanup_error.is_some();
         }
         Err(error) => editor.error = Some(error.to_string()),

@@ -96,6 +96,7 @@ pub(crate) enum MeetingPanelControl {
     Collapse,
     Expand,
     End,
+    UnlockPosition,
     Hide,
     SharingPrivacy,
     NextAnswerLanguage,
@@ -118,6 +119,7 @@ impl MeetingPanelControl {
             Self::Collapse => Message::SetCompactMeeting(true),
             Self::Expand => Message::SetCompactMeeting(false),
             Self::End => Message::ConfirmEnd,
+            Self::UnlockPosition => Message::SetPositionLock(false),
             Self::Hide => Message::Action(ShellAction::Hide),
             Self::SharingPrivacy => Message::OpenMeetingPrivacy,
             Self::NextAnswerLanguage => Message::OpenNextMeetingAnswerLanguage,
@@ -174,6 +176,9 @@ impl Press {
 // VoiceOver button must not approve a new preview or a different Presentation.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Choice {
+    LocalAnswer(crate::view::local_answers::Action),
+    ApiAnswer(crate::view::api_answers::Action),
+    CustomAnswer(crate::view::custom_answers::Action),
     Setup(SetupChoice),
     Screen(screen_context::Action),
     Presentation(presentation::Action),
@@ -200,6 +205,9 @@ impl From<presentation::Action> for Choice {
 impl Choice {
     pub(crate) fn message(self) -> Message {
         match self {
+            Self::LocalAnswer(action) => Message::LocalAnswer(action),
+            Self::ApiAnswer(action) => Message::ApiAnswer(action),
+            Self::CustomAnswer(action) => Message::CustomAnswer(action),
             Self::Setup(choice) => Message::SetupChoice(choice),
             Self::Screen(action) => Message::ScreenContext(action),
             Self::Presentation(action) => Message::Presentation(action),
@@ -418,6 +426,9 @@ impl MeetingAccessibility {
                     if matches!(
                         target,
                         Target::Status
+                            | Target::WelcomeTitle
+                            | Target::WelcomeData
+                            | Target::PreparationStatus
                             | Target::ContextStatus
                             | Target::AnswerOptionsStatus
                             | Target::ScreenNotice
@@ -426,6 +437,8 @@ impl MeetingAccessibility {
                             | Target::AnswerStatus
                             | Target::ApiImageStatus
                             | Target::ApiProbeStatus
+                            | Target::LocalAnswerStatus
+                            | Target::CustomAnswerStatus
                             | Target::MeetingError
                             | Target::ActionSelection
                             | Target::EndStatus

@@ -54,6 +54,8 @@ warnings and runs the locked workspace tests with the product features.
 Use `./script/test.sh` for just the tests. A trailing filter such as
 `./script/test.sh answers::screen` narrows the test names.
 
+For native testing while you work, use the [silent macOS guest](docs/isolated-macos-tests.md) with the bundle from the first command. It captures the real GPUI windows and exercises menu commands and system shortcuts on its own desktop.
+
 The last command opens the new build and verifies its host and visible panel.
 Finish any active meeting and quit Freely first. Add `--release` for optimized
 binaries. Use the script so the launcher can find its helpers and model

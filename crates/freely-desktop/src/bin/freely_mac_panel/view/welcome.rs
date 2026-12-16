@@ -1,21 +1,21 @@
-use crate::appearance::{colors, scaled_length, PANEL_GAP};
-use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
-use crate::preparation::Preparation;
-use crate::view::api_answers::Action as ApiAnswerAction;
-use crate::view::chatgpt_settings::Action as ChatGptAction;
-use crate::view::custom_answers::Action as CustomAnswerAction;
-use crate::view::grok_build_settings::Action as GrokBuildAction;
-use crate::view::local_answers::Action as LocalAnswerAction;
-use crate::view::PanelView;
-use crate::view::{option, option_with_label, text};
+//! First-run navigation. The same guarded actions serve GPUI, the keyboard
+//! and retained VoiceOver buttons. Only the final review offers Start.
+use crate::settings_window::AnswerSettingsEditor;
+use crate::view::{answer_models_settings, cloud_speech_ui, PanelView};
 use crate::Message;
+use freely_desktop::onboarding::Step;
 use freely_mac_host::protocol::MeetingLanguage;
-use gpui::{div, prelude::*, px, rgb, Context, Div, Stateful};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupPage {
     Welcome,
+    Audio,
+    Speech,
+    Models,
+    Answers,
     AnswerConnections,
+    Ready,
+    /// Returning users can edit all their choices on one page.
     Preparation,
 }
 
@@ -28,338 +28,104 @@ impl SetupPage {
         }
     }
 
-    pub(crate) fn activate(
-        &mut self,
-        action: Action,
-        language: &mut MeetingLanguage,
-        can_continue: bool,
-    ) -> Option<Message> {
-        if *self == Self::Preparation {
+    pub(crate) fn step(self) -> Option<Step> {
+        Some(match self {
+            Self::Welcome => Step::Welcome,
+            Self::Audio => Step::Audio,
+            Self::Speech | Self::Models => Step::Speech,
+            Self::Answers | Self::AnswerConnections => Step::Answers,
+            Self::Ready => Step::Ready,
+            Self::Preparation => return None,
+        })
+    }
+
+    pub(crate) fn needs_model(self) -> bool {
+        !matches!(self, Self::Welcome | Self::Audio)
+    }
+
+    fn back(self) -> Option<Self> {
+        Some(match self {
+            Self::Welcome | Self::Preparation => return None,
+            Self::Audio => Self::Welcome,
+            Self::Speech => Self::Audio,
+            Self::Models | Self::Answers => Self::Speech,
+            Self::AnswerConnections | Self::Ready => Self::Answers,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Action {
+    SetLanguage(MeetingLanguage),
+    SetUpAudio,
+    ConfirmAudio,
+    ChooseModel,
+    CloudSpeech,
+    ConfirmSpeech,
+    ConnectAi,
+    Provider(AnswerSettingsEditor),
+    UseAi,
+    TranscriptionOnly,
+    ReviewAudio,
+    ReviewSpeech,
+    Back(SetupPage),
+    CancelStart(freely_mac_host::protocol::MeetingStartId),
+}
+
+impl PanelView {
+    pub(crate) fn selected_answer_details(&self) -> Option<String> {
+        if self.answer_settings_require_reload() || self.answer_access_denied() {
             return None;
         }
-
-        match action {
-            Action::Local => *self = Self::Preparation,
-            Action::ConnectAi => *self = Self::AnswerConnections,
-            Action::Back => *self = Self::Welcome,
-            Action::SetLanguage(selected) if *language != selected => {
-                *language = selected;
-                return Some(Message::IdleMenuLanguageChanged(selected));
-            }
-            Action::SetLanguage(_) => {}
-            _ if *self != Self::AnswerConnections => {}
-            Action::Continue if can_continue => *self = Self::Preparation,
-            Action::Continue => {}
-            Action::ApiKey => return Some(Message::ApiAnswer(ApiAnswerAction::Open)),
-            Action::ChatGpt => return Some(Message::ChatGptSettings(ChatGptAction::Open)),
-            Action::GrokBuild => return Some(Message::GrokBuildSettings(GrokBuildAction::Open)),
-            Action::LocalAi => return Some(Message::LocalAnswer(LocalAnswerAction::Open)),
-            Action::CustomServer => return Some(Message::CustomAnswer(CustomAnswerAction::Open)),
-        }
-        None
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Action {
-    Local,
-    ConnectAi,
-    Back,
-    SetLanguage(MeetingLanguage),
-    Continue,
-    ApiKey,
-    ChatGpt,
-    GrokBuild,
-    LocalAi,
-    CustomServer,
-}
-
-fn control(
-    target: Target,
-    label: &'static str,
-    selected: bool,
-    action: Action,
-    accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
-) -> Stateful<Div> {
-    let button = if matches!(action, Action::Local | Action::ConnectAi) {
-        option_with_label(
-            target.identifier(),
-            div()
-                .min_w_0()
-                .whitespace_normal()
-                .line_height(scaled_length(21.0))
-                .child(label),
-            selected,
-        )
-        .max_w_full()
-    } else {
-        option(target.identifier(), label, selected)
-    };
-    button
-        .on_click(cx.listener(move |view, _, _, _| {
-            let _ = view.send.send(Message::Welcome(action));
-        }))
-        .relative()
-        .when_some(accessibility, |button, accessibility| {
-            button.child(accessibility.welcome_marker(target, label, action))
-        })
-}
-
-pub(crate) fn render(
-    prep: &Preparation,
-    can_continue: bool,
-    accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
-) -> Stateful<Div> {
-    let language = prep.choices.interface_language;
-    let tr = |english, russian| text(language, english, russian);
-    let button = |target, label, selected, action| {
-        control(target, label, selected, action, accessibility, cx)
-    };
-    let detail = |target: Target, label: &'static str| {
-        div()
-            .relative()
-            .text_sm()
-            .text_color(rgb(colors().muted))
-            .child(label)
-            .when_some(accessibility, |body, accessibility| {
-                body.child(accessibility.marker(target, label.into(), Some(label.into())))
+        use AnswerSettingsEditor::*;
+        let route = self.answer_route_selection();
+        [Local, Api, Custom, ChatGpt, GrokBuild]
+            .into_iter()
+            .find_map(|editor| {
+                answer_models_settings::saved_details(editor, &route, self.settings_language())
             })
-    };
-    let title = tr("Welcome to Freely", "Добро пожаловать в Freely");
-    let capture = tr(
-        "Choose a microphone and meeting app. You can choose all system audio in setup. Capture starts when you select Start meeting.",
-        "Выберите микрофон и приложение встречи. В настройке можно выбрать весь системный звук. Захват начнётся после нажатия «Начать встречу».",
-    );
-    let data = tr(
-        "Transcription stays on this Mac by default. Cloud transcription needs separate approval to send audio. The selected AI receives conversation context for requested answers and automatic hints when enabled.",
-        "По умолчанию звук расшифровывается на этом Mac. Для облачной расшифровки нужно отдельное согласие на отправку звука. Выбранный ИИ получает контекст разговора для ответов по запросу и для автоматических подсказок, если они включены.",
-    );
-    let language_button = |target, label, selected| {
-        button(
-            target,
-            label,
-            selected == language,
-            Action::SetLanguage(selected),
-        )
-    };
-
-    let disclosures = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap_3()
-        .child(
-            detail(Target::WelcomeTitle, title)
-                .text_xl()
-                .text_color(rgb(colors().foreground)),
-        )
-        .child(detail(Target::WelcomeCapture, capture))
-        .child(detail(Target::WelcomeData, data));
-    let first_page = prep.page == SetupPage::Welcome;
-    let disclosures = if first_page {
-        div()
-            .id("first-launch-disclosures")
-            .flex_initial()
-            .min_h_0()
-            .overflow_y_scroll()
-            .child(disclosures)
-            .into_any_element()
-    } else {
-        disclosures.into_any_element()
-    };
-
-    div()
-        .id("first-launch-welcome")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .gap_3()
-        .when_some(prep.welcome_focus.as_ref(), |body, focus| {
-            body.track_focus(focus)
-        })
-        .when(first_page, |body| body.gap(px(PANEL_GAP)))
-        .when(!first_page, |body| body.overflow_y_scroll())
-        .child(disclosures)
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .gap_2()
-                .when(first_page, |row| row.gap(px(8.0)))
-                .child(button(
-                    Target::WelcomeLocal,
-                    tr(
-                        "Start with local transcription",
-                        "Начать с локальной расшифровки",
-                    ),
-                    true,
-                    Action::Local,
-                ))
-                .child(button(
-                    Target::WelcomeConnect,
-                    tr("Connect AI", "Подключить ИИ"),
-                    false,
-                    Action::ConnectAi,
-                )),
-        )
-        .when(prep.page == SetupPage::AnswerConnections, |body| {
-            let title = tr(
-                "Choose an answer connection",
-                "Выберите подключение для ответов",
-            );
-            let connections = [
-                (
-                    Target::WelcomeApiKey,
-                    tr("API key", "Ключ API"),
-                    Action::ApiKey,
-                ),
-                (
-                    Target::WelcomeChatGpt,
-                    tr("ChatGPT plan", "План ChatGPT"),
-                    Action::ChatGpt,
-                ),
-                (
-                    Target::WelcomeGrokBuild,
-                    tr(
-                        "Connect Grok through Grok Build",
-                        "Подключить Grok через Grok Build",
-                    ),
-                    Action::GrokBuild,
-                ),
-                (
-                    Target::WelcomeLocalAi,
-                    tr("Local AI", "Локальный ИИ"),
-                    Action::LocalAi,
-                ),
-                (
-                    Target::WelcomeCustomServer,
-                    tr("Custom answer server", "Свой сервер ответов"),
-                    Action::CustomServer,
-                ),
-            ];
-            body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        detail(Target::WelcomeChoices, title).text_color(rgb(colors().foreground)),
-                    )
-                    .child(
-                        div().flex().flex_wrap().gap_2().children(
-                            connections.into_iter().map(|(target, label, action)| {
-                                button(target, label, false, action)
-                            }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(button(
-                                Target::WelcomeBack,
-                                tr("Back", "Назад"),
-                                false,
-                                Action::Back,
-                            ))
-                            .when(can_continue, |row| {
-                                row.child(button(
-                                    Target::WelcomeContinue,
-                                    tr("Continue to meeting setup", "Перейти к подготовке встречи"),
-                                    true,
-                                    Action::Continue,
-                                ))
-                            }),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap_2()
-                .child(language_button(
-                    Target::WelcomeEnglish,
-                    "English",
-                    MeetingLanguage::English,
-                ))
-                .child(language_button(
-                    Target::WelcomeRussian,
-                    "Русский",
-                    MeetingLanguage::Russian,
-                )),
-        )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn completed_onboarding_opens_preparation_and_ignores_old_welcome_actions() {
-        let mut page = SetupPage::initial(true);
-        let mut language = MeetingLanguage::English;
-        assert!(page
-            .activate(Action::ConnectAi, &mut language, false)
-            .is_none());
-        assert_eq!(page, SetupPage::Preparation);
     }
 
-    #[test]
-    fn welcome_routes_without_starting_capture_or_contacting_a_provider() {
-        let mut page = SetupPage::initial(false);
-        let mut language = MeetingLanguage::English;
-        assert!(page
-            .activate(Action::GrokBuild, &mut language, false)
-            .is_none());
-        assert_eq!(page, SetupPage::Welcome);
-        assert!(page
-            .activate(Action::ConnectAi, &mut language, false)
-            .is_none());
-        assert_eq!(page, SetupPage::AnswerConnections);
-        assert!(matches!(
-            page.activate(Action::GrokBuild, &mut language, false),
-            Some(Message::GrokBuildSettings(GrokBuildAction::Open))
-        ));
-        assert_eq!(page, SetupPage::AnswerConnections);
-        assert!(page.activate(Action::Back, &mut language, false).is_none());
-        assert_eq!(page, SetupPage::Welcome);
-        assert!(matches!(
-            page.activate(
-                Action::SetLanguage(MeetingLanguage::Russian),
-                &mut language,
-                false
-            ),
-            Some(Message::IdleMenuLanguageChanged(MeetingLanguage::Russian))
-        ));
-        assert!(page.activate(Action::Local, &mut language, false).is_none());
-        assert_eq!(page, SetupPage::Preparation);
-        assert_eq!(language, MeetingLanguage::Russian);
-    }
-
-    #[test]
-    fn continue_requires_a_saved_connection_and_an_open_chooser() {
-        let mut page = SetupPage::initial(false);
-        let mut language = MeetingLanguage::English;
-        assert!(page
-            .activate(Action::Continue, &mut language, true)
-            .is_none());
-        assert_eq!(page, SetupPage::Welcome);
-        assert!(page
-            .activate(Action::ConnectAi, &mut language, false)
-            .is_none());
-        assert!(page
-            .activate(Action::Continue, &mut language, false)
-            .is_none());
-        assert_eq!(page, SetupPage::AnswerConnections);
-        assert!(page
-            .activate(Action::Continue, &mut language, true)
-            .is_none());
-        assert_eq!(page, SetupPage::Preparation);
+    pub(crate) fn activate_welcome(&mut self, action: Action) -> Option<Message> {
+        if self.session_running || self.diagnostics_in_progress() || !self.can_open_setup_editor() {
+            return None;
+        }
+        use SetupPage::*;
+        let prep = self.preparation.as_ref()?;
+        let page = prep.page;
+        let next = match (page, action) {
+            (Welcome, Action::SetLanguage(language))
+                if language != prep.choices.interface_language =>
+            {
+                self.preparation.as_mut()?.choices.interface_language = language;
+                return Some(Message::IdleMenuLanguageChanged(language));
+            }
+            (Welcome, Action::SetUpAudio) | (Ready, Action::ReviewAudio) => Audio,
+            (Audio, Action::ConfirmAudio) if prep.selected_audio_available() => Speech,
+            (Speech, Action::ChooseModel) if self.cloud_speech.saved.is_none() => Models,
+            (Speech, Action::CloudSpeech) if !prep.local_speech_busy() => {
+                return Some(Message::CloudSpeech(cloud_speech_ui::Action::Open));
+            }
+            (Speech, Action::ConfirmSpeech) if self.speech_ready_for_start(prep) => Answers,
+            (Ready, Action::ReviewSpeech) => Speech,
+            (Answers, Action::ConnectAi) => AnswerConnections,
+            (AnswerConnections, Action::Provider(editor)) => {
+                // On return show the saved choice, not the entire picker again.
+                self.preparation.as_mut()?.change_page(Answers);
+                return Some(editor.open());
+            }
+            (Answers | AnswerConnections, Action::UseAi) if self.has_answer_connection() => Ready,
+            (Answers | AnswerConnections, Action::TranscriptionOnly) => Ready,
+            (_, Action::Back(from)) if from == page => page.back()?,
+            _ => return None,
+        };
+        let reviewed = (action == Action::UseAi).then(|| Box::new(self.answer_route_selection()));
+        let prep = self.preparation.as_mut()?;
+        if next == Ready {
+            prep.set_transcription_only(action == Action::TranscriptionOnly);
+            prep.reviewed_answer = reviewed;
+        }
+        prep.change_page(next);
+        None
     }
 }

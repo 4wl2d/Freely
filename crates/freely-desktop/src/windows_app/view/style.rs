@@ -189,6 +189,26 @@ impl Style {
                 .relative()
                 .child(frame.marker(target, label.to_owned(), None))
         })
+        .when(
+            emphasis
+                && (target.guide_action().is_some()
+                    || matches!(
+                        target,
+                        AccessibilityTarget::GuideRefresh
+                            | AccessibilityTarget::DownloadModel
+                            | AccessibilityTarget::RetryModel
+                            | AccessibilityTarget::VerifyModel
+                            | AccessibilityTarget::StartMeeting
+                    )),
+            |button| {
+                button
+                    .px_4()
+                    .py_2()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .bg(rgb(self.accent))
+                    .text_color(rgb(self.canvas))
+            },
+        )
     }
 
     pub(super) fn meeting_panel_button(
@@ -230,6 +250,7 @@ impl Style {
         emphasis: bool,
         apply: impl Fn(&mut SetupWindow, &mut Window, &mut Context<SetupWindow>) + 'static,
     ) -> Stateful<Div> {
+        let ink = rgb(if emphasis { self.accent } else { self.ink });
         div()
             .id(id)
             .tab_index(0)
@@ -239,19 +260,22 @@ impl Style {
             .py_1()
             .border_1()
             .border_color(rgb(if emphasis { self.accent } else { self.outline }))
-            .text_color(rgb(if emphasis { self.accent } else { self.ink }))
+            .text_color(ink)
             .hover(move |style| match self.contrast {
                 Some(colors) => style
                     .bg(rgb(colors.highlight))
                     .text_color(rgb(colors.highlight_text)),
-                None => style.bg(rgb(self.canvas)),
+                None => style.bg(rgb(self.canvas)).text_color(ink),
             })
             .focus(move |style| match self.contrast {
                 Some(colors) => style
                     .border_2()
                     .bg(rgb(colors.highlight))
                     .text_color(rgb(colors.highlight_text)),
-                None => style.border_color(rgb(self.accent)).bg(rgb(self.canvas)),
+                None => style
+                    .border_color(rgb(self.accent))
+                    .bg(rgb(self.canvas))
+                    .text_color(ink),
             })
             .child(text.into())
             // GPUI invokes the focused element's click handler on Enter or Space.

@@ -6,6 +6,18 @@ use freely_llm::{ChatGptAuthError, ChatGptIssuedClient, ChatGptLoginAttempt};
 use freely_storage::{ChatGptAccountRegistration, ChatGptPendingRegistration, DesktopSettings};
 use uuid::Uuid;
 
+/// Both native clients admit the same browser destination, including after
+/// the Mac host forwards the authorization request across a process boundary.
+pub fn is_chatgpt_authorization_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("auth.openai.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/api/accounts/authorize"
+        && url.fragment().is_none()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopChatGptSignInChoice {
     NewAccount,

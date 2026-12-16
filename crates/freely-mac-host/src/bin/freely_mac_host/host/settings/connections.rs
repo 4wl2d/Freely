@@ -2,13 +2,14 @@
 //! sync can leave the requested selection readable but not durable. In that
 //! case report what will be used and retain every potentially referenced key.
 
+use freely_mac_host::protocol::{AnswerRouteSelection, ApiAnswerSelection};
 use freely_mac_host::protocol::{
     ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate, CloudSpeechSettingsUpdate,
     LocalAnswerSettingsUpdate,
 };
 use freely_storage::{
-    ApiAnswerSettings, CloudSpeechSettings, DesktopLocalSpeechModel, DesktopSettingsStore,
-    LocalAnswerSettings, PreferencesError,
+    ApiAnswerSettings, DesktopLocalSpeechModel, DesktopSettingsStore, LocalAnswerSettings,
+    PreferencesError,
 };
 
 pub(super) fn save_local_speech_model(
@@ -35,11 +36,15 @@ pub(super) fn save_local_speech_model(
 
 pub(super) fn save_cloud_speech(
     store: &DesktopSettingsStore,
-    connection: Option<CloudSpeechSettings>,
+    request: freely_mac_host::protocol::CloudSpeechSettingsRequest,
 ) -> Result<CloudSpeechSettingsUpdate, ApiAnswerSettingsFailure> {
     let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
     let mut writer = store.open_writer().map_err(rejected)?;
     let mut settings = store.read_existing().map_err(rejected)?;
+    if !request.matches(&settings) {
+        return Err(ApiAnswerSettingsFailure::SelectionChanged);
+    }
+    let connection = request.proposed;
     if settings
         .cloud_speech
         .as_ref()
@@ -78,18 +83,25 @@ pub(super) fn save_cloud_speech(
     })
 }
 
-pub(super) fn save_local_answer(
+pub(super) fn publish_local_answer(
     store: &DesktopSettingsStore,
+    expected: &AnswerRouteSelection,
     connection: Option<LocalAnswerSettings>,
-) -> Result<LocalAnswerSettingsUpdate, PreferencesError> {
-    let mut writer = store.open_writer()?;
-    let mut settings = store.read_existing()?;
+) -> Result<LocalAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
+    let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
+    let mut writer = store.open_writer().map_err(rejected)?;
+    let mut settings = store.read_existing().map_err(rejected)?;
+    if AnswerRouteSelection::from_settings(&settings) != *expected {
+        return Err(ApiAnswerSettingsFailure::SelectionChanged);
+    }
     let (retired_api_answer, retired_custom_answer) = if connection.is_some() {
         (settings.api_answer.clone(), settings.custom_answer.clone())
     } else {
         (None, None)
     };
-    settings.select_local_answer(connection.clone())?;
+    settings
+        .select_local_answer(connection.clone())
+        .map_err(rejected)?;
     let durability_warning = match writer.save(&settings) {
         Ok(()) => false,
         Err(error) => {
@@ -99,7 +111,9 @@ pub(super) fn save_local_answer(
                 .read_existing()
                 .is_ok_and(|current| current.same_answer_routes(&settings))
             {
-                return Err(error);
+                return Err(ApiAnswerSettingsFailure::PublicationUnknown(
+                    error.to_string(),
+                ));
             }
             true
         }
@@ -112,19 +126,17 @@ pub(super) fn save_local_answer(
     })
 }
 
-pub(in crate::host) enum ApiAnswerSelection {
-    Replace(Option<ApiAnswerSettings>),
-    Reuse(ApiAnswerSettings),
-    ConfirmImage(ApiAnswerSettings),
-}
-
-pub(super) fn save_api_answer(
+pub(super) fn publish_api_answer(
     store: &DesktopSettingsStore,
+    expected: &AnswerRouteSelection,
     selection: ApiAnswerSelection,
 ) -> Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
     let rejected = |error: PreferencesError| ApiAnswerSettingsFailure::Rejected(error.to_string());
     let mut writer = store.open_writer().map_err(rejected)?;
     let mut settings = store.read_existing().map_err(rejected)?;
+    if AnswerRouteSelection::from_settings(&settings) != *expected {
+        return Err(ApiAnswerSettingsFailure::SelectionChanged);
+    }
     let current_scope = |next: &ApiAnswerSettings| {
         settings
             .api_answer

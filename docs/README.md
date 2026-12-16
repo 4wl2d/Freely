@@ -8,6 +8,8 @@ For a first change, [build and run the app](../CONTRIBUTING.md) and follow
 | Change settings, shortcuts or a connection | [Settings and connections](integration-settings.md) |
 | Understand what leaves the device | [Privacy and permissions](privacy-and-permissions.md) |
 | Reproduce a bug and interpret diagnostics | [Debugging](debugging.md) |
+| Exercise first run, native shortcuts, audio and provider connections without taking over the desktop | [Isolated Mac tests](isolated-macos-tests.md) |
+| Compare provider authentication, validation and consent requirements | [Connection checks](connection-checks.md) |
 | Run or troubleshoot pull request checks | [CI and required status](ci.md) |
 | Choose a measurement and understand its limits | [Measurement guide](../Benchmarks/STT/README.md) and [benchmark records](benchmarks.md) |
 | Check native dependencies on Windows | [Windows development](../script/windows/README.md) |

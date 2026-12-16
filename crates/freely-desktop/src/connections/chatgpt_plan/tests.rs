@@ -425,6 +425,94 @@ async fn runtime_opens_only_the_selected_plan_vault_and_locally_disconnects_a_fe
     assert_eq!(protected["state"], json!({"phase":"signed_out"}));
 }
 
+fn nonrenewable_grant(
+    root: &Path,
+    expired: bool,
+) -> (DesktopChatGptPlan, ChatGptAccountRegistration) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let settings = settings(root);
+    let host_id = settings.installation().unwrap().host_id();
+    let account = attach(&settings, host_id, "oaiapp_short");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expiry = if expired { now - 1 } else { now + 50 };
+    let record = json!({
+        "version": 1,
+        "registration": {
+            "host_id": host_id,
+            "client_id": &account.issued_client_id,
+            "subject": &account.subject,
+        },
+        "state": {"phase":"active","grant":{
+            "access_token":"fixture-only",
+            "id_token":"fixture-id",
+            "id_nonce":"fixture-nonce",
+            "identity_binding":{"audience":&account.issued_client_id},
+            "lifetime":{"received_at": now - 120, "expires_at":expiry},
+            "scopes":["resource.invoke","chatgpt.tokens.use.direct"],
+            "approved":true
+        }}
+    });
+    let vault = FakePlanVault(Arc::new(Mutex::new(Some(
+        serde_json::to_vec(&record).unwrap(),
+    ))));
+    let owner = DesktopChatGptPlan::new(
+        DesktopSettingsStore::new(root),
+        Arc::new(move |_| Ok(Box::new(vault.clone()))),
+    )
+    .unwrap();
+    (owner, account)
+}
+
+#[test]
+fn withdrawal_deselects_the_plan_and_keeps_the_registration_for_reconnect() {
+    let root = TempDir::new().unwrap();
+    let (mut owner, account) = nonrenewable_grant(root.path(), false);
+    let before = owner.settings.snapshot().unwrap();
+    let host = before.chatgpt.as_ref().unwrap().host_id();
+    owner
+        .settings
+        .select_verified(&before, host, &account, MODEL.into())
+        .unwrap();
+    owner.withdraw_plan_use(account.account_id).unwrap();
+    let after = owner.settings.snapshot().unwrap();
+    assert!(after.chatgpt_answer.is_none());
+    assert_eq!(after.chatgpt, before.chatgpt);
+    assert!(
+        !owner
+            .account_profile(account.account_id)
+            .unwrap()
+            .plan_use_approved
+    );
+}
+
+#[tokio::test]
+async fn nonrenewable_grants_stay_usable_until_expiry_and_then_require_sign_in() {
+    for expired in [false, true] {
+        let root = TempDir::new().unwrap();
+        let (mut owner, account) = nonrenewable_grant(root.path(), expired);
+        owner.resume(account.account_id).unwrap();
+        let plan = &owner.open.as_ref().unwrap().plan;
+        assert_eq!(super::refresh_due(plan).unwrap(), expired);
+        assert_eq!(
+            owner.check_account_grant(account.account_id).await.is_err(),
+            expired
+        );
+        let profile = owner.account_profile(account.account_id);
+        if expired {
+            assert!(matches!(
+                profile,
+                Err(DesktopChatGptPlanError::SignInRequired)
+            ));
+        } else {
+            assert!(profile.unwrap().plan_use_approved);
+        }
+    }
+}
+
 #[test]
 fn disconnect_metadata_does_not_clear_another_selected_account() {
     let temp = TempDir::new().unwrap();
@@ -441,7 +529,7 @@ fn disconnect_metadata_does_not_clear_another_selected_account() {
         )
         .unwrap();
 
-    settings.clear_signed_out(host_id, &first).unwrap();
+    settings.clear_account_selection(host_id, &first).unwrap();
     assert_eq!(
         settings.snapshot().unwrap().chatgpt_answer,
         Some(ChatGptPlanAnswerSettings {

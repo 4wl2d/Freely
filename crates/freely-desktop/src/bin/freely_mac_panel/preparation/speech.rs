@@ -1,24 +1,25 @@
 //! Shared microphone, application and model controls for preparation and Sound and speech.
 use super::{Choice, LocalSpeechStatus, Preparation, SetupChoice};
-use crate::appearance::colors;
+use crate::appearance::{colors, scaled_length};
 use crate::model::{ModelAction, ModelControlOrigin, ModelPreparation, ModelState};
 use crate::native::meeting_accessibility::{Frame as AccessibilityFrame, Target};
-use crate::view::{cloud_speech_ui, option, text, PanelView};
+use crate::view::{cloud_speech_ui, option, option_with_label, text, PanelView};
 use crate::Message;
 use freely_desktop::local_speech::{whisper_models, WhisperPrecision, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{MeetingLanguage, MeetingMicrophone, MeetingSystemAudio};
 use freely_storage::DesktopLocalSpeechModel;
 use freely_stt::ModelInstallError;
-use gpui::{div, prelude::*, rgb, Context, Div, FontWeight, SharedString, Stateful, WindowId};
+use gpui::{div, prelude::*, rgb, Div, FontWeight, SharedString, Stateful, WindowId};
+use tokio::sync::mpsc::UnboundedSender;
 
-pub(super) struct ChoiceList<'a, 'cx> {
+pub(super) struct ChoiceList<'a> {
     pub(super) prep: &'a Preparation,
     pub(super) origin: ModelControlOrigin,
     pub(super) accessibility: Option<&'a AccessibilityFrame>,
-    pub(super) cx: &'a Context<'cx, PanelView>,
+    pub(super) send: &'a UnboundedSender<Message>,
 }
 
-impl ChoiceList<'_, '_> {
+impl ChoiceList<'_> {
     pub(super) fn button(
         &self,
         id: impl Into<SharedString>,
@@ -50,7 +51,31 @@ impl ChoiceList<'_, '_> {
         };
         let id = id.into();
         let label = label.into();
-        let button = option(id.clone(), label.clone(), selected);
+        let button = if self.origin == ModelControlOrigin::Preparation
+            && !prep.is_preparing()
+            && !matches!(value, Choice::Refresh)
+        {
+            // First-run choices have space for wrapping and a non-color cue.
+            let content = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(label.clone()),
+                )
+                .when(selected, |row| {
+                    row.child(div().text_color(rgb(colors().focus)).child("✓"))
+                });
+            option_with_label(id.clone(), content, selected).min_h(scaled_length(34.))
+        } else {
+            option(id.clone(), label.clone(), selected)
+        };
         if prep.submitting || (matches!(value, Choice::Model(_)) && prep.local_speech_busy()) {
             return button.cursor_default().tab_stop(false);
         }
@@ -59,6 +84,7 @@ impl ChoiceList<'_, '_> {
             revision: prep.choice_revision,
             value,
         };
+        let send = self.send.clone();
         button
             .relative()
             .when_some(self.accessibility, |button, frame| {
@@ -72,9 +98,9 @@ impl ChoiceList<'_, '_> {
                 }
                 button.child(frame.choice_marker(format!("freely-{id}"), name, choice.clone()))
             })
-            .on_click(self.cx.listener(move |view, _, _, _| {
-                let _ = view.send.send(Message::SetupChoice(choice.clone()));
-            }))
+            .on_click(move |_, _, _| {
+                let _ = send.send(Message::SetupChoice(choice.clone()));
+            })
     }
 }
 
@@ -83,13 +109,12 @@ pub(crate) fn sound_and_speech_options(
     view: &PanelView,
     id: WindowId,
     accessibility: Option<&AccessibilityFrame>,
-    cx: &Context<PanelView>,
 ) -> Div {
     let choices = ChoiceList {
         prep,
         origin: ModelControlOrigin::Settings(id),
         accessibility,
-        cx,
+        send: &view.send,
     };
     div()
         .flex()
@@ -99,7 +124,7 @@ pub(crate) fn sound_and_speech_options(
         .children(choices.source_rows(view))
 }
 
-impl ChoiceList<'_, '_> {
+impl ChoiceList<'_> {
     pub(super) fn source_rows(&self, view: &PanelView) -> Vec<Div> {
         let mut rows = Vec::new();
         let language = self.prep.choices.interface_language;
@@ -119,36 +144,48 @@ impl ChoiceList<'_, '_> {
                 ));
             }
         }
-        rows.push(
-            div()
-                .flex()
-                .gap_3()
-                .when(view.uses_large_text(), |sources| sources.flex_col())
-                .child(microphone_options(self))
-                .child(system_options(self)),
-        );
+        if self.origin == ModelControlOrigin::Preparation {
+            rows.insert(0, self.audio_options(view));
+        } else {
+            rows.push(self.audio_options(view));
+        }
         rows
+    }
+
+    pub(super) fn audio_options(&self, view: &PanelView) -> Div {
+        div()
+            .flex()
+            .gap_3()
+            .when(view.uses_large_text(), |sources| sources.flex_col())
+            .child(microphone_options(self))
+            .child(system_options(self))
     }
 }
 
-fn local_speech_options(list: &ChoiceList<'_, '_>) -> Div {
-    let prep = list.prep;
+pub(super) fn selection_status(prep: &Preparation) -> Option<&'static str> {
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
-    let status = match prep.local_speech_status {
+    match prep.local_speech_status {
         LocalSpeechStatus::Idle => None,
         LocalSpeechStatus::Saving(_) => {
             Some(tr("Saving the model choice…", "Сохраняем выбор модели…"))
         }
         LocalSpeechStatus::Rejected => Some(tr(
-            "Could not save the model choice.",
-            "Не удалось сохранить выбор модели.",
+            "Couldn’t save that choice. Your previous model is still selected. Try again or keep it.",
+            "Не удалось сохранить выбор. Попробуйте ещё раз или оставьте прежнюю модель.",
         )),
         LocalSpeechStatus::Reload => Some(tr(
             "Hide and reopen Freely to confirm the saved local model.",
             "Скройте и снова откройте Freely, чтобы подтвердить локальную модель.",
         )),
-    };
+    }
+}
+
+pub(super) fn local_speech_options(list: &ChoiceList<'_>) -> Div {
+    let prep = list.prep;
+    let language = prep.choices.interface_language;
+    let tr = |english, russian| text(language, english, russian);
+    let status = selection_status(prep);
     let choices = column(tr("Local speech engine", "Движок локального распознавания"))
         .child(list.button(
             "local-speech-parakeet",
@@ -220,15 +257,9 @@ fn local_speech_options(list: &ChoiceList<'_, '_>) -> Div {
         ))
 }
 
-fn model_options(
-    model: &ModelPreparation,
-    language: MeetingLanguage,
-    view: &PanelView,
-    origin: ModelControlOrigin,
-    accessibility: Option<&AccessibilityFrame>,
-) -> Div {
+pub(super) fn model_status(model: &ModelPreparation, language: MeetingLanguage) -> String {
     let tr = |english, russian| text(language, english, russian);
-    let status: String = match &model.state {
+    match &model.state {
         ModelState::Checking => tr(
             "Checking the local speech model…",
             "Проверяем локальную модель речи…",
@@ -260,7 +291,18 @@ fn model_options(
             "Сохранённая модель распознавания недоступна. Выберите другую модель или переустановите Freely.",
         )
         .into(),
-    };
+    }
+}
+
+fn model_options(
+    model: &ModelPreparation,
+    language: MeetingLanguage,
+    view: &PanelView,
+    origin: ModelControlOrigin,
+    accessibility: Option<&AccessibilityFrame>,
+) -> Div {
+    let tr = |english, russian| text(language, english, russian);
+    let status = model_status(model, language);
     column(tr("Local speech model", "Локальная модель речи"))
         .when_some(model.info.as_ref(), |body, info| {
             let size = info.total_bytes as f64 / (1024.0 * 1024.0);
@@ -333,7 +375,7 @@ fn model_error(error: &ModelInstallError, language: MeetingLanguage) -> String {
     }
 }
 
-fn microphone_options(list: &ChoiceList<'_, '_>) -> Div {
+fn microphone_options(list: &ChoiceList<'_>) -> Div {
     let prep = list.prep;
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
@@ -372,7 +414,9 @@ fn microphone_options(list: &ChoiceList<'_, '_>) -> Div {
                 }),
         )
         .when(
-            !matches!(selected, MeetingMicrophone::Off) && !prep.inventory.has_microphone(selected),
+            !matches!(selected, MeetingMicrophone::Off)
+                && !prep.inventory.has_microphone(selected)
+                && (prep.is_preparing() || matches!(list.origin, ModelControlOrigin::Settings(_))),
             |column| {
                 column.child(unavailable(tr(
                     "Selected microphone unavailable",
@@ -382,7 +426,7 @@ fn microphone_options(list: &ChoiceList<'_, '_>) -> Div {
         )
 }
 
-fn system_options(list: &ChoiceList<'_, '_>) -> Div {
+fn system_options(list: &ChoiceList<'_>) -> Div {
     let prep = list.prep;
     let language = prep.choices.interface_language;
     let tr = |english, russian| text(language, english, russian);
@@ -415,7 +459,8 @@ fn system_options(list: &ChoiceList<'_, '_>) -> Div {
             )))
         })
         .when(
-            !matches!(selected, MeetingSystemAudio::Off)
+            (prep.is_preparing() || matches!(list.origin, ModelControlOrigin::Settings(_)))
+                && !matches!(selected, MeetingSystemAudio::Off)
                 && !prep.inventory.has_system_audio(selected),
             |column| {
                 column.child(unavailable(tr(

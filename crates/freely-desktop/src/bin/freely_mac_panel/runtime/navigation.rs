@@ -19,8 +19,13 @@ impl PanelRuntime {
         running: bool,
     ) -> anyhow::Result<()> {
         if self.desktop && self.panel.window.isVisible() && self.settings.is_none() {
-            if matches!(input, Input::Toggle) && running {
-                self.set_compact(cx, false)?;
+            if matches!(input, Input::Toggle) {
+                // Command+K can interrupt a drag before the mouse-up.
+                self.panel.cancel_drag();
+                self.end_drag()?;
+                if running {
+                    self.set_compact(cx, false)?;
+                }
             }
             self.window.update(cx, |view, _, cx| {
                 view.handle_actions(input, &self.panel);
@@ -39,10 +44,7 @@ impl PanelRuntime {
             && self.panel.window.isVisible()
             && self.settings.is_none()
             && self.window.update(cx, |view, _, cx| {
-                if !view.can_show_actions()
-                    || view.position_saving
-                    || view.position_locked == locked
-                {
+                if !view.can_set_position_lock(locked) {
                     return false;
                 }
                 view.position_saving = true;
@@ -199,18 +201,17 @@ impl PanelRuntime {
                 view.compact_meeting == compact && !view.position_locked
             })?
         {
-            self.placement.drag_started(origin, cx, &self.send);
+            self.placement.drag_started(origin);
         }
         Ok(())
     }
-    pub(super) fn poll_drag(&mut self, cx: &mut AsyncApp, revision: u64) -> anyhow::Result<()> {
-        publish_placement(
-            self.placement
-                .poll_drag(revision, &self.panel.window, cx, &self.send),
-        )
+
+    pub(super) fn end_drag(&mut self) -> anyhow::Result<()> {
+        publish_placement(self.placement.finish_drag(&self.panel.window))
     }
 
     pub(super) fn displays_changed(&mut self) {
+        self.panel.cancel_drag();
         self.placement
             .displays_changed(self.panel.window.isVisible().then_some(&*self.panel.window));
     }

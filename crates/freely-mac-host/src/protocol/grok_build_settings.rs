@@ -35,6 +35,7 @@ pub enum GrokBuildSettingsFailure {
     NotInstalled,
     SignInRequired,
     SignInFailed,
+    SignInCancelled,
     ModelUnavailable,
     IncompatibleRuntime,
     TimedOut,
