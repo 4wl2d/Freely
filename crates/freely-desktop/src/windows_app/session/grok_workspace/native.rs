@@ -192,9 +192,9 @@ impl Directory {
                     buffer.0.as_mut_ptr().cast(),
                     buffer.0.len() as u32,
                     FileNamesInformation,
-                    true,
+                    1,
                     None,
-                    restart,
+                    u8::from(restart),
                 )
             };
             if status == STATUS_NO_MORE_FILES || (restart && status == STATUS_NO_SUCH_FILE) {
