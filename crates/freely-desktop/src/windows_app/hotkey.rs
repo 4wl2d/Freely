@@ -220,9 +220,7 @@ impl HintHotkey {
             .recv()
             .map_err(|_| HintShortcutIssue::Unavailable)?
             .map_err(|error| {
-                if error.code()
-                    == windows::core::HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED.0)
-                {
+                if error.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
                     HintShortcutIssue::InUse
                 } else {
                     HintShortcutIssue::Unavailable

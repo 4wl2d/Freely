@@ -10,7 +10,7 @@ use super::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use windows::core::{Error, IInspectable, Interface, HRESULT};
+use windows::core::{Error, IInspectable, Interface};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCapturePicker,
@@ -67,7 +67,7 @@ pub async fn pick_screen_source(
         Ok(item) => item,
         Err(error)
             if matches!(error.code(), E_POINTER | E_ABORT)
-                || error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) =>
+                || error.code() == ERROR_CANCELLED.to_hresult() =>
         {
             return Ok(None);
         }

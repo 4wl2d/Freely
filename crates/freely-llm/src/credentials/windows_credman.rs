@@ -101,7 +101,7 @@ impl WindowsCredentialStore {
 }
 
 fn missing(status: HRESULT) -> bool {
-    status == HRESULT::from_win32(ERROR_NOT_FOUND.0)
+    status == ERROR_NOT_FOUND.to_hresult()
 }
 
 struct CredAllocation(NonNull<CREDENTIALW>);

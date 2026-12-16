@@ -17,7 +17,7 @@ use freely_diag::{
     DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticScope, DiagnosticValue,
 };
 use parking_lot::Mutex;
-use rand::Rng;
+use rand::RngExt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;

@@ -71,7 +71,7 @@ impl Bridge {
         let published = Rc::new(RefCell::new(Published::default()));
         let (send, mut requests) = mpsc::channel(8);
         let adapter = SubclassingAdapter::new(
-            hwnd,
+            accesskit_windows::HWND(hwnd.0),
             Activation {
                 hwnd,
                 published: published.clone(),

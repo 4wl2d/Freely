@@ -219,7 +219,7 @@ impl ScopeLock {
             WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
             _ => {
                 let status = if outcome == WAIT_TIMEOUT {
-                    HRESULT::from_win32(ERROR_TIMEOUT.0)
+                    ERROR_TIMEOUT.to_hresult()
                 } else {
                     HRESULT::from_thread()
                 };

@@ -71,7 +71,8 @@ sha2.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 freely-platform-win = { path = "../freely-platform-win" }
 accesskit = "=0.25.2"
-accesskit_windows = "=0.35.2"
+accesskit_windows = "=0.35.3"
+fragile = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile.workspace = true
 windows-core.workspace = true

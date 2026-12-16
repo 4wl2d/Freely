@@ -2,7 +2,7 @@ use super::native::capture_error;
 use freely_audio::AudioCaptureError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::core::{implement, Result, HRESULT, PCWSTR};
+use windows::core::{implement, Result, PCWSTR};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
@@ -113,7 +113,7 @@ impl Drop for MicrophoneEndpoint<'_> {
                 self.enumerator
                     .UnregisterEndpointNotificationCallback(&callback)
             } {
-                if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+                if error.code() == ERROR_NOT_FOUND.to_hresult() {
                     return;
                 }
                 tracing::warn!(

@@ -388,7 +388,7 @@ fn remove_tree(directory: Directory) -> io::Result<Directory> {
 }
 
 fn delete_by_handle(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     unsafe {
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),

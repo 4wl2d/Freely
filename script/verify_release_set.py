@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match Freely 1.1.0 release packages to archived native checks."""
+"""Match Freely 1.1.1 release packages to archived native checks."""
 
 import argparse
 import json

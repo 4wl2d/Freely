@@ -1,4 +1,5 @@
 use super::{FieldKind, Geometry, Snapshot, MAX_QUESTION_BYTES, VIEW_COOKIE, WM_TSF_CHANGED};
+use fragile::Sticky;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -7,7 +8,8 @@ use windows::core::{
     PWSTR,
 };
 use windows::Win32::Foundation::{
-    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_UNEXPECTED, HWND, LPARAM, POINT, RECT, S_OK, WPARAM,
+    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_UNEXPECTED, HWND, LPARAM, POINT, RECT,
+    RPC_E_WRONG_THREAD, S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{IDataObject, FORMATETC};
 use windows::Win32::System::Ole::{CONNECT_E_ADVISELIMIT, CONNECT_E_NOCONNECTION};
@@ -209,12 +211,26 @@ impl State {
     }
 }
 
-// The store and its layout are confined to the HWND's owner apartment.
+// COM can release the last reference on another thread even with agility off.
+// Keep the Rc, layout and TSF sinks on the HWND owner thread.
 #[implement(ITextStoreACP, ITfContextOwnerCompositionSink, Agile = false)]
-pub(super) struct TextStore(pub(super) Rc<State>);
+pub(super) struct TextStore(Sticky<Rc<State>>);
+
+impl TextStore {
+    pub(super) fn new(state: Rc<State>) -> Self {
+        Self(Sticky::new(state))
+    }
+
+    fn state(&self) -> Result<Rc<State>> {
+        self.0
+            .try_with(Rc::clone)
+            .map_err(|_| RPC_E_WRONG_THREAD.into())
+    }
+}
 
 impl ITextStoreACP_Impl for TextStore_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<'_, IUnknown>, mask: u32) -> Result<()> {
+        let state = self.state()?;
         if riid.is_null() {
             return Err(E_INVALIDARG.into());
         }
@@ -223,7 +239,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         }
         let identity: IUnknown = punk.ok()?.cast()?;
         let callbacks: ITextStoreACPSink = identity.cast()?;
-        let mut sink = self.0.sink.borrow_mut();
+        let mut sink = state.sink.borrow_mut();
         if sink.as_ref().is_some_and(|sink| sink.identity != identity) {
             return Err(CONNECT_E_ADVISELIMIT.into());
         }
@@ -239,8 +255,9 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn UnadviseSink(&self, punk: Ref<'_, IUnknown>) -> Result<()> {
+        let state = self.state()?;
         let identity: IUnknown = punk.ok()?.cast()?;
-        let mut sink = self.0.sink.borrow_mut();
+        let mut sink = state.sink.borrow_mut();
         if sink.as_ref().is_none_or(|sink| sink.identity != identity) {
             return Err(CONNECT_E_NOCONNECTION.into());
         }
@@ -251,23 +268,23 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn RequestLock(&self, flags: u32) -> Result<HRESULT> {
+        let state = self.state()?;
         let flags_without_sync = flags & !TS_LF_SYNC;
         if flags_without_sync != TS_LF_READ.0 && flags_without_sync != TS_LF_READWRITE.0 {
             return Err(E_INVALIDARG.into());
         }
-        let callbacks = self
-            .0
+        let callbacks = state
             .sink
             .borrow()
             .as_ref()
             .map(|sink| sink.callbacks.clone())
             .ok_or(E_UNEXPECTED)?;
-        if self.0.lock.get() != 0 {
+        if state.lock.get() != 0 {
             if flags & TS_LF_SYNC != 0 {
                 return Ok(TS_E_SYNCHRONOUS);
             }
-            if self.0.lock.get() == TS_LF_READ.0 && flags_without_sync == TS_LF_READWRITE.0 {
-                self.0.upgrade_pending.set(true);
+            if state.lock.get() == TS_LF_READ.0 && flags_without_sync == TS_LF_READWRITE.0 {
+                state.upgrade_pending.set(true);
                 return Ok(TS_S_ASYNC);
             }
             return Err(E_INVALIDARG.into());
@@ -275,18 +292,18 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         // Reentrant TSF notifications can pop their reference to this store.
         let _store = self.to_interface::<ITextStoreACP>();
         let grant = |flags| {
-            self.0.lock.set(flags & !TS_LF_SYNC);
+            state.lock.set(flags & !TS_LF_SYNC);
             let result =
                 unsafe { callbacks.OnLockGranted(TEXT_STORE_LOCK_FLAGS(flags & !TS_LF_SYNC)) };
-            self.0.lock.set(0);
+            state.lock.set(0);
             result.err().map_or(S_OK, |error| error.code())
         };
         let result = grant(flags);
-        if self.0.upgrade_pending.replace(false) {
+        if state.upgrade_pending.replace(false) {
             let _ = grant(TS_LF_READWRITE.0);
         }
-        if self.0.wake_on_unlock.replace(false) {
-            self.0.wake_view();
+        if state.wake_on_unlock.replace(false) {
+            state.wake_view();
         }
         Ok(result)
     }
@@ -306,7 +323,8 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         first: *mut i32,
         last: *mut i32,
     ) -> Result<()> {
-        let text = &self.0.snapshot.borrow().text;
+        let state = self.state()?;
+        let text = &state.snapshot.borrow().text;
         acp_range(text, start, end)?;
         let remaining = text.encode_utf16().count() - (end - start) as usize;
         if length as usize > MAX_QUESTION_BYTES.saturating_sub(remaining) {
@@ -323,12 +341,13 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         selection: *mut TS_SELECTION_ACP,
         fetched: *mut u32,
     ) -> Result<()> {
-        self.0.check_lock(TS_LF_READ.0)?;
+        let state = self.state()?;
+        state.check_lock(TS_LF_READ.0)?;
         if index != 0 && index != TS_DEFAULT_SELECTION {
             return Err(TS_E_NOSELECTION.into());
         }
-        let snapshot = self.0.snapshot.borrow();
-        let interim = self.0.interim_selection.get();
+        let snapshot = state.snapshot.borrow();
+        let interim = state.interim_selection.get();
         let (start, end) = (
             snapshot.anchor.min(snapshot.caret),
             snapshot.anchor.max(snapshot.caret),
@@ -356,22 +375,23 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn SetSelection(&self, count: u32, selection: *const TS_SELECTION_ACP) -> Result<()> {
-        self.0.check_lock(TS_LF_READWRITE.0)?;
+        let state = self.state()?;
+        state.check_lock(TS_LF_READWRITE.0)?;
         if count != 1 || selection.is_null() {
             return Err(E_INVALIDARG.into());
         }
         let selection = unsafe { *selection };
-        let mut snapshot = self.0.snapshot.borrow_mut();
+        let mut snapshot = state.snapshot.borrow_mut();
         let range = acp_range(&snapshot.text, selection.acpStart, selection.acpEnd)?;
-        self.0.capture_before_native_edit(&snapshot);
+        state.capture_before_native_edit(&snapshot);
         (snapshot.anchor, snapshot.caret) = if selection.style.ase == TS_AE_START {
             (range.end, range.start)
         } else {
             (range.start, range.end)
         };
         drop(snapshot);
-        self.0.interim_selection.set(selection.style.fInterimChar);
-        self.0.publish_to_view();
+        state.interim_selection.set(selection.style.fInterimChar);
+        state.publish_to_view();
         Ok(())
     }
 
@@ -387,8 +407,9 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         run_count: *mut u32,
         next: *mut i32,
     ) -> Result<()> {
-        self.0.check_lock(TS_LF_READ.0)?;
-        let units: Vec<u16> = self.0.snapshot.borrow().text.encode_utf16().collect();
+        let state = self.state()?;
+        state.check_lock(TS_LF_READ.0)?;
+        let units: Vec<u16> = state.snapshot.borrow().text.encode_utf16().collect();
         let end = if end == -1 { units.len() as i32 } else { end };
         if start < 0 || end < start || end as usize > units.len() {
             return Err(TS_E_INVALIDPOS.into());
@@ -437,9 +458,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         text: &PCWSTR,
         count: u32,
     ) -> Result<TS_TEXTCHANGE> {
-        self.0.check_lock(TS_LF_READWRITE.0)?;
-        let range = acp_range(&self.0.snapshot.borrow().text, start, end)?;
-        self.0.replace(range, input_units(text, count)?)
+        let state = self.state()?;
+        state.check_lock(TS_LF_READWRITE.0)?;
+        let range = acp_range(&state.snapshot.borrow().text, start, end)?;
+        state.replace(range, input_units(text, count)?)
     }
 
     fn GetFormattedText(&self, _: i32, _: i32) -> Result<IDataObject> {
@@ -473,16 +495,17 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         end: *mut i32,
         change: *mut TS_TEXTCHANGE,
     ) -> Result<()> {
+        let state = self.state()?;
         if flags == (TS_IAS_QUERYONLY | TS_IAS_NOQUERY) {
             return Err(E_INVALIDARG.into());
         }
         let query = flags & TS_IAS_QUERYONLY != 0;
-        self.0.check_lock(if query {
+        state.check_lock(if query {
             TS_LF_READ.0
         } else {
             TS_LF_READWRITE.0
         })?;
-        let snapshot = self.0.snapshot.borrow();
+        let snapshot = state.snapshot.borrow();
         let range = snapshot.anchor.min(snapshot.caret)..snapshot.anchor.max(snapshot.caret);
         let first = byte_to_acp(&snapshot.text, range.start);
         let last = byte_to_acp(&snapshot.text, range.end);
@@ -494,7 +517,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         if change.is_null() {
             return Err(E_INVALIDARG.into());
         }
-        let replaced = self.0.replace(range, input_units(text, count)?)?;
+        let replaced = state.replace(range, input_units(text, count)?)?;
         if flags & TS_IAS_NOQUERY == 0 {
             write_optional(start, first);
             write_optional(end, replaced.acpNewEnd);
@@ -552,8 +575,10 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn GetEndACP(&self) -> Result<i32> {
-        self.0.check_lock(TS_LF_READ.0)?;
-        Ok(self.0.snapshot.borrow().text.encode_utf16().count() as i32)
+        let state = self.state()?;
+        state.check_lock(TS_LF_READ.0)?;
+        let length = state.snapshot.borrow().text.encode_utf16().count();
+        Ok(length as i32)
     }
 
     fn GetActiveView(&self) -> Result<u32> {
@@ -561,15 +586,16 @@ impl ITextStoreACP_Impl for TextStore_Impl {
     }
 
     fn GetACPFromPoint(&self, view: u32, screen: *const POINT, flags: u32) -> Result<i32> {
+        let state = self.state()?;
         check_view(view)?;
-        self.0.check_lock(TS_LF_READ.0)?;
+        state.check_lock(TS_LF_READ.0)?;
         if screen.is_null() {
             return Err(E_INVALIDARG.into());
         }
-        let geometry = self.0.geometry.borrow();
+        let geometry = state.geometry.borrow();
         let geometry = geometry.as_ref().ok_or(TS_E_NOLAYOUT)?;
-        let index = geometry.index_at(self.0.hwnd, unsafe { *screen }, flags)?;
-        let snapshot = self.0.snapshot.borrow();
+        let index = geometry.index_at(state.hwnd, unsafe { *screen }, flags)?;
+        let snapshot = state.snapshot.borrow();
         Ok(byte_to_acp(
             &snapshot.text,
             snapshot.text.floor_char_boundary(index),
@@ -584,47 +610,50 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         rect: *mut RECT,
         clipped: *mut BOOL,
     ) -> Result<()> {
+        let state = self.state()?;
         check_view(view)?;
-        self.0.check_lock(TS_LF_READ.0)?;
-        let range = acp_range(&self.0.snapshot.borrow().text, start, end)?;
-        let geometry = self.0.geometry.borrow();
+        state.check_lock(TS_LF_READ.0)?;
+        let range = acp_range(&state.snapshot.borrow().text, start, end)?;
+        let geometry = state.geometry.borrow();
         let geometry = geometry.as_ref().ok_or(TS_E_NOLAYOUT)?;
-        let (bounds, is_clipped) = geometry.text_extent(self.0.hwnd, range)?;
+        let (bounds, is_clipped) = geometry.text_extent(state.hwnd, range)?;
         write_required(rect, bounds)?;
         write_required(clipped, is_clipped.into())
     }
 
     fn GetScreenExt(&self, view: u32) -> Result<RECT> {
+        let state = self.state()?;
         check_view(view)?;
-        let geometry = self.0.geometry.borrow();
+        let geometry = state.geometry.borrow();
         geometry
             .as_ref()
             .ok_or(TS_E_NOLAYOUT)?
-            .screen_extent(self.0.hwnd)
+            .screen_extent(state.hwnd)
     }
 
     fn GetWnd(&self, view: u32) -> Result<HWND> {
+        let state = self.state()?;
         check_view(view)?;
-        Ok(self.0.hwnd)
+        Ok(state.hwnd)
     }
 }
 
 impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
     fn OnStartComposition(&self, view: Ref<'_, ITfCompositionView>) -> Result<BOOL> {
-        if !self.0.connected.get() || self.0.composing() {
+        let state = self.state()?;
+        if !state.connected.get() || state.composing() {
             return Ok(false.into());
         }
         let view = view.ok()?;
-        self.0.composition.replace(Some(Composition {
+        state.composition.replace(Some(Composition {
             view: view.clone(),
-            before: self
-                .0
+            before: state
                 .before_native_edit
                 .take()
-                .unwrap_or_else(|| self.0.snapshot.borrow().clone()),
+                .unwrap_or_else(|| state.snapshot.borrow().clone()),
         }));
         let range = unsafe { view.GetRange() }.ok();
-        update_underline(&self.0, range.as_ref());
+        update_underline(&state, range.as_ref());
         Ok(true.into())
     }
 
@@ -633,31 +662,31 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
         view: Ref<'_, ITfCompositionView>,
         range: Ref<'_, ITfRange>,
     ) -> Result<()> {
-        if self
-            .0
+        let state = self.state()?;
+        if state
             .composition
             .borrow()
             .as_ref()
             .map(|composition| &composition.view)
             == view.as_ref()
         {
-            update_underline(&self.0, range.as_ref());
+            update_underline(&state, range.as_ref());
         }
         Ok(())
     }
 
     fn OnEndComposition(&self, view: Ref<'_, ITfCompositionView>) -> Result<()> {
-        if self
-            .0
+        let state = self.state()?;
+        if state
             .composition
             .borrow()
             .as_ref()
             .map(|composition| &composition.view)
             == view.as_ref()
         {
-            self.0.composition.take();
-            self.0.snapshot.borrow_mut().underlined = None;
-            self.0.publish_to_view();
+            state.composition.take();
+            state.snapshot.borrow_mut().underlined = None;
+            state.publish_to_view();
         }
         Ok(())
     }
@@ -748,7 +777,10 @@ mod tests {
     }
 
     #[implement(ITextStoreACPSink, Agile = false)]
-    struct LockSink {
+    struct LockSink(Sticky<LockContext>);
+
+    #[derive(Clone)]
+    struct LockContext {
         store: ITextStoreACP,
         composition: ITfCompositionView,
         grants: Rc<RefCell<Vec<TEXT_STORE_LOCK_FLAGS>>>,
@@ -780,18 +812,22 @@ mod tests {
         }
 
         fn OnLockGranted(&self, flags: TEXT_STORE_LOCK_FLAGS) -> Result<()> {
-            self.grants.borrow_mut().push(flags);
+            let context = self
+                .0
+                .try_with(Clone::clone)
+                .map_err(|_| RPC_E_WRONG_THREAD)?;
+            context.grants.borrow_mut().push(flags);
             unsafe {
                 if flags == TS_LF_READ {
-                    if self.store.GetEndACP()? != 1
-                        || self.store.RequestLock(TS_LF_READWRITE.0)? != TS_S_ASYNC
+                    if context.store.GetEndACP()? != 1
+                        || context.store.RequestLock(TS_LF_READWRITE.0)? != TS_S_ASYNC
                     {
                         return Err(E_FAIL.into());
                     }
                 } else {
-                    self.store.SetText(0, 0, 1, &[0x3042])?;
-                    let sink: ITfContextOwnerCompositionSink = self.store.cast()?;
-                    if !sink.OnStartComposition(&self.composition)?.as_bool() {
+                    context.store.SetText(0, 0, 1, &[0x3042])?;
+                    let sink: ITfContextOwnerCompositionSink = context.store.cast()?;
+                    if !sink.OnStartComposition(&context.composition)?.as_bool() {
                         return Err(E_FAIL.into());
                     }
                 }
@@ -819,14 +855,14 @@ mod tests {
                 underlined: None,
             },
         );
-        let store: ITextStoreACP = TextStore(state.clone()).into();
+        let store: ITextStoreACP = TextStore::new(state.clone()).into();
         let composition: ITfCompositionView = CompositionView.into();
         let grants = Rc::new(RefCell::new(Vec::new()));
-        let listener: ITextStoreACPSink = LockSink {
+        let listener: ITextStoreACPSink = LockSink(Sticky::new(LockContext {
             store: store.clone(),
             composition: composition.clone(),
             grants: grants.clone(),
-        }
+        }))
         .into();
         assert_eq!(
             listener.cast::<IAgileObject>().unwrap_err().code(),
@@ -851,9 +887,23 @@ mod tests {
     }
 
     #[test]
+    fn text_store_rejects_off_thread_state_access() {
+        let state = State::new(HWND::default(), Snapshot::default());
+        let store = TextStore::new(state.clone());
+        let code = std::thread::scope(|scope| {
+            scope
+                .spawn(|| store.state().err().unwrap().code())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(code, RPC_E_WRONG_THREAD);
+        assert!(Rc::ptr_eq(&store.state().unwrap(), &state));
+    }
+
+    #[test]
     fn text_store_requires_marshaling_between_apartments() {
         let store: ITextStoreACP =
-            TextStore(State::new(HWND::default(), Snapshot::default())).into();
+            TextStore::new(State::new(HWND::default(), Snapshot::default())).into();
         assert_eq!(
             store.cast::<IAgileObject>().unwrap_err().code(),
             E_NOINTERFACE

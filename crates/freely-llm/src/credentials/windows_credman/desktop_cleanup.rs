@@ -2,7 +2,7 @@ use super::{missing, wipe_credential_blob, CredentialStoreError, WindowsCredenti
 use crate::credentials::desktop_scopes::is_windows_desktop_target;
 use std::ptr::{self, NonNull};
 use windows::{
-    core::{w, HRESULT, PCWSTR},
+    core::{w, PCWSTR},
     Win32::{
         Foundation::ERROR_INVALID_DATA,
         Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW, CRED_TYPE_GENERIC},
@@ -66,7 +66,7 @@ pub fn delete_desktop_credentials() -> Result<(), CredentialStoreError> {
 
 fn invalid_data() -> CredentialStoreError {
     CredentialStoreError::Platform {
-        status: HRESULT::from_win32(ERROR_INVALID_DATA.0).0,
+        status: ERROR_INVALID_DATA.to_hresult().0,
     }
 }
 

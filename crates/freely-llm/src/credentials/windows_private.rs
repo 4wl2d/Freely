@@ -11,7 +11,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::{ptr, slice};
-use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::{
     Foundation::{LocalFree, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HLOCAL},
     Security::{
@@ -79,7 +79,7 @@ pub(crate) fn prepare_private_directory(directory: &Path) -> Result<File, Privat
     let attributes = descriptor.attributes();
     // SAFETY: The path and descriptor buffers outlive creation.
     if let Err(error) = unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
-        if error.code() != HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+        if error.code() != ERROR_ALREADY_EXISTS.to_hresult() {
             return Err(PrivateFileError);
         }
     }

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 PLATFORMS = {
     "aarch64-apple-darwin": "macos-arm64",
     "x86_64-pc-windows-msvc": "windows-x64",

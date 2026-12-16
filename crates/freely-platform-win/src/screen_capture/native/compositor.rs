@@ -169,7 +169,7 @@ pub fn capture_qa_compositor(
             continue;
         };
         let timestamp_ns =
-            timespan_qpc_ns(frame.0.SystemRelativeTime().map_err(native_error)?.Duration)
+            timespan_qpc_ns(frame.0.SystemRelativeTime().map_err(native_error)?.duration)
                 .ok_or(ScreenCaptureError::InvalidFrame)?;
         if let Some(previous) = samples.last() {
             if timestamp_ns < previous.timestamp_ns {
