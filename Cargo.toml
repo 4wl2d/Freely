@@ -65,7 +65,7 @@ objc2-core-video = "0.3"
 objc2-security = "0.3"
 block2 = "0.6"
 # The windows::core::implement macro also refers directly to windows_core.
-windows-core = "0.62"
+windows-core = "0.101"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
