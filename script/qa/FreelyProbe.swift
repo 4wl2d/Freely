@@ -235,13 +235,14 @@ case "menu":
         guard matches.count == 1 else { fail("Missing menu command") }
         press(matches[0])
     }
-case "scroll-down":
+case "scroll-down", "scroll-up":
     let at = point(1)
+    let distance: Int32 = args[0] == "scroll-up" ? 300 : -170
     pointer(.mouseMoved, at)
     usleep(100_000)
     for _ in 0..<8 {
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                  wheel1: -170, wheel2: 0, wheel3: 0) else { fail("Cannot scroll the panel") }
+                                  wheel1: distance, wheel2: 0, wheel3: 0) else { fail("Cannot scroll the panel") }
         event.location = at
         event.post(tap: .cghidEventTap)
         usleep(40_000)

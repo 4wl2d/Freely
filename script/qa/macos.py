@@ -201,15 +201,32 @@ def discard_network(sock, vm):
 def write_overview(directory, config):
     """Index the guest's images and observable transitions without copying free text."""
     report = directory / "result.json"
-    result = json.loads(report.read_text()) if report.exists() else {}
+    try:
+        result = json.loads(report.read_text()) if report.exists() else {}
+    except (UnicodeError, json.JSONDecodeError):
+        # A guest that stopped during collection can leave a partial file.
+        # Keep the existing failure and link the available screenshots.
+        result = {}
+    events = result.get("events", [])
     outcome = "Passed" if result.get("passed") is True else "Incomplete"
-    lines = [f"# Freely · {config['scenario']}", "",
-             f"**{outcome}** · {config['provider']} · {config['cycles']} requested hide/show pairs per phase",
+    provider = {"none": "No answer provider", "fixture": "Simulated local server",
+                "custom-key": "Simulated endpoint with a test key",
+                "custom-no-key": "Simulated endpoint without a key",
+                "llama-server": "llama.cpp", "ollama": "Ollama", "lm-studio": "LM Studio"}[config["provider"]]
+    version = next((e["os"] for e in events if e.get("stage") == "first-launch"
+                    and re.fullmatch(r"[0-9.]+", str(e.get("os", "")))), config.get("macos", ""))
+    cycles = config["cycles"]
+    unit = "cycle" if cycles == 1 else "cycles"
+    lines = [f"# Freely · {config['scenario'].replace('-', ' ').capitalize()}", "",
+             f"**{outcome}** · macOS {version} · {provider} · {cycles} hide/show {unit} per phase",
              "", "[Run configuration and binary hashes](run.json) · [VM log](guest.log)"]
     if report.exists():
         lines[-1] += " · [Events](result.json)"
     if (directory / "failure.txt").exists():
         lines.extend(["", "[Failure details](failure.txt)"])
+    if any(e.get("stage") == "guest-idle-sample" and not e.get("within_limit") for e in events):
+        lines.extend(["", "**Memory target exceeded.** The journey result covers application behavior. "
+                      "The guest's idle RSS exceeded 30 MiB."])
     images = [p.name for p in sorted(directory.glob("*.png"))
               if re.fullmatch(r"[a-zA-Z0-9-]+\.png", p.name) and p.name != "desktop.png"]
     if images:
@@ -219,7 +236,7 @@ def write_overview(directory, config):
     lines.extend(["", "## Native observations", "",
                   "| Event | Host | Panel | Meeting | Revision | Visible | Segments | Last final (s) |",
                   "| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |"])
-    for event in result.get("events", []):
+    for event in events:
         stage = event.get("stage", "")
         if not re.fullmatch("[a-z0-9-]+", stage):
             continue

@@ -126,12 +126,36 @@ class MacQaIsolation(unittest.TestCase):
         text = (self.root / "overview.md").read_text()
         self.assertIn("Incomplete", text)
         self.assertIn("202", text)
+        self.assertIn("Memory target exceeded", text)
         self.assertIn("45.0 MiB · above target", text)
         self.assertLess(text.index("(failure.png)"), text.index("(01-welcome.png)"))
         self.assertNotIn("private", text)
 
+    def test_interrupted_receipt_still_links_screenshots_and_preserves_the_failure(self):
+        (self.root / "result.json").write_text('{"passed":')
+        (self.root / "failure.png").touch()
+        macos.write_overview(self.root, {"scenario": "smoke", "cycles": 1, "provider": "none", "macos": "26"})
+        summary = (self.root / "overview.md").read_text()
+        self.assertIn("Incomplete", summary)
+        self.assertIn("1 hide/show cycle per phase", summary)
+        self.assertIn("(failure.png)", summary)
+        self.assertEqual((self.root / "result.json").read_text(), '{"passed":')
+
 
 class MacQaAcceptance(unittest.TestCase):
+    def test_offscreen_hint_scrolls_back_to_the_native_control_before_pressing(self):
+        run = journey.Journey({})
+        run.panel = 120
+        button = {"id": "freely-quick-hint", "enabled": True}
+        with (patch.object(run, "frame", return_value=dict(X=20, Y=10, Width=720, Height=520)),
+              patch.object(run, "controls", side_effect=[{}, {button["id"]: button}]),
+              patch.object(journey, "probe") as probe, patch.object(journey.time, "sleep"),
+              contextlib.redirect_stdout(io.StringIO())):
+            run.press("quick-hint")
+        self.assertEqual([call.args for call in probe.call_args_list],
+                         [("scroll-up", 380, 348), ("press", 120, "freely-quick-hint")])
+        self.assertEqual(run.events[0]["stage"], "scroll-to-meeting-controls")
+
     def test_transcription_must_advance_even_if_an_old_line_expires(self):
         before = dict(transcript_segments=10, latest_final_start_seconds=540, audio_seconds=90)
         self.assertTrue(journey.new_final(before, dict(

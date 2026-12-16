@@ -102,7 +102,9 @@ before interpreting a result.
   keep transcribing without bringing up a window. The private status reply
   exposes the meeting-relative start time of the latest finalized line.
   This advances even when the ten-minute retention window keeps the
-  number of segments steady. Drafts and audio gaps do not count.
+  number of segments steady. Drafts and audio gaps do not count. A long
+  transcript opens at the latest line. The driver scrolls back to the
+  meeting controls before pressing Hint or Pause.
 - Use `--scenario smoke --language ru` for the language switch or add
   `--text-size 200` to use a seeded upgrade profile with position lock.
   These layout checks skip the separate Settings and display-sharing tests.

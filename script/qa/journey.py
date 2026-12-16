@@ -135,6 +135,15 @@ class Journey:
         return wait("Control not available: " + name, lambda: self.controls().get("freely-" + name), timeout)
 
     def press(self, name):
+        # At a compact display size the controls share the transcript's
+        # scroll area. Opening a long transcript jumps to its latest line.
+        # Only on-screen actions appear in the native accessibility tree.
+        if name in ("quick-hint", "meeting-transcript-tab", "meeting-pause", "meeting-resume",
+                    "focus-question", "meeting-end") and "freely-" + name not in self.controls():
+            bounds = self.frame()
+            probe("scroll-up", int(bounds["X"] + bounds["Width"] * .5),
+                  int(bounds["Y"] + bounds["Height"] * .65))
+            self.record("scroll-to-meeting-controls", control=name)
         node = self.control(name)
         require(node["enabled"], "Disabled action: " + name)
         probe("press", self.panel, node["id"])
@@ -594,7 +603,6 @@ class Journey:
         self.transition(True, lambda: self.menu(self.show), "meeting-menu-show")
         self.cycles()
         self.press("meeting-expand")
-        self.control("meeting-transcript-tab")
         self.press("meeting-transcript-tab")
         self.screenshot("07-transcript")
         self.transition(False, lambda: self.menu("Hide Freely"), "meeting-menu-hide")
