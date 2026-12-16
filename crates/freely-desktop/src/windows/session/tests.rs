@@ -280,7 +280,8 @@ async fn unavailable_meeting_application_leaves_microphone_running() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_api_key_failure_keeps_local_transcription_and_fails_the_answer() {
     use freely_core::{
-        AnswerLifecycle, SegmentId, TranscriptEvent, TranscriptFinality, TranscriptSegment,
+        AnswerLifecycle, AppErrorCategory, AppErrorDomain, SegmentId, TranscriptEvent,
+        TranscriptFinality, TranscriptSegment,
     };
     use freely_llm::OpenAiError;
     use freely_storage::ApiAnswerProvider;
@@ -304,7 +305,7 @@ async fn pinned_api_key_failure_keeps_local_transcription_and_fails_the_answer()
     let missing = freely_llm::InMemoryCredentialStore::default();
     let runtime = tokio::runtime::Handle::current();
     let selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture-model".into());
-    let expected_error = OpenAiError::MissingCredential.to_string();
+    let missing_key = OpenAiError::MissingCredential.to_string();
     for vault in [&missing as &dyn CredentialStoring, &UnreadableVault] {
         let answers = MeetingAnswers::pinned_api_from(&selected, vault);
         assert!(answers.has_answers());
@@ -349,21 +350,30 @@ async fn pinned_api_key_failure_keeps_local_transcription_and_fails_the_answer()
         );
         let mut answer = meeting.slices().subscribe_answer();
         meeting.ask_question("What did I say?", &runtime);
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            answer.wait_for(|slice| {
-                slice.presentation.displayed().is_some_and(|answer| {
-                    answer.lifecycle == AnswerLifecycle::Failed
-                        && answer
-                            .error
-                            .as_ref()
-                            .is_some_and(|error| error.user_action == expected_error)
-                })
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        {
+            let failed = tokio::time::timeout(
+                Duration::from_secs(3),
+                answer.wait_for(|slice| {
+                    slice
+                        .presentation
+                        .displayed()
+                        .is_some_and(|answer| answer.lifecycle == AnswerLifecycle::Failed)
+                }),
+            )
+            .await
+            .expect("answer did not fail after the API key lookup")
+            .expect("answer channel closed before reporting the failure");
+            let error = failed
+                .presentation
+                .displayed()
+                .and_then(|answer| answer.error.as_ref())
+                .expect("missing credential error on the failed answer");
+            assert_eq!(error.domain, AppErrorDomain::Credentials);
+            assert_eq!(error.category, AppErrorCategory::PermissionDenied);
+            assert_eq!(error.diagnostic_code, "answer_access_denied");
+            assert!(error.user_action.starts_with(&missing_key));
+            assert!(error.user_action.contains("Reconnect in Settings"));
+        }
         assert_eq!(status.borrow().phase, SessionPhase::Running);
         assert!(meeting
             .slices()
