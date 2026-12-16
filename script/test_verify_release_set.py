@@ -93,7 +93,7 @@ class VerifyReleaseSetTests(unittest.TestCase):
         return json.loads((self.directory / name).read_bytes())
 
     def write_package(self, target, platform, revision):
-        stem = f"Freely-1.1.0-{platform}"
+        stem = f"Freely-1.1.1-{platform}"
         macos = platform == "macos-arm64"
         name = f"{stem}.{'dmg' if macos else 'msi'}"
         installer = self.directory / name
@@ -161,13 +161,13 @@ class VerifyReleaseSetTests(unittest.TestCase):
         self.assertEqual(result["sourceTree"], TREE)
         self.assertEqual([item["target"] for item in result["packages"]], list(PLATFORMS))
         self.assertEqual(result["packages"][0]["nativeReceiptSha256"], digest(self.receipts["macos-arm64"]))
-        notary = self.directory / "Freely-1.1.0-macos-arm64.dmg.notary.json"
+        notary = self.directory / "Freely-1.1.1-macos-arm64.dmg.notary.json"
         self.assertEqual(result["packages"][0]["notary"], {
             "filename": notary.name, "sha256": digest(notary),
         })
 
     def test_rejects_same_size_accepted_notary_response_from_another_submission(self):
-        name = "Freely-1.1.0-macos-arm64.dmg.notary.json"
+        name = "Freely-1.1.1-macos-arm64.dmg.notary.json"
         original = (self.directory / name).read_bytes()
         response = self.read_json(name)
         response["id"] = "f5eac659-3256-42a7-af47-57834bb67c48"
@@ -221,7 +221,7 @@ class VerifyReleaseSetTests(unittest.TestCase):
             self.verify()
 
     def test_unsigned_windows_inventory_is_rejected_even_if_hashes_match(self):
-        stem = "Freely-1.1.0-windows-arm64"
+        stem = "Freely-1.1.1-windows-arm64"
         inventory_name = f"{stem}-components.json"
         inventory = self.read_json(inventory_name)
         del inventory["authenticode"]
@@ -236,17 +236,17 @@ class VerifyReleaseSetTests(unittest.TestCase):
             self.verify()
 
     def test_tree_receipt_and_sbom_must_match(self):
-        path = self.directory / "Freely-1.1.0-windows-arm64-provenance.json"
+        path = self.directory / "Freely-1.1.1-windows-arm64-provenance.json"
         provenance = self.read_json(path.name)
         self.write_json(path.name, {**provenance, "sourceTree": "b" * 40})
         with self.assertRaisesRegex(ValueError, "expected Git tree"):
             self.verify()
         self.write_json(path.name, provenance)
-        sbom = self.directory / "Freely-1.1.0-windows-arm64.spdx.json"
+        sbom = self.directory / "Freely-1.1.1-windows-arm64.spdx.json"
         sbom.write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Provenance sbom filename or SHA-256"):
             self.verify()
-        receipt = self.directory / "Freely-1.1.0-macos-arm64.dmg.sha256"
+        receipt = self.directory / "Freely-1.1.1-macos-arm64.dmg.sha256"
         receipt.write_bytes(receipt.read_bytes().replace(b"macos-arm64.dmg", b"other.dmg"))
         with self.assertRaisesRegex(ValueError, "canonical package receipt differs"):
             self.verify()

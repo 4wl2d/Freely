@@ -2,8 +2,8 @@
 
 # Sourced by the macOS Rust build and packaging entry points.
 
-readonly freely_macos_product_version=1.1.0
-readonly freely_macos_product_build=6
+readonly freely_macos_product_version=1.1.1
+readonly freely_macos_product_build=7
 readonly freely_macos_product_identifier=local.freely.app
 readonly freely_macos_target=aarch64-apple-darwin
 readonly freely_macos_model_manifest="$PROJECT_ROOT/Resources/Models/macos-parakeet-v3.json"

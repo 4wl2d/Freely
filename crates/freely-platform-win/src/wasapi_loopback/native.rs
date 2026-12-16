@@ -5,7 +5,7 @@ use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
-use windows::core::{implement, Interface, Ref, HRESULT};
+use windows::core::{implement, Interface, Ref};
 use windows::Win32::Foundation::{
     ERROR_NO_MORE_FILES, E_UNEXPECTED, FILETIME, HANDLE, WAIT_TIMEOUT,
 };
@@ -202,9 +202,7 @@ pub fn enumerate_processes() -> Result<Vec<WinProcessInfo>, WasapiLoopbackError>
     loop {
         match next {
             Ok(()) => {}
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => {
-                return Ok(list)
-            }
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(list),
             Err(error) => return Err(hresult(error)),
         }
         let len = entry
