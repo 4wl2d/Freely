@@ -1985,7 +1985,7 @@ name = "freely-cloud-stt"
 version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "crc32fast",
  "freely-audio",
@@ -2025,7 +2025,7 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "block2",
  "freely-app",
  "freely-audio",
@@ -2082,7 +2082,7 @@ name = "freely-llm"
 version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs 6.0.0",
  "freely-diag",
