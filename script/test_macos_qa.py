@@ -4,11 +4,13 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import measure_macos_hidden_idle as idle
 from qa import journey, macos
@@ -78,11 +80,40 @@ class MacQaIsolation(unittest.TestCase):
     def test_invalid_scenarios_stop_before_creating_the_vm(self):
         for args in (("--scenario", "meeting"), ("--cycles", "0"), ("--cycles", "101"),
                      ("--custom", "key"), ("--microphone", "installer"), ("--idle-samples",),
+                     ("--upgrade-from", "old.app", "--text-size", "200"),
                      ("--hidden-minutes", "1"), ("--hidden-minutes", "-1"),
                      ("--scenario", "meeting", "--whisper", "model", "--llama", "server"),
                      ("--scenario", "meeting", "--whisper", "model", "--language", "ru")):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.options(*args)
+
+    def test_upgrade_stages_only_signed_bundles_and_a_synthetic_profile(self):
+        old = self.root / "previous/Freely.app"
+        for app, version in ((old, "1.0.0"), (self.app, "1.1.0")):
+            executable = app / "Contents/MacOS/Freely"
+            executable.parent.mkdir(parents=True)
+            executable.write_text(version)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(
+                {"CFBundleIdentifier": "local.freely.app", "CFBundleShortVersionString": version}))
+        (old.parent / "private.json").write_text("private")
+        stage = self.root / "test"
+        stage.mkdir()
+        with patch.object(subprocess, "run") as check:
+            config = macos.stage(self.options("--upgrade-from", str(old), "--conflict"), stage, "a" * 64)
+        self.assertEqual([c.args[0] for c in check.call_args_list], [
+            ["/usr/bin/codesign", "--verify", "--deep", "--strict", app.resolve()] for app in (self.app, old)])
+        self.assertTrue(all(c.kwargs["check"] for c in check.call_args_list))
+        self.assertNotEqual(config["bundle"], config["upgrade_from"])
+        self.assertFalse(list(stage.rglob("private.json")))
+        self.assertNotIn(str(self.root), (stage / "config.json").read_text())
+        prefs = json.loads((stage / "settings.json").read_text())["preferences"]
+        self.assertFalse(prefs["panel"]["positionLocked"])
+        self.assertFalse(prefs["audio"]["microphoneEnabled"] or prefs["audio"]["systemAudioEnabled"])
+        self.assertEqual(prefs["shortcuts"][1], dict(action="toggleOverlay", chord=dict(keyCode=49, modifiers=6)))
+        self.assertEqual(prefs["shortcuts"][-1], dict(action="togglePresentationUI"))
+        with self.assertRaisesRegex(ValueError, "1.0.0"), patch.object(subprocess, "run") as check:
+            macos.stage_bundle(self.app, self.root / "wrong.app", "1.0.0")
+        check.assert_not_called()
 
     def test_untrusted_model_or_installer_is_rejected_before_boot(self):
         binary = self.app / "Contents/MacOS/Freely"
@@ -143,6 +174,57 @@ class MacQaIsolation(unittest.TestCase):
 
 
 class MacQaAcceptance(unittest.TestCase):
+    def test_quit_checks_the_old_pid_before_reading_the_socket_and_rejects_a_successor(self):
+        with (patch.object(journey.os, "kill", side_effect=[None, ProcessLookupError()]) as probe,
+              patch.object(journey.time, "sleep"), patch.object(journey, "status", return_value=None) as status):
+            journey.wait_for_quit(97)
+            self.assertEqual(probe.call_args_list, [call(97, 0), call(97, 0)])
+            status.assert_called_once()
+            probe.side_effect = ProcessLookupError()
+            status.return_value = {"host_pid": 98}
+            with self.assertRaisesRegex(RuntimeError, "successor"):
+                journey.wait_for_quit(97)
+
+    def test_llama_request_resumes_the_owned_server_after_hide_even_on_failure(self):
+        run = journey.Journey({"provider": "llama-server"})
+        run.llama = Mock()
+        run.llama.poll.return_value = None
+        pending = {"generation_status": "Waiting for response"}
+        with (patch.object(run, "current", return_value=pending), patch.object(run, "press") as press,
+              patch.object(run, "transition", return_value=pending) as transition):
+            self.assertEqual(run.request_hint(), pending)
+            press.assert_called_once_with("quick-hint")
+            self.assertEqual(run.llama.send_signal.call_args_list, [call(signal.SIGSTOP), call(signal.SIGCONT)])
+            transition.side_effect = RuntimeError("hide failed")
+            with self.assertRaisesRegex(RuntimeError, "hide failed"):
+                run.request_hint()
+            self.assertEqual(run.llama.send_signal.call_args_list[-2:], [call(signal.SIGSTOP), call(signal.SIGCONT)])
+
+    def test_upgrade_requires_only_the_toggle_to_change(self):
+        before = macos.upgrade_shortcuts()
+        after = [dict(item) for item in before]
+        after[1]["chord"] = {"keyCode": 42, "modifiers": 1}
+        journey.check_upgrade_bindings(before, after)
+        for wrong in (before, after[:-1], [dict(action="startStopSession"), *after[1:]],
+                      [*after, dict(action="toggleOverlay")]):
+            with self.subTest(bindings=wrong), self.assertRaisesRegex(RuntimeError, "migrate"):
+                journey.check_upgrade_bindings(before, wrong)
+
+    def test_legacy_press_must_leave_visibility_and_revision_unchanged(self):
+        run = journey.Journey({})
+        before = dict(visible=False, desired_visible=False, revision=4)
+        with (patch.object(journey, "probe") as probe, patch.object(journey.time, "sleep"),
+              patch.object(run, "current") as current, patch.object(run, "record"),
+              patch.object(run, "frame") as frame):
+            current.return_value = before
+            run.ignored_shortcut("legacy-toggle")
+            probe.assert_called_once_with("legacy-toggle")
+            frame.assert_called_once_with(False)
+            for change in (dict(visible=True), dict(desired_visible=True), dict(revision=6)):
+                current.side_effect = [before, {**before, **change}]
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "legacy-toggle"):
+                    run.ignored_shortcut("legacy-toggle")
+
     def test_offscreen_hint_scrolls_back_to_the_native_control_before_pressing(self):
         run = journey.Journey({})
         run.panel = 120

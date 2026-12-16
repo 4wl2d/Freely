@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn retries_an_os_conflict_and_keeps_a_successful_registration_until_disabled() {
         let now = Instant::now();
-        let chord = ShortcutChord::new(49, ShortcutModifiers::new(6));
+        let chord = ShortcutChord::MACOS_TOGGLE;
         let mut toggle = Toggle {
             enabled: true,
             ..Default::default()

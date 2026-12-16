@@ -11,10 +11,11 @@ use super::Input;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_llm::{macos_keychain::KeychainInteraction, CredentialStoreError};
 use freely_mac_host::local::DESKTOP_RELEASE;
-use freely_mac_host::protocol::ShellAction;
+use freely_mac_host::protocol::{ShellAction, ToggleShortcutState};
 use freely_platform_mac::screen_capture::{
     request_screen_capture_access, screen_capture_authorized,
 };
+use freely_storage::InterfaceLanguage;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSEventMask};
 use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode};
@@ -32,6 +33,28 @@ const DESKTOP_TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("End meeting…", ShellAction::ConfirmEnd),
 ];
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct MeetingMenu {
+    language: InterfaceLanguage,
+    toggle: Option<ToggleShortcutState>,
+}
+
+impl MeetingMenu {
+    fn update(self, item: &mut StatusItem) {
+        let russian = self.language == InterfaceLanguage::Russian;
+        let translated: [&str; DESKTOP_TRAY_ITEMS.len()] =
+            ["Показать Freely", "Скрыть Freely", "Завершить встречу…"];
+        for (index, (english, _)) in DESKTOP_TRAY_ITEMS.iter().enumerate() {
+            item.update_action(
+                index,
+                if russian { translated[index] } else { english },
+                false,
+            );
+        }
+        item.set_toggle(self.toggle, russian);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DisplayShare {
     pub(super) revision: u64,
@@ -43,6 +66,7 @@ pub(super) struct SessionUi {
     pub(super) keychain_interaction: Arc<KeychainInteraction>,
     requested: watch::Sender<Option<DisplayShare>>,
     applied: watch::Sender<Option<DisplayShare>>,
+    menu: Mutex<MeetingMenu>,
     screen_permission: Mutex<Option<oneshot::Sender<bool>>>,
     pub(super) presentation: PresentationBridge,
 }
@@ -54,9 +78,18 @@ impl SessionUi {
             keychain_interaction: Arc::default(),
             requested: watch::Sender::new(None),
             applied: watch::Sender::new(None),
+            menu: Mutex::default(),
             screen_permission: Mutex::default(),
             presentation: PresentationBridge::new(),
         }
+    }
+
+    pub(super) fn set_toggle(&self, status: ToggleShortcutState) {
+        self.menu.lock().toggle = Some(status);
+    }
+
+    pub(super) fn set_menu_language(&self, language: InterfaceLanguage) {
+        self.menu.lock().language = language;
     }
 
     pub(super) fn request(&self, revision: u64, active: bool) {
@@ -157,6 +190,7 @@ impl SessionUi {
         is_finished: impl Fn() -> bool,
     ) {
         let mut tray = None;
+        let mut displayed_menu = None;
         let mut output = PresentationDriver::new(mtm);
         let mut fixture_output = FixturePresentation::new();
         let mut failed = None;
@@ -202,6 +236,15 @@ impl SessionUi {
                             eprintln!("Freely display sharing Keychain mode: {error}");
                             failed = Some(mode);
                         }
+                    }
+                    if let Some(item) = tray.as_mut().filter(|_| DESKTOP_RELEASE) {
+                        let menu = *self.menu.lock();
+                        if displayed_menu != Some(menu) {
+                            menu.update(item);
+                            displayed_menu = Some(menu);
+                        }
+                    } else {
+                        displayed_menu = None;
                     }
                     self.apply_screen_permission(mtm);
                 }

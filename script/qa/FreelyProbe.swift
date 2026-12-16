@@ -213,9 +213,20 @@ case "windows":
     }
     let screen = NSScreen.main!.visibleFrame
     output(["windows": windows, "work": [screen.minX, CGDisplayBounds(CGMainDisplayID()).height - screen.maxY, screen.width, screen.height]])
-case "list", "press":
+case "list", "press", "import-sheet":
     let nodes = (attr(app(1), kAXWindowsAttribute) as? [AXUIElement] ?? []).flatMap { elements($0) }
-    if args[0] == "list" {
+    if args[0] == "import-sheet" {
+        // The file chooser can be hosted in a separate system process.
+        // Only return state, never profile text, paths or directory contents.
+        let sheet = nodes.contains { string($0, kAXRoleAttribute) == "AXSheet" }
+        let importing = nodes.contains { node in
+            string(node, kAXIdentifierAttribute) == "freely-context-status" &&
+                [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains {
+                    string(node, $0).contains("Importing a copy…")
+                }
+        }
+        output(["open": sheet || importing])
+    } else if args[0] == "list" {
         output(nodes.map(describe))
     } else {
         guard args.count == 3 else { fail("Expected a control identifier") }
@@ -223,12 +234,43 @@ case "list", "press":
         guard matches.count == 1 else { fail("Expected one control named " + args[2]) }
         press(matches[0])
     }
-case "menu":
-    guard let bar = attr(app(1), "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else {
-        fail("Missing status item")
+case "menu", "watch-menu":
+    let owner = app(1)
+    func menuNodes() -> [AXUIElement] {
+        guard let bar = attr(owner, "AXExtrasMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else {
+            fail("Missing status item")
+        }
+        return elements(bar as! AXUIElement)
     }
-    let nodes = elements(bar as! AXUIElement)
-    if args.count == 2 {
+    let nodes = menuNodes()
+    if args[0] == "watch-menu" {
+        // On Tahoe, the window server may render the status item outside
+        // the app's own windows. Keep its original AX identity across Hide.
+        func menuItem(_ nodes: [AXUIElement]) -> AXUIElement {
+            let items = nodes.filter { string($0, kAXRoleAttribute) == "AXMenuBarItem" }
+            guard items.count == 1 else { fail("Missing or duplicate status item") }
+            return items[0]
+        }
+        guard args.count == 3 else { fail("Expected the localized Show command") }
+        func showCommand(_ nodes: [AXUIElement]) -> AXUIElement {
+            let matches = nodes.filter {
+                string($0, kAXRoleAttribute) == "AXMenuItem" &&
+                string($0, kAXTitleAttribute) == args[2] &&
+                attr($0, kAXEnabledAttribute) as? Bool == true
+            }
+            guard matches.count == 1 else { fail("Missing or duplicate Show command") }
+            return matches[0]
+        }
+        let original = menuItem(nodes)
+        let show = showCommand(nodes)
+        while readLine() == "check" {
+            let current = menuNodes()
+            guard CFEqual(original, menuItem(current)),
+                  CFEqual(show, showCommand(current)) else { fail("The status item or Show command was replaced") }
+            output(frame(original))
+            fflush(stdout)
+        }
+    } else if args.count == 2 {
         output(nodes.map(describe))
     } else {
         let matches = nodes.filter { string($0, kAXRoleAttribute) == "AXMenuItem" && string($0, kAXTitleAttribute) == args[2] }
@@ -248,28 +290,45 @@ case "scroll-down", "scroll-up":
         usleep(40_000)
     }
     usleep(200_000)
-case "toggle":
+case "legacy-toggle":
     let flags: CGEventFlags = [.maskControl, .maskAlternate]
-    key(59, true, .maskControl)
-    key(58, true, flags)
+    key(CGKeyCode(kVK_Control), true, .maskControl)
+    key(CGKeyCode(kVK_Option), true, flags)
+    key(CGKeyCode(kVK_Space), true, flags)
+    key(CGKeyCode(kVK_Space), false, flags)
+    key(CGKeyCode(kVK_Option), false, .maskControl)
+    key(CGKeyCode(kVK_Control), false, [])
+case "toggle":
+    let code = CGKeyCode(kVK_ANSI_Backslash)
+    let custom = args.contains("custom")
+    let flags: CGEventFlags = custom ? [.maskShift, .maskCommand] : .maskCommand
+    key(CGKeyCode(kVK_Command), true, .maskCommand)
+    if custom { key(CGKeyCode(kVK_Shift), true, flags) }
     // Holding one key must toggle once. Distinct presses while keeping
-    // the modifiers down must each reach the native registration.
+    // Command down must each reach the native registration.
     for _ in 0..<(args.contains("burst") ? 8 : 1) {
-        key(49, true, flags)
+        key(code, true, flags)
         if args.contains("hold") {
-            for _ in 0..<6 { key(49, true, flags, repeatKey: true) }
+            usleep(650_000)
+            for _ in 0..<6 { key(code, true, flags, repeatKey: true) }
         }
-        key(49, false, flags)
+        key(code, false, flags)
     }
-    key(58, false, .maskControl)
-    key(59, false, [])
+    if custom { key(CGKeyCode(kVK_Shift), false, .maskCommand) }
+    key(CGKeyCode(kVK_Command), false, [])
+case "modifier-first":
+    // A user may release Command before lifting the backslash key.
+    key(CGKeyCode(kVK_Command), true, .maskCommand)
+    key(CGKeyCode(kVK_ANSI_Backslash), true, .maskCommand)
+    key(CGKeyCode(kVK_Command), false, [])
+    key(CGKeyCode(kVK_ANSI_Backslash), false, [])
 case "hold-shortcut":
     // A separate guest process owns the real chord before Freely launches.
     let application = NSApplication.shared
     application.setActivationPolicy(.prohibited)
     application.finishLaunching()
     var registration: EventHotKeyRef?
-    let result = RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey),
+    let result = RegisterEventHotKey(UInt32(kVK_ANSI_Backslash), UInt32(cmdKey),
                                      EventHotKeyID(signature: 0x46515453, id: 1),
                                      GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &registration)
     guard result == noErr, let registration else { fail("Cannot reserve the fixture hotkey") }

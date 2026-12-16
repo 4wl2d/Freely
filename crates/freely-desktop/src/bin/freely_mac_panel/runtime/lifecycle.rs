@@ -128,7 +128,7 @@ impl PanelRuntime {
                 .window
                 .read_with(cx, |view, _| view.meeting_context.is_open())?
             {
-                settings.conceal()?;
+                settings.conceal(cx)?;
             } else {
                 self.close_settings(cx)?;
             }

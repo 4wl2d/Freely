@@ -12,7 +12,8 @@ use crate::host::child::Delivery;
 use crate::host::panel::preparation_snapshot;
 use freely_mac_host::protocol::{
     AnswerEdit, MeetingQuickAction, MeetingStartId, PresentationRequest, Route, SessionCommand,
-    SessionInitialization, SessionSnapshot, SessionStatus, GROK_RETIREMENT_UNCONFIRMED,
+    SessionInitialization, SessionSnapshot, SessionStatus, ToggleShortcutState,
+    GROK_RETIREMENT_UNCONFIRMED,
 };
 use freely_storage::InterfaceLanguage;
 use std::io;
@@ -37,6 +38,7 @@ struct EndRequest {
 pub(super) struct Session {
     pub(super) process: Helper<SessionCommand>,
     phase: Phase,
+    toggle_sent: Option<ToggleShortcutState>,
     hidden_idle_end_ack: bool,
     grok_retirement_pending: bool,
     pub(super) ui_applied: Option<u64>,
@@ -58,6 +60,7 @@ impl Session {
     pub(super) fn new(process: Helper<SessionCommand>, start: PendingStart) -> Self {
         Self {
             process,
+            toggle_sent: None,
             hidden_idle_end_ack: false,
             grok_retirement_pending: false,
             ui_applied: None,
@@ -271,6 +274,21 @@ impl Host {
                 session.presentation_revoke = None;
             }
         }
+        // The meeting owns its own status item. Send live changes only after
+        // initialization and after privacy controls on the bounded pipe.
+        if !active && matches!(session.phase, Phase::Initialized { .. }) {
+            if let Some(toggle) = self.hotkeys.toggle_shortcut_status() {
+                if session.toggle_sent != Some(toggle)
+                    && (toggle.chord.is_some() || session.toggle_sent.is_some())
+                    && session
+                        .process
+                        .try_send(SessionCommand::ToggleShortcutStatus(toggle))
+                        == Delivery::Queued
+                {
+                    session.toggle_sent = Some(toggle);
+                }
+            }
+        }
     }
 
     pub(super) fn reap_session(&mut self) -> io::Result<()> {
@@ -389,6 +407,42 @@ mod tests {
     use crate::host::test_support::fixture_host;
     use freely_mac_host::{plan_owner::Scope, protocol::ShellAction};
     use freely_storage::ChatGptPlanAnswerSettings;
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn meeting_menu_retries_only_the_latest_toggle_after_backpressure() {
+        use freely_storage::DesktopSettings;
+        let (mut host, _directory) = fixture_host();
+        let (process, commands) = Helper::fixture();
+        host.session = Some(Session::new(process, PendingStart::default()));
+        host.reconcile_session();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Initialize(_))
+        ));
+        let session = host.session.as_ref().unwrap();
+        while session.process.try_send(SessionCommand::RevokeCloudSpeech) == Delivery::Queued {}
+        // The fixture never enables the actual keyboard tap or Carbon.
+        host.hotkeys
+            .replace_bindings(&DesktopSettings::default().preferences.shortcuts);
+        host.reconcile_session();
+        assert!(commands
+            .try_iter()
+            .all(|c| matches!(c, SessionCommand::RevokeCloudSpeech)));
+        host.reconcile_session();
+        assert!(
+            matches!(commands.try_recv(), Ok(SessionCommand::ToggleShortcutStatus(state))
+            if Some(state) == host.hotkeys.toggle_shortcut_status())
+        );
+        host.reconcile_session();
+        assert!(commands.try_recv().is_err());
+        host.hotkeys.replace_bindings(&[]);
+        host.reconcile_session();
+        assert!(
+            matches!(commands.try_recv(), Ok(SessionCommand::ToggleShortcutStatus(state))
+            if state.chord.is_none())
+        );
+    }
 
     #[test]
     fn early_audio_shortcut_cannot_preempt_plan_session_initialization() {

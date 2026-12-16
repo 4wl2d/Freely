@@ -4,9 +4,7 @@ use crate::view::UpdateNotice;
 use crate::Message;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
-use freely_mac_host::protocol::{
-    HintShortcutAvailability, MeetingLanguage, ShellAction, ToggleShortcutState,
-};
+use freely_mac_host::protocol::{MeetingLanguage, ShellAction, ToggleShortcutState};
 use gpui::AsyncApp;
 use objc2_foundation::MainThreadMarker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -42,15 +40,6 @@ const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
     ("Завершить Freely", IdleMenuAction::Quit),
 ];
 
-const HIDDEN_EN: &[(&str, IdleMenuAction)] = &[
-    ("Show Freely", IdleMenuAction::Shell(ShellAction::Show)),
-    ("Quit Freely", IdleMenuAction::Quit),
-];
-const HIDDEN_RU: &[(&str, IdleMenuAction)] = &[
-    ("Показать Freely", IdleMenuAction::Shell(ShellAction::Show)),
-    ("Завершить Freely", IdleMenuAction::Quit),
-];
-
 pub(super) fn status_item(
     mtm: MainThreadMarker,
     send: UnboundedSender<Message>,
@@ -60,8 +49,6 @@ pub(super) fn status_item(
     previous: Option<StatusItem>,
 ) -> StatusItem {
     let menu = match language {
-        Some(MeetingLanguage::English) if hidden => HIDDEN_EN,
-        Some(MeetingLanguage::Russian) if hidden => HIDDEN_RU,
         Some(MeetingLanguage::English) => DESKTOP_IDLE_MENU_EN,
         Some(MeetingLanguage::Russian) => DESKTOP_IDLE_MENU_RU,
         None => IDLE_MENU,
@@ -76,36 +63,15 @@ pub(super) fn status_item(
             IdleMenuAction::Quit => Message::Quit,
         });
     };
-    let item = if let Some(mut item) = previous {
-        item.replace_menu(menu, dispatch);
-        item
-    } else {
-        StatusItem::new(mtm, "Freely", menu, dispatch)
-    };
-    let russian = language == Some(MeetingLanguage::Russian);
-    match toggle.map(|shortcut| shortcut.availability) {
-        Some(HintShortcutAvailability::Available) => {
-            if let Some(chord) = toggle.and_then(|status| status.chord) {
-                let label = if russian {
-                    "Показать или скрыть"
-                } else {
-                    "Show or hide"
-                };
-                item.add_note(&format!("{label} · {}", chord.label()));
-            }
-        }
-        Some(HintShortcutAvailability::Conflict) => item.add_note(if russian {
-            "Сочетание для показа окна уже занято"
-        } else {
-            "Show shortcut is already in use"
-        }),
-        Some(HintShortcutAvailability::Unavailable) => item.add_note(if russian {
-            "Сочетание для показа окна недоступно"
-        } else {
-            "Show shortcut is unavailable"
-        }),
-        _ => {}
+    let mut item = previous.unwrap_or_else(|| StatusItem::new(mtm, "Freely", menu, dispatch));
+    for (index, (label, action)) in menu.iter().enumerate() {
+        let always_visible = matches!(
+            action,
+            IdleMenuAction::Shell(ShellAction::Show) | IdleMenuAction::Quit
+        );
+        item.update_action(index, label, hidden && !always_visible);
     }
+    item.set_toggle(toggle, language == Some(MeetingLanguage::Russian));
     item
 }
 

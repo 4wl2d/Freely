@@ -18,7 +18,7 @@
 
 Drag the top grip or title. The panel snaps to the edges, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
 
-On Mac, <kbd>Control</kbd> + <kbd>Option</kbd> + <kbd>Space</kbd> shows or hides the panel even when another app has focus. **Hide** keeps transcription running. To bring the panel back, choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
+On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 
 Press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
 

@@ -95,11 +95,15 @@ impl Keyboard {
                 {
                     return None;
                 }
-                let duplicate = bindings
-                    .iter()
-                    .filter(|entry| entry.chord == Some(chord))
-                    .count()
-                    > 1;
+                // The new default must not take a custom action out of service.
+                // Only the toggle yields. Other duplicates remain ambiguous.
+                let duplicate = bindings.iter().any(|other| {
+                    other.action != binding.action
+                        && other.chord == Some(chord)
+                        && !(freely_mac_host::local::DESKTOP_RELEASE
+                            && other.action == HotkeyAction::ToggleOverlay
+                            && chord == ShortcutChord::MACOS_TOGGLE)
+                });
                 Some(Binding {
                     action: binding.action,
                     chord,
@@ -648,12 +652,15 @@ mod tests {
     #[cfg(feature = "desktop-release")]
     #[test]
     fn desktop_toggle_is_independent_of_the_optional_keyboard_tap() {
-        let toggle = ShortcutBinding::defaults()
+        let toggle = freely_storage::DesktopSettings::default()
+            .preferences
+            .shortcuts
             .into_iter()
             .find(|binding| binding.action == HotkeyAction::ToggleOverlay)
             .unwrap();
         let chord = toggle.chord.unwrap();
-        assert_eq!((chord.key_code, chord.modifiers.raw_value), (49, 6));
+        assert_eq!((chord.key_code, chord.modifiers.raw_value), (42, 1));
+        assert_eq!(chord.label(), "⌘\\");
         let keyboard = Keyboard::new(&[toggle]);
         assert_eq!(
             keyboard.registered_toggle(RecoveryMode::Inactive),
@@ -672,6 +679,26 @@ mod tests {
             })
         );
         assert!(!keyboard.key_up(chord.key_code));
+    }
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn migrated_toggle_yields_to_an_existing_custom_binding() {
+        let chord = ShortcutChord::new(42, ShortcutModifiers::COMMAND);
+        let keyboard = Keyboard::new(
+            &[HotkeyAction::FocusQuestion, HotkeyAction::ToggleOverlay].map(|action| {
+                ShortcutBinding {
+                    action,
+                    chord: Some(chord),
+                }
+            }),
+        );
+        assert_eq!(keyboard.registered_toggle(RecoveryMode::Inactive), None);
+        assert!(
+            keyboard.key_down(chord.key_code, chord.modifiers, false, |action| {
+                action == HotkeyAction::FocusQuestion
+            })
+        );
     }
 
     #[cfg(feature = "desktop-release")]

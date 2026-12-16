@@ -29,14 +29,28 @@ a dedicated Tart cache before the first run. Its default is
 8 GiB of memory and a 1440 × 900 display.
 
 The default **smoke** run starts with an empty profile. It checks the
-native shortcut registration, sends real macOS key events with Freely and
+native `⌘\` registration, sends real macOS key events with Freely and
 Finder active, holds the chord, clicks Hide and uses the menu item. It
-checks the process IDs, window number, menu item, focus, exact visibility
-revision and window position. It drags to the edges and interior guides,
-uses Option for precise placement and tests an unsaved Settings draft.
+checks the process IDs, window number, focus, exact visibility revision and
+window position. A guest observer retains the native menu bar item and
+**Show Freely** command to detect replacement. It also checks releasing
+Command first. The driver drags to the edges and interior guides,
+uses Option for precise placement and restores an unsaved Settings
+draft after hiding the panel with the profile import sheet open.
 It also checks 100 passive updates and deliberate panel retirement for
 full-display privacy. `--conflict` reserves the chord before launch and
-checks automatic recovery when the other owner releases it.
+checks the conflict message and automatic recovery when the other owner
+releases it. The old Control–Option–Space chord must leave visibility and
+the revision unchanged, both while hidden and while visible.
+
+To test an upgrade, add `--upgrade-from /path/to/1.0.0/Freely.app`.
+The runner copies both bundles to the guest and seeds a synthetic Desktop
+profile with the 1.0.0 shortcuts. It reproduces the denied keyboard tap
+and the old panel exit, quits that idle host, then opens the updated app.
+It checks the new binding on disk and compares every other shortcut.
+The English upgrade smoke run also checks a custom chord, an unbound
+toggle, both types of opt-out and a conflict with a custom Hint.
+The guest never receives your Mac's settings or credentials.
 
 ## Exercise a meeting
 
@@ -70,7 +84,10 @@ By default, **meeting** connects to a loopback HTTP server with a scripted
 model list and streaming response. This fixture and both custom modes keep
 the answer in flight until Hide completes. The original request must finish
 while hidden with no duplicate request. Choose one of these options for more
-coverage. Never pass credentials, a personal server profile or a home
+coverage. With llama.cpp, the driver briefly pauses only its own guest
+server while the Hint request starts. It resumes inference as soon as Hide
+completes, then checks for a completed answer on the same hidden meeting.
+Never pass credentials, a personal server profile or a home
 directory as input.
 
 | Additional arguments | What runs in the guest |
@@ -94,8 +111,9 @@ before interpreting a result.
   installs it and restarts Core Audio only in the disposable guest.
   Synthetic speech goes directly to the guest loopback device.
 - `--cycles N` repeats 1–100 hide/show pairs, both before and during a
-  successful meeting. The first pair includes a held chord. Eight rapid
-  Space presses with the modifiers held must then produce eight toggles.
+  successful meeting. The first pair includes a held chord and six repeat
+  events. Eight rapid backslash presses with Command held must then
+  produce eight toggles.
 - Add `--hidden-minutes 15` to a successful meeting scenario to check a
   longer call. The guest stays awake and plays a distinct synthetic sample
   at the start and each minute for up to an hour. The same meeting must

@@ -7,6 +7,7 @@ import json
 import os
 import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -63,6 +64,40 @@ def status():
     return json.loads(command(LAUNCHER, "--status", timeout=5))
 
 
+def wait_for_quit(pid):
+    # An IPC connection accepted during teardown can see EOF before a
+    # reply. Wait for the original PID to exit, then rule out a successor.
+    require(type(pid) is int and pid > 1, "Expected an owned Freely host PID")
+
+    def exited():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait("Quit left a resident host", exited)
+    require(status() is None, "Unexpected successor after Quit")
+
+
+def visible_panel():
+    state = status()
+    require(not state or not state.get("panel_exit"), "Panel crashed at startup")
+    return state if state and state["visible"] and state["panel_pid"] else None
+
+
+def toggle_bindings(state):
+    return [b for b in state["hotkeys"] if b["action"] == "toggleOverlay"]
+
+
+def check_upgrade_bindings(before, after):
+    require([b for b in before if b["action"] == "toggleOverlay"] == [
+        dict(action="toggleOverlay", chord=dict(keyCode=49, modifiers=6))], "Missing 1.0.0 shortcut fixture")
+    expected = [dict(b, chord={"keyCode": 42, "modifiers": 1}) if b["action"] == "toggleOverlay" else b
+                for b in before]
+    require(after == expected, "The saved toggle did not migrate or another binding changed")
+
+
 def new_final(before, after):
     # One finalized line can replace an expired line without increasing
     # the ten-minute transcript count. A draft or a gap cannot pass.
@@ -94,8 +129,14 @@ class Journey:
         self.config = config
         self.events = []
         self.host = self.panel = self.session = self.window = None
-        self.show = "Show Freely"
+        seeded = config.get("upgrade_from") or config.get("text_size", 100) != 100
+        self.russian = bool(seeded and config.get("language") == "ru")
         self.fixture = None
+        self.llama = None
+
+    @property
+    def show(self):
+        return "Показать Freely" if self.russian else "Show Freely"
 
     def record(self, stage, state=None, **detail):
         event = {"stage": stage, **detail}
@@ -168,6 +209,16 @@ class Journey:
                     for n in entries), "Menu command unavailable: " + label)
         probe("menu", pid, label)
 
+    def shortcut_label(self, pid, conflict=False, chord="⌘\\"):
+        if conflict:
+            title = "Сочетание для показа окна уже занято" if self.russian else "Show shortcut is already in use"
+        else:
+            title = "Показать или скрыть" if self.russian else "Show or hide"
+        label = title + " · " + chord
+        wait("Missing menu shortcut label: " + label,
+             lambda: any(n["role"] == "AXMenuItem" and n["title"] == label for n in probe("menu", pid)))
+        return label
+
     def transition(self, visible, action, label):
         before = self.current()
         require(before["visible"] != visible, "Unexpected initial visibility")
@@ -184,27 +235,69 @@ class Journey:
         self.record(label, state, window=self.window, bounds=frame)
         return state
 
-    def cycles(self):
-        original = self.frame()
+    @contextlib.contextmanager
+    def menu_identity(self):
         owner = self.session or self.panel
-        def menu_item():
-            windows = probe("windows")["windows"]
-            if self.config["macos"] == "15":
-                items = [w for w in windows if w["layer"] == 25]
-                require(len(items) == 1 and items[0]["pid"] == owner, "Missing or duplicate Freely menu item")
-                return items[0]["number"]
-            # Tahoe can present status items outside their owner's CGWindow
-            # list. Query the actual Extras menu in the expected helper.
-            entries = probe("menu", owner)
-            items = [n["frame"] for n in entries if n["role"] == "AXMenuBarItem"]
-            require(len(items) == 1 and len(items[0]) == 4 and all(v > 0 for v in items[0][2:]),
-                    f"Unexpected native menu frames {items}, owned windows {windows}")
-            require(any(n["role"] == "AXMenuItem" and n["enabled"] and "Freely" in n["title"]
-                        for n in entries), "Missing active menu command")
-            return items[0]
+        # Retain the status item and Show command on both systems. Sequoia
+        # also exposes a distinct window number for the menu bar item.
+        with (subprocess.Popen([PROBE, "watch-menu", str(owner), self.show], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE) as observer, selectors.DefaultSelector() as selector):
+            selector.register(observer.stdout, selectors.EVENT_READ)
+            def checked_frame():
+                observer.stdin.write(b"check\n")
+                observer.stdin.flush()
+                require(selector.select(5), "Menu observer timed out")
+                line = observer.stdout.readline()
+                require(line, "The original native menu item disappeared")
+                frame = json.loads(line)
+                require(len(frame) == 4 and all(v > 0 for v in frame[2:]), "Unexpected native menu frame")
+                if self.config["macos"] == "15":
+                    items = [w for w in probe("windows")["windows"] if w["layer"] == 25]
+                    require(len(items) == 1 and items[0]["pid"] == owner, "Missing or duplicate Freely menu item")
+                    return items[0]["number"]
+                return frame
+            try:
+                yield checked_frame
+            finally:
+                observer.stdin.close()
+                try:
+                    observer.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    observer.terminate()
 
+    def ignored_shortcut(self, key):
+        before = self.current()
+        probe(key)
+        time.sleep(.35)
+        after = self.current()
+        require(after["revision"] == before["revision"]
+                and after["visible"] == after["desired_visible"] == before["visible"],
+                f"Unexpected visibility change from {key}")
+        self.frame(after["visible"])
+        self.record("legacy-shortcut-ignored" if key == "legacy-toggle" else "default-shortcut-ignored", after)
+
+    def cycles(self):
+        probe("finder")
+        wait("Finder never became active", lambda: probe("check")["front"] == "com.apple.finder")
+        with self.menu_identity() as menu_item:
+            self.shortcut_cycles(menu_item)
+        require(probe("check")["front"] == "com.apple.finder", "Passive restore stole guest focus")
+
+    def shortcut_cycles(self, menu_item):
+        original = self.frame()
         item = menu_item()
-        self.record("native-menu-item", owner=owner, identity=item)
+        self.record("native-menu-item", owner=self.session or self.panel, identity=item,
+                    method="retained-ax-items-and-window" if self.config["macos"] == "15" else "retained-ax-items")
+        self.ignored_shortcut("legacy-toggle")
+        hide = "Скрыть Freely" if self.russian else "Hide Freely"
+        self.transition(False, lambda: self.menu(hide), "background-menu-hide")
+        require(menu_item() == item, "Menu Hide removed the menu item")
+        self.ignored_shortcut("legacy-toggle")
+        self.transition(True, lambda: self.menu(self.show), "background-menu-show")
+        require(menu_item() == item, "Menu Show replaced the menu item")
+        self.transition(False, lambda: probe("modifier-first"), "modifier-first-hide")
+        self.transition(True, lambda: probe("toggle"), "modifier-first-show")
+        require(menu_item() == item, "Modifier release replaced the menu item")
         for index in range(self.config["cycles"]):
             self.transition(False, lambda: probe("toggle", "hold" if index == 0 else "tap"), "shortcut-hide")
             require(menu_item() == item, "Hide removed the menu item")
@@ -223,7 +316,7 @@ class Journey:
         state = wait("Lost a shortcut in a burst of eight presses", settled, timeout=5)
         require(self.frame() == original and menu_item() == item,
                 "Rapid presses changed the panel or menu item")
-        self.record("rapid-shortcuts", state, presses=8, window=self.window)
+        self.record("rapid-shortcuts", state, presses=8, window=self.window, menu_identity=item)
 
     def drag(self, x, y, precise=False):
         bounds = self.frame()
@@ -253,7 +346,106 @@ class Journey:
                     f"Expected ({snap_x}, {snap_y}), received ({frame['X']}, {frame['Y']})")
         self.screenshot("positioned-" + ("compact" if before["Height"] < 200 else "expanded"))
 
+    def previous_installation(self):
+        command("/usr/bin/ditto", SHARE / "previous.app", APP)
+        require(status() is None, "An existing host could invalidate the upgrade")
+        shell = PROFILE / "Shell"
+        shell.mkdir(parents=True, mode=0o700)
+        (shell / "shell-state.json").write_text(json.dumps({"hotkeys_enabled": True, "display_share": "inactive"}))
+        shutil.copyfile(SHARE / "settings.json", PROFILE / "settings.json")
+        command("/usr/bin/open", "-n", APP)
+
+        old = wait("1.0.0 panel did not open", visible_panel, timeout=30)
+        require(old["session_pid"] is None and not old["error"], "Expected an idle 1.0.0 host")
+        self.record("previous-launch", old, binding=toggle_bindings(old), tap=old["hotkey_tap"])
+        require(toggle_bindings(old) == [dict(action="toggleOverlay", key_code=49, modifiers=6, status=-9868)]
+                and old["hotkey_tap"] == dict(requested=True, attached=False, enabled=False,
+                                              reason="post_event_access_required"),
+                "The 1.0.0 host did not reproduce the unavailable keyboard permission")
+        command(LAUNCHER, "--hide")
+
+        def retired():
+            state = status()
+            require(state and state["host_pid"] == old["host_pid"] and state["session_pid"] is None,
+                    "The 1.0.0 host changed or started a meeting")
+            return state if not state["visible"] and state["panel_pid"] is None else None
+
+        hidden = wait("1.0.0 Hide did not retire the original frontend", retired)
+        require(hidden["panel_exit"]["pid"] == old["panel_pid"], "Missing original 1.0.0 frontend exit")
+        self.record("previous-hide-retired-panel", hidden, exited=old["panel_pid"])
+        command(LAUNCHER, "--quit")
+        wait_for_quit(old["host_pid"])
+        APP.rename(RESULTS / "retired-bundle")
+        return old
+
+    def shortcut_preferences(self):
+        # Start each alternative with the same synthetic 1.0.0 profile.
+        # No host, writer or meeting may be active when replacing it.
+        for case in ("custom", "unbound", "opt-out", "toggle-opt-out", "internal-conflict"):
+            require(status() is None, "A host is still running before the shortcut check")
+            profile = json.loads((SHARE / "settings.json").read_text())
+            bindings = profile["preferences"]["shortcuts"]
+            toggle = next(b for b in bindings if b["action"] == "toggleOverlay")
+            if case == "custom":
+                toggle["chord"] = {"keyCode": 42, "modifiers": 9}
+            elif case == "unbound":
+                del toggle["chord"]
+            elif case == "internal-conflict":
+                hint = next(b for b in bindings if b["action"] == "answerNow")
+                hint["chord"] = {"keyCode": 42, "modifiers": 1}
+            enabled = case != "opt-out"
+            shell = PROFILE / "Shell/shell-state.json"
+            preferences = {"hotkeys_enabled": enabled, "display_share": "inactive"}
+            if case == "toggle-opt-out":
+                preferences["toggle_enabled"] = False
+            shell.write_text(json.dumps(preferences))
+            (PROFILE / "settings.json").write_text(json.dumps(profile))
+            command("/usr/bin/open", "-n", APP)
+            state = wait("No panel for " + case, visible_panel, timeout=30)
+            require(state["host_pid"] != self.host and state["session_pid"] is None
+                    and state["hotkey_tap"]["requested"] == enabled, "Wrong host or shortcut preference")
+            self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
+            self.control("welcome-local")
+            self.frame()
+            current = toggle_bindings(state)
+            if case == "custom":
+                require(current == [dict(action="toggleOverlay", key_code=42, modifiers=9, status=0)],
+                        "Custom binding did not register")
+                self.shortcut_label(self.panel, chord="⇧⌘\\")
+            elif case == "unbound":
+                require(not current, "An unassigned toggle was populated")
+            elif case in ("opt-out", "toggle-opt-out"):
+                require(current and current[0]["status"] != 0, "Disabled shortcuts were enabled")
+            else:
+                require(current == [dict(action="toggleOverlay", key_code=42, modifiers=1, status=-9878)]
+                        and any(b["action"] == "answerNow" and b["key_code"] == 42 and b["modifiers"] == 1
+                                and b["status"] != -9878 for b in state["hotkeys"]),
+                        "An existing custom Hint lost its shortcut")
+                self.shortcut_label(self.panel, conflict=True)
+            self.record("preference-" + case, state, binding=current)
+            probe("finder")
+            wait("Finder never became active", lambda: probe("check")["front"] == "com.apple.finder")
+            def toggle_action(visible):
+                if case == "custom":
+                    probe("toggle", "custom")
+                else:
+                    self.menu(self.show if visible else "Hide Freely")
+            self.transition(False, lambda: toggle_action(False), case + "-hide")
+            self.ignored_shortcut("toggle")
+            self.ignored_shortcut("legacy-toggle")
+            self.transition(True, lambda: toggle_action(True), case + "-show")
+            self.menu("Quit Freely")
+            wait_for_quit(self.host)
+            saved = json.loads((PROFILE / "settings.json").read_text())["preferences"]["shortcuts"]
+            if case in ("custom", "unbound"):
+                require(saved == bindings, "A saved custom or unassigned shortcut changed")
+            else:
+                check_upgrade_bindings(bindings, saved)
+            require(json.loads(shell.read_text()) == preferences, "Shortcut preference was overwritten")
+            self.record("quit")
+
     def launch(self):
+        previous = self.previous_installation() if self.config.get("upgrade_from") else None
         command("/usr/bin/ditto", SHARE / "Freely.app", APP)
         if self.config["dark"]:
             # Ask the guest to apply the change. Modifying a preference alone
@@ -274,11 +466,6 @@ class Journey:
             PROFILE.mkdir(parents=True)
             shutil.copyfile(SHARE / "settings.json", PROFILE / "settings.json")
         require(status() is None, "Unexpected existing host")
-        def opened():
-            state = status()
-            require(not state or not state.get("panel_exit"), "Panel crashed at startup")
-            return state if state and state["visible"] else None
-
         with contextlib.ExitStack() as stack:
             if self.config["conflict"]:
                 blocker = stack.enter_context(subprocess.Popen(
@@ -288,11 +475,12 @@ class Journey:
                     selector.register(blocker.stdout, selectors.EVENT_READ)
                     require(selector.select(10) and blocker.stdout.readline() == b"ready\n", "Could not reserve the shortcut")
             command("/usr/bin/open", "-n", APP)
-            state = wait("Panel did not open", opened, timeout=30)
+            state = wait("Panel did not open", visible_panel, timeout=30)
             if self.config["conflict"]:
-                require(any(b["action"] == "toggleOverlay" and b["status"] != 0 for b in state["hotkeys"]),
+                require(toggle_bindings(state) == [dict(action="toggleOverlay", key_code=42, modifiers=1, status=-9878)],
                         "Freely claimed to own a reserved shortcut")
-                self.record("shortcut-conflict", state)
+                self.record("shortcut-conflict", state, binding=toggle_bindings(state),
+                            label=self.shortcut_label(state["panel_pid"], conflict=True))
                 blocker.stdin.close()
                 blocker.wait(timeout=5)
                 def recovered():
@@ -305,35 +493,47 @@ class Journey:
                 self.record("shortcut-recovered", state)
         self.host, self.panel = state["host_pid"], state["panel_pid"]
         self.control("welcome-local")
-        binding = [b for b in state["hotkeys"] if b["action"] == "toggleOverlay"]
+        binding = toggle_bindings(state)
         version = command("/usr/bin/sw_vers", "-productVersion").strip()
-        self.record("first-launch", state, binding=binding, os=version)
+        self.record("first-launch", state, binding=binding, os=version, tap=state["hotkey_tap"],
+                    label=self.shortcut_label(self.panel))
         require(version.split(".")[0] == self.config["macos"], "Guest OS does not match the requested image")
-        require(binding == [dict(action="toggleOverlay", key_code=49, modifiers=6, status=0)],
-                "Missing native Control+Option+Space registration")
-        require(not state["hotkey_tap"]["requested"], "First launch requested a keyboard tap")
-        if self.config["text_size"] == 100:
-            require(not (PROFILE / "settings.json").exists(), "First launch was not clean")
+        require(binding == [dict(action="toggleOverlay", key_code=42, modifiers=1, status=0)],
+                "Missing native Command+backslash registration")
+        if previous:
+            require(self.host != previous["host_pid"] and self.panel != previous["panel_pid"]
+                    and state["hotkey_tap"] == previous["hotkey_tap"],
+                    "Upgrade reused a process or changed the optional keyboard permission")
+            before = json.loads((SHARE / "settings.json").read_text())["preferences"]["shortcuts"]
+            after = json.loads((PROFILE / "settings.json").read_text())["preferences"]["shortcuts"]
+            check_upgrade_bindings(before, after)
+            self.record("shortcut-upgrade", state, preserved=len(after) - 1)
+        else:
+            require(not state["hotkey_tap"]["requested"], "First launch requested a keyboard tap")
+            if self.config["text_size"] == 100:
+                require(not (PROFILE / "settings.json").exists(), "First launch was not clean")
         self.screenshot("01-welcome")
         if self.config["dark"]:
             require(probe("welcome-background")["dark"], "The captured panel is not in Dark Mode")
             self.record("dark-panel")
         if self.config["language"] == "ru":
-            if self.config["text_size"] == 100:
+            if not self.russian:
                 self.press("welcome-russian")
-            self.show = "Показать Freely"
+                self.russian = True
+                self.shortcut_label(self.panel)
             require("Добро пожаловать" in self.control("welcome-title")["title"], "Language did not change")
             self.screenshot("01-welcome-ru")
         probe("activate", self.panel)
         wait("Freely never became active", lambda: probe("check")["front"] == "local.freely.app.panel")
+        self.ignored_shortcut("legacy-toggle")
         self.transition(False, lambda: probe("toggle"), "foreground-shortcut-hide")
         self.transition(True, lambda: self.menu(self.show), "idle-menu-show")
         probe("finder")
         wait("Finder never became active", lambda: probe("check")["front"] == "com.apple.finder")
         self.transition(False, lambda: self.click("meeting-hide"), "idle-hide")
         self.transition(True, lambda: probe("toggle"), "background-shortcut-show")
-        self.cycles()
         require(probe("check")["front"] == "com.apple.finder", "Passive restore stole guest focus")
+        self.cycles()
         if self.config["text_size"] == 200:
             before = self.frame()
             require(self.drag(60, 70) == before, "Locked panel moved")
@@ -386,6 +586,22 @@ class Journey:
         capture("settings-draft", editor["bounds"])
         self.record("settings-restored", self.current(), window=editor["number"])
         self.press("context-back")
+        self.press("profiles-open")
+        self.press("profile-new")
+        self.control("profile-save")
+        self.press("profile-import")
+        wait("Profile import sheet did not open", lambda: probe("import-sheet", self.panel)["open"])
+        capture("profile-import", editor["bounds"])
+        hidden = self.transition(False, lambda: probe("toggle"), "import-sheet-hide")
+        probe("toggle")
+        wait("Profile editor did not return", lambda: self.current()["visible"])
+        restored = self.current()
+        require(restored["revision"] == hidden["revision"] + 1 and restored["desired_visible"]
+                and settings_window() == editor, "Hide replaced the profile editor or toggled twice")
+        require(self.control("profile-save")["enabled"] and not probe("import-sheet", self.panel)["open"],
+                "Profile editor stayed locked after the chooser was dismissed")
+        self.record("profile-draft-restored", restored, window=editor["number"])
+        self.press("profile-close")
         self.press("settings-interface")
         self.press("close-appearance")
         self.control("welcome-local")
@@ -412,6 +628,10 @@ class Journey:
         for action in ("--toggle", "--end-display-share", "--toggle"):
             state = json.loads(command(LAUNCHER, action))
             require(not state["visible"] and not state["panel_pid"], "Unexpected reveal during privacy lock")
+            probe("toggle")
+            locked = status()
+            require(locked["host_pid"] == self.host and locked["revision"] == state["revision"]
+                    and not locked["visible"] and not locked["panel_pid"], "Shortcut bypassed the privacy lock")
         command(LAUNCHER, "--show")
         wait("Explicit Show failed after privacy lock", lambda: status()["visible"])
         after = status()
@@ -422,7 +642,7 @@ class Journey:
         self.window = None
         self.frame()
         command(LAUNCHER, "--quit")
-        wait("Host did not leave after privacy check", lambda: status() is None)
+        wait_for_quit(self.host)
         self.record("quit")
 
     def prepare(self):
@@ -515,6 +735,8 @@ class Journey:
         server = stack.enter_context(local_provider(kind, SHARE))
         if kind == "fixture":
             self.fixture = server
+        elif kind == "llama-server":
+            self.llama = server
         self.press("local-load")
         self.press("local-model-0")
         self.press("local-verify")
@@ -555,7 +777,7 @@ class Journey:
             self.session = state["session_pid"]
             return
         wait("Capture failed to start", lambda: self.current()["session_status"] == "Running", timeout=45)
-        self.record("meeting-started", self.current())
+        self.record("meeting-started", self.current(), label=self.shortcut_label(self.session))
         self.control("meeting-expand")
         self.screenshot("06-meeting")
 
@@ -596,6 +818,24 @@ class Journey:
                 self.frame(False)
                 self.record("hidden-transcription", hidden, minute=minute, elapsed=round(time.monotonic() - start, 2))
 
+    def request_hint(self):
+        if self.llama is None:
+            self.press("quick-hint")
+            return
+        # A small model can finish before the next native key event. Gate
+        # only the server child owned by this guest. Freely sends the real
+        # request while visible and receives the actual model output hidden.
+        require(self.llama.poll() is None, "The local model server stopped")
+        self.llama.send_signal(signal.SIGSTOP)
+        try:
+            self.press("quick-hint")
+            wait("No pending model request", lambda: self.current()["generation_status"] == "Waiting for response")
+            hidden = self.transition(False, lambda: probe("toggle"), "streaming-hide")
+            require(hidden["generation_status"] == "Waiting for response", "Pending answer was lost during Hide")
+            return hidden
+        finally:
+            self.llama.send_signal(signal.SIGCONT)
+
     def transcribe(self):
         self.movement()
         before = self.transition(False, lambda: self.press("meeting-hide"), "meeting-hide")
@@ -609,7 +849,7 @@ class Journey:
         self.transition(True, lambda: probe("toggle"), "meeting-shortcut-show")
         self.movement()
         if self.config["provider"] != "none":
-            self.press("quick-hint")
+            hidden_request = self.request_hint()
             if self.config["provider"] == "custom-key":
                 # Some macOS versions ask separately for the item and its key.
                 # Each exact dialog gets at most one Allow, never Always Allow.
@@ -622,11 +862,19 @@ class Journey:
                     self.record("fixture-keychain-" + kind)
             if self.fixture:
                 require(self.fixture.first_delta.wait(timeout=12), "No reply from the local fixture")
-                state = self.transition(False, lambda: probe("toggle"), "streaming-hide")
-                require(state["generation_status"] != "Completed", "Premature end of the streamed reply")
+                wait("Freely did not receive the first answer delta",
+                     lambda: self.current()["generation_status"] == "Streaming")
+                hidden_request = self.transition(False, lambda: probe("toggle"), "streaming-hide")
+                require(hidden_request["generation_status"] == "Streaming", "Stream stopped during Hide")
                 self.fixture.finish_answer.set()
-                wait("Answer stopped while hidden", lambda: self.current()["generation_status"] == "Completed")
-                self.record("hidden-answer", self.current())
+            if hidden_request:
+                wait("Answer stopped while hidden", lambda: self.current()["generation_status"] == "Completed", timeout=90)
+                completed = self.current()
+                require(not completed["visible"] and not completed["desired_visible"]
+                        and completed["session_status"] == "Running" and completed["revision"] == hidden_request["revision"],
+                        "Answer completion changed the hidden meeting")
+                self.frame(False)
+                self.record("hidden-answer", completed, provider=self.config["provider"])
                 self.transition(True, lambda: self.menu(self.show), "streaming-show")
             wait("No completed answer", lambda: self.current()["generation_status"] == "Completed", timeout=90)
             self.record("meeting-answer", self.current())
@@ -697,8 +945,8 @@ class Journey:
         self.transition(False, lambda: self.press("meeting-hide"), "final-hide")
         if self.config["idle_samples"]:
             self.measure_idle()
-        self.menu("Завершить Freely" if self.config["language"] == "ru" else "Quit Freely")
-        wait("Quit left a resident host", lambda: status() is None)
+        self.menu("Завершить Freely" if self.russian else "Quit Freely")
+        wait_for_quit(self.host)
         require(not probe("windows")["windows"], "Freely still has visible windows after Quit")
         self.record("quit")
 
@@ -709,12 +957,8 @@ class Journey:
             field = "customAnswer" if self.config["provider"].startswith("custom-") else "localAnswer"
             require(settings.get(field), "Selected provider was lost after Quit")
 
-        def opened():
-            state = status()
-            return state if state and state["visible"] else None
-
         command("/usr/bin/open", "-n", APP)
-        state = wait("Relaunch failed", opened, timeout=30)
+        state = wait("Relaunch failed", visible_panel, timeout=30)
         require(state["host_pid"] != self.host and state["panel_pid"] != self.panel,
                 "Quit did not retire the old processes")
         self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
@@ -729,7 +973,7 @@ class Journey:
         self.transition(False, lambda: probe("toggle"), "next-launch-hide")
         self.transition(True, lambda: self.menu(self.show), "next-launch-show")
         self.menu("Quit Freely")
-        wait("Relaunched host did not quit", lambda: status() is None)
+        wait_for_quit(self.host)
         self.record("quit")
 
     def vault_tests(self):
@@ -784,6 +1028,8 @@ def main(token):
             journey.settings()
             journey.passive()
             journey.sharing_lock()
+            if config.get("upgrade_from"):
+                journey.shortcut_preferences()
         else:
             bounds = journey.frame()
             journey.close()

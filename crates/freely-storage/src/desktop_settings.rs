@@ -182,6 +182,8 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         let mut preferences = AppPreferences::default();
+        #[cfg(target_os = "macos")]
+        ShortcutBinding::migrate_macos_toggle(&mut preferences.shortcuts);
         preferences.audio.system_audio_enabled = false;
         preferences.ai.automatic_answers = false;
         preferences.overlay.width = 520.0;

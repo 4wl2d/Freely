@@ -185,6 +185,7 @@ shortcut_keys! {
     L = 37 => "L",
     J = 38 => "J",
     K = 40 => "K",
+    Backslash = 42 => "\\",
     N = 45 => "N",
     M = 46 => "M",
     Space = 49 => "Space",
@@ -211,6 +212,10 @@ pub struct ShortcutChord {
 }
 
 impl ShortcutChord {
+    #[cfg(target_os = "macos")]
+    pub const MACOS_TOGGLE: Self =
+        Self::from_key(ShortcutKey::Backslash, ShortcutModifiers::COMMAND);
+
     pub const fn new(key_code: u32, modifiers: ShortcutModifiers) -> Self {
         Self {
             key_code,
@@ -251,6 +256,23 @@ pub struct ShortcutBinding {
 }
 
 impl ShortcutBinding {
+    /// Desktop 1.0 used the shared Control–Option–Space default. Leave the
+    /// preview, custom chords, unbound actions and all other actions alone.
+    #[cfg(target_os = "macos")]
+    pub fn migrate_macos_toggle(bindings: &mut [Self]) -> bool {
+        const OLD: ShortcutChord = ShortcutChord::from_key(
+            ShortcutKey::Space,
+            ShortcutModifiers::CONTROL.union(ShortcutModifiers::OPTION),
+        );
+        let Some(toggle) = bindings.iter_mut().find(|binding| {
+            binding.action == HotkeyAction::ToggleOverlay && binding.chord == Some(OLD)
+        }) else {
+            return false;
+        };
+        toggle.chord = Some(ShortcutChord::MACOS_TOGGLE);
+        true
+    }
+
     pub fn defaults() -> Vec<Self> {
         HotkeyAction::ALL
             .into_iter()

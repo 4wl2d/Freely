@@ -10,7 +10,7 @@ On Windows, locking or disconnecting the session pauses capture. Returning to an
 
 Freely begins capture when you choose **Start meeting**. The microphone and application-audio selections are independent. Choose **All system audio** explicitly to widen capture. Selecting a browser for audio covers the application and may include other tabs. Losing the selected application stops that source. macOS uses its native microphone and screen or system-audio permissions. Windows uses native microphone and app-audio capture and the Windows Graphics Capture picker for eligible screen sources.
 
-On Mac, **Hide** and **Control+Option+Space** keep meeting audio and any approved cloud transcription running. Hiding the panel clears its screen-context approval. Use **Pause**, **Stop sending audio** or **End meeting** when you need capture or transmission to stop. A separately shared Presentation has its own controls. Before a broadcast, use the full-display procedure below.
+On Mac, **Hide** and `⌘\` keep meeting audio, any approved cloud transcription and in-progress answers running. The default shortcut works without Accessibility permission. Hiding the panel clears its screen-context approval. Use **Pause**, **Stop sending audio** or **End meeting** when you need capture or transmission to stop. A separately shared Presentation has its own controls. Before a broadcast, use the full-display procedure below.
 
 If the call is audible but no words appear, expand the panel and check the selected source. In **System Settings → Privacy & Security**, check **Microphone** or **Screen & System Audio Recording** for Freely. Retry an unavailable source or pause and resume the source after granting access. A quiet input alone cannot identify a refused permission.
 

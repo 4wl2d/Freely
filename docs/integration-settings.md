@@ -94,13 +94,20 @@ available work area when the user releases it.
 
 ## Shortcuts
 
-On macOS the resident host registers **Control+Option+Space** with
+On macOS the resident host registers `⌘\` (Command–backslash) with
 [Carbon](../crates/freely-mac-host/src/bin/freely_mac_host/host/quartz/carbon.rs)
-on its main thread. This single binding works without enabling the optional
-Quartz event tap. A held key produces one toggle. If another app owns the
-binding, the idle menu reports the conflict and the host retries after ten
-seconds. Full-display sharing suspends the binding until an explicit Show.
-The separate extra shortcuts can require macOS Accessibility permission.
+on its main thread. This uses the physical backslash key (42) and Command (1).
+It works without Accessibility permission, even with another app in front.
+A held key toggles once. The optional Quartz shortcuts still need their
+own permission. Full-display sharing suspends the toggle until an explicit Show.
+
+Freely 1.1.0 replaces the saved Control–Option–Space default on first launch.
+It keeps custom assignments, unbound actions and a previous opt-out.
+If another Freely action already uses the new default, that action keeps
+its binding and the menu reports a conflict. If another app owns the shortcut,
+Freely retries every ten seconds. Both the idle and meeting menus show
+the current binding and availability. You can always use **Show Freely**
+or **Hide Freely** during ordinary use.
 
 The [saved shortcut types](../crates/freely-storage/src/shortcuts.rs) represent
 physical keys and modifier masks. Registration lives in the

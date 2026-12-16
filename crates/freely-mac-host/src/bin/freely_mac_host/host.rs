@@ -40,7 +40,7 @@ use panel::Panel;
 use quartz::{Hotkeys, RecoveryKey, RecoveryMode};
 use run_loop::RunLoopWake;
 use session::{empty_snapshot, PendingStart, Session};
-use settings::{desktop_shortcuts, PanelWrites};
+use settings::{desktop_shortcuts, load_desktop_shortcuts, PanelWrites};
 use state::{DisplayShare, ShellState};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -319,18 +319,20 @@ pub fn run() -> io::Result<()> {
         directory.join("Rust Preview")
     };
     let shell = ShellState::load(shell_directory)?;
-    let shortcuts = match read_application_preferences(&directory) {
-        Ok(preferences) => preferences.shortcuts,
-        Err(error) => {
-            eprintln!("Freely shortcuts use defaults: {error}");
+    let desktop_settings = DESKTOP_RELEASE.then(|| DesktopSettingsStore::new(&directory));
+    let shortcuts = if let Some(store) = &desktop_settings {
+        load_desktop_shortcuts(store)
+    } else {
+        read_application_preferences(&directory).map(|preferences| preferences.shortcuts)
+    }
+    .unwrap_or_else(|error| {
+        eprintln!("Freely shortcuts use defaults: {error}");
+        if DESKTOP_RELEASE {
+            desktop_shortcuts(ShortcutBinding::defaults())
+        } else {
             ShortcutBinding::defaults()
         }
-    };
-    let shortcuts = if DESKTOP_RELEASE {
-        desktop_shortcuts(shortcuts)
-    } else {
-        shortcuts
-    };
+    });
     let (sender, events) = mpsc::channel();
     #[cfg(feature = "desktop-release")]
     run_loop::initialize()?;
@@ -340,7 +342,6 @@ pub fn run() -> io::Result<()> {
     };
     let listener = server.listener()?;
     let hotkeys = Hotkeys::new(&shortcuts, shell.hotkeys_enabled(), sender.clone());
-    let desktop_settings = DESKTOP_RELEASE.then(|| DesktopSettingsStore::new(directory));
     let mut host = Host::new(
         helpers,
         runtime,

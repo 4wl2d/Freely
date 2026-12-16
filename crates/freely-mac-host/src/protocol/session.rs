@@ -2,7 +2,7 @@ use super::{
     AnswerEdit, AnswerGenerationId, AudioSourceRetry, CloudSpeechStart, DiagnosticsExport,
     DiagnosticsReply, MeetingAudioSource, MeetingQuickAction, MeetingStartContext,
     PresentationReply, PresentationRequest, ScreenContextReply, ScreenContextRequest,
-    SessionSnapshot, ShellAction, TranscriptExport, TranscriptExportError,
+    SessionSnapshot, ShellAction, ToggleShortcutState, TranscriptExport, TranscriptExportError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,7 @@ pub struct SessionInitialization {
 #[serde(rename_all = "snake_case")]
 pub enum SessionCommand {
     Initialize(Box<SessionInitialization>),
+    ToggleShortcutStatus(ToggleShortcutState),
     SetDisplayShare {
         revision: u64,
         active: bool,

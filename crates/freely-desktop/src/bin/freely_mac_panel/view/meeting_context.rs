@@ -376,7 +376,17 @@ impl MeetingContextPanel {
         }
     }
 
-    fn show_profile_field(&mut self, panel: &dyn InstructionsHost, language: MeetingLanguage) {
+    pub(crate) fn cancel_profile_import(&mut self) -> bool {
+        self.profiles
+            .as_mut()
+            .is_some_and(|editor| editor.imported(editor.revision(), Ok(None)))
+    }
+
+    pub(crate) fn show_profile_field(
+        &mut self,
+        panel: &dyn InstructionsHost,
+        language: MeetingLanguage,
+    ) {
         if let Some(editor) = self.profiles.as_mut() {
             if let Some(field) = editor.field() {
                 panel.show_meeting_instructions(
@@ -466,6 +476,29 @@ fn record_edit(
 mod tests {
     use super::*;
     use freely_storage::AppPreferences;
+
+    #[test]
+    fn hiding_an_open_import_keeps_the_draft_editable() {
+        let mut editor = profiles::Editor::new(&AppPreferences::default());
+        editor.act(editor.revision(), ProfileAction::New, None);
+        let profiles::Effect::Import(token) = editor.act(
+            editor.revision(),
+            ProfileAction::Import,
+            Some("Draft".into()),
+        ) else {
+            panic!("the import sheet should open");
+        };
+        let mut context = MeetingContextPanel::new(None);
+        context.profiles = Some(editor);
+        assert!(context.is_open());
+        // Hide cancels the native chooser without invoking its completion.
+        assert!(context.cancel_profile_import());
+        assert!(!context.cancel_profile_import());
+        let editor = context.profiles.as_mut().unwrap();
+        assert!(editor.actions().any(|action| action == ProfileAction::Save));
+        assert!(!editor.imported(token, Ok(Some("late".into()))));
+        assert_eq!(editor.value(), Some("Draft"));
+    }
 
     #[test]
     fn only_the_matching_capture_acknowledgement_consumes_the_meeting_notes() {

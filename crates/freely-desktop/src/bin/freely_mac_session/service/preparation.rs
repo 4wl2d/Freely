@@ -91,6 +91,7 @@ impl PreparedSession {
         let store = DesktopSettingsStore::new(&directory);
         let revision = request.settings_revision;
         let settings = committed_meeting_settings(&store, revision, request.transcription_only)?;
+        ui.set_menu_language(settings.interface_language);
         let plan = match plan {
             Some((endpoint, scope)) => {
                 Some(endpoint.connect(scope, &store, &settings, revision).await?)

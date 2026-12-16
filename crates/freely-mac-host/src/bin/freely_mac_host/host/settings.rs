@@ -27,8 +27,8 @@ use freely_mac_host::protocol::{
 use freely_storage::{
     DesktopLocalSpeechModel, DesktopSettingsStore, LocalAnswerSettings, ShortcutChord,
 };
-pub(super) use hint_shortcut::desktop_shortcuts;
 use hint_shortcut::save_hint_shortcut;
+pub(super) use hint_shortcut::{desktop_shortcuts, load_desktop_shortcuts};
 pub(super) use meeting::{confirm_first_capture, meeting_preparation, save_meeting_preparation};
 pub(super) use placement::{last_panel_placement, PanelWrites};
 

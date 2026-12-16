@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import re
 import secrets
 import shutil
@@ -39,6 +40,8 @@ def sha256(path):
 def configuration(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True, help="Path printed by build_and_run.sh --build-only")
+    parser.add_argument("--upgrade-from", type=Path, metavar="FREELY_APP",
+                        help="Open a 1.0.0 copy in the guest first and upgrade its synthetic shortcut profile")
     parser.add_argument("--tart", default="tart", help="Tart executable (tested with 2.43.0)")
     parser.add_argument("--macos", choices=IMAGES, default="15", help="Pinned macOS guest, default 15")
     parser.add_argument("--output", type=Path, help="New private evidence directory")
@@ -81,16 +84,40 @@ def configuration(argv=None):
         parser.error("Use --scenario transcription-only with --idle-samples.")
     if options.hidden_minutes and options.scenario not in ("meeting", "transcription-only"):
         parser.error("A sustained hidden meeting needs a successful capture scenario.")
+    if options.upgrade_from and options.text_size != 100:
+        parser.error("Run the large-text profile and the shortcut upgrade separately.")
     return options
+
+
+def stage_bundle(source, destination, expected_version=None):
+    app = source.expanduser().resolve(strict=True)
+    if app.name != "Freely.app" or not (app / "Contents/MacOS/Freely").is_file():
+        raise ValueError("Expected a built Freely.app")
+    if expected_version:
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        if (info.get("CFBundleIdentifier") != "local.freely.app"
+                or info.get("CFBundleShortVersionString") != expected_version):
+            raise ValueError(f"Expected Freely {expected_version} for the upgrade journey")
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    shutil.copytree(app, destination, symlinks=True)
+    return {str(p.relative_to(destination)): sha256(p)
+            for p in destination.glob("**/MacOS/Freely*") if p.is_file()}
+
+
+def upgrade_shortcuts():
+    # Reproduce the 1.0 Desktop bindings, including the unassigned action.
+    # Never open a user's settings, even in an upgrade test.
+    legacy = (("startStopSession", 18, 7), ("toggleOverlay", 49, 6), ("answerNow", 20, 7),
+              ("captureAnalyze", 21, 7), ("expandCollapse", 23, 7), ("clearAnswer", 22, 7),
+              ("pinUnpin", 26, 7), ("pauseResumeMicrophone", 28, 7),
+              ("pauseResumeSystemAudio", 25, 7), ("endSession", 29, 7), ("focusQuestion", 36, 6))
+    return [{"action": action, "chord": {"keyCode": code, "modifiers": modifiers}}
+            for action, code, modifiers in legacy] + [{"action": "togglePresentationUI"}]
 
 
 def stage(options, directory, token):
     """Never share the checkout, the host's home or a live Freely profile."""
-    app = options.app.expanduser().resolve(strict=True)
-    if app.name != "Freely.app" or not (app / "Contents/MacOS/Freely").is_file():
-        raise ValueError("Expected a built Freely.app")
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
-    shutil.copytree(app, directory / "Freely.app", symlinks=True)
+    bundle = stage_bundle(options.app, directory / "Freely.app", "1.1.0" if options.upgrade_from else None)
     for name in ("FreelyProbe.swift", "journey.py", "provider.py"):
         shutil.copyfile(HERE / name, directory / name)
     if options.idle_samples:
@@ -103,7 +130,9 @@ def stage(options, directory, token):
               "idle_samples": options.idle_samples, "input_test": bool(options.input_test),
               "hidden_minutes": options.hidden_minutes, "dark": options.dark,
               "conflict": options.conflict, "microphone": bool(options.microphone),
-              "bundle": {str(p.relative_to(app)): sha256(p) for p in app.glob("**/MacOS/Freely*") if p.is_file()}}
+              "bundle": bundle}
+    if options.upgrade_from:
+        config["upgrade_from"] = stage_bundle(options.upgrade_from, directory / "previous.app", "1.0.0")
     if options.vault_tests:
         for name, path in zip(("llm", "api"), options.vault_tests, strict=True):
             shutil.copy2(path, directory / name)
@@ -114,14 +143,17 @@ def stage(options, directory, token):
         shutil.copyfile(options.microphone, installer)
         if sha256(installer) != "57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf":
             raise ValueError("Expected the signed BlackHole2ch 0.7.1 package")
-    if options.text_size != 100:
+    if options.text_size != 100 or options.upgrade_from:
         sys.path.insert(0, str(ROOT / "script"))
         from verify_macos_desktop_text_size import settings
-        # The historical upgrade fixture intentionally has all hotkeys
-        # unset and a locked panel. Keep the lock and specify the test chord.
         profile = json.loads(settings(options.text_size, options.language))
-        toggle = next(v for v in profile["preferences"]["shortcuts"] if v["action"] == "toggleOverlay")
-        toggle["chord"] = {"keyCode": 49, "modifiers": 6}
+        if options.upgrade_from:
+            profile["preferences"]["shortcuts"] = upgrade_shortcuts()
+            profile["preferences"]["panel"]["positionLocked"] = False
+        else:
+            # The large-text fixture keeps the lock and disables other shortcuts.
+            toggle = next(v for v in profile["preferences"]["shortcuts"] if v["action"] == "toggleOverlay")
+            toggle["chord"] = {"keyCode": 42, "modifiers": 1}
         (directory / "settings.json").write_text(json.dumps(profile))
     if options.whisper:
         catalog = json.loads((ROOT / "crates/freely-stt/models/whisper-cpu.json").read_text())

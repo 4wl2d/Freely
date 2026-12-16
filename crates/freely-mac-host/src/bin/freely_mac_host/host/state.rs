@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct Values {
     hotkeys_enabled: bool,
-    // In 1.0, a saved false meant the user turned shortcuts off. New profiles
-    // start with just the registered Show/Hide key, without a keyboard tap.
+    // Only 1.0 profiles without a separate toggle choice inherit the
+    // optional keyboard tap preference. An explicit false always wins.
     #[cfg(feature = "desktop-release")]
-    #[serde(default)]
-    toggle_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toggle_enabled: Option<bool>,
     display_share: DisplayShare,
 }
 
@@ -41,7 +41,9 @@ impl ShellState {
 
     #[cfg(feature = "desktop-release")]
     pub fn toggle_enabled(&self) -> bool {
-        self.values.toggle_enabled || self.values.hotkeys_enabled
+        self.values
+            .toggle_enabled
+            .unwrap_or(self.values.hotkeys_enabled)
     }
 
     pub fn display_share(&self) -> DisplayShare {
@@ -52,7 +54,7 @@ impl ShellState {
         self.save(Values {
             hotkeys_enabled,
             #[cfg(feature = "desktop-release")]
-            toggle_enabled: hotkeys_enabled,
+            toggle_enabled: Some(hotkeys_enabled),
             ..self.values
         })
     }
@@ -97,7 +99,7 @@ fn read_values(path: &Path) -> io::Result<Values> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Values {
                 #[cfg(feature = "desktop-release")]
-                toggle_enabled: true,
+                toggle_enabled: Some(true),
                 ..Values::default()
             });
         }
@@ -132,6 +134,22 @@ mod tests {
         disabled.set_hotkeys_enabled(true).unwrap();
         let enabled = ShellState::load(directory).unwrap();
         assert!(enabled.toggle_enabled() && enabled.hotkeys_enabled());
+    }
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn explicit_toggle_opt_out_overrides_enabled_extra_shortcuts() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Shell");
+        make_private_directory(&directory).unwrap();
+        fs::write(
+            directory.join("shell-state.json"),
+            br#"{"hotkeys_enabled":true,"toggle_enabled":false,"display_share":"inactive"}"#,
+        )
+        .unwrap();
+        let shell = ShellState::load(directory).unwrap();
+        assert!(shell.hotkeys_enabled());
+        assert!(!shell.toggle_enabled());
     }
 
     #[cfg(feature = "desktop-release")]

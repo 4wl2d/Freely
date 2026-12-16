@@ -320,11 +320,20 @@ impl SettingsWindow {
     }
 
     /// Keep the editor and unsaved text while the entire frontend is hidden.
-    pub(super) fn conceal(&self) -> anyhow::Result<()> {
+    pub(super) fn conceal(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         ensure!(
             self.profile_dialog.cancel(),
             "profile import remained visible"
         );
+        // Cancelling a sheet fences its completion. Settle the editor too,
+        // including any file read that was still in flight when Hide arrived.
+        self.handle.update(cx, |view, _, cx| {
+            if view.meeting_context.cancel_profile_import() {
+                let language = view.settings_language();
+                view.meeting_context.show_profile_field(self, language);
+                cx.notify();
+            }
+        })?;
         let was_key = self.native.isKeyWindow();
         self.native
             .setAnimationBehavior(NSWindowAnimationBehavior::None);

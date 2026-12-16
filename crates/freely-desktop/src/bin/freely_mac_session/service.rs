@@ -260,6 +260,10 @@ impl Channels {
                         ui.request(revision, active);
                         continue;
                     }
+                    Some(Input::Command(SessionCommand::ToggleShortcutStatus(status))) => {
+                        ui.set_toggle(status);
+                        continue;
+                    }
                     Some(Input::Tray(action)) if !ui.hidden_for_display_share() => {
                         match write_message(output, &SessionEvent::Action(action)) {
                             Ok(()) => continue,
