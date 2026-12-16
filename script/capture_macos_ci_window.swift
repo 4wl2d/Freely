@@ -24,7 +24,11 @@ private enum FixtureScene: String, Encodable {
         let text = lines.joined(separator: " ")
         switch self {
         case .meeting:
-            return text.contains("listening") && (lines.contains("end") || text.contains("end meeting"))
+            // The fixture feeds silence, so the status can change before
+            // capture. Vision can also join the words on the End meeting button.
+            let compact = text.filter { !$0.isWhitespace }
+            let active = compact.contains("listening") || compact.contains("waitingformeetingaudio")
+            return active && compact.contains("endmeeting") && compact.contains("pause")
         case .answer:
             return text.contains("preview fixture answer") || text.contains("preview fixture row")
         case .connectionError:
