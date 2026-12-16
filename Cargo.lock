@@ -1950,6 +1950,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fragile"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdb2ef9571de3fe79fb6b3b7f0567ddcce6b6c9cefdbc76af63895cf97b54649"
+
+[[package]]
 name = "freely-app"
 version = "1.1.1"
 dependencies = [
@@ -2026,6 +2032,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "block2",
+ "fragile",
  "freely-app",
  "freely-audio",
  "freely-cloud-stt",

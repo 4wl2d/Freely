@@ -186,7 +186,7 @@ impl Document {
             return Ok(None);
         }
         let state = store::State::new(hwnd, snapshot);
-        let store: ITextStoreACP = store::TextStore(state.clone()).into();
+        let store: ITextStoreACP = store::TextStore::new(state.clone()).into();
         let manager = ActivatedManager::new()?;
         let keys = manager.manager.cast()?;
         let profiles = unsafe {
