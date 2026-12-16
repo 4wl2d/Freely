@@ -1,7 +1,9 @@
 //! The separate, headless Plan helper only accepts its signed host's inherited
 //! channels. Its role never initializes AppKit or performs interactive login.
 
-use super::super::{ChatGptPlanVaultFactory, DesktopChatGptPlan, DesktopChatGptSession};
+use super::super::{
+    ChatGptPlanVaultFactory, DesktopChatGptPlan, DesktopChatGptPlanError, DesktopChatGptSession,
+};
 use super::{owner, write_ready, PlanAdmission, WRITE_TIMEOUT};
 use crate::pending_settings::PendingSettingsWork;
 use anyhow::{ensure, Context, Result};
@@ -14,7 +16,7 @@ use freely_llm::{
 use freely_mac_host::local::{
     application_directory, plan_owner_lock_path, runtime_directory, DESKTOP_RELEASE,
 };
-use freely_mac_host::plan_owner::{Command, Receipt, Scope};
+use freely_mac_host::plan_owner::{BindingFailure, Command, Receipt, Scope};
 use freely_mac_host::protocol::{read_message, write_message};
 #[cfg(test)]
 use freely_storage::ChatGptPlanAnswerSettings;
@@ -269,13 +271,25 @@ async fn run(
         let plan = tokio::select! {
             biased;
             _ = end.wait_for_end() => return Ok(()),
-            ready = bind_plan(&parent, &end, &directory, &store, &scope, interaction, &pending) => ready?,
+            ready = bind_plan(&parent, &end, &directory, &store, &scope, interaction, &pending) => ready,
         };
         if !end.is_open() {
             return Ok(());
         }
         parent.check_current()?;
         read_scope(&scope, &store)?;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                let error = error.downcast::<DesktopChatGptPlanError>()?;
+                report(&replies, Receipt::BindingFailed {
+                    lease: scope.lease,
+                    revision: scope.revision,
+                    reason: binding_failure(error),
+                })?;
+                return Ok(());
+            }
+        };
         tokio::select! {
             biased;
             // A partial Ready is never reused when End closes the stream.
@@ -350,6 +364,18 @@ async fn run(
     // transaction is still running on the owner's runtime.
     let retirement = report_retirement(scope.lease, &replies, &pending).await;
     result.and(retirement)
+}
+
+fn binding_failure(error: DesktopChatGptPlanError) -> BindingFailure {
+    use freely_llm::{ChatGptPlanError, ChatGptPlanStateError};
+    use DesktopChatGptPlanError as Error;
+
+    match error.into_plan_cause() {
+        error if error.requires_reconnect() => BindingFailure::Reconnect,
+        Error::Vault(_) | Error::Stored(ChatGptPlanStateError::Vault) => BindingFailure::Vault,
+        Error::Provider(ChatGptPlanError::RateLimited { .. }) => BindingFailure::RateLimited,
+        _ => BindingFailure::Unavailable,
+    }
 }
 
 async fn report_retirement(
@@ -434,6 +460,31 @@ async fn any_data_on_the_lifetime_socket_permanently_denies_upload() {
     let mut buffer = [0; 64];
     assert!(lease.socket.try_read(&mut buffer).unwrap() > 0);
     assert!(!lease.is_open());
+}
+
+#[cfg(test)]
+#[test]
+fn setup_classifies_plan_rejection_separately_from_transient_failures() {
+    use freely_llm::ChatGptAuthError as Auth;
+    for (status, expected) in [
+        (401, BindingFailure::Reconnect),
+        (403, BindingFailure::Reconnect),
+        (429, BindingFailure::RateLimited),
+        (503, BindingFailure::Unavailable),
+    ] {
+        assert_eq!(
+            binding_failure(Auth::CatalogRejected { status }.into()),
+            expected
+        );
+    }
+    assert_eq!(
+        binding_failure(Auth::SessionExpired.into()),
+        BindingFailure::Reconnect
+    );
+    assert_eq!(
+        binding_failure(Auth::Connection.into()),
+        BindingFailure::Unavailable
+    );
 }
 
 #[cfg(test)]

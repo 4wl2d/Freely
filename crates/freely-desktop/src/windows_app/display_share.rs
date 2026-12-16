@@ -10,7 +10,7 @@ use std::io;
 use std::rc::Rc;
 use tokio::sync::mpsc;
 use windows::core::{Error as WinError, BOOL};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
     SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    WINDOWPOS, WM_DISPLAYCHANGE, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    WINDOWPOS, WM_DISPLAYCHANGE, WM_MOVING, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -366,6 +366,15 @@ unsafe extern "system" fn guard_reveal(
             // Win32 passes a mutable WINDOWPOS for the lifetime of this message.
             let position = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             position.flags = hidden_window_position(position.flags);
+        }
+    } else if message == WM_MOVING && !state.position_locked.get() && lparam.0 != 0 {
+        if let Some(events) = &state.position_events {
+            // Win32 gives us the proposed drag rectangle for this message.
+            // Adjust it in place without calling SetWindowPos inside the move loop.
+            let bounds = unsafe { &mut *(lparam.0 as *mut RECT) };
+            if events.on_moving(hwnd, bounds) {
+                return LRESULT(1);
+            }
         }
     }
     let forward = || unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };

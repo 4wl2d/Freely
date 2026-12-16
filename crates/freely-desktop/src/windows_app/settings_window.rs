@@ -41,7 +41,7 @@ impl SetupWindow {
             && self
                 .desktop
                 .as_ref()
-                .is_some_and(|desktop| desktop.welcome_language.is_none() && desktop.is_idle())
+                .is_some_and(|desktop| desktop.onboarding.is_none() && desktop.is_idle())
             && self.answer_setup.is_none()
             && self.chatgpt_settings.is_none()
             && self.grok_build_settings.is_none()

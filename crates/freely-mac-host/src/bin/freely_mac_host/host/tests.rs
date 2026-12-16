@@ -1,6 +1,11 @@
 //! Exercise the real host dispatch and bounded control queues without
 //! opening a GPUI window, enabling global hotkeys or starting capture.
 
+#[cfg(feature = "desktop-release")]
+mod placement;
+#[cfg(feature = "desktop-release")]
+mod visibility;
+
 use super::panel::preparation_snapshot;
 use super::test_support::fixture_host;
 use super::*;
@@ -49,7 +54,7 @@ fn show_reports_an_unreadable_settings_lock_instead_of_polling_forever() {
     assert!(host.shutdown_complete().is_err());
 }
 
-fn visible_panel(host: &mut Host) -> (u32, mpsc::Receiver<PanelCommand>) {
+pub(super) fn visible_panel(host: &mut Host) -> (u32, mpsc::Receiver<PanelCommand>) {
     let (process, commands) = Helper::fixture();
     let pid = process.pid();
     assert!(host.show(true));
@@ -61,6 +66,60 @@ fn visible_panel(host: &mut Host) -> (u32, mpsc::Receiver<PanelCommand>) {
         },
     );
     (pid, commands)
+}
+
+#[cfg(feature = "desktop-release")]
+#[test]
+fn normal_hide_keeps_the_panel_and_meeting_alive() {
+    let (mut host, _directory) = fixture_host();
+    let (pid, panel) = visible_panel(&mut host);
+    let (process, _session) = Helper::fixture();
+    let session_pid = process.pid();
+    host.session = Some(Session::new(process, PendingStart::default()));
+    for action in [ShellAction::Hide, ShellAction::Toggle] {
+        host.action(action);
+        host.reconcile().unwrap();
+        assert!(
+            !host.panel.as_ref().unwrap().is_closing(),
+            "Hide retired GPUI"
+        );
+        let revision = host.revision;
+        host.panel_event(
+            pid,
+            PanelEvent::Hidden {
+                revision,
+                snapshot: PanelSnapshot {
+                    draft: "work in progress".into(),
+                    ..Default::default()
+                },
+                completed_compact_drag: None,
+                completed_expanded_drag: None,
+            },
+        );
+        assert!(!host.status().visible);
+        assert_eq!(host.status().draft_utf16_len, 16);
+        assert_eq!(host.status().panel_pid, Some(pid));
+        assert_eq!(host.status().session_pid, Some(session_pid));
+        assert!(host.panel.as_ref().unwrap().deadline().is_none());
+        panel.try_iter().for_each(drop);
+        host.action(ShellAction::Toggle);
+        host.reconcile().unwrap();
+        assert!(panel.try_iter().any(|command| matches!(command, PanelCommand::Show(launch) if launch.revision == revision + 1)));
+        host.panel_event(pid, PanelEvent::Shown { revision });
+        assert!(
+            !host.status().visible,
+            "a stale acknowledgment must not restore the panel"
+        );
+        host.panel_event(
+            pid,
+            PanelEvent::Shown {
+                revision: revision + 1,
+            },
+        );
+        assert!(host.status().visible);
+        assert_eq!(host.status().panel_pid, Some(pid));
+        assert_eq!(host.status().session_pid, Some(session_pid));
+    }
 }
 
 #[test]
@@ -75,7 +134,10 @@ fn display_share_acknowledges_panel_exit_and_requires_an_explicit_show() {
         .unwrap();
     host.event(Event::Request(Request::BeginDisplayShare, server))
         .unwrap();
-    assert!(matches!(commands.try_recv(), Ok(PanelCommand::Hide { .. })));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PanelCommand::Shutdown { .. })
+    ));
     assert!(!host.status().display_share.ready);
     assert_eq!(host.share_replies.len(), 1);
 
@@ -136,9 +198,8 @@ fn acknowledge_hide(host: &mut Host, pid: u32, panel: mpsc::Receiver<PanelComman
     assert!(host.status().hidden_idle.is_none());
     assert!(host.status().visible);
     host.panel_event(pid, hidden(revision));
-    assert!(host.status().hidden_idle.is_none());
     assert!(!host.status().visible);
-    host.event(Event::Drained(Role::Panel, pid)).unwrap();
+    assert_eq!(host.status().panel_pid, Some(pid));
     host.reconcile().unwrap();
     revision
 }
@@ -195,12 +256,15 @@ fn failed_meeting_keeps_only_the_pending_transcription_only_choice() {
 fn closing_panel_receives_rejections_for_uncommitted_connection_changes() {
     let (mut host, _directory) = fixture_host();
     let (pid, commands) = visible_panel(&mut host);
-    host.hide();
+    host.retire_panel();
     host.panel_event(pid, PanelEvent::SetApiAnswerSettings(None));
     host.panel_event(pid, PanelEvent::SetCloudSpeechSettings(None));
     host.panel_event(pid, PanelEvent::SetLocalAnswerSettings(None));
     host.reconcile().unwrap();
-    assert!(matches!(commands.try_recv(), Ok(PanelCommand::Hide { .. })));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PanelCommand::Shutdown { .. })
+    ));
     let mut api = false;
     let mut cloud = false;
     let mut local = false;
@@ -223,17 +287,215 @@ fn closing_panel_receives_rejections_for_uncommitted_connection_changes() {
 }
 
 #[test]
+fn only_a_visible_current_speech_editor_can_publish_or_disconnect() {
+    use freely_mac_host::protocol::CloudSpeechSettingsRequest;
+    use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+
+    let (mut host, _directory) = fixture_host();
+    let (pid, _commands) = visible_panel(&mut host);
+    let selected = CloudSpeechSettings::new(
+        CloudSpeechProvider::Deepgram,
+        CloudSpeechRegion::Global,
+        "nova-3".into(),
+    );
+    let request = CloudSpeechSettingsRequest {
+        expected: None,
+        proposed: Some(selected.clone()),
+        verified_language: Some("en".into()),
+    };
+    let event = PanelEvent::PublishCloudSpeech(Box::new(request));
+    let frame = serde_json::to_vec(&event).unwrap();
+    host.panel_event(pid, serde_json::from_slice(&frame).unwrap());
+    let receipt = |host: &mut Host| {
+        host.panel
+            .as_mut()
+            .unwrap()
+            .replies
+            .cloud_speech
+            .take()
+            .unwrap()
+    };
+    assert_eq!(receipt(&mut host).unwrap().saved, Some(selected.clone()));
+
+    host.panel_event(pid, PanelEvent::SetCloudSpeechSettings(None));
+    assert!(matches!(
+        receipt(&mut host),
+        Err(ApiAnswerSettingsFailure::Rejected(_))
+    ));
+    host.action(ShellAction::Hide);
+    host.panel_event(
+        pid,
+        PanelEvent::PublishCloudSpeech(Box::new(CloudSpeechSettingsRequest {
+            expected: Some(selected.clone()),
+            proposed: None,
+            verified_language: None,
+        })),
+    );
+    assert!(matches!(
+        receipt(&mut host),
+        Err(ApiAnswerSettingsFailure::Rejected(_))
+    ));
+    assert_eq!(
+        host.desktop_settings
+            .as_ref()
+            .unwrap()
+            .read_existing()
+            .unwrap()
+            .cloud_speech,
+        Some(selected)
+    );
+}
+
+#[test]
+fn confirmed_speech_reconnection_clears_the_host_refusal_for_recreated_panels() {
+    use freely_mac_host::protocol::CloudSpeechSettingsRequest;
+    use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+    let route = || {
+        CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::Global,
+            "nova-3".into(),
+        )
+    };
+    for stale in [true, false] {
+        let (mut host, _directory) = fixture_host();
+        let (pid, _commands) = visible_panel(&mut host);
+        let store = host.desktop_settings.as_ref().unwrap();
+        let mut current = store.read_existing().unwrap();
+        current.cloud_speech = Some(route());
+        store.open_writer().unwrap().save(&current).unwrap();
+        host.session_snapshot = SessionSnapshot {
+            status: SessionStatus::Stopped,
+            rejected_speech_route: Some([1; 32]),
+            error: Some("Speech credentials missing".into()),
+            ..Default::default()
+        };
+        host.session_changed = false;
+        host.panel_event(
+            pid,
+            PanelEvent::PublishCloudSpeech(Box::new(CloudSpeechSettingsRequest {
+                expected: if stale {
+                    Some(route())
+                } else {
+                    current.cloud_speech
+                },
+                proposed: Some(route()),
+                verified_language: Some(current.preferences.audio.speech_language),
+            })),
+        );
+        assert_eq!(host.session_snapshot.rejected_speech_route.is_some(), stale);
+        assert_eq!(host.session_snapshot.error.is_some(), stale);
+        assert_eq!(host.session_changed, !stale);
+    }
+}
+
+#[test]
+fn speech_rejection_survives_terminal_cleanup_and_session_exit() {
+    let (mut host, _directory) = fixture_host();
+    let (process, _commands) = Helper::fixture();
+    let pid = process.pid();
+    host.session = Some(Session::new(process, PendingStart::default()));
+    host.reconcile().unwrap();
+    let stopped = |rejected_speech_route| {
+        SessionEvent::Snapshot(Box::new(SessionSnapshot {
+            status: SessionStatus::Stopped,
+            rejected_speech_route,
+            ..Default::default()
+        }))
+    };
+    host.session_event(pid + 1, stopped(Some([2; 32])));
+    assert!(host.session_snapshot.rejected_speech_route.is_none());
+    host.session_event(pid, stopped(Some([1; 32])));
+    host.session_event(pid, stopped(None));
+    host.event(Event::Drained(Role::Session, pid)).unwrap();
+    host.reconcile().unwrap();
+    assert!(host.session.is_none());
+    assert_eq!(host.session_snapshot.rejected_speech_route, Some([1; 32]));
+    assert!(!host.session_snapshot.answer_access_denied);
+}
+
+#[test]
+fn only_the_owned_sessions_latest_access_result_survives_the_stop_snapshot() {
+    for recovered in [false, true] {
+        let (mut host, _directory) = fixture_host();
+        let (process, _commands) = Helper::fixture();
+        let pid = process.pid();
+        host.session = Some(Session::new(process, PendingStart::default()));
+        host.reconcile().unwrap();
+        let snapshot = |status, answer_access_denied| {
+            SessionEvent::Snapshot(Box::new(SessionSnapshot {
+                status,
+                answer_access_denied,
+                ..Default::default()
+            }))
+        };
+        host.session_event(pid, snapshot(SessionStatus::Running, true));
+        host.session_event(pid + 1, snapshot(SessionStatus::Running, false));
+        assert!(host.session_snapshot.answer_access_denied);
+        if recovered {
+            host.session_event(pid, snapshot(SessionStatus::Running, false));
+        }
+        host.end();
+        host.session_event(pid, snapshot(SessionStatus::Stopped, false));
+        host.event(Event::Drained(Role::Session, pid)).unwrap();
+        host.reconcile().unwrap();
+        assert!(host.session.is_none());
+        assert_eq!(host.session_snapshot.answer_access_denied, !recovered);
+        assert!(host.session_snapshot.answer.is_empty());
+    }
+}
+
+#[test]
+fn old_answer_edits_cannot_displace_a_newer_connection() {
+    let (mut host, _directory) = fixture_host();
+    let (pid, _commands) = visible_panel(&mut host);
+    let store = host.desktop_settings.as_ref().unwrap();
+    let mut current = store.read_existing().unwrap();
+    current
+        .select_api_answer(Some(ApiAnswerSettings::new(
+            ApiAnswerProvider::Gemini,
+            "current".into(),
+        )))
+        .unwrap();
+    store.open_writer().unwrap().save(&current).unwrap();
+    for event in [
+        PanelEvent::SetApiAnswerSettings(None),
+        PanelEvent::PublishApiAnswer {
+            expected: Box::default(),
+            selection: freely_mac_host::protocol::ApiAnswerSelection::Replace(None),
+        },
+    ] {
+        host.panel_event(pid, event);
+        assert_eq!(
+            host.desktop_settings
+                .as_ref()
+                .unwrap()
+                .read_existing()
+                .unwrap()
+                .api_answer,
+            current.api_answer
+        );
+    }
+    assert!(host.connection_settings_unconfirmed);
+}
+
+#[test]
 fn hiding_preserves_committed_credentials_even_with_a_full_queue() {
     let (mut host, _directory) = fixture_host();
     let (pid, commands) = visible_panel(&mut host);
     let selected = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "fixture".into());
     host.panel_event(
         pid,
-        PanelEvent::SetApiAnswerSettings(Some(selected.clone())),
+        PanelEvent::PublishApiAnswer {
+            expected: Box::default(),
+            selection: freely_mac_host::protocol::ApiAnswerSelection::Replace(Some(
+                selected.clone(),
+            )),
+        },
     );
     let panel = host.panel.as_ref().unwrap();
     while panel.process.try_send(PanelCommand::FocusQuestion) == Delivery::Queued {}
-    host.hide();
+    host.retire_panel();
     // A request that raced Hide must never replace the committed receipt.
     host.panel_event(pid, PanelEvent::SetApiAnswerSettings(None));
     host.reconcile().unwrap();
@@ -242,7 +504,10 @@ fn hiding_preserves_committed_credentials_even_with_a_full_queue() {
         .all(|command| matches!(command, PanelCommand::FocusQuestion)));
 
     host.reconcile().unwrap();
-    assert!(matches!(commands.try_recv(), Ok(PanelCommand::Hide { .. })));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PanelCommand::Shutdown { .. })
+    ));
     let Ok(PanelCommand::ApiAnswerSettingsResult(Ok(update))) = commands.try_recv() else {
         panic!("missing credential receipt");
     };

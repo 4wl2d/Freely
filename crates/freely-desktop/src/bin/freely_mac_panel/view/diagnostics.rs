@@ -56,7 +56,11 @@ impl PanelView {
                     session_id: session_id.clone(),
                 });
         }
-        (!preparation.submitting
+        // Diagnostics is always available in Settings. Keep the direct action
+        // for a failed start and builds without that Settings surface.
+        ((self.session.error.is_some()
+            || (preparation.is_preparing() && self.hint_shortcut.state.is_none()))
+            && !preparation.submitting
             && !self.plan_settings_open()
             && !self.custom_answers.open
             && !self.meeting_context.is_open()

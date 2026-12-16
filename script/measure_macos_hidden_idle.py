@@ -128,7 +128,8 @@ def verify_installed_payload(app, dmg, expected):
     inventory = bundle_inventory(app)
     with tempfile.TemporaryDirectory(prefix="freely-hidden-audit-") as location:
         mount = Path(location)
-        native("/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, dmg, timeout=60)
+        native("/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+               "-mountpoint", mount, dmg, timeout=60)
         try:
             require(inventory == bundle_inventory(mount / "Freely.app"),
                     "The installed app does not match the SHA-256-pinned disk image")
@@ -243,14 +244,11 @@ def proof(snapshot, previous_generation):
         return None
     acknowledged = result.get("acknowledged_monotonic_ns")
     require(type(acknowledged) is int and acknowledged > 0, "The host did not timestamp the clean Hide")
-    panel = snapshot.get("panel_exit") or {}
     session = snapshot.get("session_exit") or {}
     require(not snapshot["desired_visible"] and not snapshot["visible"]
-            and snapshot["panel_pid"] is None and snapshot["session_pid"] is None
+            and snapshot["panel_pid"] == result["panel_pid"] and snapshot["session_pid"] is None
             and not snapshot["display_share"]["active"] and not snapshot["display_share"]["reason"]
-            and snapshot["revision"] == result["hide_revision"] == panel.get("revision")
-            and panel.get("pid") == result["panel_pid"] and panel.get("code") == 0
-            and panel.get("acknowledged") is True and panel.get("forced") is False
+            and snapshot["revision"] == result["hide_revision"]
             and session.get("pid") == result["session_pid"] and session.get("code") == 0,
             "The hidden state has no matching clean End and Hide acknowledgment")
     return result
@@ -310,6 +308,7 @@ def measure(app, report):
             time.sleep(max(0, (target - clock_ns()) / 1_000_000_000))
             started = clock_ns() - anchor
             readings = observed()
+            require(acknowledged["panel_pid"] in readings, "The hidden panel left the process inventory")
             require(identity(readings) == identity(observed()), "Owned process inventory changed during a sample")
             completed = clock_ns() - anchor
             require(proof(status(host_pid), previous_generation) == acknowledged,

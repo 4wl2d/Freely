@@ -280,6 +280,34 @@ async fn anthropic_keeps_partial_text_when_eof_or_invalid_lifecycle_interrupts()
 }
 
 #[tokio::test]
+async fn anthropic_reconnects_with_a_new_api_key_after_rejection() {
+    let listener = crate::http::fixture::listen().await;
+    crate::http::fixture::assert_catalog_denial(
+        &listener,
+        "/v1/models",
+        provider(&listener, Some(KEY)).models(),
+    )
+    .await;
+    let vault = Arc::new(InMemoryCredentialStore::default());
+    let provider = AnthropicMessagesProvider::with_test_origin(
+        vault.clone(),
+        AnthropicConfiguration::new(MODEL),
+        Arc::default(),
+        &format!("http://{}", listener.local_addr().unwrap()),
+    );
+    crate::http::fixture::verify_reconnection(
+        &listener,
+        &provider,
+        &vault,
+        "/v1/messages",
+        "authorization",
+        AnthropicError::Unauthorized { status: 401 }.into(),
+        [prefix(), suffix()].concat().as_bytes(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn anthropic_reports_http_failures_without_retrying_generation() {
     within(async {
         let (listener, provider) = setup().await;

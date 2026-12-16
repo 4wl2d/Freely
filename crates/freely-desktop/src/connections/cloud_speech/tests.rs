@@ -4,8 +4,97 @@ use super::*;
 use freely_cloud_stt::aws_transcribe;
 use freely_llm::InMemoryCredentialStore;
 use freely_storage::{
-    AzureSpeechRegion, CloudSpeechRegion, GoogleCloudSpeechRegion, YandexSpeechKitRegion,
+    AwsTranscribeRegion, AzureSpeechRegion, CloudSpeechRegion, CompatibleSpeechAuthentication,
+    CompatibleSpeechEndpoint, GoogleCloudSpeechRegion, YandexSpeechKitRegion,
 };
+
+fn fixture_route(provider: CloudSpeechProvider) -> CloudSpeechSettings {
+    let model = suggested_model(provider).to_owned();
+    match provider {
+        CloudSpeechProvider::AwsTranscribe => {
+            CloudSpeechSettings::new_aws(AwsTranscribeRegion::EuropeCentral1, "en-US".into(), model)
+        }
+        CloudSpeechProvider::GoogleCloudSpeech => CloudSpeechSettings::new_google(
+            GoogleCloudSpeechRegion::Eu,
+            "fixture-project".into(),
+            "en-US".into(),
+            model,
+        ),
+        CloudSpeechProvider::YandexSpeechKit => {
+            CloudSpeechSettings::new_yandex(YandexSpeechKitRegion::Russia, "ru-RU".into(), model)
+        }
+        CloudSpeechProvider::AzureFast => {
+            CloudSpeechSettings::new_azure_fast(AzureSpeechRegion::EastUs, "en-US".into())
+        }
+        CloudSpeechProvider::OpenAiCompatibleTranscription => {
+            let endpoint = CompatibleSpeechEndpoint::new(
+                "http://127.0.0.1:8080/Team/audio/transcriptions",
+                CompatibleSpeechAuthentication::ApiKey,
+            )
+            .unwrap();
+            CloudSpeechSettings::new_openai_compatible(endpoint, "fixture-model".into())
+        }
+        _ => CloudSpeechSettings::new(provider, CloudSpeechRegion::Global, model),
+    }
+}
+
+#[test]
+fn every_speech_route_can_reject_a_missing_or_invalid_key_and_reopen_after_rotation() {
+    for provider in CloudSpeechProvider::catalog() {
+        let saved = fixture_route(provider);
+        let replacement = fixture_route(provider);
+        assert!(saved.valid() && replacement.valid(), "{provider:?}");
+        assert!(can_reuse_credential(&saved, &replacement));
+        assert!(!same_credential(&saved, &replacement));
+        assert!(rechecks_saved_route(&saved, &replacement, false));
+        assert!(!rechecks_saved_route(&saved, &replacement, true));
+        let mut edited = replacement.clone();
+        edited.model.push_str("-other");
+        assert!(!rechecks_saved_route(&saved, &edited, false));
+        for region in provider.regions().iter().filter(|&&r| r != saved.region) {
+            let other_region = CloudSpeechSettings {
+                region: *region,
+                ..replacement.clone()
+            };
+            assert!(!can_reuse_credential(&saved, &other_region), "{provider:?}");
+        }
+        for other in CloudSpeechProvider::catalog().filter(|&other| other != provider) {
+            assert!(!can_reuse_credential(&saved, &fixture_route(other)));
+        }
+        let vault = InMemoryCredentialStore::new(Some("invalid\ncredential".into()));
+        assert!(
+            matches!(
+                open_route(&saved, "en", &vault),
+                Err(CloudSpeechError::Authentication)
+            ),
+            "{provider:?}"
+        );
+        let keys = if provider == CloudSpeechProvider::AwsTranscribe {
+            [
+                r#"{"accessKeyId":"EXAMPLE","secretAccessKey":"fixture-secret"}"#,
+                r#"{"AccessKeyId":"EXAMPLE2","SecretAccessKey":"fixture-secret","SessionToken":"fixture-sts"}"#,
+            ]
+        } else {
+            ["fixture-original", "fixture-replacement"]
+        };
+        for (settings, key) in [(&saved, keys[0]), (&replacement, keys[1])] {
+            vault.delete().unwrap();
+            assert!(
+                matches!(
+                    open_route(settings, "en", &vault),
+                    Err(CloudSpeechError::Authentication)
+                ),
+                "{provider:?}"
+            );
+            vault.save(key).unwrap();
+            let configured = open_route(settings, "en", &vault).unwrap();
+            let recipient = configured.recipient();
+            assert_eq!(recipient.provider, provider.label());
+            assert_eq!(recipient.model_id, settings.model);
+            assert!(!recipient.endpoint.contains(key));
+        }
+    }
+}
 
 #[test]
 fn regional_disclosure_matches_the_meeting_recipient() {

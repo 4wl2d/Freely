@@ -88,6 +88,8 @@ fn clears_owned_files_without_parsing_settings_and_preserves_other_data() {
         "display-share-control-v1",
         WINDOWS_PANEL_POSITION_FILE,
         WINDOWS_PANEL_POSITION_STAGING,
+        WINDOWS_EXPANDED_POSITION_FILE,
+        WINDOWS_EXPANDED_POSITION_STAGING,
         ".display-share-36d93a35-0789-4ce7-aeae-655dd68b6ec6",
         ".display-share-control-v1-0123456789abcdef0123456789abcdef.tmp",
     ];

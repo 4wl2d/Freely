@@ -192,6 +192,11 @@ impl ChatGptSignedInAccount {
         self.expires_at.saturating_duration_since(Instant::now())
     }
 
+    /// Whether this grant permits a refresh without another browser sign-in.
+    pub fn can_refresh(&self) -> bool {
+        self.refresh_token.is_some() && self.scopes.contains("offline_access")
+    }
+
     pub fn plan_use_approved(&self) -> bool {
         self.approval.is_some() && self.check_grant().is_ok()
     }
@@ -273,6 +278,14 @@ impl ChatGptSubscriptionClient {
         )
         .await?;
         if response.status != StatusCode::OK {
+            if matches!(
+                response.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                // The service rejected this account. A previous catalog must
+                // no longer admit requests, even through an existing provider.
+                approval.record_models(&[])?;
+            }
             return Err(ChatGptAuthError::CatalogRejected {
                 status: response.status.as_u16(),
             });

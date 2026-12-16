@@ -1,8 +1,8 @@
 use super::*;
-use freely_mac_host::protocol::MeetingContextSettings;
+use freely_mac_host::protocol::{CloudSpeechSettingsRequest, MeetingContextSettings};
 use freely_storage::{
-    CloudSpeechProvider, CloudSpeechRegion, DesktopSettings, MeetingContextPreset,
-    PreferencesError, SystemAudioScope,
+    CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings, DesktopSettings,
+    MeetingContextPreset, PreferencesError, SystemAudioScope,
 };
 
 #[test]
@@ -36,7 +36,7 @@ fn saving_next_whisper_language_compares_the_exact_engine_and_raw_locale() {
     assert_eq!(store.read_existing().unwrap(), settings);
     let next = meeting_preparation(&store.read_existing().unwrap());
     assert_eq!(next.speech_language.as_deref(), Some("ru"));
-    save_meeting_preparation(&store, next, None, false).unwrap();
+    save_meeting_preparation(&store, next, None, false, None).unwrap();
     assert_eq!(
         store
             .read_existing()
@@ -92,12 +92,46 @@ fn saving_answer_language_preserves_other_languages_and_the_answer_connection() 
     let mut preparation = meeting_preparation(&settings);
     preparation.interface_language = MeetingLanguage::English;
     preparation.speech_language = Some("ru".into());
-    save_meeting_preparation(&store, preparation, None, false).unwrap();
+    let reviewed = AnswerRouteSelection::from_settings(&settings);
+    save_meeting_preparation(&store, preparation, None, false, Some(&reviewed)).unwrap();
     let started = store.read_existing().unwrap();
     assert_eq!(started.interface_language, InterfaceLanguage::English);
     assert_eq!(started.preferences.audio.speech_language, "ru");
     assert_eq!(started.preferences.ai.answer_language, "Russian");
     assert_eq!(started.api_answer.as_ref().unwrap().model, "fixture");
+}
+
+#[test]
+fn meeting_start_rejects_unreviewed_replacement_credentials_before_saving() {
+    let (_directory, store) = fixture_store();
+    let mut current = store.read_existing().unwrap();
+    current.preferences.audio.microphone_enabled = true;
+    current.api_answer = Some(ApiAnswerSettings::new(
+        ApiAnswerProvider::OpenAi,
+        "same-model".into(),
+    ));
+    let reviewed = AnswerRouteSelection::from_settings(&current);
+    // Same provider and model, but a different credential was committed by
+    // another settings owner while the user was reviewing the meeting.
+    current.api_answer = Some(ApiAnswerSettings::new(
+        ApiAnswerProvider::OpenAi,
+        "same-model".into(),
+    ));
+    store.open_writer().unwrap().save(&current).unwrap();
+    let choices = meeting_preparation(&current);
+    for old in [Some(&reviewed), None] {
+        assert_eq!(
+            save_meeting_preparation(&store, choices.clone(), None, false, old),
+            Err(PreferencesError::AnswerSelectionChanged)
+        );
+        assert_eq!(store.read_existing().unwrap(), current);
+    }
+    let transcript = save_meeting_preparation(&store, choices, None, true, None).unwrap();
+    assert!(transcript.plan.is_none());
+    assert_eq!(
+        store.read_existing().unwrap().api_answer,
+        current.api_answer
+    );
 }
 
 #[test]
@@ -182,13 +216,15 @@ fn plan_scope_pins_the_bytes_committed_by_meeting_start() {
         microphone: MeetingMicrophone::SystemDefault,
         system_audio: MeetingSystemAudio::Off,
     };
-    let transcript = save_meeting_preparation(&store, choices.clone(), None, true).unwrap();
+    let transcript = save_meeting_preparation(&store, choices.clone(), None, true, None).unwrap();
     assert!(transcript.plan.is_none());
     assert_eq!(
         store.read_existing().unwrap().chatgpt_answer,
         settings.chatgpt_answer
     );
-    let committed = save_meeting_preparation(&store, choices, None, false).unwrap();
+    let reviewed = AnswerRouteSelection::from_settings(&settings);
+    let committed =
+        save_meeting_preparation(&store, choices, None, false, Some(&reviewed)).unwrap();
     let (current, revision) = store.read_with_revision().unwrap();
     let scope = committed.plan.unwrap();
     assert_eq!(scope.revision, committed.settings_revision);
@@ -196,6 +232,72 @@ fn plan_scope_pins_the_bytes_committed_by_meeting_start() {
     assert!(scope.matches_settings(&current, revision));
     assert!(!scope.matches_settings(&current, previous));
     assert_eq!(current.interface_language, InterfaceLanguage::Russian);
+}
+
+#[test]
+fn a_late_cloud_speech_probe_cannot_replace_a_newer_key() {
+    let (_directory, store) = fixture_store();
+    let deepgram = || {
+        CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::EuropeanUnion,
+            "nova-3".into(),
+        )
+    };
+    let mut current = store.read_existing().unwrap();
+    let pending = CloudSpeechSettingsRequest {
+        expected: current.cloud_speech.clone(),
+        proposed: Some(deepgram()),
+        verified_language: Some(current.preferences.audio.speech_language.clone()),
+    };
+    current.cloud_speech = Some(deepgram());
+    store.open_writer().unwrap().save(&current).unwrap();
+    assert_eq!(
+        save_cloud_speech(&store, pending),
+        Err(ApiAnswerSettingsFailure::SelectionChanged)
+    );
+    let disconnect = CloudSpeechSettingsRequest {
+        expected: current.cloud_speech.replace(deepgram()),
+        proposed: None,
+        verified_language: None,
+    };
+    store.open_writer().unwrap().save(&current).unwrap();
+    assert_eq!(
+        save_cloud_speech(&store, disconnect),
+        Err(ApiAnswerSettingsFailure::SelectionChanged)
+    );
+    assert_eq!(store.read_existing().unwrap(), current);
+}
+
+#[test]
+fn speech_verification_binds_only_the_language_used_by_the_probe() {
+    let (_directory, store) = fixture_store();
+    let mut current = store.read_existing().unwrap();
+    let mut request = CloudSpeechSettingsRequest {
+        expected: None,
+        proposed: Some(CloudSpeechSettings::new(
+            CloudSpeechProvider::Deepgram,
+            CloudSpeechRegion::Global,
+            "nova-3".into(),
+        )),
+        verified_language: Some("en".into()),
+    };
+    current.preferences.audio.speech_language = "ru".into();
+    current.interface_language = InterfaceLanguage::Russian;
+    store.open_writer().unwrap().save(&current).unwrap();
+    assert_eq!(
+        save_cloud_speech(&store, request.clone()),
+        Err(ApiAnswerSettingsFailure::SelectionChanged)
+    );
+    request.proposed = Some(CloudSpeechSettings::new_azure_fast(
+        freely_storage::AzureSpeechRegion::EastUs,
+        "en-US".into(),
+    ));
+    request.verified_language = Some("en-US".into());
+    current.cloud_speech = request.proposed.clone();
+    let updated = save_cloud_speech(&store, request).unwrap();
+    assert_eq!(updated.saved, current.cloud_speech);
+    assert_eq!(store.read_existing().unwrap(), current);
 }
 
 #[test]
@@ -207,7 +309,15 @@ fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
         "exact-model".into(),
     );
     let stale = CloudSpeechSettings::new(cloud.provider, cloud.region, cloud.model.clone());
-    save_cloud_speech(&store, Some(cloud.clone())).unwrap();
+    save_cloud_speech(
+        &store,
+        CloudSpeechSettingsRequest {
+            expected: None,
+            proposed: Some(cloud.clone()),
+            verified_language: Some("en".into()),
+        },
+    )
+    .unwrap();
     let prepare = MeetingPreparation {
         onboarding_completed: true,
         interface_language: MeetingLanguage::English,
@@ -219,17 +329,18 @@ fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
     };
     for unconfirmed in [None, Some(stale)] {
         assert_eq!(
-            save_meeting_preparation(&store, prepare.clone(), unconfirmed, true),
+            save_meeting_preparation(&store, prepare.clone(), unconfirmed, true, None),
             Err(PreferencesError::CloudSpeechConsentRequired)
         );
     }
     assert_eq!(
-        save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone()), false),
+        save_meeting_preparation(&store, prepare.clone(), Some(cloud.clone()), false, None),
         Err(PreferencesError::CloudSpeechConsentRequired)
     );
     let mut approved = prepare.clone();
     approved.speech_language = Some("en".into());
-    let committed = save_meeting_preparation(&store, approved, Some(cloud.clone()), true).unwrap();
+    let committed =
+        save_meeting_preparation(&store, approved, Some(cloud.clone()), true, None).unwrap();
     assert_eq!(
         store.read_with_revision().unwrap().1,
         Some(committed.settings_revision)
@@ -244,9 +355,17 @@ fn a_mac_meeting_requires_fresh_consent_for_the_saved_speech_connection() {
         grant.audio.application_bundle_id.as_deref(),
         Some("org.example.Meeting")
     );
-    save_cloud_speech(&store, None).unwrap();
+    save_cloud_speech(
+        &store,
+        CloudSpeechSettingsRequest {
+            expected: Some(cloud),
+            proposed: None,
+            verified_language: None,
+        },
+    )
+    .unwrap();
     assert_eq!(
-        save_meeting_preparation(&store, prepare, None, false)
+        save_meeting_preparation(&store, prepare, None, false, None)
             .unwrap()
             .speech,
         None

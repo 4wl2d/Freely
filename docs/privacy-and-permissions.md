@@ -10,6 +10,10 @@ On Windows, locking or disconnecting the session pauses capture. Returning to an
 
 Freely begins capture when you choose **Start meeting**. The microphone and application-audio selections are independent. Choose **All system audio** explicitly to widen capture. Selecting a browser for audio covers the application and may include other tabs. Losing the selected application stops that source. macOS uses its native microphone and screen or system-audio permissions. Windows uses native microphone and app-audio capture and the Windows Graphics Capture picker for eligible screen sources.
 
+On Mac, **Hide** and **Control+Option+Space** keep meeting audio and any approved cloud transcription running. Hiding the panel clears its screen-context approval. Use **Pause**, **Stop sending audio** or **End meeting** when you need capture or transmission to stop. A separately shared Presentation has its own controls. Before a broadcast, use the full-display procedure below.
+
+If the call is audible but no words appear, expand the panel and check the selected source. In **System Settings → Privacy & Security**, check **Microphone** or **Screen & System Audio Recording** for Freely. Retry an unavailable source or pause and resume the source after granting access. A quiet input alone cannot identify a refused permission.
+
 On macOS, system sleep, display sleep, switching away from the login session and a reported screen lock pause capture and revoke screen context and Presentation. After all reported interruptions clear, choose **Resume**. Unlocking alone never restarts capture. The lock-only signals use undocumented distributed notifications, so delivery still needs [signed-client verification](freely-1.0.0-release.md#verify-macos-capture-interruptions). If an unlock signal is missed, end the meeting and start a new one. [AppKit workspace notifications](https://developer.apple.com/documentation/appkit/nsworkspace?language=objc)
 
 | Data | Destination and controls |
@@ -29,6 +33,8 @@ or an unconfirmed teardown can leave a workspace behind. The Desktop data-remova
 command clears these workspaces while Freely is stopped.
 
 Provider checks explain what they send. A completed-chunk speech check needs approval before sending a synthetic audio sample. Choosing an answer provider does not approve cloud speech or screen context. [Migration and native acceptance checks](freely-1.0.0-parity.md)
+
+See [connection checks](connection-checks.md) for each credential type, test request and recovery path.
 
 ## Before sharing a display
 

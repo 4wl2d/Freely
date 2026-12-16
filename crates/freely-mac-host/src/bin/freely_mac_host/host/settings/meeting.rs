@@ -3,7 +3,8 @@
 
 use freely_mac_host::plan_owner::Scope as PlanScope;
 use freely_mac_host::protocol::{
-    CloudSpeechStart, MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingSystemAudio,
+    AnswerRouteSelection, CloudSpeechStart, MeetingLanguage, MeetingMicrophone, MeetingPreparation,
+    MeetingSystemAudio,
 };
 use freely_storage::{
     CloudSpeechSettings, DesktopSettings, DesktopSettingsStore, InterfaceLanguage,
@@ -55,11 +56,20 @@ pub(in crate::host) fn save_meeting_preparation(
     preparation: MeetingPreparation,
     confirmed_speech: Option<CloudSpeechSettings>,
     transcription_only: bool,
+    reviewed_answer: Option<&AnswerRouteSelection>,
 ) -> Result<CommittedMeetingPreparation, PreferencesError> {
     let mut writer = store.open_writer()?;
     let mut settings = store.read_existing()?;
     if settings.cloud_speech != confirmed_speech {
         return Err(PreferencesError::CloudSpeechConsentRequired);
+    }
+    // A settings write can land after the panel rendered, including while a
+    // cloud speech consent sheet is visible. Never substitute a new recipient.
+    if !transcription_only {
+        let current = AnswerRouteSelection::from_settings(&settings);
+        if current.has_answer_provider().then_some(&current) != reviewed_answer {
+            return Err(PreferencesError::AnswerSelectionChanged);
+        }
     }
     let audio = &mut settings.preferences.audio;
     if confirmed_speech.is_some() {
@@ -102,7 +112,6 @@ pub(in crate::host) fn save_meeting_preparation(
         MeetingLanguage::English => InterfaceLanguage::English,
         MeetingLanguage::Russian => InterfaceLanguage::Russian,
     };
-    settings.preferences.onboarding_completed = true;
     writer.save(&settings)?;
     // Pin every route and the selected profile to the document committed
     // under this writer, before another settings owner can replace it.
@@ -131,4 +140,22 @@ pub(in crate::host) fn save_meeting_preparation(
         speech,
         plan,
     })
+}
+
+/// Start pins a revision for the session helper. Only advance the durable
+/// first-run flag after that helper has opened a capture source. Merge into
+/// the latest document so any intervening placement or profile edit survives.
+pub(in crate::host) fn confirm_first_capture(
+    store: &DesktopSettingsStore,
+) -> Result<(), PreferencesError> {
+    if store.read_existing()?.preferences.onboarding_completed {
+        return Ok(());
+    }
+    let mut writer = store.open_writer()?;
+    let (mut settings, revision) = store.read_with_revision()?;
+    if revision.is_some() && !settings.preferences.onboarding_completed {
+        settings.preferences.onboarding_completed = true;
+        writer.save(&settings)?;
+    }
+    Ok(())
 }

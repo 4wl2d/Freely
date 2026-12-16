@@ -42,6 +42,66 @@ use tokio::time::Instant;
 
 const END_GRACE: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reconnect {
+    Speech,
+    Answers,
+}
+
+/// The child can reject a saved connection before capture. A worker launch or
+/// transport failure alone says nothing about the saved credential.
+pub(super) fn reconnect_required(error: &anyhow::Error) -> Option<Reconnect> {
+    use freely_stt::CloudSpeechError;
+    use grok::GrokStartFailure;
+    use observation::PreparationFailure;
+
+    if error.downcast_ref::<CloudSpeechError>() == Some(&CloudSpeechError::Authentication) {
+        return Some(Reconnect::Speech);
+    }
+    match error.downcast_ref::<PreparationFailure>()? {
+        PreparationFailure::CloudSpeech(CloudSpeechError::Authentication) => {
+            Some(Reconnect::Speech)
+        }
+        PreparationFailure::GrokBuild(
+            GrokStartFailure::SignInRequired
+            | GrokStartFailure::NotInstalled
+            | GrokStartFailure::ModelUnavailable,
+        ) => Some(Reconnect::Answers),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reconnect_requires_a_typed_preparation_error() {
+    use freely_stt::CloudSpeechError;
+    use grok::GrokStartFailure;
+    use observation::PreparationFailure;
+
+    assert_eq!(
+        reconnect_required(&CloudSpeechError::Authentication.into()),
+        Some(Reconnect::Speech)
+    );
+    for (failure, expected) in [
+        (
+            PreparationFailure::CloudSpeech(CloudSpeechError::Authentication),
+            Some(Reconnect::Speech),
+        ),
+        (
+            PreparationFailure::GrokBuild(GrokStartFailure::SignInRequired),
+            Some(Reconnect::Answers),
+        ),
+        (
+            PreparationFailure::GrokBuild(GrokStartFailure::Unavailable),
+            None,
+        ),
+        (PreparationFailure::SettingsChanged, None),
+        (PreparationFailure::AnswerConnection, None),
+    ] {
+        assert_eq!(reconnect_required(&failure.into()), expected);
+    }
+}
+
 pub(super) struct Meeting {
     backend: MeetingBackend,
     pub(super) screen: Arc<WindowsScreenContext>,

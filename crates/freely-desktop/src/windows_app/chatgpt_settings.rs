@@ -27,6 +27,8 @@ pub(super) struct ChatGptSettings {
     selected: Option<ChatGptPlanAnswerSettings>,
     accounts: Vec<Uuid>,
     pending_registration: Option<PresentedRegistration>,
+    // Keep the exact target available for Disconnect if a vault cannot resume.
+    focused_account: Option<Uuid>,
     account: Option<DesktopChatGptAccount>,
     models: Vec<ChatGptModel>,
     page: usize,
@@ -55,6 +57,7 @@ impl Drop for Job {
 #[derive(Clone, Copy)]
 enum Operation {
     Working,
+    Saving,
     Browser,
 }
 
@@ -103,6 +106,7 @@ enum Notice {
     SignedIn,
     PlanApproved,
     PlanWithdrawn,
+    NoModels,
     Selected { cleanup_failed: bool },
     RemoteSignOut,
     LocalSignOut,
@@ -114,6 +118,11 @@ enum Failure {
     Settings,
     Credentials,
     SignInRequired,
+    ClientRejected,
+    SignOutPending,
+    InvalidIdentity,
+    AccessDenied,
+    ModelUnavailable,
     ApprovalRequired,
     PermissionMissing,
     PendingExists,
@@ -140,6 +149,7 @@ impl From<DesktopChatGptPlanError> for Failure {
             Error::SignInRequired
             | Error::SelectionMissing
             | Error::Stored(State::ReauthorizationRequired) => Self::SignInRequired,
+            Error::Stored(State::SignOutPending) => Self::SignOutPending,
             Error::Vault(_) | Error::Stored(_) => Self::Credentials,
             Error::PendingExists => Self::PendingExists,
             Error::PendingMissing => Self::PendingMissing,
@@ -149,20 +159,129 @@ impl From<DesktopChatGptPlanError> for Failure {
                 Auth::PlanApprovalRequired => Self::ApprovalRequired,
                 Auth::PlanPermissionMissing => Self::PermissionMissing,
                 Auth::SessionExpired | Auth::InvalidGrant => Self::SignInRequired,
+                Auth::InvalidIdentity => Self::InvalidIdentity,
+                Auth::ClientRejected => Self::ClientRejected,
                 Auth::Denied => Self::BrowserCancelled,
                 Auth::TimedOut => Self::TimedOut,
                 Auth::Connection => Self::Connection,
                 _ => Self::Unexpected,
             },
             Error::Provider(Plan::RateLimited { .. }) => Self::RateLimited,
-            Error::Provider(Plan::Network) => Self::Connection,
-            Error::Provider(Plan::ModelUnavailable) => Self::Verification,
+            Error::Provider(Plan::Network | Plan::Unavailable { .. } | Plan::TimedOut) => {
+                Self::Connection
+            }
+            Error::Provider(Plan::Unauthorized { .. }) => Self::AccessDenied,
+            Error::Provider(Plan::ModelUnavailable) => Self::ModelUnavailable,
             Error::Provider(_) => Self::Unexpected,
         }
     }
 }
 
 impl ChatGptSettings {
+    fn saving(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| matches!(job.mode, Operation::Saving))
+    }
+
+    /// Only a matching verification receipt can restore a rejected route.
+    /// Inspect and quota failures leave the previous decision alone.
+    fn selection_result(
+        &self,
+        checked_model: Option<&str>,
+        effect: &Result<Effect, Failure>,
+    ) -> Option<bool> {
+        let saved = self.selected.as_ref()?;
+        match effect {
+            Ok(Effect::Profile(account) | Effect::SignedIn(account))
+                if account.account_id == saved.account_id
+                    && !(account.plan_use_approved && account.plan_permission_granted) =>
+            {
+                Some(false)
+            }
+            Ok(Effect::Models(account, models))
+                if account.account_id == saved.account_id
+                    && !models.iter().any(|model| model.slug == saved.model_slug) =>
+            {
+                Some(false)
+            }
+            _ if self.focused_account != Some(saved.account_id) => None,
+            Ok(Effect::Selected { .. }) if checked_model == Some(saved.model_slug.as_str()) => {
+                Some(true)
+            }
+            Err(
+                Failure::SignInRequired
+                | Failure::ClientRejected
+                | Failure::SignOutPending
+                | Failure::PermissionMissing
+                | Failure::ApprovalRequired
+                | Failure::InvalidIdentity,
+            ) => Some(false),
+            Err(Failure::AccessDenied | Failure::ModelUnavailable)
+                if checked_model.is_none_or(|model| model == saved.model_slug) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    fn approved(&self, id: Uuid) -> bool {
+        self.account.as_ref().is_some_and(|account| {
+            account.account_id == id && account.plan_permission_granted && account.plan_use_approved
+        })
+    }
+
+    fn allows(&self, command: &Command) -> bool {
+        match command {
+            Command::Inspect => true,
+            Command::SignIn(SignIn::New) => self.pending_registration.is_none(),
+            Command::SignIn(SignIn::Resume(shown)) | Command::DiscardPending(shown) => {
+                self.pending_registration.as_ref() == Some(shown)
+            }
+            Command::SignIn(SignIn::Existing(id)) | Command::Profile(id) => {
+                self.accounts.contains(id)
+            }
+            Command::Approve(id) => self.account.as_ref().is_some_and(|account| {
+                account.account_id == *id
+                    && account.plan_permission_granted
+                    && !account.plan_use_approved
+            }),
+            Command::Withdraw(id) | Command::Catalog(id) => self.approved(*id),
+            Command::Select(id, slug) => {
+                self.approved(*id) && self.models.iter().any(|model| &model.slug == slug)
+            }
+            Command::Disconnect(id) => {
+                self.focused_account == Some(*id) && self.accounts.contains(id)
+            }
+        }
+    }
+
+    fn failed(&mut self, failure: Failure) {
+        match failure {
+            Failure::SignInRequired
+            | Failure::ClientRejected
+            | Failure::SignOutPending
+            | Failure::InvalidIdentity
+            | Failure::PermissionMissing
+            | Failure::Credentials
+            | Failure::Changed
+            | Failure::Settings => {
+                self.account = None;
+                self.models.clear();
+            }
+            Failure::ApprovalRequired => {
+                if let Some(account) = &mut self.account {
+                    account.plan_use_approved = false;
+                }
+                self.models.clear();
+            }
+            Failure::AccessDenied | Failure::ModelUnavailable => self.models.clear(),
+            _ => {}
+        }
+        self.error = Some(failure);
+    }
+
     fn update_selection(&mut self, settings: &DesktopSettings) {
         self.selected = settings.chatgpt_answer.clone();
         self.pending_registration = PresentedRegistration::displayed(settings);
@@ -174,10 +293,11 @@ impl ChatGptSettings {
                 .collect()
         });
         if self
-            .account
+            .focused_account
             .as_ref()
-            .is_some_and(|account| !self.accounts.contains(&account.account_id))
+            .is_some_and(|id| !self.accounts.contains(id))
         {
+            self.focused_account = None;
             self.account = None;
             self.models.clear();
         }
@@ -187,6 +307,7 @@ impl ChatGptSettings {
         self.notice = match effect {
             Effect::Inspected => None,
             Effect::SignedIn(account) => {
+                self.focused_account = Some(account.account_id);
                 self.account = Some(account);
                 self.models.clear();
                 Some(Notice::SignedIn)
@@ -211,17 +332,18 @@ impl ChatGptSettings {
                 self.account = Some(account);
                 self.models = models;
                 self.page = 0;
-                None
+                self.models.is_empty().then_some(Notice::NoModels)
             }
             Effect::Selected { cleanup_failed } => Some(Notice::Selected { cleanup_failed }),
             Effect::Disconnected(result) => {
+                self.focused_account = None;
                 self.account = None;
                 self.models.clear();
                 Some(match result {
-                    ChatGptPlanSignOut::LocalOnly => Notice::LocalSignOut,
-                    ChatGptPlanSignOut::Revoked | ChatGptPlanSignOut::AlreadySignedOut => {
-                        Notice::RemoteSignOut
+                    ChatGptPlanSignOut::LocalOnly | ChatGptPlanSignOut::AlreadySignedOut => {
+                        Notice::LocalSignOut
                     }
+                    ChatGptPlanSignOut::Revoked => Notice::RemoteSignOut,
                 })
             }
             Effect::PendingDiscarded => Some(Notice::PendingDiscarded),
@@ -256,8 +378,24 @@ impl SetupWindow {
     }
 
     pub(super) fn close_chatgpt_settings(&mut self, cx: &mut Context<Self>) {
+        if self
+            .chatgpt_settings
+            .as_ref()
+            .is_some_and(ChatGptSettings::saving)
+        {
+            return;
+        }
+        let guided_selection = self.settings_window.is_none()
+            && self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| desktop.onboarding.is_some())
+            && self
+                .chatgpt_settings
+                .as_ref()
+                .is_some_and(|settings| matches!(settings.notice, Some(Notice::Selected { .. })));
         self.discard_chatgpt_settings(cx);
-        if !self.display_ui_hidden() {
+        if !guided_selection && !self.display_ui_hidden() {
             self.open_answers(cx);
         }
     }
@@ -287,7 +425,7 @@ impl SetupWindow {
         let Some(settings) = self
             .chatgpt_settings
             .as_mut()
-            .filter(|settings| settings.job.is_none())
+            .filter(|settings| settings.job.is_none() && settings.allows(&command))
         else {
             return;
         };
@@ -305,10 +443,26 @@ impl SetupWindow {
         settings.error = None;
         settings.notice = None;
         if matches!(command, Command::Profile(_) | Command::SignIn(_)) {
+            settings.focused_account = match &command {
+                Command::Profile(id) | Command::SignIn(SignIn::Existing(id)) => Some(*id),
+                _ => None,
+            };
             settings.account = None;
             settings.models.clear();
         }
         let id = Uuid::new_v4();
+        let mode = match command {
+            Command::Select(_, _)
+            | Command::Approve(_)
+            | Command::Withdraw(_)
+            | Command::Disconnect(_)
+            | Command::DiscardPending(_) => Operation::Saving,
+            _ => Operation::Working,
+        };
+        let checked_model = match &command {
+            Command::Select(_, slug) => Some(slug.clone()),
+            _ => None,
+        };
         let abortable = matches!(command, Command::SignIn(_));
         let durable_work =
             (!matches!(command, Command::Inspect)).then(|| desktop.pending_settings.track());
@@ -378,24 +532,34 @@ impl SetupWindow {
                     }) => match saved {
                         Ok(saved) => {
                             settings.update_selection(&saved);
+                            let status =
+                                settings.selection_result(checked_model.as_deref(), &effect);
                             if let Some(desktop) = this.desktop.as_mut() {
                                 desktop.settings = saved;
+                                match status {
+                                    Some(true) => desktop.confirm_answers(),
+                                    Some(false) => desktop.reject_answers(),
+                                    None => {}
+                                }
                             }
                             match effect {
+                                Ok(Effect::Selected { .. }) if status != Some(true) => {
+                                    settings.failed(Failure::Changed)
+                                }
                                 Ok(effect) => settings.apply(effect),
-                                Err(error) => settings.error = Some(error),
+                                Err(error) => settings.failed(error),
                             }
                         }
-                        Err(error) => settings.error = Some(error),
+                        Err(error) => settings.failed(error),
                     },
-                    Err(_) => settings.error = Some(Failure::Unexpected),
+                    Err(_) => settings.failed(Failure::Unexpected),
                 }
                 cx.notify();
             });
         });
         settings.job = Some(Job {
             id,
-            mode: Operation::Working,
+            mode,
             abort,
             observer: Some(observer),
         });
@@ -444,8 +608,12 @@ async fn execute(
             let registered = plan.complete(attempt).await?;
             Effect::SignedIn(plan.account_profile(registered.account_id)?)
         }
-        Command::Profile(account) => Effect::Profile(plan.account_profile(account)?),
+        Command::Profile(account) => {
+            plan.check_account_grant(account).await?;
+            Effect::Profile(plan.account_profile(account)?)
+        }
         Command::Approve(account) => {
+            plan.check_account_grant(account).await?;
             plan.approve_plan_use(account)?;
             Effect::Approved(plan.account_profile(account)?)
         }
@@ -478,7 +646,7 @@ async fn execute(
 }
 
 fn launch_browser(url: &reqwest::Url) -> Result<(), Failure> {
-    if url.scheme() != "https" {
+    if !freely_desktop::chatgpt_plan::is_chatgpt_authorization_url(url) {
         return Err(Failure::BrowserLaunch);
     }
     let result = unsafe {
@@ -495,5 +663,56 @@ fn launch_browser(url: &reqwest::Url) -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure::BrowserLaunch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_catalog_approval_rejection_and_recovery_are_scoped() {
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut settings = ChatGptSettings {
+            accounts: vec![id, other],
+            focused_account: Some(id),
+            account: Some(DesktopChatGptAccount {
+                account_id: id,
+                display_name: None,
+                email: None,
+                plan_permission_granted: true,
+                plan_use_approved: false,
+            }),
+            selected: Some(ChatGptPlanAnswerSettings {
+                account_id: id,
+                model_slug: "model".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!settings.allows(&Command::Catalog(id)));
+        assert!(settings.allows(&Command::Approve(id)));
+        settings.account.as_mut().unwrap().plan_use_approved = true;
+        settings.models.push(ChatGptModel {
+            slug: "model".into(),
+            display_name: "Model".into(),
+        });
+        let verify = Command::Select(id, "model".into());
+        assert!(settings.allows(&verify));
+        assert!(!settings.allows(&Command::Select(other, "model".into())));
+        assert!(!settings.allows(&Command::Select(id, "old".into())));
+        assert_eq!(
+            settings.selection_result(Some("old"), &Err(Failure::ModelUnavailable)),
+            None
+        );
+        assert_eq!(
+            settings.selection_result(Some("model"), &Err(Failure::SignInRequired)),
+            Some(false)
+        );
+        settings.failed(Failure::SignInRequired);
+        assert!(!settings.allows(&verify));
+        assert!(settings.allows(&Command::SignIn(SignIn::Existing(id))));
+        assert!(settings.allows(&Command::Disconnect(id)));
+        assert!(!settings.allows(&Command::Disconnect(other)));
     }
 }

@@ -3,6 +3,42 @@ use super::*;
 use gpui::{size, Bounds};
 
 #[test]
+fn hide_retires_active_or_pending_approval_without_waiting_for_a_late_reply() {
+    let route = ScreenContextRoute {
+        session_id: "meeting".into(),
+        provider: "fixture".into(),
+        model: "model".into(),
+    };
+    for pending in [false, true] {
+        let mut state = ScreenPicker {
+            next_request: 11,
+            automatic: (!pending).then(|| Automatic {
+                route: route.clone(),
+                disabling: Some(11),
+            }),
+            picker: pending.then(|| Picker {
+                route: route.clone(),
+                retry: None,
+                sources: Vec::new(),
+                pending: Some(Pending {
+                    request_id: 11,
+                    expected: Expected::Automatic,
+                }),
+                preview: None,
+                region: None,
+                review_automatic: false,
+                error: None,
+            }),
+            ..Default::default()
+        };
+        assert!(state.blocks_questions());
+        assert!(state.retire_visibility().is_none());
+        assert!(!state.blocks_questions() && !state.has_automatic());
+        assert_eq!(state.increment_request(), 12);
+    }
+}
+
+#[test]
 fn a_stale_id_or_route_cannot_consume_the_pending_reply() {
     let route = ScreenContextRoute {
         session_id: "current".into(),

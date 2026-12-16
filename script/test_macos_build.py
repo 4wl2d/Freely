@@ -62,6 +62,24 @@ class MacBuildTools(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(result.stdout.strip()), self.cmake)
 
+    def test_audio_input_check_requires_both_the_application_and_the_capture_helper(self):
+        # Isolate the two shell tools. No real signature or TCC domain changes.
+        self.executable(self.path / "codesign").write_text(
+            '#!/bin/sh\n[ "$1 $2 $3 $4" = "--display --entitlements - --xml" ] || exit 1\n'
+            'case "$5" in\n'
+            '  "Test App.app") echo "$APP_INPUT";;\n'
+            '  "Test App.app/Contents/Helpers/FreelySession.app") echo "$SESSION_INPUT";;\n'
+            '  *) exit 1;;\nesac\n')
+        self.executable(self.path / "plutil").write_text(
+            '#!/bin/sh\nread -r value && printf "%s" "$value"\n')
+        for app, session in (("true", "true"), ("true", "false"), ("", "true"), ("false", "")):
+            with self.subTest(app=app, session=session):
+                result = self.resolve('verify_rust_macos_audio_input "Test App.app"',
+                                      APP_INPUT=app, SESSION_INPUT=session)
+                self.assertEqual(result.returncode == 0, app == session == "true", result.stderr)
+                if result.returncode:
+                    self.assertIn("Missing audio-input entitlement", result.stderr)
+
     def test_explicit_preview_destination_preserves_existing_bundles(self):
         output = self.root / "preview builds"
         bundle = output / "Freely Rust Preview.app"

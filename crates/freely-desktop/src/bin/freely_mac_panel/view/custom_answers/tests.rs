@@ -2,6 +2,43 @@ use super::*;
 use freely_storage::DesktopSettings;
 
 #[test]
+fn denied_custom_key_cannot_become_ready_by_reloading_or_changing_the_draft() {
+    let saved = CustomAnswerSettings::new(
+        CustomAnswerEndpoint::new(
+            "https://fixture.invalid/v1",
+            CustomAnswerAuth::new_api_key(),
+        )
+        .unwrap(),
+        "exact".into(),
+    )
+    .unwrap();
+    let mut panel = CustomAnswers::new(Some(saved.clone()));
+    let auth = || {
+        check_failure(
+            freely_llm::LlmError::CustomAnswer(freely_llm::CompatibleChatError::Unauthorized {
+                status: 401,
+            }),
+            Failure::Catalogue,
+        )
+    };
+    panel.failed(auth());
+    assert!(
+        !panel.rejected(),
+        "a replacement draft is not the saved key"
+    );
+    panel.checking_saved = true;
+    panel.failed(Failure::Connection(Issue::Unreachable));
+    assert!(!panel.rejected());
+    panel.failed(auth());
+    let restored = panel.reload(Some(saved.clone()));
+    assert!(restored.rejected());
+    assert_ne!(restored.revision, panel.revision);
+    let mut replaced = saved;
+    replaced.endpoint.auth = CustomAnswerAuth::new_api_key();
+    assert!(!restored.reload(Some(replaced)).rejected());
+}
+
+#[test]
 fn test_confirmation_is_single_use_and_pins_the_exact_model_and_endpoint() {
     let endpoint =
         CustomAnswerEndpoint::new("https://answer.example/v1", CustomAnswerAuth::None).unwrap();

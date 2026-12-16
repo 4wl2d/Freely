@@ -25,6 +25,7 @@ fn an_old_registration_prompt_cannot_act_after_refresh() {
         let state = || Event::State {
             account_ids: vec![],
             registration_pending: true,
+            signed_build_required: false,
             selected: None,
         };
         let Some(PanelEvent::ChatGptSettings { request_id, .. }) = panel.action(Action::Open)
@@ -134,6 +135,27 @@ fn cancellation_and_invisible_authorization_use_the_active_request_id() {
 }
 
 #[test]
+fn a_failed_browser_launch_cancels_the_exact_listener_and_retains_recovery() {
+    let (mut panel, id) = signing_in();
+    assert!(matches!(
+        panel.received(id, browser(AUTHORIZATION), true),
+        Received::OpenBrowser(_)
+    ));
+    assert!(panel.browser_unavailable(id + 1).is_none());
+    assert!(matches!(
+        panel.browser_unavailable(id),
+        Some(PanelEvent::ChatGptSettings { request_id, command: Command::CancelPending })
+            if request_id == id
+    ));
+    assert!(panel.browser_unavailable(id).is_none());
+    assert!(matches!(
+        panel.received(id, Event::Cancelled, true),
+        Received::Send(_)
+    ));
+    assert!(matches!(panel.notice, Some(Notice::BrowserUnavailable)));
+}
+
+#[test]
 fn authorization_url_is_pinned_to_the_chatgpt_browser_endpoint() {
     assert!(authorization_url(AUTHORIZATION).is_some());
     for url in [
@@ -212,6 +234,116 @@ fn retained_plan_approval_cannot_switch_accounts() {
     panel.focused_account = Some("second".into());
     assert!(panel.action(delayed).is_none());
     assert!(panel.pending.is_none());
+}
+
+#[test]
+fn rejected_plan_stops_offering_stale_verification_but_keeps_reconnect() {
+    let id = "approved-account";
+    let scoped = |action| Action::ForAccount(id.into(), action);
+    for failure in [
+        WireFailure::SessionExpired,
+        WireFailure::ReauthorizationRequired,
+        WireFailure::SignInRequired,
+    ] {
+        let mut panel = ChatGptSettingsPanel {
+            open: true,
+            accounts: vec![id.into()],
+            selected: Some(ChatGptSettingsSelection {
+                account_id: id.into(),
+                model_slug: "model".into(),
+            }),
+            focused_account: Some(id.into()),
+            profile: Some(Profile {
+                display_name: None,
+                email: None,
+                permission: true,
+                approved: true,
+            }),
+            catalog: Some(vec![ChatGptSettingsModel {
+                slug: "model".into(),
+                display_name: "Model".into(),
+            }]),
+            model: Some("model".into()),
+            ..Default::default()
+        };
+        let verify = scoped(AccountAction::Verify("model".into()));
+        let Some(PanelEvent::ChatGptSettings { request_id, .. }) = panel.action(verify.clone())
+        else {
+            panic!("expected a verification request")
+        };
+        panel.received(request_id, Event::Failed { message: failure }, true);
+        assert!(panel.rejected());
+        assert_eq!(panel.selected().unwrap().model_slug, "model");
+        assert!(!panel.plan_approved());
+        assert!(!panel.in_catalog("model"));
+        assert!(panel.action(verify).is_none());
+        assert!(matches!(
+            panel.action(scoped(AccountAction::Reauthorize)),
+            Some(PanelEvent::ChatGptSettings {
+                command: Command::Reauthorize { account_id }, ..
+            }) if account_id == id
+        ));
+    }
+}
+
+#[test]
+fn a_build_without_plan_admission_preserves_disconnect_and_blocks_login() {
+    let mut panel = ChatGptSettingsPanel::default();
+    panel.action(Action::Open);
+    panel.received(
+        panel.sequence,
+        Event::State {
+            account_ids: vec!["account".into()],
+            registration_pending: false,
+            signed_build_required: true,
+            selected: Some(ChatGptSettingsSelection {
+                account_id: "account".into(),
+                model_slug: "saved".into(),
+            }),
+        },
+        true,
+    );
+    assert!(panel.rejected());
+    assert!(panel.action(Action::NewAccount).is_none());
+    assert!(panel.action(Action::Profile("account".into())).is_none());
+    let scoped = |action| Action::ForAccount("account".into(), action);
+    assert!(panel.action(scoped(AccountAction::Reauthorize)).is_none());
+    assert!(matches!(panel.action(scoped(AccountAction::Disconnect)),
+        Some(PanelEvent::ChatGptSettings { command:Command::Disconnect {account_id},.. }) if account_id == "account"));
+}
+
+#[test]
+fn refresh_after_hide_does_not_reuse_request_ids_or_restore_denied_access() {
+    let saved = ChatGptPlanAnswerSettings {
+        account_id: uuid::Uuid::new_v4(),
+        model_slug: "verified".into(),
+    };
+    let mut panel = ChatGptSettingsPanel::new(Some(saved.clone()));
+    panel.action(Action::Open);
+    panel.rejected = true;
+    let old_id = panel.sequence;
+    panel = panel.reload(Some(saved));
+    panel.action(Action::Open);
+    assert!(panel.sequence > old_id);
+    assert!(panel.rejected());
+    assert!(!panel.reload(None).rejected());
+}
+
+#[test]
+fn only_the_exact_failed_route_needs_reverification() {
+    let saved = ChatGptSettingsSelection {
+        account_id: "first".into(),
+        model_slug: "saved".into(),
+    };
+    let check = |id: &str, slug: &str| Operation::Verify {
+        account_id: id.into(),
+        slug: slug.into(),
+    };
+    assert!(!check("second", "saved").rejects(&saved, Failure::SignInRequired));
+    assert!(!check("first", "other").rejects(&saved, Failure::ModelUnavailable));
+    assert!(check("first", "other").rejects(&saved, Failure::SignInRequired));
+    assert!(!check("first", "saved").rejects(&saved, Failure::RateLimited));
+    assert!(check("first", "saved").rejects(&saved, Failure::AccessDenied));
 }
 
 #[test]
@@ -294,6 +426,10 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
     };
     assert_eq!(account_id, id);
     assert_eq!(model_slug.as_bytes(), slug.as_bytes());
+    assert!(
+        panel.action(Action::Close).is_none(),
+        "Back cannot drop a pending save receipt"
+    );
     assert!(matches!(
         panel.received(
             request_id,
@@ -310,6 +446,7 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
         Received::Ignored
     ));
     assert!(panel.selected().is_none());
+    panel.rejected = true;
     assert!(matches!(
         panel.received(
             request_id,
@@ -326,5 +463,6 @@ fn selecting_a_model_requires_the_account_approval_and_its_exact_catalog_entry()
         Received::Selected { .. }
     ));
     assert_eq!(panel.selected().unwrap().model_slug, slug);
+    assert!(!panel.rejected());
     assert!(matches!(panel.notice, Some(Notice::CleanupWarning)));
 }

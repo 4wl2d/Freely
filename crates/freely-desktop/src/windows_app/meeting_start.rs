@@ -11,9 +11,9 @@ use super::{
     Desktop, SetupWindow,
 };
 use anyhow::{bail, ensure, Context as _, Result};
-use freely_desktop::chatgpt_plan::DesktopChatGptPlan;
+use freely_desktop::chatgpt_plan::{DesktopChatGptPlan, DesktopChatGptPlanError};
 use freely_desktop::cloud_speech::{cloud_speech_credential_store, open_route, SpeechDisclosure};
-use freely_desktop::grok_build::DesktopGrokBuild;
+use freely_desktop::grok_build::{DesktopGrokBuild, DesktopGrokBuildError};
 use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_llm::{ChatGptPlanVault, SharedRequestBudget, WindowsChatGptPlanVault};
 use freely_storage::{DesktopSettings, DesktopSettingsStore, InterfaceLanguage};
@@ -143,7 +143,7 @@ impl SetupWindow {
         let Some(desktop) = self
             .desktop
             .as_mut()
-            .filter(|desktop| desktop.is_idle() && desktop.welcome_language.is_none())
+            .filter(|desktop| desktop.is_idle() && desktop.guide_allows_start())
         else {
             return;
         };
@@ -160,7 +160,10 @@ impl SetupWindow {
                 context,
             }) => self.begin_plan_start(directory, consent, context, cx),
             Ok(StartStep::Started(meeting)) => self.attach_meeting(meeting, window, cx),
-            Err(error) => desktop.error = Some(error.to_string()),
+            Err(error) => {
+                desktop.note_start_failure(&error);
+                desktop.error = Some(error.to_string());
+            }
         }
         cx.notify();
     }
@@ -176,6 +179,7 @@ impl SetupWindow {
             return;
         };
         let expected = desktop.settings.clone();
+        let recipient = expected.answer_recipient_id();
 
         let admission = match freely_desktop::windows_session::Meeting::prepare_capture() {
             Ok(admission) => admission,
@@ -230,6 +234,12 @@ impl SetupWindow {
                         ),
                         Err(error) => {
                             if let Some(desktop) = this.desktop.as_mut() {
+                                if recipient.is_some()
+                                    && recipient == desktop.settings.answer_recipient_id()
+                                    && plan_requires_reconnect(&error)
+                                {
+                                    desktop.reject_answers();
+                                }
                                 desktop.error = Some(error.to_string());
                             }
                         }
@@ -241,6 +251,15 @@ impl SetupWindow {
         .detach();
         cx.notify();
     }
+}
+
+fn plan_requires_reconnect(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DesktopChatGptPlanError>()
+        .is_some_and(DesktopChatGptPlanError::requires_reconnect)
+        || error
+            .downcast_ref::<DesktopGrokBuildError>()
+            .is_some_and(DesktopGrokBuildError::requires_reconnect)
 }
 
 async fn verify_plan(
@@ -300,7 +319,8 @@ impl Desktop {
             drop(lock);
             let language = self.settings.interface_language;
             self.settings = selected;
-            self.welcome_language = Some(language);
+            self.settings.interface_language = language;
+            self.onboarding = Some(super::Step::Welcome);
             self.chooser = None;
             self.sync_local_model();
             bail!("{}",match language {
@@ -323,7 +343,17 @@ impl Desktop {
         }
         selection?;
         ensure!(
-            self.can_start(),
+            transcription_only || !self.answers_rejected(),
+            "{}",
+            match self.settings.interface_language {
+                InterfaceLanguage::English =>
+                    "Reconnect your answer provider or choose transcription only.",
+                InterfaceLanguage::Russian =>
+                    "Подключите ИИ заново или выберите только расшифровку.",
+            }
+        );
+        ensure!(
+            self.can_start(transcription_only),
             "Audio sources are not ready. Review the sources before starting."
         );
         self.error = None;

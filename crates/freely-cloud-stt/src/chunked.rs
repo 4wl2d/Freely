@@ -255,7 +255,16 @@ impl ChunkedSpeechRecognizer {
         }
         let result: Transcription =
             serde_json::from_slice(&body).map_err(|_| CloudSpeechError::Protocol)?;
-        let text = result.text.trim();
+        // Compatible servers may wrap a provider failure inside an HTTP 200.
+        // Never treat its placeholder text as a verified connection or transcript.
+        if let Some(error) = result.error {
+            return Err(error.classify());
+        }
+        let text = result
+            .text
+            .as_deref()
+            .ok_or(CloudSpeechError::Protocol)?
+            .trim();
         if text.is_empty() {
             return Ok(None);
         }
@@ -381,7 +390,8 @@ fn compatible_endpoint(endpoint: &str) -> Option<Url> {
 
 #[derive(Deserialize)]
 struct Transcription {
-    text: String,
+    error: Option<crate::openai_realtime::ServerError>,
+    text: Option<String>,
     #[serde(default)]
     segments: Vec<SegmentTime>,
 }

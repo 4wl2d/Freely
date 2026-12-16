@@ -142,6 +142,7 @@ async fn expect_disconnected(socket: &mut ServerSocket) {
 async fn connection_probe_configures_transcription_and_closes_without_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let recognizer = recognizer_at(listener.local_addr().unwrap());
+    crate::test_support::deny_upgrade(&listener, recognizer.verify_connection()).await;
     let server = async {
         let mut socket = accept_session(&listener).await;
         let effective = read_session_update(&mut socket, "sess_probe").await;

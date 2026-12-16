@@ -1,7 +1,7 @@
 //! The expanded panel has a shared header. Only the body switches between
 //! onboarding, provider editors, preparation and a live meeting.
 use super::audio::{meeting_status, meeting_timer};
-use super::{api_answers, local_answers, welcome};
+use super::{api_answers, local_answers};
 use super::{
     chatgpt_settings, cloud_speech_ui, custom_answers, grok_build_settings, hint_shortcut,
     meeting_context, panel_surface, DiagnosticsOrigin, PanelView, UpdateNotice,
@@ -14,9 +14,31 @@ use crate::preparation::{self, Preparation};
 use crate::view::text;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
 use freely_mac_host::protocol::{MeetingAudioAction, MeetingLanguage};
-use gpui::{div, prelude::*, rgb, Context, Div};
+use gpui::{div, prelude::*, px, rgb, Context, CursorStyle, Div};
 
 impl PanelView {
+    pub(super) fn can_drag(&self) -> bool {
+        !self.position_locked && self.actions.is_none()
+    }
+
+    pub(super) fn drag_grip(&self, height: f32) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .h(px(height))
+            .items_center()
+            .justify_center()
+            .when(self.can_drag(), |strip| {
+                strip.cursor(CursorStyle::OpenHand).child(
+                    div()
+                        .w(px(38.0))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(rgb(colors().muted)),
+                )
+            })
+    }
+
     pub(super) fn render_panel(&self, small_panel: bool, cx: &Context<Self>) -> Div {
         let language = self.settings_language();
         let tr = |english, russian| text(language, english, russian);
@@ -50,7 +72,7 @@ impl PanelView {
                 },
             );
         if let Some(prep) = self.preparation.as_ref().filter(|_| !self.session_running) {
-            self.render_setup(panel, prep, scroll_controls, accessibility.as_ref(), cx)
+            self.render_setup(panel, prep, accessibility.as_ref(), cx)
         } else {
             self.render_meeting(panel, scroll_controls, accessibility.as_ref(), cx)
         }
@@ -104,6 +126,20 @@ impl PanelView {
             tr("Local answer models", "Локальные модели ответов").into()
         } else if let Some(update) = self.probe_tick {
             format!("Passive update {update}/100")
+        } else if let Some(step) = self
+            .preparation
+            .as_ref()
+            .filter(|_| !self.session_running)
+            .and_then(|prep| prep.page.step())
+        {
+            let number = step.number();
+            let count = freely_desktop::onboarding::Step::COUNT;
+            match language {
+                MeetingLanguage::English => format!("Step {number} of {count}"),
+                MeetingLanguage::Russian => format!("Шаг {number} из {count}"),
+            }
+        } else if self.waiting_for_call() {
+            tr("Waiting for meeting audio", "Ожидание звука встречи").into()
         } else {
             meeting_status(&self.session, language)
         }
@@ -116,8 +152,6 @@ impl PanelView {
         cx: &Context<Self>,
     ) -> Div {
         let tr = |english, russian| text(language, english, russian);
-        let answer_settings = self.local_answers.as_ref().filter(|local| local.open);
-        let api_settings = self.api_answers.as_ref().filter(|api| api.open);
         let preparing = self
             .preparation
             .as_ref()
@@ -129,12 +163,13 @@ impl PanelView {
                 && !self.custom_answers.open
         });
         let status = self.header_status(language, update);
-        div()
+        let title = div()
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_3()
-            .h(scaled_length(HEADER_HEIGHT))
+            .h_full()
             .child(div().text_lg().child("Freely"))
             .child(
                 div()
@@ -152,6 +187,14 @@ impl PanelView {
                     })
                     .child(status),
             )
+            .when(self.can_drag(), |title| self.drag_header.mark(title));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(scaled_length(HEADER_HEIGHT))
+            .child(title)
             .when(
                 matches!(
                     update,
@@ -234,24 +277,6 @@ impl PanelView {
                     cx,
                 ))
             })
-            .when(
-                preparing
-                    && !self.session_running
-                    && update.is_none()
-                    && answer_settings.is_none()
-                    && api_settings.is_none()
-                    && !self.plan_settings_open()
-                    && !self.meeting_context.is_open(),
-                |header| {
-                    header.child(self.meeting_panel_control(
-                        "enable-shortcuts",
-                        tr("Enable shortcuts", "Включить клавиши"),
-                        MeetingPanelControl::EnableShortcuts,
-                        accessibility,
-                        cx,
-                    ))
-                },
-            )
             .when_some(
                 self.meeting_audio_control(MeetingAudioAction::RevokeCloudSpeech),
                 |header, control| {
@@ -277,7 +302,6 @@ impl PanelView {
         &self,
         panel: Div,
         prep: &Preparation,
-        scroll_controls: bool,
         accessibility: Option<&AccessibilityFrame>,
         cx: &Context<Self>,
     ) -> Div {
@@ -327,6 +351,7 @@ impl PanelView {
                 &self.custom_answers,
                 language,
                 &self.provider_fields,
+                accessibility,
                 cx,
             ));
         }
@@ -334,22 +359,11 @@ impl PanelView {
             return panel.child(api_answers::render(api, language, accessibility, cx));
         }
         if let Some(local) = answer_settings {
-            return panel.child(local_answers::render(local, language, cx));
+            return panel.child(local_answers::render(local, language, accessibility, cx));
         }
         if prep.is_preparing() {
-            return panel.child(preparation::render(
-                prep,
-                self,
-                scroll_controls,
-                accessibility,
-                cx,
-            ));
+            return panel.child(preparation::render(prep, self, accessibility, cx));
         }
-        panel.child(welcome::render(
-            prep,
-            self.has_answer_connection(),
-            accessibility,
-            cx,
-        ))
+        panel.child(preparation::render_guide(prep, self, accessibility))
     }
 }

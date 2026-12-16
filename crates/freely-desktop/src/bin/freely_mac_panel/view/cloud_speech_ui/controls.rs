@@ -319,15 +319,23 @@ fn render_probe_consent(
     cx: &Context<PanelView>,
 ) -> Div {
     let tr = |english, russian| text(language, english, russian);
+    let effective_language = freely_desktop::cloud_speech::recognition_language(
+        &probe.settings,
+        &probe.verified_language,
+    )
+    .unwrap_or_else(|| tr("Provider default", "По умолчанию у провайдера").into());
+    let authentication = match probe.details.authentication {
+        Authentication::ApiKey => credential_label(probe.settings.provider, language),
+        Authentication::NoAuth => tr("No key", "Без ключа"),
+    };
     keyboard_panel()
         .child(div().id("speech-test-consent").flex().flex_col().min_h_0().flex_1().gap_2().overflow_y_scroll()
             .child(div().text_xl().child(tr("Send a test file?", "Отправить пробный файл?")))
             .child(div().child(format!("{} · {}", tr("Provider", "Поставщик"), provider_label(probe.settings.provider, language))))
             .child(div().child(format!("{} · {}", tr("Region", "Регион"), region_label(probe.settings.region, language))))
             .child(div().child(format!("{} · {}", tr("Model", "Модель"), model_label(&probe.settings, language))))
-            .when_some(probe.settings.locale.as_ref(), |details, locale| {
-                details.child(div().child(format!("{} · {}", tr("Speech locale", "Локаль речи"), locale)))
-            })
+            .child(div().child(format!("{} · {effective_language}", tr("Speech language", "Язык речи"))))
+            .child(div().child(format!("{} · {authentication}", tr("Authentication", "Авторизация"))))
             .child(div().id("speech-test-url").overflow_x_scroll().min_w_0().child(probe.details.recipient.endpoint.clone()))
             .when(probe.settings.provider == Provider::AzureFast, |details| {
                 details.child(div().text_sm().child(tr(
@@ -525,9 +533,21 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
             "Скройте и снова откройте Freely, чтобы подтвердить сохранённые настройки речи.",
         ),
         Status::Error(error) => match error {
-            Failure::InvalidSavedRoute => tr(
+            Failure::InvalidSavedRoute | Failure::SelectionChanged => tr(
                 "Verify the speech connection again or select local transcription.",
                 "Проверьте подключение заново или выберите локальную расшифровку.",
+            ),
+            Failure::MissingSavedCredential => tr(
+                "The saved credentials are missing. Enter them again and verify the connection.",
+                "Сохранённые данные не найдены. Введите их заново и проверьте подключение.",
+            ),
+            Failure::SavedAuthentication => tr(
+                "Freely couldn’t authenticate with the saved credentials. Check Keychain access or enter new credentials, then verify again.",
+                "Не удалось войти с сохранёнными данными. Проверьте доступ к Связке ключей или введите новые данные, затем повторите проверку.",
+            ),
+            Failure::ReenterReplacement => tr(
+                "Re-enter the new credentials to retry. To use the saved ones, go back and reopen speech settings.",
+                "Для повторной проверки введите новые данные. Чтобы использовать сохранённые, вернитесь и снова откройте настройки речи.",
             ),
             Failure::Model => tr("Enter an exact model ID.", "Введите точный ID модели."),
             Failure::Key => tr(
@@ -575,8 +595,12 @@ fn status_label(status: &Status, language: MeetingLanguage) -> Option<&'static s
                 ),
             },
             Failure::Connection(CloudSpeechError::Authentication) => {
-                tr("The provider refused the credentials.", "Поставщик отклонил данные для входа.")
+                tr("Access denied. Check the region and account permissions, then enter fresh credentials and verify again.", "В доступе отказано. Проверьте регион и права аккаунта, введите новые данные и повторите проверку.")
             }
+            Failure::AuthenticationRequired => tr(
+                "The server denied access without credentials. Check the URL or select API key and verify again.",
+                "Сервер отклонил запрос без авторизации. Проверьте адрес или выберите ключ API и повторите проверку.",
+            ),
             Failure::Connection(CloudSpeechError::RateLimited) => tr(
                 "The provider limited the connection. Try again later.",
                 "Поставщик ограничил подключение. Повторите позже.",

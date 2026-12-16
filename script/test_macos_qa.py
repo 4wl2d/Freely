@@ -1,0 +1,188 @@
+"""Test the isolation boundary and native acceptance assertions without starting a VM."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import measure_macos_hidden_idle as idle
+from qa import journey, macos
+
+
+class MacQaIsolation(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.app = self.root / "Freely.app"
+
+    def options(self, *args):
+        return macos.configuration(["--app", str(self.app), "--tart", sys.executable, *args])
+
+    def test_boot_exposes_one_read_only_fixture_directory_and_no_host_devices(self):
+        argv = macos.run_command("tart", "freely-test", self.root, 13)
+        self.assertEqual(argv[:3], ["tart", "run", "freely-test"])
+        self.assertEqual(argv[3:], [
+            "--no-graphics", "--no-audio", "--no-clipboard", "--no-usb-accessories",
+            "--net-fd", "13", f"--dir=Input:{self.root}:ro",
+        ])
+
+    def test_missing_image_does_not_trigger_an_implicit_download(self):
+        with patch.dict(os.environ, FREELY_QA_TART_HOME=str(self.root / "private")):
+            guest = macos.Guest(self.options(), self.root)
+        guest.command = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=b"[]"))
+        with self.assertRaisesRegex(ValueError, "prepare"):
+            guest.provision(False)
+        guest.command.assert_called_once_with("list", "--format", "json", capture_output=True)
+        self.assertEqual(guest.env["TART_NO_AUTO_PRUNE"], "1")
+
+    def test_cached_image_must_match_the_selected_os_and_exact_digest(self):
+        with patch.dict(os.environ, FREELY_QA_TART_HOME=str(self.root / "private")):
+            guest = macos.Guest(self.options("--macos", "26"), self.root)
+        inventory = [{"Name": macos.IMAGES["15"]}, {"Name": "ghcr.io/cirruslabs/macos-tahoe-base:latest"}]
+        guest.command = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(inventory)))
+        with self.assertRaisesRegex(ValueError, "prepare"):
+            guest.provision(False)
+        inventory.append({"Name": macos.IMAGES["26"]})
+        guest.command.return_value.stdout = json.dumps(inventory)
+        guest.provision(False)
+        guest.command.assert_called_with("clone", macos.IMAGES["26"], guest.name, timeout=3600)
+
+    def test_guest_refuses_a_physical_mac_a_different_run_or_an_existing_profile(self):
+        token = "a" * 64
+        profile = self.root / "profile"
+        with (patch.object(journey, "SHARE", self.root), patch.object(journey, "APP", self.app),
+              patch.object(journey, "PROFILE", profile), patch.object(sys, "platform", "darwin"),
+              patch.object(journey, "command", return_value="Mac15,3") as check,
+              patch.dict(os.environ, FREELY_QA_TOKEN="uninitialized")):
+            with self.assertRaisesRegex(RuntimeError, "guest-only"):
+                journey.require_guest(token)
+            check.assert_called_once_with("/usr/sbin/sysctl", "-n", "hw.model")
+            check.return_value = "VirtualMac2,1"
+            (self.root / "qa-token").write_text(token)
+            with self.assertRaisesRegex(RuntimeError, "mount"):
+                journey.require_guest("b" * 64)
+            profile.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "fresh guest"):
+                journey.require_guest(token)
+            self.assertEqual(os.environ["FREELY_QA_TOKEN"], "uninitialized")
+            profile.rmdir()
+            journey.require_guest(token)
+            self.assertEqual(os.environ["FREELY_QA_TOKEN"], token)
+
+    def test_invalid_scenarios_stop_before_creating_the_vm(self):
+        for args in (("--scenario", "meeting"), ("--cycles", "0"), ("--cycles", "101"),
+                     ("--custom", "key"), ("--microphone", "installer"), ("--idle-samples",),
+                     ("--hidden-minutes", "1"), ("--hidden-minutes", "-1"),
+                     ("--scenario", "meeting", "--whisper", "model", "--llama", "server"),
+                     ("--scenario", "meeting", "--whisper", "model", "--language", "ru")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.options(*args)
+
+    def test_untrusted_model_or_installer_is_rejected_before_boot(self):
+        binary = self.app / "Contents/MacOS/Freely"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"placeholder")
+        wrong = self.root / "wrong"
+        wrong.write_bytes(b"other bytes")
+        for name in ("whisper", "microphone"):
+            args = ["--scenario", "meeting", "--whisper", str(wrong)]
+            if name == "microphone":
+                args += ["--microphone", str(wrong)]
+            stage = self.root / name
+            stage.mkdir()
+            with self.subTest(name=name), patch.object(subprocess, "run") as command:
+                with self.assertRaisesRegex(ValueError, "BlackHole" if name == "microphone" else "Whisper"):
+                    macos.stage(self.options(*args), stage, "a" * 64)
+                command.assert_called_once_with(
+                    ["/usr/bin/codesign", "--verify", "--deep", "--strict", self.app.resolve()], check=True)
+
+    def test_collection_rejects_paths_and_executable_files(self):
+        with patch.dict(os.environ, FREELY_QA_TART_HOME=str(self.root / "cache")):
+            guest = macos.Guest(self.options(), self.root)
+        files = b"../other.png\n.hidden/other.png\nprobe\nwrong.dmg\nfailure.txt\nresult.json\n01-welcome.png\n"
+        guest.execute = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=files))
+        guest.collect()
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         ["01-welcome.png", "cache", "failure.txt", "result.json"])
+        self.assertEqual(guest.execute.call_count, 4)
+
+    def test_local_overview_only_links_known_evidence_and_labels_the_memory_measurement(self):
+        config = {"scenario": "meeting", "cycles": 2, "provider": "fixture"}
+        (self.root / "failure.png").touch()
+        (self.root / "01-welcome.png").touch()
+        (self.root / "failure.txt").write_text("private failure details")
+        (self.root / "result.json").write_text(json.dumps({"passed": False, "events": [
+            {"stage": "first-launch", "revision": 1, "panel_pid": 202},
+            {"stage": "[private](example)", "revision": 4},
+            {"stage": "guest-idle-sample", "total_rss_bytes": 45 * 1048576, "within_limit": False},
+        ]}))
+        macos.write_overview(self.root, config)
+        text = (self.root / "overview.md").read_text()
+        self.assertIn("Incomplete", text)
+        self.assertIn("202", text)
+        self.assertIn("45.0 MiB · above target", text)
+        self.assertLess(text.index("(failure.png)"), text.index("(01-welcome.png)"))
+        self.assertNotIn("private", text)
+
+
+class MacQaAcceptance(unittest.TestCase):
+    def test_transcription_must_advance_even_if_an_old_line_expires(self):
+        before = dict(transcript_segments=10, latest_final_start_seconds=540, audio_seconds=90)
+        self.assertTrue(journey.new_final(before, dict(
+            transcript_segments=10, latest_final_start_seconds=600, audio_seconds=100)))
+        self.assertTrue(journey.new_final(dict(transcript_segments=0, audio_seconds=0), dict(
+            transcript_segments=1, latest_final_start_seconds=0, audio_seconds=1)))
+        for change in (dict(transcript_segments=11, audio_seconds=100),
+                       dict(latest_final_start_seconds=600),
+                       dict(transcript_segments=0, latest_final_start_seconds=600, audio_seconds=100)):
+            with self.subTest(change=change):
+                self.assertFalse(journey.new_final(before, {**before, **change}))
+
+    def test_missing_or_replaced_session_or_panel_cannot_pass(self):
+        run = journey.Journey({})
+        run.host, run.panel, run.session = 101, 102, 103
+        state = dict(host_pid=101, panel_pid=102, session_pid=103, panel_exit=None, error=None)
+        with patch.object(journey, "status", return_value=state) as status:
+            self.assertEqual(run.current(), state)
+            for change in (dict(host_pid=104), dict(panel_pid=104), dict(session_pid=None),
+                           dict(panel_exit={"code": 0}), dict(error="failure")):
+                status.return_value = {**state, **change}
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    run.current()
+
+    def test_only_one_native_panel_with_a_stable_window_number_is_accepted(self):
+        run = journey.Journey({})
+        run.panel = 102
+        window = dict(pid=102, number=12, layer=3, bounds={"Height": 520})
+        with patch.object(journey, "probe", return_value={"windows": [window]}) as probe:
+            self.assertEqual(run.frame(), window["bounds"])
+            for windows in ([], [window, window], [{**window, "number": 13}]):
+                probe.return_value = {"windows": windows}
+                with self.subTest(windows=windows), self.assertRaises(RuntimeError):
+                    run.frame()
+            probe.return_value = {"windows": [{**window, "layer": 0}]}
+            with self.assertRaises(RuntimeError):
+                run.frame(False)
+
+    def test_idle_receipt_requires_the_same_retained_panel_and_a_clean_session_exit(self):
+        receipt = dict(end_generation=1, acknowledged_monotonic_ns=99, panel_pid=102,
+                       session_pid=103, hide_revision=4)
+        state = dict(hidden_idle=receipt, visible=False, desired_visible=False, panel_pid=102,
+                     session_pid=None, revision=4, display_share=dict(active=False, reason=None),
+                     session_exit=dict(pid=103, code=0))
+        self.assertEqual(idle.proof(state, 0), receipt)
+        self.assertIsNone(idle.proof(state, 1))
+        for change in (dict(panel_pid=None), dict(panel_pid=104), dict(visible=True),
+                       dict(session_exit=dict(pid=103, code=1)), dict(session_pid=103), dict(revision=5)):
+            with self.subTest(change=change), self.assertRaises(idle.AuditError):
+                idle.proof({**state, **change}, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

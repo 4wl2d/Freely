@@ -2,7 +2,7 @@
 //! responder or GPUI. Return true only when the panel consumed the event.
 use super::{
     meeting_context_editor::MeetingContextEditor, provider_fields::Field, remember_frontmost,
-    PanelInputState, COMPACT_DRAG_HEIGHT, MARGIN,
+    DragHeader, PanelDrag, PanelInputState, COMPACT_DRAG_HEIGHT, MARGIN, RESIZE_EDGE,
 };
 use crate::Message;
 use block2::RcBlock;
@@ -91,7 +91,11 @@ impl LocalMonitor {
         // SAFETY: the callback returns the original live pointer or null.
         unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::LeftMouseDown,
+                NSEventMask::KeyDown
+                    | NSEventMask::KeyUp
+                    | NSEventMask::LeftMouseDown
+                    | NSEventMask::LeftMouseDragged
+                    | NSEventMask::LeftMouseUp,
                 &callback,
             )
         }
@@ -118,10 +122,32 @@ impl EventRouter {
         if native.r#type() == NSEventType::LeftMouseDown {
             return self.mouse_down(&window, native);
         }
+        if matches!(
+            native.r#type(),
+            NSEventType::LeftMouseDragged | NSEventType::LeftMouseUp
+        ) {
+            let Some(mut drag) = self.state.drag.take() else {
+                return false;
+            };
+            if window.isVisible() && !self.state.position_locked.get() && !self.state.actions.get()
+            {
+                drag.update(&window, native, mtm);
+                if native.r#type() == NSEventType::LeftMouseDragged {
+                    self.state.drag.set(Some(drag));
+                    return true;
+                }
+            }
+            let _ = self.send.send(Message::PanelDragEnded);
+            return true;
+        }
         self.key_down(&window, native)
     }
 
     fn mouse_down(&self, window: &NSWindow, native: &NSEvent) -> bool {
+        // A system interaction may have consumed the previous mouse-up.
+        if self.state.drag.take().is_some() {
+            let _ = self.send.send(Message::PanelDragEnded);
+        }
         let compact = self.state.compact.get();
         if !self.state.actions.get()
             && !self.state.position_locked.get()
@@ -132,16 +158,18 @@ impl EventRouter {
                     content.convertPoint_fromView(native.locationInWindow(), None),
                     content.isFlipped(),
                     compact,
+                    &self.state.drag_header,
                 )
             })
         {
-            // WindowServer handles the drag after the original mouse-down.
             let origin = window.frame().origin;
+            self.state
+                .drag
+                .set(Some(PanelDrag::new(origin, native.locationInWindow())));
             let _ = self.send.send(Message::PanelDragStarted {
                 origin: [origin.x, origin.y],
                 compact,
             });
-            window.performWindowDragWithEvent(native);
             return true;
         }
         remember_frontmost(&self.state.previous_frontmost);
@@ -386,15 +414,24 @@ fn contains(bounds: NSRect, point: NSPoint) -> bool {
         && point.y < bounds.origin.y + bounds.size.height
 }
 
-fn panel_drag_hit(bounds: NSRect, point: NSPoint, flipped: bool, compact: bool) -> bool {
+fn panel_drag_hit(
+    bounds: NSRect,
+    point: NSPoint,
+    flipped: bool,
+    compact: bool,
+    header: &DragHeader,
+) -> bool {
     let x = point.x - bounds.origin.x;
     let y = point.y - bounds.origin.y;
     let top = if flipped { y } else { bounds.size.height - y };
+    if !compact && header.contains(x, top) {
+        return true;
+    }
     let strip = if compact {
         MARGIN..MARGIN + f64::from(COMPACT_DRAG_HEIGHT)
     } else {
         // Preserve the native resize edge and never intercept a header button.
-        6.0..MARGIN
+        f64::from(RESIZE_EDGE)..MARGIN
     };
     (MARGIN..bounds.size.width - MARGIN).contains(&x) && strip.contains(&top)
 }
@@ -464,59 +501,25 @@ mod tests {
     #[test]
     fn compact_drag_region_stays_within_the_top_grip_for_both_view_coordinates() {
         let bounds = NSRect::new(NSPoint::new(4.0, 7.0), NSSize::new(520.0, 128.0));
-        assert!(panel_drag_hit(
-            bounds,
-            NSPoint::new(200.0, 29.0),
-            true,
-            true
-        ));
-        assert!(panel_drag_hit(
-            bounds,
-            NSPoint::new(200.0, 113.0),
-            false,
-            true
-        ));
-        assert!(!panel_drag_hit(
-            bounds,
-            NSPoint::new(200.0, 53.0),
-            true,
-            true
-        ));
-        assert!(!panel_drag_hit(
-            bounds,
-            NSPoint::new(200.0, 89.0),
-            false,
-            true
-        ));
-        assert!(!panel_drag_hit(bounds, NSPoint::new(9.0, 29.0), true, true));
+        let header = DragHeader::default();
+        let hit =
+            |x, y, flipped| panel_drag_hit(bounds, NSPoint::new(x, y), flipped, true, &header);
+        assert!(hit(200.0, 29.0, true));
+        assert!(hit(200.0, 113.0, false));
+        assert!(!hit(200.0, 53.0, true));
+        assert!(!hit(200.0, 89.0, false));
+        assert!(!hit(9.0, 29.0, true));
     }
 
     #[test]
     fn expanded_drag_strip_excludes_the_resize_edge_and_header_buttons() {
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(720.0, 520.0));
-        assert!(panel_drag_hit(
-            bounds,
-            NSPoint::new(320.0, 10.0),
-            true,
-            false
-        ));
-        assert!(panel_drag_hit(
-            bounds,
-            NSPoint::new(320.0, 510.0),
-            false,
-            false
-        ));
-        assert!(!panel_drag_hit(
-            bounds,
-            NSPoint::new(320.0, 2.0),
-            true,
-            false
-        ));
-        assert!(!panel_drag_hit(
-            bounds,
-            NSPoint::new(320.0, 20.0),
-            true,
-            false
-        ));
+        let header = DragHeader::default();
+        let hit =
+            |y, flipped| panel_drag_hit(bounds, NSPoint::new(320.0, y), flipped, false, &header);
+        assert!(hit(10.0, true));
+        assert!(hit(510.0, false));
+        assert!(!hit(2.0, true));
+        assert!(!hit(20.0, true));
     }
 }

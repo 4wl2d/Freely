@@ -7,8 +7,9 @@ use super::{
     SetupWindow, SourceChooser,
 };
 use freely_audio::AudioCaptureError;
+use freely_desktop::onboarding::Step;
 use freely_platform_win::wasapi_capture::WinAudioDevice;
-use freely_storage::SystemAudioScope;
+use freely_storage::{DesktopLocalSpeechModel, SystemAudioScope};
 use gpui::{Context, Window};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -77,6 +78,14 @@ impl Sources {
 
 impl SetupWindow {
     pub(super) fn reload_sources(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sources(cx, |_, _, _| {});
+    }
+
+    pub(super) fn refresh_sources(
+        &mut self,
+        cx: &mut Context<Self>,
+        completed: impl FnOnce(&mut Self, bool, &mut Context<Self>) + 'static,
+    ) {
         let Some(desktop) = self
             .desktop
             .as_mut()
@@ -96,6 +105,7 @@ impl SetupWindow {
                 let Some(desktop) = this.desktop.as_mut() else {
                     return;
                 };
+                let refreshed = result.is_ok();
                 match result {
                     Ok(sources) => desktop.sources = sources,
                     Err(error) => {
@@ -103,6 +113,7 @@ impl SetupWindow {
                         desktop.sources.error = Some(error.to_string());
                     }
                 }
+                completed(this, refreshed, cx);
                 cx.notify();
             });
         })
@@ -149,6 +160,7 @@ pub(super) enum Action {
     Application(String),
     Refresh(SourceChooser),
     SpeechSettings,
+    WhisperVariant(String),
 }
 
 impl fmt::Debug for Action {
@@ -159,6 +171,13 @@ impl fmt::Debug for Action {
 }
 
 impl Action {
+    pub(super) fn available_on(&self, step: Step) -> bool {
+        match self {
+            Self::SpeechSettings | Self::WhisperVariant(_) => step == Step::Speech,
+            _ => step == Step::Audio,
+        }
+    }
+
     fn matches_chooser(&self, chooser: Option<SourceChooser>) -> bool {
         match self {
             Self::Toggle(_, expected) => chooser == *expected,
@@ -169,7 +188,7 @@ impl Action {
                 chooser == Some(SourceChooser::Application)
             }
             Self::Refresh(expected) => chooser == Some(*expected),
-            Self::SpeechSettings => true,
+            Self::SpeechSettings | Self::WhisperVariant(_) => true,
         }
     }
 
@@ -197,7 +216,9 @@ impl Action {
         }
         let Some(desktop) = view.desktop.as_ref().filter(|desktop| {
             desktop.is_idle()
-                && desktop.welcome_language.is_none()
+                && desktop
+                    .guide()
+                    .is_none_or(|guide| self.available_on(guide.step))
                 && self.matches_chooser(desktop.chooser)
         }) else {
             return;
@@ -217,6 +238,16 @@ impl Action {
             Self::Device(_) | Self::Application(_) => {}
             Self::Refresh(_) => view.reload_sources(cx),
             Self::SpeechSettings => view.open_speech_setup(cx),
+            Self::WhisperVariant(model_id) if view.local_model_options_open => {
+                // choose_local_model revalidates the bundled manifest before saving.
+                view.choose_local_model(
+                    DesktopLocalSpeechModel::Whisper {
+                        model_id: model_id.clone(),
+                    },
+                    cx,
+                )
+            }
+            Self::WhisperVariant(_) => {}
         }
     }
 }
@@ -224,6 +255,28 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_limits_audio_choices_to_the_page_that_painted_them() {
+        let model = Action::WhisperVariant("whisper-small-q5_1".into());
+        for step in [
+            Step::Welcome,
+            Step::Audio,
+            Step::Speech,
+            Step::Answers,
+            Step::Ready,
+        ] {
+            assert_eq!(model.available_on(step), step == Step::Speech);
+            assert_eq!(
+                Action::SpeechSettings.available_on(step),
+                step == Step::Speech
+            );
+            assert_eq!(
+                Action::DefaultMicrophone.available_on(step),
+                step == Step::Audio
+            );
+        }
+    }
 
     #[test]
     fn one_failed_discovery_keeps_the_other_list_and_disambiguates_duplicate_names() {

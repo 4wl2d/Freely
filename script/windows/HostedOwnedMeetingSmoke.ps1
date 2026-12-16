@@ -28,24 +28,27 @@ function Invoke-FreelyHostedMeetingAction {
     }
 }
 
-function Set-FreelyHostedUnavailableApplication {
+function Set-FreelyHostedGuideFixture {
     param([string]$SettingsPath)
 
     Assert-FreelyFixturePath $SettingsPath
     $settings = Get-Content -LiteralPath $SettingsPath -Raw | ConvertFrom-Json -AsHashtable
     if ($settings['format'] -cne 'freely-desktop' -or $settings['schemaVersion'] -ne 1 -or
-        $settings['interfaceLanguage'] -cne 'en' -or !$settings['preferences']['onboardingCompleted']) {
+        $settings['interfaceLanguage'] -cne 'en' -or $settings['preferences']['onboardingCompleted'] -ne $false -or
+        $settings['windowsSetup'] -cne 'audio') {
         throw 'The installed Welcome did not write the expected disposable v1 settings.'
     }
     foreach ($key in @('cloudSpeech', 'localAnswer', 'apiAnswer', 'customAnswer', 'grokBuildAnswer', 'chatgptAnswer')) {
         if ($settings[$key]) { throw 'The hosted fixture requires a profile without existing connections.' }
     }
-    # The missing application is rejected before the native capture adapter.
-    # A no-auth local endpoint lets speech preparation complete without a model or key.
+    # A disposable, device-independent selection and no-auth loopback route
+    # let the guide reach Review without a model, vault, recording or request.
+    # This launch only observes Start. The owned meeting below always uses a
+    # missing application and a separate process.
     $audio = $settings['preferences']['audio']
     $audio['microphoneEnabled'] = $false
     $audio['systemAudioEnabled'] = $true
-    $audio['systemScope'] = 'application'
+    $audio['systemScope'] = 'allSystemAudio'
     [void]$audio.Remove('applicationBundleID')
     [void]$audio.Remove('microphoneDeviceUID')
     $settings['preferences']['ai']['automaticAnswers'] = $false
@@ -60,6 +63,39 @@ function Set-FreelyHostedUnavailableApplication {
             authentication = 'noAuth'
         }
     }
+    Set-FreelyHostedProfile $SettingsPath $settings
+}
+
+function Set-FreelyHostedUnavailableApplication {
+    param([string]$SettingsPath, [string]$GuideProfile)
+    Assert-FreelyFixturePath $SettingsPath
+    $expected = [System.Text.Json.Nodes.JsonNode]::Parse($GuideProfile)
+    [void]$expected.Remove('windowsSetup')
+    $expected['preferences']['onboardingCompleted'] = [System.Text.Json.Nodes.JsonValue]::Create[bool]($true)
+    $text = Get-Content -LiteralPath $SettingsPath -Raw
+    $actual = [System.Text.Json.Nodes.JsonNode]::Parse($text)
+    if (![System.Text.Json.Nodes.JsonNode]::DeepEquals($expected, $actual)) {
+        throw 'Guided setup did not commit exactly the reviewed profile.'
+    }
+    $settings = $text | ConvertFrom-Json -AsHashtable
+    $audio = $settings['preferences']['audio']
+    if ($audio['microphoneEnabled'] -or $audio['applicationBundleID']) {
+        throw 'The hosted meeting requires a disabled microphone and no application.'
+    }
+    $audio['systemScope'] = 'application'
+    $digest = Set-FreelyHostedProfile $SettingsPath $settings
+    # Fail closed before any UIA Start action if the readback still contains
+    # the source used solely to preview the guided setup.
+    $expected['preferences']['audio']['systemScope'] = [System.Text.Json.Nodes.JsonValue]::Create[string]('application')
+    $committed = [System.Text.Json.Nodes.JsonNode]::Parse((Get-Content -LiteralPath $SettingsPath -Raw))
+    if (![System.Text.Json.Nodes.JsonNode]::DeepEquals($expected, $committed)) {
+        throw 'The unavailable-source meeting profile could not be confirmed.'
+    }
+    $digest
+}
+
+function Set-FreelyHostedProfile {
+    param([string]$SettingsPath, $Settings)
     $staged = "$SettingsPath.hosted-$([guid]::NewGuid()).tmp"
     try {
         $null = New-FreelyFixtureFile $staged ($settings | ConvertTo-Json -Depth 32)
@@ -174,7 +210,22 @@ function Invoke-FreelyHostedOwnedMeetingSmoke {
 
         $proof.stage = 'settings'
         if ($Checkpoint) { & $Checkpoint 'ownedSettings' }
-        $proof.settingsSha256 = Set-FreelyHostedUnavailableApplication $settingsPath
+        $proof.guideFixtureSha256 = Set-FreelyHostedGuideFixture $settingsPath
+        $guideProfile = Get-Content -LiteralPath $settingsPath -Raw
+        $proof.stage = 'resumeSetup'
+        $guide = $job.Start($Executable, '', $Directory)
+        $processes.Add($guide)
+        $initial = Wait-FreelyResidentPanel $job $guide $Executable $Directory 0
+        $processes.Add($initial.Process)
+        foreach ($action in @('guide-audio', 'guide-speech', 'observe-optional-ai', 'guide-transcription', 'observe-ready')) {
+            $proof.stage = $action
+            Invoke-FreelyHostedMeetingAction $Probe $initial $action $proof
+        }
+        if (@($job.ProcessIds()).Count -ne 2) { throw 'Setup unexpectedly started a session child.' }
+        $null = Close-FreelyResidentPanel $job $guide $initial.Process "$Report.guide-close-failure.json" $Executable $initial.StartedAt $Checkpoint
+        $proof.stage = 'selectUnavailableApplication'
+        $proof.settingsSha256 = Set-FreelyHostedUnavailableApplication $settingsPath $guideProfile
+        $proof.guide = @{ resumed = 'audio'; providerChoice = 'transcriptionOnly'; readyObserved = $true }
         $traceDirectory = (New-Item -ItemType Directory -Path (Join-Path $Directory "owned-meeting-$([guid]::NewGuid())")).FullName
         $proof.traceDirectory = Split-Path -Leaf $traceDirectory
         $env:FREELY_BENCHMARK_SCENE_DIR = $traceDirectory

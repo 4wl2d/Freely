@@ -35,6 +35,7 @@ mod meeting_export;
 mod meeting_layout;
 mod meeting_start;
 mod meeting_updates;
+mod onboarding;
 mod panel_host;
 mod panel_process;
 mod preparation;
@@ -59,6 +60,7 @@ use anyhow::Result;
 use display_share_owner::DisplayShareOwner;
 use freely_app::{AnswerSlice, SessionStatusSlice, TranscriptSlice};
 use freely_desktop::audio_actions::SourceAction;
+use freely_desktop::onboarding::Step;
 use freely_desktop::pending_settings::PendingSettingsWork;
 use freely_desktop::updates::UpdateStatus;
 use freely_storage::{
@@ -79,6 +81,7 @@ use text_field::TextField;
 use tokio::runtime::Handle;
 
 const PANEL_SIZE: Size<Pixels> = size(px(520.0), px(360.0));
+const ONBOARDING_SIZE: Size<Pixels> = size(px(600.0), px(500.0));
 const COMPACT_SIZE: Size<Pixels> = size(px(480.0), px(108.0));
 const MIN_WIDTH: Pixels = px(360.0);
 const MIN_PANEL_HEIGHT: Pixels = px(280.0);
@@ -167,7 +170,10 @@ struct Desktop {
     settings_store: DesktopSettingsStore,
     settings: DesktopSettings,
     compact_position: Option<WindowsPanelPosition>,
-    welcome_language: Option<InterfaceLanguage>,
+    expanded_position: Option<WindowsPanelPosition>,
+    onboarding: Option<Step>,
+    rejected_speech: Option<freely_storage::CloudSpeechSettings>,
+    rejected_answers: Option<[u8; 32]>,
     runtime: Handle,
     pending_settings: PendingSettingsWork,
     model_root: PathBuf,
@@ -192,14 +198,20 @@ impl Desktop {
         let settings_store = DesktopSettingsStore::new(directory);
         let (settings, revision) = settings_store.read_with_revision()?;
         let compact_position = settings_store.read_windows_panel_position().ok().flatten();
-        // Earlier Windows builds saved configuration without setting onboarding_completed.
-        let welcome_language = revision.is_none().then_some(settings.interface_language);
+        let expanded_position = settings_store
+            .read_windows_expanded_position()
+            .ok()
+            .flatten();
+        let onboarding = freely_desktop::windows_onboarding::initial(&settings, revision.is_none());
         let local_model = LocalModelPreparation::new(settings.local_speech.clone(), &model_root);
         Ok(Self {
             settings_store,
             settings,
             compact_position,
-            welcome_language,
+            expanded_position,
+            onboarding,
+            rejected_speech: None,
+            rejected_answers: None,
             runtime,
             pending_settings,
             model_root,
@@ -239,10 +251,53 @@ impl Desktop {
         self.meeting.is_none() && !self.stopping
     }
 
-    fn can_start(&self) -> bool {
-        (self.settings.cloud_speech.is_some()
-            || self.local_model.is_ready_for(&self.settings.local_speech))
-            && self.is_idle()
+    fn speech_rejected(&self) -> bool {
+        self.rejected_speech.is_some() && self.rejected_speech == self.settings.cloud_speech
+    }
+
+    fn note_start_failure(&mut self, error: &anyhow::Error) {
+        match session::reconnect_required(error) {
+            Some(session::Reconnect::Speech) => {
+                self.rejected_speech = self.settings.cloud_speech.clone()
+            }
+            Some(session::Reconnect::Answers) => self.reject_answers(),
+            None => {}
+        }
+    }
+
+    fn speech_ready(&self) -> bool {
+        if self.settings.cloud_speech.is_some() {
+            !self.speech_rejected()
+        } else {
+            self.local_model.is_ready_for(&self.settings.local_speech)
+        }
+    }
+
+    fn reject_answers(&mut self) {
+        self.rejected_answers = self.settings.answer_recipient_id();
+        if self.onboarding == Some(Step::Ready) {
+            self.onboarding = Some(Step::Answers);
+        }
+    }
+
+    fn confirm_answers(&mut self) {
+        self.rejected_answers = None;
+    }
+
+    fn answers_rejected(&self) -> bool {
+        self.rejected_answers.is_some()
+            && self.rejected_answers == self.settings.answer_recipient_id()
+    }
+
+    fn can_change_answer_mode(&self, transcription_only: bool) -> bool {
+        self.settings.has_answer_provider() && (!transcription_only || !self.answers_rejected())
+    }
+
+    fn can_start(&self, transcription_only: bool) -> bool {
+        self.is_idle()
+            && self.guide_allows_start()
+            && self.speech_ready()
+            && (transcription_only || !self.answers_rejected())
             && (self.settings.preferences.audio.microphone_enabled
                 || self.settings.preferences.audio.system_audio_enabled)
     }
@@ -315,7 +370,11 @@ impl SetupWindow {
             expanded_size: PANEL_SIZE,
             hint_shortcut_editor: None,
         };
-        if setup.welcome_language().is_none() {
+        if setup
+            .desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.onboarding != Some(Step::Welcome))
+        {
             setup.prepare_model(false, cx);
             setup.reload_sources(cx);
         }

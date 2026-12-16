@@ -13,7 +13,10 @@ mod sign_in;
 mod tests;
 
 pub use session::DesktopChatGptSession;
-pub use sign_in::{DesktopChatGptSignInAttempt, DesktopChatGptSignInChoice, PresentedRegistration};
+pub use sign_in::{
+    is_chatgpt_authorization_url, DesktopChatGptSignInAttempt, DesktopChatGptSignInChoice,
+    PresentedRegistration,
+};
 
 use freely_llm::{
     ChatGptAuthError, ChatGptModel, ChatGptPlanError, ChatGptPlanProvider, ChatGptPlanSignOut,
@@ -68,16 +71,64 @@ pub enum DesktopChatGptPlanError {
 }
 
 impl DesktopChatGptPlanError {
+    /// The selected account or model needs attention before another meeting.
+    /// Transport, rate and vault availability errors can instead be retried.
+    pub fn requires_reconnect(&self) -> bool {
+        use ChatGptAuthError as Auth;
+        use ChatGptPlanError as Plan;
+        use ChatGptPlanStateError as State;
+
+        match self {
+            Self::SignInRequired
+            | Self::Stored(State::ReauthorizationRequired | State::SignOutPending) => true,
+            Self::Authentication(auth)
+            | Self::Stored(State::Authentication(auth))
+            | Self::Provider(Plan::Account(auth))
+            | Self::Response(LlmError::ChatGptPlan(Plan::Account(auth))) => matches!(
+                auth,
+                Auth::PlanPermissionMissing
+                    | Auth::PlanApprovalRequired
+                    | Auth::InvalidGrant
+                    | Auth::ClientRejected
+                    | Auth::InvalidIdentity
+                    | Auth::SessionExpired
+                    | Auth::CatalogRejected { status: 401 | 403 }
+            ),
+            Self::Provider(plan) | Self::Response(LlmError::ChatGptPlan(plan)) => {
+                matches!(plan, Plan::Unauthorized { .. } | Plan::ModelUnavailable)
+            }
+            _ => false,
+        }
+    }
+
     /// Expose the same actionable cause whether sign-in failed directly, while
     /// reopening a saved account, or during a model's verification request.
     pub fn into_plan_cause(self) -> Self {
-        match self {
+        let cause = match self {
             Self::Stored(ChatGptPlanStateError::Authentication(auth))
             | Self::Provider(ChatGptPlanError::Account(auth))
             | Self::Response(LlmError::ChatGptPlan(ChatGptPlanError::Account(auth))) => {
                 Self::Authentication(auth)
             }
             Self::Response(LlmError::ChatGptPlan(plan)) => Self::Provider(plan),
+            other => other,
+        };
+        // Catalog requests and synthetic responses use different transports.
+        // Match their status codes without parsing or forwarding response bodies.
+        match cause {
+            Self::Authentication(ChatGptAuthError::CatalogRejected { status: 401 })
+            | Self::Provider(ChatGptPlanError::Unauthorized { status: 401 }) => {
+                Self::SignInRequired
+            }
+            Self::Authentication(ChatGptAuthError::CatalogRejected { status: 403 }) => {
+                Self::Provider(ChatGptPlanError::Unauthorized { status: 403 })
+            }
+            Self::Authentication(ChatGptAuthError::CatalogRejected { status: 429 }) => {
+                Self::Provider(ChatGptPlanError::RateLimited { retry_after: None })
+            }
+            Self::Authentication(ChatGptAuthError::CatalogRejected {
+                status: status @ 500..=599,
+            }) => Self::Provider(ChatGptPlanError::Unavailable { status }),
             other => other,
         }
     }
@@ -137,12 +188,25 @@ impl DesktopChatGptPlan {
         self.signed_in().map(|_| ())
     }
 
+    /// Only after the user chooses an account. Listing registrations stays local
+    /// and never opens a vault. A renewal cannot grant plan approval.
+    pub async fn check_account_grant(
+        &mut self,
+        account_id: Uuid,
+    ) -> Result<(), DesktopChatGptPlanError> {
+        self.resume(account_id)?;
+        self.renew_if_due().await
+    }
+
     pub fn account_profile(
         &mut self,
         account_id: Uuid,
     ) -> Result<DesktopChatGptAccount, DesktopChatGptPlanError> {
         self.resume(account_id)?;
         let account = self.signed_in()?;
+        if account.access_remaining().is_zero() {
+            return Err(DesktopChatGptPlanError::SignInRequired);
+        }
         Ok(DesktopChatGptAccount {
             account_id,
             display_name: account.display_name().map(str::to_owned),
@@ -161,8 +225,13 @@ impl DesktopChatGptPlan {
 
     pub fn withdraw_plan_use(&mut self, account_id: Uuid) -> Result<(), DesktopChatGptPlanError> {
         self.open_for_revocation(account_id)?;
-        self.open_plan_mut()?.plan.withdraw_plan_approval()?;
-        Ok(())
+        let opened = self
+            .open
+            .as_mut()
+            .ok_or(DesktopChatGptPlanError::SignInRequired)?;
+        opened.plan.withdraw_plan_approval()?;
+        self.settings
+            .clear_account_selection(opened.host_id, &opened.registration)
     }
 
     pub async fn catalog(
@@ -209,7 +278,7 @@ impl DesktopChatGptPlan {
             .ok_or(DesktopChatGptPlanError::SignInRequired)?;
         let result = opened.plan.sign_out(&self.client).await?;
         self.settings
-            .clear_signed_out(opened.host_id, &opened.registration)?;
+            .clear_account_selection(opened.host_id, &opened.registration)?;
         drop(self.open.take());
         Ok(result)
     }
@@ -312,7 +381,12 @@ fn refresh_due(plan: &ChatGptStoredPlan) -> Result<bool, DesktopChatGptPlanError
     let account = plan
         .account()
         .ok_or(DesktopChatGptPlanError::SignInRequired)?;
-    if account.access_remaining() <= Duration::from_secs(REFRESH_MARGIN_SECONDS) {
+    let margin = if account.can_refresh() {
+        REFRESH_MARGIN_SECONDS
+    } else {
+        0
+    };
+    if account.access_remaining() <= Duration::from_secs(margin) {
         return Ok(true);
     }
     let expires_at = plan
@@ -322,7 +396,7 @@ fn refresh_due(plan: &ChatGptStoredPlan) -> Result<bool, DesktopChatGptPlanError
         .duration_since(UNIX_EPOCH)
         .map_err(|_| DesktopChatGptPlanError::ClockUnavailable)?
         .as_secs();
-    Ok(now >= expires_at.saturating_sub(REFRESH_MARGIN_SECONDS))
+    Ok(now >= expires_at.saturating_sub(margin))
 }
 
 fn binding(

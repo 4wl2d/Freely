@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn missing_cloud_key_returns_only_the_rejected_route_on_the_helper_pipe() {
+    use freely_desktop::cloud_speech::{open_route, speech_route_id};
+    use freely_llm::InMemoryCredentialStore;
+    use freely_storage::{CloudSpeechProvider, CloudSpeechRegion, CloudSpeechSettings};
+    let settings = CloudSpeechSettings::new(
+        CloudSpeechProvider::Deepgram,
+        CloudSpeechRegion::EuropeanUnion,
+        "fixture-model".into(),
+    );
+    let route = speech_route_id(&settings).unwrap();
+    let error = open_route(&settings, "en", &InMemoryCredentialStore::default())
+        .err()
+        .unwrap();
+    let error = anyhow::Error::new(error).context("Opening cloud speech");
+    let snapshot = preparation_failure(&error, Some(route));
+    let mut output = Vec::new();
+    publish(&mut output, snapshot).unwrap();
+    assert!(!String::from_utf8_lossy(&output).contains(&settings.credential_id.to_string()));
+    let Some(SessionEvent::Snapshot(result)) = read_message(&mut output.as_slice()).unwrap() else {
+        panic!("missing startup refusal");
+    };
+    assert_eq!(result.status, SessionStatus::Stopped);
+    assert_eq!(result.rejected_speech_route, Some(route));
+    assert!(!result.answer_access_denied);
+}
+
+#[test]
+fn only_typed_speech_authentication_failures_invalidate_an_approved_route() {
+    use freely_stt::CloudSpeechError;
+    let route = Some([42; 32]);
+    for error in [
+        CloudSpeechError::RateLimited,
+        CloudSpeechError::Unavailable,
+        CloudSpeechError::TimedOut,
+        CloudSpeechError::Disconnected,
+        CloudSpeechError::Rejected,
+    ] {
+        assert!(preparation_failure(&error.into(), route)
+            .rejected_speech_route
+            .is_none());
+    }
+    let refusal = CloudSpeechError::Authentication;
+    assert!(preparation_failure(&refusal.into(), None)
+        .rejected_speech_route
+        .is_none());
+    let displayed = anyhow::Error::msg(refusal.to_string());
+    assert!(preparation_failure(&displayed, route)
+        .rejected_speech_route
+        .is_none());
+}
+
+#[test]
 fn control_reader_cuts_off_cloud_pcm_before_session_handles_stop_or_disconnect() {
     use freely_audio::AudioIngress;
     use std::os::unix::net::UnixStream;

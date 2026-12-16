@@ -1,8 +1,8 @@
 //! Synthetic state for capturing the actual GPUI panel in the native hosted test binary.
 use super::{
     accessibility, presentation, screen_context, smoke, text_field::SubmitQuestion, Desktop,
-    LiveMeeting, LocalModelPreparation, Meeting, ModelState, QuestionComposer, SetupWindow,
-    TextField, UpdateCheck, COMPACT_SIZE,
+    LiveMeeting, LocalModelPreparation, Meeting, ModelState, QuestionComposer, SetupWindow, Step,
+    TextField, UpdateCheck, COMPACT_SIZE, ONBOARDING_SIZE,
 };
 use anyhow::{bail, ensure, Context as _, Result};
 use freely_app::{AnswerSlice, AudioInputLevel, SessionStatusSlice, TranscriptSlice};
@@ -48,6 +48,7 @@ const ANSWER_SUFFIX: &str = " Compare p95 latency and check for any increase in 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
+    Guide(Step),
     Meeting,
     Answer,
     ConnectionError,
@@ -57,6 +58,26 @@ enum Surface {
 impl Surface {
     fn from_environment() -> Result<(Self, &'static str)> {
         match std::env::var("FREELY_HOSTED_SURFACE").as_deref() {
+            Ok("guide-welcome") => Ok((
+                Self::Guide(Step::Welcome),
+                "Freely visual fixture · guide-welcome",
+            )),
+            Ok("guide-audio") => Ok((
+                Self::Guide(Step::Audio),
+                "Freely visual fixture · guide-audio",
+            )),
+            Ok("guide-speech") => Ok((
+                Self::Guide(Step::Speech),
+                "Freely visual fixture · guide-speech",
+            )),
+            Ok("guide-answers") => Ok((
+                Self::Guide(Step::Answers),
+                "Freely visual fixture · guide-answers",
+            )),
+            Ok("guide-ready") => Ok((
+                Self::Guide(Step::Ready),
+                "Freely visual fixture · guide-ready",
+            )),
             Ok("meeting") => Ok((Self::Meeting, "Freely visual fixture · meeting")),
             Ok("answer") => Ok((Self::Answer, "Freely visual fixture · answer")),
             Ok("connection-error") => Ok((
@@ -98,10 +119,10 @@ fn hosted_surface_fixture() -> Result<()> {
     let scratch = tempfile::tempdir_in(std::env::current_dir()?)?;
     let runtime = Builder::new_current_thread().build()?;
     let desktop = fixture_desktop(scratch.path(), runtime.handle().clone());
-    let size = if surface == Surface::Meeting {
-        COMPACT_SIZE
-    } else {
-        size(px(680.0), px(670.0))
+    let size = match surface {
+        Surface::Meeting => COMPACT_SIZE,
+        Surface::Guide(_) => ONBOARDING_SIZE,
+        _ => size(px(680.0), px(670.0)),
     };
 
     let answer_check = (surface == Surface::Answer).then_some(title);
@@ -326,7 +347,10 @@ fn fixture_desktop(root: &Path, runtime: Handle) -> Desktop {
         },
         settings,
         compact_position: None,
-        welcome_language: None,
+        expanded_position: None,
+        onboarding: None,
+        rejected_speech: None,
+        rejected_answers: None,
         runtime,
         pending_settings: Default::default(),
         model_root: root.join("Models"),
@@ -350,7 +374,10 @@ fn fixture_panel(
     // Attaching the fixture after construction avoids inventory and model preparation.
     let mut panel = SetupWindow::new(None, window, None, cx);
     panel.smoke_color = None;
-    if surface != Surface::ConnectionError {
+    if let Surface::Guide(step) = surface {
+        fixture_guide(&mut desktop, step);
+        panel.transcription_only = step == Step::Ready;
+    } else if surface != Surface::ConnectionError {
         desktop.meeting = Some(fixture_meeting(surface == Surface::Answer, cx));
     }
     panel.desktop = Some(desktop);
@@ -363,6 +390,35 @@ fn fixture_panel(
             .error = Some(LocalAnswerError::Network.to_string());
     }
     panel
+}
+
+fn fixture_guide(desktop: &mut Desktop, step: Step) {
+    use freely_platform_win::wasapi_capture::{WinAudioApplication, WinAudioDevice};
+    desktop.onboarding = Some(step);
+    // Inventory and model state are synthetic. Resolve the bundled manifest
+    // for the displayed size without downloading weights or opening a device.
+    let microphone = WinAudioDevice {
+        id: "fixture-mic".into(),
+        name: "USB microphone".into(),
+    };
+    let app = WinAudioApplication {
+        id: r"C:\Example\Meeting.exe".into(),
+        name: "Meeting app".into(),
+    };
+    let audio = &mut desktop.settings.preferences.audio;
+    audio.microphone_device_uid = Some(microphone.id.clone());
+    audio.system_audio_enabled = true;
+    audio.application_bundle_id = Some(app.id.clone());
+    desktop.sources.microphones.push(microphone);
+    desktop.sources.applications.push(app);
+    desktop.local_model =
+        LocalModelPreparation::new(desktop.settings.local_speech.clone(), &desktop.model_root);
+    desktop.local_model.state = if matches!(step, Step::Answers | Step::Ready) {
+        ModelState::Ready
+    } else {
+        ModelState::DownloadNeeded
+    };
+    assert_eq!(desktop.guide().map(|guide| guide.step), Some(step));
 }
 
 fn fixture_meeting(expanded: bool, cx: &mut Context<SetupWindow>) -> LiveMeeting {

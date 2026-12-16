@@ -4,7 +4,9 @@ use crate::view::UpdateNotice;
 use crate::Message;
 use freely_desktop::macos_status_item::StatusItem;
 use freely_desktop::updates::{self, UpdateStatus};
-use freely_mac_host::protocol::{MeetingLanguage, ShellAction};
+use freely_mac_host::protocol::{
+    HintShortcutAvailability, MeetingLanguage, ShellAction, ToggleShortcutState,
+};
 use gpui::AsyncApp;
 use objc2_foundation::MainThreadMarker;
 use tokio::sync::mpsc::UnboundedSender;
@@ -14,6 +16,7 @@ enum IdleMenuAction {
     Shell(ShellAction),
     Settings,
     CheckUpdates,
+    Quit,
 }
 
 const IDLE_MENU: &[(&str, IdleMenuAction)] = &[
@@ -25,47 +28,98 @@ const IDLE_MENU: &[(&str, IdleMenuAction)] = &[
     ("Hide Freely", IdleMenuAction::Shell(ShellAction::Hide)),
 ];
 const DESKTOP_IDLE_MENU_EN: &[(&str, IdleMenuAction)] = &[
-    ("Prepare meeting", IdleMenuAction::Shell(ShellAction::Show)),
+    ("Show Freely", IdleMenuAction::Shell(ShellAction::Show)),
     ("Settings…", IdleMenuAction::Settings),
     ("Check for Updates…", IdleMenuAction::CheckUpdates),
     ("Hide Freely", IdleMenuAction::Shell(ShellAction::Hide)),
+    ("Quit Freely", IdleMenuAction::Quit),
 ];
 const DESKTOP_IDLE_MENU_RU: &[(&str, IdleMenuAction)] = &[
-    (
-        "Подготовка к встрече",
-        IdleMenuAction::Shell(ShellAction::Show),
-    ),
+    ("Показать Freely", IdleMenuAction::Shell(ShellAction::Show)),
     ("Настройки…", IdleMenuAction::Settings),
     ("Проверить обновления…", IdleMenuAction::CheckUpdates),
     ("Скрыть Freely", IdleMenuAction::Shell(ShellAction::Hide)),
+    ("Завершить Freely", IdleMenuAction::Quit),
+];
+
+const HIDDEN_EN: &[(&str, IdleMenuAction)] = &[
+    ("Show Freely", IdleMenuAction::Shell(ShellAction::Show)),
+    ("Quit Freely", IdleMenuAction::Quit),
+];
+const HIDDEN_RU: &[(&str, IdleMenuAction)] = &[
+    ("Показать Freely", IdleMenuAction::Shell(ShellAction::Show)),
+    ("Завершить Freely", IdleMenuAction::Quit),
 ];
 
 pub(super) fn status_item(
     mtm: MainThreadMarker,
     send: UnboundedSender<Message>,
     language: Option<MeetingLanguage>,
+    hidden: bool,
+    toggle: Option<ToggleShortcutState>,
+    previous: Option<StatusItem>,
 ) -> StatusItem {
     let menu = match language {
+        Some(MeetingLanguage::English) if hidden => HIDDEN_EN,
+        Some(MeetingLanguage::Russian) if hidden => HIDDEN_RU,
         Some(MeetingLanguage::English) => DESKTOP_IDLE_MENU_EN,
         Some(MeetingLanguage::Russian) => DESKTOP_IDLE_MENU_RU,
         None => IDLE_MENU,
     };
-    StatusItem::new(mtm, "Freely", menu, move |action| {
+    let dispatch = move |action| {
         let _ = send.send(match action {
             IdleMenuAction::Shell(action) => Message::Action(action),
             IdleMenuAction::Settings => {
                 Message::OpenSettingsSection(crate::settings_window::SettingsSection::Interface)
             }
             IdleMenuAction::CheckUpdates => Message::CheckUpdates,
+            IdleMenuAction::Quit => Message::Quit,
         });
-    })
+    };
+    let item = if let Some(mut item) = previous {
+        item.replace_menu(menu, dispatch);
+        item
+    } else {
+        StatusItem::new(mtm, "Freely", menu, dispatch)
+    };
+    let russian = language == Some(MeetingLanguage::Russian);
+    match toggle.map(|shortcut| shortcut.availability) {
+        Some(HintShortcutAvailability::Available) => {
+            if let Some(chord) = toggle.and_then(|status| status.chord) {
+                let label = if russian {
+                    "Показать или скрыть"
+                } else {
+                    "Show or hide"
+                };
+                item.add_note(&format!("{label} · {}", chord.label()));
+            }
+        }
+        Some(HintShortcutAvailability::Conflict) => item.add_note(if russian {
+            "Сочетание для показа окна уже занято"
+        } else {
+            "Show shortcut is already in use"
+        }),
+        Some(HintShortcutAvailability::Unavailable) => item.add_note(if russian {
+            "Сочетание для показа окна недоступно"
+        } else {
+            "Show shortcut is unavailable"
+        }),
+        _ => {}
+    }
+    item
 }
 
 impl PanelRuntime {
     pub(super) fn refresh_menu(&mut self, language: MeetingLanguage, running: bool) {
         if self.desktop && !running {
-            drop(self.status_item.take());
-            self.status_item = Some(status_item(self.mtm, self.send.clone(), Some(language)));
+            self.status_item = Some(status_item(
+                self.mtm,
+                self.send.clone(),
+                Some(language),
+                self.hidden,
+                self.toggle_shortcut,
+                self.status_item.take(),
+            ));
         }
     }
 

@@ -18,8 +18,9 @@ Create a new Desktop profile through `DesktopSettings::default()`.
 Desktop stores `settings.json` under
 `~/Library/Application Support/Freely/Desktop/` on macOS and
 `%LOCALAPPDATA%\Freely\Desktop\` on Windows. Each platform keeps downloaded
-models separate from the app binary. Windows saves compact panel coordinates
-separately so moving the panel does not invalidate a meeting's settings revision.
+models separate from the app binary. Windows saves compact and expanded panel
+coordinates in separate files so moving the panel keeps the meeting's settings
+revision intact.
 The earlier macOS preview's `Freely/preferences.json` and its credential
 namespace stay separate.
 
@@ -74,7 +75,32 @@ change alone need not create a different key. [The per-meeting grant](../crates/
 binds the reviewed sources and recipient to one start request. A previously
 rendered button must never approve a later request.
 
+## Position the panel
+
+On macOS, drag the top grip or the title and status text. On Windows, drag
+the title bar. The panel snaps to the usable edges, either centerline and
+a row above center. Keep dragging to release a guide, or hold **Option**
+on macOS or **Alt** on Windows while dragging for precise placement.
+Open Actions with **Command+K** or **Ctrl+K** and choose **Lock position**
+or **Unlock position**. The compact and expanded panels remember their
+positions independently.
+
+The [shared guides](../crates/freely-desktop/src/panel_snap.rs) use the space
+left after subtracting the panel size from the work area. The upper guide is
+one quarter of the way down that space. The [Mac panel](../crates/freely-desktop/src/bin/freely_mac_panel/placement/drag.rs)
+tracks the initial grab point and the [Windows panel](../crates/freely-desktop/src/windows_app/compact_position.rs)
+adjusts the native move rectangle. Both constrain the final frame to the
+available work area when the user releases it.
+
 ## Shortcuts
+
+On macOS the resident host registers **Control+Option+Space** with
+[Carbon](../crates/freely-mac-host/src/bin/freely_mac_host/host/quartz/carbon.rs)
+on its main thread. This single binding works without enabling the optional
+Quartz event tap. A held key produces one toggle. If another app owns the
+binding, the idle menu reports the conflict and the host retries after ten
+seconds. Full-display sharing suspends the binding until an explicit Show.
+The separate extra shortcuts can require macOS Accessibility permission.
 
 The [saved shortcut types](../crates/freely-storage/src/shortcuts.rs) represent
 physical keys and modifier masks. Registration lives in the

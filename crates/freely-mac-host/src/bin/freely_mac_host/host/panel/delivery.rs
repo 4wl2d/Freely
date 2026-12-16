@@ -6,7 +6,7 @@ use crate::host::child::Delivery;
 use crate::host::{DisplayShare, Host};
 use freely_mac_host::local::DESKTOP_RELEASE;
 use freely_mac_host::protocol::{
-    DiagnosticsReply, DisplayShareRecovery, HintShortcutState, PanelCommand, ScreenContextRoute,
+    DiagnosticsReply, DisplayShareRecovery, PanelCommand, ScreenContextRoute, ShortcutState,
     TranscriptExportError,
 };
 
@@ -20,12 +20,12 @@ impl Host {
 
         panel.replies.send_connections(&panel.process);
         let sharing_inactive = self.shell.display_share() == DisplayShare::Inactive;
-        if DESKTOP_RELEASE && panel.visible && sharing_inactive {
+        if DESKTOP_RELEASE && panel.presented() && sharing_inactive {
             panel.send_recovery(self.hotkeys.recovery_available());
         }
 
         if panel.reveal_primary
-            && panel.visible
+            && panel.presented()
             && self.desired_visible
             && self.revision == panel.revision
             && sharing_inactive
@@ -36,12 +36,13 @@ impl Host {
             panel.reveal_primary = false;
         }
         if self.panel_actions.focus_question
-            && panel.visible
+            && panel.presented()
             && panel.process.try_send(PanelCommand::FocusQuestion) != Delivery::Full
         {
             self.panel_actions.focus_question = false;
         }
         if self.panel_actions.probe_passive
+            && panel.presented()
             && panel.process.try_send(PanelCommand::ProbePassive) != Delivery::Full
         {
             self.panel_actions.probe_passive = false;
@@ -65,21 +66,24 @@ impl Host {
             self.session_changed = false;
         }
         if self.panel_actions.confirm_end
-            && panel.visible
+            && panel.presented()
             && !self.session_changed
             && panel.process.try_send(PanelCommand::ConfirmEnd) != Delivery::Full
         {
             self.panel_actions.confirm_end = false;
         }
         if self.panel_actions.show_answer
-            && panel.visible
+            && panel.presented()
             && !self.session_changed
             && panel.process.try_send(PanelCommand::ShowAnswer) != Delivery::Full
         {
             self.panel_actions.show_answer = false;
         }
 
-        panel.send_hint_status(DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status()));
+        panel.send_shortcut_status(
+            DESKTOP_RELEASE.then(|| self.hotkeys.hint_shortcut_status()),
+            self.hotkeys.toggle_shortcut_status(),
+        );
         panel.replies.send_preferences(&panel.process);
         send_pending(
             &panel.process,
@@ -115,7 +119,7 @@ impl Panel {
         self.presentation_request = None;
         closing.shutdown.advance(
             &mut self.process,
-            PanelCommand::Hide {
+            PanelCommand::Shutdown {
                 revision: closing.revision,
             },
         );
@@ -155,18 +159,26 @@ impl Panel {
         }
     }
 
-    fn send_hint_status(&mut self, hint_shortcut: Option<HintShortcutState>) {
-        if let Some(status) =
-            hint_shortcut.filter(|status| self.hint_shortcut_sent != Some(*status))
-        {
-            if self
-                .process
-                .try_send(PanelCommand::HintShortcutStatus(status))
-                != Delivery::Full
-            {
-                self.hint_shortcut_sent = Some(status);
+    fn send_shortcut_status(&mut self, hint: Option<ShortcutState>, toggle: Option<ShortcutState>) {
+        let send = |status: Option<ShortcutState>,
+                    sent: &mut Option<ShortcutState>,
+                    command: fn(ShortcutState) -> PanelCommand| {
+            if let Some(status) = status.filter(|status| *sent != Some(*status)) {
+                if self.process.try_send(command(status)) != Delivery::Full {
+                    *sent = Some(status);
+                }
             }
-        }
+        };
+        send(
+            hint,
+            &mut self.hint_shortcut_sent,
+            PanelCommand::HintShortcutStatus,
+        );
+        send(
+            toggle,
+            &mut self.toggle_shortcut_sent,
+            PanelCommand::ToggleShortcutStatus,
+        );
     }
 
     fn send_diagnostics(&mut self, preparing: bool) {

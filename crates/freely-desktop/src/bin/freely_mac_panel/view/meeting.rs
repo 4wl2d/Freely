@@ -84,17 +84,6 @@ impl PanelView {
             .when(scroll_controls, |content| {
                 content.overflow_y_scroll().track_scroll(scroll)
             })
-            .when(
-                self.diagnostics_owner(DiagnosticsOrigin::Primary).is_some(),
-                |content| {
-                    content.child(self.diagnostics_controls(
-                        language,
-                        DiagnosticsOrigin::Primary,
-                        accessibility,
-                        cx,
-                    ))
-                },
-            )
             .child(controls)
             .when(
                 self.session_running && self.preparation.is_some() && !screen_open,
@@ -272,6 +261,20 @@ impl PanelView {
                             ))
                         })
                 })
+                .when(
+                    self.diagnostics_owner(DiagnosticsOrigin::Primary).is_some(),
+                    |controls| {
+                        controls.child(
+                            self.diagnostics_controls(
+                                language,
+                                DiagnosticsOrigin::Primary,
+                                accessibility,
+                                cx,
+                            )
+                            .max_w_full(),
+                        )
+                    },
+                )
         }
     }
 
@@ -481,7 +484,7 @@ impl PanelView {
                 .children(displayed),
         )
     }
-    pub(super) fn meeting_panel_control(
+    pub(crate) fn meeting_panel_control(
         &self,
         id: &'static str,
         label: &'static str,

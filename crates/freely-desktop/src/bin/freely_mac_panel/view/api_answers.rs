@@ -9,35 +9,42 @@ use crate::provider_store::{self, with_current_routes};
 use crate::view::text;
 use crate::Message;
 pub(super) use controls::render;
+use freely_desktop::answer_check::Issue;
 use freely_llm::macos_keychain::KeychainCredentialStore;
 use freely_llm::{
     desktop_api_keychain, CredentialStoring, DesktopApiAnswerConnection, InMemoryCredentialStore,
 };
 use freely_mac_host::protocol::{
-    ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate, MeetingLanguage, PanelEvent,
+    AnswerRouteSelection, ApiAnswerSelection, ApiAnswerSettingsFailure, ApiAnswerSettingsUpdate,
+    MeetingLanguage, PanelEvent,
 };
 use freely_storage::{ApiAnswerProvider, ApiAnswerSettings, GrokBuildAnswerSettings};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use zeroize::Zeroizing;
 
 const PAGE_SIZE: usize = 10;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Open,
     Back,
     Provider(ApiAnswerProvider),
     FocusKey,
-    LoadModels,
+    LoadModels(u64),
     UseAnotherKey,
-    Verify,
+    SelectModel { revision: u64, index: usize },
+    Page { revision: u64, page: usize },
+    Verify { revision: u64, index: usize },
     VerifyImage(u64),
-    Disconnect,
+    Disconnect(u64),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Failure {
+    Connection(Issue),
+    EmptyCatalog,
     Key,
     Catalog,
     Verification,
@@ -47,11 +54,13 @@ pub(crate) enum Failure {
     Publication,
     PublicationCleanupFailed,
     PublicationUnknown,
+    ReloadCleanupFailed,
     Worker,
 }
 
 enum Status {
     Idle,
+    Saved,
     Loading,
     Testing,
     TestingImage,
@@ -92,6 +101,9 @@ impl DraftCredential {
 pub(crate) struct ApiAnswers {
     pub saved: Option<ApiAnswerSettings>,
     pub open: bool,
+    expected: AnswerRouteSelection,
+    rejected: bool,
+    allow_saved_key: bool,
     provider: ApiAnswerProvider,
     credentials: Option<DraftCredential>,
     models: Vec<String>,
@@ -105,6 +117,9 @@ pub(crate) struct ApiAnswers {
 impl ApiAnswers {
     pub fn new(saved: Option<ApiAnswerSettings>) -> Self {
         Self {
+            expected: AnswerRouteSelection::default(),
+            rejected: false,
+            allow_saved_key: true,
             provider: saved
                 .as_ref()
                 .map_or(ApiAnswerProvider::OpenAi, |item| item.provider),
@@ -120,6 +135,30 @@ impl ApiAnswers {
         }
     }
 
+    pub(crate) fn reload(&self, saved: Option<ApiAnswerSettings>) -> Self {
+        Self {
+            // Proving image support is separate from text authorization.
+            rejected: self.rejected()
+                && self
+                    .saved
+                    .as_ref()
+                    .zip(saved.as_ref())
+                    .is_some_and(|(previous, next)| {
+                        previous.same_credential(next) && previous.model == next.model
+                    }),
+            revision: self.revision.wrapping_add(1),
+            ..Self::new(saved)
+        }
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.rejected && self.saved.is_some()
+    }
+
+    pub(crate) fn reject_saved(&mut self) {
+        self.rejected = self.saved.is_some();
+    }
+
     pub(crate) fn awaiting_save_receipt(&self) -> bool {
         matches!(self.status, Status::Saving(_))
     }
@@ -132,7 +171,11 @@ impl ApiAnswers {
     }
 
     pub fn requires_reload(&self) -> bool {
-        matches!(self.status, Status::Error(Failure::PublicationUnknown))
+        matches!(
+            self.status,
+            Status::Error(Failure::PublicationUnknown | Failure::ReloadCleanupFailed)
+                | Status::DurabilityWarning
+        )
     }
 
     fn reset_draft(&mut self) {
@@ -156,19 +199,23 @@ impl ApiAnswers {
     }
 
     fn refresh_field(&self, panel: &NativePanel, language: MeetingLanguage) {
-        let label = text(language, "API key", "Ключ API");
-        let placeholder = if self.saved_for_provider().is_some() {
+        let label = format!(
+            "{} · {}",
+            self.provider.label(),
+            text(language, "API key", "Ключ API")
+        );
+        let placeholder = if self.allow_saved_key && self.saved_for_provider().is_some() {
             text(
                 language,
                 "Leave blank to use saved key",
                 "Оставьте пустым для сохранённого ключа",
             )
         } else {
-            label
+            &label
         };
-        panel.label_api_key(label, placeholder);
+        panel.label_api_key(&label, placeholder);
         panel.show_api_key(
-            self.open && !self.busy() && !self.requires_reload() && self.models.is_empty(),
+            self.open && !self.busy() && !self.requires_reload() && self.credentials.is_none(),
         );
     }
 
@@ -178,14 +225,21 @@ impl ApiAnswers {
             .filter(|saved| saved.provider == self.provider)
     }
 
-    fn draft_for_key(&self, entered: &str) -> Result<DraftCredential, Failure> {
+    fn draft_for_key(&mut self, entered: &str) -> Result<DraftCredential, Failure> {
         if entered.is_empty() {
+            if let Some(draft) = &self.credentials {
+                return Ok(draft.clone());
+            }
+            if !self.allow_saved_key {
+                return Err(Failure::Key);
+            }
             let saved = self.saved_for_provider().ok_or(Failure::Key)?;
             return Ok(DraftCredential::Saved(
                 saved.clone(),
                 Arc::new(vault(saved)?),
             ));
         }
+        self.allow_saved_key = false;
         let credentials = Arc::new(InMemoryCredentialStore::default());
         credentials.save(entered).map_err(|_| Failure::Key)?;
         Ok(DraftCredential::Entered(credentials))
@@ -194,24 +248,32 @@ impl ApiAnswers {
     pub fn action(
         &mut self,
         action: Action,
+        expected: AnswerRouteSelection,
         panel: &NativePanel,
         language: MeetingLanguage,
         send: UnboundedSender<Message>,
     ) -> Option<PanelEvent> {
         match action {
-            Action::Open if !self.open => self.open = true,
+            Action::Open if !self.open => {
+                self.expected = expected;
+                if let Some(saved) = &self.saved {
+                    self.provider = saved.provider;
+                }
+                self.allow_saved_key = true;
+                self.open = true;
+            }
             Action::Back if !matches!(self.status, Status::Saving(_)) => self.close(panel),
             _ if !self.open || self.busy() || self.requires_reload() => return None,
             Action::Provider(provider) if provider != self.provider => {
                 panel.show_api_key(false);
                 self.reset_draft();
                 self.provider = provider;
+                self.allow_saved_key = true;
                 self.status = Status::Idle;
             }
             Action::FocusKey => panel.focus_api_key(),
-            Action::LoadModels if self.models.is_empty() => {
-                self.reset_draft();
-                let key = panel.read_and_clear_api_key();
+            Action::LoadModels(revision) if self.models.is_empty() && revision == self.revision => {
+                let key = Zeroizing::new(panel.read_and_clear_api_key());
                 match self.draft_for_key(&key) {
                     Ok(credentials) => {
                         self.credentials = Some(credentials.clone());
@@ -222,16 +284,31 @@ impl ApiAnswers {
             }
             Action::UseAnotherKey => {
                 self.reset_draft();
+                self.allow_saved_key = false;
                 self.status = Status::Idle;
             }
-            Action::Verify => {
-                if let Some((credentials, model)) = self.credentials.clone().zip(
-                    self.selected
-                        .and_then(|index| self.models.get(index))
-                        .cloned(),
-                ) {
-                    self.request(credentials, ConnectionCheck::Text(model), send);
+            Action::SelectModel { revision, index } => {
+                if revision == self.revision
+                    && self.models.get(index).is_some()
+                    && index / PAGE_SIZE == self.page
+                {
+                    self.selected = Some(index);
+                    self.status = Status::Idle;
                 }
+            }
+            Action::Page { revision, page } => {
+                if revision == self.revision && page < self.models.len().div_ceil(PAGE_SIZE) {
+                    self.page = page;
+                    self.selected = None;
+                }
+            }
+            Action::Verify { revision, index } => {
+                let model = self.reviewed_model(revision, index)?.to_owned();
+                self.request(
+                    self.credentials.clone()?,
+                    ConnectionCheck::Text(model),
+                    send,
+                );
             }
             Action::VerifyImage(revision) if self.image_probe_target(revision).is_some() => {
                 if panel.has_api_key_input() {
@@ -243,16 +320,33 @@ impl ApiAnswers {
                     }
                 }
             }
-            Action::Disconnect if self.saved.is_some() => {
+            Action::Disconnect(revision) if self.saved.is_some() && revision == self.revision => {
                 self.reset_draft();
                 self.status = Status::Saving(None);
                 self.refresh_field(panel, language);
-                return Some(PanelEvent::SetApiAnswerSettings(None));
+                return Some(self.publish(ApiAnswerSelection::Replace(None)));
             }
             _ => {}
         }
         self.refresh_field(panel, language);
         None
+    }
+
+    fn publish(&self, selection: ApiAnswerSelection) -> PanelEvent {
+        PanelEvent::PublishApiAnswer {
+            expected: Box::new(self.expected.clone()),
+            selection,
+        }
+    }
+
+    fn reviewed_model(&self, revision: u64, index: usize) -> Option<&str> {
+        if self.revision != revision
+            || self.selected != Some(index)
+            || index / PAGE_SIZE != self.page
+        {
+            return None;
+        }
+        self.models.get(index).map(String::as_str)
     }
 
     fn request(
@@ -269,19 +363,24 @@ impl ApiAnswers {
             ConnectionCheck::Text(_) => Status::Testing,
             ConnectionCheck::Image => Status::TestingImage,
         };
+        let expected = self.expected.clone();
         let worker = crate::worker::spawn(
             "freely-api-answer-setup",
             send,
-            move || check_connection(provider, credentials, check),
+            move || async move {
+                if matches!(&credentials, DraftCredential::Saved(scope, _) if expected.api_answer.as_ref() != Some(scope))
+                    || !provider_store::answers_unchanged(&expected)
+                {
+                    return Finished::Error(Failure::PublicationUnknown);
+                }
+                check_connection(provider, credentials, check).await
+            },
             Finished::Error(Failure::Worker),
             move |answer| Message::ApiAnswerFinished(revision, answer),
         );
         if let Ok(cancel) = worker {
             self.cancel = Some(cancel);
         } else {
-            if self.models.is_empty() {
-                self.credentials = None;
-            }
             self.status = Status::Error(Failure::Worker);
         }
     }
@@ -307,8 +406,7 @@ impl ApiAnswers {
                     .and_then(|saved| self.models.iter().position(|model| model == &saved.model));
                 self.page = self.selected.unwrap_or(0) / PAGE_SIZE;
                 if self.models.is_empty() {
-                    self.credentials = None;
-                    self.status = Status::Error(Failure::Catalog);
+                    self.status = Status::Error(Failure::EmptyCatalog);
                 } else {
                     self.status = Status::Idle;
                 }
@@ -327,22 +425,44 @@ impl ApiAnswers {
                 self.reset_draft();
                 self.status = Status::Saving(None);
                 self.refresh_field(panel, language);
-                return Some(PanelEvent::ConfirmApiImageInput(saved));
+                return Some(self.publish(ApiAnswerSelection::ConfirmImage(saved)));
             }
-            Finished::Error(error) => {
-                if matches!(self.status, Status::Loading) {
-                    self.credentials = None;
-                }
-                self.status = Status::Error(error);
-            }
+            Finished::Error(error) => self.failed(error),
         }
         self.refresh_field(panel, language);
         None
     }
 
+    fn failed(&mut self, error: Failure) {
+        if let Failure::Connection(issue) = error {
+            let saved = self.saved_for_provider();
+            let testing_saved_key = matches!(&self.credentials, Some(DraftCredential::Saved(scope, _)) if Some(scope) == saved)
+                || (matches!(self.status, Status::TestingImage) && saved.is_some());
+            let testing_saved_model = matches!(self.status, Status::Testing)
+                && saved.is_some_and(|item| {
+                    self.selected.and_then(|index| self.models.get(index)) == Some(&item.model)
+                });
+            if testing_saved_key
+                && (issue.needs_key() || (issue == Issue::Permission && testing_saved_model))
+            {
+                self.rejected = true;
+            }
+            if issue.needs_key() {
+                self.reset_draft();
+            }
+        }
+        if matches!(error, Failure::PublicationUnknown) {
+            self.reset_draft();
+        }
+        self.status = Status::Error(error);
+    }
+
     fn image_probe_target(&self, revision: u64) -> Option<&ApiAnswerSettings> {
         self.saved_for_provider().filter(|saved| {
             self.revision == revision
+                && !self.rejected()
+                && self.allow_saved_key
+                && self.credentials.is_none()
                 && self.models.is_empty()
                 && saved.provider.supports_image_probe()
                 && !saved.image_input_verified()
@@ -358,16 +478,16 @@ impl ApiAnswers {
             DraftCredential::Saved(mut saved, _) => {
                 saved.set_model(model);
                 self.status = Status::Saving(None);
-                return Some(PanelEvent::ReuseApiAnswerSettings(saved));
+                return Some(self.publish(ApiAnswerSelection::Reuse(saved)));
             }
             DraftCredential::Entered(credentials) => credentials,
         };
         // Verification can outlive a canceled draft, so the worker never writes Keychain.
         let settings = ApiAnswerSettings::new(self.provider, model);
-        let key = credentials.load().ok().flatten();
+        let key = credentials.load().ok().flatten().map(Zeroizing::new);
         if key.is_some_and(|key| vault(&settings).is_ok_and(|vault| vault.save(&key).is_ok())) {
             self.status = Status::Saving(Some(settings.clone()));
-            Some(PanelEvent::SetApiAnswerSettings(Some(settings)))
+            Some(self.publish(ApiAnswerSelection::Replace(Some(settings))))
         } else {
             let _ = retire(&settings);
             self.status = Status::Error(Failure::Vault);
@@ -388,12 +508,21 @@ impl ApiAnswers {
             Ok(update) => {
                 let replaces_local = update.saved.is_some();
                 self.saved = update.saved;
+                self.rejected = false;
+                self.allow_saved_key = true;
+                self.expected = AnswerRouteSelection {
+                    api_answer: self.saved.clone(),
+                    ..Default::default()
+                };
                 let retired = update.retired_api_answer.as_ref().filter(|retired| {
                     self.saved
                         .as_ref()
                         .is_none_or(|saved| !saved.same_credential(retired))
                 });
                 self.status = retirement_status(retired, update.durability_warning);
+                if replaces_local && matches!(self.status, Status::Idle) {
+                    self.status = Status::Saved;
+                }
                 replaces_local
             }
             Err(ApiAnswerSettingsFailure::Rejected(_)) => {
@@ -405,10 +534,18 @@ impl ApiAnswers {
                 self.status = Status::Error(error);
                 false
             }
-            Err(
-                ApiAnswerSettingsFailure::PublicationUnknown(_)
-                | ApiAnswerSettingsFailure::SelectionChanged,
-            ) => {
+            Err(ApiAnswerSettingsFailure::SelectionChanged) => {
+                // A stale draft was not published. Recheck under the writer
+                // lock before removing any freshly staged vault entry.
+                let cleanup = retirement_status(staged.as_ref(), false);
+                self.status = Status::Error(if matches!(cleanup, Status::RetirementWarning) {
+                    Failure::ReloadCleanupFailed
+                } else {
+                    Failure::PublicationUnknown
+                });
+                false
+            }
+            Err(ApiAnswerSettingsFailure::PublicationUnknown(_)) => {
                 self.status = Status::Error(Failure::PublicationUnknown);
                 false
             }
@@ -486,16 +623,16 @@ async fn check_connection(
     credentials: DraftCredential,
     check: ConnectionCheck,
 ) -> Finished {
+    let failed = |error: freely_llm::LlmError, fallback| {
+        Finished::Error(Issue::from_error(&error).map_or(fallback, Failure::Connection))
+    };
+    let timeout = || Finished::Error(Failure::Connection(Issue::Unreachable));
     if matches!(check, ConnectionCheck::Image) {
         let DraftCredential::Saved(saved, store) = credentials else {
             return Finished::Error(Failure::ImageVerification);
         };
         if saved.provider != provider || !provider.supports_image_probe() {
             return Finished::Error(Failure::ImageVerification);
-        }
-        let committed = provider_store::read();
-        if !committed.is_ok_and(|settings| settings.api_answer.as_ref() == Some(&saved)) {
-            return Finished::Error(Failure::PublicationUnknown);
         }
         let connection = DesktopApiAnswerConnection::new(provider, store);
         return match tokio::time::timeout(
@@ -505,21 +642,21 @@ async fn check_connection(
         .await
         {
             Ok(Ok(())) => Finished::ImageVerified(saved),
-            _ => Finished::Error(Failure::ImageVerification),
+            Ok(Err(error)) => failed(error, Failure::ImageVerification),
+            Err(_) => timeout(),
         };
     }
     let connection = DesktopApiAnswerConnection::new(provider, credentials.store());
     let ConnectionCheck::Text(model) = check else {
         return match tokio::time::timeout(Duration::from_secs(30), connection.models()).await {
             Ok(Ok(models)) => Finished::Catalog(models),
-            _ => Finished::Error(Failure::Catalog),
+            Ok(Err(error)) => failed(error, Failure::Catalog),
+            Err(_) => timeout(),
         };
     };
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(30), connection.verify(&model)).await,
-        Ok(Ok(()))
-    ) {
-        return Finished::Error(Failure::Verification);
+    match tokio::time::timeout(Duration::from_secs(30), connection.verify(&model)).await {
+        Ok(Ok(())) => Finished::Verified(model),
+        Ok(Err(error)) => failed(error, Failure::Verification),
+        Err(_) => timeout(),
     }
-    Finished::Verified(model)
 }

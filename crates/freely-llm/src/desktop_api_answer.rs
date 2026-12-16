@@ -1,3 +1,6 @@
+mod issue;
+pub use issue::AnswerConnectionIssue;
+
 use crate::chat_completions::NamedChatProfile;
 use crate::compatible_chat::CompatibleChatProvider;
 use crate::{

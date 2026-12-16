@@ -330,6 +330,8 @@ pub enum PreferencesError {
     InvalidConfiguration,
     #[error("Confirm audio sharing for the current speech connection and selected sources.")]
     CloudSpeechConsentRequired,
+    #[error("The AI connection changed. Hide and reopen Freely to review it or choose transcription only.")]
+    AnswerSelectionChanged,
     #[error("Use a valid key with Command or Control for each enabled shortcut.")]
     InvalidShortcut,
     #[error(

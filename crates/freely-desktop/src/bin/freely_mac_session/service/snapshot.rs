@@ -18,8 +18,10 @@ pub(super) fn snapshot(
     slices: &AppStateSlices,
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
     allow_audio_retry: bool,
+    previously_denied: bool,
 ) -> SessionSnapshot {
     let mut result = session_status(&slices.session_status.borrow(), allow_audio_retry);
+    result.answer_access_denied = previously_denied;
     let trace_scene = scene_trace::enabled();
     project_answer(
         &mut result,
@@ -100,6 +102,9 @@ fn project_answer(
     presentation: Option<(&PresentationSession<'_>, SessionEpoch)>,
     trace_scene: bool,
 ) {
+    if let Some(access) = freely_desktop::answer_check::meeting_access(slice) {
+        snapshot.answer_access_denied = access == freely_desktop::answer_check::Access::Denied;
+    }
     let displayed = slice.presentation.displayed();
     if let Some(answer) = displayed {
         snapshot.answer = panel_answer(&answer.text);
@@ -215,6 +220,47 @@ mod tests {
     use freely_core::{AppError, AppErrorCategory, AppErrorDomain, SessionId};
 
     #[test]
+    fn answer_access_survives_hide_and_clearing_until_a_completed_retry() {
+        use freely_core::{GenerationIdentity, QuestionState};
+        let slices = AppStateSlices::new();
+        let access = |previously_denied| {
+            snapshot(&slices, None, false, previously_denied).answer_access_denied
+        };
+        assert!(!access(false));
+        slices.answer.send_modify(|slice| {
+            let question = QuestionState::manual("fixture");
+            let identity = GenerationIdentity::new(SessionEpoch(4), question.id, question.revision);
+            slice.presentation.begin(identity, question);
+            slice.presentation.finish(
+                identity,
+                AnswerLifecycle::Failed,
+                None,
+                Some(AppError::new(
+                    AppErrorDomain::Credentials,
+                    AppErrorCategory::PermissionDenied,
+                    "Reconnect in Settings",
+                    "answer_access_denied",
+                )),
+            );
+        });
+        assert!(access(false));
+        slices
+            .answer
+            .send_modify(|slice| *slice = AnswerSlice::default());
+        assert!(access(true));
+        slices.answer.send_modify(|slice| {
+            let question = QuestionState::manual("retry");
+            let identity = GenerationIdentity::new(SessionEpoch(4), question.id, question.revision);
+            slice.presentation.begin(identity, question);
+            slice.presentation.append("recovered", identity);
+            slice
+                .presentation
+                .finish(identity, AnswerLifecycle::Completed, None, None);
+        });
+        assert!(!access(true));
+    }
+
+    #[test]
     fn exports_belong_to_the_current_active_meeting_even_with_only_a_gap() {
         use freely_core::{AudioDiscontinuity, DiscontinuityCause, SourceEpoch};
 
@@ -224,7 +270,7 @@ mod tests {
             status.session_id = Some(id);
             status.phase = SessionPhase::Running;
         });
-        assert!(snapshot(&slices, None, false)
+        assert!(snapshot(&slices, None, false, false)
             .transcript_export_id
             .is_none());
         slices.transcript.send_modify(|transcript| {
@@ -248,7 +294,7 @@ mod tests {
             slices
                 .session_status
                 .send_modify(|status| status.phase = phase);
-            let current = snapshot(&slices, None, false);
+            let current = snapshot(&slices, None, false, false);
             assert_eq!(current.transcript_segments, 0);
             assert_eq!(current.transcript.len(), 1);
             assert_eq!(

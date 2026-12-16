@@ -456,6 +456,7 @@ async fn rate_limit_retracts_pending_text_and_stops_pcm_without_reconnecting() {
 async fn probe_confirms_an_authenticated_session_and_closes_without_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let recognizer = recognizer_at(listener.local_addr().unwrap());
+    crate::test_support::deny_upgrade(&listener, recognizer.verify_connection()).await;
     let server = async {
         let mut socket = accept_scribe(&listener).await;
         start_session(&mut socket, MODEL).await;

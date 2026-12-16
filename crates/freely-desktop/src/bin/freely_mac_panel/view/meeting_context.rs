@@ -161,6 +161,16 @@ impl MeetingContextPanel {
         matches!(self.status, Status::Reload)
     }
 
+    pub(super) fn recover(
+        &mut self,
+        saved: Option<MeetingContextSettings>,
+        panel: &dyn InstructionsHost,
+    ) {
+        self.close(panel);
+        self.saved = saved;
+        self.status = Status::Editing;
+    }
+
     pub(crate) fn close(&mut self, panel: &dyn InstructionsHost) {
         self.draft = None;
         self.profiles = None;

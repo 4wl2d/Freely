@@ -28,3 +28,6 @@ tonic = { version = "0.14", default-features = false, features = ["channel", "tl
 tonic-prost = "0.14"
 url.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+h2 = "0.4"

@@ -49,6 +49,17 @@ async fn respond(mut stream: TcpStream, status: u16, headers: &str, body: &str) 
 }
 
 #[tokio::test]
+async fn xai_catalog_reports_an_authentication_failure_for_a_rejected_key() {
+    let (listener, endpoint, adapter) = setup(Some(KEY)).await;
+    crate::http::fixture::assert_catalog_denial(
+        &listener,
+        "/v1/language-models",
+        adapter.models_at(endpoint),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn catalog_preserves_text_model_ids_and_wire_order_without_flattening_aliases() {
     within(async {
         let (server, endpoint, provider) = setup(Some(KEY)).await;

@@ -9,6 +9,14 @@ pub(super) fn valid_identifier(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
+pub(super) fn valid_bearer_token(token: &[u8]) -> bool {
+    !token.is_empty()
+        && token.iter().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+        })
+}
+
 pub(super) fn api_key_header(prefix: &str, key: &str) -> Result<HeaderValue, CloudSpeechError> {
     if !valid_identifier(key, 4_096) {
         return Err(CloudSpeechError::Authentication);

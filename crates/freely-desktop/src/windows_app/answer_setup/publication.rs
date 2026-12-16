@@ -26,9 +26,9 @@ pub(super) fn publish_answer_selection(
                 next.custom_answer.is_none(),
                 "Review the selected custom connection before disconnecting."
             );
-            if next.grok_build_answer.is_some() {
+            if next.chatgpt_answer.is_some() || next.grok_build_answer.is_some() {
                 *current = next;
-                anyhow::bail!("Open Grok Build settings to disconnect the selected account.");
+                anyhow::bail!("Open the selected plan’s settings to disconnect the account.");
             }
             next.clear_answer_routes();
             None
@@ -42,6 +42,7 @@ pub(super) fn publish_answer_selection(
             let stored = vault(&settings);
             let key = pending
                 .load()?
+                .map(zeroize::Zeroizing::new)
                 .ok_or(CredentialStoreError::InvalidCredential)?;
             if let Err(error) = stored.save(&key) {
                 let _ = stored.delete();
@@ -217,6 +218,51 @@ mod tests {
         .is_err());
         assert_eq!(current, changed);
         assert_eq!(test.store.read_existing().unwrap(), changed);
+    }
+
+    #[test]
+    fn a_generic_disconnect_cannot_bypass_plan_account_retirement() {
+        for chatgpt in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = DesktopSettingsStore::new(directory.path());
+            let mut saved = DesktopSettings::default();
+            if chatgpt {
+                let mut metadata =
+                    freely_storage::ChatGptPlanMetadata::new(uuid::Uuid::new_v4()).unwrap();
+                let pending = freely_storage::ChatGptPendingRegistration {
+                    account_id: uuid::Uuid::new_v4(),
+                    issued_client_id: "fixture-client".into(),
+                };
+                metadata.set_pending_registration(pending.clone()).unwrap();
+                metadata
+                    .finish_pending_registration(&pending, "fixture-subject".into())
+                    .unwrap();
+                saved.chatgpt = Some(metadata);
+                saved
+                    .select_chatgpt_answer(Some(freely_storage::ChatGptPlanAnswerSettings {
+                        account_id: pending.account_id,
+                        model_slug: "fixture".into(),
+                    }))
+                    .unwrap();
+            } else {
+                saved
+                    .select_grok_build_answer(Some(freely_storage::GrokBuildAnswerSettings {
+                        model: "grok-4.7".into(),
+                    }))
+                    .unwrap();
+            }
+            store.open_writer().unwrap().save(&saved).unwrap();
+            let mut observed = saved.clone();
+            assert!(publish_answer_selection(
+                &store,
+                &mut observed,
+                AnswerSelection::Disconnected,
+                Some(&saved),
+                |_| panic!("plan retirement does not own any API key")
+            )
+            .is_err());
+            assert_eq!(store.read_existing().unwrap(), saved);
+        }
     }
 
     #[test]

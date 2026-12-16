@@ -9,6 +9,20 @@ use gpui::AsyncApp;
 
 impl PanelRuntime {
     pub(super) fn dispatch(&mut self, cx: &mut AsyncApp, message: Message) -> anyhow::Result<Flow> {
+        // A verification can finish after ordering out the panel. Defer its
+        // publication until the owning editor is visible to recheck it.
+        if self.hidden
+            && matches!(
+                message,
+                Message::ApiAnswerFinished(..)
+                    | Message::LocalAnswerFinished(..)
+                    | Message::CustomAnswerFinished(..)
+                    | Message::CloudSpeechFinished(..)
+            )
+        {
+            self.deferred_verifications.push(message);
+            return Ok(Flow::Continue);
+        }
         if self.panel.actions_open() && !message.keeps_actions_open() {
             self.window.update(cx, |view, _, cx| {
                 view.dismiss_actions(&self.panel, false);
@@ -41,7 +55,7 @@ impl PanelRuntime {
             Message::PanelDragStarted { origin, compact } => {
                 self.begin_drag(cx, origin, compact)?
             }
-            Message::PollPanelDrag(revision) => self.poll_drag(cx, revision)?,
+            Message::PanelDragEnded => self.end_drag()?,
             Message::DisplaysChanged => self.displays_changed(),
 
             Message::OpenSettingsSection(section) => {
@@ -67,6 +81,11 @@ impl PanelRuntime {
                 self.update_checked(cx, revision, status, running)?
             }
             Message::IdleMenuLanguageChanged(language) => self.refresh_menu(language, running),
+            Message::Quit => {
+                if self.desktop && !running {
+                    super::publish(&freely_mac_host::protocol::PanelEvent::Quit)?;
+                }
+            }
             Message::ProbeFinished => self.probing = false,
 
             Message::Welcome(action) => self.welcome(cx, action, running)?,
@@ -129,11 +148,11 @@ impl PanelRuntime {
     ) -> anyhow::Result<Flow> {
         use PanelCommand::*;
         match command {
-            // Show was consumed once, before the reader and GPUI were started.
-            Show(_) => {}
-            Hide { revision } => {
+            Show(launch) => self.restore(cx, *launch)?,
+            Hide { revision } => self.conceal(cx, revision)?,
+            Shutdown { revision } => {
                 if revision >= self.revision {
-                    return Ok(Flow::Hide(revision));
+                    return Ok(Flow::Shutdown(revision));
                 }
             }
             RevealPrimary { revision } => self.reveal(cx, revision)?,
@@ -160,6 +179,15 @@ impl PanelRuntime {
             PanelOpacityResult(result) => self.opacity_saved(cx, result)?,
             TextSizeResult(result) => self.text_size_saved(cx, result)?,
             HintShortcutStatus(status) => self.hint_status(cx, status)?,
+            ToggleShortcutStatus(status) => {
+                if self.toggle_shortcut != Some(status) {
+                    self.toggle_shortcut = Some(status);
+                    let language = self
+                        .window
+                        .read_with(cx, |view, _| view.settings_language())?;
+                    self.refresh_menu(language, running);
+                }
+            }
             HintShortcutResult(result) => self.hint_saved(cx, result)?,
             AnswerLanguageResult { request_id, result } => {
                 self.answer_language_saved(cx, request_id, result)?

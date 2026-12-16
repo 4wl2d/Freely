@@ -20,6 +20,7 @@ pub(super) fn render_model(
 ) -> Div {
     const MIB: f64 = 1024.0 * 1024.0;
     let selected = &desktop.settings.local_speech;
+    let guided = show_recommendations && desktop.onboarding.is_some();
     let prepared = &desktop.local_model;
     let matches_selection = &prepared.selection == selected;
     let installation = prepared
@@ -40,6 +41,9 @@ pub(super) fn render_model(
             "Parakeet TDT v3 · Recommended",
             "Parakeet TDT v3 · Рекомендуется",
         ),
+        DesktopLocalSpeechModel::Whisper { model_id } if guided => {
+            freely_desktop::onboarding::whisper_name(model_id)
+        }
         DesktopLocalSpeechModel::Whisper { model_id } => model_id.as_str(),
     };
     let card = style
@@ -61,32 +65,48 @@ pub(super) fn render_model(
             card.children(installation_paths())
         })
         .when(desktop.settings.cloud_speech.is_none(), |card| {
-            card.child(style.control(
-                cx,
-                "local-model-options",
-                match (show_recommendations, options_open) {
-                    (true, false) => {
-                        style.t("Show all model variants", "Показать все варианты моделей")
-                    }
-                    (true, true) => style.t("Show fewer models", "Свернуть список моделей"),
-                    (false, false) => style.t("Choose local model", "Выбрать локальную модель"),
-                    (false, true) => style.t("Close model choices", "Скрыть список моделей"),
-                },
-                false,
-                SetupWindow::toggle_local_model_options,
-            ))
-            .when(show_recommendations || options_open, |card| {
-                card.child(render_local_model_choices(
-                    selected,
-                    options_open,
-                    show_recommendations,
-                    accessibility.filter(|_| show_recommendations),
-                    style,
+            let toggle = if guided {
+                style.setup_control(
                     cx,
-                ))
-            })
+                    accessibility,
+                    AccessibilityTarget::GuideModelChoices,
+                    "guide-model-choices",
+                    if options_open {
+                        style.t("Close model choices", "Скрыть список моделей")
+                    } else {
+                        style.t("Choose another model", "Выбрать другую модель")
+                    },
+                    false,
+                )
+            } else {
+                style.control(
+                    cx,
+                    "local-model-options",
+                    match (show_recommendations, options_open) {
+                        (true, false) => {
+                            style.t("Show all model variants", "Показать все варианты моделей")
+                        }
+                        (true, true) => style.t("Show fewer models", "Свернуть список моделей"),
+                        (false, false) => style.t("Choose local model", "Выбрать локальную модель"),
+                        (false, true) => style.t("Close model choices", "Скрыть список моделей"),
+                    },
+                    false,
+                    SetupWindow::toggle_local_model_options,
+                )
+            };
+            card.child(toggle)
+                .when((show_recommendations && !guided) || options_open, |card| {
+                    card.child(render_local_model_choices(
+                        selected,
+                        options_open,
+                        show_recommendations,
+                        accessibility.filter(|_| show_recommendations),
+                        style,
+                        cx,
+                    ))
+                })
         })
-        .when(show_recommendations, |card| {
+        .when(show_recommendations && !guided, |card| {
             card.children(installation_paths())
         });
     if !matches_selection {
@@ -243,6 +263,16 @@ fn render_local_model_choices(
                 manifest.bytes as f64 / (1024.0 * 1024.0),
                 style.t("MiB", "МиБ"),
             );
+            if show_all && target.is_none() {
+                return Some(style.choice_control(
+                    cx,
+                    accessibility,
+                    ("select-local-whisper", index),
+                    label,
+                    selected == &selection,
+                    AccessibilityChoice::Audio(AudioChoice::WhisperVariant(manifest.id.clone())),
+                ));
+            }
             Some(
                 style
                     .control(
@@ -272,12 +302,7 @@ fn show_whisper_model(
         || matches!(selected, DesktopLocalSpeechModel::Whisper { model_id } if model_id == &model.manifest().id)
 }
 
-pub(super) fn render_sources(
-    desktop: &Desktop,
-    accessibility: Option<&AccessibilityFrame>,
-    style: Style,
-    cx: &Context<SetupWindow>,
-) -> Div {
+pub(super) fn source_labels(desktop: &Desktop, style: Style) -> (&str, &str) {
     let audio = &desktop.settings.preferences.audio;
     let off = style.t("Off", "Выкл.");
     let default = style.t("Windows default", "По умолчанию в Windows");
@@ -311,6 +336,18 @@ pub(super) fn render_sources(
             }),
     };
 
+    (mic, application)
+}
+
+pub(super) fn render_sources(
+    desktop: &Desktop,
+    accessibility: Option<&AccessibilityFrame>,
+    style: Style,
+    cx: &Context<SetupWindow>,
+) -> Div {
+    let (mic, application) = source_labels(desktop, style);
+    let off = style.t("Off", "Выкл.");
+    let default = style.t("Windows default", "По умолчанию в Windows");
     let mut card = style
         .card()
         .child(style.choice_control(

@@ -70,7 +70,7 @@ pub(super) struct ModelPreparation {
 }
 
 impl ModelPreparation {
-    fn new(info: Option<ModelInfo>, state: ModelState) -> Self {
+    pub(super) fn new(info: Option<ModelInfo>, state: ModelState) -> Self {
         Self {
             info,
             state,

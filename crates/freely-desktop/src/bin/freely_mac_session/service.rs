@@ -183,7 +183,7 @@ async fn serve(
     }
     scene_trace::export_automatic_help(benchmark_session).await;
 
-    let terminal = snapshot(&coordinator.slices, None, false);
+    let terminal = snapshot(&coordinator.slices, None, false, false);
     let hidden_idle_end = DESKTOP_RELEASE
         && started.local_speech.is_some()
         && started.transcription_only
@@ -243,6 +243,10 @@ impl Channels {
         plan_endpoint: Option<PlanEndpoint>,
         output: &mut impl Write,
     ) -> Result<Option<PreparedSession>> {
+        let speech_route = request
+            .cloud_speech
+            .as_ref()
+            .and_then(|grant| freely_desktop::cloud_speech::speech_route_id(&grant.connection));
         let opening = PreparedSession::open(request, ui, retirement, plan_endpoint);
         tokio::pin!(opening);
         let prepared = loop {
@@ -273,17 +277,27 @@ impl Channels {
         match prepared {
             Ok(prepared) => Ok(Some(prepared)),
             Err(error) => {
-                publish(
-                    output,
-                    SessionSnapshot {
-                        status: SessionStatus::Stopped,
-                        error: Some(limited(&format!("{error:#}"), 2 * 1024).into()),
-                        ..Default::default()
-                    },
-                )?;
+                publish(output, preparation_failure(&error, speech_route))?;
                 Ok(None)
             }
         }
+    }
+}
+
+fn preparation_failure(error: &anyhow::Error, speech_route: Option<[u8; 32]>) -> SessionSnapshot {
+    use freely_stt::CloudSpeechError;
+    let answer_access_denied = error
+        .downcast_ref::<freely_desktop::grok_build::DesktopGrokBuildError>()
+        .is_some_and(freely_desktop::grok_build::DesktopGrokBuildError::requires_reconnect);
+    let rejected_speech_route = speech_route.filter(|_| {
+        error.downcast_ref::<CloudSpeechError>() == Some(&CloudSpeechError::Authentication)
+    });
+    SessionSnapshot {
+        status: SessionStatus::Stopped,
+        answer_access_denied,
+        rejected_speech_route,
+        error: Some(limited(&format!("{error:#}"), 2 * 1024).into()),
+        ..Default::default()
     }
 }
 

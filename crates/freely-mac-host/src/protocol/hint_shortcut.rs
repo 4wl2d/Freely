@@ -31,10 +31,13 @@ pub enum HintShortcutAvailability {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HintShortcutState {
+pub struct ShortcutState {
     pub chord: Option<ShortcutChord>,
     pub availability: HintShortcutAvailability,
 }
+
+pub type HintShortcutState = ShortcutState;
+pub type ToggleShortcutState = ShortcutState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

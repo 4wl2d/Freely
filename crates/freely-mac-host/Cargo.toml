@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-desktop-release = ["dep:freely-llm"]
+desktop-release = ["dep:freely-llm", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 
 [dependencies]
 freely-storage = { path = "../freely-storage" }
@@ -15,6 +15,9 @@ serde_json.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 freely-llm = { path = "../freely-llm", optional = true }
 libc.workspace = true
+objc2 = { workspace = true, optional = true }
+objc2-app-kit = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
 objc2-core-foundation.workspace = true
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGEvent", "CGEventTypes"] }
 

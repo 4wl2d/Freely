@@ -32,6 +32,42 @@ fn notice_label(notice: Notice, language: MeetingLanguage) -> &'static str {
             "Sign in to this ChatGPT account again.",
             "Войдите в этот аккаунт ChatGPT снова.",
         ),
+        Notice::Failed(Failure::SignedBuildRequired) => tr(
+            "Install a Developer ID signed copy of Freely to use a ChatGPT plan.",
+            "Для работы с планом ChatGPT установите сборку Freely с подписью Developer ID.",
+        ),
+        Notice::Failed(Failure::Denied) => tr(
+            "ChatGPT sign-in was declined. Sign in again to continue.",
+            "Вход в ChatGPT отклонён. Чтобы продолжить, войдите снова.",
+        ),
+        Notice::Failed(Failure::ClientRejected) => tr(
+            "ChatGPT rejected this registration. Remove any pending registration and start a new sign-in.",
+            "ChatGPT отклонил регистрацию. Удалите незавершённую регистрацию, если она есть, и начните новый вход.",
+        ),
+        Notice::Failed(Failure::TimedOut) => tr(
+            "The ChatGPT request timed out. Try again.",
+            "Время ожидания ответа ChatGPT истекло. Повторите попытку.",
+        ),
+        Notice::Failed(Failure::InvalidIdentity) => tr(
+            "ChatGPT could not verify this identity. Sign in with the selected account.",
+            "Не удалось подтвердить личность в ChatGPT. Войдите в выбранный аккаунт.",
+        ),
+        Notice::Failed(Failure::SignOutPending) => tr(
+            "Choose Disconnect to finish signing out, then sign in again.",
+            "Нажмите «Отключить», чтобы завершить выход, затем войдите снова.",
+        ),
+        Notice::Failed(Failure::AccessDenied) => tr(
+            "ChatGPT denied access. Check your plan and reload the account’s models.",
+            "ChatGPT отказал в доступе. Проверьте план и обновите список моделей аккаунта.",
+        ),
+        Notice::Failed(Failure::ModelUnavailable) => tr(
+            "This model is unavailable. Reload the account’s models and choose another.",
+            "Эта модель недоступна. Обновите список моделей аккаунта и выберите другую.",
+        ),
+        Notice::Failed(Failure::Verification) => tr(
+            "The model did not finish the test. Check your plan or choose another model.",
+            "Модель не завершила проверку. Проверьте план или выберите другую модель.",
+        ),
         Notice::Failed(Failure::PermissionMissing) => tr(
             "This account did not grant plan use.",
             "Этот аккаунт не предоставил разрешение на использование плана.",
@@ -44,9 +80,17 @@ fn notice_label(notice: Notice, language: MeetingLanguage) -> &'static str {
             "This ChatGPT plan reached a limit. Try again shortly.",
             "Достигнут лимит плана ChatGPT. Повторите попытку позже.",
         ),
-        Notice::Failed(Failure::Unavailable) => tr(
-            "The ChatGPT connection or credential store is unavailable.",
-            "Подключение ChatGPT или хранилище учётных данных недоступно.",
+        Notice::Failed(Failure::Connection) => tr(
+            "Could not reach ChatGPT. Check your connection and try again.",
+            "Не удалось связаться с ChatGPT. Проверьте подключение и повторите попытку.",
+        ),
+        Notice::Failed(Failure::CallbackUnavailable) => tr(
+            "Could not start the local browser callback. Close other sign-in attempts and try again.",
+            "Не удалось запустить локальный обработчик входа. Завершите другие попытки входа и повторите.",
+        ),
+        Notice::Failed(Failure::Vault) => tr(
+            "Could not access this account. Unlock Keychain or finish the active meeting and try again.",
+            "Не удалось открыть аккаунт. Разблокируйте Связку ключей или завершите встречу и повторите попытку.",
         ),
         Notice::Failed(Failure::PlanFinishing) => tr(
             "ChatGPT is finishing work from the previous meeting. Refresh accounts in a moment.",
@@ -91,9 +135,20 @@ pub(crate) fn render(
         .min_h_0()
         .gap_3()
         .overflow_y_scroll()
-        .child(tr("Answers use the approved ChatGPT plan.", "Ответы используют подтверждённый план ChatGPT."))
+        .child(if settings.signed_build_required {
+            tr("This copy of Freely cannot use a ChatGPT plan in meetings. Install a Developer ID signed build, choose another provider or use transcription only.",
+               "Эта сборка Freely не поддерживает план ChatGPT на встречах. Установите сборку с подписью Developer ID, выберите другой сервис или только расшифровку.")
+        } else {
+            tr("Sign in through ChatGPT, approve plan use, then choose a model.",
+               "Войдите через ChatGPT, разрешите использование плана и выберите модель.")
+        })
         .when_some(settings.selected.as_ref(), |body, selected| {
-            body.child(format!("{} · {}", tr("Selected model", "Выбранная модель"), selected.model_slug))
+            let label = if settings.rejected() {
+                tr("Verify again", "Проверьте снова")
+            } else {
+                tr("Saved model", "Сохранённая модель")
+            };
+            body.child(format!("{label} · {}", selected.model_slug))
         })
         .when_some(settings.pending.as_ref(), |body, pending| {
             match &pending.operation {
@@ -114,12 +169,12 @@ pub(crate) fn render(
         .when(idle, |body| {
             body.child(div().flex().flex_wrap().gap_2()
                 .child(button("chatgpt-refresh", tr("Refresh accounts", "Обновить аккаунты"), false, Action::Refresh))
-                .when(settings.registration_prompt.is_none(), |actions| {
-                    actions.child(button("chatgpt-sign-in", tr("Sign in to ChatGPT", "Войти в ChatGPT"), true, Action::NewAccount))
+                .when(settings.registration_prompt.is_none() && !settings.signed_build_required, |actions| {
+                    actions.child(button("chatgpt-sign-in", tr("Sign in to ChatGPT", "Войти в ChatGPT"), settings.accounts.is_empty(), Action::NewAccount))
                 })
                 .when_some(settings.registration_prompt, |actions, request_id| {
                     actions
-                        .child(button("chatgpt-resume-sign-in", tr("Resume sign-in", "Продолжить вход"), true, Action::ResumePending(request_id)))
+                        .when(!settings.signed_build_required, |actions| actions.child(button("chatgpt-resume-sign-in", tr("Resume sign-in", "Продолжить вход"), true, Action::ResumePending(request_id))))
                         .child(button("chatgpt-remove-pending", tr("Remove pending registration", "Удалить незавершённую регистрацию"), false, Action::RemovePendingRegistration(request_id)))
                 }))
                 .when(!settings.accounts.is_empty(), |body| {
@@ -148,13 +203,13 @@ pub(crate) fn render(
         .when_some(settings.focused_account.as_ref().filter(|_| idle), |body, account| {
             let scoped = |action| Action::ForAccount(account.clone(), action);
             body.child(div().flex().flex_wrap().gap_2()
-                .child(button("chatgpt-reauthorize", tr("Sign in again", "Войти снова"), false, scoped(AccountAction::Reauthorize)))
+                .when(!settings.signed_build_required, |actions| actions.child(button("chatgpt-reauthorize", tr("Sign in again", "Войти снова"), settings.profile.is_none(), scoped(AccountAction::Reauthorize))))
                 .child(button("chatgpt-disconnect", tr("Disconnect", "Отключить"), false, scoped(AccountAction::Disconnect)))
                 .when(settings.profile.as_ref().is_some_and(|p| p.permission && !p.approved), |actions| {
                     actions.child(button("chatgpt-approve", tr("Approve use of this ChatGPT plan", "Разрешить использование этого плана ChatGPT"), true, scoped(AccountAction::Approve)))
                 })
                 .when(settings.plan_approved(), |actions| {
-                    actions.child(button("chatgpt-catalog", tr("Load account models", "Загрузить модели аккаунта"), false, scoped(AccountAction::Catalog)))
+                    actions.child(button("chatgpt-catalog", tr("Load account models", "Загрузить модели аккаунта"), settings.catalog.is_none(), scoped(AccountAction::Catalog)))
                 }))
         })
         .when_some(settings.catalog.as_ref().zip(settings.focused_account.as_ref()), |body, (models, account_id)| {
@@ -162,7 +217,11 @@ pub(crate) fn render(
             if models.is_empty() {
                 return body.child(tr("No models are available for this account.", "Для этого аккаунта нет доступных моделей."));
             }
-            body.child(div().flex().flex_col().gap_1().children(
+            body.child(div().text_sm().child(tr(
+                "The test uses a short sample and counts toward your plan limits. Meeting answers share the relevant transcript with ChatGPT.",
+                "Проверка отправляет короткий пример и учитывается в лимитах плана. Для ответов ChatGPT получит нужные фрагменты расшифровки встречи.",
+            )))
+            .child(div().flex().flex_col().gap_1().children(
                 models.iter().enumerate().skip(settings.page * PAGE_SIZE).take(PAGE_SIZE).map(|(index, model)| {
                     let label = format!("{} · {}", model.display_name, model.slug);
                     let selected = settings.model.as_ref() == Some(&model.slug);
@@ -204,10 +263,15 @@ pub(crate) fn render(
         .tab_group()
         .on_key_down(crate::view::navigate_tab)
         .child(content)
-        .child(button(
-            "chatgpt-settings-back",
-            tr("Meeting setup", "К подготовке"),
-            false,
-            Action::Close,
-        ))
+        .when(!settings.saving(), |body| {
+            body.child(button(
+                "chatgpt-settings-back",
+                tr("Meeting setup", "К подготовке"),
+                matches!(
+                    settings.notice,
+                    Some(Notice::Selected | Notice::CleanupWarning)
+                ),
+                Action::Close,
+            ))
+        })
 }

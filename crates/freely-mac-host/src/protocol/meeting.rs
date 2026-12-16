@@ -115,13 +115,26 @@ impl std::fmt::Debug for MeetingStartContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeetingStart {
     pub request_id: MeetingStartId,
     pub preparation: MeetingPreparation,
     pub transcription_only: bool,
+    /// Exactly the metadata reviewed by the panel. No credentials or
+    /// browser grants cross this pipe. Omitted for a transcript-only start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_answer: Option<Box<super::AnswerRouteSelection>>,
     #[serde(default)]
     pub context: MeetingStartContext,
+}
+
+impl std::fmt::Debug for MeetingStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeetingStart")
+            .field("request_id", &self.request_id)
+            .field("transcription_only", &self.transcription_only)
+            .finish_non_exhaustive()
+    }
 }
 
 pub type MeetingStartId = [u8; 16];

@@ -1,11 +1,13 @@
-//! Hide is a protocol handshake. Make every window invisible before waiting
-//! for the host, then settle credential changes before reporting Hidden.
+//! Ordinary Hide keeps the GPUI entity alive. Only shutdown settles outstanding
+//! credential receipts, removes AppKit hooks and releases the root window.
 use super::{publish, PanelRuntime};
 use crate::native::NativePanel;
 use crate::view::PanelView;
 use crate::Message;
 use anyhow::ensure;
-use freely_mac_host::protocol::{PanelCommand, PanelEvent, PanelSnapshot, ShellAction};
+use freely_mac_host::protocol::{
+    PanelCommand, PanelEvent, PanelLaunch, PanelSnapshot, ShellAction,
+};
 use gpui::{AsyncApp, Window};
 use std::io;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -48,11 +50,7 @@ impl PanelView {
 }
 
 impl PanelRuntime {
-    pub(super) fn publish_hide_or_end(
-        &self,
-        cx: &mut AsyncApp,
-        action: ShellAction,
-    ) -> anyhow::Result<()> {
+    pub(super) fn publish_end(&self, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let (revoke, plans) = self.window.update(cx, |view, window, cx| {
             let result = view.close_surfaces(&self.panel, window);
             cx.notify();
@@ -60,7 +58,7 @@ impl PanelRuntime {
         })?;
         close_plan_settings(plans)?;
         super::sharing::publish_screen_request(revoke)?;
-        publish(&PanelEvent::Action(action))?;
+        publish(&PanelEvent::Action(ShellAction::End))?;
         Ok(())
     }
 
@@ -88,32 +86,130 @@ impl PanelRuntime {
             .update(cx, |_, window, _| window.remove_window())
     }
 
-    pub(super) async fn hide(
+    fn hidden_receipt(&mut self, cx: &AsyncApp, revision: u64) -> anyhow::Result<PanelEvent> {
+        let completed_drag = self.placement.finish_placement(&self.panel.window);
+        let snapshot = self.window.read_with(cx, |view, _| PanelSnapshot {
+            route: view.route,
+            transcription_only: view
+                .preparation
+                .as_ref()
+                .is_some_and(|prep| prep.transcription_only),
+            scroll: view.scroll_offset(),
+            draft: self.panel.question.editor.string().to_string(),
+            selection: self.panel.question.selection(),
+            draft_scroll: self.panel.question.scroll_offset(),
+            compact: view.compact_meeting,
+            expanded_size: self
+                .desktop
+                .then(|| self.panel.expanded_size(view.compact_meeting)),
+        })?;
+        let (completed_compact_drag, completed_expanded_drag) = if snapshot.compact {
+            (completed_drag, None)
+        } else {
+            (None, completed_drag)
+        };
+        Ok(PanelEvent::Hidden {
+            revision,
+            snapshot,
+            completed_compact_drag,
+            completed_expanded_drag,
+        })
+    }
+
+    pub(super) fn conceal(&mut self, cx: &mut AsyncApp, revision: u64) -> anyhow::Result<()> {
+        if !self.desktop || revision <= self.revision {
+            return Ok(());
+        }
+        ensure!(self.export_dialog.cancel(), "a save sheet remained visible");
+        if let Some(settings) = &self.settings {
+            // Only the context editor has a mutable draft in a second window.
+            // Never retain a pending screen-sharing/recovery confirmation.
+            if self
+                .window
+                .read_with(cx, |view, _| view.meeting_context.is_open())?
+            {
+                settings.conceal()?;
+            } else {
+                self.close_settings(cx)?;
+            }
+        }
+        let receipt = self.hidden_receipt(cx, revision)?;
+        let (language, running) = self.window.update(cx, |view, window, cx| {
+            view.cancel_destination();
+            view.cancel_diagnostics();
+            // Screen permission belongs to the old visibility revision. Never
+            // silently grant it again on Show.
+            view.presentation_picker.close();
+            if let Some(image) = view.screen_picker.retire_visibility() {
+                let _ = window.drop_image(image);
+            }
+            view.display_share_recovery = Default::default();
+            cx.notify();
+            (view.settings_language(), view.session_running)
+        })?;
+        self.panel.conceal()?;
+        self.revision = revision;
+        self.hidden = true;
+        self.refresh_menu(language, running);
+        publish(&receipt)?;
+        Ok(())
+    }
+
+    pub(super) fn restore(&mut self, cx: &mut AsyncApp, launch: PanelLaunch) -> anyhow::Result<()> {
+        if !self.desktop || launch.revision <= self.revision {
+            return Ok(());
+        }
+        self.revision = launch.revision;
+        self.toggle_shortcut = launch.toggle_shortcut;
+        let (language, running, reload_model) = self.window.update(cx, |view, window, cx| {
+            if !self.hidden {
+                // Rapid toggles can supersede a Hide before its command was
+                // sent. The previous screen grant was still retired.
+                view.presentation_picker.close();
+                if let Some(image) = view.screen_picker.retire_visibility() {
+                    let _ = window.drop_image(image);
+                }
+                view.display_share_recovery = Default::default();
+            }
+            let reload =
+                launch.settings_loaded && view.refresh_saved_settings(&launch, &self.panel);
+            super::settings::apply_text_size(window, &self.panel, view.text_size.saved);
+            cx.notify();
+            (view.settings_language(), view.session_running, reload)
+        })?;
+        if reload_model && !running {
+            self.reload_local_model(cx)?;
+        }
+        // A settings write with an uncertain result can change the saved
+        // opacity while the panel is away. Apply it before ordering it in.
+        self.refresh_appearance(cx)?;
+        self.placement.displays_changed(Some(&self.panel.window));
+        if let Some(settings) = &self.settings {
+            settings.restore()?;
+        } else {
+            self.panel.show()?;
+        }
+        self.hidden = false;
+        self.refresh_menu(language, running);
+        publish(&PanelEvent::Shown {
+            revision: self.revision,
+        })?;
+        for message in self.deferred_verifications.drain(..) {
+            let _ = self.send.send(message);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(
         mut self,
         cx: &mut AsyncApp,
         revision: u64,
         mut messages: UnboundedReceiver<Message>,
     ) -> anyhow::Result<()> {
         self.stop_background_work(cx)?;
-        let completed_drag = self.placement.finish_placement(&self.panel.window);
-        let (snapshot, revoke, plans) = self.window.update(cx, |view, window, _| {
-            let (revoke, plans) = view.close_surfaces(&self.panel, window);
-            let snapshot = PanelSnapshot {
-                route: view.route,
-                transcription_only: view
-                    .preparation
-                    .as_ref()
-                    .is_some_and(|prep| prep.transcription_only),
-                scroll: view.scroll_offset(),
-                draft: self.panel.question.editor.string().to_string(),
-                selection: self.panel.question.selection(),
-                draft_scroll: self.panel.question.scroll_offset(),
-                compact: view.compact_meeting,
-                expanded_size: self
-                    .desktop
-                    .then(|| self.panel.expanded_size(view.compact_meeting)),
-            };
-            (snapshot, revoke, plans)
+        let receipt = self.hidden_receipt(cx, revision)?;
+        let (revoke, plans) = self.window.update(cx, |view, window, _| {
+            view.close_surfaces(&self.panel, window)
         })?;
         close_plan_settings(plans)?;
         super::sharing::publish_screen_request(revoke)?;
@@ -142,17 +238,7 @@ impl PanelRuntime {
         drop(self.panel);
         self.window
             .update(cx, |_, window, _| window.remove_window())?;
-        let (completed_compact_drag, completed_expanded_drag) = if snapshot.compact {
-            (completed_drag, None)
-        } else {
-            (None, completed_drag)
-        };
-        publish(&PanelEvent::Hidden {
-            revision,
-            snapshot,
-            completed_compact_drag,
-            completed_expanded_drag,
-        })?;
+        publish(&receipt)?;
         Ok(())
     }
 

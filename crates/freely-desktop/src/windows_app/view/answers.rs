@@ -30,6 +30,9 @@ pub(super) fn render_answer_preferences(
                 "Необязательно. Подключите модель для ответов.",
             )),
         })
+        .when(desktop.answers_rejected(), |card| {
+            card.child(style.choice_label(accessibility, reconnect_notice(style)))
+        })
         .child(style.setup_control(
             cx,
             accessibility,
@@ -38,6 +41,13 @@ pub(super) fn render_answer_preferences(
             style.t("Connect AI", "Подключить ИИ"),
             false,
         ))
+}
+
+pub(super) fn reconnect_notice(style: Style) -> &'static str {
+    style.t(
+        "Reconnect the saved model or choose transcription only.",
+        "Подключите сохранённую модель заново или выберите только расшифровку.",
+    )
 }
 
 pub(super) fn selected_answer(desktop: &Desktop, style: Style) -> Option<String> {
@@ -103,9 +113,9 @@ pub(super) fn render_answer_setup(
             body.child(style.control(
                 cx,
                 "load-answer-models",
-                style.t("Load models", "Загрузить список моделей"),
+                style.t("Load models", "Загрузить модели"),
                 true,
-                SetupWindow::load_answer_models,
+                editor.scoped(SetupWindow::load_answer_models),
             ))
         })
         .when_some(editor.error.as_ref(), |body, error| {
@@ -117,7 +127,7 @@ pub(super) fn render_answer_setup(
     if let Some(probe) = editor.probing() {
         let status = match probe {
             Probe::Catalog => style.t("Reading model catalog…", "Читаем список моделей…"),
-            Probe::Model => style.t(
+            Probe::Model { .. } => style.t(
                 "Testing streaming with a sample prompt…",
                 "Проверяем потоковый ответ на тестовый запрос…",
             ),
@@ -133,7 +143,7 @@ pub(super) fn render_answer_setup(
         .as_ref()
         .zip(editor.custom_test_destination())
     {
-        return body.child(custom_test_review(model, &recipient, style, cx));
+        return body.child(custom_test_review(editor, model, &recipient, style, cx));
     }
     render_catalog(body, editor, style, cx)
 }
@@ -185,25 +195,49 @@ fn editor_header(
                 style.t("Selected", "Выбрано"),
                 configured
             )))
-            .when(desktop.settings.custom_answer.is_some(), |body| {
-                body.child(style.muted(style.t(
-                    "Text streaming verified for the saved model.",
-                    "Потоковый текст проверен для сохранённой модели.",
-                )))
+            .when(desktop.answers_rejected(), |body| {
+                body.child(style.choice_label(accessibility, reconnect_notice(style)))
             })
             .when(
-                editor.probing().is_none() && desktop.settings.grok_build_answer.is_none(),
+                editor.confirmed && !desktop.answers_rejected() && editor.error.is_none(),
+                |body| {
+                    body.child(style.muted(style.t(
+                        "Test passed. The selected model is saved.",
+                        "Проверка пройдена. Выбранная модель сохранена.",
+                    )))
+                },
+            )
+            .when(
+                desktop.settings.chatgpt_answer.is_some()
+                    || desktop.settings.grok_build_answer.is_some(),
+                |body| {
+                    body.child(style.choice_label(
+                        accessibility,
+                        style.t(
+                            "Open the selected plan’s settings to disconnect the account.",
+                            "Чтобы отключить аккаунт, откройте настройки выбранной подписки.",
+                        ),
+                    ))
+                },
+            )
+            .when(
+                editor.probing().is_none()
+                    && desktop.settings.grok_build_answer.is_none()
+                    && desktop.settings.chatgpt_answer.is_none(),
                 |body| {
                     body.child(style.control(
                         cx,
                         "answer-disconnect",
                         style.t("Disconnect", "Отключить"),
                         false,
-                        SetupWindow::disconnect_answers,
+                        editor.scoped(SetupWindow::disconnect_answers),
                     ))
                 },
             )
         });
+    if desktop.answers_rejected() {
+        return header;
+    }
     let Some(saved) = desktop.settings.api_answer.as_ref().filter(|saved| {
         saved.provider.supports_image_probe() && editor.source == AnswerSource::Api(saved.provider)
     }) else {
@@ -348,11 +382,12 @@ fn connection_fields(
             (fields, true)
         }
         AnswerSource::Api(provider) => {
-            let saved = desktop
-                .settings
-                .api_answer
-                .as_ref()
-                .is_some_and(|saved| saved.provider == provider);
+            let saved = editor.allow_saved_key
+                && desktop
+                    .settings
+                    .api_answer
+                    .as_ref()
+                    .is_some_and(|saved| saved.provider == provider);
             let can_load = editor.has_pending_key() || saved || editor.key.read(cx).has_secret();
             let fields = api_fields(editor, provider, saved, style, cx);
             (fields, can_load)
@@ -493,6 +528,7 @@ fn custom_fields(
 }
 
 fn custom_test_review(
+    editor: &AnswerSetup,
     model: &str,
     recipient: &str,
     style: Style,
@@ -515,7 +551,7 @@ fn custom_test_review(
             "cancel-custom-answer-test",
             style.t("Back to models", "К списку моделей"),
             false,
-            SetupWindow::cancel_custom_answer_test,
+            editor.scoped(SetupWindow::cancel_custom_answer_test),
         ))
         .child(style.control(
             cx,
@@ -525,7 +561,7 @@ fn custom_test_review(
                 "Отправить текстовый тест и подключить модель",
             ),
             true,
-            SetupWindow::confirm_custom_answer_test,
+            editor.scoped(SetupWindow::confirm_custom_answer_test),
         ))
 }
 
@@ -576,9 +612,9 @@ fn render_catalog(
                     ("answer-model", index),
                     label,
                     false,
-                    move |view, cx| {
+                    editor.scoped(move |view, cx| {
                         view.verify_answer_model(&model, cx);
-                    },
+                    }),
                 )
             },
         ));

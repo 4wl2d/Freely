@@ -1,7 +1,10 @@
+#[cfg(feature = "desktop-release")]
+mod carbon;
+
 use super::{Event, EventSender};
 use freely_mac_host::local::{HotkeyStatus, HotkeyTapStatus};
 use freely_mac_host::protocol::{
-    HintShortcutAvailability, HintShortcutState, MeetingShortcut, ShellAction,
+    HintShortcutAvailability, HintShortcutState, MeetingShortcut, ShellAction, ToggleShortcutState,
     DISPLAY_SHARE_SHOW_SHORTCUT, DISPLAY_SHARE_UNLOCK_SHORTCUT,
 };
 use freely_storage::{HotkeyAction, ShortcutBinding, ShortcutChord, ShortcutModifiers};
@@ -60,6 +63,14 @@ struct Binding {
     duplicate: bool,
 }
 
+impl Binding {
+    fn uses_tap(&self) -> bool {
+        !self.duplicate
+            && !(freely_mac_host::local::DESKTOP_RELEASE
+                && self.action == HotkeyAction::ToggleOverlay)
+    }
+}
+
 struct Keyboard {
     bindings: RefCell<Vec<Binding>>,
     consumed: [Cell<bool>; 128],
@@ -102,11 +113,22 @@ impl Keyboard {
         self.bindings.replace(Self::registrations(bindings));
     }
 
-    fn has_bindings(&self) -> bool {
+    #[cfg(feature = "desktop-release")]
+    fn registered_toggle(&self, mode: RecoveryMode) -> Option<ShortcutChord> {
+        if matches!(mode, RecoveryMode::Locked | RecoveryMode::AwaitingShow) {
+            return None;
+        }
         self.bindings
             .borrow()
             .iter()
-            .any(|binding| !binding.duplicate)
+            .find(|binding| binding.action == HotkeyAction::ToggleOverlay)
+            .filter(|binding| !binding.duplicate && binding.chord.is_valid())
+            .map(|binding| binding.chord)
+            .filter(|chord| mode.key(*chord).is_none())
+    }
+
+    fn has_bindings(&self) -> bool {
+        self.bindings.borrow().iter().any(Binding::uses_tap)
     }
 
     fn clear(&self) {
@@ -137,7 +159,7 @@ impl Keyboard {
             .bindings
             .borrow()
             .iter()
-            .find(|binding| !binding.duplicate && binding.chord == chord)
+            .find(|binding| binding.uses_tap() && binding.chord == chord)
             .is_some_and(|binding| dispatch(binding.action));
         consumed.set(matched);
         matched
@@ -293,6 +315,8 @@ fn shortcut_modifiers(flags: CGEventFlags) -> ShortcutModifiers {
 }
 
 pub struct Hotkeys {
+    #[cfg(feature = "desktop-release")]
+    toggle: carbon::Toggle,
     // Drop the source and port before releasing the callback context.
     tap: Option<Tap>,
     context: Rc<Context>,
@@ -305,6 +329,8 @@ pub struct Hotkeys {
 impl Hotkeys {
     pub fn new(bindings: &[ShortcutBinding], enabled: bool, events: EventSender) -> Self {
         let mut hotkeys = Self {
+            #[cfg(feature = "desktop-release")]
+            toggle: carbon::Toggle::default(),
             tap: None,
             context: Rc::new(Context {
                 events,
@@ -326,6 +352,8 @@ impl Hotkeys {
     }
 
     pub fn enable(&mut self) {
+        #[cfg(feature = "desktop-release")]
+        self.set_toggle_enabled(true);
         self.requested = true;
         self.context.disabled.set(None);
         // An active tap uses PostEvent authorization, listed under Accessibility
@@ -340,6 +368,8 @@ impl Hotkeys {
     }
 
     pub fn disable(&mut self) {
+        #[cfg(feature = "desktop-release")]
+        self.set_toggle_enabled(false);
         self.requested = false;
         self.detach();
         self.context.disabled.set(None);
@@ -348,6 +378,14 @@ impl Hotkeys {
     }
 
     pub fn refresh(&mut self) {
+        #[cfg(feature = "desktop-release")]
+        if self
+            .toggle
+            .retry_at()
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.refresh_toggle();
+        }
         if self.context.disabled.get().is_some()
             || self.next_refresh.is_some_and(|at| Instant::now() >= at)
         {
@@ -356,7 +394,49 @@ impl Hotkeys {
     }
 
     pub fn next_wake(&self) -> Option<Instant> {
+        #[cfg(feature = "desktop-release")]
+        if let Some(retry) = self.toggle.retry_at() {
+            return Some(self.next_refresh.map_or(retry, |at| at.min(retry)));
+        }
         self.next_refresh
+    }
+
+    #[cfg(feature = "desktop-release")]
+    pub fn set_toggle_enabled(&mut self, enabled: bool) {
+        self.toggle.enabled = enabled;
+        self.refresh_toggle();
+    }
+
+    #[cfg(feature = "desktop-release")]
+    fn refresh_toggle(&mut self) {
+        let mode = self.context.recovery.get();
+        let chord = self.context.keyboard.registered_toggle(mode);
+        self.toggle.update(chord, &self.context.events);
+    }
+
+    pub fn toggle_shortcut_status(&self) -> Option<ToggleShortcutState> {
+        #[cfg(not(feature = "desktop-release"))]
+        return None;
+        #[cfg(feature = "desktop-release")]
+        {
+            let bindings = self.context.keyboard.bindings.borrow();
+            let toggle = bindings
+                .iter()
+                .find(|binding| binding.action == HotkeyAction::ToggleOverlay);
+            let availability = match toggle {
+                None => HintShortcutAvailability::Disabled,
+                Some(_) if !self.toggle.enabled => HintShortcutAvailability::Disabled,
+                Some(binding) if binding.duplicate || self.toggle.status() == DUPLICATE_BINDING => {
+                    HintShortcutAvailability::Conflict
+                }
+                Some(_) if self.toggle.status() == 0 => HintShortcutAvailability::Available,
+                Some(_) => HintShortcutAvailability::Unavailable,
+            };
+            Some(ToggleShortcutState {
+                chord: toggle.map(|binding| binding.chord),
+                availability,
+            })
+        }
     }
 
     pub fn status(&self) -> Vec<HotkeyStatus> {
@@ -370,12 +450,14 @@ impl Hotkeys {
                 action: binding.action,
                 key_code: binding.chord.key_code,
                 modifiers: binding.chord.modifiers.raw_value,
-                status: if binding.duplicate {
-                    DUPLICATE_BINDING
-                } else if enabled {
-                    0
-                } else {
-                    UNAVAILABLE_BINDING
+                status: match binding {
+                    binding if binding.duplicate => DUPLICATE_BINDING,
+                    #[cfg(feature = "desktop-release")]
+                    binding if binding.action == HotkeyAction::ToggleOverlay => {
+                        self.toggle.status()
+                    }
+                    _ if enabled => 0,
+                    _ => UNAVAILABLE_BINDING,
                 },
             })
             .collect()
@@ -409,8 +491,12 @@ impl Hotkeys {
     }
 
     pub(super) fn set_recovery_mode(&mut self, mode: RecoveryMode) {
-        if self.context.recovery.replace(mode) != mode && self.requested {
-            self.update_tap();
+        if self.context.recovery.replace(mode) != mode {
+            #[cfg(feature = "desktop-release")]
+            self.refresh_toggle();
+            if self.requested {
+                self.update_tap();
+            }
         }
     }
 
@@ -432,6 +518,8 @@ impl Hotkeys {
         // and installed tap when only the configured chords change.
         let had_bindings = self.context.keyboard.has_bindings();
         self.context.keyboard.replace_bindings(bindings);
+        #[cfg(feature = "desktop-release")]
+        self.refresh_toggle();
         if self.requested && !had_bindings {
             self.update_tap();
         }
@@ -557,6 +645,79 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn desktop_toggle_is_independent_of_the_optional_keyboard_tap() {
+        let toggle = ShortcutBinding::defaults()
+            .into_iter()
+            .find(|binding| binding.action == HotkeyAction::ToggleOverlay)
+            .unwrap();
+        let chord = toggle.chord.unwrap();
+        assert_eq!((chord.key_code, chord.modifiers.raw_value), (49, 6));
+        let keyboard = Keyboard::new(&[toggle]);
+        assert_eq!(
+            keyboard.registered_toggle(RecoveryMode::Inactive),
+            Some(chord)
+        );
+        assert_eq!(
+            keyboard.registered_toggle(RecoveryMode::Checking(1)),
+            Some(chord)
+        );
+        assert_eq!(keyboard.registered_toggle(RecoveryMode::Locked), None);
+        assert_eq!(keyboard.registered_toggle(RecoveryMode::AwaitingShow), None);
+        assert!(!keyboard.has_bindings());
+        assert!(
+            !keyboard.key_down(chord.key_code, chord.modifiers, false, |_| {
+                panic!("the event tap must leave the toggle to the registered hotkey")
+            })
+        );
+        assert!(!keyboard.key_up(chord.key_code));
+    }
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn custom_toggle_respects_disablement_duplicates_and_reserved_recovery_chords() {
+        let keyboard = Keyboard::new(&[
+            binding(HotkeyAction::ToggleOverlay),
+            binding(HotkeyAction::FocusQuestion),
+        ]);
+        assert_eq!(keyboard.registered_toggle(RecoveryMode::Inactive), None);
+        for chord in [
+            None,
+            Some(ShortcutChord::new(49, ShortcutModifiers::default())),
+        ] {
+            keyboard.replace_bindings(&[ShortcutBinding {
+                action: HotkeyAction::ToggleOverlay,
+                chord,
+            }]);
+            assert_eq!(keyboard.registered_toggle(RecoveryMode::Inactive), None);
+        }
+        for chord in [DISPLAY_SHARE_UNLOCK_SHORTCUT, DISPLAY_SHARE_SHOW_SHORTCUT] {
+            keyboard.replace_bindings(&[ShortcutBinding {
+                action: HotkeyAction::ToggleOverlay,
+                chord: Some(chord),
+            }]);
+            assert_eq!(
+                keyboard.registered_toggle(RecoveryMode::Inactive),
+                Some(chord)
+            );
+            assert_eq!(keyboard.registered_toggle(RecoveryMode::Checking(1)), None);
+        }
+    }
+
+    #[cfg(not(feature = "desktop-release"))]
+    #[test]
+    fn preview_toggle_still_uses_the_opt_in_tap() {
+        let keyboard = Keyboard::new(&[binding(HotkeyAction::ToggleOverlay)]);
+        assert!(keyboard.has_bindings());
+        assert!(
+            keyboard.key_down(CODE, shortcut_modifiers(FLAGS), false, |action| {
+                action == HotkeyAction::ToggleOverlay
+            })
+        );
+        assert!(keyboard.key_up(CODE));
+    }
+
     #[test]
     fn recovery_routes_only_the_key_allowed_by_each_lock_stage() {
         let unlock = DISPLAY_SHARE_UNLOCK_SHORTCUT;
@@ -589,10 +750,10 @@ mod tests {
 
     #[test]
     fn consumes_one_press_with_repeats_and_modifier_release_before_key_up() {
-        let keyboard = Keyboard::new(&[binding(HotkeyAction::ToggleOverlay)]);
+        let keyboard = Keyboard::new(&[binding(HotkeyAction::FocusQuestion)]);
         let modifiers = shortcut_modifiers(FLAGS.union(CGEventFlags::MaskAlphaShift));
         assert!(keyboard.key_down(CODE, modifiers, false, |action| {
-            assert_eq!(action, HotkeyAction::ToggleOverlay);
+            assert_eq!(action, HotkeyAction::FocusQuestion);
             true
         }));
         assert!(
@@ -607,7 +768,7 @@ mod tests {
 
     #[test]
     fn leaves_unmatched_and_preexisting_repeating_input_unchanged() {
-        let keyboard = Keyboard::new(&[binding(HotkeyAction::ToggleOverlay)]);
+        let keyboard = Keyboard::new(&[binding(HotkeyAction::FocusQuestion)]);
         let modifiers = shortcut_modifiers(FLAGS);
         let extra = shortcut_modifiers(FLAGS.union(CGEventFlags::MaskShift));
         assert!(!keyboard.key_down(CODE, extra, false, |_| panic!("extra modifier matched")));

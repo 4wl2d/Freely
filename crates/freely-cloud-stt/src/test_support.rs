@@ -1,6 +1,8 @@
 //! Drive the real source supervisor with synthetic PCM. Each provider test
 //! supplies its own loopback recognizer and validates the actual wire traffic.
 
+pub(super) mod rpc;
+
 use freely_audio::{
     monotonic_uptime_seconds, AudioIngress, SourcePipeline, StreamingSpeechTranscribing,
 };
@@ -73,4 +75,28 @@ pub(super) async fn within<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(5), future)
         .await
         .expect("loopback transcription fixture stalled")
+}
+
+/// Start a successful reconnection test with one denied upgrade. No implicit
+/// retries and no provider-supplied body text are allowed through this boundary.
+pub(super) async fn deny_upgrade(
+    listener: &tokio::net::TcpListener,
+    probe: impl Future<Output = Result<(), freely_stt::CloudSpeechError>>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let reject = async {
+        let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+            assert!(headers.len() <= 8192);
+        }
+        assert!(headers.starts_with("GET "));
+        assert!(reader.buffer().is_empty());
+        reader.get_mut().write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate",
+        ).await.unwrap();
+    };
+    let (result, ()) = within(async { tokio::join!(probe, reject) }).await;
+    assert_eq!(result, Err(freely_stt::CloudSpeechError::Authentication));
 }

@@ -1,5 +1,5 @@
 //! The main thread owns every child handle and the durable shell state.
-//! IPC readers and Quartz only enqueue events. Reconcile after draining those
+//! IPC readers and shortcut handlers only enqueue events. Reconcile after draining those
 //! events so that a cancellation can overtake work that has not been sent yet.
 //!
 //! Follow launcher and shortcut requests in shell, panel requests in panel,
@@ -332,6 +332,8 @@ pub fn run() -> io::Result<()> {
         shortcuts
     };
     let (sender, events) = mpsc::channel();
+    #[cfg(feature = "desktop-release")]
+    run_loop::initialize()?;
     let sender = EventSender {
         events: sender,
         wake: RunLoopWake::install()?,
@@ -347,6 +349,12 @@ pub fn run() -> io::Result<()> {
         shell,
         desktop_settings,
     );
+    #[cfg(feature = "desktop-release")]
+    {
+        // Honor a persisted display-share lock before registering Show/Hide.
+        host.refresh_recovery_shortcuts();
+        host.hotkeys.set_toggle_enabled(host.shell.toggle_enabled());
+    }
     thread::Builder::new()
         .name("freely-launcher".into())
         .spawn(move || launcher::serve(listener, sender))?;

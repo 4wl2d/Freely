@@ -28,6 +28,7 @@ const TRAY_ITEMS: &[(&str, ShellAction)] = &[
 ];
 const DESKTOP_TRAY_ITEMS: &[(&str, ShellAction)] = &[
     ("Show Freely", ShellAction::Show),
+    ("Hide Freely", ShellAction::Hide),
     ("End meeting…", ShellAction::ConfirmEnd),
 ];
 

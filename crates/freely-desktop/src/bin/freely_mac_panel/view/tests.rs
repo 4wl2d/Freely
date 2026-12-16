@@ -1,4 +1,4 @@
-use super::audio::meeting_status;
+use super::audio::{audio_recovery, meeting_status};
 use super::reading::{answer_status, transcript_text};
 use super::*;
 use crate::view::welcome;
@@ -241,6 +241,12 @@ fn meeting_audio_retry_expires_after_route_or_source_change() {
         ..SessionSnapshot::default()
     };
     let mut view = active_panel(failed.clone());
+    assert!(audio_recovery(&view.session, MeetingLanguage::English)
+        .unwrap()
+        .contains("microphone access"));
+    assert!(audio_recovery(&view.session, MeetingLanguage::Russian)
+        .unwrap()
+        .contains("микрофону"));
     let retry = |view: &PanelView| view.meeting_audio_retry_control(microphone.source);
     let initial = retry(&view).unwrap();
     assert_eq!(initial.request(), microphone);
@@ -260,8 +266,47 @@ fn meeting_audio_retry_expires_after_route_or_source_change() {
         },
     );
     assert!(retry(&view).is_none());
+    assert!(audio_recovery(&view.session, MeetingLanguage::English).is_none());
     view.update_session(true, failed);
     assert!(retry(&view).unwrap() != current);
+    view.session.diagnostics_session_id = Some(Uuid::new_v4().to_string());
+    assert!(audio_recovery(&view.session, MeetingLanguage::English).is_none());
+}
+
+#[test]
+fn quiet_streams_need_guidance_until_the_call_has_been_heard() {
+    let mut quiet = SessionSnapshot {
+        status: SessionStatus::Running,
+        diagnostics_session_id: Some(Uuid::new_v4().to_string()),
+        capture_ready: true,
+        elapsed_seconds: 5,
+        microphone_activity: AudioSourceActivity::High,
+        system_audio_activity: AudioSourceActivity::Quiet,
+        ..Default::default()
+    };
+    let mut view = active_panel(quiet.clone());
+    assert!(view.waiting_for_call());
+    view.update_session(
+        true,
+        SessionSnapshot {
+            system_audio_activity: AudioSourceActivity::Low,
+            ..quiet.clone()
+        },
+    );
+    view.update_session(true, quiet.clone());
+    assert!(!view.waiting_for_call());
+    quiet.diagnostics_session_id = Some(Uuid::new_v4().to_string());
+    view.update_session(true, quiet.clone());
+    assert!(view.waiting_for_call());
+    for activity in [
+        AudioSourceActivity::Off,
+        AudioSourceActivity::Paused,
+        AudioSourceActivity::Unavailable,
+    ] {
+        quiet.system_audio_activity = activity;
+        view.update_session(true, quiet.clone());
+        assert!(!view.waiting_for_call());
+    }
 }
 
 #[test]

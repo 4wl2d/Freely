@@ -16,6 +16,7 @@ fn dragging_and_locking_during_launch_preserves_start_until_the_first_snapshot()
         },
         None,
         false,
+        None,
     )
     .unwrap();
     let mut geometry = PanelGeometry {

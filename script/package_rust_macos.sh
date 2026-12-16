@@ -149,7 +149,7 @@ else
 fi
 
 hdiutil verify "$dmg"
-hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"
 mounted=true
 [[ "$(readlink "$mount/Applications")" == /Applications ]]
 mounted_app="$mount/Freely.app"

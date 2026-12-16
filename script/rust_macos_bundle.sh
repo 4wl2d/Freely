@@ -2,8 +2,8 @@
 
 # Sourced by the macOS Rust build and packaging entry points.
 
-readonly freely_macos_product_version=1.0.0
-readonly freely_macos_product_build=3
+readonly freely_macos_product_version=1.1.0
+readonly freely_macos_product_build=4
 readonly freely_macos_product_identifier=local.freely.app
 readonly freely_macos_target=aarch64-apple-darwin
 readonly freely_macos_model_manifest="$PROJECT_ROOT/Resources/Models/macos-parakeet-v3.json"
@@ -148,6 +148,18 @@ stage_rust_macos_product() {
   done
 }
 
+verify_rust_macos_audio_input() {
+  local helper entitlement
+  for helper in "$1" "$1/Contents/Helpers/FreelySession.app"; do
+    entitlement="$(codesign --display --entitlements - --xml "$helper" 2>/dev/null |
+      plutil -extract 'com\.apple\.security\.device\.audio-input' raw -o - -)" || entitlement=""
+    if [[ "$entitlement" != true ]]; then
+      printf 'Missing audio-input entitlement in %s\n' "$helper" >&2
+      return 1
+    fi
+  done
+}
+
 sign_rust_macos_bundle() {
   local app="$1" helpers="$1/Contents/Helpers"
   shift
@@ -155,8 +167,11 @@ sign_rust_macos_bundle() {
   codesign --force --options runtime "$@" "$helpers/FreelyPanel.app"
   codesign --force --options runtime "$@" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" \
     "$helpers/FreelySession.app"
-  codesign --force --options runtime "$@" "$app"
+  # The session requests access, but macOS attributes the microphone prompt
+  # to the containing app. Both code signatures need the audio-input grant.
+  codesign --force --options runtime "$@" --entitlements "$PROJECT_ROOT/Resources/Freely.entitlements" "$app"
   codesign --verify --deep --strict "$app"
+  verify_rust_macos_audio_input "$app"
 }
 
 # Caller holds the output lock and stages on the destination volume. A single

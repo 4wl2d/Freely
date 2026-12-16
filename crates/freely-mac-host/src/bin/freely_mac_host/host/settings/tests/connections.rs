@@ -1,9 +1,76 @@
 use super::*;
-use freely_mac_host::protocol::AnswerRouteSelection;
+use freely_mac_host::protocol::{
+    AnswerRouteSelection, ApiAnswerSettingsUpdate, LocalAnswerSettingsUpdate,
+};
 use freely_storage::{
     CustomAnswerAuth, CustomAnswerEndpoint, CustomAnswerSettings, DesktopSettings,
     GrokBuildAnswerSettings, LocalAnswerProfile,
 };
+
+fn save_local_answer(
+    store: &DesktopSettingsStore,
+    connection: Option<LocalAnswerSettings>,
+) -> Result<LocalAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
+    let reviewed = AnswerRouteSelection::from_settings(&store.read_existing().unwrap());
+    publish_local_answer(store, &reviewed, connection)
+}
+
+fn save_api_answer(
+    store: &DesktopSettingsStore,
+    selection: ApiAnswerSelection,
+) -> Result<ApiAnswerSettingsUpdate, ApiAnswerSettingsFailure> {
+    let reviewed = AnswerRouteSelection::from_settings(&store.read_existing().unwrap());
+    publish_api_answer(store, &reviewed, selection)
+}
+
+#[test]
+fn late_model_checks_and_disconnects_keep_a_newer_answer_route_intact() {
+    let (_directory, store) = fixture_store();
+    let api = ApiAnswerSettings::new(ApiAnswerProvider::OpenAi, "first".into());
+    save_api_answer(&store, ApiAnswerSelection::Replace(Some(api.clone()))).unwrap();
+    let reviewed = AnswerRouteSelection::from_settings(&store.read_existing().unwrap());
+    let mut updated = api.clone();
+    updated.set_model("now-selected".into());
+    save_api_answer(&store, ApiAnswerSelection::Reuse(updated)).unwrap();
+    let committed = store.read_existing().unwrap();
+    for action in [
+        ApiAnswerSelection::Reuse(api.clone()),
+        ApiAnswerSelection::ConfirmImage(api),
+        ApiAnswerSelection::Replace(Some(ApiAnswerSettings::new(
+            ApiAnswerProvider::Gemini,
+            "stale".into(),
+        ))),
+        ApiAnswerSelection::Replace(None),
+    ] {
+        assert_eq!(
+            publish_api_answer(&store, &reviewed, action),
+            Err(ApiAnswerSettingsFailure::SelectionChanged)
+        );
+    }
+    let local = LocalAnswerSettings {
+        profile: LocalAnswerProfile::LmStudio,
+        endpoint: LocalAnswerProfile::LmStudio.default_endpoint().into(),
+        model: "local".into(),
+    };
+    assert_eq!(
+        publish_local_answer(&store, &reviewed, Some(local.clone())),
+        Err(ApiAnswerSettingsFailure::SelectionChanged)
+    );
+    assert_eq!(store.read_existing().unwrap(), committed);
+
+    let expected = AnswerRouteSelection::from_settings(&committed);
+    let mut unrelated = committed;
+    unrelated.interface_language = InterfaceLanguage::Russian;
+    store.open_writer().unwrap().save(&unrelated).unwrap();
+    publish_local_answer(&store, &expected, Some(local)).unwrap();
+    assert_eq!(
+        publish_local_answer(&store, &expected, None),
+        Err(ApiAnswerSettingsFailure::SelectionChanged)
+    );
+    let current = store.read_existing().unwrap();
+    assert!(current.local_answer.is_some());
+    assert_eq!(current.interface_language, InterfaceLanguage::Russian);
+}
 
 fn custom_connection(model: &str) -> CustomAnswerSettings {
     CustomAnswerSettings {

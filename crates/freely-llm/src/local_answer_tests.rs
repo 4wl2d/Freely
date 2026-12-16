@@ -141,6 +141,59 @@ async fn loopback_selection_budget_matches_request_admission_for_both_answer_len
 }
 
 #[tokio::test]
+async fn all_local_profiles_can_recover_from_denial_and_verify_before_meeting_use() {
+    for profile in [
+        LocalAnswerProfile::Ollama,
+        LocalAnswerProfile::LmStudio,
+        LocalAnswerProfile::LlamaServer,
+    ] {
+        within(async {
+            let listener = listen().await;
+            let connection = connect(&listener, profile, None);
+            let server = tokio::spawn(async move {
+                let (path, catalog) = if profile == LocalAnswerProfile::Ollama {
+                    (
+                        "GET /api/tags HTTP/1.1",
+                        json!({"models": [{"model": MODEL}]}),
+                    )
+                } else {
+                    ("GET /v1/models HTTP/1.1", json!({"data": [{"id": MODEL}]}))
+                };
+                let (mut first, _) = accept(&listener, path, None).await;
+                respond(&mut first, 401, "", KEY, KEY.len()).await;
+                let (mut retry, _) = accept(&listener, path, None).await;
+                send_json(&mut retry, catalog).await;
+                for sample in [true, false] {
+                    if profile == LocalAnswerProfile::Ollama {
+                        let (mut status, _) =
+                            accept(&listener, "GET /api/status HTTP/1.1", None).await;
+                        send_json(&mut status, json!({"cloud": {"disabled": true}})).await;
+                    }
+                    let (mut chat, body) =
+                        accept(&listener, "POST /v1/chat/completions HTTP/1.1", None).await;
+                    assert_eq!(body["model"], MODEL);
+                    assert_eq!(
+                        body["messages"][1]["content"],
+                        if sample { "Say hello." } else { CONTEXT }
+                    );
+                    send_complete(&mut chat).await;
+                }
+            });
+            assert_eq!(
+                connection.models().await,
+                Err(LocalAnswerError::Unauthorized { status: 401 })
+            );
+            assert_eq!(connection.models().await.unwrap(), [MODEL]);
+            let adapter = provider(&connection);
+            adapter.verify().await.unwrap();
+            assert_complete(adapter.stream(request()).await.unwrap()).await;
+            server.await.unwrap();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn lm_studio_and_llama_server_keep_catalog_and_chat_model_ids_byte_exact() {
     for (profile, key) in [
         (LocalAnswerProfile::LmStudio, Some(KEY)),

@@ -356,6 +356,8 @@ impl Host {
             self.panel_snapshot =
                 preparation_snapshot(&self.panel_snapshot, session.start_request.is_none());
             self.session_snapshot = SessionSnapshot {
+                answer_access_denied: self.session_snapshot.answer_access_denied,
+                rejected_speech_route: self.session_snapshot.rejected_speech_route,
                 status: if stopped_cleanly {
                     SessionStatus::Stopped
                 } else {

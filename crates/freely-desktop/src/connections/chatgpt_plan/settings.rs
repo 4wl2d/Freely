@@ -125,7 +125,7 @@ impl PlanSettings {
         })
     }
 
-    pub(super) fn clear_signed_out(
+    pub(super) fn clear_account_selection(
         &self,
         host_id: Uuid,
         registration: &ChatGptAccountRegistration,

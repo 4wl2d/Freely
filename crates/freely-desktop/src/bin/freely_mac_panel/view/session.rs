@@ -170,6 +170,47 @@ impl PanelView {
     }
 
     pub fn update_session(&mut self, running: bool, snapshot: SessionSnapshot) -> bool {
+        // A quiet interval after hearing the call is normal. Keep evidence
+        // through Hide, but do not carry it into a different meeting.
+        self.system_audio_seen = running
+            && (super::audio::has_system_signal(&snapshot)
+                || (self.system_audio_seen
+                    && self.session_running
+                    && self.session.diagnostics_session_id == snapshot.diagnostics_session_id));
+        // Only consume a refusal for the route frozen by our own outstanding
+        // start or meeting. Replaying a terminal snapshot after reconnect must
+        // never reject a replacement key. A live meeting can still retry.
+        if !running
+            && (self.session_running
+                || self
+                    .preparation
+                    .as_ref()
+                    .is_some_and(|prep| prep.submitting))
+        {
+            if let Some(route) = snapshot.rejected_speech_route {
+                self.cloud_speech.reject_start(route);
+            }
+        }
+        if !running && snapshot.answer_access_denied && !snapshot.transcription_only {
+            let answering = if self.session_running {
+                !self.session.transcription_only
+            } else {
+                self.preparation
+                    .as_ref()
+                    .is_some_and(|prep| prep.submitting && !prep.transcription_only)
+            };
+            if answering {
+                if let Some(api) = &mut self.api_answers {
+                    api.reject_saved();
+                }
+                if let Some(local) = &mut self.local_answers {
+                    local.reject_saved();
+                }
+                self.custom_answers.reject_saved();
+                self.chatgpt_settings.reject_saved();
+                self.grok_build_settings.reject_saved();
+            }
+        }
         if running {
             self.cloud_speech.cancel_start();
             if !self.session_running {

@@ -40,6 +40,24 @@ messages and package identity without installing an MSI or opening Freely.
 When changing the native compiler or CPU flags, use a fresh Cargo target
 directory to avoid reusing cached Whisper CMake output.
 
+The [first-run tests](../../crates/freely-desktop/src/windows/onboarding.rs)
+also run on macOS with `cargo test --locked -p freely-desktop --lib windows::onboarding`.
+They use temporary profiles and check recovery, source selection and the
+optional AI step without opening devices or provider connections.
+
+On disposable hosted Windows runners, [UI Automation](HostedWelcomeProbe.cpp)
+checks English and Russian in the installed app. The [meeting smoke test](HostedOwnedMeetingSmoke.ps1)
+reopens setup at Audio with a synthetic loopback speech profile, selects
+**Transcription only** and observes **Start meeting** without pressing it.
+The panel closes before the test replaces the source with an unavailable app.
+Only that separate launch attempts a meeting. This verifies navigation,
+consent and recovery without recording audio or validating a live provider.
+
+[Hosted surface capture](Capture-HostedSurfaces.ps1) saves a PNG and JSON
+receipt for each `guide-*` page. These read-only GPUI windows use a synthetic
+device list and model state. Their controls are disabled and each frame is
+captured from the owned window handle.
+
 ## Build an unsigned test MSI
 
 Use the same initialized shell. The example assumes Cargo's default

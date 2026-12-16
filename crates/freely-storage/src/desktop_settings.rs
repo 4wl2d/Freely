@@ -7,8 +7,8 @@ mod store;
 pub use api::{ApiAnswerProvider, ApiAnswerSettings};
 pub use store::{DesktopSettingsStore, DesktopSettingsWriter, WindowsPanelPosition};
 pub(crate) use store::{
-    SETTINGS_FILE, SETTINGS_STAGING_FILE, WINDOWS_PANEL_POSITION_FILE,
-    WINDOWS_PANEL_POSITION_STAGING,
+    SETTINGS_FILE, SETTINGS_STAGING_FILE, WINDOWS_EXPANDED_POSITION_FILE,
+    WINDOWS_EXPANDED_POSITION_STAGING, WINDOWS_PANEL_POSITION_FILE, WINDOWS_PANEL_POSITION_STAGING,
 };
 
 use crate::chatgpt_plan::{ChatGptPlanAnswerSettings, ChatGptPlanMetadata};
@@ -135,12 +135,24 @@ impl DesktopAppearanceSettings {
     }
 }
 
+/// A checkpoint exists only between the Windows welcome and final review.
+/// Older configured Windows profiles can have `onboardingCompleted: false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowsSetup {
+    Audio,
+    Speech,
+    Answers,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopSettings {
     format: String,
     schema_version: u32,
     pub interface_language: InterfaceLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_setup: Option<WindowsSetup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_answer: Option<LocalAnswerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +192,7 @@ impl Default for DesktopSettings {
             format: DESKTOP_SETTINGS_FORMAT.to_owned(),
             schema_version: DESKTOP_SETTINGS_SCHEMA_VERSION,
             interface_language: InterfaceLanguage::default(),
+            windows_setup: None,
             local_answer: None,
             api_answer: None,
             custom_answer: None,

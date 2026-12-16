@@ -11,6 +11,7 @@ use crate::appearance::{
     EDITOR_HEIGHT, ENDPOINT_FIELD_HEIGHT, ENDPOINT_LABEL_WIDTH, HEADER_HEIGHT, PANEL_GAP,
     PANEL_INSET, PROFILE_ROW_HEIGHT,
 };
+use crate::placement::{DragHeader, PanelDrag};
 use crate::view::text;
 use crate::Message;
 use anyhow::{bail, ensure, Context as _};
@@ -50,6 +51,7 @@ const MIN_WIDTH: f64 = 520.0;
 const MIN_EXPANDED_HEIGHT: f64 = 360.0;
 const COMPACT_HEIGHT: f64 = 128.0;
 pub(super) const COMPACT_DRAG_HEIGHT: f32 = 16.0;
+pub(super) const RESIZE_EDGE: f32 = 6.0;
 
 pub(crate) trait InstructionsHost {
     fn show_meeting_instructions(&self, instructions: &str, label: &str);
@@ -66,6 +68,8 @@ struct PanelInputState {
     compact: Cell<bool>,
     actions: Cell<bool>,
     position_locked: Cell<bool>,
+    drag_header: DragHeader,
+    drag: Cell<Option<PanelDrag>>,
     resizable: bool,
 }
 
@@ -108,6 +112,11 @@ impl NativePanel {
             .contentView()
             .context("GPUI panel has no content view")?;
         configure_floating_panel(&window, true, mtm);
+        if desktop {
+            // AppKit's server-side drag and Option tiling compete with our
+            // magnetic guides. Freely tracks only its own title and grip.
+            window.setMovable(false);
+        }
         window.setTitle(ns_string!("Freely"));
         window.setMinSize(NSSize::new(MIN_WIDTH, MIN_EXPANDED_HEIGHT));
         let expanded_size = Cell::new(window.frame().size);
@@ -193,6 +202,8 @@ impl NativePanel {
             compact: Cell::new(false),
             actions: Cell::new(false),
             position_locked: Cell::new(false),
+            drag_header: DragHeader::default(),
+            drag: Cell::new(None),
             resizable: window
                 .styleMask()
                 .contains(objc2_app_kit::NSWindowStyleMask::Resizable),
@@ -354,9 +365,17 @@ impl NativePanel {
         self.input_state.actions.get()
     }
 
+    pub(super) fn drag_header(&self) -> DragHeader {
+        self.input_state.drag_header.clone()
+    }
+
+    pub(super) fn cancel_drag(&self) {
+        self.input_state.drag.take();
+    }
+
     pub(super) fn set_position_locked(&self, locked: bool) {
         if self.input_state.position_locked.replace(locked) != locked {
-            self.window.setMovable(!locked);
+            self.cancel_drag();
             if self.input_state.resizable {
                 let mut style = self.window.styleMask();
                 style.set(objc2_app_kit::NSWindowStyleMask::Resizable, !locked);
@@ -409,6 +428,7 @@ impl NativePanel {
     }
 
     pub(super) fn resize_meeting(&self, compact: bool, text_size_percent: u8) {
+        self.cancel_drag();
         self.input_state.compact.set(false);
         let mut frame = self.window.frame();
         let top = frame.origin.y + frame.size.height;
@@ -629,6 +649,12 @@ impl NativePanel {
         self.show_speech_route_detail(false, false);
         self.show_speech_project(false, false);
         self.hide_meeting_instructions();
+        self.conceal()
+    }
+
+    /// Order out without erasing the compact layout or the current edit.
+    pub fn conceal(&self) -> anyhow::Result<()> {
+        self.cancel_drag();
         let own_pid = std::process::id() as i32;
         let before = frontmost_app_pid();
         let previous = self.input_state.previous_frontmost.get();

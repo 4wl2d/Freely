@@ -73,6 +73,15 @@ fn grok_account_accepts_only_subscription_login() {
         GrokBuildAccount::parse("You are logged in with an API key.\n * grok-4.6"),
         Err(GrokBuildError::SignInRequired)
     );
+    for statuses in [
+        "You are logged in with an API key.\nYou are logged in with grok.com.",
+        "You are logged in with grok.com.\nYou are logged in with an API key.",
+    ] {
+        assert_eq!(
+            GrokBuildAccount::parse(&format!("{statuses}\n * grok-4.6")),
+            Err(GrokBuildError::SignInRequired)
+        );
+    }
 }
 
 #[test]

@@ -19,20 +19,25 @@ pub struct GrokBuildAccount {
 
 impl GrokBuildAccount {
     pub fn parse(output: &str) -> Result<Self, GrokBuildError> {
-        if !output
-            .lines()
-            .any(|line| line.trim() == "You are logged in with grok.com.")
-        {
+        let mut subscription = false;
+        let mut models = Vec::new();
+        for line in output.lines().map(str::trim) {
+            if line == "You are logged in with grok.com." {
+                subscription = true;
+            } else if line.starts_with("You are logged in with ") {
+                // Conflicting billing identities must never enable a plan.
+                return Err(GrokBuildError::SignInRequired);
+            } else if let Some(model) = line
+                .strip_prefix("* ")
+                .or_else(|| line.strip_prefix("- "))
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                models.push(model.to_owned());
+            }
+        }
+        if !subscription {
             return Err(GrokBuildError::SignInRequired);
         }
-        let models: Vec<String> = output
-            .lines()
-            .filter_map(|line| {
-                let v = line.trim();
-                let rest = v.strip_prefix("* ").or_else(|| v.strip_prefix("- "))?;
-                rest.split_whitespace().next().map(str::to_string)
-            })
-            .collect();
         if models.is_empty() {
             return Err(GrokBuildError::InvalidResponse);
         }

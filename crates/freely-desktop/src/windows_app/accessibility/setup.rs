@@ -2,6 +2,8 @@ use super::{AnswerLanguageOwner, SetupWindow, Target};
 use crate::windows_app::settings_window::{Section, SettingsWindow};
 use crate::windows_app::{can_choose_whisper_language, Desktop, ModelState, SourceChooser};
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
+use freely_desktop::onboarding::Step;
+use freely_desktop::windows_onboarding::{Audio, Guide};
 use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage};
 use gpui::{Context, EntityId, Window, WindowId};
 use sha2::{Digest, Sha256};
@@ -24,7 +26,15 @@ enum Page {
         choice: Option<freely_storage::ShortcutChord>,
         in_settings: bool,
     },
-    Welcome(InterfaceLanguage),
+    Guide {
+        guide: Guide,
+        can_start: bool,
+        transcription_only: bool,
+        model_action: Option<Target>,
+        job: Option<Download>,
+        model_options_open: bool,
+        source_chooser: Option<SourceChooser>,
+    },
     SpeechConsent {
         id: Uuid,
         matching_route: bool,
@@ -246,8 +256,16 @@ impl Scope {
                 editor: editor.address.entity_id(),
                 revision: editor.accessibility_revision(),
             }
-        } else if let Some(language) = view.welcome_language() {
-            Page::Welcome(language)
+        } else if let Some(guide) = desktop.guide() {
+            Page::Guide {
+                guide,
+                can_start: desktop.can_start(view.transcription_only),
+                transcription_only: view.transcription_only,
+                model_action: model_action(desktop),
+                job: desktop.local_model.cancel.as_ref().cloned().map(Download),
+                source_chooser: desktop.chooser,
+                model_options_open: view.local_model_options_open,
+            }
         } else {
             let context = view
                 .meeting_context_draft
@@ -264,12 +282,11 @@ impl Scope {
             });
             Page::Preparation {
                 transcription_only: desktop
-                    .settings
-                    .has_answer_provider()
+                    .can_change_answer_mode(view.transcription_only)
                     .then_some(view.transcription_only),
                 model_action: model_action(desktop),
                 job: desktop.local_model.cancel.as_ref().cloned().map(Download),
-                can_start: desktop.can_start(),
+                can_start: desktop.can_start(view.transcription_only),
                 context,
                 context_committed,
                 model_options_open: view.local_model_options_open,
@@ -301,7 +318,13 @@ impl Scope {
         Some((owner, &self.settings.preferences.ai.answer_language))
     }
 
-    pub(super) fn allows_audio_choices(&self) -> bool {
+    pub(super) fn allows_audio_choice(
+        &self,
+        action: &crate::windows_app::audio_choices::Action,
+    ) -> bool {
+        if let Page::Guide { guide, .. } = &self.page {
+            return action.available_on(guide.step);
+        }
         matches!(
             self.page,
             Page::Preparation { .. }
@@ -331,9 +354,41 @@ impl Scope {
                     || (*in_settings && target == Target::CloseSettings)
             }
             (
-                Page::Welcome(_),
-                Target::WelcomeLanguage | Target::WelcomeLocal | Target::WelcomeConnectAnswers,
-            ) => true,
+                Page::Guide {
+                    guide,
+                    can_start,
+                    model_action,
+                    model_options_open,
+                    ..
+                },
+                target,
+            ) => {
+                if let Some(action) = target.guide_action() {
+                    return guide.next(action).is_some();
+                }
+                let local = self.settings.cloud_speech.is_none();
+                match (guide.step, target) {
+                    (Step::Welcome, Target::WelcomeLanguage)
+                    | (Step::Answers, Target::ConnectAnswers)
+                    | (Step::Ready, Target::GuideMoreOptions) => true,
+                    (Step::Ready, Target::StartMeeting) => *can_start,
+                    (Step::Audio, Target::GuidePrivacy) => {
+                        self.settings.preferences.audio.microphone_enabled
+                    }
+                    (Step::Audio, Target::GuideRefresh) => guide.audio != Audio::Checking,
+                    (Step::Speech, Target::GuideModelChoices) => local,
+                    (Step::Speech, target) if target.whisper_language().is_some() => {
+                        can_choose_whisper_language(&self.settings)
+                    }
+                    (Step::Speech, Target::ChooseLocalParakeet) => local && *model_options_open,
+                    (
+                        Step::Speech,
+                        Target::ChooseLocalWhisperFast | Target::ChooseLocalWhisperQuality,
+                    ) => local && *model_options_open && WHISPER_ENGINE_LINKED,
+                    (Step::Speech, target) => *model_action == Some(target),
+                    _ => false,
+                }
+            }
             (Page::SpeechConsent { .. }, Target::CancelSpeechConsent) => true,
             (Page::SpeechConsent { matching_route, .. }, Target::ConfirmSpeechConsent) => {
                 *matching_route
@@ -440,19 +495,15 @@ pub(in crate::windows_app) fn invoke(
     window: &mut Window,
     cx: &mut Context<SetupWindow>,
 ) {
+    if let Some(action) = target.guide_action() {
+        return view.guide_action(action, cx);
+    }
     match target {
-        Target::WelcomeLanguage => {
-            let Some(language) = view.welcome_language() else {
-                return;
-            };
-            let alternate = match language {
-                InterfaceLanguage::English => InterfaceLanguage::Russian,
-                InterfaceLanguage::Russian => InterfaceLanguage::English,
-            };
-            view.set_welcome_language(alternate, cx);
-        }
-        Target::WelcomeLocal => view.finish_welcome(false, cx),
-        Target::WelcomeConnectAnswers => view.finish_welcome(true, cx),
+        Target::WelcomeLanguage => view.preview_language(cx),
+        Target::GuideMoreOptions => view.meeting_options(cx),
+        Target::GuidePrivacy => cx.open_url("ms-settings:privacy-microphone"),
+        Target::GuideRefresh => view.reload_sources(cx),
+        Target::GuideModelChoices => view.toggle_local_model_options(cx),
         Target::CancelSpeechConsent => view.cancel_speech_consent(cx),
         Target::ConfirmSpeechConsent => view.confirm_speech_start(window, cx),
         Target::PrepareDisplayPrivacy => view.confirm_display_privacy(cx),
@@ -622,9 +673,24 @@ impl Scope {
     }
 
     pub(super) fn welcome_fixture(language: InterfaceLanguage) -> Self {
+        let mut fixture =
+            Self::guide_fixture(Guide::new(Step::Welcome, Audio::Checking, false, false));
+        fixture.settings.interface_language = language;
+        fixture
+    }
+
+    pub(super) fn guide_fixture(guide: Guide) -> Self {
         Self {
             settings: DesktopSettings::default(),
-            page: Page::Welcome(language),
+            page: Page::Guide {
+                guide,
+                can_start: guide.step == Step::Ready,
+                transcription_only: false,
+                model_action: None,
+                job: None,
+                source_chooser: None,
+                model_options_open: false,
+            },
             prepare_display_privacy: false,
         }
     }

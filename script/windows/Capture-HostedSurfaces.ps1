@@ -64,7 +64,10 @@ function Wait-FreelyFixtureWindow {
 }
 
 $failed = @()
-foreach ($surface in @('meeting', 'answer', 'connection-error', 'presentation')) {
+foreach ($surface in @(
+    'meeting', 'answer', 'connection-error', 'presentation',
+    'guide-welcome', 'guide-audio', 'guide-speech', 'guide-answers', 'guide-ready'
+)) {
     $report = Join-Path $output "$surface.json"
     $receipt = [ordered]@{
         schemaVersion = 1

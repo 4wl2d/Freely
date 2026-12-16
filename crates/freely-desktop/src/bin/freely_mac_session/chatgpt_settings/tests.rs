@@ -22,6 +22,48 @@ fn save_pending(
 }
 
 #[tokio::test]
+async fn untrusted_build_does_not_offer_sign_in_or_consume_a_plan_sample() {
+    struct StopAfterReply(mpsc::Sender<Input>, Vec<u8>);
+    impl Write for StopAfterReply {
+        fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+            self.1.extend_from_slice(frame);
+            self.0.try_send(Input::Command(Command::Close)).unwrap();
+            Ok(frame.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    for command in [
+        Command::BeginNewAccount,
+        Command::VerifyAndSelect {
+            account_id: Uuid::new_v4().to_string(),
+            model_slug: "fixture".into(),
+        },
+    ] {
+        let owner = DesktopChatGptPlan::new(
+            DesktopSettingsStore::new(root.path()),
+            Arc::new(|_| panic!("Untrusted settings must not open the plan vault")),
+        )
+        .unwrap();
+        let (sender, commands) = mpsc::channel(2);
+        sender.try_send(Input::Command(command)).unwrap();
+        let mut output = StopAfterReply(sender, Vec::new());
+        serve(owner, &store, commands, &mut output).await.unwrap();
+        assert!(matches!(
+            read_message::<Event>(&mut output.1.as_slice()).unwrap(),
+            Some(Event::Failed {
+                message: WireFailure::SignedBuildRequired
+            })
+        ));
+        assert!(!store.file_path().exists());
+    }
+}
+
+#[tokio::test]
 async fn a_stale_registration_action_cannot_discard_or_resume_a_replacement() {
     for command in [Command::CancelPending, Command::ResumePending] {
         let temp = tempfile::tempdir().unwrap();
@@ -97,6 +139,56 @@ async fn removing_a_registration_requires_a_matching_inspection() {
         .unwrap()
         .pending_registration()
         .is_none());
+}
+
+#[test]
+fn plan_rejections_reach_the_panel_without_server_details() {
+    use freely_llm::{ChatGptAuthError as Auth, ChatGptPlanError as Plan, LlmError};
+    use DesktopChatGptPlanError as Error;
+
+    for (error, expected) in [
+        (
+            Error::Authentication(Auth::CatalogRejected { status: 401 }),
+            WireFailure::SignInRequired,
+        ),
+        (
+            Error::Authentication(Auth::CatalogRejected { status: 403 }),
+            WireFailure::AccessDenied,
+        ),
+        (
+            Error::Authentication(Auth::CatalogRejected { status: 503 }),
+            WireFailure::Connection,
+        ),
+        (
+            Error::Authentication(Auth::CatalogRejected { status: 429 }),
+            WireFailure::RateLimited,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::Unauthorized { status: 401 })),
+            WireFailure::SignInRequired,
+        ),
+        (
+            Error::Response(LlmError::ChatGptPlan(Plan::Unauthorized { status: 403 })),
+            WireFailure::AccessDenied,
+        ),
+        (Error::Authentication(Auth::Denied), WireFailure::Denied),
+        (
+            Error::Authentication(Auth::ClientRejected),
+            WireFailure::ClientRejected,
+        ),
+        (
+            Error::Authentication(Auth::InvalidIdentity),
+            WireFailure::InvalidIdentity,
+        ),
+        (
+            Error::Provider(Plan::ModelUnavailable),
+            WireFailure::ModelUnavailable,
+        ),
+        (Error::VerificationFailed, WireFailure::VerificationFailed),
+    ] {
+        let Failure(message) = Failure::from(error);
+        assert!(message == expected);
+    }
 }
 
 #[test]

@@ -6,14 +6,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Deserialize)]
-pub(super) struct ServerError {
+pub(crate) struct ServerError {
     pub(super) code: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
 
 impl ServerError {
-    pub(super) fn classify(&self) -> CloudSpeechError {
+    pub(crate) fn classify(&self) -> CloudSpeechError {
         match self.code.as_deref() {
             Some("rate_limit_exceeded" | "insufficient_quota" | "quota_exceeded") => {
                 CloudSpeechError::RateLimited

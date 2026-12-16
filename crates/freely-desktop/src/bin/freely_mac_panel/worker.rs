@@ -84,14 +84,14 @@ mod tests {
             send,
             || async { 42 },
             0,
-            Message::PollPanelDrag,
+            |id| Message::UpdateChecked(id, None),
         )
         .unwrap();
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), messages.recv())
                 .await
                 .unwrap(),
-            Some(Message::PollPanelDrag(42))
+            Some(Message::UpdateChecked(42, None))
         ));
         assert!(messages.recv().await.is_none());
     }

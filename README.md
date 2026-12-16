@@ -8,12 +8,19 @@
 
 ## Your first meeting
 
-1. **Pick your audio.** Select your microphone and the app carrying the call. If you choose a browser, audio from other tabs may be included.
-2. **Download a speech model.** Start with Parakeet or choose multilingual Whisper. Once the download is verified, either model works offline.
-3. **Start transcription.** Choose **Transcription only** or connect an answer model, then click **Start meeting**.
-4. **Save what you need.** Export the transcript or a completed summary as Markdown or plain text. **End** clears the meeting from memory.
+1. **Choose your audio.** Select a microphone for your voice, a meeting app for other speakers, or both. A browser can include sound from other tabs.
+2. **Set up transcription.** Download and verify Parakeet or choose multilingual Whisper. Either model works offline after setup.
+3. **Choose whether to use AI.** Select **Transcription only** or connect a model and verify it. You can change this later in Settings.
+4. **Review and start.** Click **Start meeting**, then allow the selected audio sources when macOS asks. Check the source levels as people speak.
+5. **Save what you need.** Export the transcript or a completed summary as Markdown or plain text. **End meeting** clears the meeting from memory.
 
-With AI answers enabled, press <kbd>Cmd</kbd> + <kbd>Enter</kbd> for a hint. Press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify** and **Summary · 5 min**.
+## Keep the panel out of the way
+
+Drag the top grip or title. The panel snaps to the edges, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
+
+On Mac, <kbd>Control</kbd> + <kbd>Option</kbd> + <kbd>Space</kbd> shows or hides the panel even when another app has focus. **Hide** keeps transcription running. To bring the panel back, choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
+
+Press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
 
 ## What leaves your Mac?
 
@@ -23,14 +30,14 @@ For offline answers, connect a local server such as Ollama. If you choose a remo
 
 ## Build from source
 
-Freely 1.0.0 targets **macOS 15 or later on Apple Silicon**. From the project root, with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed, run:
+Freely 1.1.0 targets **macOS 15 or later on Apple Silicon**. Build from the project root with [Rust](rust-toolchain.toml), Xcode, Metal tools and CMake installed.
 
 ```sh
 ./script/build_and_run.sh --release --build-only
 ```
 
-The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact.
+The script prints the path to `Freely.app`. Open it to set up your first meeting. If you used the Swift preview, select your sources and reconnect your services in the new app. Your preview settings stay intact. An ad hoc build can use local servers and API keys. ChatGPT Plan requires an installed Developer ID signed build.
 
 The desktop clients use Rust and GPUI. [Windows x64 and ARM64 builds](script/windows/README.md) are available for testing.
 
-[Contributing](CONTRIBUTING.md) · [Architecture](docs/architecture.md) · [Benchmarks](Benchmarks/STT/README.md) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Contributing](CONTRIBUTING.md) · [Isolated UI tests](docs/isolated-macos-tests.md) · [Architecture](docs/architecture.md) · [Benchmarks](Benchmarks/STT/README.md) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

@@ -123,8 +123,8 @@ def main(app_path, output_path):
     with (bundle / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     require(info["CFBundleIdentifier"] == "local.freely.app"
-            and info["CFBundleExecutable"] == "Freely" and info["CFBundleShortVersionString"] == "1.0.0",
-            "Expected the Freely 1.0.0 Desktop bundle")
+            and info["CFBundleExecutable"] == "Freely" and info["CFBundleShortVersionString"] == "1.1.0",
+            "Expected the Freely 1.1.0 Desktop bundle")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
     app = MountedApp(bundle)
     require(all(path.is_file() and path.resolve() == path for path in (app.launcher, app.host, app.panel)),

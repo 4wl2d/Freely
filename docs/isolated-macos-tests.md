@@ -1,0 +1,149 @@
+# Test Freely in a silent Mac
+
+Use [the runner](../script/qa/macos.py) on Apple Silicon to exercise the
+real signed application bundle on its own virtual display. You can keep
+working in your current login. The runner needs no Accessibility, recording
+or microphone access on your Mac.
+
+## First run
+
+Use Python 3.11 or newer, the normal [build tools](../CONTRIBUTING.md) and
+[Tart](https://tart.run/quick-start/) with guest execution support. The
+tested Tart version is 2.43.0. Pass `--tart /absolute/path/to/tart` if it is
+outside your PATH. Run from the repository root.
+
+```sh
+./script/build_and_run.sh --release --build-only
+app="/absolute/path/printed/by/the/build/Freely.app"
+python3 script/qa/macos.py --app "$app" --prepare --conflict
+```
+
+`--prepare` allows the initial download of the pinned macOS image.
+The default is macOS 15. Use `--macos 26 --prepare` once to cache the
+second guest, then use `--macos 26` alone. Allow roughly 26 GB of
+transfer per image and additional space for the unpacked image and
+temporary clone. Subsequent runs reuse only the base image. Omit
+`--prepare` for cache-only operation. Set `FREELY_QA_TART_HOME` to choose
+a dedicated Tart cache before the first run. Its default is
+`~/Library/Caches/Freely-QA/tart`. The guest gets five virtual CPUs,
+8 GiB of memory and a 1440 × 900 display.
+
+The default **smoke** run starts with an empty profile. It checks the
+native shortcut registration, sends real macOS key events with Freely and
+Finder active, holds the chord, clicks Hide and uses the menu item. It
+checks the process IDs, window number, menu item, focus, exact visibility
+revision and window position. It drags to the edges and interior guides,
+uses Option for precise placement and tests an unsaved Settings draft.
+It also checks 100 passive updates and deliberate panel retirement for
+full-display privacy. `--conflict` reserves the chord before launch and
+checks automatic recovery when the other owner releases it.
+
+## Exercise a meeting
+
+Supply the public model files separately. Use the exact
+[Whisper Base Q5_1](../crates/freely-stt/models/whisper-cpu.json) file or
+replace `--whisper "$speech"` with `--parakeet /path/to/model-directory`
+for [Parakeet](../Resources/Models/macos-parakeet-v3.json). The runner
+checks the hashes. Freely must also discover and verify the files in
+the guest. The offline scenario leaves the network download untested.
+
+```sh
+speech="/path/to/ggml-base-q5_1.bin"
+python3 script/qa/macos.py --app "$app" --scenario meeting --whisper "$speech" --cycles 8
+python3 script/qa/macos.py --app "$app" --scenario transcription-only --whisper "$speech" --idle-samples
+python3 script/qa/macos.py --app "$app" --scenario deny-audio --whisper "$speech"
+```
+
+**Meeting** exercises audio selection, model availability, an optional
+answer connection, review, start and the native permission dialog. It
+moves the compact panel, hides it, plays synthetic speech into the guest
+audio path and requires new transcript segments while hidden. It restores
+via the menu and the shortcut, moves the expanded panel, asks for an answer,
+checks an unsent question across Hide, pauses and resumes the original
+meeting, ends without saving and quits. A fresh launch must recover the
+saved placement, skip completed onboarding and leave capture off.
+**Transcription only** skips the
+answer connection. **Deny audio** refuses the selected permission and
+checks recovery guidance and the absence of captured audio.
+
+By default, **meeting** connects to a loopback HTTP server with a scripted
+model list and streaming response. This fixture and both custom modes keep
+the answer in flight until Hide completes. The original request must finish
+while hidden with no duplicate request. Choose one of these options for more
+coverage. Never pass credentials, a personal server profile or a home
+directory as input.
+
+| Additional arguments | What runs in the guest |
+| --- | --- |
+| `--llama /path/to/bin --gguf /path/to/model.gguf` | A local llama.cpp server with its runtime libraries, using the supplied model on CPU |
+| `--ollama /path/to/bin --gguf /path/to/model.gguf` | The Ollama CLI and a fresh local model store with cloud access disabled |
+| `--lm-studio /path/to/official.tar.gz --gguf /path/to/model.gguf` | LM Studio's headless server with the [pinned archive and Qwen model](../script/verify_hosted_lm_studio.py) |
+| `--custom key` | A custom endpoint that rejects the first synthetic key. The replacement must pass a reviewed test and generate an answer through the guest Keychain. |
+| `--custom no-key` | A custom endpoint that rejects any authorization header |
+
+The three local servers start **after** the first connection attempt.
+The same UI must retry successfully, list the actual models, verify the
+selection and complete a meeting answer. Check [provider coverage](connection-checks.md)
+before interpreting a result.
+
+## Other checks
+
+- Use `--microphone /path/to/BlackHole2ch-0.7.1.pkg` with a meeting or
+  denial scenario for the microphone path. The runner checks the pinned
+  [BlackHole](https://github.com/ExistentialAudio/BlackHole) package,
+  installs it and restarts Core Audio only in the disposable guest.
+  Synthetic speech goes directly to the guest loopback device.
+- `--cycles N` repeats 1–100 hide/show pairs, both before and during a
+  successful meeting. The first pair includes a held chord. Eight rapid
+  Space presses with the modifiers held must then produce eight toggles.
+- Add `--hidden-minutes 15` to a successful meeting scenario to check a
+  longer call. The guest stays awake and plays a distinct synthetic sample
+  at the start and each minute for up to an hour. The same meeting must
+  keep transcribing without bringing up a window. The private status reply
+  exposes the meeting-relative start time of the latest finalized line.
+  This advances even when the ten-minute retention window keeps the
+  number of segments steady. Drafts and audio gaps do not count.
+- Use `--scenario smoke --language ru` for the language switch or add
+  `--text-size 200` to use a seeded upgrade profile with position lock.
+  These layout checks skip the separate Settings and display-sharing tests.
+- Add `--dark` to switch the guest to Dark Mode using System Events.
+  The runner handles the guest agent's automation prompt only in that
+  disposable login and checks the background in the welcome screenshot.
+- `--input-test /path/to/spike_b_gpui` adds a native AppKit editor test.
+  `--vault-tests /path/to/freely_llm-test /path/to/llm_tests-test` runs
+  the three isolated, normally ignored vault tests with disposable data.
+  Build both test executables with `cargo test --locked -p freely-llm --no-run`.
+- `--idle-samples` adds the [benchmark](benchmarks.md) process inventory
+  to one transcription-only run. Read the timing, per-process bytes and
+  `within_limit` values separately from the journey result. A release
+  measurement still needs ten cycles of the installed signed candidate.
+
+## Inspect a run
+
+The first output line names a new private directory under `target/qa/`.
+Use `--output /path/to/new-directory` to choose another. Start with
+`overview.md` to review the numbered PNGs and follow each process and
+visibility change without switching to a live guest.
+`run.json` identifies the image, executable hashes, fixtures and options.
+`result.json` records the steps, identity checks, counters and outcome.
+The runner also collects `guest.log` and, when the guest is reachable,
+`failure.txt` and `failure.png`. A missing receipt or an incomplete run
+is a failure. Keep these files private.
+
+## Isolation
+
+The runner uses a new clone for each invocation. Graphics, host audio,
+clipboard and USB accessories are disabled. A private socket discards
+guest Ethernet frames. Guest loopback stays available. Only a temporary
+read-only input directory is mounted. The driver checks the virtual
+hardware, logged-in console user, run token and absence of a previous
+Freely profile before doing any UI work. The native probe also checks
+its environment. The keyed fixture can approve one-time access to its
+exact synthetic Keychain entry inside this clone. It never grants
+persistent access.
+
+The runner collects individual evidence files, stops the VM and deletes
+its own clone on success or failure. It has no host GUI fallback. After
+an interrupted host process, check the dedicated Tart cache for the
+specific run's clone before removing anything. For offline guard tests,
+run `python3 -m unittest discover -s script -p 'test_macos_qa.py'`.

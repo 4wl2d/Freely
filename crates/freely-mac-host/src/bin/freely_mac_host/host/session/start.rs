@@ -59,6 +59,8 @@ impl Host {
         {
             return;
         }
+        self.session_snapshot.answer_access_denied = false;
+        self.session_snapshot.rejected_speech_route = None;
         if self.connection_settings_unconfirmed {
             self.session_snapshot.error = Some(CONNECTION_SETTINGS_UNCONFIRMED.into());
             self.session_changed = true;
@@ -81,15 +83,21 @@ impl Host {
             self.session_changed = true;
             return;
         }
+        let language = start.preparation.interface_language;
         let preparation = match save_meeting_preparation(
             store,
             start.preparation,
             confirmed_speech,
             start.transcription_only,
+            start.reviewed_answer.as_deref(),
         ) {
             Ok(preparation) => preparation,
             Err(error) => {
-                self.session_snapshot.error = Some(error.to_string());
+                self.session_snapshot.error = Some(match (&error, language) {
+                    (freely_storage::PreferencesError::AnswerSelectionChanged, MeetingLanguage::Russian) =>
+                        "Подключение ИИ изменилось. Скройте и снова откройте Freely, чтобы проверить его, или выберите только расшифровку.".into(),
+                    _ => error.to_string(),
+                });
                 self.session_changed = true;
                 return;
             }

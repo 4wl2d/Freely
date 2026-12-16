@@ -7,6 +7,7 @@ mod audio;
 mod languages;
 mod meeting;
 mod meeting_answer;
+mod onboarding;
 mod settings;
 mod setup;
 mod speech;
@@ -23,26 +24,27 @@ use crate::windows_app::{
 };
 use answers::{render_answer_setup, selected_answer};
 use appearance::render_hint_shortcut_editor;
+use freely_desktop::onboarding::Step;
 use freely_desktop::updates::{UpdateStatus, RELEASES_URL};
+use freely_desktop::windows_onboarding::Action as GuideAction;
 use freely_storage::InterfaceLanguage;
 use gpui::{div, prelude::*, rgb, Context, Div, FontWeight, KeyDownEvent, Window};
 use meeting::{render_compact_meeting, render_meeting};
 use settings::{display_privacy_notice, render_display_share_confirmation, render_settings_window};
-use setup::{render_setup, render_welcome};
+use setup::render_setup;
 use speech::{render_speech_consent, render_speech_setup};
 pub(super) use style::Style;
 
 impl Render for SetupWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::text_scale::apply(window, cx);
-        let welcome_language = self.welcome_language();
-        let language = welcome_language.unwrap_or_else(|| {
-            self.desktop
-                .as_ref()
-                .map_or(InterfaceLanguage::English, |d| {
-                    d.settings.interface_language
-                })
-        });
+        let guide = self.desktop.as_ref().and_then(Desktop::guide);
+        let language = self
+            .desktop
+            .as_ref()
+            .map_or(InterfaceLanguage::English, |d| {
+                d.settings.interface_language
+            });
         let style = Style::new(window, language, cx);
         if self.primary_window(window) {
             self.prepare_actions(window, cx);
@@ -85,9 +87,6 @@ impl Render for SetupWindow {
             (_, _, _, Some(live)) if compact => {
                 render_compact_meeting(live, accessibility, style, cx)
             }
-            (_, _, Some(desktop), _) if welcome_language.is_some() => {
-                render_welcome(desktop, accessibility, style, cx)
-            }
             (_, _, Some(desktop), _) => render_desktop(desktop, self, accessibility, style, cx),
             _ => div()
                 .child(
@@ -120,7 +119,7 @@ impl Render for SetupWindow {
                         control.child(style.muted(display_privacy_notice(style, notice)))
                     })
             });
-        let (above_screen, below_screen) = if welcome_language.is_some() {
+        let (above_screen, below_screen) = if guide.is_some() {
             (None, privacy_control.map(|control| control.mt_4()))
         } else {
             (privacy_control.map(|control| control.mb_3()), None)
@@ -146,8 +145,16 @@ impl Render for SetupWindow {
                         "cloud-speech-consent"
                     } else if self.speech_setup.is_some() {
                         "cloud-speech-setup"
-                    } else if welcome_language.is_some() {
-                        "welcome"
+                    } else if let Some(guide) = guide.filter(|_| self.settings_chrome_visible()) {
+                        // Each page owns scroll and focus state. A long provider form
+                        // must not reopen a later step scrolled past its heading.
+                        match guide.step {
+                            Step::Welcome => "welcome",
+                            Step::Audio => "guide-audio",
+                            Step::Speech => "guide-speech",
+                            Step::Answers => "guide-answers",
+                            Step::Ready => "guide-ready",
+                        }
                     } else {
                         "meeting-panel"
                     })
@@ -283,6 +290,8 @@ impl SetupWindow {
             cx.notify();
         } else if !self.primary_window(window) {
             self.close_settings(cx);
+        } else {
+            self.guide_action(GuideAction::Back, cx);
         }
     }
 }
@@ -355,16 +364,21 @@ fn render_desktop(
         .when(view.can_open_settings(), |column| {
             column.child(style.actions_button(cx))
         })
-        .when(view.diagnostics_visible(), |column| {
-            column.child(diagnostics::render(view, None, style, cx))
-        })
         .when(
-            desktop.is_idle() && view.speech_consent.is_none() && view.pending_plan_start.is_none(),
+            desktop.guide().is_none() && view.diagnostics_visible(),
+            |column| column.child(diagnostics::render(view, None, style, cx)),
+        )
+        .when(
+            desktop.onboarding.is_none()
+                && desktop.is_idle()
+                && view.speech_consent.is_none()
+                && view.pending_plan_start.is_none(),
             |element| element.child(render_updates(&desktop.update_check, style, cx)),
         )
         .when_some(desktop.error.as_ref(), |element, error| {
             let meeting_accessibility = accessibility.filter(|_| {
-                view.answer_setup.is_some()
+                desktop.guide().is_some()
+                    || view.answer_setup.is_some()
                     || view.next_answer_language().is_some()
                     || desktop
                         .meeting
@@ -455,6 +469,8 @@ fn render_preparation(
         render_speech_setup(desktop, editor, false, style, cx)
     } else if let Some(editor) = &view.answer_setup {
         render_answer_setup(desktop, editor, accessibility, false, style, cx)
+    } else if let Some(guide) = desktop.guide() {
+        onboarding::render(guide, desktop, view, accessibility, style, cx)
     } else {
         render_setup(
             desktop,

@@ -166,6 +166,7 @@ async fn expect_pcm(socket: &mut ServerSocket, sample: i16) {
 async fn connection_probe_checks_the_pinned_route_and_closes_without_audio() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let recognizer = recognizer_at(listener.local_addr().unwrap());
+    crate::test_support::deny_upgrade(&listener, recognizer.verify_connection()).await;
     let mut production = recognizer_at(listener.local_addr().unwrap());
     production.endpoint_override = None;
     let request = production.request().unwrap();

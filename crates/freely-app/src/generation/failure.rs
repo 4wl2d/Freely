@@ -8,7 +8,7 @@ use freely_core::{
 use freely_diag::{
     ClassifiedFailure, DiagnosticField, DiagnosticLevel, DiagnosticName, DiagnosticValue,
 };
-use freely_llm::{LlmError, XaiError};
+use freely_llm::{AnswerConnectionIssue, LlmError, XaiError};
 
 pub(super) enum RunError {
     Cancelled,
@@ -54,7 +54,20 @@ impl RunError {
                 "Answer consumption fell behind the bounded stream. The interrupted answer can be retried.",
                 "answer_buffer_overflow",
             )),
-            Self::Llm(error) => Some(AppError::new(Network, Interrupted, error.to_string(), "answer_interrupted")),
+            Self::Llm(error) => Some(match AnswerConnectionIssue::from_error(&error) {
+                Some(issue) if issue.access_denied() => AppError::new(
+                    AppErrorDomain::Credentials,
+                    AppErrorCategory::PermissionDenied,
+                    format!("{error} Reconnect in Settings after the meeting."),
+                    "answer_access_denied",
+                ),
+                Some(AnswerConnectionIssue::LocalUnavailable) => AppError::new(
+                    Network, AppErrorCategory::Unavailable,
+                    "Start the selected local model server and try again.",
+                    "local_answer_unavailable",
+                ),
+                _ => AppError::new(Network, Interrupted, error.to_string(), "answer_interrupted"),
+            }),
             Self::Screen(message) => Some(AppError::new(Visual, Interrupted, message, "answer_interrupted")),
         }
     }

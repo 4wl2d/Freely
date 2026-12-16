@@ -38,6 +38,10 @@ pub(in super::super) fn render(
             Operation::Working => {
                 style.t("Checking ChatGPT settings…", "Проверяем настройки ChatGPT…")
             }
+            Operation::Saving => style.t(
+                "Updating the ChatGPT connection…",
+                "Обновляем подключение ChatGPT…",
+            ),
             Operation::Browser => style.t(
                 "Complete sign-in in your browser.",
                 "Завершите вход в браузере.",
@@ -60,13 +64,20 @@ pub(in super::super) fn render(
             view = view.child(render_account(settings, account, style, cx));
         }
     }
-    view.child(style.control(
-        cx,
-        "chatgpt-settings-back",
-        style.t("Back to answer settings", "К настройкам ответов"),
-        false,
-        SetupWindow::close_chatgpt_settings,
-    ))
+    let done = matches!(settings.notice, Some(Notice::Selected { .. }));
+    view.when(!settings.saving(), |view| {
+        view.child(style.control(
+            cx,
+            "chatgpt-settings-back",
+            if done {
+                style.t("Done", "Готово")
+            } else {
+                style.t("Back to answer settings", "К настройкам ответов")
+            },
+            done,
+            SetupWindow::close_chatgpt_settings,
+        ))
+    })
 }
 
 fn render_accounts(settings: &ChatGptSettings, style: Style, cx: &Context<SetupWindow>) -> Div {
@@ -118,7 +129,7 @@ fn render_accounts(settings: &ChatGptSettings, style: Style, cx: &Context<SetupW
                     cx,
                     ("chatgpt-profile", index),
                     label,
-                    false,
+                    settings.focused_account == Some(account_id),
                     move |view, cx| {
                         view.run_chatgpt_command(Command::Profile(account_id), cx);
                     },
@@ -131,7 +142,21 @@ fn render_accounts(settings: &ChatGptSettings, style: Style, cx: &Context<SetupW
                     move |view, cx| {
                         view.run_chatgpt_command(Command::SignIn(SignIn::Existing(account_id)), cx)
                     },
-                )),
+                ))
+                .when(
+                    settings.account.is_none() && settings.focused_account == Some(account_id),
+                    |row| {
+                        row.child(style.control(
+                            cx,
+                            ("chatgpt-disconnect-account", index),
+                            style.t("Disconnect this account", "Отключить этот аккаунт"),
+                            false,
+                            move |view, cx| {
+                                view.run_chatgpt_command(Command::Disconnect(account_id), cx)
+                            },
+                        ))
+                    },
+                ),
         );
     }
     content
@@ -154,14 +179,14 @@ fn render_account(
     };
     let mut actions = div().flex().flex_wrap().gap_2();
     if account.plan_permission_granted {
-        actions = actions.child(style.control(
-            cx,
-            "chatgpt-load-catalog",
-            style.t("Load model catalog", "Загрузить каталог моделей"),
-            false,
-            move |view, cx| view.run_chatgpt_command(Command::Catalog(account_id), cx),
-        ));
         if account.plan_use_approved {
+            actions = actions.child(style.control(
+                cx,
+                "chatgpt-load-catalog",
+                style.t("Load model catalog", "Загрузить каталог моделей"),
+                true,
+                move |view, cx| view.run_chatgpt_command(Command::Catalog(account_id), cx),
+            ));
             actions = actions.child(style.control(
                 cx,
                 "chatgpt-withdraw-plan",
@@ -203,9 +228,10 @@ fn render_account(
         .gap_2()
         .child(name)
         .child(actions)
-        .when(!settings.models.is_empty(), |row| {
-            row.child(render_models(settings, account_id, style, cx))
-        })
+        .when(
+            settings.approved(account_id) && !settings.models.is_empty(),
+            |row| row.child(render_models(settings, account_id, style, cx)),
+        )
 }
 
 fn render_models(
@@ -290,6 +316,10 @@ impl Notice {
                 "Plan approval withdrawn.",
                 "Согласие на использование плана отозвано.",
             ),
+            Self::NoModels => style.t(
+                "This account has no available models. Check its plan or choose another account.",
+                "В этом аккаунте нет доступных моделей. Проверьте план или выберите другой аккаунт.",
+            ),
             Self::Selected { cleanup_failed: true } => style.t(
                 "ChatGPT plan is selected. Windows could not remove the previous answer API key.",
                 "Выбрана подписка ChatGPT. Windows не удалось удалить прежний ключ API для ответов.",
@@ -319,6 +349,11 @@ impl Failure {
             Self::Settings => style.t("Could not read or save ChatGPT settings.", "Не удалось прочитать или сохранить настройки ChatGPT."),
             Self::Credentials => style.t("Could not access the protected account. Sign in again or close its active meeting.", "Не удалось получить доступ к защищённому аккаунту. Войдите снова или завершите текущую встречу."),
             Self::SignInRequired => style.t("Sign in to the selected ChatGPT account.", "Войдите в выбранный аккаунт ChatGPT."),
+            Self::ClientRejected => style.t("ChatGPT rejected this registration. Discard any incomplete sign-in and start a new one.", "ChatGPT отклонил регистрацию. Удалите незавершённый вход, если он есть, и начните новый."),
+            Self::SignOutPending => style.t("Choose Disconnect to finish signing out, then sign in again.", "Нажмите «Отключить», чтобы завершить выход, затем войдите снова."),
+            Self::InvalidIdentity => style.t("ChatGPT could not verify this identity. Sign in with the selected account.", "Не удалось подтвердить личность в ChatGPT. Войдите в выбранный аккаунт."),
+            Self::AccessDenied => style.t("ChatGPT denied access. Check your plan and reload the account’s models.", "ChatGPT отказал в доступе. Проверьте план и обновите список моделей аккаунта."),
+            Self::ModelUnavailable => style.t("This model is unavailable. Reload the account’s models and choose another.", "Эта модель недоступна. Обновите список моделей аккаунта и выберите другую."),
             Self::ApprovalRequired => style.t("Allow Freely to use the selected plan first.", "Сначала разрешите Freely использовать выбранный план."),
             Self::PermissionMissing => style.t("The account did not grant plan access.", "Аккаунт не предоставил доступ к плану."),
             Self::PendingExists => style.t("Resume or discard the incomplete sign-in first.", "Сначала продолжите или удалите незавершённый вход."),
@@ -327,7 +362,7 @@ impl Failure {
             Self::Verification => style.t("The selected model failed the test. Check your plan and choose a model from its catalog.", "Выбранная модель не прошла проверку. Проверьте план и выберите модель из его каталога."),
             Self::BrowserCancelled => style.t("ChatGPT sign-in was cancelled.", "Вход в ChatGPT отменён."),
             Self::BrowserLaunch => style.t("Could not open the browser for ChatGPT sign-in.", "Не удалось открыть браузер для входа в ChatGPT."),
-            Self::TimedOut => style.t("ChatGPT sign-in timed out. Try again.", "Время ожидания входа в ChatGPT истекло. Повторите попытку."),
+            Self::TimedOut => style.t("The ChatGPT request timed out. Try again.", "Время ожидания ответа ChatGPT истекло. Повторите попытку."),
             Self::Connection => style.t("Could not connect to ChatGPT. Check your connection and try again.", "Не удалось подключиться к ChatGPT. Проверьте соединение и повторите попытку."),
             Self::RateLimited => style.t("ChatGPT has limited requests. Try again later.", "ChatGPT ограничил число запросов. Повторите попытку позже."),
             Self::Unexpected => style.t("ChatGPT could not complete the operation. Try again.", "Не удалось завершить операцию ChatGPT. Повторите попытку."),

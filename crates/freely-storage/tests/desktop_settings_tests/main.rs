@@ -27,6 +27,32 @@ fn hosted_windows_upgrade_seed_is_valid_desktop_v1_settings() {
     let settings = store.read_existing().unwrap();
     assert_eq!(settings.interface_language, InterfaceLanguage::Russian);
     assert!(settings.preferences.onboarding_completed);
+    assert_eq!(settings.windows_setup, None);
+}
+
+#[test]
+fn windows_progress_is_temporary_and_missing_in_legacy_profiles() {
+    use freely_storage::WindowsSetup;
+    let root = TempDir::new().unwrap();
+    let store = DesktopSettingsStore::new(root.path());
+    let mut settings = DesktopSettings::default();
+    let save = |settings: &DesktopSettings| {
+        store.open_writer().unwrap().save(settings).unwrap();
+        assert_eq!(store.read_existing().unwrap(), *settings);
+        serde_json::from_slice::<Value>(&fs::read(store.file_path()).unwrap()).unwrap()
+    };
+    assert!(save(&settings).get("windowsSetup").is_none());
+    for step in [
+        WindowsSetup::Audio,
+        WindowsSetup::Speech,
+        WindowsSetup::Answers,
+    ] {
+        settings.windows_setup = Some(step);
+        assert!(save(&settings)["windowsSetup"].is_string());
+    }
+    settings.windows_setup = None;
+    settings.preferences.onboarding_completed = true;
+    assert!(save(&settings).get("windowsSetup").is_none());
 }
 
 #[test]
@@ -82,9 +108,12 @@ fn windows_panel_position_does_not_create_or_change_the_meeting_settings_revisio
     let root = TempDir::new().unwrap();
     let store = DesktopSettingsStore::new(root.path());
     assert_eq!(store.read_windows_panel_position().unwrap(), None);
+    assert_eq!(store.read_windows_expanded_position().unwrap(), None);
 
     let position = WindowsPanelPosition { x: -1100, y: 210 };
     store.save_windows_panel_position(position).unwrap();
+    let expanded = WindowsPanelPosition { x: 400, y: 32 };
+    store.save_windows_expanded_position(expanded).unwrap();
     assert_eq!(store.read_with_revision().unwrap().1, None);
     assert_eq!(store.read_windows_panel_position().unwrap(), Some(position));
 
@@ -99,6 +128,10 @@ fn windows_panel_position_does_not_create_or_change_the_meeting_settings_revisio
 
     let reopened = DesktopSettingsStore::new(root.path());
     assert_eq!(reopened.read_windows_panel_position().unwrap(), Some(moved));
+    assert_eq!(
+        reopened.read_windows_expanded_position().unwrap(),
+        Some(expanded)
+    );
     assert_eq!(reopened.read_with_revision().unwrap(), existing);
 }
 

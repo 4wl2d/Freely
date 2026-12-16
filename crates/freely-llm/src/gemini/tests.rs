@@ -147,6 +147,34 @@ async fn first_error(opened: Result<LlmEventStream, LlmError>, expected: GeminiE
 }
 
 #[tokio::test]
+async fn gemini_reconnects_with_a_new_api_key_after_rejection() {
+    let listener = listen().await;
+    crate::http::fixture::assert_catalog_denial(
+        &listener,
+        CATALOG,
+        provider(&listener, MODEL, Some(KEY)).models(),
+    )
+    .await;
+    let vault = Arc::new(InMemoryCredentialStore::default());
+    let provider = GeminiProvider::with_test_origin(
+        vault.clone(),
+        GeminiConfiguration::new(MODEL),
+        Arc::default(),
+        &format!("http://{}", listener.local_addr().unwrap()),
+    );
+    crate::http::fixture::verify_reconnection(
+        &listener,
+        &provider,
+        &vault,
+        STREAM,
+        "x-goog-api-key",
+        GeminiError::Unauthorized { status: 401 }.into(),
+        [text_frame(), terminal_frame()].concat().as_bytes(),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn gemini_sends_exact_header_authenticated_stream_requests_and_cumulative_usage() {
     within(async {
         let listener = listen().await;

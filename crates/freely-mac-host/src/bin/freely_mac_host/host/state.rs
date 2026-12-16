@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct Values {
     hotkeys_enabled: bool,
+    // In 1.0, a saved false meant the user turned shortcuts off. New profiles
+    // start with just the registered Show/Hide key, without a keyboard tap.
+    #[cfg(feature = "desktop-release")]
+    #[serde(default)]
+    toggle_enabled: bool,
     display_share: DisplayShare,
 }
 
@@ -34,6 +39,11 @@ impl ShellState {
         self.values.hotkeys_enabled
     }
 
+    #[cfg(feature = "desktop-release")]
+    pub fn toggle_enabled(&self) -> bool {
+        self.values.toggle_enabled || self.values.hotkeys_enabled
+    }
+
     pub fn display_share(&self) -> DisplayShare {
         self.values.display_share
     }
@@ -41,6 +51,8 @@ impl ShellState {
     pub fn set_hotkeys_enabled(&mut self, hotkeys_enabled: bool) -> io::Result<()> {
         self.save(Values {
             hotkeys_enabled,
+            #[cfg(feature = "desktop-release")]
+            toggle_enabled: hotkeys_enabled,
             ..self.values
         })
     }
@@ -82,7 +94,13 @@ impl ShellState {
 fn read_values(path: &Path) -> io::Result<Values> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Values::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Values {
+                #[cfg(feature = "desktop-release")]
+                toggle_enabled: true,
+                ..Values::default()
+            });
+        }
         Err(error) => return Err(error),
     };
     if !metadata.is_file() || metadata.len() > 1024 {
@@ -99,6 +117,40 @@ fn read_values(path: &Path) -> io::Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn clean_desktop_starts_with_only_the_toggle_and_persists_an_explicit_opt_out() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Shell");
+        let mut shell = ShellState::load(directory.clone()).unwrap();
+        assert!(shell.toggle_enabled());
+        assert!(!shell.hotkeys_enabled());
+        shell.set_hotkeys_enabled(false).unwrap();
+        let mut disabled = ShellState::load(directory.clone()).unwrap();
+        assert!(!disabled.toggle_enabled());
+        disabled.set_hotkeys_enabled(true).unwrap();
+        let enabled = ShellState::load(directory).unwrap();
+        assert!(enabled.toggle_enabled() && enabled.hotkeys_enabled());
+    }
+
+    #[cfg(feature = "desktop-release")]
+    #[test]
+    fn respects_explicit_shortcut_choices_saved_by_older_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("Shell");
+        make_private_directory(&directory).unwrap();
+        for enabled in [false, true] {
+            fs::write(
+                directory.join("shell-state.json"),
+                format!(r#"{{"hotkeys_enabled":{enabled},"display_share":"inactive"}}"#),
+            )
+            .unwrap();
+            let shell = ShellState::load(directory.clone()).unwrap();
+            assert_eq!(shell.hotkeys_enabled(), enabled);
+            assert_eq!(shell.toggle_enabled(), enabled);
+        }
+    }
 
     #[test]
     fn existing_awaiting_show_state_stays_hidden_across_shortcut_edits() {

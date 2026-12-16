@@ -49,6 +49,17 @@ pub(crate) enum EndChoiceEffect {
 }
 
 impl PanelView {
+    /// A cancelled sheet must not leave a retained panel in the choosing
+    /// state. An export already handed to the host still owns its receipt.
+    pub(crate) fn cancel_destination(&mut self) {
+        if matches!(
+            self.end_confirmation,
+            Some(EndConfirmation::ChoosingDestination { .. })
+        ) {
+            self.end_confirmation = Some(EndConfirmation::confirm(None));
+        }
+    }
+
     pub(super) fn reconcile_export(&mut self, running: bool, snapshot: &SessionSnapshot) -> bool {
         let export_expired = matches!(&self.end_confirmation,
             Some(EndConfirmation::ChoosingDestination { export, .. })

@@ -1,5 +1,6 @@
 //! State and validation shared by Settings rendering and delayed controls.
 use super::answer_models_settings::{self, AnswerLanguageControl};
+use super::welcome::SetupPage;
 use super::whisper_language::WhisperLanguageControl;
 use super::PanelView;
 use crate::model::{ModelControl, ModelControlOrigin};
@@ -134,8 +135,14 @@ impl PanelView {
         }
         match (origin, self.settings.as_ref()) {
             (ModelControlOrigin::Preparation, None) => {
-                prep.is_preparing()
-                    && !self.plan_settings_open()
+                matches!(
+                    prep.page,
+                    SetupPage::Preparation
+                        | SetupPage::Audio
+                        | SetupPage::Models
+                        | SetupPage::Speech
+                        | SetupPage::Ready
+                ) && !self.plan_settings_open()
                     && !self.cloud_speech.open
                     && !self.cloud_speech.awaiting_consent()
                     && !self.meeting_context.is_open()
@@ -157,6 +164,11 @@ impl PanelView {
             return None;
         }
         let prep = self.preparation.as_ref()?;
+        if origin == ModelControlOrigin::Preparation
+            && !matches!(prep.page, SetupPage::Preparation | SetupPage::Speech)
+        {
+            return None;
+        }
         prep.model
             .as_ref()?
             .control(origin, prep.local_speech_busy())
@@ -296,8 +308,20 @@ impl PanelView {
         }
     }
 
+    pub(crate) fn answer_access_denied(&self) -> bool {
+        self.chatgpt_settings.rejected()
+            || self.grok_build_settings.rejected()
+            || self.custom_answers.rejected()
+            || self.api_answers.as_ref().is_some_and(|api| api.rejected())
+            || self
+                .local_answers
+                .as_ref()
+                .is_some_and(|local| local.rejected())
+    }
+
     pub(crate) fn has_answer_connection(&self) -> bool {
         !self.answer_settings_require_reload()
+            && !self.answer_access_denied()
             && self.answer_route_selection().has_answer_provider()
     }
 }

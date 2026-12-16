@@ -1,10 +1,10 @@
-//! Welcome, local speech model selection, and background readiness checks.
+//! Local speech model selection and background readiness checks.
 use super::{
     session::{prepare_models, LocalModelPreparation},
     ModelState, SetupWindow, UpdateCheck,
 };
 use freely_desktop::updates;
-use freely_storage::{DesktopLocalSpeechModel, DesktopSettings, InterfaceLanguage};
+use freely_storage::{DesktopLocalSpeechModel, DesktopSettings};
 use freely_stt::ModelInstallError;
 use gpui::{Context, Window};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,59 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl SetupWindow {
-    pub(super) fn welcome_language(&self) -> Option<InterfaceLanguage> {
-        self.desktop.as_ref()?.welcome_language
-    }
-
-    pub(super) fn set_welcome_language(
-        &mut self,
-        language: InterfaceLanguage,
-        cx: &mut Context<Self>,
-    ) {
-        if self.display_ui_hidden() {
-            return;
-        }
-        if let Some(language_setting) = self
-            .desktop
-            .as_mut()
-            .and_then(|desktop| desktop.welcome_language.as_mut())
-        {
-            *language_setting = language;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn finish_welcome(&mut self, connect_ai: bool, cx: &mut Context<Self>) {
-        if self.display_ui_hidden() {
-            return;
-        }
-        let Some(desktop) = self.desktop.as_mut() else {
-            return;
-        };
-        let Some(language) = desktop.welcome_language else {
-            return;
-        };
-        let language_changed = language != desktop.settings.interface_language;
-        if let Err(error) = desktop.edit_settings(|settings| {
-            if language_changed {
-                settings.interface_language = language;
-            }
-            settings.preferences.onboarding_completed = true;
-        }) {
-            desktop.error = Some(error.to_string());
-            cx.notify();
-            return;
-        }
-        desktop.welcome_language = None;
-        desktop.error = None;
-        if connect_ai {
-            self.open_answers(cx);
-        }
-        self.prepare_model(false, cx);
-        self.reload_sources(cx);
-        cx.notify();
-    }
-
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
         let Some(desktop) = self.desktop.as_mut().filter(|desktop| {
             desktop.is_idle() && !matches!(desktop.update_check, UpdateCheck::Checking)
@@ -261,11 +208,10 @@ impl SetupWindow {
             && self.can_open_settings()
             && self.settings_window.is_none()
             && self.actions.is_none()
-            && (self.transcription_only
-                || self
-                    .desktop
-                    .as_ref()
-                    .is_some_and(|desktop| desktop.settings.has_answer_provider()))
+            && self
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| desktop.can_change_answer_mode(self.transcription_only))
         {
             self.transcription_only = !self.transcription_only;
             cx.notify();

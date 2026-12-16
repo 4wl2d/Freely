@@ -34,7 +34,7 @@ function Read-FreelyPackage {
     param(
         [Parameter(Mandatory)][string]$Directory,
         [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Architecture,
-        [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.0.0',
+        [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.0',
         [Parameter(ParameterSetName = 'Receipt')][string]$ExpectedMsiSha256,
         [Parameter(ParameterSetName = 'Receipt')][string]$ExpectedComponentInventorySha256,
         [Parameter(Mandatory, ParameterSetName = 'Provenance')]

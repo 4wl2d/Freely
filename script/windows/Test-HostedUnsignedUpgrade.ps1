@@ -101,7 +101,7 @@ try {
     $receipt.wixAuthoringSha256 = Get-FreelyFixtureHash (Join-Path $PSScriptRoot 'Freely.wxs')
     $receipt.packagerSha256 = Get-FreelyFixtureHash (Join-Path $PSScriptRoot 'Package.ps1')
     $candidateDirectory = (Resolve-Path -LiteralPath $PackageDirectory).Path
-    $candidate = Get-HostedUnsignedPackage $candidateDirectory '1.0.0' (Get-FreelyFixtureHash $ReleaseExecutable)
+    $candidate = Get-HostedUnsignedPackage $candidateDirectory '1.1.0' (Get-FreelyFixtureHash $ReleaseExecutable)
     $scratch = (New-Item -ItemType Directory -Path (Join-Path $evidence 'previous-build')).FullName
     $priorRelease = (New-Item -ItemType Directory -Path (Join-Path $scratch 'release')).FullName
     $priorOutput = Join-Path $scratch 'package'
@@ -116,9 +116,9 @@ try {
     finally { Pop-Location }
     $priorExeHash = Get-FreelyFixtureHash $priorExe
     if ($priorExeHash -ceq $candidate.executableSha256) { throw 'The previous fixture must be byte-distinct.' }
-    & (Join-Path $PSScriptRoot 'Package.ps1') -Architecture $Architecture -Version '0.9.0' `
+    & (Join-Path $PSScriptRoot 'Package.ps1') -Architecture $Architecture -Version '1.0.0' `
         -ReleaseDirectory $priorRelease -OutputDirectory $priorOutput
-    $previous = Get-HostedUnsignedPackage $priorOutput '0.9.0' $priorExeHash
+    $previous = Get-HostedUnsignedPackage $priorOutput '1.0.0' $priorExeHash
 
     $installer = New-Object -ComObject WindowsInstaller.Installer
     try {
@@ -126,7 +126,7 @@ try {
         $after = Get-FreelyMsiIdentity $installer $candidate.path $Architecture
     }
     finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) }
-    if ($before.version -cne '0.9.0' -or $after.version -cne '1.0.0' -or $before.productCode -eq $after.productCode) {
+    if ($before.version -cne '1.0.0' -or $after.version -cne '1.1.0' -or $before.productCode -eq $after.productCode) {
         throw 'The prior and candidate MSIs must have the expected versions and distinct ProductCodes.'
     }
     $receipt.previous = @{ identity = $before; sha256 = $previous.sha256

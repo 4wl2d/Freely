@@ -14,6 +14,7 @@ fn choices() -> MeetingStart {
     MeetingStart {
         request_id: [1; 16],
         transcription_only: false,
+        reviewed_answer: None,
         preparation: MeetingPreparation {
             onboarding_completed: true,
             interface_language: MeetingLanguage::English,
@@ -27,6 +28,197 @@ fn choices() -> MeetingStart {
         },
         context: MeetingStartContext::default(),
     }
+}
+
+#[test]
+fn a_failed_or_cancelled_replacement_never_verifies_the_old_speech_key() {
+    let route = || {
+        compatible(
+            "http://localhost:8080/Team/audio/transcriptions",
+            Authentication::ApiKey,
+        )
+    };
+    let mut panel = CloudSpeechPanel::new(Some(route()));
+    let candidate = route();
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, ""),
+        Ok(ProbeCredential::Saved(_))
+    ));
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, "fixture-replacement"),
+        Ok(ProbeCredential::Entered(_))
+    ));
+    panel.probe_failed(Failure::Connection(CloudSpeechError::TimedOut));
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, ""),
+        Err(Failure::ReenterReplacement)
+    ));
+    let Ok(credential) = panel.credential_for_probe(&candidate, "fixture-second") else {
+        panic!("expected a new test key");
+    };
+    panel.status = Status::ConfirmingChunked(Box::new(PendingChunkedProbe {
+        settings: candidate.clone(),
+        credential,
+        details: chunked_speech_details(&candidate).unwrap(),
+        verified_language: "en".into(),
+    }));
+    drop(panel.take_chunked_probe(panel.revision).unwrap());
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, ""),
+        Err(Failure::ReenterReplacement)
+    ));
+    assert!(!panel.blocks_start());
+    panel.open_selection();
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, ""),
+        Ok(ProbeCredential::Saved(_))
+    ));
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, "malformed key"),
+        Err(Failure::Key)
+    ));
+    assert!(matches!(
+        panel.credential_for_probe(&candidate, ""),
+        Err(Failure::ReenterReplacement)
+    ));
+}
+
+#[test]
+fn refused_speech_start_requires_reverification_even_in_transcription_only_mode() {
+    use crate::view::welcome::{Action as Guide, SetupPage};
+    use freely_desktop::cloud_speech::speech_route_id;
+    use freely_mac_host::protocol::{SessionSnapshot, SessionStatus};
+    let route =
+        || CloudSpeechSettings::new(Provider::Deepgram, Region::EuropeanUnion, "nova-3".into());
+    let selected = route();
+    let mut view = crate::preparation::tests::guide_with_local_speech();
+    view.cloud_speech = CloudSpeechPanel::new(Some(selected.clone()));
+    view.activate_welcome(Guide::TranscriptionOnly);
+    assert_eq!(view.preparation.as_ref().unwrap().page, SetupPage::Ready);
+    assert!(view.can_request_start());
+    let denied = SessionSnapshot {
+        status: SessionStatus::Stopped,
+        transcription_only: true,
+        rejected_speech_route: speech_route_id(&selected),
+        ..Default::default()
+    };
+    view.update_session(false, denied.clone());
+    assert!(view.can_request_start(), "ignore repeated idle snapshots");
+    view.preparation.as_mut().unwrap().submitting = true;
+    view.update_session(false, denied.clone());
+    assert!(view.cloud_speech.invalid_saved_route());
+    assert!(!view.answer_access_denied());
+    assert!(!view.can_request_start());
+    assert!(view.start_prepared().is_none());
+    view.activate_welcome(Guide::ReviewSpeech);
+    view.activate_welcome(Guide::ConfirmSpeech);
+    assert_eq!(view.preparation.as_ref().unwrap().page, SetupPage::Speech);
+    view.cloud_speech = view.cloud_speech.reload(Some(route()));
+    view.preparation.as_mut().unwrap().submitting = true;
+    view.update_session(false, denied);
+    assert!(
+        !view.cloud_speech.invalid_saved_route(),
+        "a fresh credential owns the replacement"
+    );
+    view.activate_welcome(Guide::ConfirmSpeech);
+    view.activate_welcome(Guide::TranscriptionOnly);
+    assert!(view.can_request_start());
+}
+
+#[test]
+fn a_recreated_panel_inherits_only_its_own_speech_refusal() {
+    use crate::view::{PanelView, SavedSettings};
+    use freely_desktop::cloud_speech::speech_route_id;
+    use freely_mac_host::protocol::{PanelSnapshot, SessionSnapshot, SessionStatus};
+    let route = || CloudSpeechSettings::new(Provider::Deepgram, Region::Global, "nova-3".into());
+    let selected = route();
+    let rejected_speech_route = speech_route_id(&selected);
+    let new_panel = |saved, running| {
+        PanelView::new(
+            &PanelSnapshot::default(),
+            SessionSnapshot {
+                status: SessionStatus::Stopped,
+                rejected_speech_route,
+                ..Default::default()
+            },
+            running,
+            None,
+            SavedSettings {
+                cloud_speech: saved,
+                ..Default::default()
+            },
+            tokio::sync::mpsc::unbounded_channel().0,
+        )
+    };
+    assert!(new_panel(Some(selected.clone()), false)
+        .cloud_speech
+        .blocks_start());
+    assert!(!new_panel(Some(selected), true).cloud_speech.blocks_start());
+    assert!(!new_panel(Some(route()), false).cloud_speech.blocks_start());
+    assert!(!new_panel(None, false).cloud_speech.blocks_start());
+}
+
+#[test]
+fn a_service_refusal_is_applied_only_after_the_session_exits() {
+    use freely_desktop::cloud_speech::speech_route_id;
+    use freely_mac_host::protocol::{SessionSnapshot, SessionStatus};
+    let selected = compatible(
+        "http://localhost:8080/team/audio/transcriptions",
+        Authentication::ApiKey,
+    );
+    let mut view = crate::view::tests::active_panel(Default::default());
+    // The process transition itself needs no microphone or source inventory.
+    view.preparation = None;
+    view.cloud_speech = CloudSpeechPanel::new(Some(selected.clone()));
+    let rejected = SessionSnapshot {
+        status: SessionStatus::Stopped,
+        rejected_speech_route: speech_route_id(&selected),
+        ..Default::default()
+    };
+    view.update_session(true, rejected.clone());
+    assert!(!view.cloud_speech.blocks_start());
+    view.update_session(false, rejected);
+    assert!(view.cloud_speech.blocks_start());
+    let mut retargeted = selected.clone();
+    retargeted.compatible_endpoint = Some(
+        CompatibleSpeechEndpoint::new(
+            "http://localhost:8080/other/audio/transcriptions",
+            Authentication::ApiKey,
+        )
+        .unwrap(),
+    );
+    assert_ne!(speech_route_id(&selected), speech_route_id(&retargeted));
+}
+
+#[test]
+fn rejected_saved_speech_credentials_do_not_advance_to_ready() {
+    let saved =
+        CloudSpeechSettings::new(Provider::Deepgram, Region::EuropeanUnion, "nova-3".into());
+    let mut panel = CloudSpeechPanel::new(Some(saved.clone()));
+    let denied = Failure::Connection(CloudSpeechError::Authentication);
+    panel.probe_failed(denied); // A new, rejected key leaves the old route usable.
+    assert!(!panel.blocks_start());
+    panel.checking_saved = Some(saved.credential_id);
+    panel.probe_failed(Failure::Connection(CloudSpeechError::RateLimited));
+    assert!(!panel.blocks_start());
+    panel.probe_failed(denied);
+    panel.status = Status::Idle; // Editing a different provider is not a successful reconnection.
+    assert!(panel.invalid_saved_route());
+    assert!(panel.blocks_start());
+    let reloaded = panel.reload(Some(saved.clone()));
+    assert!(reloaded.blocks_start());
+    assert_ne!(reloaded.revision, panel.revision);
+    assert!(!reloaded.reload(None).blocks_start());
+    assert!(panel
+        .prepare_start(choices(), [String::new(), String::new()], Some("en".into()))
+        .is_none());
+    assert!(!panel.awaiting_consent());
+    panel.saved = Some(CloudSpeechSettings::new(
+        saved.provider,
+        saved.region,
+        saved.model,
+    ));
+    assert!(!panel.blocks_start());
 }
 
 #[test]
@@ -218,6 +410,7 @@ fn a_probe_confirmation_consumes_only_its_own_exact_route_once() {
         settings: settings.clone(),
         credential: ProbeCredential::NoAuth,
         details: details.clone(),
+        verified_language: "en".into(),
     }));
     assert!(panel.take_chunked_probe(11).is_none());
     let confirmed = panel.take_chunked_probe(12).unwrap();

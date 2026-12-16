@@ -1,10 +1,12 @@
 //! Meeting preparation state shared by the primary panel and Settings.
 //! A selected source is checked against the inventory revision that was
 //! displayed. Cloud speech additionally requires a one-use consent decision.
+mod controls;
+mod guide;
 mod setup;
 mod speech;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use crate::model::{ModelControlOrigin, ModelPreparation, ModelState};
 use crate::view::{
@@ -13,8 +15,8 @@ use crate::view::{
 use crate::Message;
 use freely_desktop::local_speech::{whisper_models, WHISPER_ENGINE_LINKED};
 use freely_mac_host::protocol::{
-    ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone, MeetingPreparation, MeetingStart,
-    MeetingSystemAudio, PanelEvent,
+    AnswerRouteSelection, ApiAnswerSettingsFailure, MeetingLanguage, MeetingMicrophone,
+    MeetingPreparation, MeetingStart, MeetingSystemAudio, PanelEvent,
 };
 use freely_platform_mac::audio_capture::{
     default_input_device_id, list_audio_applications, list_microphones, AudioApplication,
@@ -22,9 +24,18 @@ use freely_platform_mac::audio_capture::{
 };
 use freely_storage::DesktopLocalSpeechModel;
 use gpui::FocusHandle;
+pub(crate) use guide::render as render_guide;
 pub(crate) use setup::render;
 pub(crate) use speech::sound_and_speech_options;
 use std::collections::HashMap;
+
+fn reconnect_guidance(language: MeetingLanguage) -> &'static str {
+    text(
+        language,
+        "Freely couldn’t access your saved AI model. Reconnect it or choose transcription only.",
+        "Нет доступа к сохранённой модели ИИ. Подключите её заново или выберите только расшифровку.",
+    )
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SetupChoice {
@@ -47,9 +58,10 @@ enum Choice {
 pub(super) struct Preparation {
     pub choices: MeetingPreparation,
     pub(super) transcription_only: bool,
-    pending_transcription: Option<freely_mac_host::protocol::MeetingStartId>,
+    pub(super) pending_start: Option<freely_mac_host::protocol::MeetingStartId>,
+    pub(super) reviewed_answer: Option<Box<AnswerRouteSelection>>,
     pub(super) page: SetupPage,
-    pub(super) welcome_focus: Option<FocusHandle>,
+    pub(super) setup_focus: Option<FocusHandle>,
     inventory: SourceInventory,
     choice_revision: u64,
     pub submitting: bool,
@@ -80,10 +92,11 @@ impl Preparation {
         }
         Self {
             page,
-            welcome_focus: None,
+            setup_focus: None,
             choice_revision: 0,
             transcription_only: false,
-            pending_transcription: None,
+            pending_start: None,
+            reviewed_answer: None,
             choices,
             inventory: if page == SetupPage::Preparation {
                 SourceInventory::read()
@@ -142,6 +155,24 @@ impl Preparation {
         }
     }
 
+    pub(super) fn recover_speech(
+        &mut self,
+        saved: &DesktopLocalSpeechModel,
+        language: Option<&str>,
+        idle: bool,
+    ) -> bool {
+        self.next_whisper_language
+            .recover(&mut self.choices.speech_language, language);
+        if matches!(self.local_speech_status, LocalSpeechStatus::Reload)
+            || (idle && !self.local_speech_busy() && self.local_speech != *saved)
+        {
+            self.local_speech = saved.clone();
+            self.local_speech_status = LocalSpeechStatus::Idle;
+            return true;
+        }
+        false
+    }
+
     pub fn local_speech_busy(&self) -> bool {
         self.next_whisper_language.blocks_start()
             || matches!(
@@ -151,20 +182,22 @@ impl Preparation {
     }
 
     pub fn session_started(&mut self) {
-        self.choices.onboarding_completed = true;
-        self.page = SetupPage::Preparation;
+        // Starting the helper alone doesn't mean it could capture audio.
         self.submitting = false;
     }
 
     pub(super) fn capture_ready(&mut self, request: freely_mac_host::protocol::MeetingStartId) {
         // A cancelled consent or failed launch did not consume this opt-out.
-        if self.pending_transcription == Some(request) {
-            self.pending_transcription = None;
+        if self.pending_start == Some(request) {
+            self.pending_start = None;
+            self.choices.onboarding_completed = true;
+            self.change_page(SetupPage::Preparation);
             self.transcription_only = false;
         }
     }
 
     pub fn session_ended(&mut self) {
+        self.pending_start = None;
         if matches!(
             self.choices.system_audio,
             MeetingSystemAudio::AllSystemAudio
@@ -177,6 +210,17 @@ impl Preparation {
     pub(super) fn refresh_sources(&mut self) {
         self.inventory = SourceInventory::read();
         self.choice_revision = self.choice_revision.wrapping_add(1);
+    }
+
+    pub(super) fn check_initial_microphone(&mut self) {
+        // On a Mac without an input, the fresh-profile default is not a
+        // usable choice. Leave both sources off until the user picks one.
+        if self.choices.microphone == MeetingMicrophone::SystemDefault
+            && self.choices.system_audio == MeetingSystemAudio::Off
+            && !self.inventory.default_microphone
+        {
+            self.choices.microphone = MeetingMicrophone::Off;
+        }
     }
 
     pub(super) fn source_labels(&self) -> [String; 2] {
@@ -225,17 +269,45 @@ impl Preparation {
         self.page == SetupPage::Preparation
     }
 
-    fn can_start(&self, cloud_speech: bool) -> bool {
-        self.is_preparing()
-            && !self.submitting
-            && !self.local_speech_busy()
+    pub(super) fn change_page(&mut self, page: SetupPage) {
+        if page != SetupPage::Ready {
+            self.reviewed_answer = None;
+        }
+        self.page = page;
+        self.choice_revision = self.choice_revision.wrapping_add(1);
+        if let Some(model) = self.model.as_mut() {
+            model.renew_controls();
+        }
+    }
+
+    pub(super) fn set_transcription_only(&mut self, selected: bool) {
+        self.transcription_only = selected;
+        self.pending_start = None;
+    }
+
+    /// Do not silently drop a selected source just because another is available.
+    pub(super) fn selected_audio_available(&self) -> bool {
+        let mic = &self.choices.microphone;
+        let audio = &self.choices.system_audio;
+        (*mic != MeetingMicrophone::Off || *audio != MeetingSystemAudio::Off)
+            && (*mic == MeetingMicrophone::Off || self.inventory.has_microphone(mic))
+            && (*audio == MeetingSystemAudio::Off || self.inventory.has_system_audio(audio))
+    }
+
+    pub(super) fn speech_ready(&self, cloud_speech: bool) -> bool {
+        !self.local_speech_busy()
             && (cloud_speech
                 || self
                     .model
                     .as_ref()
                     .is_some_and(|model| matches!(model.state, ModelState::Ready)))
-            && (self.inventory.has_microphone(&self.choices.microphone)
-                || self.inventory.has_system_audio(&self.choices.system_audio))
+    }
+
+    fn can_start(&self, cloud_speech: bool) -> bool {
+        !self.submitting
+            && self.speech_ready(cloud_speech)
+            && matches!(self.page, SetupPage::Ready | SetupPage::Preparation)
+            && self.selected_audio_available()
     }
 }
 
@@ -294,12 +366,31 @@ impl PanelView {
         &mut self,
         choice: SetupChoice,
     ) -> Option<DesktopLocalSpeechModel> {
-        if !self.setup_choices_active(choice.origin) {
+        if !self.setup_choices_active(choice.origin)
+            || (matches!(choice.value, Choice::TranscriptionOnly(false))
+                && !self.has_answer_connection())
+        {
             return None;
         }
         let prep = self.preparation.as_mut()?;
         if prep.choice_revision != choice.revision {
             return None;
+        }
+        if choice.origin == ModelControlOrigin::Preparation {
+            let visible = match prep.page {
+                SetupPage::Preparation => true,
+                SetupPage::Audio => matches!(
+                    choice.value,
+                    Choice::Microphone(_) | Choice::SystemAudio(_) | Choice::Refresh
+                ),
+                SetupPage::Models => {
+                    matches!(choice.value, Choice::Model(_) | Choice::ShowAllModels(_))
+                }
+                _ => false,
+            };
+            if !visible {
+                return None;
+            }
         }
         match choice.value {
             Choice::Microphone(mic) => {
@@ -319,8 +410,7 @@ impl PanelView {
             Choice::Language(_) => {}
             Choice::TranscriptionOnly(value) => {
                 if choice.origin == ModelControlOrigin::Preparation {
-                    prep.transcription_only = value;
-                    prep.pending_transcription = None;
+                    prep.set_transcription_only(value);
                 }
             }
             Choice::Refresh => prep.refresh_sources(),
@@ -349,6 +439,7 @@ impl PanelView {
             ConsentDecision::Cancel(id) if id == pending => {
                 self.cloud_speech.cancel_start();
                 prep.submitting = false;
+                prep.pending_start = None;
                 return None;
             }
             _ => return None,
@@ -374,9 +465,33 @@ impl PanelView {
             || self.custom_answers.needs_reload()
             || self.custom_answers.busy()
             || self
+                .local_answers
+                .as_ref()
+                .is_some_and(|local| local.requires_reload())
+            || self
                 .api_answers
                 .as_ref()
                 .is_some_and(|api| api.requires_reload())
+    }
+
+    fn answers_ready_for_start(&self, prep: &Preparation) -> bool {
+        if prep.transcription_only {
+            return true;
+        }
+        if self.answer_settings_require_reload() || self.answer_access_denied() {
+            return false;
+        }
+        // The guide asks the user to opt into an exact recipient. Reopening
+        // after a settings change must send them back through that decision.
+        prep.page != SetupPage::Ready
+            || prep
+                .reviewed_answer
+                .as_deref()
+                .is_some_and(|reviewed| *reviewed == self.answer_route_selection())
+    }
+
+    pub(super) fn speech_ready_for_start(&self, prep: &Preparation) -> bool {
+        !self.cloud_speech.blocks_start() && prep.speech_ready(self.cloud_speech.saved.is_some())
     }
 
     /// The Start button and its delayed accessibility action must agree, even
@@ -387,7 +502,7 @@ impl PanelView {
             && !self.meeting_context.blocks_start()
             && self.preparation.as_ref().is_some_and(|prep| {
                 prep.can_start(self.cloud_speech.saved.is_some())
-                    && (prep.transcription_only || !self.answer_settings_require_reload())
+                    && self.answers_ready_for_start(prep)
             })
     }
 
@@ -395,12 +510,20 @@ impl PanelView {
         if !self.can_request_start() {
             return None;
         }
+        let reviewed_answer = self
+            .preparation
+            .as_ref()
+            .filter(|prep| !prep.transcription_only)
+            .map(|_| self.answer_route_selection())
+            .filter(AnswerRouteSelection::has_answer_provider)
+            .map(Box::new);
         let prep = self.preparation.as_mut()?;
         let request_id = *uuid::Uuid::new_v4().as_bytes();
         let start = MeetingStart {
             request_id,
             preparation: prep.choices.clone(),
             transcription_only: prep.transcription_only,
+            reviewed_answer,
             context: if prep.transcription_only {
                 Default::default()
             } else {
@@ -414,7 +537,7 @@ impl PanelView {
         prep.submitting = event.is_some() || self.cloud_speech.awaiting_consent();
         if prep.submitting {
             self.session.error = None;
-            prep.pending_transcription = prep.transcription_only.then_some(request_id);
+            prep.pending_start = Some(request_id);
         }
         if event.is_some() {
             self.meeting_context.notes_submitted(request_id);

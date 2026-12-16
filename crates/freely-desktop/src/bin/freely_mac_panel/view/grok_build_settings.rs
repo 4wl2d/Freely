@@ -12,17 +12,18 @@ use gpui::{div, prelude::*, rgb, Context, Div, ElementId, SharedString, Stateful
 pub enum Action {
     Open,
     Close,
-    SignIn,
+    SignIn(Option<GrokBuildAnswerSettings>),
     Catalog,
     Model(String),
     Acknowledge { model: String, accepted: bool },
     Verify(String),
-    Disconnect,
+    Disconnect(GrokBuildAnswerSettings),
 }
 
 pub(crate) enum Received {
     Ignored,
     Updated,
+    Send(Box<PanelEvent>),
     Selected {
         retired_api_answer: Option<ApiAnswerSettings>,
         retired_custom_answer: Option<CustomAnswerSettings>,
@@ -32,12 +33,14 @@ pub(crate) enum Received {
 struct Pending {
     id: u64,
     command: Command,
+    sign_in_after_disconnect: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct GrokBuildSettingsPanel {
     pub(crate) open: bool,
     selected: Option<GrokBuildAnswerSettings>,
+    rejected: bool,
     sequence: u64,
     pending: Option<Pending>,
     models: Option<Vec<String>>,
@@ -59,8 +62,25 @@ impl GrokBuildSettingsPanel {
         self.selected.as_ref().filter(|_| !self.needs_reload())
     }
 
+    pub(crate) fn reload(&self, saved: Option<GrokBuildAnswerSettings>) -> Self {
+        Self {
+            sequence: self.sequence,
+            rejected: self.rejected() && self.selected == saved,
+            ..Self::new(saved)
+        }
+    }
+
     pub(crate) fn clear_selected(&mut self) {
         self.selected = None;
+        self.rejected = false;
+    }
+
+    pub(crate) fn rejected(&self) -> bool {
+        self.selected.is_some() && self.rejected
+    }
+
+    pub(crate) fn reject_saved(&mut self) {
+        self.rejected = self.selected.is_some();
     }
 
     pub(crate) fn needs_reload(&self) -> bool {
@@ -112,10 +132,14 @@ impl GrokBuildSettingsPanel {
         if !self.open || self.needs_reload() || self.pending.is_some() {
             return None;
         }
+        let sign_in_after_disconnect = matches!(&action, Action::SignIn(Some(_)));
         let command = match action {
-            Action::SignIn => {
+            Action::SignIn(expected) if self.selected() == expected.as_ref() => {
                 self.clear_catalog();
-                Command::SignIn
+                match expected {
+                    Some(expected) => Command::Disconnect { expected },
+                    None => Command::SignIn,
+                }
             }
             Action::Catalog => {
                 self.clear_catalog();
@@ -142,9 +166,9 @@ impl GrokBuildSettingsPanel {
                 self.acknowledged = false;
                 Command::Verify { model }
             }
-            Action::Disconnect => Command::Disconnect {
-                expected: self.selected.clone()?,
-            },
+            Action::Disconnect(expected) if self.selected() == Some(&expected) => {
+                Command::Disconnect { expected }
+            }
             _ => return None,
         };
         self.failure = None;
@@ -153,6 +177,7 @@ impl GrokBuildSettingsPanel {
         self.pending = Some(Pending {
             id,
             command: command.clone(),
+            sign_in_after_disconnect,
         });
         Some(PanelEvent::GrokBuildSettings {
             request_id: id,
@@ -166,6 +191,12 @@ impl GrokBuildSettingsPanel {
         };
         match (pending.command, event) {
             (Command::SignIn | Command::Catalog, Event::Catalog { models }) => {
+                if let Some(saved) = &self.selected {
+                    if !models.contains(&saved.model) {
+                        self.failure = Some(Failure::ModelUnavailable);
+                        self.rejected = true;
+                    }
+                }
                 self.models = Some(models);
             }
             (
@@ -177,6 +208,7 @@ impl GrokBuildSettingsPanel {
                 },
             ) if saved.model == model => {
                 self.selected = Some(saved);
+                self.rejected = false;
                 self.model = None;
                 return Received::Selected {
                     retired_api_answer,
@@ -186,9 +218,29 @@ impl GrokBuildSettingsPanel {
             (Command::Disconnect { .. }, Event::Disconnected) => {
                 self.clear_selected();
                 self.clear_catalog();
+                // Only the helper's durable disconnect receipt may begin the
+                // replacement login. A failed login then leaves no active model.
+                if pending.sign_in_after_disconnect {
+                    if let Some(event) = self.action(Action::SignIn(None)) {
+                        return Received::Send(Box::new(event));
+                    }
+                }
             }
-            (_, Event::Failed(failure)) => {
-                if matches!(failure, Failure::ModelUnavailable | Failure::SignInRequired) {
+            (command, Event::Failed(failure)) => {
+                if matches!(
+                    failure,
+                    Failure::ModelUnavailable
+                        | Failure::SignInRequired
+                        | Failure::NotInstalled
+                        | Failure::SignInFailed
+                ) {
+                    if let Some(saved) = &self.selected {
+                        if !matches!(&command, Command::Verify { model }
+                            if failure == Failure::ModelUnavailable && model != &saved.model)
+                        {
+                            self.rejected = true;
+                        }
+                    }
                     self.clear_catalog();
                 }
                 self.failure = Some(failure);
@@ -232,8 +284,21 @@ pub(super) fn render(
                 "The official Grok Build client manages a separate sign-in for Freely.",
                 "Официальный клиент Grok Build управляет отдельным входом для Freely.",
             ))
+            .when(settings.selected.is_none() && !settings.needs_reload(), |body| body.child(div().text_sm().child(tr(
+                "No Grok Build model is enabled. Approve usage and verify a model to connect.",
+                "Модель Grok Build не подключена. Подтвердите расход лимита и проверьте модель.",
+            ))))
             .when_some(settings.selected(), |body, selected| {
-                body.child(format!("{} · {}", tr("Enabled model", "Подключённая модель"), selected.model))
+                let label = if settings.rejected() {
+                    tr("Verify again", "Проверьте снова")
+                } else {
+                    tr("Saved model", "Сохранённая модель")
+                };
+                body.child(format!("{label} · {}", selected.model))
+                    .child(div().text_sm().child(tr(
+                        "Signing in again disconnects this model first. Approve usage and verify a model to reconnect.",
+                        "Повторный вход сначала отключит модель. Для подключения подтвердите расход лимита и проверьте модель.",
+                    )))
             })
             .when_some(settings.pending.as_ref(), |body, pending| {
                 body.child(match pending.command {
@@ -253,7 +318,11 @@ pub(super) fn render(
             .when(idle, |body| {
                 body.child(div().flex().flex_wrap().gap_2()
                     .child(button("grok-build-catalog", tr("Load account models", "Загрузить модели аккаунта"), true, Action::Catalog))
-                    .child(button("grok-build-sign-in", tr("Sign in through Grok Build", "Войти через Grok Build"), false, Action::SignIn)))
+                    .child(button("grok-build-sign-in", if settings.selected().is_some() {
+                        tr("Disconnect and sign in again", "Отключить и войти снова")
+                    } else {
+                        tr("Sign in through Grok Build", "Войти через Grok Build")
+                    }, false, Action::SignIn(settings.selected().cloned()))))
                     .when_some(settings.models.as_ref(), |body, models| {
                         if models.is_empty() {
                             body.child(tr("This account has no supported models.", "У этого аккаунта нет поддерживаемых моделей."))
@@ -280,8 +349,8 @@ pub(super) fn render(
                     })
             }))
         .child(div().flex().flex_wrap().gap_2()
-            .when(idle && settings.selected().is_some(), |actions| actions.child(button(
-                "grok-build-disconnect", tr("Disconnect from Freely", "Отключить от Freely"), false, Action::Disconnect,
+            .when_some(settings.selected().filter(|_| idle), |actions, saved| actions.child(button(
+                "grok-build-disconnect", tr("Disconnect from Freely", "Отключить от Freely"), false, Action::Disconnect(saved.clone()),
             )))
             .when(!settings.saving(), |actions| {
                 let signing_in = settings.pending.as_ref().is_some_and(|pending| matches!(pending.command, Command::SignIn));
@@ -296,6 +365,7 @@ fn failure_label(failure: &Failure, language: MeetingLanguage) -> &'static str {
         Failure::NotInstalled => tr("Install the official Grok Build client and try again.", "Установите официальный клиент Grok Build и повторите попытку."),
         Failure::SignInRequired => tr("Sign in through Grok Build to load the account’s models.", "Войдите через Grok Build, чтобы загрузить модели аккаунта."),
         Failure::SignInFailed => tr("Grok Build could not complete sign-in.", "Grok Build не смог завершить вход."),
+        Failure::SignInCancelled => tr("Sign-in was cancelled when Freely was hidden. Sign in again to continue.", "Вход отменён при скрытии Freely. Чтобы продолжить, войдите снова."),
         Failure::ModelUnavailable => tr("The selected model is unavailable to this account. Reload the model list.", "Выбранная модель недоступна этому аккаунту. Обновите список моделей."),
         Failure::IncompatibleRuntime => tr("Update the official Grok Build client and try again.", "Обновите официальный клиент Grok Build и повторите попытку."),
         Failure::TimedOut => tr("Grok Build did not respond in time. Try again.", "Grok Build не ответил вовремя. Повторите попытку."),
@@ -309,6 +379,106 @@ fn failure_label(failure: &Failure, language: MeetingLanguage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_logins_waits_for_disconnect_and_requires_fresh_usage_approval() {
+        let saved = GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        };
+        let mut panel = GrokBuildSettingsPanel::new(Some(saved.clone()));
+        panel.action(Action::Open);
+        panel.action(Action::Catalog);
+        panel.received(panel.sequence, Event::Failed(Failure::SignInRequired));
+        assert!(panel.rejected());
+        assert_eq!(panel.selected(), Some(&saved));
+        panel.action(Action::Close);
+        let old_sequence = panel.sequence;
+        panel = panel.reload(Some(saved.clone()));
+        panel.action(Action::Open);
+        assert!(matches!(panel.action(Action::SignIn(Some(saved.clone()))),
+            Some(PanelEvent::GrokBuildSettings {command:Command::Disconnect {expected},..}) if expected==saved));
+        assert!(panel.sequence > old_sequence);
+        assert!(panel.rejected());
+        let Received::Send(event) = panel.received(panel.sequence, Event::Disconnected) else {
+            panic!("expected sign-in after durable disconnect")
+        };
+        assert!(matches!(
+            *event,
+            PanelEvent::GrokBuildSettings {
+                command: Command::SignIn,
+                ..
+            }
+        ));
+        assert!(panel.selected().is_none());
+        panel.received(
+            panel.sequence,
+            Event::Catalog {
+                models: vec![saved.model.clone()],
+            },
+        );
+        assert!(panel.selected().is_none());
+        panel.action(Action::Model(saved.model.clone()));
+        assert!(panel.action(Action::Verify(saved.model.clone())).is_none());
+        panel.action(Action::Acknowledge {
+            model: saved.model.clone(),
+            accepted: true,
+        });
+        panel.action(Action::Verify(saved.model.clone())).unwrap();
+        panel.received(
+            panel.sequence,
+            Event::Selected {
+                saved,
+                retired_api_answer: None,
+                retired_custom_answer: None,
+            },
+        );
+        assert!(!panel.rejected());
+        assert!(panel.selected().is_some());
+    }
+
+    #[test]
+    fn failed_disconnect_does_not_launch_login_and_cancellation_never_reactivates_a_model() {
+        let saved = GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        };
+        let mut panel = GrokBuildSettingsPanel::new(Some(saved.clone()));
+        panel.action(Action::Open);
+        panel.action(Action::SignIn(Some(saved.clone())));
+        assert!(matches!(
+            panel.received(panel.sequence, Event::Failed(Failure::Rejected)),
+            Received::Updated
+        ));
+        assert_eq!(panel.selected(), Some(&saved));
+        assert!(panel.pending.is_none());
+        panel.action(Action::SignIn(Some(saved)));
+        assert!(matches!(
+            panel.received(panel.sequence, Event::Disconnected),
+            Received::Send(_)
+        ));
+        assert!(matches!(
+            panel.action(Action::Close),
+            Some(PanelEvent::CloseGrokBuildSettings)
+        ));
+        panel.action(Action::Open);
+        assert!(panel.selected().is_none());
+        assert!(panel.models.is_none() && !panel.acknowledged);
+    }
+
+    #[test]
+    fn delayed_disconnect_cannot_remove_the_replacement_model() {
+        let mut panel = GrokBuildSettingsPanel::new(Some(GrokBuildAnswerSettings {
+            model: "grok-4.6".into(),
+        }));
+        panel.action(Action::Open);
+        let old_button = Action::Disconnect(panel.selected().unwrap().clone());
+        let stale_login = Action::SignIn(panel.selected().cloned());
+        panel.selected = Some(GrokBuildAnswerSettings {
+            model: "grok-4.7".into(),
+        });
+        assert!(panel.action(old_button).is_none());
+        assert!(panel.action(stale_login).is_none());
+        assert!(panel.action(Action::SignIn(None)).is_none());
+    }
 
     #[test]
     fn repeated_activation_of_the_same_billing_choice_is_idempotent() {

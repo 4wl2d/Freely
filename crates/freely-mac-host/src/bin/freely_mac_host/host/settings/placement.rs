@@ -47,12 +47,12 @@ impl PanelWrites {
         for geometry in self.moves.drain(..) {
             save_panel_placement(store, geometry);
         }
-        let (revision, locked) = self.lock.take()?;
+        let (launch_revision, locked) = self.lock.take()?;
         let result = store
             .ok_or(())
             .and_then(|store| store.save_panel_position_lock(locked).map_err(|_| ()))
             .map(|()| locked);
-        Some((revision, result))
+        Some((launch_revision, result))
     }
 }
 
