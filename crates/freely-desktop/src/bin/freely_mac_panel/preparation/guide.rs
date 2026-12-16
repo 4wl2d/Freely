@@ -35,6 +35,7 @@ pub(crate) fn render(
     prep: &Preparation,
     view: &PanelView,
     accessibility: Option<&Frame>,
+    notice: Option<Div>,
 ) -> Stateful<Div> {
     let language = prep.choices.interface_language;
     let step = prep
@@ -92,6 +93,7 @@ pub(crate) fn render(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .children(notice)
                 .child(body.p_1()),
         )
         .child(

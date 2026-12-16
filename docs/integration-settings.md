@@ -77,13 +77,15 @@ rendered button must never approve a later request.
 
 ## Position the panel
 
-On macOS, drag the top grip or the title and status text. On Windows, drag
-the title bar. The panel snaps to the usable edges, either centerline and
+On macOS, drag the top grip, title, status or empty part of the header.
+During first setup, a locked panel offers **Unlock position** beside **Hide**
+on every step. The lock stays in effect until you choose to unlock it.
+On Windows, drag the title bar. The panel snaps to the usable edges, either centerline and
 a row above center. Keep dragging to release a guide, or hold **Option**
 on macOS or **Alt** on Windows while dragging for precise placement.
-Open Actions with **Command+K** or **Ctrl+K** and choose **Lock position**
+After setup, open Actions with **Command+K** or **Ctrl+K** and choose **Lock position**
 or **Unlock position**. The compact and expanded panels remember their
-positions independently.
+positions independently across Hide, restore and relaunch.
 
 The [shared guides](../crates/freely-desktop/src/panel_snap.rs) use the space
 left after subtracting the panel size from the work area. The upper guide is

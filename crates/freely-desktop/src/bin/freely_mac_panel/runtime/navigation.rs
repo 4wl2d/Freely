@@ -44,10 +44,7 @@ impl PanelRuntime {
             && self.panel.window.isVisible()
             && self.settings.is_none()
             && self.window.update(cx, |view, _, cx| {
-                if !view.can_show_actions()
-                    || view.position_saving
-                    || view.position_locked == locked
-                {
+                if !view.can_set_position_lock(locked) {
                     return false;
                 }
                 view.position_saving = true;

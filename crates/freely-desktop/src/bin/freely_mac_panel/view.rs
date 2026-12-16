@@ -278,7 +278,7 @@ impl Render for PanelView {
         } else {
             let size = window.viewport_size();
             let small_panel = size.width < px(720.0) || size.height < px(600.0);
-            self.render_panel(small_panel, cx)
+            self.render_panel(small_panel, size.width, cx)
         };
         let root = if colors.needs_content_surface() {
             // Two eight-point insets retain the total sixteen-point inset

@@ -43,10 +43,32 @@ checks the conflict message and automatic recovery when the other owner
 releases it. The old Control–Option–Space chord must leave visibility and
 the revision unchanged, both while hidden and while visible.
 
+Add `--locked-position` to start with a synthetic unfinished guide, no saved
+placement and the current shortcuts. The runner checks that the locked panel
+stays put and that **Unlock position** changes only the lock. It drags by
+the grip, title, blank header and gap just before **Hide**, checks the guides
+and Option, then quits and reopens the unfinished guide at the saved position.
+Use `--scenario meeting --whisper "$speech"` to exercise all five steps,
+the model chooser and the answer connections page. After the meeting, the
+runner locks the panel through **Actions**, checks Hide and another relaunch,
+then unlocks it again.
+
+For a full layout check without starting capture, use the verified Parakeet
+files described below. The **guide** scenario checks the lock on every page,
+unlocks on Review, then repeats the steps with the panel movable.
+
+```sh
+python3 script/qa/macos.py --app "$app" --scenario guide --parakeet "$model_dir" --language ru --text-size 200
+```
+
 To test an upgrade, add `--upgrade-from /path/to/1.0.0/Freely.app`.
 The runner copies both bundles to the guest and seeds a synthetic Desktop
-profile with the 1.0.0 shortcuts. It reproduces the denied keyboard tap
-and the old panel exit, quits that idle host, then opens the updated app.
+profile with the 1.0.0 shortcuts and position lock. It reproduces the denied
+keyboard tap and the old panel exit, quits that idle host, then opens the
+updated app and uses Tab and Enter or Space to unlock it.
+With `--conflict`, the runner also holds the guest settings file lock during
+the first unlock attempt. The panel must stay locked, report the write error
+and allow a retry after the writer releases the lock.
 It checks the new binding on disk and compares every other shortcut.
 The English upgrade smoke run also checks a custom chord, an unbound
 toggle, both types of opt-out and a conflict with a custom Hint.
@@ -124,8 +146,11 @@ before interpreting a result.
   transcript opens at the latest line. The driver scrolls back to the
   meeting controls before pressing Hint or Pause.
 - Use `--scenario smoke --language ru` for the language switch or add
-  `--text-size 200` to use a seeded upgrade profile with position lock.
+  `--text-size 200` to use a synthetic locked profile with current shortcuts.
   These layout checks skip the separate Settings and display-sharing tests.
+- Add `--narrow` to the Russian large-text smoke run to open at 520 points
+  wide. It requests an offline update check inside the guest and verifies
+  that the notice leaves both **Unlock position** and **Hide** accessible.
 - Add `--dark` to switch the guest to Dark Mode using System Events.
   The runner handles the guest agent's automation prompt only in that
   disposable login and checks the background in the welcome screenshot.

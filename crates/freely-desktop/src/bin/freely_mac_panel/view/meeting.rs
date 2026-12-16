@@ -501,7 +501,12 @@ impl PanelView {
             }
             _ => false,
         };
-        button(id, label, selected)
+        let caption = if control == MeetingPanelControl::UnlockPosition && self.uses_large_text() {
+            text(self.settings_language(), label, "Разблокировать")
+        } else {
+            label
+        };
+        button(id, caption, selected)
             .on_click(cx.listener(move |view, _, _, _| {
                 let _ = view.send.send(control.message());
             }))

@@ -71,7 +71,7 @@ func describe(_ element: AXUIElement) -> [String: Any] {
     // Do not export field contents, transcript text or generated answers.
     let identifier = string(element, kAXIdentifierAttribute)
     let value = ["freely-local-status", "freely-custom-status", "freely-local-speech-model-status", "freely-meeting-status",
-                 "freely-meeting-sources"].contains(identifier)
+                 "freely-meeting-sources", "freely-action-selection"].contains(identifier)
         ? string(element, kAXValueAttribute) : ""
     return ["id": string(element, kAXIdentifierAttribute), "frame": frame(element),
             "role": string(element, kAXRoleAttribute),
@@ -356,10 +356,11 @@ case "activate":
     guard let pid = pid_t(args[1]), NSRunningApplication(processIdentifier: pid)?.activate(options: []) == true else {
         fail("Could not focus guest Freely")
     }
-case "draft", "address", "model", "fixture-key", "bad-key":
+case "draft", "address", "model", "fixture-key", "bad-key", "position-action":
     _ = app(1)
     let value: String
     switch args[0] {
+    case "position-action": value = "position"
     case "address": value = "http://127.0.0.1:1234/v1/"
     case "model": value = "freely-loopback"
     case "fixture-key": value = "freely-guest-fixture"
@@ -380,6 +381,17 @@ case "click":
     move(from: at, to: at, precise: false)
 case "drag":
     move(from: point(1), to: point(3), precise: args.contains("option"))
+case "actions":
+    key(CGKeyCode(kVK_Command), true, .maskCommand)
+    key(CGKeyCode(kVK_ANSI_K), true, .maskCommand)
+    key(CGKeyCode(kVK_ANSI_K), false, .maskCommand)
+    key(CGKeyCode(kVK_Command), false, [])
+    usleep(180_000)
+case "tab", "enter", "space":
+    let code = CGKeyCode(args[0] == "tab" ? kVK_Tab : args[0] == "space" ? kVK_Space : kVK_Return)
+    key(code, true, [])
+    key(code, false, [])
+    usleep(180_000)
 case "escape":
     key(53, true, [])
     key(53, false, [])

@@ -98,6 +98,7 @@ targets! {
     MeetingCollapse: Button => "freely-meeting-collapse",
     MeetingExpand: Button => "freely-meeting-expand",
     MeetingEnd: Button => "freely-meeting-end",
+    UnlockPosition: Button => "freely-unlock-position",
     MeetingHide: Button => "freely-meeting-hide",
     MeetingSharingPrivacy: Button => "freely-meeting-sharing-privacy",
     ScreenRecipient: Text => "freely-screen-recipient",

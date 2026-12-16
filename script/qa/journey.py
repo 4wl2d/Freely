@@ -129,8 +129,7 @@ class Journey:
         self.config = config
         self.events = []
         self.host = self.panel = self.session = self.window = None
-        seeded = config.get("upgrade_from") or config.get("text_size", 100) != 100
-        self.russian = bool(seeded and config.get("language") == "ru")
+        self.russian = bool(config.get("locked_position") and config.get("language") == "ru")
         self.fixture = None
         self.llama = None
 
@@ -155,10 +154,19 @@ class Journey:
         require(not state["error"], "Host reported an error")
         return state
 
-    def frame(self, visible=True):
-        data = probe("windows")
-        panels = [window for window in data["windows"] if window["pid"] == self.panel
-                  and window["bounds"]["Height"] > 60 and window["layer"] == 3]
+    def frame(self, visible=True, *, transitioning=False):
+        # The WindowServer list can lag AppKit's orderOut acknowledgement.
+        # Only wait for the original window during a transition.
+        deadline = time.monotonic() + (1 if transitioning else 0)
+        while True:
+            data = probe("windows")
+            panels = [window for window in data["windows"] if window["pid"] == self.panel
+                      and window["bounds"]["Height"] > 60 and window["layer"] == 3]
+            if panels and self.window is not None:
+                require(panels[0]["number"] == self.window, "The native panel window was replaced")
+            if len(panels) > 1 or bool(panels) == visible or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
         require(len(panels) == int(visible), "Missing, duplicate or unexpectedly visible panel")
         if not visible:
             require(not any(w["bounds"]["Height"] > 60 for w in data["windows"]),
@@ -166,7 +174,6 @@ class Journey:
             return None
         if self.window is None:
             self.window = panels[0]["number"]
-        require(panels[0]["number"] == self.window, "The native panel window was replaced")
         return panels[0]["bounds"]
 
     def controls(self):
@@ -231,7 +238,8 @@ class Journey:
                              and state["visible"] == state["desired_visible"] == visible) else None
 
         state = wait("No native transition after " + label, settled, timeout=5)
-        frame = self.frame(visible)
+        frame = self.frame(visible, transitioning=True)
+        require(settled(), "Visibility changed while waiting for WindowServer")
         self.record(label, state, window=self.window, bounds=frame)
         return state
 
@@ -318,13 +326,155 @@ class Journey:
                 "Rapid presses changed the panel or menu item")
         self.record("rapid-shortcuts", state, presses=8, window=self.window, menu_identity=item)
 
-    def drag(self, x, y, precise=False):
+    def drag(self, x, y, precise=False, source="grip"):
         bounds = self.frame()
-        grip = 24 if bounds["Height"] < 200 else 11
-        center = int(bounds["Width"] / 2)
-        probe("drag", int(bounds["X"]) + center, int(bounds["Y"]) + grip,
-              x + center, y + grip, "option" if precise else "snap")
+        dx, dy = int(bounds["Width"] / 2), 24 if bounds["Height"] < 360 else 11
+        if source == "strip":
+            # A guest first-login notification can cover the middle of the
+            # grip after snapping right. Grab the left end of the same strip.
+            dx = 56
+        elif source != "grip":
+            left, top, _, height = self.control("meeting-hide")["frame"]
+            dx = {"title": 34, "header": dx, "gap": int(left - bounds["X"] - 6)}[source]
+            dy = int(top + height / 2 - bounds["Y"])
+        probe("drag", int(bounds["X"]) + dx, int(bounds["Y"]) + dy,
+              int(x) + dx, int(y) + dy, "option" if precise else "snap")
         return self.frame()
+
+    def check_drag(self, frame, x, y, label):
+        # WindowServer can still report an intermediate frame under load.
+        # Observe the original gesture through mouse-up, never send a retry.
+        deadline = time.monotonic() + 2
+        while abs(frame["X"] - x) > 1 or abs(frame["Y"] - y) > 1:
+            require(time.monotonic() < deadline, f"{label} expected ({x}, {y}), received {frame}")
+            time.sleep(.1)
+            frame = self.frame()
+        return frame
+
+    def guide_drag(self, page):
+        left, top, _, _ = probe("windows")["work"]
+        for source, offset in (("grip", 80), ("title", 150), ("header", 220), ("gap", 290)):
+            x, y = left + offset, top + 40
+            frame = self.check_drag(self.drag(x, y, source=source), x, y, f"{page} {source} drag")
+            self.record("guide-drag", page=page, source=source, bounds=frame, expected=[x, y])
+
+    def unlock_position(self):
+        path = PROFILE / "settings.json"
+        expected = json.loads(path.read_text())
+        prefs = expected["preferences"]
+        require(prefs["panel"]["positionLocked"] and not prefs["onboardingCompleted"],
+                "Missing locked onboarding profile")
+        before = self.frame()
+        for source in ("grip", "title"):
+            require(self.drag(60, 70, source=source) == before, "Locked panel moved")
+        self.record("locked-panel-stationary", bounds=before)
+        probe("actions")
+        controls = self.controls()
+        require("freely-welcome-local" in controls and "freely-action-selection" not in controls,
+                "Actions displaced the guide")
+        self.record("onboarding-actions-unavailable")
+        if self.config.get("narrow"):
+            require(before["Width"] == 520, "Saved minimum width was not restored")
+            self.menu("Проверить обновления…" if self.russian else "Check for Updates…")
+            failure = "Не удалось проверить обновления" if self.russian else "Could not check for updates"
+            wait("Missing offline update result",
+                 lambda: self.controls().get("freely-meeting-status", {}).get("status") == failure, timeout=18)
+            self.screenshot("01-update-result")
+            self.record("narrow-update-notice", bounds=self.frame())
+        if self.config["scenario"] == "guide":
+            self.guide_pages(locked=True)
+        node = self.control("unlock-position", timeout=3)
+        title = "Разблокировать положение" if self.russian else "Unlock position"
+        require(node["role"] == "AXButton" and node["title"] == title and node["enabled"],
+                "Missing localized Unlock position button")
+        x, y, width, height = node["frame"]
+        hide = self.control("meeting-hide")["frame"]
+        require(width > 0 and height > 0 and before["X"] <= x and before["Y"] <= y
+                and x + width <= hide[0] and hide[0] + hide[2] <= before["X"] + before["Width"]
+                and abs(y - hide[1]) <= 1, "Unlock or Hide clipped or overlapping")
+        if self.config["conflict"]:
+            # Only the disposable guest writes here. A competing preferences
+            # writer must leave the panel locked and the button available.
+            import fcntl
+            lock = PROFILE / ".settings.lock"
+            lock.touch(mode=0o600, exist_ok=True)
+            with lock.open("r+b") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.press("unlock-position")
+                error = "Не удалось сохранить" if self.russian else "Could not save"
+                wait("Missing lock error", lambda: self.control("meeting-status")["status"].startswith(error))
+                require(json.loads(path.read_text()) == expected and self.drag(60, 70) == before,
+                        "A failed unlock changed the settings or allowed motion")
+                self.control("unlock-position")
+                self.record("lock-save-refused")
+        if self.config.get("upgrade_from"):
+            method = "keyboard"
+            # The initial focus is in the body. Tab through the two languages
+            # and Set up audio, then wrap around to the first header control.
+            for _ in range(4):
+                probe("tab")
+            self.screenshot("01-unlock-focus")
+            probe("enter" if self.config["macos"] == "15" else "space")
+        elif self.config["macos"] == "15":
+            method = "click"
+            self.click("unlock-position")
+        else:
+            method = "AXPress"
+            self.press("unlock-position")
+        wait("Unlock button did not disappear", lambda: "freely-unlock-position" not in self.controls())
+        prefs["panel"]["positionLocked"] = False
+        require(json.loads(path.read_text()) == expected, "Unlock changed unrelated preferences")
+        require(self.frame() == before, "Unlock moved the panel")
+        self.record("onboarding-unlocked", button=node, hide=hide, method=method)
+        self.screenshot("01-unlocked")
+        if self.config["scenario"] == "guide":
+            for _ in range(4):
+                self.press("welcome-back")
+            self.control("welcome-local")
+
+    def guide_pages(self, locked):
+        """Reach Review without starting capture, even when large text requires scrolling."""
+        def visit(page):
+            if locked:
+                self.control("unlock-position")
+                before = self.frame()
+                require(self.drag(60, 70, source="title") == before, f"Locked {page} moved")
+                self.record("locked-guide-page", page=page, bounds=before)
+            else:
+                require("freely-unlock-position" not in self.controls(), "Obsolete unlock button")
+                self.guide_drag(page)
+            self.screenshot(("locked-" if locked else "unlocked-") + page)
+
+        def reveal(control):
+            if "freely-" + control not in self.controls():
+                bounds = self.frame()
+                probe("scroll-down", int(bounds["X"] + bounds["Width"] / 2),
+                      int(bounds["Y"] + bounds["Height"] / 2))
+            self.control(control)
+
+        self.press("welcome-local")
+        self.control("welcome-back")
+        visit("audio")
+        reveal("all-system-audio")
+        self.press("all-system-audio")
+        self.press("welcome-audio-next")
+        self.control("welcome-speech-next", timeout=30)
+        visit("speech")
+        reveal("welcome-models")
+        self.press("welcome-models")
+        visit("models")
+        self.press("welcome-back")
+        self.press("welcome-speech-next")
+        self.control("setup-transcription-only")
+        visit("answers")
+        reveal("welcome-connect")
+        self.press("welcome-connect")
+        reveal("welcome-custom-server")
+        visit("answer-connections")
+        self.press("setup-transcription-only")
+        self.control("preparation-start")
+        visit("review")
+        require(self.current()["session_pid"] is None, "Setup started a meeting")
 
     def movement(self):
         before = self.frame()
@@ -334,17 +484,24 @@ class Journey:
         for x, y, snap_x, snap_y, precise in (
             (left + 81, top + 44, left + 81, top + 44, False),
             (left + 5, top + 4, left, top, False),
+            (left + dx - 5, top + 4, left + dx, top, False),
+            (left + 5, top + dy - 3, left, top + dy, False),
+            (left + 4, top + 44, left, top + 44, False),
+            (left + dx - 4, top + 44, left + dx, top + 44, False),
+            (left + 81, top + 4, left + 81, top, False),
+            (left + 81, top + dy - 4, left + 81, top + dy, False),
+            (center - 5, top + 44, center, top + 44, False),
+            (left + 81, top + round(dy / 2) - 5, left + 81, top + round(dy / 2), False),
             (center + 5, top + round(dy / 4) + 4, center, top + round(dy / 4), False),
             (center + 4, top + round(dy / 2) + 4, center, top + round(dy / 2), False),
             (center + 6, top + round(dy / 2) + 6, center + 6, top + round(dy / 2) + 6, True),
             (left + dx - 4, top + dy - 3, left + dx, top + dy, False),
             (center + 3, top + round(dy / 4) + 5, center, top + round(dy / 4), False),
         ):
-            frame = self.drag(x, y, precise)
+            source = "strip" if self.frame()["X"] == left + dx else "grip"
+            frame = self.check_drag(self.drag(x, y, precise, source=source), snap_x, snap_y, "Drag")
             self.record("precise-drag" if precise else "drag", bounds=frame, expected=[snap_x, snap_y])
-            require(abs(frame["X"] - snap_x) <= 1 and abs(frame["Y"] - snap_y) <= 1,
-                    f"Expected ({snap_x}, {snap_y}), received ({frame['X']}, {frame['Y']})")
-        self.screenshot("positioned-" + ("compact" if before["Height"] < 200 else "expanded"))
+        self.screenshot("positioned-" + ("compact" if before["Height"] < 360 else "expanded"))
 
     def previous_installation(self):
         command("/usr/bin/ditto", SHARE / "previous.app", APP)
@@ -462,9 +619,13 @@ class Journey:
                 finally:
                     if request.poll() is None:
                         request.terminate()
-        if self.config["text_size"] != 100:
-            PROFILE.mkdir(parents=True)
+        if self.config.get("locked_position") and not previous:
+            shell = PROFILE / "Shell"
+            shell.mkdir(parents=True, mode=0o700)
+            (shell / "shell-state.json").write_text(json.dumps({"hotkeys_enabled": True, "display_share": "inactive"}))
             shutil.copyfile(SHARE / "settings.json", PROFILE / "settings.json")
+            if self.config["scenario"] == "guide":
+                shutil.copytree(SHARE / "parakeet", PROFILE / "Models" / self.config["parakeet"])
         require(status() is None, "Unexpected existing host")
         with contextlib.ExitStack() as stack:
             if self.config["conflict"]:
@@ -508,10 +669,9 @@ class Journey:
             after = json.loads((PROFILE / "settings.json").read_text())["preferences"]["shortcuts"]
             check_upgrade_bindings(before, after)
             self.record("shortcut-upgrade", state, preserved=len(after) - 1)
-        else:
+        elif not self.config.get("locked_position"):
             require(not state["hotkey_tap"]["requested"], "First launch requested a keyboard tap")
-            if self.config["text_size"] == 100:
-                require(not (PROFILE / "settings.json").exists(), "First launch was not clean")
+            require(not (PROFILE / "settings.json").exists(), "First launch was not clean")
         self.screenshot("01-welcome")
         if self.config["dark"]:
             require(probe("welcome-background")["dark"], "The captured panel is not in Dark Mode")
@@ -525,6 +685,12 @@ class Journey:
             self.screenshot("01-welcome-ru")
         probe("activate", self.panel)
         wait("Freely never became active", lambda: probe("check")["front"] == "local.freely.app.panel")
+        if self.config.get("locked_position"):
+            self.unlock_position()
+        else:
+            require("freely-unlock-position" not in self.controls(), "Unexpected lock on clean setup")
+        self.guide_drag("welcome")
+        positioned = self.frame()
         self.ignored_shortcut("legacy-toggle")
         self.transition(False, lambda: probe("toggle"), "foreground-shortcut-hide")
         self.transition(True, lambda: self.menu(self.show), "idle-menu-show")
@@ -532,14 +698,19 @@ class Journey:
         wait("Finder never became active", lambda: probe("check")["front"] == "com.apple.finder")
         self.transition(False, lambda: self.click("meeting-hide"), "idle-hide")
         self.transition(True, lambda: probe("toggle"), "background-shortcut-show")
+        require(self.frame() == positioned, "Onboarding placement changed after Hide")
         require(probe("check")["front"] == "com.apple.finder", "Passive restore stole guest focus")
         self.cycles()
-        if self.config["text_size"] == 200:
-            before = self.frame()
-            require(self.drag(60, 70) == before, "Locked panel moved")
-            self.record("locked-panel-stationary")
+        self.movement()
+        if self.config.get("locked_position"):
+            self.reopen_guide()
+        if self.config["scenario"] == "guide":
+            self.guide_pages(locked=False)
+        elif self.config["text_size"] == 200:
             self.press("welcome-local")
             self.control("welcome-back")
+            self.guide_drag("audio")
+            before = self.frame()
             self.screenshot("02-large-audio")
             center = (int(before["X"] + before["Width"] // 2), int(before["Y"] + before["Height"] // 2))
             probe("scroll-down", *center)
@@ -550,6 +721,7 @@ class Journey:
             self.screenshot("02-large-sources")
             self.click("welcome-audio-next")
             self.control("local-speech-model-control")
+            self.guide_drag("speech")
             self.screenshot("03-large-speech")
             probe("scroll-down", *center)
             self.control("welcome-models")
@@ -557,8 +729,21 @@ class Journey:
             self.record("large-text-scroll-and-select")
             self.press("welcome-back")
             self.press("welcome-back")
-        else:
-            self.movement()
+
+    def reopen_guide(self):
+        bounds = self.frame()
+        self.menu("Завершить Freely" if self.russian else "Quit Freely")
+        wait_for_quit(self.host)
+        command("/usr/bin/open", "-n", APP)
+        state = wait("Guide did not reopen", visible_panel, timeout=30)
+        require(state["host_pid"] != self.host and state["panel_pid"] != self.panel,
+                "Relaunch reused an earlier process")
+        self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
+        self.control("welcome-local")
+        require(self.frame() == bounds and "freely-unlock-position" not in self.controls(),
+                "Guide lost the position or lock choice after relaunch")
+        self.record("guide-relaunch", self.current(), bounds=bounds)
+        self.screenshot("01-relaunched")
 
     def settings(self):
         # Use the actual AppKit status item and a second GPUI window. An
@@ -648,6 +833,7 @@ class Journey:
     def prepare(self):
         self.click("welcome-local")
         self.control("microphone-off")
+        self.guide_drag("audio")
         if self.config["microphone"]:
             mic = self.control("microphone-device-0")
             require("BlackHole" in mic["title"], "Unexpected guest microphone")
@@ -661,6 +847,7 @@ class Journey:
         if self.config.get("parakeet"):
             shutil.copytree(SHARE / "parakeet", PROFILE / "Models" / self.config["parakeet"])
         self.press("welcome-audio-next")
+        self.guide_drag("speech")
         if not self.config.get("parakeet"):
             self.control("local-speech-model-control")
             self.screenshot("03-model-required")
@@ -671,6 +858,8 @@ class Journey:
             folder.mkdir(parents=True)
             shutil.copyfile(SHARE / "ggml-base-q5_1.bin", folder / "ggml-base-q5_1.bin")
             self.press("welcome-models")
+            self.control("local-speech-variant-1")
+            self.guide_drag("models")
             self.press("local-speech-variant-1")
             self.press("welcome-back")
         self.control("welcome-speech-next", timeout=30)
@@ -678,6 +867,7 @@ class Journey:
         self.record("parakeet-verified" if self.config.get("parakeet") else "whisper-verified")
         self.press("welcome-speech-next")
         self.control("setup-transcription-only")
+        self.guide_drag("answers")
         self.screenshot("04-optional-answers")
 
     def custom_answer(self, server, use_key):
@@ -721,6 +911,8 @@ class Journey:
         sys.path.insert(0, str(SHARE))
         from provider import local_provider
         self.press("welcome-connect")
+        self.control("welcome-local-ai")
+        self.guide_drag("answer-connections")
         if kind.startswith("custom-"):
             self.fixture = stack.enter_context(local_provider(kind, SHARE))
             self.custom_answer(self.fixture, kind == "custom-key")
@@ -751,6 +943,7 @@ class Journey:
 
     def start(self):
         self.control("preparation-start")
+        self.guide_drag("review")
         self.screenshot("05-review")
         self.press("preparation-start")
         self.session = wait("Meeting helper did not launch", lambda: status()["session_pid"])
@@ -950,6 +1143,24 @@ class Journey:
         require(not probe("windows")["windows"], "Freely still has visible windows after Quit")
         self.record("quit")
 
+    def set_position_lock(self, locked):
+        probe("activate", self.panel)
+        wait("Panel not active", lambda: probe("check")["front"] == "local.freely.app.panel")
+        # App activation alone leaves the passive window without key focus.
+        # Click the Prepare your meeting heading before sending Command+K.
+        bounds = self.frame()
+        probe("click", int(bounds["X"]) + 76, int(bounds["Y"]) + 74)
+        probe("actions")
+        self.control("action-selection")
+        probe("position-action", self.panel)
+        label = "Lock position" if locked else "Unlock position"
+        wait("Position action not selected", lambda: self.control("action-selection")["status"].startswith(label))
+        probe("enter")
+        path = PROFILE / "settings.json"
+        wait("Position command was not saved",
+             lambda: json.loads(path.read_text())["preferences"]["panel"]["positionLocked"] == locked)
+        self.record("position-command", locked=locked)
+
     def relaunch(self, bounds):
         settings = json.loads((PROFILE / "settings.json").read_text())
         require(settings["preferences"]["onboardingCompleted"], "Successful first meeting lost setup completion")
@@ -969,9 +1180,28 @@ class Journey:
         require(all(abs(actual[k] - value) <= 1 for k, value in bounds.items()),
                 f"Saved placement changed after relaunch: {bounds} -> {actual}")
         self.record("next-launch", self.current(), bounds=actual)
+        self.set_position_lock(True)
+        require(self.drag(70, 80) == actual, "Explicit lock allowed a drag")
         probe("finder")
         self.transition(False, lambda: probe("toggle"), "next-launch-hide")
         self.transition(True, lambda: self.menu(self.show), "next-launch-show")
+        require(self.frame() == actual, "Hide lost the locked placement")
+        self.menu("Quit Freely")
+        wait_for_quit(self.host)
+        command("/usr/bin/open", "-n", APP)
+        state = wait("Locked relaunch failed", visible_panel, timeout=30)
+        require(state["host_pid"] != self.host and state["panel_pid"] != self.panel, "Old host or panel survived")
+        self.host, self.panel, self.window = state["host_pid"], state["panel_pid"], None
+        self.control("microphone-off")
+        require("freely-unlock-position" not in self.controls(), "Guide control appeared after setup")
+        require(self.frame() == actual and self.drag(70, 80, precise=True, source="title") == actual,
+                "Relaunch or Option bypassed the position lock")
+        self.record("deliberate-lock-restored", self.current(), bounds=actual)
+        self.screenshot("12-locked")
+        self.set_position_lock(False)
+        moved = self.drag(70, 80, precise=True, source="title")
+        require(moved["X"] == 70 and moved["Y"] == 80, "Actions did not restore movement")
+        self.record("deliberate-unlock", self.current(), bounds=moved)
         self.menu("Quit Freely")
         wait_for_quit(self.host)
         self.record("quit")
@@ -1022,7 +1252,7 @@ def main(token):
         settle_permission("frames")
         journey.record("guest-capture-permission")
         journey.launch()
-        if config["scenario"] != "smoke":
+        if config["scenario"] not in ("smoke", "guide"):
             journey.meeting()
         if config["scenario"] == "smoke" and config["language"] == "en" and config["text_size"] == 100:
             journey.settings()

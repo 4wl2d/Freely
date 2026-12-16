@@ -140,6 +140,49 @@ pub(crate) fn active_panel(snapshot: SessionSnapshot) -> PanelView {
 }
 
 #[test]
+fn locked_guide_allows_only_an_explicit_unlock_on_every_page() {
+    use crate::native::meeting_accessibility::MeetingPanelControl;
+    use welcome::SetupPage;
+    let mut view = active_panel(Default::default());
+    view.session_running = false;
+    view.preparation
+        .as_mut()
+        .unwrap()
+        .choices
+        .onboarding_completed = false;
+    assert!(matches!(
+        MeetingPanelControl::UnlockPosition.message(),
+        crate::Message::SetPositionLock(false)
+    ));
+    for page in [
+        SetupPage::Welcome,
+        SetupPage::Audio,
+        SetupPage::Speech,
+        SetupPage::Models,
+        SetupPage::Answers,
+        SetupPage::AnswerConnections,
+        SetupPage::Ready,
+    ] {
+        view.preparation.as_mut().unwrap().change_page(page);
+        view.position_locked = true;
+        assert!(!view.can_show_actions());
+        assert!(!view.can_drag());
+        assert!(view.can_set_position_lock(false));
+        view.position_saving = true;
+        assert!(!view.can_set_position_lock(false));
+        assert!(!view.can_drag());
+        view.position_saving = false;
+        view.position_locked = false;
+        assert!(view.can_drag());
+        assert!(!view.can_set_position_lock(false));
+        assert!(!view.can_set_position_lock(true));
+    }
+    view.position_locked = true;
+    view.session_running = true;
+    assert!(!view.can_set_position_lock(false));
+}
+
+#[test]
 fn transcription_only_does_not_offer_ask_quick_actions_or_image_input() {
     let id = Uuid::new_v4();
     let mut session = SessionSnapshot {

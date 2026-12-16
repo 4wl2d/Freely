@@ -20,7 +20,7 @@ fn navigate(view: &mut PanelView, action: Action, expected: SetupPage) {
     if expected.step().is_some() {
         // Construct the production GPUI tree without a WindowServer. This
         // catches duplicate hover, focus and other first-paint assertions.
-        drop(render_guide(prep, view, None));
+        drop(render_guide(prep, view, None, None));
     }
 }
 

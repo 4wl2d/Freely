@@ -42,10 +42,15 @@ def configuration(argv=None):
     parser.add_argument("--app", type=Path, required=True, help="Path printed by build_and_run.sh --build-only")
     parser.add_argument("--upgrade-from", type=Path, metavar="FREELY_APP",
                         help="Open a 1.0.0 copy in the guest first and upgrade its synthetic shortcut profile")
+    parser.add_argument("--locked-position", action="store_true",
+                        help="Start with a locked, unfinished setup and current shortcuts")
+    parser.add_argument("--narrow", action="store_true",
+                        help="Check a locked 520-point panel alongside an offline update notice")
     parser.add_argument("--tart", default="tart", help="Tart executable (tested with 2.43.0)")
     parser.add_argument("--macos", choices=IMAGES, default="15", help="Pinned macOS guest, default 15")
     parser.add_argument("--output", type=Path, help="New private evidence directory")
-    parser.add_argument("--scenario", choices=("smoke", "meeting", "transcription-only", "deny-audio"), default="smoke")
+    parser.add_argument("--scenario", choices=("smoke", "guide", "meeting", "transcription-only", "deny-audio"),
+                        default="smoke")
     parser.add_argument("--cycles", type=int, default=6, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--hidden-minutes", type=int, default=0, choices=range(61), metavar="0..60",
                         help="Keep the meeting hidden and require a new transcript sample every minute")
@@ -63,13 +68,22 @@ def configuration(argv=None):
                         help="Run the two compiled freely-llm test binaries against the guest Keychain")
     parser.add_argument("--text-size", type=int, choices=(100, 200), default=100)
     parser.add_argument("--dark", action="store_true", help="Check the panel in Dark Mode in the guest")
-    parser.add_argument("--conflict", action="store_true", help="Also test a competing native shortcut in the guest")
+    parser.add_argument("--conflict", action="store_true",
+                        help="Test a competing shortcut and, for locked profiles, a busy settings writer")
     parser.add_argument("--idle-samples", action="store_true",
                         help="Measure native guest RSS at +2 and +30 seconds after a transcription-only End and Hide")
     parser.add_argument("--microphone", type=Path, help="Use the pinned BlackHole 2ch installer in the guest for microphone input")
     parser.add_argument("--prepare", action="store_true", help="Allow the initial pinned image download (~26 GB)")
     parser.add_argument("--language", choices=("en", "ru"), default="en")
     options = parser.parse_args(argv)
+    if options.narrow:
+        if options.scenario != "smoke" or options.upgrade_from:
+            parser.error("The narrow layout check uses a current smoke profile.")
+        options.locked_position = True
+    if options.scenario == "guide":
+        if not options.parakeet or options.microphone or options.upgrade_from:
+            parser.error("Guide checks use --parakeet with a current locked profile and no microphone installer.")
+        options.locked_position = True
     if options.scenario != "smoke" and not (options.whisper or options.parakeet):
         parser.error("Meeting scenarios need --whisper or --parakeet.")
     if bool(options.gguf) != bool(options.llama or options.ollama or options.lm_studio):
@@ -78,8 +92,8 @@ def configuration(argv=None):
         parser.error("Use --scenario meeting to test the local provider.")
     if options.scenario == "smoke" and (options.microphone or options.whisper or options.parakeet):
         parser.error("Smoke tests do not need audio inputs or models.")
-    if (options.language != "en" or options.text_size != 100) and options.scenario != "smoke":
-        parser.error("Run alternate layouts with --scenario smoke.")
+    if (options.language != "en" or options.text_size != 100) and options.scenario not in ("smoke", "guide"):
+        parser.error("Run alternate layouts with --scenario smoke or guide.")
     if options.idle_samples and options.scenario != "transcription-only":
         parser.error("Use --scenario transcription-only with --idle-samples.")
     if options.hidden_minutes and options.scenario not in ("meeting", "transcription-only"):
@@ -143,17 +157,24 @@ def stage(options, directory, token):
         shutil.copyfile(options.microphone, installer)
         if sha256(installer) != "57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf":
             raise ValueError("Expected the signed BlackHole2ch 0.7.1 package")
-    if options.text_size != 100 or options.upgrade_from:
+    if options.locked_position or options.text_size != 100 or options.upgrade_from:
+        config["locked_position"] = True
         sys.path.insert(0, str(ROOT / "script"))
         from verify_macos_desktop_text_size import settings
         profile = json.loads(settings(options.text_size, options.language))
-        if options.upgrade_from:
-            profile["preferences"]["shortcuts"] = upgrade_shortcuts()
-            profile["preferences"]["panel"]["positionLocked"] = False
-        else:
-            # The large-text fixture keeps the lock and disables other shortcuts.
-            toggle = next(v for v in profile["preferences"]["shortcuts"] if v["action"] == "toggleOverlay")
+        prefs = profile["preferences"]
+        prefs["panel"]["positionLocked"] = True
+        if options.narrow:
+            config["narrow"] = True
+            prefs["panel"]["geometries"] = [dict(displayID=1, expanded=True, x=180, y=180,
+                                                   width=520, height=520)]
+        prefs["shortcuts"] = upgrade_shortcuts()
+        if not options.upgrade_from:
+            toggle = next(v for v in prefs["shortcuts"] if v["action"] == "toggleOverlay")
             toggle["chord"] = {"keyCode": 42, "modifiers": 1}
+            prefs["audio"]["microphoneEnabled"] = True
+        if options.text_size == 100:
+            profile.pop("appearance")
         (directory / "settings.json").write_text(json.dumps(profile))
     if options.whisper:
         catalog = json.loads((ROOT / "crates/freely-stt/models/whisper-cpu.json").read_text())

@@ -16,11 +16,13 @@
 
 ## Keep the panel out of the way
 
-Drag the top grip or title. The panel snaps to the edges, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
+On Mac, drag the grip, title or empty header space at any setup step. If the panel is locked, choose **Unlock position** beside **Hide** first. Freely remembers the new position when you hide it or quit.
+
+The panel snaps to screen edges, corners, either centerline and a position above center. Keep dragging to release it, or hold <kbd>Option</kbd> for precise placement.
 
 On Mac, press <kbd>⌘</kbd> + <kbd>&#92;</kbd> (Command–backslash) to hide or show Freely from any app. The shortcut works without Accessibility permission. **Hide** keeps your meeting, transcription, answers and drafts alive. Press the shortcut again or choose **Show Freely** in the menu bar. Use the [display-sharing control](docs/privacy-and-permissions.md#before-sharing-a-display) before broadcasting a full display.
 
-Press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
+After setup, press <kbd>Cmd</kbd> + <kbd>K</kbd> to search actions, including **Clarify**, **Summary · 5 min** and **Lock position**. With an answer model connected, use **Hint** or enable extra shortcuts for <kbd>Cmd</kbd> + <kbd>Enter</kbd>.
 
 ## What leaves your Mac?
 

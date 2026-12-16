@@ -81,6 +81,9 @@ class MacQaIsolation(unittest.TestCase):
         for args in (("--scenario", "meeting"), ("--cycles", "0"), ("--cycles", "101"),
                      ("--custom", "key"), ("--microphone", "installer"), ("--idle-samples",),
                      ("--upgrade-from", "old.app", "--text-size", "200"),
+                     ("--scenario", "guide"), ("--scenario", "guide", "--whisper", "model"),
+                     ("--scenario", "guide", "--parakeet", "model", "--microphone", "installer"),
+                     ("--narrow", "--upgrade-from", "old.app"),
                      ("--hidden-minutes", "1"), ("--hidden-minutes", "-1"),
                      ("--scenario", "meeting", "--whisper", "model", "--llama", "server"),
                      ("--scenario", "meeting", "--whisper", "model", "--language", "ru")):
@@ -107,13 +110,37 @@ class MacQaIsolation(unittest.TestCase):
         self.assertFalse(list(stage.rglob("private.json")))
         self.assertNotIn(str(self.root), (stage / "config.json").read_text())
         prefs = json.loads((stage / "settings.json").read_text())["preferences"]
-        self.assertFalse(prefs["panel"]["positionLocked"])
+        self.assertTrue(config["locked_position"])
+        self.assertTrue(prefs["panel"]["positionLocked"])
+        self.assertFalse(prefs["onboardingCompleted"])
         self.assertFalse(prefs["audio"]["microphoneEnabled"] or prefs["audio"]["systemAudioEnabled"])
         self.assertEqual(prefs["shortcuts"][1], dict(action="toggleOverlay", chord=dict(keyCode=49, modifiers=6)))
         self.assertEqual(prefs["shortcuts"][-1], dict(action="togglePresentationUI"))
         with self.assertRaisesRegex(ValueError, "1.0.0"), patch.object(subprocess, "run") as check:
             macos.stage_bundle(self.app, self.root / "wrong.app", "1.0.0")
         check.assert_not_called()
+
+    def test_current_locked_profile_keeps_the_guide_and_native_toggle(self):
+        for args in (("--locked-position",), ("--text-size", "200", "--language", "ru"), ("--narrow",)):
+            with (self.subTest(args=args), tempfile.TemporaryDirectory() as folder,
+                  patch.object(macos, "stage_bundle", return_value={})):
+                stage = Path(folder)
+                config = macos.stage(self.options(*args), stage, "a" * 64)
+                profile = json.loads((stage / "settings.json").read_text())
+                prefs = profile["preferences"]
+                self.assertTrue(config["locked_position"])
+                self.assertNotIn("upgrade_from", config)
+                self.assertFalse(prefs["onboardingCompleted"])
+                self.assertTrue(prefs["panel"]["positionLocked"])
+                frames = prefs["panel"]["geometries"]
+                if "--narrow" in args:
+                    self.assertTrue(config["narrow"])
+                    self.assertEqual([(g["expanded"], g["width"]) for g in frames], [(True, 520)])
+                else:
+                    self.assertEqual(frames, [])
+                self.assertEqual(profile["interfaceLanguage"], config["language"])
+                self.assertEqual(profile.get("appearance", {}).get("textSizePercent", 100), config["text_size"])
+                journey.check_upgrade_bindings(macos.upgrade_shortcuts(), prefs["shortcuts"])
 
     def test_untrusted_model_or_installer_is_rejected_before_boot(self):
         binary = self.app / "Contents/MacOS/Freely"
@@ -275,6 +302,32 @@ class MacQaAcceptance(unittest.TestCase):
             probe.return_value = {"windows": [{**window, "layer": 0}]}
             with self.assertRaises(RuntimeError):
                 run.frame(False)
+
+    def test_drag_waits_for_the_final_frame_without_a_second_gesture(self):
+        run = journey.Journey({})
+        intermediate, final = dict(X=178, Y=70), dict(X=200, Y=70)
+        with (patch.object(run, "frame", return_value=final) as frame,
+              patch.object(run, "drag") as drag, patch.object(journey.time, "sleep")):
+            self.assertEqual(run.check_drag(intermediate, 200, 70, "title"), final)
+            frame.assert_called_once()
+            with (patch.object(journey.time, "monotonic", side_effect=[0, 3]),
+                  self.assertRaisesRegex(RuntimeError, "title expected")):
+                run.check_drag(intermediate, 200, 70, "title")
+            drag.assert_not_called()
+
+    def test_transition_can_wait_for_the_same_window_but_never_a_replacement(self):
+        run = journey.Journey({})
+        run.panel, run.window = 102, 12
+        window = dict(pid=102, number=12, layer=3, bounds={"Height": 520})
+        with (patch.object(journey.time, "sleep"), patch.object(journey, "probe") as probe):
+            probe.side_effect = [{"windows": [window]}, {"windows": []}]
+            self.assertIsNone(run.frame(False, transitioning=True))
+            probe.side_effect = [{"windows": []}, {"windows": [window]}]
+            self.assertEqual(run.frame(True, transitioning=True), window["bounds"])
+            for windows in ([window, window], [{**window, "number": 13}]):
+                probe.side_effect = [{"windows": windows}, {"windows": []}]
+                with self.assertRaises(RuntimeError):
+                    run.frame(False, transitioning=True)
 
     def test_idle_receipt_requires_the_same_retained_panel_and_a_clean_session_exit(self):
         receipt = dict(end_generation=1, acknowledged_monotonic_ns=99, panel_pid=102,
