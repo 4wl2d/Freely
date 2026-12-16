@@ -2,6 +2,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -141,6 +142,44 @@ class MountedDesktopOwnershipTests(unittest.TestCase):
         self.assertTrue(text_size.SEED.is_file())
         self.assertTrue(text_size.CAPTURE.is_file())
         self.assertIn(b'"textSizePercent": 200', text_size.settings(200, "ru"))
+
+    def test_failed_first_launch_cleans_its_settings_and_writer_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile, lock = root / "settings.json", root / ".settings.lock"
+            owned = {}
+
+            def launch():
+                self.assertEqual(lock.read_bytes(), b"")
+                self.assertEqual(profile.read_bytes(), text_size.settings(100, "en"))
+                raise RuntimeError("launch failed")
+
+            with (patch.object(self.app, "launch", side_effect=launch),
+                  self.assertRaisesRegex(RuntimeError, "launch failed")):
+                text_size.measure(self.app, profile, root, owned)
+            text_size.remove_owned_settings(owned)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_diagnostic_never_adopts_or_deletes_a_foreign_writer_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            profile, lock = root / "settings.json", root / ".settings.lock"
+            owned = {}
+            lock.write_bytes(b"prior")
+            with patch.object(self.app, "launch") as launch, self.assertRaises(FileExistsError):
+                text_size.measure(self.app, profile, root, owned)
+            launch.assert_not_called()
+            self.assertEqual(owned, {})
+            self.assertEqual(lock.read_bytes(), b"prior")
+
+            lock.rename(root / "prior")
+            with (patch.object(self.app, "launch", side_effect=RuntimeError("launch failed")),
+                  self.assertRaisesRegex(RuntimeError, "launch failed")):
+                text_size.measure(self.app, profile, root, owned)
+            (root / "prior").replace(lock)
+            with self.assertRaises(probe.DiagnosticFailure):
+                text_size.remove_owned_settings(owned)
+            self.assertEqual(lock.read_bytes(), b"prior")
 
 
 if __name__ == "__main__":

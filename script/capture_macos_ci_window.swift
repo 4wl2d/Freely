@@ -117,16 +117,6 @@ private struct NativeCaptureFailure: Error {
 }
 
 @MainActor
-private func panelLaunchDate(_ pid: pid_t, executable: URL, identifier: String) -> Date? {
-    guard let running = NSRunningApplication(processIdentifier: pid),
-          !running.isTerminated,
-          running.bundleIdentifier == identifier,
-          running.executableURL?.resolvingSymlinksInPath().standardizedFileURL == executable
-    else { return nil }
-    return running.launchDate
-}
-
-@MainActor
 private func panelWindow(_ pid: pid_t, identifier: String, title: String) async throws -> SCWindow {
     let content: SCShareableContent
     do {
@@ -155,12 +145,12 @@ private func processExecutable(_ pid: pid_t) -> URL? {
     return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
 }
 
-private enum CaptureProcessStart: Equatable {
-    case panel(Date)
-    case presentation(seconds: UInt64, microseconds: UInt64)
+private struct CaptureProcessStart: Equatable {
+    let seconds: UInt64
+    let microseconds: UInt64
 }
 
-private func presentationProcessStart(_ pid: pid_t) -> CaptureProcessStart? {
+private func processStart(_ pid: pid_t) -> CaptureProcessStart? {
     var info = proc_bsdinfo()
     let size = Int32(MemoryLayout<proc_bsdinfo>.size)
     guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
@@ -169,22 +159,25 @@ private func presentationProcessStart(_ pid: pid_t) -> CaptureProcessStart? {
           info.pbi_start_tvsec > 0,
           info.pbi_start_tvusec < 1_000_000
     else { return nil }
-    return .presentation(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+    return CaptureProcessStart(seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
 }
 
 @MainActor
 private func captureProcessStart(
     _ pid: pid_t, executable: URL, identifier: String, isPresentation: Bool
 ) -> CaptureProcessStart? {
-    guard isPresentation else {
-        return panelLaunchDate(pid, executable: executable, identifier: identifier).map(CaptureProcessStart.panel)
-    }
-    // The private fixture spawns its nested session helper directly. Its kernel
-    // identity is available independently of the AppKit application registry.
-    guard let started = presentationProcessStart(pid),
-          processExecutable(pid) == executable,
-          presentationProcessStart(pid) == started
+    // AppKit may omit launchDate for a directly spawned helper. Check the
+    // kernel start time around the identity lookup to reject PID reuse.
+    guard let started = processStart(pid), processExecutable(pid) == executable
     else { return nil }
+    if !isPresentation {
+        guard let running = NSRunningApplication(processIdentifier: pid),
+              !running.isTerminated,
+              running.bundleIdentifier == identifier,
+              running.executableURL?.resolvingSymlinksInPath().standardizedFileURL == executable
+        else { return nil }
+    }
+    guard processStart(pid) == started else { return nil }
     return started
 }
 
